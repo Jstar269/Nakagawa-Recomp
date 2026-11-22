@@ -139,6 +139,9 @@ a target and what isn't built yet.
   v0.0.1 release, kept as released.
 - [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md) — the owner's update-signing key and
   how each release's checksum file is signed for the player's update download.
+- [`RELEASE_WITHDRAWAL.md`](RELEASE_WITHDRAWAL.md) — what is done when a published
+  release is harmful: who decides, draft or delete, the new patch release, what
+  users are told, and what the update check and catalogue launchers do (#2746).
 
 ## Archive
 
@@ -264,6 +267,7 @@ Every substantial document carries one status.
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |
 | `RELEASE_NOTES_v0.0.1.md` | HISTORICAL | Notes of the v0.0.1 release, kept as released |
 | `RELEASE_SIGNING.md` | CURRENT | Update-signing key procedure (minisign, offline) and what the player checks before an update download |
+| `RELEASE_WITHDRAWAL.md` | CURRENT | Procedure for withdrawing a harmful published release and publishing its replacement (#2746) |
 | `NATIVE_PLAYER_ARCHITECTURE.md` | CURRENT | Maintained native-shell architecture; the wizard's bounded ISO/XB staging exists and the player decrypts the user's own disc locally and checks it against Redump's PSP list, while one-click play without compiling on the user's PC is not built and is marked inline |
 | `PLAYER_UI_DESIGN.md` | CURRENT | Player UI design system for the default launcher: tokens, components, states, messages, contrast with its known shortfalls, the screen specs C6-C8 build against, and a machine-readable token record the player UI tests check against the source |
 | `ONLINE_FEATURES.md` | DRAFT | Design for the launcher's opt-in online mode (update check, news, user-sent reports) and developer mode, asked in the setup wizard; the switches, the wizard step, the developer log panel, the update check and Discord status are built; news and in-player reports are not |

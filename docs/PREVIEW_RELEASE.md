@@ -15,6 +15,10 @@ Agents never create, move, push or delete Git tags, edit GitHub Releases, upload
 published version without the maintainer's explicit authorization in the current turn (`AGENTS.md` § 3). This
 document is the maintainer's candidate specification and reproduction procedure.
 
+A release that turns out to be harmful is withdrawn rather than edited: the release page is drafted or deleted,
+its assets keep their bytes, and a fixed release is published as a new version. [`RELEASE_WITHDRAWAL.md`](RELEASE_WITHDRAWAL.md)
+is that procedure.
+
 ## What this release contains
 
 The release is a Windows public-source and reproducibility package built from the sanitized source tree:
