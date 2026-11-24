@@ -12073,9 +12073,12 @@ static void d12_match_cb_fn(CpuState *cpu) {
 typedef struct {
     adh_p2_sock_t lsn;
     adh_p2_sock_t trig_lsn;
-    volatile int stop;
-    volatile int sent_unsolicited;
+    atomic_bool stop;
+    atomic_bool bssid_sent;
+    atomic_bool sent_unsolicited;
 } D122TcpServer;
+
+static const char s_d122_scan_marker[] = "D122Fence";
 
 #ifdef _WIN32
 static unsigned __stdcall d122_tcp_server_thread(void *arg) {
@@ -12088,7 +12091,7 @@ static void *d122_tcp_server_thread(void *arg) {
     if (lobby != ADH_P2_BAD_SOCK) {
         uint8_t login[144];
         if (adh_p2_recv_exact(lobby, login, sizeof(login)) == 0 && login[0] == 1u) {
-            while (!srv->stop) {
+            while (!atomic_load(&srv->stop)) {
                 uint8_t op = 0u;
                 int r = recv(lobby, (char *)&op, 1, 0);
                 if (r <= 0) break;
@@ -12098,18 +12101,28 @@ static void *d122_tcp_server_thread(void *arg) {
                     if (adh_p2_recv_exact(lobby, grp, 8u) != 0) break;
                     uint8_t bssid_pkt[7] = {6u, bssid[0], bssid[1], bssid[2],
                                             bssid[3], bssid[4], bssid[5]};
-                    (void)adh_p2_send_all(lobby, bssid_pkt, sizeof(bssid_pkt));
+                    if (adh_p2_send_all(lobby, bssid_pkt, sizeof(bssid_pkt)) != 0) break;
+                    atomic_store(&srv->bssid_sent, true);
                     adh_p2_sock_t trig = accept(srv->trig_lsn, NULL, NULL);
                     if (trig != ADH_P2_BAD_SOCK) {
                         const uint8_t scan_done = 5u; /* NK_LOBBY_SCAN_COMPLETE */
                         const uint8_t ack = 'A';
-                        (void)adh_p2_send_all(lobby, &scan_done, 1u);
-                        srv->sent_unsolicited = 1;
-                        (void)adh_p2_send_all(trig, &ack, 1u);
+                        /* The peer frame follows SCAN_COMPLETE on the same TCP stream. */
+                        uint8_t marker[139] = {2u};
+                        const uint8_t peer_mac[6] = {0x02u, 0x10u, 0x22u, 0x33u, 0x44u, 0x55u};
+                        memcpy(marker + 1, s_d122_scan_marker, sizeof(s_d122_scan_marker));
+                        memcpy(marker + 129, peer_mac, sizeof(peer_mac));
+                        marker[135] = 7u;
+                        if (adh_p2_send_all(lobby, &scan_done, 1u) == 0 &&
+                            adh_p2_send_all(lobby, marker, sizeof(marker)) == 0) {
+                            atomic_store(&srv->sent_unsolicited, true);
+                            (void)adh_p2_send_all(trig, &ack, 1u);
+                        }
                         adh_p2_close_sock(trig);
                     }
                     uint8_t drain[16];
-                    while (!srv->stop && recv(lobby, (char *)drain, sizeof(drain), 0) > 0) {}
+                    while (!atomic_load(&srv->stop) &&
+                           recv(lobby, (char *)drain, sizeof(drain), 0) > 0) {}
                     break;
                 }
             }
@@ -12126,6 +12139,46 @@ static void *d122_tcp_server_thread(void *arg) {
 static D122TcpServer *s_d122_srv;
 static uint16_t s_d122_trig_port;
 
+static bool d122_joined(void) {
+    return atomic_load(&s_d122_srv->bssid_sent) && adh_state() == 1u && s_adh_events == 1u &&
+           ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+}
+
+static bool d122_trigger_scan(void) {
+    adh_p2_sock_t poke = socket(AF_INET, SOCK_STREAM, 0);
+    if (poke == ADH_P2_BAD_SOCK) return false;
+
+    struct sockaddr_in ta;
+    memset(&ta, 0, sizeof(ta));
+    ta.sin_family = AF_INET;
+    ta.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ta.sin_port = htons(s_d122_trig_port);
+#ifdef _WIN32
+    const DWORD receive_timeout = ADH_TCP_HOST_WAIT_MS;
+#else
+    const struct timeval receive_timeout = {
+        ADH_TCP_HOST_WAIT_MS / 1000, (ADH_TCP_HOST_WAIT_MS % 1000) * 1000,
+    };
+#endif
+    uint8_t ack = 0u;
+    const bool confirmed = setsockopt(poke, SOL_SOCKET, SO_RCVTIMEO, (const char *)&receive_timeout,
+                                     sizeof(receive_timeout)) == 0 &&
+                           connect(poke, (struct sockaddr *)&ta, sizeof(ta)) == 0 &&
+                           adh_p2_recv_exact(poke, &ack, 1u) == 0 && ack == 'A';
+    adh_p2_close_sock(poke);
+    return confirmed;
+}
+
+static bool d122_scan_marker_seen(void) {
+    MEM_W32(ADH_P2_LEN, 256u);
+    if (adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) != 0u ||
+        MEM_R32(ADH_P2_LEN) != 152u) return false;
+    for (uint32_t i = 0; i < sizeof(s_d122_scan_marker); ++i) {
+        if (MEM_R8(ADH_P2_BUF + 4u + i) != (uint8_t)s_d122_scan_marker[i]) return false;
+    }
+    return true;
+}
+
 static void d122_main_fn(CpuState *cpu) {
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '2'};
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
@@ -12135,32 +12188,29 @@ static void d122_main_fn(CpuState *cpu) {
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
            "d12.2: init");
     expect(adh(ADH_NID_CREATE, adh_name(0, "GRP122"), 0u, 0u) == 0u, "d12.2: Create starts");
-    adh_p2_wait_state(cpu, 1u, 1u);
-    expect(adh_state() == 1u && s_adh_events == 1u, "d12.2: connected in GRP122");
-    /* Poke trigger socket so server immediately sends unsolicited SCAN_COMPLETE while in state 1. */
-    adh_p2_sock_t poke = socket(AF_INET, SOCK_STREAM, 0);
-    if (poke != ADH_P2_BAD_SOCK) {
-        struct sockaddr_in ta;
-        memset(&ta, 0, sizeof(ta));
-        ta.sin_family = AF_INET;
-        ta.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        ta.sin_port = htons(s_d122_trig_port);
-        if (connect(poke, (struct sockaddr *)&ta, sizeof(ta)) == 0) {
-            uint8_t ack = 0u;
-            (void)adh_p2_recv_exact(poke, &ack, 1u);
+    const uint64_t join_host_limit = sr_host_monotonic_ms() + ADH_TCP_HOST_WAIT_MS;
+    const uint64_t join_guest_limit = sched_vtime_us() + ADH_TCP_GUEST_WAIT_US;
+    while (!d122_joined() && adh_p2_tcp_wait_step(cpu, join_host_limit, join_guest_limit)) {}
+    const bool joined = d122_joined() && sched_vtime_us() < join_guest_limit;
+    expect(joined, "d12.2: connected in GRP122");
+    if (joined) {
+        const bool triggered = d122_trigger_scan();
+        const uint64_t scan_host_limit = sr_host_monotonic_ms() + ADH_TCP_HOST_WAIT_MS;
+        const uint64_t scan_guest_limit = sched_vtime_us() + 400000u;
+        bool marker_seen = false;
+        if (triggered) {
+            do {
+                marker_seen = d122_scan_marker_seen();
+            } while (!marker_seen && d122_joined() &&
+                     adh_p2_tcp_wait_step(cpu, scan_host_limit, scan_guest_limit));
         }
-        adh_p2_close_sock(poke);
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "d12.2: unsolicited SCAN_COMPLETE consumed in state 1 without an extra event "
+                 "(trigger=%d marker=%d state=%u events=%u)",
+                 triggered, marker_seen, adh_state(), s_adh_events);
+        expect(triggered && atomic_load(&s_d122_srv->sent_unsolicited) && marker_seen && d122_joined(), msg);
     }
-    for (int w = 0; w < 20; w++) {
-        cpu->r[4] = 20000u;
-        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
-        if (adh_state() != 1u || s_adh_events != 1u) break;
-    }
-    char d122_msg[160];
-    snprintf(d122_msg, sizeof(d122_msg),
-             "d12.2: unsolicited SCAN_COMPLETE while in group keeps state 1 and fires no event "
-             "(state=%u events=%u)", adh_state(), s_adh_events);
-    expect(s_d122_srv->sent_unsolicited == 1 && adh_state() == 1u && s_adh_events == 1u, d122_msg);
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "d12.2: teardown");
@@ -12336,7 +12386,10 @@ static void test_adhoc_d2_d12_regressions(void) {
         expect(bind_ok, "d12.2: bound 127.0.0.1:0");
         if (bind_ok) {
             s_d122_trig_port = ntohs(tsa.sin_port);
-            D122TcpServer srv = {lsn, trig, 0, 0};
+            D122TcpServer srv = {.lsn = lsn, .trig_lsn = trig};
+            atomic_init(&srv.stop, false);
+            atomic_init(&srv.bssid_sent, false);
+            atomic_init(&srv.sent_unsolicited, false);
             s_d122_srv = &srv;
 #ifdef _WIN32
             uintptr_t th = _beginthreadex(NULL, 0, d122_tcp_server_thread, &srv, 0, NULL);
@@ -12358,7 +12411,7 @@ static void test_adhoc_d2_d12_regressions(void) {
             hle_test_setenv("SR_ADHOC_ENABLED", NULL);
             hle_test_setenv("SR_ADHOC_SERVER", NULL);
             adh_fixture_end(loaded_end);
-            srv.stop = 1;
+            atomic_store(&srv.stop, true);
             adh_p2_close_listener(lsn);
             adh_p2_close_listener(trig);
 #ifdef _WIN32
