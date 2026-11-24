@@ -11832,9 +11832,33 @@ static int adh_p2_send_all(adh_p2_sock_t s, const void *buf, size_t n) {
 
 typedef struct {
     adh_p2_sock_t lsn;
-    volatile int stop;
-    int got_pdp_ping;
+    atomic_bool stop;
+    atomic_int replies;
 } AdhP2TcpServer;
+
+enum {
+    ADH_TCP_LOBBY_SENT = 1,
+    ADH_TCP_PDP_SENT,
+    ADH_TCP_HOST_WAIT_MS = 2000,
+    ADH_TCP_GUEST_WAIT_US = 4000000,
+};
+static AdhP2TcpServer *s_adh_p2_tcp_server;
+
+extern uint64_t sr_host_monotonic_ms(void);
+
+/* Pace guest service advances to give the wall-clock TCP stub time to make progress.
+ * Both clocks bound each phase of this fixture. */
+static bool adh_p2_tcp_wait_step(CpuState *cpu, uint64_t host_deadline, uint64_t guest_deadline) {
+    if (sr_host_monotonic_ms() >= host_deadline || sched_vtime_us() >= guest_deadline) return false;
+#ifdef _WIN32
+    Sleep(2u);
+#else
+    adh_p2_usleep(2000u);
+#endif
+    cpu->r[4] = 2000u;
+    (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    return true;
+}
 
 #ifdef _WIN32
 static unsigned __stdcall adh_p2_tcp_server_thread(void *arg) {
@@ -11848,7 +11872,7 @@ static void *adh_p2_tcp_server_thread(void *arg) {
     if (lobby != ADH_P2_BAD_SOCK) {
         uint8_t login[144];
         if (adh_p2_recv_exact(lobby, login, sizeof(login)) == 0 && login[0] == 1u) {
-            while (!srv->stop) {
+            while (!atomic_load(&srv->stop)) {
                 uint8_t op = 0u;
                 int r = recv(lobby, (char *)&op, 1, 0);
                 if (r <= 0) break;
@@ -11864,8 +11888,9 @@ static void *adh_p2_tcp_server_thread(void *arg) {
                     memcpy(conn_pkt + 1, "LoopPeer", 8u);
                     memcpy(conn_pkt + 129, peer_mac, 6u);
                     conn_pkt[135] = 7u;
-                    (void)adh_p2_send_all(lobby, bssid_pkt, sizeof(bssid_pkt));
-                    (void)adh_p2_send_all(lobby, conn_pkt, sizeof(conn_pkt));
+                    if (adh_p2_send_all(lobby, bssid_pkt, sizeof(bssid_pkt)) != 0 ||
+                        adh_p2_send_all(lobby, conn_pkt, sizeof(conn_pkt)) != 0) break;
+                    atomic_store(&srv->replies, ADH_TCP_LOBBY_SENT);
                     data = accept(srv->lsn, NULL, NULL);
                     if (data != ADH_P2_BAD_SOCK) {
                         uint8_t init[24], hdr[14], pay[64];
@@ -11876,7 +11901,6 @@ static void *adh_p2_tcp_server_thread(void *arg) {
                             if (plen > 0u && plen <= sizeof(pay) &&
                                 adh_p2_recv_exact(data, pay, plen) == 0 &&
                                 plen == 6u && memcmp(pay, "TCP_GO", 6u) == 0) {
-                                srv->got_pdp_ping = 1;
                                 uint8_t rep[20];
                                 memset(rep, 0, sizeof(rep));
                                 memcpy(rep, peer_mac, 6u);
@@ -11884,12 +11908,13 @@ static void *adh_p2_tcp_server_thread(void *arg) {
                                 rep[9] = hdr[9];
                                 rep[10] = 6u;
                                 memcpy(rep + 14, "TCP_OK", 6u);
-                                (void)adh_p2_send_all(data, rep, sizeof(rep));
+                                if (adh_p2_send_all(data, rep, sizeof(rep)) == 0)
+                                    atomic_store(&srv->replies, ADH_TCP_PDP_SENT);
                             }
                         }
                         /* Keep data socket alive briefly until lobby closes. */
                         uint8_t tmp;
-                        while (!srv->stop && recv(lobby, (char *)&tmp, 1, 0) > 0) {}
+                        while (!atomic_load(&srv->stop) && recv(lobby, (char *)&tmp, 1, 0) > 0) {}
                         adh_p2_close_sock(data);
                     }
                     break;
@@ -11919,18 +11944,25 @@ static void adh_p2_tcp_main_fn(CpuState *cpu) {
            "adhoc tcp loopback: Net/Adhocctl init succeed");
     expect(adh(ADH_NID_CREATE, adh_name(0, "LOOPGRP"), 0u, 0u) == 0u,
            "adhoc tcp loopback: Create starts");
-    adh_p2_wait_state(cpu, 1u, 1u);
-    expect(adh_state() == 1u, "adhoc tcp loopback: reaches CONNECTED state");
-    MEM_W32(ADH_P2_LEN, 256u);
-    for (int w = 0; w < 40; w++) {
+    uint64_t deadline = sr_host_monotonic_ms() + ADH_TCP_HOST_WAIT_MS;
+    uint64_t guest_deadline = sched_vtime_us() + ADH_TCP_GUEST_WAIT_US;
+    while ((adh_state() != 1u || !s_adh_events ||
+            atomic_load(&s_adh_p2_tcp_server->replies) < ADH_TCP_LOBBY_SENT) &&
+           adh_p2_tcp_wait_step(cpu, deadline, guest_deadline)) {}
+    expect(atomic_load(&s_adh_p2_tcp_server->replies) >= ADH_TCP_LOBBY_SENT,
+           "adhoc tcp loopback: host sends the BSSID and peer frames");
+    expect(adh_state() == 1u && s_adh_events == 1u && ADH_AT(0).event == 1 &&
+               ADH_AT(0).error == 0u && sched_vtime_us() < guest_deadline,
+           "adhoc tcp loopback: reaches CONNECTED and receives the callback within guest time");
+    bool got_peer = false;
+    deadline = sr_host_monotonic_ms() + ADH_TCP_HOST_WAIT_MS;
+    guest_deadline = sched_vtime_us() + ADH_TCP_GUEST_WAIT_US;
+    do {
         MEM_W32(ADH_P2_LEN, 256u);
-        if (adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
-            MEM_R32(ADH_P2_LEN) >= 152u)
-            break;
-        cpu->r[4] = 25000u;
-        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
-    }
-    expect(MEM_R32(ADH_P2_LEN) == 152u, "adhoc tcp loopback: GetPeerList sees LoopPeer");
+        got_peer = adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
+                   MEM_R32(ADH_P2_LEN) == 152u;
+    } while (!got_peer && adh_p2_tcp_wait_step(cpu, deadline, guest_deadline));
+    expect(got_peer, "adhoc tcp loopback: GetPeerList sees LoopPeer");
     for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, peer_mac[i]);
     expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u,
            "adhoc tcp loopback: AdhocInit succeeds");
@@ -11940,15 +11972,14 @@ static void adh_p2_tcp_main_fn(CpuState *cpu) {
     expect(adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp, ADH_P2_PEER_MAC,
                          0x3100u, ADH_P2_BUF, 6u, 0u, 0u, 0u) == 0u,
            "adhoc tcp loopback: PdpSend sends TCP_GO");
-    uint32_t rrc = 1u;
-    for (int w = 0; w < 40; w++) {
+    uint32_t rrc;
+    deadline = sr_host_monotonic_ms() + ADH_TCP_HOST_WAIT_MS;
+    guest_deadline = sched_vtime_us() + ADH_TCP_GUEST_WAIT_US;
+    do {
         MEM_W32(ADH_P2_LEN, 64u);
         rrc = adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)pdp,
                             ADH_P2_BUF + 64u, ADH_P2_PORT, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u, 0u);
-        if (rrc == 0u) break;
-        cpu->r[4] = 25000u;
-        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
-    }
+    } while (rrc != 0u && adh_p2_tcp_wait_step(cpu, deadline, guest_deadline));
     char reply[7] = {0};
     for (int i = 0; i < 6; i++) reply[i] = (char)MEM_R8(ADH_P2_BUF + (uint32_t)i);
     expect(rrc == 0u && MEM_R32(ADH_P2_LEN) == 6u && strcmp(reply, "TCP_OK") == 0,
@@ -11983,7 +12014,10 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     char srv_spec[64];
     snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", port, port);
 
-    AdhP2TcpServer srv = {lsn, 0, 0};
+    AdhP2TcpServer srv = {.lsn = lsn};
+    atomic_init(&srv.stop, false);
+    atomic_init(&srv.replies, 0);
+    s_adh_p2_tcp_server = &srv;
 #ifdef _WIN32
     uintptr_t th = _beginthreadex(NULL, 0, adh_p2_tcp_server_thread, &srv, 0, NULL);
     expect(th != 0u, "adhoc tcp loopback: server thread started");
@@ -11998,14 +12032,12 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
     adh_run(ADH_P2_MAIN, adh_p2_tcp_main_fn);
-    expect(s_adh_p2_tcp_done == 1 && srv.got_pdp_ping == 1,
-           "adhoc tcp loopback: real relay client + HLE end-to-end TCP round-trip passed");
     hle_net_reset();
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
     adh_fixture_end(loaded_end);
-    srv.stop = 1;
+    atomic_store(&srv.stop, true);
     adh_p2_close_listener(lsn);
 #ifdef _WIN32
     /* The listener is closed, so the thread leaves accept(); wait for it before srv (on this
@@ -12015,6 +12047,9 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 #else
     if (pt_ok) pthread_join(th, NULL);
 #endif
+    s_adh_p2_tcp_server = NULL;
+    expect(s_adh_p2_tcp_done == 1 && atomic_load(&srv.replies) == ADH_TCP_PDP_SENT,
+           "adhoc tcp loopback: real relay client + HLE end-to-end TCP round-trip passed");
 }
 
 /* ---- D2 & D12.{2,3,4,5} regressions -------------------------------------------------------- */
@@ -13911,8 +13946,6 @@ static void test_adhoc_d3_dead_and_silent_lobby(void) {
     WSACleanup();
 #endif
 }
-
-extern uint64_t sr_host_monotonic_ms(void);
 
 static bool d9_fast_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
     (void)host; (void)ctx;
