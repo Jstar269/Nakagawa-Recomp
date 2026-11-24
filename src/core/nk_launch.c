@@ -1559,6 +1559,9 @@ NkResult nk_launch_start(NkLaunchSession *session) {
             return NK_ERROR_ALREADY_EXISTS;
         }
     }
+    session->has_spawned = false;
+    session->package_evidence = (NkRuntimePackageEvidence){0};
+    NkRuntimePackageEvidence package_evidence = {0};
 
     /* Revalidate the package and current source media immediately before spawn
        so changed executable/module revisions fail closed. */
@@ -1588,6 +1591,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
                      gate_error[0] ? gate_error : "Runtime package changed after preparation.");
             return NK_ERROR_INVALID_EXECUTABLE;
         }
+        package_evidence = current.evidence;
     } else {
     /* Legacy direct API identity binding (#366): the session must still name a
        catalog-resolved title and the executable must retain that identity. */
@@ -2145,6 +2149,8 @@ NkResult nk_launch_start(NkLaunchSession *session) {
         return NK_ERROR_PROCESS_SPAWN;
     }
 
+    session->package_evidence = package_evidence;
+    session->has_spawned = true;
     session->is_running = true;
     return NK_OK;
 }

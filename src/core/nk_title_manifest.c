@@ -2949,9 +2949,9 @@ static bool package_source_commit_record(const JsonNode *node, const char *path,
     if (ok && strcmp(origin, "unknown") == 0) {
         const char *why = NULL;
         /* The reason reaches the problem report as one line: no control characters,
-         * and short enough for NkRuntimePackageInfo.runtime_source_reason. */
+         * and short enough for NkRuntimePackageEvidence.runtime_source_reason. */
         ok = commit->type == JSON_NULL && package_string(reason, &why) && why[0] &&
-             strlen(why) < sizeof(((NkRuntimePackageInfo *)0)->runtime_source_reason);
+             strlen(why) < sizeof(((NkRuntimePackageEvidence *)0)->runtime_source_reason);
         for (size_t i = 0; ok && why[i]; i++) {
             const unsigned char c = (unsigned char)why[i];
             ok = c >= 0x20u && c != 0x7fu;
@@ -5954,22 +5954,21 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         const char *text = NULL;
         if (source) {
             if (package_string(obj_get(source, "commit"), &text)) {
-                snprintf(resolved_info.runtime_source_commit,
-                         sizeof(resolved_info.runtime_source_commit), "%s", text);
+                snprintf(resolved_info.evidence.runtime_source_commit,
+                         sizeof(resolved_info.evidence.runtime_source_commit), "%s", text);
             }
             if (package_string(obj_get(source, "origin"), &text)) {
-                snprintf(resolved_info.runtime_source_origin,
-                         sizeof(resolved_info.runtime_source_origin), "%s", text);
+                snprintf(resolved_info.evidence.runtime_source_origin,
+                         sizeof(resolved_info.evidence.runtime_source_origin), "%s", text);
             }
             if (package_string(obj_get(source, "reason"), &text)) {
-                snprintf(resolved_info.runtime_source_reason,
-                         sizeof(resolved_info.runtime_source_reason), "%s", text);
+                snprintf(resolved_info.evidence.runtime_source_reason,
+                         sizeof(resolved_info.evidence.runtime_source_reason), "%s", text);
             }
         }
     }
-    char package_identity_digest[65] = "";
     if (!package_validate_completion(package_root, package, obj_get(package, "cache"),
-                                     exe_relative, exe_hash, package_identity_digest,
+                                     exe_relative, exe_hash, resolved_info.evidence.completion_identity,
                                      parse_error, sizeof(parse_error))) {
         package_rebuild_reason(reason, reason_size, parse_error);
         json_free(package);
@@ -6111,7 +6110,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
                     package_root, normalized, title_id,
                     validated_identity_file_digest, current_disc_version,
                     player_abi_version, catalog_epoch,
-                    package_identity_digest, status_identity_digest,
+                    resolved_info.evidence.completion_identity, status_identity_digest,
                     &resolved_info);
             }
         }

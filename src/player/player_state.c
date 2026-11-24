@@ -490,13 +490,8 @@ NkRuntimePackageStatus player_runtime_package_status_check(const char *user_data
     return nk_launch_validate_runtime_package(user_data_root, game, out, reason, reason_size);
 }
 
-void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int game_index,
-                                                         const char *commit,
-                                                         const char *origin,
-                                                         const char *reason) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return;
-    char *out = app->runtime_package_cache[game_index].runtime_source;
-    const size_t cap = sizeof(app->runtime_package_cache[game_index].runtime_source);
+static void player_format_runtime_source(char *out, size_t cap, const char *commit,
+                                         const char *origin, const char *reason) {
     out[0] = '\0';
     if (!origin || !origin[0]) return;
     if (commit && commit[0]) {
@@ -511,6 +506,16 @@ void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int gam
     for (char *c = out; *c; c++) {
         if ((unsigned char)*c < 0x20u || (unsigned char)*c == 0x7fu) *c = ' ';
     }
+}
+
+void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int game_index,
+                                                         const char *commit,
+                                                         const char *origin,
+                                                         const char *reason) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return;
+    PlayerRuntimePackageCacheEntry *entry = &app->runtime_package_cache[game_index];
+    player_format_runtime_source(entry->runtime_source, sizeof(entry->runtime_source),
+                                 commit, origin, reason);
 }
 
 const char *player_app_runtime_package_reason(const PlayerApp *app,
@@ -5678,6 +5683,8 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.stop_boundary[0] = '\0';
     app->last_error.stop_exit_code = 0;
     app->last_error.stop_has_exit_code = false;
+    app->last_error.from_runtime_session = false;
+    app->last_error.runtime_package = (NkRuntimePackageEvidence){0};
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
                        app->last_error.title);
@@ -6059,6 +6066,22 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     if (index >= 0) {
         player_report_append(raw, sizeof(raw), &used, "Disc version: ",
                              app->games[index].disc_version);
+    }
+    if (error->from_runtime_session) {
+        const NkRuntimePackageEvidence *package = &error->runtime_package;
+        if (package->completion_identity[0]) {
+            char line[64];
+            snprintf(line, sizeof(line), "ready, validated identity %.12s",
+                     package->completion_identity);
+            player_report_append(raw, sizeof(raw), &used, "Package: ", line);
+        }
+        char runtime_source[192];
+        player_format_runtime_source(runtime_source, sizeof(runtime_source),
+                                     package->runtime_source_commit,
+                                     package->runtime_source_origin,
+                                     package->runtime_source_reason);
+        player_report_append(raw, sizeof(raw), &used, "Runtime source: ", runtime_source);
+    } else if (index >= 0) {
         const PlayerRuntimePackageCacheEntry *package =
             player_runtime_cache_for_game(app, &app->games[index]);
         if (package && package->status_valid) {
@@ -6588,6 +6611,10 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         if (strcmp(disc_id, app->launch_session.disc_id) == 0) {
             snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
                      "%s", app->running_iso_path);
+            if (app->launch_session.has_spawned) {
+                app->last_error.from_runtime_session = true;
+                app->last_error.runtime_package = app->launch_session.package_evidence;
+            }
         }
         app->last_error.retry = PLAYER_ERROR_RETRY_RESTART_GAME;
     }

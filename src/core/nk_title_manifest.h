@@ -55,10 +55,8 @@ typedef enum {
 } NkRuntimePackageStatus;
 
 typedef struct {
-    char package_root[NK_MAX_PATH];
-    char executable_path[NK_MAX_PATH];
-    char image_path[NK_MAX_PATH];
-    bool validation_cache_hit;
+    /* Identity computed while validating the completion manifest and its artifacts. */
+    char completion_identity[65];
     /* The runtime source commit the package records (#2875): 40 lowercase hex, or empty
      * when the package predates the record or records it as unknown. origin is
      * "install-record", "git", "unknown", or empty when not recorded; reason names why
@@ -66,6 +64,14 @@ typedef struct {
     char runtime_source_commit[41];
     char runtime_source_origin[16];
     char runtime_source_reason[128];
+} NkRuntimePackageEvidence;
+
+typedef struct {
+    char package_root[NK_MAX_PATH];
+    char executable_path[NK_MAX_PATH];
+    char image_path[NK_MAX_PATH];
+    bool validation_cache_hit;
+    NkRuntimePackageEvidence evidence;
 } NkRuntimePackageInfo;
 
 /* Parse and validate a manifest from a memory buffer.

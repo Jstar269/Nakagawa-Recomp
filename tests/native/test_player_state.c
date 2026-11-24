@@ -2007,6 +2007,117 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
     assert(app->active_view != VIEW_ERROR);
 }
 
+#if !defined(__ANDROID__)
+static void write_attribution_package(const PlayerApp *app, const char *root,
+                                      const char *self, const char *media,
+                                      const char *source_record) {
+    char runtime[256], report[256];
+    if (source_record) {
+        int runtime_length = snprintf(runtime, sizeof(runtime), ",\"source_commit\":%s",
+                                      source_record);
+        int report_length = snprintf(report, sizeof(report), ",\"runtime_source\":%s",
+                                     source_record);
+        assert(runtime_length >= 0 && (size_t)runtime_length < sizeof(runtime));
+        assert(report_length >= 0 && (size_t)report_length < sizeof(report));
+        g_fixture_runtime_extra = runtime;
+        g_fixture_report_extra = report;
+    }
+    write_runtime_package_fixture_with_source_media(
+        root, app->games[0].disc_id, app->games[0].title_id, SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, media);
+    g_fixture_runtime_extra = "";
+    g_fixture_report_extra = "";
+    char reason[512];
+    assert(nk_launch_validate_runtime_package(root, &app->games[0], NULL, reason,
+                                              sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+}
+
+static void settle_attribution_exit(PlayerApp *app) {
+    assert(player_app_launch_game(app, 0));
+    assert(app->is_game_running && app->launch_session.package_launch);
+    app->launch_time_ms = 5000;
+    assert(nk_launch_wait(&app->launch_session, 10000) == 7);
+    assert(player_app_monitor_game_session(app, 5100));
+    assert(!app->is_game_running);
+    assert_session_released(&app->launch_session);
+    assert(strcmp(app->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
+}
+
+static void assert_attribution_report(const PlayerApp *app, const char *expected_source,
+                                      const char *runtime_root) {
+    char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
+    const char *runtime_source = strstr(report, "Runtime source: ");
+    if (expected_source) {
+        assert(runtime_source && strncmp(runtime_source, expected_source,
+                                         strlen(expected_source)) == 0);
+        assert(strstr(runtime_source + strlen(expected_source), "Runtime source: ") == NULL);
+    } else {
+        assert(runtime_source == NULL);
+    }
+    assert(strstr(report, "Package: ready, validated identity ") != NULL);
+    assert(strstr(report, "Package: ready, identity ") == NULL);
+    assert(strstr(report, runtime_root) == NULL);
+}
+
+static void test_runtime_package_attribution(PlayerApp *app, const char *root, const char *self,
+                                             const char *media, const char *package_exe) {
+    static const char prior_commit[] = "1111111111111111111111111111111111111111";
+    static const char prior_source[] =
+        "{\"commit\":\"1111111111111111111111111111111111111111\","
+        "\"origin\":\"git\",\"reason\":null}";
+    static const char current_source[] =
+        "{\"commit\":\"2222222222222222222222222222222222222222\","
+        "\"origin\":\"install-record\",\"reason\":null}";
+    static const char current_line[] =
+        "Runtime source: 2222222222222222222222222222222222222222 (install record)\n";
+    static const char unknown_source[] =
+        "{\"commit\":null,\"origin\":\"unknown\","
+        "\"reason\":\"the synthetic package has no install record\"}";
+
+    write_attribution_package(app, root, self, media, current_source);
+    settle_attribution_exit(app);
+    assert_attribution_report(app, current_line, root);
+
+    /* Refresh the library from a different valid package while B's error is visible. */
+    write_attribution_package(app, root, self, media, prior_source);
+    char prior_identity[65];
+    assert(nk_launch_runtime_package_cache_identity(root, &app->games[0], prior_identity));
+    player_app_runtime_package_cache_store(app, 0, &app->games[0], true, prior_identity,
+                                          NK_RUNTIME_PACKAGE_OK, true, 1);
+    player_app_runtime_package_cache_set_runtime_source(app, 0, prior_commit, "git", "");
+    assert_attribution_report(app, current_line, root);
+
+    /* Now launch B with the older library cache. */
+    write_attribution_package(app, root, self, media, current_source);
+    settle_attribution_exit(app);
+    assert_attribution_report(app, current_line, root);
+
+    /* Missing and explicitly unknown source records have distinct report behavior. */
+    write_attribution_package(app, root, self, media, NULL);
+    settle_attribution_exit(app);
+    assert_attribution_report(app, NULL, root);
+
+    write_attribution_package(app, root, self, media, unknown_source);
+    settle_attribution_exit(app);
+    assert_attribution_report(app,
+        "Runtime source: unknown (the synthetic package has no install record)\n", root);
+
+    /* Package refusal before spawn clears the prior error's evidence. */
+    assert(remove(package_exe) == 0);
+    assert(!player_app_launch_game(app, 0));
+    assert(!app->is_game_running);
+    assert(strcmp(app->last_error.error_code, "RUNTIME_PACKAGE_NOT_READY") == 0);
+    char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
+    assert(strstr(report, "Runtime source: ") == NULL);
+    assert(strstr(report, "validated identity") == NULL);
+
+    memset(&app->runtime_package_cache[0], 0, sizeof(app->runtime_package_cache[0]));
+    write_attribution_package(app, root, self, media, NULL);
+}
+#endif
+
 /* Catalog-epoch coherence probe (#670). Built only with the test seam macro,
  * like the SR_CD_TEST_HOOKS selftests. The checkpoint runs inside
  * nk_title_manifest_validate_aot_package at the package-validation cache
@@ -19990,6 +20101,8 @@ int main(int argc, char **argv) {
         assert(strcmp(first_info.package_root, cached_info.package_root) == 0);
         assert(strcmp(first_info.executable_path, cached_info.executable_path) == 0);
         assert(strcmp(first_info.image_path, cached_info.image_path) == 0);
+        assert(strlen(first_info.evidence.completion_identity) == 64u);
+        assert(strcmp(first_info.evidence.completion_identity, cached_info.evidence.completion_identity) == 0);
         assert(nk_launch_runtime_package_cache_identity(
             validation_root, &game, identity_before));
 
@@ -20082,11 +20195,11 @@ int main(int argc, char **argv) {
                        sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
             /* The player reads the record back for the problem report. */
             static const char *const origins[] = {"install-record", "git", "unknown"};
-            assert(strcmp(runtime_source_info.runtime_source_origin, origins[i]) == 0);
-            assert(strcmp(runtime_source_info.runtime_source_commit,
+            assert(strcmp(runtime_source_info.evidence.runtime_source_origin, origins[i]) == 0);
+            assert(strcmp(runtime_source_info.evidence.runtime_source_commit,
                           i < 2 ? "0123456789abcdef0123456789abcdef01234567" : "") == 0);
-            assert(i < 2 ? runtime_source_info.runtime_source_reason[0] == '\0'
-                         : strstr(runtime_source_info.runtime_source_reason,
+            assert(i < 2 ? runtime_source_info.evidence.runtime_source_reason[0] == '\0'
+                         : strstr(runtime_source_info.evidence.runtime_source_reason,
                                   "no install record") != NULL);
         }
         for (size_t i = 0; i < sizeof(malformed_runtime_source_records) /
@@ -20950,6 +21063,7 @@ int main(int argc, char **argv) {
         assert(strcmp(rep->last_error.subject_disc_id, rep->games[0].disc_id) == 0);
         assert(strcmp(rep->last_error.recovery_action_label, "Back to library") == 0);
         assert(rep->last_error.return_view == VIEW_LIBRARY);
+        test_runtime_package_attribution(rep, user_root, self_path, source_media_json, package_exe);
         /* Recovery after the premature exit. */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, 0, 6000, 6500, memstick1);

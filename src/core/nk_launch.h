@@ -217,6 +217,9 @@ typedef struct {
     /* Live process tracking */
     NkProcessHandle process;
     bool is_running;
+    /* Kept after reaping so a runtime error describes the child that started. */
+    bool has_spawned;
+    NkRuntimePackageEvidence package_evidence;
     int exit_code;
     /* Exact launch-mode evidence recorded while nk_launch_start builds argv. */
     bool argv_has_gui;

@@ -691,6 +691,9 @@ typedef struct {
     char stop_boundary[96];
     int stop_exit_code;
     bool stop_has_exit_code;
+    /* Snapshot for the child this error describes, independent of the library cache. */
+    bool from_runtime_session;
+    NkRuntimePackageEvidence runtime_package;
 } ErrorState;
 
 typedef enum {

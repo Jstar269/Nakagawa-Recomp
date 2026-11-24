@@ -2989,9 +2989,9 @@ static void player_package_status_finish(PlayerApp *app,
         player_app_runtime_package_cache_set_reason(app, current_index, job->reason);
         if (!job->status_unchanged) {
             player_app_runtime_package_cache_set_runtime_source(
-                app, current_index, job->package_info.runtime_source_commit,
-                job->package_info.runtime_source_origin,
-                job->package_info.runtime_source_reason);
+                app, current_index, job->package_info.evidence.runtime_source_commit,
+                job->package_info.evidence.runtime_source_origin,
+                job->package_info.evidence.runtime_source_reason);
         }
         if (job->identity_changed_during_validation) {
             player_package_status_queue_game(app, current_index, true,
@@ -3051,9 +3051,9 @@ static void player_package_status_finish(PlayerApp *app,
                                                             job->reason);
                 if (!job->status_unchanged) {
                     player_app_runtime_package_cache_set_runtime_source(
-                        app, current_index, job->package_info.runtime_source_commit,
-                        job->package_info.runtime_source_origin,
-                        job->package_info.runtime_source_reason);
+                        app, current_index, job->package_info.evidence.runtime_source_commit,
+                        job->package_info.evidence.runtime_source_origin,
+                        job->package_info.evidence.runtime_source_reason);
                 }
             }
             if (queued_build) {
