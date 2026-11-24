@@ -13935,22 +13935,20 @@ static bool d9_slow_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ct
 
 /* These flags outlive the fixture stack because client teardown can detach a lookup. */
 static atomic_bool s_d9_fail_release;
-static atomic_bool s_d9_fail_expired;
+static atomic_bool s_d9_fail_saw_release;
 
 static bool d9_fail_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
     (void)host; (void)out_ipv4; (void)ctx;
     const uint64_t deadline = sr_host_monotonic_ms() + 3000u;
     while (!atomic_load(&s_d9_fail_release)) {
-        if (sr_host_monotonic_ms() >= deadline) {
-            atomic_store(&s_d9_fail_expired, true);
-            break;
-        }
+        if (sr_host_monotonic_ms() >= deadline) return false;
 #ifdef _WIN32
         Sleep(1u);
 #else
         adh_p2_usleep(1000u);
 #endif
     }
+    atomic_store(&s_d9_fail_saw_release, true);
     return false;
 }
 
@@ -14054,7 +14052,7 @@ static void d89_main_fn(CpuState *cpu) {
     /* D8.3 + D9: failing async DNS ends lobby with DISCONNECT and logs nk_relay_client_last_error(). */
     s_adh_events = 0u;
     atomic_store(&s_d9_fail_release, false);
-    atomic_store(&s_d9_fail_expired, false);
+    atomic_store(&s_d9_fail_saw_release, false);
     nk_relay_client_set_resolve_hook_for_test(d9_fail_resolve_hook, NULL);
     const bool request_queued = adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
                                 adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
@@ -14075,7 +14073,7 @@ static void d89_main_fn(CpuState *cpu) {
              "d8.3/d9: failed DNS surfaces DISCONNECT event and clears state (events=%u ev=%d err=0x%08x)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
     expect(s_adh_events == 1u && ADH_AT(0).event == 2 && ADH_AT(0).error == 0x80410b09u, msg);
-    expect(!atomic_load(&s_d9_fail_expired), "d8.3/d9: DNS fixture receives the Create release");
+    expect(atomic_load(&s_d9_fail_saw_release), "d8.3/d9: DNS fixture acknowledges the Create release");
     nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d89: cleanup");
