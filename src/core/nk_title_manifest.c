@@ -5066,6 +5066,7 @@ static bool package_completion_has_path(const JsonNode *artifacts, const char *p
 static bool package_validate_completion(const char *package_root,
                                         const JsonNode *package,
                                         const JsonNode *package_cache,
+                                        const char *parsed_manifest_hash,
                                         const char *exe_relative,
                                         const char *exe_hash,
                                         char out_identity_digest[65],
@@ -5203,8 +5204,18 @@ static bool package_validate_completion(const char *package_root,
             json_free(completion);
             return false;
         }
+        if (strcmp(relative, "package.json") == 0) {
+            /* The metadata used by the launcher must come from the manifest this
+             * completion record verified. */
+            if (strcmp(actual_hash, parsed_manifest_hash) != 0) {
+                snprintf(error, error_size,
+                         "Runtime package manifest does not match its completion record.");
+                json_free(completion);
+                return false;
+            }
+            package_seen = true;
+        }
         package_identity_update_file(&identity_ctx, relative, &artifact_identity);
-        if (strcmp(relative, "package.json") == 0) package_seen = true;
         if (strcmp(relative, "build-report.json") == 0) report_seen = true;
         if (strcmp(relative, exe_relative) == 0) executable_seen = true;
     }
@@ -5921,6 +5932,11 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         package_rebuild_reason(reason, reason_size, parse_error);
         return NK_RUNTIME_PACKAGE_INCOMPATIBLE;
     }
+    char parsed_manifest_hash[65];
+    NkSha256 manifest_hash;
+    nk_sha256_init(&manifest_hash);
+    nk_sha256_update(&manifest_hash, (const uint8_t *)package_text, package_length);
+    package_identity_finish(&manifest_hash, parsed_manifest_hash);
     JsonNode *package = json_parse(package_text, package_length, parse_error, sizeof(parse_error));
     free(package_text);
     if (!package) {
@@ -5968,8 +5984,9 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         }
     }
     if (!package_validate_completion(package_root, package, obj_get(package, "cache"),
-                                     exe_relative, exe_hash, resolved_info.evidence.completion_identity,
-                                     parse_error, sizeof(parse_error))) {
+                                     parsed_manifest_hash, exe_relative, exe_hash,
+                                     resolved_info.evidence.completion_identity, parse_error,
+                                     sizeof(parse_error))) {
         package_rebuild_reason(reason, reason_size, parse_error);
         json_free(package);
         return NK_RUNTIME_PACKAGE_STALE;
