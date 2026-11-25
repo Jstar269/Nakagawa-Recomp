@@ -90,6 +90,7 @@ extern "C" {
 #define NK_MEMSTICK_MIGRATION_NAME ".nakagawa-migration"
 #define NK_MEMSTICK_KEPT_COPIES_NAME "Kept copies"
 #define NK_MEMSTICK_LOCK_NAME ".nakagawa-stick.lock"
+#define NK_MEMSTICK_OWNER_NAME ".nakagawa-stick-owner"
 #define NK_MEMSTICK_CLAIMS_NAME ".nakagawa-claims"
 
 /* The bounds a record is held to, far above any library's: a larger file, or one with more
@@ -159,10 +160,18 @@ typedef enum {
     NK_MEMSTICK_PLAN_DEDUPLICATE = 2
 } NkMemstickPlanDecision;
 
+typedef enum {
+    NK_MEMSTICK_UNIT_TREE = 0,
+    NK_MEMSTICK_UNIT_FILE = 1
+} NkMemstickUnitKind;
+
 typedef struct {
     char slot[NK_MAX_PATH];
+    char parent[NK_MAX_PATH]; /* relative to the old stick, with forward slashes */
     char name[NK_MAX_PATH];
     uint8_t digest[32];
+    NkMemstickUnitKind kind;
+    bool seeded_homebrew;
     NkMemstickPlanDecision decision;
     /* Index of the stored equivalent version. A materialized version refers to itself. */
     size_t copy_of;
@@ -185,7 +194,15 @@ typedef struct {
     NkMemstickPlanSource *sources;
     size_t source_count;
     bool active_stick_present;
+    bool complete_legacy_scope;
+    bool includes_stock_discovery;
 } NkMemstickSavePlan;
+
+/* Verified PSP/GAME ownership from the stock homebrew seed reader. */
+typedef struct {
+    const char *slot;
+    const char *folder;
+} NkMemstickHomebrewOwner;
 
 /* Read-only first-migration plan for whole PSP/SAVEDATA folders. Entries group by
  * ASCII-folded save name. Each group's first row goes to staging. The rest are
@@ -197,6 +214,18 @@ typedef struct {
  * failure out is empty. Free a successful plan before reusing it. */
 bool nk_memstick_plan_savedata(const char *saves_root, const NkMemstickPlanInput *inputs,
                                size_t input_count, NkMemstickSavePlan *out);
+/* Full legacy migration also collects whole PSP/GAME folders and individual
+ * loose files anywhere else. An owned PSP/GAME folder takes priority over an
+ * unclaimed version so it cannot silently start another program. */
+bool nk_memstick_plan_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
+                             size_t input_count, const NkMemstickHomebrewOwner *homebrew,
+                             size_t homebrew_count, NkMemstickSavePlan *out);
+/* Also find stock-form disc and content keys on disk, including a game removed
+ * from the library, plus the legacy unidentified slot. The supplied inputs add
+ * recognized title aliases and their disc ownership. */
+bool nk_memstick_plan_stock_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
+                                   size_t input_count, const NkMemstickHomebrewOwner *homebrew,
+                                   size_t homebrew_count, NkMemstickSavePlan *out);
 void nk_memstick_save_plan_free(NkMemstickSavePlan *plan);
 
 /* Apply the group starting with first_unit. The caller holds the stick lock and
@@ -207,10 +236,11 @@ NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
                                                       const NkMemstickSavePlan *plan,
                                                       size_t first_unit);
 
-/* Freeze an immutable PSP/SAVEDATA plan under .nakagawa-migration/psp-savedata in MOVING,
+/* Freeze an immutable per-stick plan under .nakagawa-migration/psp-savedata in MOVING,
  * before making a staged copy. Repeating begin with the same plan is safe.
  * plan.json carries schema 1, source slots and statuses, and the
- * ordered unit records (slot, name, SHA-256, decision and equivalent row).
+ * ordered unit records (source slot, relative path, kind, SHA-256, ownership
+ * and replay decision).
  * progress.json binds the first unfinished row to the plan's SHA-256.
  * Resume opens that plan from disk, verifies the sources and any checkpointed
  * outputs, and commits progress only after a complete group's verified copy.
@@ -223,6 +253,19 @@ NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root
 NkMemstickCollisionResult nk_memstick_savedata_move_resume(const char *saves_root,
                                                            size_t max_groups,
                                                            bool *complete);
+
+/* Open, finish or recover the full first migration with the stick lock held.
+ * A missing immutable plan needs a complete legacy plan from the caller.
+ * Passing NULL asks to open or resume existing state without making a plan.
+ * On success only the READY shared stick may be handed to a game. */
+typedef enum {
+    NK_MEMSTICK_SHARED_READY,
+    NK_MEMSTICK_SHARED_NEEDS_PLAN,
+    NK_MEMSTICK_SHARED_REFUSED
+} NkMemstickSharedResult;
+NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
+                                                   const NkMemstickSavePlan *initial,
+                                                   char *err, size_t err_size);
 
 typedef enum {
     NK_MEMSTICK_STATE_MOVING = 0,

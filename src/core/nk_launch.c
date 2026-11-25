@@ -14,6 +14,9 @@
 #include "nk_launch.h"
 #include "nk_adhoc_relay.h"
 #include "nk_pbp_homebrew.h"
+#include "nk_memstick_layout.h"
+#include "nk_library.h"
+#include "nk_iso.h"
 #include "nk_shared_helpers.h"
 #include "nk_font_slots.h"
 #include "../rt/prx_loader.h"
@@ -1431,9 +1434,9 @@ NkResult nk_launch_prepare_session(
      * was routed into the same unintended root. Prefer the title catalog's own
      * memory_stick_root when that location is genuinely writable, which keeps
      * the documented per-title developer layout working from a repository
-     * checkout; otherwise use the platform per-user save directory with a
-     * per-disc subdirectory, which is writable by construction and keeps
-     * titles apart. */
+     * checkout. Package launches select the per-user shared stick here.
+     * Start prepares it under the lock after package revalidation. The
+     * developer fallback stays per-disc. */
     session->memstick_root[0] = 0;
     /* An explicit SR_MEMSTICK in the launcher's own environment wins, so a
      * wrapper such as tools/isolated_run.py can point a launched title at a
@@ -1475,7 +1478,16 @@ NkResult nk_launch_prepare_session(
                                             sizeof(session->memstick_root));
         }
     }
-    if (session->memstick_root[0] == 0) {
+    if (session->memstick_root[0] == 0 && session->package_launch) {
+        char saves[NK_MAX_PATH];
+        NkMemstickPaths paths;
+        if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
+            nk_platform_real_path(saves, session->shared_stick_saves,
+                                   sizeof(session->shared_stick_saves)) &&
+            nk_memstick_layout_paths(session->shared_stick_saves, &paths)) {
+            snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", paths.stick);
+        }
+    } else if (session->memstick_root[0] == 0) {
         char saves_root[NK_MAX_PATH];
         if (nk_platform_get_path(NK_PATH_SAVES, saves_root, sizeof(saves_root))) {
             const char *slot = session->disc_id[0] ? session->disc_id
@@ -1549,7 +1561,153 @@ static const char *launch_ace_auto_field(const char *spec) {
     return field;
 }
 
-NkResult nk_launch_start(NkLaunchSession *session) {
+static unsigned char launch_stick_fold(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool launch_stick_slot_same(const char *a, const char *b) {
+    while (*a && launch_stick_fold((unsigned char)*a) == launch_stick_fold((unsigned char)*b)) {
+        ++a;
+        ++b;
+    }
+    return launch_stick_fold((unsigned char)*a) == launch_stick_fold((unsigned char)*b);
+}
+
+static bool launch_stick_slot_portable(const char *slot) {
+    if (!slot || !*slot || nk_memstick_layout_is_reserved_name(slot)) return false;
+    for (; *slot; ++slot) {
+        unsigned char c = launch_stick_fold((unsigned char)*slot);
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_')
+            return false;
+    }
+    return true;
+}
+
+typedef struct {
+    NkMemstickPlanInput inputs[NK_MEMSTICK_LAYOUT_MAX_SOURCES - 1u];
+    NkMemstickHomebrewOwner owners[2u * (NK_MAX_GAMES + 1u)];
+    char owner_names[2u * (NK_MAX_GAMES + 1u)][NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    size_t input_count;
+    size_t owner_count;
+    bool overflow;
+} LaunchStickInventory;
+
+static void launch_stick_add_game(LaunchStickInventory *inventory, const NkMemstickPaths *paths,
+                                   const char *disc_id, const char *title_id, const char *iso) {
+    const char *slots[] = {disc_id, title_id};
+    const char *disc = launch_stick_slot_portable(disc_id) &&
+                       !nk_disc_id_is_non_retail_key(disc_id) ? disc_id : NULL;
+    char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    bool homebrew = iso && *iso && nk_pbp_homebrew_find_view(iso, folder, sizeof(folder)) ==
+                                   NK_PBP_HB_VIEW_FOUND;
+    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+        const char *slot = slots[i];
+        if (!launch_stick_slot_portable(slot)) continue;
+        size_t j = 0u;
+        while (j < inventory->input_count &&
+               !launch_stick_slot_same(inventory->inputs[j].slot, slot)) ++j;
+        if (j == sizeof(inventory->inputs) / sizeof(inventory->inputs[0])) {
+            inventory->overflow = true;
+            return;
+        }
+        if (j == inventory->input_count)
+            inventory->inputs[inventory->input_count++] = (NkMemstickPlanInput){slot, disc};
+        if (!homebrew) continue;
+        char old[NK_MAX_PATH];
+        if (!launch_join_path(paths->saves, slot, old, sizeof(old)) ||
+            nk_pbp_homebrew_stick_owner(iso, folder, old) != NK_PBP_HB_STICK_SEEDED) continue;
+        size_t k = inventory->owner_count++;
+        snprintf(inventory->owner_names[k], sizeof(inventory->owner_names[k]), "%s", folder);
+        inventory->owners[k] = (NkMemstickHomebrewOwner){slot, inventory->owner_names[k]};
+    }
+}
+
+static bool launch_stick_plan(const NkLaunchSession *session, const NkMemstickPaths *paths,
+                              NkMemstickSavePlan *out) {
+    NkLibrary *library = malloc(sizeof(*library));
+    LaunchStickInventory *inventory = calloc(1u, sizeof(*inventory));
+    bool ok = false;
+    if (library && inventory) {
+        nk_library_init(library);
+        if (nk_library_load(library, NULL) == NK_OK) {
+            launch_stick_add_game(inventory, paths, session->disc_id, session->title_id,
+                                    session->iso_path);
+            for (int i = 0; i < library->count; ++i) {
+                const NkGameEntry *game = nk_library_get(library, i);
+                if (game) launch_stick_add_game(inventory, paths, game->disc_id, game->title_id,
+                                                game->iso_path);
+            }
+            for (int i = 0; i < nk_title_catalog_count; ++i) {
+                const NkTitleEntry *title = &nk_title_catalog_entries[i];
+                launch_stick_add_game(inventory, paths, title->primary_disc_id, title->id, NULL);
+            }
+            ok = !inventory->overflow &&
+                 nk_memstick_plan_stock_legacy(paths->saves, inventory->inputs,
+                              inventory->input_count, inventory->owners, inventory->owner_count,
+                              out);
+        }
+    }
+    free(inventory);
+    free(library);
+    return ok;
+}
+
+static void launch_stick_owner(const char *file, const char *title) {
+    /* A separate hint lets contenders name a holder without touching the
+       locked file. A damaged or unavailable hint never changes the lock. */
+    if (!nk_platform_path_missing(file)) (void)nk_remove_utf8(file);
+    if (!nk_platform_path_missing(file)) return;
+    FILE *out = nk_platform_fopen_private(file, "wb");
+    if (!out) return;
+    for (size_t i = 0; title[i] && i < NK_MAX_TITLE_LEN; ++i) {
+        unsigned char c = (unsigned char)title[i];
+        if (c >= 0x20u && c != 0x7fu) (void)fputc(c, out);
+    }
+    (void)fclose(out);
+}
+
+static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    char owner[NK_MAX_PATH];
+    if (!launch_join_path(paths->saves, NK_MEMSTICK_OWNER_NAME, owner, sizeof(owner))) return false;
+    /* Refuse an unreadable or newer record before creating any launch metadata. */
+    NkMemstickLayout existing;
+    NkMemstickLayoutResult read = nk_memstick_layout_read(paths->saves, &existing,
+                                      session->last_error, sizeof(session->last_error));
+    nk_memstick_layout_free(&existing);
+    if (read != NK_MEMSTICK_LAYOUT_ABSENT && read != NK_MEMSTICK_LAYOUT_OK) return false;
+    if (!nk_platform_file_lock_acquire(&session->shared_stick_lock, paths->lock, 0u)) {
+        char title[NK_MAX_TITLE_LEN] = "";
+        FILE *in = nk_platform_open_regular_file(owner);
+        if (in) {
+            size_t n = fread(title, 1u, sizeof(title) - 1u, in);
+            (void)fclose(in);
+            for (size_t i = 0; i < n; ++i) {
+                if ((unsigned char)title[i] < 0x20u || title[i] == 0x7f) title[i] = ' ';
+            }
+        }
+        snprintf(session->last_error, sizeof(session->last_error), "STICK_IN_USE%s%s",
+                 title[0] ? ": " : "", title);
+        return false;
+    }
+    NkMemstickSharedResult ready = nk_memstick_prepare_shared(paths->saves, NULL,
+                                      session->last_error, sizeof(session->last_error));
+    if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) {
+        NkMemstickSavePlan plan = {0};
+        if (launch_stick_plan(session, paths, &plan)) {
+            ready = nk_memstick_prepare_shared(paths->saves, &plan, session->last_error,
+                                                sizeof(session->last_error));
+        } else {
+            snprintf(session->last_error, sizeof(session->last_error),
+                     "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+        }
+        nk_memstick_save_plan_free(&plan);
+    }
+    if (ready != NK_MEMSTICK_SHARED_READY) return false;
+    launch_stick_owner(owner, session->game_title[0] ? session->game_title : session->disc_id);
+    return true;
+}
+
+static NkResult launch_start_child(NkLaunchSession *session) {
     if (!session || session->executable_path[0] == '\0') {
         return NK_ERROR_GENERIC;
     }
@@ -1692,6 +1850,15 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     snprintf(env_volume, sizeof(env_volume), "SR_MASTER_VOLUME=%d",
              session->config.master_volume);
     snprintf(env_fs, sizeof(env_fs), "SR_FSDIR=fs");
+    NkMemstickPaths shared_paths;
+    if (session->shared_stick_saves[0]) {
+        if (!nk_memstick_layout_paths(session->shared_stick_saves, &shared_paths)) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            return NK_ERROR_IO;
+        }
+        if (!strcmp(session->memstick_root, shared_paths.stick) &&
+            !launch_stick_acquire(session, &shared_paths)) return NK_ERROR_IO;
+    }
     snprintf(env_memstick, sizeof(env_memstick), "SR_MEMSTICK=%s", session->memstick_root);
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
@@ -1726,6 +1893,15 @@ NkResult nk_launch_start(NkLaunchSession *session) {
                      "The homebrew program's Memory Stick folder beside %.300s is damaged. "
                      "Add the program's EBOOT.PBP again.", session->iso_path);
             return NK_ERROR_FILE_NOT_FOUND;
+        }
+        if (view == NK_PBP_HB_VIEW_FOUND && session->shared_stick_lock.held) {
+            NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
+                session->iso_path, homebrew_folder, session->memstick_root);
+            if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM || owned == NK_PBP_HB_STICK_UNREADABLE) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "HOMEBREW_FOLDER_TAKEN: PSP/GAME/%s", homebrew_folder);
+                return NK_ERROR_ALREADY_EXISTS;
+            }
         }
         if (view == NK_PBP_HB_VIEW_FOUND &&
             !nk_pbp_homebrew_seed_memstick(session->iso_path, homebrew_folder,
@@ -2127,14 +2303,13 @@ NkResult nk_launch_start(NkLaunchSession *session) {
        here first. The live-child case returned above. */
     nk_platform_close_process(&session->process);
 
-    bool ok = nk_platform_spawn_process(
-        session->executable_path,
-        argv,
-        envp,
-        session->working_directory[0] ? session->working_directory : NULL,
-        boot_event_path && *boot_event_path ? boot_event_path : NULL,
-        &session->process
-    );
+    const char *cwd = session->working_directory[0] ? session->working_directory : NULL;
+    const char *output = boot_event_path && *boot_event_path ? boot_event_path : NULL;
+    bool ok = session->shared_stick_lock.held
+        ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd,
+                                             output, &session->shared_stick_lock, &session->process)
+        : nk_platform_spawn_process(session->executable_path, argv, envp, cwd, output,
+                                    &session->process);
 
     if (!ok) {
         snprintf(session->last_error, sizeof(session->last_error),
@@ -2147,6 +2322,14 @@ NkResult nk_launch_start(NkLaunchSession *session) {
 
     session->is_running = true;
     return NK_OK;
+}
+
+NkResult nk_launch_start(NkLaunchSession *session) {
+    if (!session || !session->executable_path[0]) return NK_ERROR_GENERIC;
+    if (session->is_running && nk_launch_is_running(session)) return NK_ERROR_ALREADY_EXISTS;
+    NkResult result = launch_start_child(session);
+    if (result != NK_OK) nk_platform_file_lock_drop(&session->shared_stick_lock);
+    return result;
 }
 
 bool nk_launch_format_input_profile_env(
@@ -2179,6 +2362,7 @@ bool nk_launch_is_running(NkLaunchSession *session) {
            reported every runtime exit as 0. */
         session->exit_code = nk_platform_wait_process(&session->process, 0);
         session->is_running = false;
+        nk_platform_file_lock_drop(&session->shared_stick_lock);
     }
     return running;
 }
@@ -2214,6 +2398,7 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
 
     session->exit_code = code;
     session->is_running = false;
+    nk_platform_file_lock_drop(&session->shared_stick_lock);
     return code;
 }
 
@@ -2224,6 +2409,7 @@ void nk_launch_stop(NkLaunchSession *session) {
         session->is_running = false;
     }
     nk_platform_close_process(&session->process);
+    nk_platform_file_lock_drop(&session->shared_stick_lock);
 }
 
 static bool launch_run_log_disc_id_ok(const char *disc_id) {

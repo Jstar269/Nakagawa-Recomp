@@ -380,13 +380,24 @@ are done with it.
 | --- | --- | --- |
 | `data/` | the library, built games and their build cache, imported discs and decrypted files (`titles\<DISC_ID>`, `discs\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | **Settings > Build tools and cache** deletes the shared library cache; or delete the folder |
-| `saves/` | each game's Memory Stick folder | **Remove from library** keeps it unless you tick the saves (it backs them up first); otherwise delete the folder by hand |
+| `saves/` | the shared `Memory Stick`, earlier per-game folders and migration copies in `Kept copies` | Copy the whole folder to back it up. The shared stick holds saves from multiple games. |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+
+### Shared Memory Stick
+
+Packaged games use `saves/Memory Stick`. The first start imports the old per-game folders and leaves
+the originals readable by an earlier player. If two old copies differ, the complete alternative goes
+under `saves/Kept copies`. An interrupted import resumes from its saved plan. If a source or completed
+copy changed during the import, starting the game stops with the named reason.
+
+Only one game can use the shared stick at a time. Close the game named in `STICK_IN_USE` before starting
+another. An explicit `SR_MEMSTICK` still selects its own folder. Keep the old folders if you plan to
+return to an earlier player. New saves on the shared stick do not appear in its old folders.
 
 ## Wine and Proton
 

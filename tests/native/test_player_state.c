@@ -32,6 +32,7 @@
 #include "nk_title_manifest.h"
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
+#include "nk_memstick_layout.h"
 #include "nk_zip.h"
 #include "native_test_isolation.h"
 #include "nk_psp_builtin_keys.h"
@@ -15540,7 +15541,209 @@ static void test_achievement_badge_cache(void) {
            "files go PASS\n");
 }
 
+static void memstick_stock_game(const char *root, NkGameEntry *game) {
+    const char sep = nk_platform_path_separator();
+    NkTitleEntrySnapshot title = {0};
+    assert(nk_title_catalog_find_by_id("synthetic-allegrex-v1", &title));
+    memset(game, 0, sizeof(*game));
+    snprintf(game->disc_id, sizeof(game->disc_id), "%s", title.entry.primary_disc_id);
+    nk_title_catalog_snapshot_release(&title);
+    snprintf(game->title_name, sizeof(game->title_name), "Stock Stick Fixture");
+    snprintf(game->title_id, sizeof(game->title_id), "synthetic-allegrex-v1");
+    snprintf(game->selected_executable, sizeof(game->selected_executable), "EBOOT.BIN");
+    snprintf(game->iso_path, sizeof(game->iso_path), "%s%cgame.iso", root, sep);
+}
+
+static int memstick_stock_contender(const char *root) {
+    char saves[NK_MAX_PATH];
+    assert(nk_platform_resolve_path(NK_PATH_SAVES, saves, sizeof(saves)));
+    assert(native_test_path_within(saves, root));
+    NkGameEntry game;
+    memstick_stock_game(root, &game);
+    snprintf(game.title_name, sizeof(game.title_name), "Stock Stick Contender");
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+    NkLaunchSession session;
+    assert(nk_launch_prepare_session(&session, &game, root) == NK_OK);
+    NkResult result = nk_launch_start(&session);
+    if (result == NK_OK) nk_launch_stop(&session);
+    assert(result != NK_OK && strstr(session.last_error, "STICK_IN_USE: Stock Stick Fixture"));
+    assert(!session.shared_stick_lock.held);
+    return 0;
+}
+
+static void test_memstick_stock_entry(void) {
+    native_test_create_root("memstick-stock-entry");
+    native_test_isolate_user_data_roots();
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    char self[NK_MAX_PATH], report[NK_MAX_PATH], data[NK_MAX_PATH];
+    assert(nk_platform_get_executable_path(self, sizeof(self)));
+    snprintf(report, sizeof(report), "%s%creport.txt", root, sep);
+    snprintf(data, sizeof(data), "%s%ctests%cfixtures%cprofile_zero", root, sep, sep, sep);
+    assert(nk_platform_mkdir_p(data));
+    NkGameEntry game;
+    memstick_stock_game(root, &game);
+    write_iso_with_fixture_eboot(game.iso_path);
+    char media[256];
+    snprintf(media, sizeof(media), "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    write_runtime_package_fixture_with_source_media(
+        root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, media);
+
+    char saves[NK_MAX_PATH];
+    assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    char old[NK_MAX_PATH + 32], legacy[NK_MAX_PATH + 64], migrated[NK_MAX_PATH + 32];
+    char record[NK_MAX_PATH + 32], prior[NK_MAX_PATH + 32], seal[NK_MAX_PATH + 64];
+    snprintf(old, sizeof(old), "%s%cTEST01234", saves, sep);
+    assert(nk_platform_mkdir_p(old));
+    snprintf(legacy, sizeof(legacy), "%s%cLOOSE.BIN", old, sep);
+    write_text_file(legacy, "retired game's loose save");
+    snprintf(migrated, sizeof(migrated), "%s%cLOOSE.BIN", paths.stick, sep);
+    assert(nk_platform_mkdir_p(paths.migration));
+    snprintf(record, sizeof(record), "%s%cTEST01234.json", paths.migration, sep);
+    snprintf(prior, sizeof(prior), "%s%cprior-record", saves, sep);
+    snprintf(seal, sizeof(seal), "%s%cpsp-savedata%cpromotion.json", paths.migration, sep, sep);
+    write_text_file(record, "pre-existing source record");
+
+    native_test_set_env("SR_MEMSTICK", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", report);
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+    NkLaunchSession first, second;
+    assert(nk_launch_prepare_session(&first, &game, root) == NK_OK && first.package_launch);
+    assert(nk_platform_path_missing(paths.stick) && nk_platform_path_missing(report));
+    write_text_file(paths.record, "{\"schema_version\":2}\n");
+    assert(nk_launch_start(&first) != NK_OK);
+    assert(strstr(first.last_error, "SAVES_LAYOUT_NEWER"));
+    assert(run_log_contains(paths.record, "\"schema_version\":2"));
+    assert(nk_platform_path_missing(paths.lock) && nk_platform_path_missing(report));
+    assert(nk_remove_utf8(paths.record) == 0);
+    assert(nk_launch_start(&first) != NK_OK);
+    if (!strstr(first.last_error, "MIGRATION_SOURCE_RECORD_IO"))
+        fprintf(stderr, "first stock start refused: %s\n", first.last_error);
+    assert(strstr(first.last_error, "MIGRATION_SOURCE_RECORD_IO"));
+    assert(!first.is_running && !first.shared_stick_lock.held && nk_platform_path_missing(report));
+    assert(run_log_contains(migrated, "retired game's loose save"));
+    assert(run_log_contains(record, "pre-existing source record"));
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING);
+    nk_memstick_layout_free(&layout);
+    assert(nk_rename_noreplace_utf8(record, prior) == 0);
+
+    write_text_file(legacy, "older player advanced while moving");
+    assert(nk_launch_prepare_session(&first, &game, root) == NK_OK);
+    assert(nk_launch_start(&first) != NK_OK);
+    assert(strstr(first.last_error, "MIGRATION_SOURCE_CHANGING"));
+    assert(nk_platform_path_missing(report) && !first.shared_stick_lock.held);
+    assert(run_log_contains(legacy, "older player advanced while moving"));
+    assert(run_log_contains(migrated, "retired game's loose save"));
+    write_text_file(legacy, "retired game's loose save");
+
+    /* Installed data still matches but a foreign seal must never enable PLAY. */
+    char *valid_seal = read_text_file(seal);
+    assert(valid_seal);
+    write_text_file(seal, "{\"schema_version\":1,\"plan_sha256\":\""
+         "0000000000000000000000000000000000000000000000000000000000000000"
+         "\",\"next_unit\":1}\n");
+    assert(nk_launch_prepare_session(&first, &game, root) == NK_OK);
+    assert(nk_launch_start(&first) != NK_OK);
+    assert(strstr(first.last_error, "MIGRATION_DESTINATION_CONFLICT"));
+    assert(nk_platform_path_missing(report) && !first.shared_stick_lock.held);
+    assert(run_log_contains(migrated, "retired game's loose save"));
+    write_text_file(seal, valid_seal);
+    free(valid_seal);
+
+    assert(nk_launch_prepare_session(&first, &game, root) == NK_OK);
+    assert(nk_launch_start(&first) == NK_OK && first.shared_stick_lock.held);
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_READY);
+    nk_memstick_layout_free(&layout);
+    assert(nk_launch_prepare_session(&second, &game, root) == NK_OK);
+    assert(nk_launch_start(&second) != NK_OK);
+    assert(strstr(second.last_error, "STICK_IN_USE: Stock Stick Fixture"));
+    assert(!second.is_running && !second.shared_stick_lock.held);
+    assert(nk_launch_is_running(&first));
+    const char *contender_args[] = {self, "--memstick-stock-contender", root, NULL};
+    char contender_log[NK_MAX_PATH];
+    snprintf(contender_log, sizeof(contender_log), "%s%ccontender.log", root, sep);
+    NkProcessHandle contender;
+    assert(nk_platform_spawn_process(self, contender_args, NULL, NULL, contender_log, &contender));
+    int contender_exit = nk_platform_wait_process(&contender, 10000);
+    nk_platform_close_process(&contender);
+    if (contender_exit) {
+        char *detail = read_text_file(contender_log);
+        fprintf(stderr, "contender exit %d\n%s", contender_exit, detail ? detail : "");
+        free(detail);
+    }
+    assert(contender_exit == 0);
+
+    char forced[NK_MAX_PATH];
+    snprintf(forced, sizeof(forced), "%s%cseparate-stick", root, sep);
+    assert(nk_platform_mkdir_p(forced));
+    native_test_set_env("SR_MEMSTICK", forced);
+    NkLaunchSession redirected;
+    assert(nk_launch_prepare_session(&redirected, &game, root) == NK_OK);
+    assert(!redirected.shared_stick_saves[0] && redirected.memstick_root[0]);
+    assert(nk_launch_start(&redirected) == NK_OK && !redirected.shared_stick_lock.held);
+    nk_launch_stop(&redirected);
+    native_test_set_env("SR_MEMSTICK", "");
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* The ordinary exec'd runtime still owns a reference even if its launcher
+       loses its reference before the game exits. */
+    nk_platform_file_lock_drop(&first.shared_stick_lock);
+    assert(nk_launch_start(&second) != NK_OK);
+    assert(strstr(second.last_error, "STICK_IN_USE: Stock Stick Fixture"));
+#endif
+    nk_launch_stop(&first);
+    assert(!first.shared_stick_lock.held);
+
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+    assert(nk_launch_start(&second) == NK_OK);
+    assert(nk_launch_wait(&second, 10000) == 0 && !second.shared_stick_lock.held);
+    nk_launch_stop(&second);
+    RepeatLaunchReport observed = read_repeat_launch_report(report);
+    assert(observed.valid && strcmp(observed.memstick, paths.stick) == 0);
+    /* A completed move leaves two separate stores. Simulate each player
+       writing its own version and require an ordinary relaunch to keep both. */
+    write_text_file(legacy, "old player continued");
+    write_text_file(migrated, "shared player continued");
+    char old_before[65], shared_before[65], old_after[65], shared_after[65];
+    fixture_sha_file(legacy, old_before);
+    fixture_sha_file(migrated, shared_before);
+    assert(strcmp(old_before, shared_before) != 0);
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_runtime_root(app, root);
+    assert(player_app_launch_game(app, 0));
+    assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+    assert(!app->launch_session.shared_stick_lock.held);
+    nk_launch_stop(&app->launch_session);
+    observed = read_repeat_launch_report(report);
+    assert(observed.valid && observed.marker_present && strcmp(observed.memstick, paths.stick) == 0);
+    free(app);
+    fixture_sha_file(legacy, old_after);
+    fixture_sha_file(migrated, shared_after);
+    assert(!strcmp(old_before, old_after) && !strcmp(shared_before, shared_after));
+    assert(run_log_contains(prior, "pre-existing source record"));
+    native_test_assert_real_config_untouched();
+    puts("[PLAYER_STATE_TEST] STOCK SHARED STICK ENTRY PASSED");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--memstick-stock-contender") == 0) {
+        return memstick_stock_contender(argv[2]);
+    }
+    if (argc == 2 && strcmp(argv[1], "--memstick-stock-entry") == 0) {
+        test_memstick_stock_entry();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
         return repeat_launch_child_mode();
     }
@@ -20692,15 +20895,12 @@ int main(int argc, char **argv) {
 
         char memstick1[NK_MAX_PATH];
         memstick1[0] = '\0';
-        char slot_sentinel[NK_MAX_PATH + 64];
+        char slot_sentinel[NK_MAX_PATH + 96];
         slot_sentinel[0] = '\0';
 
-        /* The per-disc save slot is created here, inside this run's temporary
-           root, as the pre-existing state the repeat contract starts from. A
-           sentinel file in it must still exist after the second launch. Launch
-           1 must observe an empty save root, so this fixture's own marker is
-           cleared first. Resolving the session here is the same preparation
-           the launch path performs. */
+        /* Preserve a sentinel through repeated package launches. If this
+           isolated profile has yet to migrate, the sentinel starts in its
+           legacy slot. Earlier fixtures may have already made it READY. */
         {
             NkLaunchSession probe;
             NkResult probe_result = nk_launch_prepare_session(
@@ -20713,9 +20913,22 @@ int main(int argc, char **argv) {
             assert(probe.memstick_root[0] != '\0');
             snprintf(memstick1, sizeof(memstick1), "%s", probe.memstick_root);
             nk_launch_stop(&probe);
-            assert(nk_platform_mkdir_p(memstick1));
+            char sentinel_store[NK_MAX_PATH + 64];
+            NkMemstickLayout stick_layout;
+            NkMemstickLayoutResult stick_state = nk_memstick_layout_read(
+                probe.shared_stick_saves, &stick_layout, NULL, 0u);
+            if (stick_state == NK_MEMSTICK_LAYOUT_OK) {
+                assert(stick_layout.state == NK_MEMSTICK_STATE_READY);
+                snprintf(sentinel_store, sizeof(sentinel_store), "%s", memstick1);
+            } else {
+                assert(stick_state == NK_MEMSTICK_LAYOUT_ABSENT);
+                snprintf(sentinel_store, sizeof(sentinel_store), "%s%c%s",
+                         probe.shared_stick_saves, sep, disc_id);
+                assert(nk_platform_mkdir_p(sentinel_store));
+            }
+            nk_memstick_layout_free(&stick_layout);
             snprintf(slot_sentinel, sizeof(slot_sentinel), "%s%cpre_existing_slot.txt",
-                     memstick1, sep);
+                     sentinel_store, sep);
             write_text_file(slot_sentinel, "pre-existing per-disc savedata\n");
             char stale_marker[1200];
             snprintf(stale_marker, sizeof(stale_marker), "%s%cf511_repeat.marker",
@@ -21285,6 +21498,7 @@ int main(int argc, char **argv) {
             assert(false);
         }
         snprintf(memstick2, sizeof(memstick2), "%s", rep->launch_session.memstick_root);
+        assert(strcmp(memstick1, memstick2) == 0);
         rep->launch_time_ms = 43000;
         assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
         assert(player_app_monitor_game_session(rep, 44000));
@@ -21802,13 +22016,7 @@ int main(int argc, char **argv) {
         snprintf(marker_path, sizeof(marker_path), "%s%cf511_repeat.marker",
                  memstick1, sep);
         remove(marker_path);
-        /* Only removed when this test created it and it is now empty; a
-           pre-existing per-disc save slot is left alone. */
-        test_rmdir(memstick1);
-        snprintf(marker_path, sizeof(marker_path), "%s%cf511_repeat.marker",
-                 memstick2, sep);
-        remove(marker_path);
-        test_rmdir(memstick2);
+        /* The isolated profile's shared stick and legacy saves stay in place. */
         remove(run_log2);
         {
             /* The second title's package, as the fixture wrote it. */

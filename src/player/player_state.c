@@ -7053,6 +7053,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     /* From here the prepared session is the app's, started or not, as it was
        when the launch prepared app->launch_session in place. */
     app->launch_session = work->session;
+    memset(&work->session.shared_stick_lock, 0, sizeof(work->session.shared_stick_lock));
     if (work->failed_step == PLAYER_LAUNCH_STEP_PREPARE) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
         const char *err_code = "RUNTIME_NOT_FOUND";
@@ -7079,6 +7080,25 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
+        const char *reason = app->launch_session.last_error;
+        const char *stick_code = NULL, *stick_title = NULL;
+        if (!strncmp(reason, "STICK_IN_USE", sizeof("STICK_IN_USE") - 1u)) {
+            stick_code = "STICK_IN_USE";
+            stick_title = "Memory Stick in use";
+        } else if (!strncmp(reason, "HOMEBREW_FOLDER_TAKEN", sizeof("HOMEBREW_FOLDER_TAKEN") - 1u)) {
+            stick_code = "HOMEBREW_FOLDER_TAKEN";
+            stick_title = "Homebrew folder already in use";
+        } else if (!strncmp(reason, "SAVES_NOT_MOVED", sizeof("SAVES_NOT_MOVED") - 1u) ||
+                   !strncmp(reason, "SAVES_LAYOUT_", sizeof("SAVES_LAYOUT_") - 1u) ||
+                   !strncmp(reason, "MIGRATION_", sizeof("MIGRATION_") - 1u)) {
+            stick_code = "SAVES_NOT_MOVED";
+            stick_title = "Saves could not be moved";
+        }
+        if (stick_code) {
+            player_app_set_error(app, stick_code, stick_title, reason,
+                                 "Back to library", VIEW_LIBRARY);
+            return false;
+        }
         /* Windows Security or a policy refused the game's program: say so, and
            name what Windows reported, instead of a generic launch failure. */
         NkSpawnBlockReport block;

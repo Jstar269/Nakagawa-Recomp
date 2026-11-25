@@ -31,6 +31,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -140,6 +141,16 @@ bool nk_platform_path_missing(const char *path) {
     if (!path || !*path) return false;
     if (lstat(path, &st) == 0) return false;
     return errno == ENOENT || errno == ENOTDIR;
+}
+
+bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
+    struct statvfs volume;
+    if (!path || !available || statvfs(path, &volume) != 0) return false;
+    uint64_t block = volume.f_frsize ? volume.f_frsize : volume.f_bsize;
+    if (!block) return false;
+    uint64_t count = (uint64_t)volume.f_bavail;
+    *available = count > UINT64_MAX / block ? UINT64_MAX : count * block;
+    return true;
 }
 
 static bool tree_size_posix(const char *path, uint64_t *bytes) {
@@ -623,6 +634,13 @@ void nk_platform_single_instance_release(NkSingleInstance *instance) {
 void nk_platform_file_lock_release(NkFileLock *lock) {
     if (!lock || !lock->held) return;
     flock(lock->fd, LOCK_UN);
+    close(lock->fd);
+    lock->fd = -1;
+    lock->held = false;
+}
+
+void nk_platform_file_lock_drop(NkFileLock *lock) {
+    if (!lock || !lock->held) return;
     close(lock->fd);
     lock->fd = -1;
     lock->held = false;
@@ -1140,6 +1158,7 @@ static bool posix_child_spawn(
     const char *working_directory,
     const char *output_log_path,
     NkProcessPriority priority,
+    int inherited_lock_fd,
     NkProcessHandle *out_process
 ) {
     if (!executable_path || !out_process) return false;
@@ -1172,6 +1191,8 @@ static bool posix_child_spawn(
 
     if (pid == 0) {
         close(status_pipe[0]);
+        if (inherited_lock_fd >= 0 && fcntl(inherited_lock_fd, F_DUPFD, 3) < 0)
+            posix_child_fail(status_pipe[1]);
         /* Child process: establish own process group to allow tree-wide signals */
         (void)setpgid(0, 0);
 
@@ -1489,7 +1510,16 @@ bool nk_platform_spawn_process(const char *executable_path, const char * const *
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+}
+
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const char *output_log_path,
+                                       const NkFileLock *lock, NkProcessHandle *out_process) {
+    if (!lock || !lock->held) return false;
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
 }
 
 bool nk_platform_spawn_process_at_priority(const char *executable_path, const char * const *argv,
@@ -1499,7 +1529,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, out_process);
+                             priority, -1, out_process);
 }
 
 /* Every desktop program is an ordinary child, a tool included (nk_platform.h). */
@@ -1507,7 +1537,7 @@ bool nk_platform_spawn_tool(const char *executable_path, const char * const *arg
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
@@ -1515,7 +1545,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, out_process);
+                             priority, -1, out_process);
 }
 
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
@@ -1616,7 +1646,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
     if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                           priority, out_process)) {
+                           priority, -1, out_process)) {
         return false;
     }
     out_process->tool_child = true;
@@ -1627,6 +1657,15 @@ static JavaVM *s_android_vm;
 static jclass s_android_launcher_class;
 static jmethodID s_android_start_title;
 static unsigned s_android_launch_serial;
+
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const char *output_log_path,
+                                       const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
+                                     output_log_path, out_process);
+}
 
 /* The player's libmain.so is loaded by System.loadLibrary from app code, so FindClass here sees
    the app's classes; a native thread later would not. A library loaded in a process without the

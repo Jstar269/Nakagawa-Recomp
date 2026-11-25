@@ -175,13 +175,14 @@ typedef struct {
        through SR_USER_DATA_ROOT. Filled by nk_launch_prepare_session, whatever package root
        was named. Empty only when the platform cannot resolve a per-user directory. */
     char user_data_root[NK_MAX_PATH];
-    /* Memory Stick root handed to the runtime as SR_MEMSTICK. Resolved by
-       nk_launch_prepare_session to a directory that is known to be writable;
-       a caller with a user-configured save location may overwrite it with an
-       absolute path before nk_launch_start. Never empty after a successful
-       prepare: the runtime must not be told to write saves somewhere it
-       cannot. */
+    /* Memory Stick root handed to the runtime as SR_MEMSTICK. Prepare
+       selects the path. Start makes the shared package default ready
+       before spawning. A caller can supply an absolute override. */
     char memstick_root[NK_MAX_PATH];
+    /* Nonempty for a normal package using the shared default. An explicit
+       override remains independent. The lock follows a live child. */
+    char shared_stick_saves[NK_MAX_PATH];
+    NkFileLock shared_stick_lock;
     char title_id[64];
     char disc_id[NK_MAX_DISC_ID_LEN];
     /* PARAM.SFO TITLE of the selected disc; handed to the runtime as SR_GAME_TITLE for the caption

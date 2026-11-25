@@ -79,6 +79,17 @@ CORE_SOURCES = [
     "src/core/generated/nk_title_catalog.c",
 ]
 
+PLAYER_TEST_SOURCES = (
+    "src/player/player_state.c",
+    "src/player/discord_presence.c",
+    "src/player/cover_art.c",
+    "src/player/input_settings.c",
+    "src/player/iso_reader.c",
+    "src/player/package_builder.c",
+    "src/player/setup_staging.c",
+    "src/rt/texrepl.c",
+)
+
 
 def _compile_object(
     owner: type[NativeHostBackendTests],
@@ -106,6 +117,7 @@ def _build_and_run(
     exe_stem: str,
     extra_sources: tuple[str, ...] = (),
     extra_runs: tuple[tuple[str, ...], ...] = (),
+    run_args: tuple[str, ...] = (),
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -162,7 +174,7 @@ def _build_and_run(
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
     })
-    run = subprocess.run([str(out)], cwd=ROOT, env=env, capture_output=True, text=True,
+    run = subprocess.run([str(out), *run_args], cwd=ROOT, env=env, capture_output=True, text=True,
                          timeout=300)
     test_case.assertEqual(
         run.returncode, 0,
@@ -284,22 +296,21 @@ class NativeHostBackendTests(unittest.TestCase):
             scratch_dir.TemporaryDirectory(prefix="nk_backend_runtime_"))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
-            extra_sources=(
-                "src/player/player_state.c",
-                "src/player/discord_presence.c",
-                "src/player/cover_art.c",
-                "src/player/input_settings.c",
-                "src/player/iso_reader.c",
-                "src/player/package_builder.c",
-                "src/player/setup_staging.c",
-                "src/rt/texrepl.c",
-            ),
+            extra_sources=PLAYER_TEST_SOURCES,
             extra_runs=(
                 ("--validate-package", runtime_root, "ULUS99998", "SYNTH00001", "1",
                  "EBOOT.BIN"),
             ),
         )
         self.assertIn("ALL PLAYER STATE TESTS PASSED", stdout)
+
+    def test_stock_shared_stick_entry(self) -> None:
+        """Actual stock package launch after a confined migration interruption."""
+        stdout = _build_and_run(
+            self, "tests/native/test_player_state.c", "test_stock_stick",
+            extra_sources=PLAYER_TEST_SOURCES, run_args=("--memstick-stock-entry",),
+        )
+        self.assertIn("STOCK SHARED STICK ENTRY PASSED", stdout)
 
     def test_package_builder(self) -> None:
         """Package builder progress line parser and state machine."""

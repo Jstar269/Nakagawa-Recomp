@@ -139,6 +139,7 @@ bool nk_platform_remove_tree(const char *path, const char *skip_child);
  * it is not empty, missing, not a directory or cannot be removed. */
 bool nk_platform_remove_empty_dir(const char *path);
 int64_t nk_platform_get_file_size(const char *path);
+bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
 bool nk_platform_mkdir_p(const char *dir_path);
 /* Create a directory tree and private files for user-owned source material.
  * POSIX uses owner-only permissions and refuses a final symlink; Win32 uses
@@ -476,6 +477,8 @@ void nk_platform_single_instance_release(NkSingleInstance *instance);
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);
+/* Close this reference without unlocking an inherited POSIX child reference. */
+void nk_platform_file_lock_drop(NkFileLock *lock);
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);
@@ -693,6 +696,15 @@ bool nk_platform_spawn_process(
     const char *output_log_path,
     NkProcessHandle *out_process
 );
+
+/* Start a game while holding its stick lock. POSIX desktop keeps a duplicate
+ * open in the child across exec, so a stopped launcher cannot release the
+ * stick while its runtime is still alive. Win32 stops the child in the
+ * launcher's job on exit. The caller keeps its own lock until child exit. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const char *output_log_path,
+                                       const NkFileLock *lock, NkProcessHandle *out_process);
 
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a
  * low-priority package build keeps every compiler it starts low too. */

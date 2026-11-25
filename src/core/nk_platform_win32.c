@@ -135,6 +135,15 @@ bool nk_platform_path_missing(const char *path) {
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
+bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
+    WCHAR wide[32768];
+    ULARGE_INTEGER free_bytes;
+    if (!path || !available || !utf8_to_wide(path, wide, sizeof(wide) / sizeof(wide[0])) ||
+        !GetDiskFreeSpaceExW(wide, &free_bytes, NULL, NULL)) return false;
+    *available = (uint64_t)free_bytes.QuadPart;
+    return true;
+}
+
 #define TREE_PATH_CAP 32768u
 
 /* A tree walk keeps one path buffer: each level appends "\name", works on it
@@ -1029,6 +1038,10 @@ void nk_platform_file_lock_release(NkFileLock *lock) {
     lock->held = false;
 }
 
+void nk_platform_file_lock_drop(NkFileLock *lock) {
+    nk_platform_file_lock_release(lock);
+}
+
 /* FNV-1a over the name as Windows compares paths: ASCII case folded, '/' read as '\\', and
    trailing separators dropped. */
 static unsigned long long single_instance_hash(const char *name) {
@@ -1546,6 +1559,15 @@ bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPrior
     *out = priority_class == BELOW_NORMAL_PRIORITY_CLASS || priority_class == IDLE_PRIORITY_CLASS
         ? NK_PROCESS_PRIORITY_LOW : NK_PROCESS_PRIORITY_NORMAL;
     return true;
+}
+
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const char *output_log_path,
+                                       const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
+                                     output_log_path, out_process);
 }
 
 bool nk_platform_spawn_process_at_priority(
