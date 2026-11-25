@@ -2008,9 +2008,9 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
 }
 
 #if !defined(__ANDROID__)
-static void write_attribution_package(const PlayerApp *app, const char *root,
-                                      const char *self, const char *media,
-                                      const char *source_record) {
+static NkRuntimePackageEvidence write_attribution_package(
+    const PlayerApp *app, const char *root, const char *self, const char *media,
+    const char *source_record) {
     char runtime[256], report[256];
     if (source_record) {
         int runtime_length = snprintf(runtime, sizeof(runtime), ",\"source_commit\":%s",
@@ -2028,8 +2028,11 @@ static void write_attribution_package(const PlayerApp *app, const char *root,
     g_fixture_runtime_extra = "";
     g_fixture_report_extra = "";
     char reason[512];
-    assert(nk_launch_validate_runtime_package(root, &app->games[0], NULL, reason,
+    NkRuntimePackageInfo info;
+    assert(nk_launch_validate_runtime_package(root, &app->games[0], &info, reason,
                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    assert(strlen(info.evidence.completion_identity) == 64u);
+    return info.evidence;
 }
 
 static void settle_attribution_exit(PlayerApp *app) {
@@ -2044,7 +2047,7 @@ static void settle_attribution_exit(PlayerApp *app) {
 }
 
 static void assert_attribution_report(const PlayerApp *app, const char *expected_source,
-                                      const char *runtime_root) {
+                                      const char *completion_identity, const char *runtime_root) {
     char report[PLAYER_ERROR_DETAILS_MAX + 4096];
     assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
     const char *runtime_source = strstr(report, "Runtime source: ");
@@ -2055,8 +2058,13 @@ static void assert_attribution_report(const PlayerApp *app, const char *expected
     } else {
         assert(runtime_source == NULL);
     }
-    assert(strstr(report, "Package: ready, validated identity ") != NULL);
-    assert(strstr(report, "Package: ready, identity ") == NULL);
+    char expected_package[64];
+    int length = snprintf(expected_package, sizeof(expected_package),
+                          "Package: ready, validated identity %.12s\n", completion_identity);
+    assert(length > 0 && (size_t)length < sizeof(expected_package));
+    const char *package = strstr(report, "Package: ");
+    assert(package && strncmp(package, expected_package, (size_t)length) == 0);
+    assert(strstr(package + length, "Package: ") == NULL);
     assert(strstr(report, runtime_root) == NULL);
 }
 
@@ -2075,33 +2083,42 @@ static void test_runtime_package_attribution(PlayerApp *app, const char *root, c
         "{\"commit\":null,\"origin\":\"unknown\","
         "\"reason\":\"the synthetic package has no install record\"}";
 
-    write_attribution_package(app, root, self, media, current_source);
+    NkRuntimePackageEvidence current =
+        write_attribution_package(app, root, self, media, current_source);
     settle_attribution_exit(app);
-    assert_attribution_report(app, current_line, root);
+    assert_attribution_report(app, current_line, current.completion_identity, root);
 
     /* Refresh the library from a different valid package while B's error is visible. */
-    write_attribution_package(app, root, self, media, prior_source);
+    NkRuntimePackageEvidence prior =
+        write_attribution_package(app, root, self, media, prior_source);
     char prior_identity[65];
     assert(nk_launch_runtime_package_cache_identity(root, &app->games[0], prior_identity));
+    assert(strncmp(current.completion_identity, prior.completion_identity, 12u) != 0);
+    assert(strncmp(current.completion_identity, prior_identity, 12u) != 0);
     player_app_runtime_package_cache_store(app, 0, &app->games[0], true, prior_identity,
                                           NK_RUNTIME_PACKAGE_OK, true, 1);
     player_app_runtime_package_cache_set_runtime_source(app, 0, prior_commit, "git", "");
-    assert_attribution_report(app, current_line, root);
+    assert_attribution_report(app, current_line, current.completion_identity, root);
 
     /* Now launch B with the older library cache. */
-    write_attribution_package(app, root, self, media, current_source);
+    current = write_attribution_package(app, root, self, media, current_source);
+    assert(strncmp(current.completion_identity, prior.completion_identity, 12u) != 0);
+    assert(strncmp(current.completion_identity, prior_identity, 12u) != 0);
     settle_attribution_exit(app);
-    assert_attribution_report(app, current_line, root);
+    assert_attribution_report(app, current_line, current.completion_identity, root);
 
     /* Missing and explicitly unknown source records have distinct report behavior. */
-    write_attribution_package(app, root, self, media, NULL);
+    NkRuntimePackageEvidence legacy =
+        write_attribution_package(app, root, self, media, NULL);
     settle_attribution_exit(app);
-    assert_attribution_report(app, NULL, root);
+    assert_attribution_report(app, NULL, legacy.completion_identity, root);
 
-    write_attribution_package(app, root, self, media, unknown_source);
+    NkRuntimePackageEvidence unknown =
+        write_attribution_package(app, root, self, media, unknown_source);
     settle_attribution_exit(app);
     assert_attribution_report(app,
-        "Runtime source: unknown (the synthetic package has no install record)\n", root);
+        "Runtime source: unknown (the synthetic package has no install record)\n",
+        unknown.completion_identity, root);
 
     /* Package refusal before spawn clears the prior error's evidence. */
     assert(remove(package_exe) == 0);
