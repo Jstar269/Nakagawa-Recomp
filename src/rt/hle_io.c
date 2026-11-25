@@ -341,6 +341,19 @@ static uint32_t h_IoOpen(CpuState *s) {
     return h_io_open_path(path, A1, -1);
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* A bounded regular-file write and a refused seek, scoped to one test descriptor. */
+static uint32_t s_test_write_fd = UINT32_MAX;
+static uint32_t s_test_write_limit;
+static int s_test_write_refuse_seek;
+
+void sr_hle_test_io_write_fault(uint32_t fd, uint32_t limit, int refuse_seek) {
+    s_test_write_fd = fd;
+    s_test_write_limit = limit;
+    s_test_write_refuse_seek = refuse_seek;
+}
+#endif
+
 uint32_t h_IoWrite(CpuState *s) {
     /* a0=fd, a1=src, a2=count. Returns bytes written. */
     uint32_t fd = hle_io_guest_fd(A0), src = A1, count = A2;
@@ -381,7 +394,8 @@ uint32_t h_IoWrite(CpuState *s) {
      * stream is opened to append), so the descriptor's position and size follow it there:
      * after the write the position is the new end and the bytes read back through the
      * descriptor. PPSSPP's sceIoWrite seeks an append descriptor to its end before each write
-     * in the same way (PPSSPP-derived, not PSP-measured). A refused write moves nothing. */
+     * in the same way (PPSSPP-derived, not PSP-measured). Keep that offset local until the host
+     * accepts bytes, so a failed seek or zero-progress write leaves the guest cursor alone. */
     uint32_t write_at = f->off;
     if (f->append && !sr_stream_size_u32(f->host, &write_at)) return 0x80010005u;
     if (count > UINT32_MAX - write_at) {
@@ -398,26 +412,31 @@ uint32_t h_IoWrite(CpuState *s) {
      * a byte past the arena reads back as zero, so the loop below would store zeros in the
      * file and report the full count. Any view will do, because the loop reads byte by byte. */
     if (count != 0u && !sr_inrange_n(src, count)) return 0x80010016u;
-    if (f->append) f->off = f->size = write_at;
+    if (count == 0u) return 0u;
     if (f->truncated_bytes && !io_restore_truncated_gap(f)) return 0x80010005u;
-    if (io_host_seek(f->host, f->off) != 0) return 0x80010005u;  /* host I/O error */
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (fd == s_test_write_fd && s_test_write_refuse_seek) return 0x80010005u;
+#endif
+    if (io_host_seek(f->host, write_at) != 0) return 0x80010005u;  /* host I/O error */
     clearerr(f->host);   /* an earlier read's error is not this write's */
     uint8_t tmp[4096]; uint32_t done = 0;
     while (done < count) {
         uint32_t n = count - done; if (n > sizeof(tmp)) n = sizeof(tmp);
         for (uint32_t k = 0; k < n; k++) tmp[k] = (uint8_t)MEM_R8(src + done + k);
-        uint32_t wrote = (uint32_t)fwrite(tmp, 1, n, f->host);
+        uint32_t request = n;
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (fd == s_test_write_fd && request > s_test_write_limit) request = s_test_write_limit;
+#endif
+        uint32_t wrote = (uint32_t)fwrite(tmp, 1, request, f->host);
         done += wrote;
-        if (wrote < n) break;
+        if (wrote < n || ferror(f->host)) break;
     }
-    /* The host stream buffers what fwrite takes, so a full or failing host volume refuses the
-     * bytes only at the flush (or in fwrite itself). Such a write answers the host I/O error
-     * and leaves the position and size as they were, rather than the count it never stored. */
-    if (fflush(f->host) != 0 || ferror(f->host)) {
-        clearerr(f->host);
-        return 0x80010005u;
-    }
-    f->off += done; if (f->off > f->size) f->size = f->off;
+    clearerr(f->host);
+    if (done == 0u) return 0x80010005u;
+    /* Writable streams are unbuffered. Count even a prefix accepted before a host
+     * error, so a retry can send only the remainder, including on append. */
+    f->off = write_at + done;
+    if (f->append || f->off > f->size) f->size = f->off;
     return done;
 }
 static uint32_t io_read_payload(CpuState *s) {

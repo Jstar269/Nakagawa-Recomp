@@ -2134,8 +2134,16 @@ int io_restore_truncated_gap(Fd *f) {
     if (!sr_stream_size_u32(f->host, &end)) return 0;
     const uint32_t stop = f->off < f->truncated_size ? f->off : f->truncated_size;
     if (end >= stop) return 1;
-    return io_host_seek(f->host, end) == 0 &&
-           fwrite(f->truncated_bytes + end, 1, stop - end, f->host) == stop - end;
+    if (io_host_seek(f->host, end) != 0) return 0;
+    clearerr(f->host);
+    const uint32_t restored = (uint32_t)fwrite(f->truncated_bytes + end, 1, stop - end, f->host);
+    /* The gap itself can have made partial host progress before the guest payload. */
+    f->size = end + restored;
+    if (restored != stop - end) {
+        clearerr(f->host);
+        return 0;
+    }
+    return 1;
 }
 
 /* Host-serve a guest file from the extracted-XB data root (SR_DATAROOT).
@@ -2476,6 +2484,15 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             if (in_iso) goto from_iso;
             fprintf(stderr, "sceIoOpen: not found: %s\n", path);
             return 0x80010002;
+        }
+        /* A guest write returns the accepted byte count. Buffered fwrite can report a
+         * full count even when its later flush stores only a prefix of those bytes.
+         * Configure writable files before their first operation so a short write can
+         * expose progress directly. Read-only assets keep the existing buffering. */
+        if ((writing || creating) && setvbuf(fp, NULL, _IONBF, 0u) != 0) {
+            fprintf(stderr, "sceIoOpen: cannot configure counted host writes: %s\n", path);
+            fclose(fp);
+            return 0x80010005u;
         }
         uint32_t host_size = 0;
         if (!sr_stream_size_u32(fp, &host_size)) {
