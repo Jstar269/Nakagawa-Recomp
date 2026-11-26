@@ -4585,6 +4585,370 @@ static void test_developer_executable_path_fit(const char *base, const char *iso
     assert(nk_platform_remove_tree(container, NULL));
 }
 
+typedef struct {
+    const char *path;
+    bool expected;
+    const char *label;
+} PathPredicateCase;
+
+static void test_platform_path_is_absolute_table(void) {
+    printf("[LAUNCH_TEST] Path predicate table: nk_platform_path_is_absolute\n");
+    fflush(stdout);
+#if defined(_WIN32) || defined(_WIN64)
+    /* Pins the syntactic Win32 contract of nk_platform_path_is_absolute (drive letter +
+     * ':' + separator, or two leading separators, including UNC, \\.\ and \\?\ prefixes).
+     * Device refusal is handled separately by nk_platform_path_is_device so callers such
+     * as sr_texdump_folder_problem can distinguish relative paths from device paths. */
+    static const PathPredicateCase cases[] = {
+        /* 1-2: null and empty */
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        /* 3-7: drive-absolute */
+        { "C:\\", true, "drive root backslash" },
+        { "C:\\x", true, "drive-absolute backslash" },
+        { "c:\\dir\\file", true, "lowercase drive-absolute" },
+        { "C:/x", true, "drive-absolute forward slash" },
+        { "Z:/dir/sub", true, "Z drive-absolute forward slash" },
+        /* 8-13: non-letter drive and drive-relative */
+        { "1:\\x", false, "digit drive" },
+        { ":\\x", false, "missing drive letter" },
+        { "C:", false, "bare drive-relative" },
+        { "C:x", false, "drive-relative" },
+        { "c:dir\\file", false, "lowercase drive-relative" },
+        { "C:dir/file", false, "forward-slash drive-relative" },
+        /* 14-20: rooted (current-drive-relative) and relative */
+        { "\\", false, "single backslash" },
+        { "\\x", false, "rooted backslash" },
+        { "/", false, "single forward slash" },
+        { "/x", false, "rooted forward slash" },
+        { "x", false, "bare relative" },
+        { ".\\x", false, "dot relative" },
+        { "..\\x", false, "parent relative" },
+        /* 21-24: valid UNC */
+        { "\\\\server\\share\\x", true, "UNC file" },
+        { "\\\\server\\share", true, "UNC share root" },
+        { "\\\\server\\share\\", true, "UNC share root trailing slash" },
+        { "//server/share/x", true, "forward-slash UNC" },
+        /* 25-30: two leading separators (syntactically accepted by current contract) */
+        { "\\\\", true, "bare double backslash" },
+        { "//", true, "bare double forward slash" },
+        { "\\\\\\share", true, "triple backslash" },
+        { "\\\\server", true, "UNC server only" },
+        { "\\\\server\\", true, "UNC server trailing backslash" },
+        { "\\\\server\\\\share", true, "UNC double slash before share" },
+        /* 31-37: Win32 device namespace (absolute by current contract; device via is_device) */
+        { "\\\\.\\COM1", true, "device namespace COM1" },
+        { "\\\\.\\PhysicalDrive0", true, "device namespace PhysicalDrive0" },
+        { "\\\\.\\C:\\data", true, "device namespace drive" },
+        { "\\\\.\\NUL", true, "device namespace NUL" },
+        { "\\\\.\\pipe\\foo", true, "device namespace pipe" },
+        { "//./COM1", true, "forward-slash device namespace" },
+        { "\\/.\\COM1", true, "mixed-slash device namespace" },
+        /* 38-44: extended-length prefix (absolute by current contract; device via is_device) */
+        { "\\\\?\\C:\\x", true, "extended-length drive" },
+        { "\\\\?\\UNC\\server\\share\\x", true, "extended-length UNC" },
+        { "\\\\?\\COM1", true, "extended-length COM1" },
+        { "\\\\?\\PhysicalDrive0", true, "extended-length PhysicalDrive0" },
+        { "\\\\?\\Volume{0}\\x", true, "extended-length volume GUID" },
+        { "\\\\?\\GLOBALROOT\\Device\\Harddisk0", true, "extended-length GLOBALROOT" },
+        { "//?/C:/data", true, "forward-slash extended prefix" },
+        /* 45-46: bare reserved DOS device names (relative) */
+        { "NUL", false, "bare NUL" },
+        { "CON", false, "bare CON" },
+        { "PRN", false, "bare PRN" },
+        { "AUX", false, "bare AUX" },
+        { "COM1", false, "bare COM1" },
+        { "LPT1", false, "bare LPT1" },
+        { "NUL:", false, "bare NUL colon" },
+        { "CON:", false, "bare CON colon" },
+        { "COM1:", false, "bare COM1 colon" },
+        { "LPT1:", false, "bare LPT1 colon" },
+        /* 47-67: drive/UNC paths containing reserved DOS device names */
+        { "C:\\NUL", true, "drive root NUL" },
+        { "C:\\dir\\CON", true, "drive dir CON" },
+        { "C:\\dir\\PRN", true, "drive dir PRN" },
+        { "C:\\dir\\AUX", true, "drive dir AUX" },
+        { "C:\\dir\\COM1", true, "drive dir COM1" },
+        { "C:\\dir\\com9", true, "drive dir com9" },
+        { "C:\\dir\\LPT1", true, "drive dir LPT1" },
+        { "C:\\dir\\lpt9", true, "drive dir lpt9" },
+        { "C:\\dir\\NUL.txt", true, "drive dir NUL.txt" },
+        { "C:\\dir\\COM1.tar.gz", true, "drive dir COM1.tar.gz" },
+        { "C:\\dir\\LPT1.", true, "drive dir LPT1." },
+        { "C:\\dir\\CON .txt", true, "drive dir CON .txt" },
+        { "C:\\dir\\NUL   ", true, "drive dir NUL spaces" },
+        { "C:\\dir\\CON:", true, "drive dir CON:" },
+        { "C:\\dir\\COM1:", true, "drive dir COM1:" },
+        { "C:\\dir\\LPT1:", true, "drive dir LPT1:" },
+        { "C:\\dir\\NUL:stream", true, "drive dir NUL:stream" },
+        { "C:\\CON\\sub", true, "drive intermediate CON" },
+        { "C:/dir/nul.txt", true, "forward-slash nul.txt" },
+        { "\\\\server\\share\\NUL", true, "UNC NUL" },
+        { "\\\\server\\share\\dir\\COM1.bin", true, "UNC COM1.bin" },
+        /* 68-75: ordinary names sharing a reserved prefix */
+        { "C:\\CONSOLE\\x", true, "ordinary CONSOLE" },
+        { "C:\\NULL\\x", true, "ordinary NULL" },
+        { "C:\\COM0\\x", true, "ordinary COM0" },
+        { "C:\\COM10\\x", true, "ordinary COM10" },
+        { "C:\\LPT0\\x", true, "ordinary LPT0" },
+        { "C:\\LPT10\\x", true, "ordinary LPT10" },
+        { "C:\\AUXILIARY\\x", true, "ordinary AUXILIARY" },
+        { "C:\\PRN1\\x", true, "ordinary PRN1" }
+    };
+#else
+    static const PathPredicateCase cases[] = {
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        { "/", true, "POSIX root" },
+        { "/x", true, "POSIX absolute" },
+        { "//server/share", true, "POSIX leading double slash" },
+        { "//./COM1", true, "POSIX leading slash device text" },
+        { "//?/C:/data", true, "POSIX leading slash extended text" },
+        { "C:\\x", false, "Win32 drive on POSIX" },
+        { "\\x", false, "backslash on POSIX" },
+        { "x", false, "relative" },
+        { "./x", false, "dot relative" }
+    };
+#endif
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool actual = nk_platform_path_is_absolute(cases[i].path);
+        if (actual != cases[i].expected) {
+            fprintf(stderr,
+                    "[LAUNCH_TEST] nk_platform_path_is_absolute mismatch at row %zu (%s): "
+                    "expected=%d actual=%d\n",
+                    i, cases[i].label, cases[i].expected ? 1 : 0, actual ? 1 : 0);
+            assert(actual == cases[i].expected);
+        }
+    }
+}
+
+static void test_platform_path_is_device_table(void) {
+    printf("[LAUNCH_TEST] Path predicate table: nk_platform_path_is_device\n");
+    fflush(stdout);
+#if defined(_WIN32) || defined(_WIN64)
+    static const PathPredicateCase cases[] = {
+        /* Null, empty, ordinary absolute, relative, and UNC paths */
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        { "C:\\", false, "drive root" },
+        { "C:\\x", false, "drive-absolute" },
+        { "c:\\dir\\file", false, "lowercase drive-absolute" },
+        { "C:/x", false, "forward-slash drive-absolute" },
+        { "Z:/dir/sub", false, "Z drive-absolute" },
+        { "1:\\x", false, "digit drive" },
+        { ":\\x", false, "missing drive letter" },
+        { "C:", false, "bare drive-relative" },
+        { "C:x", false, "drive-relative" },
+        { "\\", false, "single backslash" },
+        { "\\x", false, "rooted backslash" },
+        { "/", false, "single forward slash" },
+        { "/x", false, "rooted forward slash" },
+        { "x", false, "relative" },
+        { ".\\x", false, "dot relative" },
+        { "..\\x", false, "parent relative" },
+        { "\\\\server\\share\\x", false, "UNC file" },
+        { "\\\\server\\share", false, "UNC share root" },
+        { "\\\\server\\share\\", false, "UNC share root trailing slash" },
+        { "//server/share/x", false, "forward-slash UNC" },
+        { "\\\\", false, "bare double backslash" },
+        { "//", false, "bare double forward slash" },
+        { "\\\\..", false, "double dot prefix is not device namespace" },
+        /* Win32 device namespace in all 8 slash mixes + common targets */
+        { "\\\\.\\COM1", true, "device \\\\.\\COM1" },
+        { "//./COM1", true, "device //./COM1" },
+        { "\\/.\\COM1", true, "device \\/.\\COM1" },
+        { "/\\.\\COM1", true, "device /\\.\\COM1" },
+        { "\\\\./COM1", true, "device \\\\./COM1" },
+        { "//.\\COM1", true, "device //.\\COM1" },
+        { "\\/./COM1", true, "device \\/./COM1" },
+        { "/\\./COM1", true, "device /\\./COM1" },
+        { "\\\\.\\PhysicalDrive0", true, "device PhysicalDrive0" },
+        { "\\\\.\\C:\\data", true, "device drive" },
+        { "\\\\.\\NUL", true, "device NUL" },
+        { "\\\\.\\pipe\\foo", true, "device pipe" },
+        { "\\\\.", true, "bare device namespace root" },
+        { "//.", true, "bare forward-slash device root" },
+        /* Extended-length prefix in all 8 slash mixes + common targets */
+        { "\\\\?\\C:\\x", true, "extended \\\\?\\C:\\x" },
+        { "//?/C:/data", true, "extended //?/C:/data" },
+        { "\\/?\\C:\\x", true, "extended \\/?\\C:\\x" },
+        { "/\\?\\C:\\x", true, "extended /\\?\\C:\\x" },
+        { "\\\\?/C:/x", true, "extended \\\\?/C:/x" },
+        { "//?\\C:\\x", true, "extended //?\\C:\\x" },
+        { "\\/?/C:/x", true, "extended \\/?/C:/x" },
+        { "/\\?/C:/x", true, "extended /\\?/C:/x" },
+        { "\\\\?\\UNC\\server\\share\\x", true, "extended UNC" },
+        { "\\\\?\\COM1", true, "extended COM1" },
+        { "\\\\?\\PhysicalDrive0", true, "extended PhysicalDrive0" },
+        { "\\\\?\\Volume{0}\\x", true, "extended volume GUID" },
+        { "\\\\?\\GLOBALROOT\\Device\\Harddisk0", true, "extended GLOBALROOT" },
+        { "\\\\?", true, "bare extended prefix" },
+        { "//?", true, "bare forward-slash extended prefix" },
+        /* Reserved DOS device names as final component (all names, cases, suffixes) */
+        { "CON", true, "bare CON" },
+        { "PRN", true, "bare PRN" },
+        { "AUX", true, "bare AUX" },
+        { "NUL", true, "bare NUL" },
+        { "COM1", true, "bare COM1" },
+        { "COM2", true, "bare COM2" },
+        { "COM3", true, "bare COM3" },
+        { "COM4", true, "bare COM4" },
+        { "COM5", true, "bare COM5" },
+        { "COM6", true, "bare COM6" },
+        { "COM7", true, "bare COM7" },
+        { "COM8", true, "bare COM8" },
+        { "COM9", true, "bare COM9" },
+        { "LPT1", true, "bare LPT1" },
+        { "LPT2", true, "bare LPT2" },
+        { "LPT3", true, "bare LPT3" },
+        { "LPT4", true, "bare LPT4" },
+        { "LPT5", true, "bare LPT5" },
+        { "LPT6", true, "bare LPT6" },
+        { "LPT7", true, "bare LPT7" },
+        { "LPT8", true, "bare LPT8" },
+        { "LPT9", true, "bare LPT9" },
+        { "NUL:", true, "bare NUL:" },
+        { "CON:", true, "bare CON:" },
+        { "COM1:", true, "bare COM1:" },
+        { "LPT1:", true, "bare LPT1:" },
+        { "C:\\NUL", true, "drive root NUL" },
+        { "C:\\dir\\CON", true, "drive dir CON" },
+        { "C:\\dir\\PRN", true, "drive dir PRN" },
+        { "C:\\dir\\AUX", true, "drive dir AUX" },
+        { "C:\\dir\\COM1", true, "drive dir COM1" },
+        { "C:\\dir\\com9", true, "lowercase com9" },
+        { "C:\\dir\\LPT1", true, "drive dir LPT1" },
+        { "C:\\dir\\lpt9", true, "lowercase lpt9" },
+        { "C:\\dir\\CoN", true, "mixed-case CoN" },
+        { "C:\\dir\\PrN.log", true, "mixed-case PrN.log" },
+        { "C:\\dir\\aUx:", true, "mixed-case aUx:" },
+        { "C:\\dir\\NUL.txt", true, "NUL with extension" },
+        { "C:\\dir\\COM1.tar.gz", true, "COM1 with compound extension" },
+        { "C:\\dir\\LPT1.", true, "LPT1 with trailing dot" },
+        { "C:\\dir\\LPT1.. . ", true, "LPT1 with trailing dots and spaces" },
+        { "C:\\dir\\CON .txt", true, "CON with trailing space before dot" },
+        { "C:\\dir\\NUL   ", true, "NUL with trailing spaces" },
+        { "C:\\dir\\CON:", true, "CON with trailing colon" },
+        { "C:\\dir\\COM1:", true, "COM1 with trailing colon" },
+        { "C:\\dir\\LPT1:", true, "LPT1 with trailing colon" },
+        { "C:\\dir\\NUL:stream", true, "NUL with ADS stream" },
+        { "C:\\dir\\CON :stream", true, "CON space before colon" },
+        { "C:\\dir\\NUL.txt:stream", true, "NUL extension and ADS" },
+        { "C:NUL", true, "drive-relative NUL" },
+        { "c:com1.txt", true, "drive-relative lowercase com1.txt" },
+        { "C:dir\\LPT9", true, "drive-relative subpath LPT9" },
+        { "C:\\dir\\NUL\\", true, "trailing backslash after NUL" },
+        { "C:/dir/CON/", true, "trailing forward slash after CON" },
+        { "C:/dir/nul.txt", true, "forward-slash nul.txt" },
+        { "\\\\server\\share\\NUL", true, "UNC final NUL" },
+        { "\\\\server\\share\\dir\\COM1.bin", true, "UNC final COM1.bin" },
+        /* Intermediate reserved name is NOT a final component */
+        { "C:\\CON\\sub", false, "intermediate CON is not final component" },
+        /* Ordinary names sharing prefix, leading dot/space, or space-separated */
+        { "C:\\CONSOLE\\x", false, "ordinary CONSOLE dir" },
+        { "C:\\NULL\\x", false, "ordinary NULL dir" },
+        { "C:\\COM0\\x", false, "ordinary COM0 dir" },
+        { "C:\\COM10\\x", false, "ordinary COM10 dir" },
+        { "C:\\LPT0\\x", false, "ordinary LPT0 dir" },
+        { "C:\\LPT10\\x", false, "ordinary LPT10 dir" },
+        { "C:\\AUXILIARY\\x", false, "ordinary AUXILIARY dir" },
+        { "C:\\PRN1\\x", false, "ordinary PRN1 dir" },
+        { "C:\\dir\\CONSOLE", false, "ordinary final CONSOLE" },
+        { "C:\\dir\\NULL", false, "ordinary final NULL" },
+        { "C:\\dir\\COM0", false, "ordinary final COM0" },
+        { "C:\\dir\\COM10", false, "ordinary final COM10" },
+        { "C:\\dir\\LPT0", false, "ordinary final LPT0" },
+        { "C:\\dir\\LPT10", false, "ordinary final LPT10" },
+        { "C:\\dir\\AUXILIARY", false, "ordinary final AUXILIARY" },
+        { "C:\\dir\\PRN1", false, "ordinary final PRN1" },
+        { "C:\\dir\\COM", false, "ordinary final COM" },
+        { "C:\\dir\\LPT", false, "ordinary final LPT" },
+        { "C:\\dir\\.NUL", false, "leading dot .NUL" },
+        { "C:\\dir\\ CON", false, "leading space CON" },
+        { "C:\\dir\\CON foo", false, "space-separated CON foo" },
+        { "C:\\dir\\CON foo.txt", false, "space-separated CON foo.txt" }
+    };
+#else
+    static const PathPredicateCase cases[] = {
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        { "\\\\.\\COM1", false, "POSIX returns false for Win32 device namespace" },
+        { "//./COM1", false, "POSIX returns false for forward-slash device namespace" },
+        { "\\\\?\\C:\\x", false, "POSIX returns false for extended prefix" },
+        { "//?/C:/data", false, "POSIX returns false for forward-slash extended prefix" },
+        { "CON", false, "POSIX returns false for CON" },
+        { "NUL", false, "POSIX returns false for NUL" },
+        { "/dev/null", false, "POSIX returns false for /dev/null" },
+        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" }
+    };
+#endif
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool actual = nk_platform_path_is_device(cases[i].path);
+        if (actual != cases[i].expected) {
+            fprintf(stderr,
+                    "[LAUNCH_TEST] nk_platform_path_is_device mismatch at row %zu (%s): "
+                    "expected=%d actual=%d\n",
+                    i, cases[i].label, cases[i].expected ? 1 : 0, actual ? 1 : 0);
+            assert(actual == cases[i].expected);
+        }
+    }
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static void test_launch_refuses_device_paths(const char *root1, const char *good_iso) {
+    printf("[LAUNCH_TEST] Launch path refuses Windows device paths\n");
+    fflush(stdout);
+    static const char *const device_isos[] = {
+        "C:\\NUL",
+        "\\\\.\\NUL",
+        "\\\\.\\COM1",
+        "//./COM1",
+        "\\\\?\\C:\\game.iso",
+        "C:\\dir\\CON.txt"
+    };
+    NkGameEntry game;
+    static NkLaunchSession session;
+    char reason[256];
+
+    for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
+        make_game(&game, device_isos[i]);
+        reason[0] = '\0';
+        assert(nk_launch_validate_runtime_package(root1, &game, NULL, reason, sizeof(reason)) ==
+               NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+        assert(strstr(reason, "device") != NULL);
+
+        memset(&session, 0, sizeof(session));
+        assert(nk_launch_prepare_session(&session, &game, root1) == NK_ERROR_INVALID_ISO);
+        assert(strstr(session.last_error, "device") != NULL);
+        assert(session.iso_path[0] == '\0');
+    }
+
+    /* A hand-assembled session whose iso_path names a device is also refused by
+     * nk_launch_start before any homebrew/ISO open or child spawn. */
+    make_game(&game, good_iso);
+    assert(nk_launch_prepare_session(&session, &game, root1) == NK_OK);
+    copy_field(session.iso_path, sizeof(session.iso_path), "C:\\NUL");
+    session.last_error[0] = '\0';
+    assert(nk_launch_start(&session) == NK_ERROR_INVALID_ISO);
+    assert(strstr(session.last_error, "device") != NULL);
+
+    /* An inherited SR_MEMSTICK naming a device is refused instead of probing or
+     * writing a probe file through it. */
+    {
+        const char *prev = getenv("SR_MEMSTICK");
+        char prev_copy[1024] = "";
+        bool had = prev != NULL;
+        if (had) snprintf(prev_copy, sizeof(prev_copy), "%s", prev);
+        set_environment_value("SR_MEMSTICK", "\\\\.\\NUL");
+        memset(&session, 0, sizeof(session));
+        assert(nk_launch_prepare_session(&session, &game, root1) == NK_ERROR_IO);
+        assert(strstr(session.last_error, "SR_MEMSTICK") != NULL);
+        assert(session.memstick_root[0] == '\0');
+        restore_environment_value("SR_MEMSTICK", prev_copy, had);
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -4662,6 +5026,12 @@ int main(int argc, char **argv) {
     assert(nk_launch_prepare_session(&session, &game, root1) == NK_OK);
     assert(ends_with(session.executable_path, "synthetic"));
     assert(ends_with(session.image_path, "synthetic_image.bin"));
+
+    test_platform_path_is_absolute_table();
+    test_platform_path_is_device_table();
+#if defined(_WIN32) || defined(_WIN64)
+    test_launch_refuses_device_paths(root1, iso_path);
+#endif
 
     /* 2. A writable, title-specific memory stick root must be resolved.
      *

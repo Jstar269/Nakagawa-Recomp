@@ -822,9 +822,17 @@ bool nk_platform_path_chars_equal(char a, char b);
 /* '\\' or '/' on Win32; '/' on POSIX. */
 bool nk_platform_is_path_separator(char c);
 /* Whether `path` is absolute as written. Win32: a drive letter, ':' and a separator, or two
-   separators (a UNC or \\?\ path); POSIX: a leading '/'. The text alone: nothing is resolved
-   or looked up. False for NULL. */
+   separators (a UNC, \\?\ or \\.\ path); POSIX: a leading '/'. The text alone: nothing is
+   resolved or looked up. False for NULL. Callers that must refuse Windows device paths check
+   nk_platform_path_is_device as well. */
 bool nk_platform_path_is_absolute(const char *path);
+/* Whether `path` names a Windows device or extended-length namespace. Win32: true for the
+   device namespace (\\.\, //./) and extended-length prefix (\\?\, //?/) in any slash mix, and
+   for reserved DOS device names (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, ASCII
+   case-insensitive, with or without extension, trailing colon, dots or spaces) as the final
+   path component; POSIX: always false. The text alone: nothing is resolved or looked up.
+   False for NULL. */
+bool nk_platform_path_is_device(const char *path);
 
 /* The raw environment values naming the user: the profile folder (USERPROFILE on Win32,
    HOME on POSIX) and the account name (USERNAME on Win32, USER on POSIX). NULL when unset.

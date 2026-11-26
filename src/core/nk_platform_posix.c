@@ -2194,6 +2194,12 @@ bool nk_platform_path_is_absolute(const char *path) {
     return path != NULL && path[0] == '/';
 }
 
+/* POSIX has no Win32 device namespace or reserved DOS device path names. */
+bool nk_platform_path_is_device(const char *path) {
+    (void)path;
+    return false;
+}
+
 bool nk_platform_path_chars_equal(char a, char b) {
     return a == b;
 }

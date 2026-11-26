@@ -2159,6 +2159,68 @@ bool nk_platform_path_is_absolute(const char *path) {
            (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1]));
 }
 
+static unsigned char win32_ascii_upper(char c) {
+    unsigned char u = (unsigned char)c;
+    if (u >= 'a' && u <= 'z') return (unsigned char)(u - ('a' - 'A'));
+    return u;
+}
+
+static bool win32_is_reserved_device_stem(const char *s, size_t len) {
+    if (len == 3u) {
+        unsigned char a = win32_ascii_upper(s[0]);
+        unsigned char b = win32_ascii_upper(s[1]);
+        unsigned char c = win32_ascii_upper(s[2]);
+        return (a == 'C' && b == 'O' && c == 'N') ||
+               (a == 'P' && b == 'R' && c == 'N') ||
+               (a == 'A' && b == 'U' && c == 'X') ||
+               (a == 'N' && b == 'U' && c == 'L');
+    }
+    if (len == 4u) {
+        unsigned char a = win32_ascii_upper(s[0]);
+        unsigned char b = win32_ascii_upper(s[1]);
+        unsigned char c = win32_ascii_upper(s[2]);
+        unsigned char d = (unsigned char)s[3];
+        if (d < '1' || d > '9') return false;
+        return (a == 'C' && b == 'O' && c == 'M') ||
+               (a == 'L' && b == 'P' && c == 'T');
+    }
+    return false;
+}
+
+bool nk_platform_path_is_device(const char *path) {
+    if (path == NULL || path[0] == '\0') return false;
+    if (nk_platform_is_path_separator(path[0]) &&
+        nk_platform_is_path_separator(path[1]) &&
+        (path[2] == '.' || path[2] == '?') &&
+        (nk_platform_is_path_separator(path[3]) || path[3] == '\0')) {
+        return true;
+    }
+    const char *start = path;
+    if (((start[0] >= 'A' && start[0] <= 'Z') || (start[0] >= 'a' && start[0] <= 'z')) &&
+        start[1] == ':') {
+        start += 2;
+    }
+    size_t len = strlen(start);
+    while (len > 0u && nk_platform_is_path_separator(start[len - 1u])) {
+        len--;
+    }
+    if (len == 0u) return false;
+    size_t comp_start = len;
+    while (comp_start > 0u && !nk_platform_is_path_separator(start[comp_start - 1u])) {
+        comp_start--;
+    }
+    const char *comp = start + comp_start;
+    size_t comp_len = len - comp_start;
+    size_t stem_len = 0u;
+    while (stem_len < comp_len && comp[stem_len] != '.' && comp[stem_len] != ':') {
+        stem_len++;
+    }
+    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
+        stem_len--;
+    }
+    return win32_is_reserved_device_stem(comp, stem_len);
+}
+
 bool nk_platform_path_chars_equal(char a, char b) {
     if (a == '/') a = '\\';
     if (b == '/') b = '\\';
