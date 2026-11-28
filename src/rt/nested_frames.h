@@ -58,9 +58,9 @@
  * [0x08300000, 0x08400000): the top 1 MiB of kernel RAM, ending where the volatile
  * partition sceKernelVolatileMemLock hands out begins (0x08400000).  The frames
  * are runtime-owned host->guest scratch, so they stay out of the PSP user
- * partition [0x08800000, 0x0a000000): a game owns all of that span.  Frames in
- * [0x09f00000, 0x0a000000), its top 1 MiB, would refuse a game that allocates the
- * free memory a PSP would leave it (for example a fixed 21 MB block).
+ * partition [0x08800000, 0x0a000000): a game owns all of that span.  Frames in its top
+ * 1 MiB, [0x09f00000, 0x0a000000), would take that from the game, and a request for the
+ * free memory a PSP would leave it (for example a fixed 21 MB block) would be refused.
  * src/rt/sched.c derives the VBLANK interrupt stack from SR_NESTED_FRAME_BASE and
  * keeps the thread-stack arena (the user partition) above SR_NESTED_FRAME_END, so
  * the exclusion is structural rather than a coincidence of two literals. */

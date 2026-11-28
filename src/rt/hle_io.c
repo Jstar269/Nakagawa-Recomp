@@ -612,13 +612,13 @@ uint32_t io_read_now(CpuState *s) {
  * thread, for 341 to 604 ms. The bytes the read will need are fetched from the disc image by
  * the scheduler's host worker (io_disc_fetch_start, sched_host_work_*) while the reading
  * thread waits: the drive's minimum first, which every read waits anyway, then looking again
- * every IO_DISC_FETCH_POLL_US while the host is still reading. Then the read itself runs as an
- * unfetched read does, served from the fetched bytes (io_iso_read), and the rest of the drive's
- * time, if the host was quicker than the drive, is waited out. A block-device read that will be
+ * every IO_DISC_FETCH_POLL_US while the host is still reading. Then the read itself runs unchanged,
+ * served from the fetched bytes (io_iso_read), and the rest of the drive's time, if the host was
+ * quicker than the drive, is waited out. A block-device read that will be
  * refused (a zero count, a destination that cannot take every sector asked for) is not
  * fetched: it is refused at once, as without a fetch. So the read's results and refusals are the
- * same call's either way, and whatever another thread did to the descriptor while the host
- * read is what the read finds: a span it no longer covers is read directly, as unfetched. Under
+ * same call's either way, and whatever another thread did to the descriptor while the host read
+ * is what the read finds: a span it no longer covers is read directly, as an unfetched read is. Under
  * the turbo and deterministic clocks the host read stays on the scheduler's thread, so guest
  * time does not depend on the host. Only a read of the disc image itself is fetched ahead (a
  * disc file's extent or the block device); a file the runtime serves in the disc's place from

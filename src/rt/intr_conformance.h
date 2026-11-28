@@ -109,13 +109,13 @@
  * conservative here costs coverage, never correctness.
  *
  * The gate reads the NORMAL leg, not the interrupts-disabled leg. The latter is
- * equivalent only while no handler consults interrupt state: with CAN_NOT_WAIT,
- * that leg returns for a reason that does not hold inside
- * an interrupt handler. ic_run_in_interrupt() reaches the handler through a
+ * equivalent only while no handler consults interrupt state: with CAN_NOT_WAIT, that
+ * leg returns for a reason that does not hold inside an interrupt handler.
+ * ic_run_in_interrupt() reaches the handler through a
  * production sceKernelCpuResumeIntr, which restores the prior ENABLED interrupt state
  * before driving scheduler_service_pending(), and never touches dispatch state -- so
  * sched_wait_permitted() is true there and the wait loops are entered exactly as
- * outside one. Gating on the intr-off leg would therefore open the gate for the six
+ * outside a handler. Gating on the intr-off leg would therefore open the gate for the six
  * looping probes (WaitSema/CB, WaitEventFlag/CB, WaitThreadEnd/CB) and hang the suite.
  * The normal leg measures the underlying condition instead, and is not affected by
  * any context semantics. Retiring these cells needs the interrupt-context work.

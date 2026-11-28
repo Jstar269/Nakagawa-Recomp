@@ -218,9 +218,9 @@ void sr_hle_test_power_lock_reset(void) { s_power_lock_count = 0u; s_power_tick_
 #endif
 
 /* Registration of the scePower and sceKernelPower NIDs above (issue #307). Each function holds the
- * sr_hle_register() calls for its group, in the order sr_hle_init() needs. sr_hle_init() calls each
- * one at that group's place in its own sequence, so the registration order and the final NID table
- * match a direct registration in hle.c. hle.c keeps the call sites; this file owns the NIDs. */
+ * sr_hle_register() calls for its group. sr_hle_init() calls each one where a direct registration
+ * would stand, so the final NID table matches a direct registration in hle.c. hle.c keeps the call
+ * sites; this file owns the NIDs. */
 
 /* Power-clock retained state (TD-24 batch 2): the Int getters, the Float getters, the
  * CpuClockFrequency alias and the two SetClockFrequency variants share one definition, reached by

@@ -1012,15 +1012,15 @@ uint32_t sr_thread_k0(void)        { return s_cur >= 0 ? s_tcb[s_cur].k0_init : 
  *   - Edges that arrived while IE was SET do NOT collapse.  That is the runtime's own
  *     documented model rather than a guess: with the I-bit set the source latch advances
  *     guest VCOUNT by every elapsed period (docs/ARCHITECTURE.md, display domain), so
- *     those periods are counted as owed, and a clamp that destroyed the delivery left the
+ *     those periods are counted as owed, and a clamp that destroys the delivery leaves the
  *     guest with a VCOUNT claiming periods the VBLANK handler never saw.  It also matches
  *     the qualified record: the coalesced delivery in PSP-DISPLAY-001 was observed across
  *     a MASKED window, so the collapse it measured is the window's, not the backlog's.
  *     The runtime only recognises an interrupt at a service point, so a period that came
- *     due inside a long syscall is still owed when the guest masks -- and the clamp's only
- *     caller is sceKernelCpuSuspendIntr, so a title that masks around every allocation
- *     paid the whole cost.  A/B on the flagship (one build, 480 s runs, machine otherwise
- *     idle): with the clamp 1,337 episodes owed and never delivered over 419 presenting
+ *     due inside a long syscall is still owed when the guest masks -- and such a clamp's
+ *     only caller is sceKernelCpuSuspendIntr, so a title that masks around every allocation
+ *     pays the whole cost.  A/B on the flagship (one build, 480 s runs, machine otherwise
+ *     idle): with the clamp, 1,337 episodes owed and never delivered over 419 presenting
  *     seconds -- 3.19 Hz -- and a delivered rate of 56.73 Hz against the 59.94 Hz source,
  *     so the two agree to 0.02 Hz and the clamp is the entire residual; without it, three
  *     runs measured 59.86, 59.93 and 59.94 Hz with dropped=0.
@@ -1564,8 +1564,8 @@ int sched_wait_vblank_cb(int wait_start) {
  * timed sema/event waits elapse in REAL time -- the same timebase the paced vblanks run on.
  * (Counting them in scheduler "ticks" -- one tick per yield -- gives an elastic unit that
  * passes in microseconds while threads are busy and is jumped over when idle. Game speed
- * then depends on incidental scheduling: menus pacing via DelayThread ran 2x, and mission
- * logic threads ran a random number of iterations per frame.)
+ * then depends on incidental scheduling; measured: menus pacing via DelayThread ran 2x, and
+ * mission logic threads ran a random number of iterations per frame.)
  * With SR_NOVBPACE=1 (turbo) it advances 1/59.94 s per delivered vblank and jumps over idle
  * delay waits, so everything runs as fast as the host allows. */
 static uint64_t s_vtime_us = 0;
@@ -3256,9 +3256,9 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
         g_launcher_uid = t->uid;
         if (getenv("SR_THLOG")) fprintf(stderr, "LAUNCHER_UID_CAPTURE: launcher uid=0x%x\n", t->uid);
     }
-    /* A captured role never changes the priority its creator passed. No demotion to 50 is
-     * needed here (#363) against a launcher that out-prioritizes the worker and never
-     * blocks; under strict priority (pick_next) a launcher that blocks, for example
+    /* A captured role never changes the priority its creator passed. The launcher is not
+     * demoted to 50 here (#363), a guard against a launcher that out-prioritizes the worker
+     * and never blocks: under strict priority (pick_next) a launcher that blocks, for example
      * in sceKernelSleepThread after starting its worker, lets that worker run on its own. */
     /* Give the thread a stack, the module gp, and its k0 (r26) block. Measured on a PSP-3000
      * (6.61, docs/HARDWARE_ORACLE.md PSP-THREAD-K0-001): k0 points at the top 0x100 bytes of

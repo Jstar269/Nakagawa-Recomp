@@ -1080,9 +1080,9 @@ void sr_newlib_free(uint32_t ptr, uint32_t guest_ra) {
     uint32_t hdr = ptr - 8u;
     /* Arena-membership check: reject any pointer this allocator never handed out.
      * ROOT CAUSE (not an "INIT_ARRAY/constructor ordering" race: that theory was
-     * checked and refuted, nothing at runtime legitimately
-     * writes 0x3070c0 except this function): some guest free() call path
-     * passes a foreign/non-heap pointer that happens to land near 0x3070c0, a
+     * checked and refuted, nothing at runtime legitimately writes 0x3070c0 except
+     * this function): a guest free() call path can pass a foreign/non-heap
+     * pointer that happens to land near 0x3070c0, a
      * static C++ vtable region baked into the image as link-time rodata. Without
      * this check, the zero-fill loop below trusts that address's in-place
      * "size|flags" word and wipes out the vtable, and every later object
@@ -2964,10 +2964,10 @@ static int dispatch_try_with_boundary(
         dispatch_report_null_dispatch(s);
         return SR_GUEST_INTERP_NULL_CODE_POINTER;
     }
-    /* No every-100-dispatch sr_timeslice=0 reset runs here (one for the worker thread,
-     * one for every other thread, as a defensive backstop against priority inversion):
-     * per Phase 1.4 it is pure dispatch overhead. Nor is the launcher demoted in its
-     * place (#363): pick_next is strict priority, and
+    /* No periodic sr_timeslice=0 reset runs here (every 100 dispatches, one for the worker
+     * thread and one for every other thread): as a backstop against priority inversion it
+     * was pure dispatch overhead (Phase 1.4). Nor is the launcher demoted in its place
+     * (#363): pick_next is strict priority, and
      * every thread keeps the priority its creator passed. The yield point keeps s->pc, the
      * last return or yield point, and counts no SR_PROFILE block: s->pc is not this
      * dispatch's target, and the entered body's own entry yield counts its block. */
