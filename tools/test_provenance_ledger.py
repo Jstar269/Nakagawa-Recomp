@@ -4054,7 +4054,8 @@ class TestFileClassRuleTests(unittest.TestCase):
     C = "tests/native/widget_rule_selftest.c"
 
     def refusal(self, path: str, raw: bytes, others: dict[str, bytes] | None = None) -> str | None:
-        return provenance_ledger.rule_refusal_for_test_file(path, {path: raw, **(others or {})})
+        reason: str | None = provenance_ledger.rule_refusal_for_test_file(path, {path: raw, **(others or {})})
+        return reason
 
     def test_a_project_test_is_admitted(self) -> None:
         self.assertIsNone(self.refusal(self.PY, RULE_GOOD_PY))

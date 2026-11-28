@@ -4023,7 +4023,7 @@ class _PolicyDeltaFixture(EphemeralGenerationTests):
     def _attest(self, head: str, base: str, authority: Path | None, **kwargs) -> dict:
         return self.run_ephemeral(head, base=base, policy_delta_authority=authority, authority_baseline=True, **kwargs)
 
-    def _land(self, head: str, base: str, authority: Path) -> str:
+    def _land(self, head: str, base: str, authority: Path | None) -> str:
         """Adopt the generated controls on ``head``, as the desk's --adopt does, and require a pass."""
         self.repo.branch(f"landing-{head[:12]}", head)
         self._attest(head, base, authority)
