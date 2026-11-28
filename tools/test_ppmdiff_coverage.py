@@ -245,10 +245,10 @@ class TestPPMDiffCoverage(unittest.TestCase):
                 reads = []
                 bytes_read = 0
 
-                def tracked_read(size=-1):
+                def tracked_read(size=-1, _stream=stream, _reads=reads):
                     nonlocal bytes_read
-                    reads.append(size)
-                    chunk = io.BytesIO.read(stream, size)
+                    _reads.append(size)
+                    chunk = io.BytesIO.read(_stream, size)
                     bytes_read += len(chunk)
                     return chunk
 

@@ -170,27 +170,29 @@ class PngCmpTests(unittest.TestCase):
             "trailing": ([complete, zlib.compress(b"x")], "extra PNG image data after the IDAT stream"),
         }
         real_decompressobj = zlib.decompressobj
+
+        def make_observed_inflater(calls):
+            real = real_decompressobj()
+
+            class ObservedInflater:
+                def __getattr__(self, attr):
+                    return getattr(real, attr)
+
+                def decompress(self, payload, max_length=0):
+                    raw = real.decompress(payload, max_length)
+                    calls.append((max_length, len(raw)))
+                    return raw
+
+            return ObservedInflater()
+
         for name, (idat, message) in cases.items():
             with self.subTest(name):
                 path = self.dir / f"{name}.png"
                 path.write_bytes(png(1, 1, idat))
                 inflate_calls = []
 
-                def make_observed_inflater():
-                    real = real_decompressobj()
-
-                    class ObservedInflater:
-                        def __getattr__(self, attr):
-                            return getattr(real, attr)
-
-                        def decompress(self, payload, max_length=0):
-                            raw = real.decompress(payload, max_length)
-                            inflate_calls.append((max_length, len(raw)))
-                            return raw
-
-                    return ObservedInflater()
-
-                with patch.object(pngcmp.zlib, "decompressobj", side_effect=make_observed_inflater):
+                with patch.object(pngcmp.zlib, "decompressobj",
+                                  side_effect=lambda calls=inflate_calls: make_observed_inflater(calls)):
                     with self.assertRaisesRegex(SystemExit, message):
                         pngcmp.decode(path)
                 if name == "expands":
@@ -242,10 +244,10 @@ class PngCmpTests(unittest.TestCase):
                 reads = []
                 bytes_read = 0
 
-                def tracked_read(size=-1):
+                def tracked_read(size=-1, _stream=stream, _reads=reads):
                     nonlocal bytes_read
-                    reads.append(size)
-                    chunk_bytes = io.BytesIO.read(stream, size)
+                    _reads.append(size)
+                    chunk_bytes = io.BytesIO.read(_stream, size)
                     bytes_read += len(chunk_bytes)
                     return chunk_bytes
 
