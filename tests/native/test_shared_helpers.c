@@ -663,8 +663,8 @@ static void test_render_fallback_window(void) {
     CHECK(crossed == 0u, "one cheap software primitive a present is never reported");
 }
 
-/* The hex, ASCII and little-endian helpers that replaced the private copies in the key store,
-   cover art, disc expand and verify, input profile, title manifest, container and ZIP readers. */
+/* The hex, ASCII and little-endian helpers shared by the key store, cover art, disc expand and
+   verify, input profile, title manifest, container and ZIP readers. */
 static void test_hex_helpers(void) {
     CHECK(nk_hex_nibble('0') == 0 && nk_hex_nibble('9') == 9, "hex digits 0 to 9");
     CHECK(nk_hex_nibble('a') == 10 && nk_hex_nibble('f') == 15, "lowercase hex digits");

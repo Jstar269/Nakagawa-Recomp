@@ -285,8 +285,8 @@ static inline void nk_hex_encode(const uint8_t *bytes, size_t count, char *out) 
 
 /* ASCII-only case folding and comparison. strcasecmp is POSIX and _stricmp Win32 (and under
  * -std=c99 on Linux strcasecmp is not declared at all), and both are locale-sensitive: in a
- * Turkish locale 'I' and 'i' do not fold onto each other. Identifiers in manifests and profiles
- * are ASCII by schema, so these fold 'A' to 'Z' only and give the same answer on every host. */
+ * Turkish locale 'I' and 'i' do not fold onto each other. These fold 'A' to 'Z' only
+ * and compare every other byte as it is, so they give the same answer on every host. */
 static inline int nk_ascii_lower(int c) {
     return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
 }
