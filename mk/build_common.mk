@@ -4,6 +4,10 @@
 # Keep compiler-discovered transitive header dependencies beside each object.
 DEPFLAGS = -MMD -MP -MF $(@:.o=.d) -MT $@
 
+# Create a directory and its parents in a recipe, the same under cmd.exe and sh, where
+# `mkdir -p` is not: `@$(call nk_mkdir,$(BUILD_ROOT))`.
+nk_mkdir = "$(PYTHON)" -c "from pathlib import Path; Path('$(1)').mkdir(parents=True, exist_ok=True)"
+
 # Resolve the already-supported SDL3_ttf dependency (the font selftest, the player and the
 # pause overlay's text). Linux CI installs sdl3-ttf in the SDL3_ttf job; Windows uses the
 # discovered UCRT64 SDK. It is resolved here, before mk/smoke_gates.mk, because the runtime
