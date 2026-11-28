@@ -6,15 +6,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_app_icon  # noqa: E402
@@ -85,6 +89,140 @@ class CommittedIconTests(unittest.TestCase):
         data = (ROOT / make_app_icon.OUTPUT).read_bytes()
         rgba = make_app_icon.render(16)
         self.assertIn(make_app_icon._bmp(16, rgba), data)
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    return (struct.pack(">I", len(payload)) + kind + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+
+
+def _make_icon_png(width: int, height: int, idat_chunks: list[bytes], *,
+                   depth: int = 8, colour: int = 6, comp: int = 0,
+                   filt: int = 0, interlace: int = 0, extra_after_iend: bytes = b"") -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, depth, colour, comp, filt, interlace)
+    return (make_app_icon.PNG_SIGNATURE
+            + _png_chunk(b"IHDR", ihdr)
+            + b"".join(_png_chunk(b"IDAT", chunk) for chunk in idat_chunks)
+            + _png_chunk(b"IEND", b"")
+            + extra_after_iend)
+
+
+class IconReaderBoundsTests(unittest.TestCase):
+    def test_valid_split_idat_and_axis_limit_png_are_accepted(self) -> None:
+        rgba = bytes((i * 13) & 0xFF for i in range(16 * 16 * 4))
+        raw = b"".join(b"\x00" + rgba[y * 64:(y + 1) * 64] for y in range(16))
+        compressed = zlib.compress(raw)
+        split_png = _make_icon_png(16, 16, [compressed[:5], compressed[5:]])
+        self.assertEqual(make_app_icon._decode_png(split_png), (16, rgba))
+
+        axis = make_app_icon.MAX_PNG_AXIS
+        row = b"\x00" + bytes((x * 5 + c) & 0xFF for x in range(axis) for c in range(4))
+        packer = zlib.compressobj(1)
+        stream = b"".join(packer.compress(row) for _ in range(axis)) + packer.flush()
+        at_limit = _make_icon_png(axis, axis, [stream])
+        decoded_size, decoded_rgba = make_app_icon._decode_png(at_limit)
+        self.assertEqual(decoded_size, axis)
+        self.assertEqual(len(decoded_rgba), axis * axis * 4)
+        self.assertEqual(decoded_rgba[:axis * 4], row[1:])
+        self.assertEqual(decoded_rgba[-axis * 4:], row[1:])
+
+    def test_png_over_axis_limit_is_refused_before_inflating(self) -> None:
+        over = make_app_icon.MAX_PNG_AXIS + 1
+        data = _make_icon_png(over, over, [])
+        with patch.object(make_app_icon.zlib, "decompressobj") as decomp_obj, \
+                patch.object(make_app_icon.zlib, "decompress") as decomp:
+            with self.assertRaisesRegex(make_app_icon.IconFormatError, "axis limit"):
+                make_app_icon._decode_png(data)
+        decomp_obj.assert_not_called()
+        decomp.assert_not_called()
+
+    def test_png_decompression_bomb_is_refused_with_bounded_inflate(self) -> None:
+        bomb = _make_icon_png(1, 1, [zlib.compress(bytes(16 * 1024 * 1024), 9)])
+        inflate_calls: list[tuple[int, int]] = []
+        real_decompressobj = zlib.decompressobj
+
+        def make_observed():
+            real = real_decompressobj()
+
+            class Observed:
+                def __getattr__(self, attr: str):
+                    return getattr(real, attr)
+
+                def decompress(self, payload: bytes, max_length: int = 0) -> bytes:
+                    raw = real.decompress(payload, max_length)
+                    inflate_calls.append((max_length, len(raw)))
+                    return raw
+
+            return Observed()
+
+        with patch.object(make_app_icon.zlib, "decompressobj", side_effect=make_observed), \
+                patch.object(make_app_icon.zlib, "decompress", side_effect=AssertionError("unbounded decompress")):
+            with self.assertRaisesRegex(make_app_icon.IconFormatError, "exceeds the declared 1x1 RGBA image"):
+                make_app_icon._decode_png(bomb)
+        self.assertTrue(inflate_calls)
+        self.assertTrue(all(0 < limit <= 6 for limit, _ in inflate_calls), inflate_calls)
+        self.assertLessEqual(sum(got for _, got in inflate_calls), 6)
+
+    def test_ico_file_size_cap_reads_bounded_bytes_and_cli_reports_named_error(self) -> None:
+        stream = io.BytesIO(b"\x00" * (make_app_icon.MAX_ICO_BYTES + 1024))
+        reads: list[int] = []
+
+        def tracked_read(size: int = -1) -> bytes:
+            reads.append(size)
+            return io.BytesIO.read(stream, size)
+
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=tracked_read):
+            with self.assertRaisesRegex(make_app_icon.IconFormatError, "byte limit"):
+                make_app_icon.read_ico_file(Path("oversized.ico"))
+        self.assertEqual(reads, [make_app_icon.MAX_ICO_BYTES + 1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_ico = Path(tmp) / "oversized.ico"
+            bad_ico.write_bytes(b"\x00" * 128)
+            err = io.StringIO()
+            with patch.object(make_app_icon, "MAX_ICO_BYTES", 64), \
+                    patch.object(sys, "stderr", err):
+                code = make_app_icon.main(["--check", "--out", str(bad_ico)])
+        self.assertEqual(code, 1)
+        self.assertIn("byte limit", err.getvalue())
+
+    def test_malformed_png_and_ico_inputs_raise_named_error(self) -> None:
+        good_1x1 = zlib.compress(b"\x00\x01\x02\x03\x04")
+        cases = {
+            "not_png": b"not-a-png",
+            "oversized_png": make_app_icon.PNG_SIGNATURE + b"\x00" * make_app_icon.MAX_PNG_BYTES,
+            "empty_geometry": _make_icon_png(0, 0, []),
+            "non_square": _make_icon_png(2, 1, [zlib.compress(b"\x00" + bytes(8))]),
+            "non_rgba": _make_icon_png(1, 1, [zlib.compress(b"\x00" + bytes(3))], colour=2),
+            "filtered_row": _make_icon_png(1, 1, [zlib.compress(b"\x01\x01\x02\x03\x04")]),
+            "trailing_after_iend": _make_icon_png(1, 1, [good_1x1], extra_after_iend=b"\x00"),
+            "missing_zlib_eof": _make_icon_png(1, 1, [good_1x1[:-4]]),
+            "trailing_zlib": _make_icon_png(1, 1, [good_1x1, zlib.compress(b"x")]),
+            "truncated_chunk": _make_icon_png(1, 1, [good_1x1])[:-5],
+            "missing_iend": make_app_icon.PNG_SIGNATURE
+                            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                            + _png_chunk(b"IDAT", good_1x1),
+            "duplicate_ihdr": make_app_icon.PNG_SIGNATURE
+                              + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                              + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                              + _png_chunk(b"IEND", b""),
+        }
+        for name, data in cases.items():
+            with self.subTest(png_case=name):
+                with self.assertRaises(make_app_icon.IconFormatError):
+                    make_app_icon._decode_png(data)
+
+        ico_cases = {
+            "truncated_header": b"\x00\x00",
+            "truncated_dir": struct.pack("<HHH", 0, 1, 2) + b"\x00" * 10,
+            "oob_entry": struct.pack("<HHH", 0, 1, 1)
+                         + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, 100, 64),
+        }
+        for name, data in ico_cases.items():
+            with self.subTest(ico_case=name):
+                with self.assertRaises(make_app_icon.IconFormatError):
+                    make_app_icon.read_ico(data)
 
 
 class CDrawerTests(unittest.TestCase):

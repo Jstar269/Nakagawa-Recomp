@@ -70,9 +70,19 @@ CORNER_SAMPLES = 16
 
 SVG_NS = "{http://www.w3.org/2000/svg}"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# App icons are at most 256x256 in .ico files and up to 1024x1024 as standalone PNGs;
+# cap both encoded inputs and decoded output before inflating.
+MAX_ICO_BYTES = 4 * 1024 * 1024
+MAX_PNG_BYTES = 4 * 1024 * 1024
+MAX_PNG_AXIS = 1024
+_PNG_BLOCK_BYTES = 64 * 1024
 
 Point = tuple[float, float]
 Shape = tuple[tuple[int, int, int], list[Point]]
+
+
+class IconFormatError(ValueError):
+    """An icon or embedded PNG is malformed or exceeds the reader's bounds."""
 
 
 def _hex_rgb(value: str) -> tuple[int, int, int]:
@@ -251,38 +261,101 @@ def build_ico(svg_path: Path = ROOT / MARK_SVG) -> bytes:
 
 
 def _decode_png(data: bytes) -> tuple[int, bytes]:
-    if data[:8] != PNG_SIGNATURE:
-        raise ValueError("not a PNG")
-    pos, width, height, idat = 8, 0, 0, b""
-    while pos < len(data):
-        (length,) = struct.unpack(">I", data[pos:pos + 4])
-        kind = data[pos + 4:pos + 8]
-        body = data[pos + 8:pos + 8 + length]
-        if kind == b"IHDR":
-            width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", body)
-            if (depth, colour, interlace) != (8, 6, 0):
-                raise ValueError("PNG is not 8-bit RGBA, non-interlaced")
-        elif kind == b"IDAT":
-            idat += body
-        pos += 12 + length
+    if len(data) > MAX_PNG_BYTES:
+        raise IconFormatError(f"PNG exceeds the {MAX_PNG_BYTES}-byte limit")
+    if len(data) < len(PNG_SIGNATURE) or data[:len(PNG_SIGNATURE)] != PNG_SIGNATURE:
+        raise IconFormatError("not a PNG")
+    pos = len(PNG_SIGNATURE)
+    if pos + 8 > len(data):
+        raise IconFormatError("truncated PNG header")
+    length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+    if kind != b"IHDR" or length != 13:
+        raise IconFormatError("missing or invalid initial IHDR")
+    if length > len(data) - pos - 12:
+        raise IconFormatError("truncated PNG IHDR")
+    width, height, depth, colour, comp, filt, interlace = struct.unpack(">IIBBBBB", data[pos + 8:pos + 21])
+    pos += 12 + length
+    if (depth, colour, comp, filt, interlace) != (8, 6, 0, 0, 0):
+        raise IconFormatError("PNG is not 8-bit RGBA, non-interlaced")
+    if width == 0 or height == 0:
+        raise IconFormatError(f"PNG is empty ({width}x{height})")
     if width != height:
-        raise ValueError("PNG is not square")
-    raw = zlib.decompress(idat)
+        raise IconFormatError("PNG is not square")
+    if width > MAX_PNG_AXIS or height > MAX_PNG_AXIS:
+        raise IconFormatError(f"PNG geometry {width}x{height} exceeds the {MAX_PNG_AXIS}-pixel axis limit")
+
     stride = width * 4
+    row_size = 1 + stride
+    decoded_remaining = height * row_size
+    inflater = zlib.decompressobj()
+    pending = bytearray()
     out = bytearray()
-    for y in range(height):
-        row = raw[y * (stride + 1):(y + 1) * (stride + 1)]
-        if row[0] != 0:
-            raise ValueError("PNG row uses a filter this reader does not undo")
-        out += row[1:]
+
+    def feed_idat(chunk_data: bytes) -> None:
+        nonlocal decoded_remaining
+        while True:
+            output_limit = min(_PNG_BLOCK_BYTES, decoded_remaining + 1)
+            try:
+                raw = inflater.decompress(chunk_data, output_limit)
+            except zlib.error:
+                raise IconFormatError("invalid PNG image data") from None
+            if len(raw) > decoded_remaining:
+                raise IconFormatError(f"PNG image data exceeds the declared {width}x{height} RGBA image")
+            if inflater.unused_data:
+                raise IconFormatError("extra PNG image data after the IDAT stream")
+            decoded_remaining -= len(raw)
+            pending.extend(raw)
+            complete = (len(pending) // row_size) * row_size
+            for offset in range(0, complete, row_size):
+                if pending[offset] != 0:
+                    raise IconFormatError("PNG row uses a filter this reader does not undo")
+                out.extend(pending[offset + 1:offset + row_size])
+            del pending[:complete]
+            chunk_data = inflater.unconsumed_tail
+            if not chunk_data and (inflater.eof or len(raw) < output_limit):
+                return
+
+    saw_iend = False
+    while pos < len(data):
+        if pos + 8 > len(data):
+            raise IconFormatError("truncated PNG chunk header")
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        if length > len(data) - pos - 12:
+            raise IconFormatError("truncated PNG chunk")
+        body_start = pos + 8
+        body_end = body_start + length
+        pos = body_end + 4
+        if kind == b"IEND":
+            if length != 0:
+                raise IconFormatError("invalid PNG IEND")
+            saw_iend = True
+            if pos != len(data):
+                raise IconFormatError("extra PNG data after IEND")
+            break
+        if kind == b"IHDR":
+            raise IconFormatError("duplicate PNG IHDR")
+        if kind == b"IDAT":
+            offset = body_start
+            while offset < body_end:
+                end = min(offset + _PNG_BLOCK_BYTES, body_end)
+                feed_idat(data[offset:end])
+                offset = end
+    if not saw_iend:
+        raise IconFormatError("missing PNG IEND")
+    if not inflater.eof or decoded_remaining != 0:
+        raise IconFormatError(f"incomplete PNG image data for the declared {width}x{height} RGBA image")
     return width, bytes(out)
 
 
 def _decode_bmp(data: bytes) -> tuple[int, bytes]:
+    if len(data) < 40:
+        raise IconFormatError("truncated BMP header")
     _, size, height2, _, bits = struct.unpack("<IiiHH", data[:16])
-    if bits != 32 or height2 != size * 2:
-        raise ValueError("BMP is not a 32-bit square icon image")
+    if bits != 32 or size <= 0 or size > MAX_PNG_AXIS or height2 != size * 2:
+        raise IconFormatError("BMP is not a 32-bit square icon image")
     stride = size * 4
+    if 40 + size * stride > len(data):
+        raise IconFormatError("truncated BMP image data")
     pixels = data[40:40 + size * stride]
     out = bytearray()
     for y in range(size - 1, -1, -1):
@@ -295,15 +368,23 @@ def _decode_bmp(data: bytes) -> tuple[int, bytes]:
 
 def read_ico(data: bytes) -> list[tuple[int, str, bytes]]:
     """Return (size, "bmp" or "png", RGBA rows) for each image in an .ico."""
+    if len(data) > MAX_ICO_BYTES:
+        raise IconFormatError(f"icon file exceeds the {MAX_ICO_BYTES}-byte limit")
+    if len(data) < 6:
+        raise IconFormatError("truncated icon header")
     reserved, kind, count = struct.unpack("<HHH", data[:6])
     if reserved != 0 or kind != 1:
-        raise ValueError("not an icon file")
+        raise IconFormatError("not an icon file")
+    if 6 + 16 * count > len(data):
+        raise IconFormatError("truncated icon directory")
     images = []
     for index in range(count):
         dim, _, _, _, planes, bits, length, offset = struct.unpack(
             "<BBBBHHII", data[6 + 16 * index:22 + 16 * index])
         if planes != 1 or bits != 32:
-            raise ValueError(f"image {index} is not 32-bit")
+            raise IconFormatError(f"image {index} is not 32-bit")
+        if offset > len(data) or length > len(data) - offset:
+            raise IconFormatError(f"image {index} extends past end of icon file")
         body = data[offset:offset + length]
         if body[:8] == PNG_SIGNATURE:
             size, rgba = _decode_png(body)
@@ -312,19 +393,36 @@ def read_ico(data: bytes) -> list[tuple[int, str, bytes]]:
             size, rgba = _decode_bmp(body)
             images.append((size, "bmp", rgba))
         if size != (dim or 256):
-            raise ValueError(f"image {index} is {size} px but its entry says {dim or 256}")
+            raise IconFormatError(f"image {index} is {size} px but its entry says {dim or 256}")
     return images
+
+
+def read_ico_file(path: Path) -> list[tuple[int, str, bytes]]:
+    """Read an .ico file up to MAX_ICO_BYTES and decode its embedded images."""
+    with Path(path).open("rb") as stream:
+        data = stream.read(MAX_ICO_BYTES + 1)
+    if len(data) > MAX_ICO_BYTES:
+        raise IconFormatError(f"icon file exceeds the {MAX_ICO_BYTES}-byte limit")
+    return read_ico(data)
 
 
 def png_image(data: bytes, size: int) -> bytes:
     """The PNG bytes stored in an .ico for ``size`` pixels (sizes above LARGEST_BMP)."""
+    if len(data) > MAX_ICO_BYTES:
+        raise IconFormatError(f"icon file exceeds the {MAX_ICO_BYTES}-byte limit")
+    if len(data) < 6:
+        raise IconFormatError("truncated icon header")
     _, _, count = struct.unpack("<HHH", data[:6])
+    if 6 + 16 * count > len(data):
+        raise IconFormatError("truncated icon directory")
     for index in range(count):
         dim, _, _, _, _, _, length, offset = struct.unpack("<BBBBHHII", data[6 + 16 * index:22 + 16 * index])
+        if offset > len(data) or length > len(data) - offset:
+            raise IconFormatError(f"image {index} extends past end of icon file")
         body = data[offset:offset + length]
         if (dim or 256) == size and body[:8] == PNG_SIGNATURE:
             return body
-    raise ValueError(f"no {size} px PNG image in the icon")
+    raise IconFormatError(f"no {size} px PNG image in the icon")
 
 
 # --- The VERSIONINFO resource script of one executable -------------------------
@@ -490,7 +588,11 @@ def main(argv: list[str] | None = None) -> int:
         size = int(args.png[0])
         Path(args.png[1]).write_bytes(_png(size, render(size)))
     if args.check:
-        committed = read_ico(args.out.read_bytes())
+        try:
+            committed = read_ico_file(args.out)
+        except (OSError, IconFormatError) as exc:
+            print(f"make_app_icon: {args.out}: {exc}", file=sys.stderr)
+            return 1
         fresh = [(size, render(size)) for size in SIZES]
         if [(size, rgba) for size, _, rgba in committed] != fresh:
             print(f"make_app_icon: {args.out} is stale; run python tools/make_app_icon.py", file=sys.stderr)

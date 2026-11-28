@@ -2243,6 +2243,64 @@
       "status": "GAP"
     },
     {
+      "boundary": "App icon .ico and embedded PNG/BMP reader",
+      "id": "python-app-icon-reader",
+      "entry": "tools/make_app_icon.py:read_ico_file tools/make_app_icon.py:read_ico tools/make_app_icon.py:_decode_png tools/make_app_icon.py:_decode_bmp tools/make_app_icon.py:png_image",
+      "source_paths": [
+        "tools/make_app_icon.py"
+      ],
+      "test_paths": [
+        "tools/test_app_icon.py"
+      ],
+      "max_input": "tools/make_app_icon.py:read_ico_file reads at most MAX_ICO_BYTES + 1 bytes (4 MiB cap) from one open handle; read_ico and png_image enforce the same 4 MiB cap on byte buffers. Embedded PNGs are capped at MAX_PNG_BYTES (4 MiB), require non-interlaced 8-bit RGBA with filter 0 and square dimensions up to MAX_PNG_AXIS (1024 px), and validate every chunk span, IEND termination, and zlib EOF.",
+      "tables_nesting": "No recursive structure; flat ICO directory table followed by bounded BMP or PNG entries.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/make_app_icon.py:read_ico_file",
+          "tools/make_app_icon.py:read_ico",
+          "tools/make_app_icon.py:_decode_png",
+          "tools/make_app_icon.py:_decode_bmp"
+        ]
+      },
+      "allocation_time": "File input is capped at 4 MiB before parsing. IHDR dimensions are validated before any zlib inflater exists, and IDAT streams inflate incrementally through zlib.decompressobj with max_length bounded by min(_PNG_BLOCK_BYTES, decoded_remaining + 1) so small inputs cannot expand past the declared RGBA scanlines.",
+      "failure_atomicity": "All bounds and format violations raise IconFormatError (a ValueError subclass). --check catches IconFormatError and OSError, prints a named stderr error, and exits 1 without rewriting the icon.",
+      "harness": "tools/test_app_icon.py",
+      "gap": "Encoded size, geometry, and bounded-inflate ceilings have deterministic regression tests. No dedicated seeded mutation or sanitizer campaign covers this boundary.",
+      "malformed_input_coverage": [
+        "split-IDAT and MAX_PNG_AXIS (1024x1024) PNG accepted; 1025x1025 refused before zlib.decompressobj or zlib.decompress is called",
+        "16 MiB decompression bomb for a 1x1 RGBA PNG refused with observed bounded max_length and output bytes",
+        "oversized .ico file read capped at MAX_ICO_BYTES + 1 bytes and refused visibly by --check",
+        "non-PNG, oversized PNG, empty/non-square/non-RGBA/filtered PNG, trailing bytes after IEND, truncated zlib stream missing Adler-32, trailing zlib data, truncated chunk, missing IEND, duplicate IHDR, and truncated or out-of-range ICO directory entries"
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign for this Python icon reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_app_icon.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
       "boundary": "Supported tooling JSON readers: title runtime config, staging manifests, sweep reports, and the publication profile",
       "id": "python-tooling-json-readers",
       "entry": "tools/title_runtime_config.py:load_config; tools/title_manifest.py:load_manifest; tools/nk_core/prep_engine.py:PreparationEngine._validate_staged_outputs; tools/library_sweep.py:_read_existing_rows; tools/build_public_export.py:load_public_safe_profile",
