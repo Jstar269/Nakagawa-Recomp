@@ -4,8 +4,8 @@
  *
  * Built-in PSP game-decryption key tables (issue #295): the ~PSP tag recipes and
  * the KIRK values the decryption boundary needs, so a user's own game disc
- * decrypts without a key file. Firmware containers are never decrypted: their
- * tags are listed only so the boundary can refuse them by name before any key lookup.
+ * decrypts without a key file. The tags the boundary refuses as firmware are listed so it
+ * can refuse them by name before any key lookup; none of them has a key in the game table.
  * Two user-module tags that firmware and game discs both carry have their own table,
  * nk_psp_disc_library_tags: the boundary opens them only for a file it read itself from
  * PSP_GAME/USRDIR of the user's game disc image (nk_container_decrypt_disc_member).

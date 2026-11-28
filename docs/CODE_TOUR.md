@@ -52,10 +52,11 @@ is checked before use.
 Most retail games ship an encrypted executable. The player decrypts it locally, from the user's
 own disc, the way PPSSPP does. Before a title is built, the player checks it
 (`player_build_compatibility_preflight_for_game()` in `src/player/player_state.c`); for an
-encrypted `EBOOT.BIN` that check calls `player_decrypt_disc_eboot()`, which reads the file from
-the image and decrypts it with `nk_container_decrypt()` in `src/core/nk_psp_container.c` and the
-other `src/core/nk_psp_*.c` files. The same code is also a command-line program, `nk_decrypt`
-(`src/core/nk_decrypt_main.c`). Firmware files are refused by name before any decryption step,
+encrypted `EBOOT.BIN` that check calls `player_decrypt_disc_eboot()`, which, through
+`player_decrypt_disc_file()`, hands the image and the file's path to
+`nk_container_decrypt_disc_member_file()` in `src/core/nk_psp_container.c`; the boundary reads the
+file out of the image itself and decrypts it with the other `src/core/nk_psp_*.c` files. The same code is also a command-line program, `nk_decrypt`
+(`src/core/nk_decrypt_main.c`). The firmware refusal (by tag, by form and, in a disc image, by path) runs before any decryption step,
 and decrypted output never leaves the user's machine.
 
 ## 3. Building the runtime package

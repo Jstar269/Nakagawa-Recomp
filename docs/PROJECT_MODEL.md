@@ -163,7 +163,8 @@ The repository ships source code, documentation and the notices listed in
 firmware files, keys bound to a console or a user, or private traces; its only
 key material is the public game-decryption tables PPSSPP also ships
 (`src/core/nk_psp_builtin_keys.c`). The user supplies the game
-files. Nakagawa decrypts the user's own disc locally with built-in tables and never decrypts firmware. This section is not
+files. Nakagawa decrypts the user's own disc locally with built-in tables and is built to refuse PSP system software
+([how](SETUP.md#encrypted-executables)). This section is not
 legal advice. Check the rules where you live.
 
 The project's operational rules are:

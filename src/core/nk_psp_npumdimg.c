@@ -229,15 +229,15 @@ int nk_pbp_identify(NkPspCtx *ctx, const NkPsarSource *src, NkPbpInfo *out)
         out->payload = NK_PBP_PAYLOAD_FIRMWARE;
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "this package is a PSP system software update; "
-                           "Nakagawa never decrypts firmware");
+                           "Nakagawa refuses it as firmware");
     }
     if (memcmp(psp_head, "~PSP", 4) == 0) {
         const char *what = firmware_tag_name(rd32(psp_head + 0xD0));
         if (what != NULL) {
             out->payload = NK_PBP_PAYLOAD_FIRMWARE;
             return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
-                               "this package carries a %s; Nakagawa never "
-                               "decrypts firmware", what);
+                               "this package carries a %s; Nakagawa refuses "
+                               "it as firmware", what);
         }
     }
     memset(psar_head, 0, sizeof(psar_head));
@@ -250,7 +250,7 @@ int nk_pbp_identify(NkPspCtx *ctx, const NkPsarSource *src, NkPbpInfo *out)
         out->payload = NK_PBP_PAYLOAD_FIRMWARE;
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "this package's DATA.PSAR is a firmware updater "
-                           "archive (PSAR); Nakagawa never decrypts firmware");
+                           "archive (PSAR); Nakagawa refuses it as firmware");
     }
     if (memcmp(psar_head, "PSISOIMG", 8) == 0 || memcmp(psar_head, "PSTITLEIMG", 10) == 0) {
         out->payload = NK_PBP_PAYLOAD_PSONE;

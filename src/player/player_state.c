@@ -10403,7 +10403,7 @@ static bool player_is_usable_mips_elf32(const char *path, bool module) {
    destination is the user's and is never replaced. The result is written
    beside it, checked against the shared PSP ELF32/MIPS layout rule, and only
    then renamed into place, so a failed or interrupted run leaves nothing.
-   Firmware is refused by the boundary before any key is read. The boundary reads the
+   The boundary's firmware refusal runs before any key is read. The boundary reads the
    file out of the image itself, by its path inside it (member_path), so it knows the
    bytes came from the user's disc: that is what lets it open a library module the game
    ships under PSP_GAME/USRDIR and still refuse the same bytes from anywhere else (#3235).
@@ -10507,7 +10507,7 @@ static const char *player_decrypt_plain_reason(const char *status) {
         /* The library modules a game ships in its own folder on the disc are opened
            (#3235); what stops here is system software, or a file signed as it that is
            not one of those. */
-        return "it is PSP system software, or signed like it, which Nakagawa never decrypts";
+        return "it is PSP system software, or signed like it, which Nakagawa refuses";
     }
     if (strcmp(status, "MALFORMED_INPUT") == 0 || strcmp(status, "INTEGRITY_FAILURE") == 0 ||
         strcmp(status, "DECOMPRESS_FAILURE") == 0) {
@@ -11039,7 +11039,7 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
     case NK_PSP_ERR_FIRMWARE:
         player_psn_result(code, code_size, "FIRMWARE_OUT_OF_SCOPE", message, message_size,
                           "This package is PSP system software (a firmware update). "
-                          "Nakagawa never decrypts firmware.");
+                          "Nakagawa refuses it as firmware.");
         return false;
     case NK_PSP_ERR_UNSUPPORTED:
         if (info.payload == NK_PBP_PAYLOAD_OTHER) {
