@@ -291,7 +291,7 @@ Nakagawa Recomp is an independent fan project. It is not affiliated with or endo
 Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are trademarks of Sony Interactive
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc
-locally with the public game key tables PPSSPP ships; it never downloads games and is built to refuse firmware.
+locally with the public game key tables PPSSPP ships; it never downloads games and never decrypts firmware.
 
 Rights holders with a concern about anything here can contact the maintainer privately through
 [GitHub private reporting](https://github.com/Jstar269/Nakagawa-Recomp/security/advisories/new) or the contact on
