@@ -8,57 +8,136 @@ Route evidence for a visual issue is only as good as the comparison behind it, a
 per-pixel agreement over an optional crop, so a claim that a scene renders identically
 across two routes can be stated as a number.
 
-Only the exact subset ppm2png.py emits is supported: 8-bit RGB, non-interlaced, one
-IDAT stream, filter type 0 on every scanline. Anything else is rejected loudly rather
-than silently mis-decoded.
+Supports non-interlaced 8-bit RGB with filter type 0 on every scanline, including
+a single compressed stream split across multiple IDAT chunks. The file and the
+filtered scanlines are each limited to 128 MiB, and each axis to 8192 pixels.
 
 Usage:
   python tools/pngcmp.py a.png b.png [--crop x0,y0,x1,y1] [--tolerance N]
 """
 
 import argparse
+import io
 import struct
 import sys
+from typing import BinaryIO, Callable
 import zlib
 
 
-def decode(path):
-    with open(path, "rb") as f:
-        data = f.read()
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise SystemExit(f"{path}: not a PNG")
-    pos, idat, hdr = 8, [], None
-    while pos < len(data):
-        (length,) = struct.unpack(">I", data[pos:pos + 4])
-        tag = data[pos + 4:pos + 8]
-        payload = data[pos + 8:pos + 8 + length]
-        if tag == b"IHDR":
-            hdr = struct.unpack(">IIBBBBB", payload)
-        elif tag == b"IDAT":
-            idat.append(payload)
-        elif tag == b"IEND":
-            break
-        pos += 12 + length
-    if hdr is None:
-        raise SystemExit(f"{path}: no IHDR")
-    w, h, depth, color, comp, filt, interlace = hdr
-    if (depth, color, interlace) != (8, 2, 0):
-        raise SystemExit(f"{path}: unsupported PNG (depth={depth} color={color} interlace={interlace})")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# This offline comparison budget includes 8K RGB images and existing capture output.
+MAX_FILE_BYTES = 128 * 1024 * 1024
+MAX_FILTERED_BYTES = 128 * 1024 * 1024
+MAX_AXIS = 8192
+_BLOCK_BYTES = 64 * 1024
+
+
+def _decode_rows(stream: BinaryIO, path, emit_row: Callable[[bytes], object],
+                 observe_input: Callable[[bytes], object] | None = None) -> tuple[int, int]:
+    """Consume a PNG after its signature, delivering each checked RGB row."""
+    file_remaining = MAX_FILE_BYTES - len(PNG_SIGNATURE)
+
+    def read_exact(size: int) -> bytes:
+        nonlocal file_remaining
+        if size > file_remaining:
+            raise SystemExit(f"{path}: PNG exceeds the file byte limit of {MAX_FILE_BYTES} bytes")
+        data = stream.read(size)
+        if len(data) != size:
+            raise SystemExit(f"{path}: truncated PNG chunk")
+        file_remaining -= size
+        if observe_input is not None:
+            observe_input(data)
+        return data
+
+    length, tag = struct.unpack(">I4s", read_exact(8))
+    if tag != b"IHDR" or length != 13:
+        raise SystemExit(f"{path}: missing or invalid initial IHDR")
+    w, h, depth, color, comp, filt, interlace = struct.unpack(">IIBBBBB", read_exact(13))
+    read_exact(4)  # Consume CRC framing without validating the checksum.
+    if (depth, color, comp, filt, interlace) != (8, 2, 0, 0, 0):
+        raise SystemExit(f"{path}: unsupported PNG (depth={depth} color={color} compression={comp} "
+                         f"filter={filt} interlace={interlace})")
     if w == 0 or h == 0:
         raise SystemExit(f"{path}: empty image ({w}x{h})")
-    raw = zlib.decompress(b"".join(idat))
-    stride = w * 3
-    if len(raw) != h * (stride + 1):
-        # A short stream would give short rows that index past their end later; a long one
-        # carries data the header does not describe.
-        raise SystemExit(f"{path}: image data is {len(raw)} bytes; {w}x{h} RGB needs {h * (stride + 1)}")
+    if w > MAX_AXIS or h > MAX_AXIS:
+        raise SystemExit(f"{path}: PNG geometry {w}x{h} exceeds the {MAX_AXIS}-pixel axis limit")
+    row_size = 1 + w * 3
+    decoded_remaining = h * row_size
+    if decoded_remaining > MAX_FILTERED_BYTES:
+        raise SystemExit(f"{path}: PNG geometry {w}x{h} exceeds the decoded byte limit of {MAX_FILTERED_BYTES} bytes")
+
+    inflater = zlib.decompressobj()
+    pending = bytearray()
+    row = 0
+
+    def feed_idat(data: bytes) -> None:
+        nonlocal decoded_remaining, row
+        while True:
+            # A positive maximum is mandatory. One extra byte detects excess
+            # without materializing any more of an overlong stream.
+            output_limit = min(_BLOCK_BYTES, decoded_remaining + 1)
+            try:
+                raw = inflater.decompress(data, output_limit)
+            except zlib.error:
+                raise SystemExit(f"{path}: invalid PNG image data") from None
+            if len(raw) > decoded_remaining:
+                raise SystemExit(f"{path}: PNG image data exceeds the declared {w}x{h} RGB image")
+            if inflater.unused_data:
+                raise SystemExit(f"{path}: extra PNG image data after the IDAT stream")
+            decoded_remaining -= len(raw)
+            pending.extend(raw)
+            complete = len(pending) // row_size * row_size
+            for offset in range(0, complete, row_size):
+                if pending[offset] != 0:
+                    raise SystemExit(f"{path}: row {row} uses filter {pending[offset]}; only filter 0 is supported")
+                emit_row(bytes(pending[offset + 1:offset + row_size]))
+                row += 1
+            del pending[:complete]
+            data = inflater.unconsumed_tail
+            # A capped call can have more buffered output even after consuming
+            # its input. Drain it with another bounded call, never flush().
+            if not data and (inflater.eof or len(raw) < output_limit):
+                return
+
+    while True:
+        length, tag = struct.unpack(">I4s", read_exact(8))
+        if length + 4 > file_remaining:
+            raise SystemExit(f"{path}: PNG exceeds the file byte limit of {MAX_FILE_BYTES} bytes")
+        if tag == b"IEND":
+            if length != 0:
+                raise SystemExit(f"{path}: invalid PNG IEND")
+            read_exact(4)
+            break
+        if tag == b"IHDR":
+            raise SystemExit(f"{path}: duplicate PNG IHDR")
+        while length:
+            data = read_exact(min(length, _BLOCK_BYTES))
+            if tag == b"IDAT":
+                feed_idat(data)
+            length -= len(data)
+        read_exact(4)
+    if not inflater.eof or decoded_remaining != 0:
+        raise SystemExit(f"{path}: incomplete PNG image data for the declared {w}x{h} RGB image")
+    if stream.read(1):
+        raise SystemExit(f"{path}: extra PNG file data after IEND")
+    return w, h
+
+
+def decode(path):
     rows = []
-    for y in range(h):
-        off = y * (stride + 1)
-        if raw[off] != 0:
-            raise SystemExit(f"{path}: row {y} uses filter {raw[off]}; only filter 0 is supported")
-        rows.append(raw[off + 1:off + 1 + stride])
+    with open(path, "rb") as stream:
+        if stream.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+            raise SystemExit(f"{path}: not a PNG")
+        w, h = _decode_rows(stream, path, rows.append)
     return w, h, rows
+
+
+def decode_pixels(stream: BinaryIO, path,
+                  observe_input: Callable[[bytes], object] | None = None) -> tuple[int, int, bytes]:
+    """Read a PNG after its signature, with an optional observer of the encoded bytes."""
+    with io.BytesIO() as pixels:
+        w, h = _decode_rows(stream, path, pixels.write, observe_input)
+        return w, h, pixels.getvalue()
 
 
 def main():

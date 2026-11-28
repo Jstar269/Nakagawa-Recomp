@@ -34,12 +34,15 @@ def chunk(tag, payload):
             + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
 
 
-def make_png(color=2, depth=8, interlace=0, filt=0):
+def make_png(color=2, depth=8, interlace=0, filt=0, split_idat=False):
     px = base_pixels()
     raw = b"".join(bytes([filt]) + px[y * W * 3:(y + 1) * W * 3] for y in range(H))
+    compressed = zlib.compress(raw)
+    idat = (chunk(b"IDAT", compressed[:3]) + chunk(b"IDAT", compressed[3:])
+            if split_idat else chunk(b"IDAT", compressed))
     return (b"\x89PNG\r\n\x1a\n"
             + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, depth, color, 0, 0, interlace))
-            + chunk(b"IDAT", zlib.compress(raw))
+            + idat
             + chunk(b"IEND", b""))
 
 
@@ -69,6 +72,108 @@ class PngCmpTests(unittest.TestCase):
         w, h, rows = pngcmp.decode(self.convert("a", px))
         self.assertEqual((w, h), (W, H))
         self.assertEqual(b"".join(rows), px)
+
+    def test_valid_split_idat_stream_at_inclusive_budgets(self):
+        data = make_png(split_idat=True)
+        stream = io.BytesIO(data)
+        inflater = zlib.decompressobj()
+        filtered_size = (W * 3 + 1) * H
+        remaining = filtered_size
+
+        def require_bounded_read(size=-1):
+            self.assertGreater(size, 0)
+            self.assertLessEqual(size, 13)  # IHDR is the largest fixed-size read.
+            return io.BytesIO.read(stream, size)
+
+        test = self
+
+        class CheckedInflater:
+            def __getattr__(self, name):
+                return getattr(inflater, name)
+
+            def decompress(self, payload, max_length=0):
+                nonlocal remaining
+                test.assertGreater(max_length, 0)
+                test.assertLessEqual(max_length, min(7, remaining + 1))
+                raw = inflater.decompress(payload, max_length)
+                remaining -= len(raw)
+                return raw
+
+        with (
+            patch("builtins.open", return_value=stream),
+            patch.object(stream, "read", side_effect=require_bounded_read),
+            patch.object(pngcmp, "MAX_FILE_BYTES", len(data), create=True),
+            patch.object(pngcmp, "MAX_FILTERED_BYTES", filtered_size, create=True),
+            patch.object(pngcmp, "MAX_AXIS", max(W, H), create=True),
+            patch.object(pngcmp, "_BLOCK_BYTES", 7, create=True),
+            patch.object(pngcmp.zlib, "decompressobj", return_value=CheckedInflater()),
+        ):
+            w, h, rows = pngcmp.decode("synthetic.png")
+        self.assertEqual((w, h, b"".join(rows)), (W, H, base_pixels()))
+        self.assertEqual(remaining, 0)
+
+    def test_valid_png_is_refused_beyond_reduced_file_and_geometry_limits(self):
+        path = self.convert("limits", base_pixels())
+        with patch.object(pngcmp, "MAX_FILE_BYTES", path.stat().st_size - 1, create=True):
+            with self.assertRaisesRegex(SystemExit, "file byte limit"):
+                pngcmp.decode(path)
+        limits = {"MAX_FILTERED_BYTES": (W * 3 + 1) * H - 1, "MAX_AXIS": max(W, H) - 1}
+        for field, limit in limits.items():
+            with self.subTest(limit=field), patch.object(pngcmp, field, limit, create=True):
+                with patch.object(pngcmp.zlib, "decompressobj") as inflater:
+                    with self.assertRaisesRegex(SystemExit, "decoded byte limit|axis limit"):
+                        pngcmp.decode(path)
+                inflater.assert_not_called()
+
+    def test_real_limits_accept_8k_rgb_and_refuse_one_over_before_inflating(self):
+        def png(w, h, idat_chunks):
+            return (b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                    + b"".join(chunk(b"IDAT", c) for c in idat_chunks)
+                    + chunk(b"IEND", b""))
+
+        # 8192 x 4320 RGB, the largest picture the project compares, at the real limits.
+        row = b"\x00" + bytes((x * 3 + c) & 0xFF for x in range(8192) for c in range(3))
+        packer = zlib.compressobj(1)
+        stream = b"".join(packer.compress(row) for _ in range(4320)) + packer.flush()
+        path = self.dir / "8k.png"
+        path.write_bytes(png(8192, 4320, [stream]))
+        w, h, rows = pngcmp.decode(path)
+        self.assertEqual((w, h, len(rows)), (8192, 4320, 4320))
+        self.assertTrue(rows[0] == rows[-1] == row[1:])
+        del rows
+
+        # The geometry checks run on the header alone: one pixel or one row over is refused
+        # before any zlib object exists, and the last accepted height reaches the stream.
+        rows_at_limit = (128 * 1024 * 1024) // (1 + 8192 * 3)
+        cases = {
+            (8193, 1): "8193x1 exceeds the 8192-pixel axis limit",
+            (1, 8193): "1x8193 exceeds the 8192-pixel axis limit",
+            (8192, rows_at_limit + 1): "exceeds the decoded byte limit of 134217728 bytes",
+            (8192, rows_at_limit): "incomplete PNG image data",
+        }
+        for (cw, ch), message in cases.items():
+            with self.subTest(geometry=f"{cw}x{ch}"):
+                path = self.dir / f"geometry-{cw}x{ch}.png"
+                path.write_bytes(png(cw, ch, []))
+                with patch.object(pngcmp.zlib, "decompressobj", wraps=zlib.decompressobj) as inflater:
+                    with self.assertRaisesRegex(SystemExit, message):
+                        pngcmp.decode(path)
+                self.assertEqual(inflater.called, ch == rows_at_limit)
+
+        # A stream that inflates past the declared image is refused by name, and data after the
+        # end of the zlib stream is refused, not ignored.
+        complete = zlib.compress(b"\x00" + bytes(3))
+        cases = {
+            "expands": ([zlib.compress(bytes(16 * 1024 * 1024), 9)], "exceeds the declared 1x1 RGB image"),
+            "trailing": ([complete, zlib.compress(b"x")], "extra PNG image data after the IDAT stream"),
+        }
+        for name, (idat, message) in cases.items():
+            with self.subTest(name):
+                path = self.dir / f"{name}.png"
+                path.write_bytes(png(1, 1, idat))
+                with self.assertRaisesRegex(SystemExit, message):
+                    pngcmp.decode(path)
 
     def test_a_truncated_or_foreign_ppm_is_refused_and_writes_no_png(self):
         px = base_pixels()

@@ -51,7 +51,7 @@ was on).
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -153,22 +153,30 @@ def parse_ppm(data: bytes, label: str = "frame") -> Frame:
     return Frame(width, height, pixels)
 
 
-def load_picture(path: Path) -> Frame:
+def _read_picture(path: Path, *,
+                  observe_png: Callable[[bytes], object] | None = None) -> Frame | bytes:
+    """Read a checked PNG frame or the original bytes for P6 parsing."""
+    import pngcmp  # the project's RGB PNG subset
+
     path = Path(path)
     try:
-        data = path.read_bytes()
+        with path.open("rb") as stream:
+            prefix = stream.read(len(pngcmp.PNG_SIGNATURE))
+            if prefix != pngcmp.PNG_SIGNATURE:
+                return prefix + stream.read()
+            if observe_png is not None:
+                observe_png(prefix)
+            width, height, pixels = pngcmp.decode_pixels(stream, path, observe_png)
     except OSError as exc:
         raise PictureError(f"{path.name}: {exc.strerror or exc}") from None
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        import pngcmp  # the project's RGB PNG subset; rejects anything else loudly
-        try:
-            width, height, rows = pngcmp.decode(path)
-        except SystemExit as exc:
-            raise PictureError(str(exc)) from None
-        except Exception as exc:  # a truncated or corrupt stream: struct, zlib, index errors
-            raise PictureError(f"{path.name}: corrupt PNG ({type(exc).__name__})") from None
-        return Frame(width, height, b"".join(rows))
-    return parse_ppm(data, path.name)
+    except SystemExit as exc:
+        raise PictureError(str(exc)) from None
+    return Frame(width, height, pixels)
+
+
+def load_picture(path: Path) -> Frame:
+    picture = _read_picture(path)
+    return picture if isinstance(picture, Frame) else parse_ppm(picture, Path(path).name)
 
 
 # ---- the metric -----------------------------------------------------------------------------
@@ -211,14 +219,20 @@ def judge(measured: Verdict, max_percent: float) -> Verdict:
                    measured.total, measured.max_delta)
 
 
-def compare_files(reference: Path, frame: Path, threshold: int = 0,
-                  max_percent: float = 0.0) -> Verdict:
+def _read_reference(reference: Path) -> Frame | Verdict:
     try:
-        ref = load_picture(reference)
+        return load_picture(reference)
     except PictureError as exc:
         if not Path(reference).exists():
             return Verdict(SKIP, "no-reference")
         return Verdict(FAIL, f"unreadable-reference ({exc})")
+
+
+def compare_files(reference: Path, frame: Path, threshold: int = 0,
+                  max_percent: float = 0.0) -> Verdict:
+    ref = _read_reference(reference)
+    if isinstance(ref, Verdict):
+        return ref
     try:
         got = load_picture(frame)
     except PictureError as exc:
@@ -285,29 +299,46 @@ def present_upscale_of(env: Mapping[str, str]) -> str:
     return value if movie == DEFAULT_PRESENT_UPSCALE else f"{value}+movie-{movie}"
 
 
-def accept(frame: Path, reference: Path, commit: str | None = None,
-           slice_us: int = DEFAULT_SLICE_US, present_upscale: str | None = None) -> dict:
-    """Store ``frame`` as the reference. Only an explicit command ever replaces one."""
+def _check_reference_destination(reference: Path) -> Path:
     reference = Path(reference)
     if inside_tracked_checkout(reference):
         raise PictureError("reference path is inside this checkout; references are game "
                            "pixels and stay in the title's private folder")
-    got = load_picture(frame)
     if reference.suffix.lower() != ".ppm":
         raise PictureError("reference must be a .ppm file")
+    return reference
+
+
+def accept(frame: Path, reference: Path, commit: str | None = None,
+           slice_us: int = DEFAULT_SLICE_US, present_upscale: str | None = None) -> dict:
+    """Store ``frame`` as the reference. Only an explicit command ever replaces one."""
+    target = _check_reference_destination(reference)
+    source = _read_picture(frame)
+    if isinstance(source, Frame):
+        return _store_reference(target, source, None, commit, slice_us, present_upscale)
+    got = parse_ppm(source, Path(frame).name)
+    return _store_reference(target, got, source, commit, slice_us, present_upscale)
+
+
+def _store_reference(reference: Path, got: Frame, original_ppm: bytes | None,
+                     commit: str | None, slice_us: int, present_upscale: str | None) -> dict:
+    parts = ((original_ppm,) if original_ppm is not None
+             else (b"P6\n%d %d\n255\n" % (got.width, got.height), got.pixels))
     reference.parent.mkdir(parents=True, exist_ok=True)
-    data = Path(frame).read_bytes()
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        data = b"P6\n%d %d\n255\n" % (got.width, got.height) + got.pixels
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part)
     meta = {"commit": commit or _head_commit(), "width": got.width, "height": got.height,
-            "sha256": hashlib.sha256(data).hexdigest(), "slice_us": slice_us}
+            "sha256": digest.hexdigest(), "slice_us": slice_us}
     if present_upscale is not None:  # known only for a frame this gate captured
         meta["present_upscale"] = present_upscale
     side = sidecar_path(reference)
     side_tmp = side.with_name(side.name + ".tmp")
     side_tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     tmp = reference.with_name(reference.name + ".tmp")
-    tmp.write_bytes(data)
+    with tmp.open("wb") as stream:
+        for part in parts:
+            stream.write(part)
     os.replace(side_tmp, side)
     os.replace(tmp, reference)
     return meta
@@ -495,30 +526,46 @@ def run_route(route_path: Path, runs: int = 1, work_root: Path | None = None,
             if frame is None:
                 return title, capture_failure(how)
             frames.append(frame)
+        first_hash = hashlib.sha256()
         try:
-            load_picture(frames[0])
+            first = _read_picture(frames[0], observe_png=first_hash.update if len(frames) > 1 else None)
+            first_ppm = first if isinstance(first, bytes) else None
+            got = parse_ppm(first, frames[0].name) if isinstance(first, bytes) else first
         except PictureError as exc:
             return title, Verdict(FAIL, f"unreadable-frame ({exc})")
-        if len(frames) > 1:
-            first = frames[0].read_bytes()
-            for other in frames[1:]:
-                if other.read_bytes() != first:
-                    try:
-                        pct = judge(compare_frames(parse_ppm(first),
-                                                   parse_ppm(other.read_bytes())), 0.0)
-                    except PictureError as exc:
-                        return title, Verdict(FAIL, f"nondeterministic unreadable-frame ({exc})")
-                    return title, Verdict(FAIL, f"nondeterministic {pct.detail}", pct.percent,
-                                          pct.over, pct.differing, pct.total, pct.max_delta)
+        del first
+        # A repeat must match the verified first capture. PNG repeats compare the SHA-256 of
+        # their encoded bytes, taken during the bounded decode, so no file is read twice; each
+        # decoded repeat is released before the next one is read.
+        for other in frames[1:]:
+            later_hash = hashlib.sha256()
+            try:
+                later = _read_picture(other, observe_png=later_hash.update)
+                if isinstance(later, Frame) or first_ppm is None:
+                    if first_ppm is None and isinstance(later, Frame) and later_hash.digest() == first_hash.digest():
+                        del later
+                        continue
+                    return title, Verdict(FAIL, "nondeterministic encoded picture differs")
+                if later == first_ppm:
+                    del later
+                    continue
+                pct = judge(compare_frames(got, parse_ppm(later, other.name)), 0.0)
+            except PictureError as exc:
+                return title, Verdict(FAIL, f"nondeterministic unreadable-frame ({exc})")
+            return title, Verdict(FAIL, f"nondeterministic {pct.detail}", pct.percent,
+                                  pct.over, pct.differing, pct.total, pct.max_delta)
         if accept_frame:
             try:
-                meta = accept(frames[0], reference, slice_us=slice_us_of(env),
-                              present_upscale=present_upscale_of(env))
+                target = _check_reference_destination(reference)
+                meta = _store_reference(target, got, first_ppm, None,
+                                        slice_us_of(env), present_upscale_of(env))
             except PictureError as exc:
                 return title, Verdict(NOT_RUN, f"accept-refused ({exc})")
             return title, Verdict(ACCEPTED, f"{meta['width']}x{meta['height']} "
                                             f"commit={meta['commit']} {how}")
-        verdict = compare_files(reference, frames[0], threshold, max_percent)
+        del first_ppm
+        ref = _read_reference(reference)
+        verdict = ref if isinstance(ref, Verdict) else judge(compare_frames(ref, got, threshold), max_percent)
         if verdict.status == FAIL:
             how += _slice_note(reference, slice_us_of(env))
         if verdict.status in (PASS, FAIL):
