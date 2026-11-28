@@ -218,6 +218,7 @@ new human approval for every implementation edit.
 | `project_authored_attested`, `upstream_derived`, `generated_from_public_source` | yes | no; automated content binding and CI apply |
 | `reviewed_documentation`, `reviewed_configuration`, `public_factual_metadata`, `reviewed_other` | no, deterministic | no |
 | `synthetic_fixture` (non-executable data under `tests/fixtures/`, synthetic tests that are pure data) | no, deterministic | no |
+| `synthetic_fixture` for a project test the [test-file class rule](#the-test-file-class-rule) admits | no; the rule reads the bytes at every head | no, while the rule still admits them |
 | `unresolved` | cannot be published | — |
 
 Deterministic classes describe what a file *is* by its path shape, so they can
@@ -231,6 +232,8 @@ refreshed only on implementation-grade authority with an exact record; a
 strict caller may also require a legacy blob approval -- a filename such as
 `tools/test_*.py` can no more certify an executable test as synthetic data than
 a `docs/` prefix can certify a script as documentation (`ADMISSION_CLASS_ESCAPE`).
+The one exception is the [test-file class rule](#the-test-file-class-rule): it reads
+the bytes as well as the path, and a file it refuses keeps this route.
 
 An approval must cite the exact record already covering that path and a
 classification agreeing with what authority derives; a mismatch is refused rather
@@ -537,6 +540,71 @@ entirely (its `refresh` block records the operation). The admission transaction
 audit lives in the external authority document and the commit that carried it,
 not inside the canonical ledger.
 
+## The test-file class rule
+
+A new project test needs no exact record in the private detailed ledger, no admission and no policy delta when the
+trusted test-file class rule admits it (owner decision, 2026-11-28: "Minimize any unnecessary stuff with test file
+provenances"; #3231). Before the rule, each new test took three private records and a private push, and its pull
+request's **Trusted provenance attestation** stayed red until then.
+
+**What it admits.** `provenance_ledger.rule_refusal_for_test_file` returns no reason for a path and its bytes when
+all of these hold:
+
+* the path is `tools/test_<name>.py`, `tests/native/test_<name>.c` or `tests/native/<name>_selftest.c`
+  (`[a-z0-9_]`), and the name matches none of the patterns `tools/policy_sync.py --apply` never adds on its own
+  (fonts, binary formats, PGF/PGD, key, secret, token, oracle and private-input words);
+* the file is UTF-8 with LF line endings, no NUL and no byte-order mark, and at most 1 MiB;
+* it opens with the project's own header: `SPDX-License-Identifier: GPL-3.0-or-later` and
+  `Copyright (C) <year> the Nakagawa Recomp authors`, after an optional `#!/usr/bin/env python3`;
+* after that header it carries no licence identifier, copyright notice or licence wording, no "ported from",
+  "translated from", "adapted from", "copied from" or "lifted from", and no encoded blob (a base64 or hex run of
+  200 characters, 128 `\x..` escapes, 256 hexadecimal or 512 decimal list values);
+* it is a test: the Python file parses (nothing runs) to a module with a `unittest` `TestCase` that has a `test`
+  method, and its `if __name__ ...` block, if any, only calls `unittest.main()`; the C file defines `int main(`;
+* no file other than a test imports it (Python `import`/`from`, `importlib.import_module`) or includes it
+  (C `#include`).
+
+Such a path takes the class `synthetic_fixture` with the path-reviewed census evidence every unrecorded test path
+already had (a `<name>_selftest.c` gets it too, where before it was `unresolved`). An exact trusted record, when one
+exists, still decides its claim. Everything else keeps the per-path route unchanged: test data under
+`tests/fixtures/` (data can carry bytes no reviewer reads), headers, helpers and harnesses, and any test the rule
+refuses, which includes a test inherited from or ported from another project that keeps that project's header or
+notices.
+
+**Where it takes effect.** The rule is code in the trusted checkout: the hosted attestation runs the default
+branch's `tools/provenance_ledger.py` and `tools/provenance_attest_verify.py` against the candidate's Git objects,
+so a pull request cannot change the rule it is judged by, and a change to the rule is a CI-protected change the
+owner approves. No byte the candidate writes grants anything: each condition can only withhold the rule.
+
+* *Exact record.* An added or changed test path with no exact record is accepted when the rule admits its bytes at
+  that head (`_exact_record_finding_for_change`); otherwise it is `TRUSTED_PATH_MISSING` as before. An edit that
+  later breaks a condition (a ported block with its notice, an encoded blob) needs an exact record from then on.
+* *Profile change.* `provenance_attest_verify.rule_test_split` takes out of the profile change every added path that
+  is new to the base tree, unclassified by the base profile, included by the candidate profile and admitted by the
+  rule, and every dropped test-shaped path whose file is gone. When nothing else changed, no policy-delta authority
+  is needed. Otherwise an authority must equal, byte for byte, the derivation of what is left (an admission made
+  with the rule) or of the whole change (one made before it, which named the test too); anything else fails as
+  before. A test moved out of a base exclusion, or added beside any other profile change, still needs that change
+  admitted.
+* *Lookup.* Both attestation workflows first run `--policy-delta-key-v4-residual`. It prints `none` when the rule
+  leaves nothing, and no authority is fetched. Otherwise the workflow fetches the V4 delta under the whole change's
+  name (`--policy-delta-key-v4`), then, after a confirmed 404, under the residual name, then falls back to V3 and
+  the legacy layouts as before.
+* *Tools.* `tools/contrib_refresh.py` adds a covered test to the profile (or drops a deleted one), writes its ledger
+  entry and stages both, byte for byte what `tools/provenance_refresh.py` generates from the trusted side.
+  `tools/provenance_refresh.py` needs no delta for such a test and finds a residual delta beside the trusted ledger.
+  `tools/admit_paths.py` refuses to admit a test the rule covers (`ADMISSION_NOT_NEEDED`), so a delta is never filed
+  under a name the attestation does not look up, and `--compose-v4` composes what the rule leaves of a batch
+  (`COMPOSE_V4_NOT_NEEDED` when that is nothing).
+
+**What it cannot see.** The rule decides from a test's own bytes and the tree's imports, so it trusts what review
+and the publication audit already check for every edit of an existing file: that a file written to look
+project-authored is. Someone who strips a third-party notice and the origin wording from copied code can pass it,
+as they could by pasting the same code into an existing implementation file, which has needed no new admission since
+exact records began to cover a path across revisions. A test the rule admits cannot be imported by a tool without
+losing the rule, and a C test with its own `main` cannot be linked into the player. Review, hosted CI and the
+publication audit, which reads every byte of the candidate tree, still apply.
+
 ## Trusted admission of a genuinely new public path
 
 `refresh-reviewed` can only re-attest bytes on a path a trusted baseline
@@ -608,7 +676,8 @@ exact-path/exact-bytes review alone, and the deterministic classifier derives
 the class; the entry carries no record id. Executable tests/tools, source and
 script files, CI workflows/actions, build/packaging fragments, and pre-commit
 hook/config surfaces can never use a deterministic class even when their path
-resembles one (`ADMISSION_CLASS_ESCAPE`). An implementation/source path
+resembles one (`ADMISSION_CLASS_ESCAPE`); a test the
+[test-file class rule](#the-test-file-class-rule) admits needs no admission at all. An implementation/source path
 additionally requires an exact `records` entry in the external trusted detailed
 ledger, plus an authority statement declaring `origin_kind`
 (`authored_from_scratch`, `derived_adapted`, or `third_party`), an origin
@@ -648,7 +717,9 @@ gates.
 ## Step by step: a pull request that adds a public path
 
 The sections above define each command. This is the order that works for an ordinary pull request that adds or
-removes a public file, with the failure each skipped step produces. The maintainer runs these steps. A
+removes a public file, with the failure each skipped step produces. A test the
+[test-file class rule](#the-test-file-class-rule) covers skips every step: `make contrib-refresh` publishes it, and
+the steps below concern only the pull request's other new paths. The maintainer runs these steps. A
 contributor's pull request only says where each new file came from
 ([`AGENTS.md`](../AGENTS.md#new-files-what-to-put-in-the-pull-request)) and leaves the rest to the maintainer.
 
@@ -884,7 +955,9 @@ Its name depends on the two profiles alone. It is the SHA-256 of the canonical s
 (sorted keys, two-space JSON, one final LF). The name therefore does not move when a claim-bound file is edited.
 Both attestation workflows derive it from the trusted checkout with
 `python tools/provenance_attest_verify.py --policy-delta-key-v4 --base <base> --candidate <head>` and fetch it at
-the pinned authority revision. Only an HTTP 404 falls back to the V3 name and then to the V1/V2 layouts; any other fetch error fails the job.
+the pinned authority revision. When the [test-file class rule](#the-test-file-class-rule) took tests out of the
+change, an HTTP 404 there is followed by a lookup under `--policy-delta-key-v4-residual`, the name of what is left.
+Only an HTTP 404 falls back to the V3 name and then to the V1/V2 layouts; any other fetch error fails the job.
 
 The name only selects. The verifier derives the document again from the base profile, the candidate profile, the
 candidate's blobs and the trusted records, with each path's binding taken from the fetched document. It requires
@@ -900,8 +973,9 @@ the fetched bytes to equal the derived document exactly. Beyond the V3 refusals 
 
 What it still protects:
 
-* An added or removed path still needs a delta on the private `main`. The candidate cannot supply it, and the
-  verifier refuses any profile change the delta does not record.
+* An added or removed path still needs a delta on the private `main`, except a test the trusted
+  [test-file class rule](#the-test-file-class-rule) covers. The candidate cannot supply it, and the verifier
+  refuses any profile change the delta does not record.
 * A claim cannot change silently. Editing the trusted record, or moving a path to a class the gate derives
   differently, breaks the exact comparison. Because the record decides the claim, a contributor cannot edit their
   way into another one.

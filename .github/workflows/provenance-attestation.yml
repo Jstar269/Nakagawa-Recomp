@@ -318,106 +318,136 @@ jobs:
           echo "base policy sha256 ${base_policy_sha}"
           echo "candidate policy sha256 ${candidate_policy_sha}"
           if [ "${base_policy_sha}" != "${candidate_policy_sha}" ]; then
-            # v4-policy-delta-lookup:begin (the same block in both attestation workflows)
-            # A V4 authority binds each added path to its origin claim (the trusted record's class,
-            # upstream, revision and licence), and to its SHA-256 only where the admission declared a
-            # byte-identical import. It is stored under the SHA-256 of its selector, which the
-            # trusted checkout's verifier derives from the base and candidate profiles alone, so an
-            # edit to an admitted file selects the same decision. The name only selects: the
-            # verifier derives the whole document again, claims and byte bindings included, and
-            # requires the fetched bytes to equal it exactly. A failed derivation fails this step.
-            v4_name="$(python tools/provenance_attest_verify.py --repo "${GITHUB_WORKSPACE}" \
-              --base "${BASE_SHA}" --candidate "${HEAD_SHA}" --policy-delta-key-v4)"
-            [[ "${v4_name}" =~ ^[0-9a-f]{64}$ ]] || { echo "V4 policy delta name malformed" >&2; exit 1; }
-            if gh api \
-              -H "Accept: application/vnd.github.raw" \
-              "repos/${TRUSTED_REPO}/contents/docs/provenance/policy-deltas-v4/${v4_name}.json?ref=${authority_sha}" \
-              > "${RUNNER_TEMP}/trusted/policy-delta-authority.json" 2> "${RUNNER_TEMP}/trusted/v4-lookup.err"; then
-              echo "V4 policy delta authority ${v4_name} materialized"
-              echo "policy_delta_authority=${RUNNER_TEMP}/trusted/policy-delta-authority.json" >> "${GITHUB_OUTPUT}"
+            # test-file-class-rule-lookup:begin (the same block in both attestation workflows)
+            # The trusted checkout's verifier first takes out of the profile change every test file
+            # the trusted test-file class rule admits from its path and its bytes alone
+            # (docs/PUBLICATION_READINESS.md, "The test-file class rule"). It prints "none" when
+            # nothing else changed, and then no authority is needed. Otherwise it prints the V4 name
+            # of what is left: an admission made with the rule files its delta under that name, one
+            # made before it under the name of the whole change. A failed derivation fails this step.
+            residual_name="$(python tools/provenance_attest_verify.py --repo "${GITHUB_WORKSPACE}" \
+              --base "${BASE_SHA}" --candidate "${HEAD_SHA}" --policy-delta-key-v4-residual)"
+            # test-file-class-rule-lookup:end
+            if [ "${residual_name}" = "none" ]; then
+              echo "the profile change only adds or drops test files the test-file class rule admits; no policy delta authority required"
             else
-              # Only a confirmed absence falls back to an admission from before V4; any other
-              # lookup error fails this step.
-              if ! grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/v4-lookup.err"; then
-                cat "${RUNNER_TEMP}/trusted/v4-lookup.err" >&2
-                echo "the V4 policy delta lookup failed for a reason other than its absence" >&2
-                exit 1
-              fi
-              rm -f "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
-              # v3-policy-delta-lookup:begin (the same block in both attestation workflows)
-              # No V4 authority: an admission from before V4 left a V3 authority (#1673). It records
-              # only this change: the added paths with their admitted SHA-256, the removed paths,
-              # the exclude-list and rule changes. It stays valid when unrelated paths land. The
-              # trusted checkout's verifier derives it from the base and candidate profiles and the
-              # candidate's blobs; its SHA-256 is the stored file's name. The name only selects: the
-              # verifier derives the document again and requires the fetched bytes to equal it
-              # exactly. A failed derivation fails this step.
-              v3_name="$(python tools/provenance_attest_verify.py --repo "${GITHUB_WORKSPACE}" \
-                --base "${BASE_SHA}" --candidate "${HEAD_SHA}" --policy-delta-key)"
-              [[ "${v3_name}" =~ ^[0-9a-f]{64}$ ]] || { echo "V3 policy delta name malformed" >&2; exit 1; }
+              [[ "${residual_name}" =~ ^[0-9a-f]{64}$ ]] || { echo "residual V4 policy delta name malformed" >&2; exit 1; }
+              # v4-policy-delta-lookup:begin (the same block in both attestation workflows)
+              # A V4 authority binds each added path to its origin claim (the trusted record's class,
+              # upstream, revision and licence), and to its SHA-256 only where the admission declared a
+              # byte-identical import. It is stored under the SHA-256 of its selector, which the
+              # trusted checkout's verifier derives from the base and candidate profiles alone, so an
+              # edit to an admitted file selects the same decision. The name only selects: the
+              # verifier derives the whole document again, claims and byte bindings included, and
+              # requires the fetched bytes to equal it exactly. A failed derivation fails this step.
+              v4_name="$(python tools/provenance_attest_verify.py --repo "${GITHUB_WORKSPACE}" \
+                --base "${BASE_SHA}" --candidate "${HEAD_SHA}" --policy-delta-key-v4)"
+              [[ "${v4_name}" =~ ^[0-9a-f]{64}$ ]] || { echo "V4 policy delta name malformed" >&2; exit 1; }
               if gh api \
                 -H "Accept: application/vnd.github.raw" \
-                "repos/${TRUSTED_REPO}/contents/docs/provenance/policy-deltas-v3/${v3_name}.json?ref=${authority_sha}" \
-                > "${RUNNER_TEMP}/trusted/policy-delta-authority.json" 2> "${RUNNER_TEMP}/trusted/v3-lookup.err"; then
-                echo "V3 policy delta authority ${v3_name} materialized"
+                "repos/${TRUSTED_REPO}/contents/docs/provenance/policy-deltas-v4/${v4_name}.json?ref=${authority_sha}" \
+                > "${RUNNER_TEMP}/trusted/policy-delta-authority.json" 2> "${RUNNER_TEMP}/trusted/v4-lookup.err"; then
+                echo "V4 policy delta authority ${v4_name} materialized"
                 echo "policy_delta_authority=${RUNNER_TEMP}/trusted/policy-delta-authority.json" >> "${GITHUB_OUTPUT}"
               else
-                # Only a confirmed absence falls back; any other lookup error fails this step.
-                if ! grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/v3-lookup.err"; then
-                  cat "${RUNNER_TEMP}/trusted/v3-lookup.err" >&2
-                  echo "the V3 policy delta lookup failed for a reason other than its absence" >&2
+                # Only a confirmed absence falls back to an admission from before V4; any other
+                # lookup error fails this step.
+                if ! grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/v4-lookup.err"; then
+                  cat "${RUNNER_TEMP}/trusted/v4-lookup.err" >&2
+                  echo "the V4 policy delta lookup failed for a reason other than its absence" >&2
                   exit 1
                 fi
-                # No V3 authority: an admission from before V3 deltas left a V1/V2 record keyed by
-                # both profile digests (nested), or by the candidate digest alone (flat). The
-                # verifier accepts such a record only for a change that adds no path.
                 rm -f "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
-                # legacy-policy-delta-lookup:begin
-                nested_policy_dir="docs/provenance/policy-deltas/${candidate_policy_sha}/${base_policy_sha}"
-                flat_policy_dir="docs/provenance/policy-deltas/${candidate_policy_sha}"
-                # Only a confirmed absence of the nested record falls back to the flat layout; any other
-                # lookup error fails this step, as for V4 and V3. An empty nested record falls back too.
-                nested_found=true
-                if ! gh api \
+                # The delta of what the test-file class rule leaves, when that differs from the whole change.
+                if [ "${residual_name}" != "${v4_name}" ] && gh api \
                   -H "Accept: application/vnd.github.raw" \
-                  "repos/${TRUSTED_REPO}/contents/${nested_policy_dir}/candidate-policy.json?ref=${authority_sha}" \
-                  > "${RUNNER_TEMP}/trusted/candidate-policy.json" 2> "${RUNNER_TEMP}/trusted/nested-lookup.err" || \
-                  ! gh api \
-                    -H "Accept: application/vnd.github.raw" \
-                    "repos/${TRUSTED_REPO}/contents/${nested_policy_dir}/policy-delta-authority.json?ref=${authority_sha}" \
-                    > "${RUNNER_TEMP}/trusted/policy-delta-authority.json" 2> "${RUNNER_TEMP}/trusted/nested-lookup.err"; then
-                  if ! grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/nested-lookup.err"; then
-                    cat "${RUNNER_TEMP}/trusted/nested-lookup.err" >&2
-                    echo "the nested policy delta lookup failed for a reason other than its absence" >&2
+                  "repos/${TRUSTED_REPO}/contents/docs/provenance/policy-deltas-v4/${residual_name}.json?ref=${authority_sha}" \
+                  > "${RUNNER_TEMP}/trusted/policy-delta-authority.json" 2> "${RUNNER_TEMP}/trusted/residual-lookup.err"; then
+                  echo "V4 policy delta authority ${residual_name} (what the test-file class rule leaves) materialized"
+                  echo "policy_delta_authority=${RUNNER_TEMP}/trusted/policy-delta-authority.json" >> "${GITHUB_OUTPUT}"
+                else
+                  if [ "${residual_name}" != "${v4_name}" ] && ! grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/residual-lookup.err"; then
+                    cat "${RUNNER_TEMP}/trusted/residual-lookup.err" >&2
+                    echo "the residual V4 policy delta lookup failed for a reason other than its absence" >&2
                     exit 1
                   fi
-                  nested_found=false
-                fi
-                if [ "${nested_found}" = true ] && \
-                  test -s "${RUNNER_TEMP}/trusted/candidate-policy.json" && \
-                  test -s "${RUNNER_TEMP}/trusted/policy-delta-authority.json"; then
-                  policy_dir="${nested_policy_dir}"
-                else
-                  policy_dir="${flat_policy_dir}"
-                  gh api \
+                  rm -f "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
+                  # v3-policy-delta-lookup:begin (the same block in both attestation workflows)
+                  # No V4 authority: an admission from before V4 left a V3 authority (#1673). It records
+                  # only this change: the added paths with their admitted SHA-256, the removed paths,
+                  # the exclude-list and rule changes. It stays valid when unrelated paths land. The
+                  # trusted checkout's verifier derives it from the base and candidate profiles and the
+                  # candidate's blobs; its SHA-256 is the stored file's name. The name only selects: the
+                  # verifier derives the document again and requires the fetched bytes to equal it
+                  # exactly. A failed derivation fails this step.
+                  v3_name="$(python tools/provenance_attest_verify.py --repo "${GITHUB_WORKSPACE}" \
+                    --base "${BASE_SHA}" --candidate "${HEAD_SHA}" --policy-delta-key)"
+                  [[ "${v3_name}" =~ ^[0-9a-f]{64}$ ]] || { echo "V3 policy delta name malformed" >&2; exit 1; }
+                  if gh api \
                     -H "Accept: application/vnd.github.raw" \
-                    "repos/${TRUSTED_REPO}/contents/${policy_dir}/candidate-policy.json?ref=${authority_sha}" \
-                    > "${RUNNER_TEMP}/trusted/candidate-policy.json"
-                  gh api \
-                    -H "Accept: application/vnd.github.raw" \
-                    "repos/${TRUSTED_REPO}/contents/${policy_dir}/policy-delta-authority.json?ref=${authority_sha}" \
-                    > "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
+                    "repos/${TRUSTED_REPO}/contents/docs/provenance/policy-deltas-v3/${v3_name}.json?ref=${authority_sha}" \
+                    > "${RUNNER_TEMP}/trusted/policy-delta-authority.json" 2> "${RUNNER_TEMP}/trusted/v3-lookup.err"; then
+                    echo "V3 policy delta authority ${v3_name} materialized"
+                    echo "policy_delta_authority=${RUNNER_TEMP}/trusted/policy-delta-authority.json" >> "${GITHUB_OUTPUT}"
+                  else
+                    # Only a confirmed absence falls back; any other lookup error fails this step.
+                    if ! grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/v3-lookup.err"; then
+                      cat "${RUNNER_TEMP}/trusted/v3-lookup.err" >&2
+                      echo "the V3 policy delta lookup failed for a reason other than its absence" >&2
+                      exit 1
+                    fi
+                    # No V3 authority: an admission from before V3 deltas left a V1/V2 record keyed by
+                    # both profile digests (nested), or by the candidate digest alone (flat). The
+                    # verifier accepts such a record only for a change that adds no path.
+                    rm -f "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
+                    # legacy-policy-delta-lookup:begin
+                    nested_policy_dir="docs/provenance/policy-deltas/${candidate_policy_sha}/${base_policy_sha}"
+                    flat_policy_dir="docs/provenance/policy-deltas/${candidate_policy_sha}"
+                    # Only a confirmed absence of the nested record falls back to the flat layout; any other
+                    # lookup error fails this step, as for V4 and V3. An empty nested record falls back too.
+                    nested_found=true
+                    if ! gh api \
+                      -H "Accept: application/vnd.github.raw" \
+                      "repos/${TRUSTED_REPO}/contents/${nested_policy_dir}/candidate-policy.json?ref=${authority_sha}" \
+                      > "${RUNNER_TEMP}/trusted/candidate-policy.json" 2> "${RUNNER_TEMP}/trusted/nested-lookup.err" || \
+                      ! gh api \
+                        -H "Accept: application/vnd.github.raw" \
+                        "repos/${TRUSTED_REPO}/contents/${nested_policy_dir}/policy-delta-authority.json?ref=${authority_sha}" \
+                        > "${RUNNER_TEMP}/trusted/policy-delta-authority.json" 2> "${RUNNER_TEMP}/trusted/nested-lookup.err"; then
+                      if ! grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/nested-lookup.err"; then
+                        cat "${RUNNER_TEMP}/trusted/nested-lookup.err" >&2
+                        echo "the nested policy delta lookup failed for a reason other than its absence" >&2
+                        exit 1
+                      fi
+                      nested_found=false
+                    fi
+                    if [ "${nested_found}" = true ] && \
+                      test -s "${RUNNER_TEMP}/trusted/candidate-policy.json" && \
+                      test -s "${RUNNER_TEMP}/trusted/policy-delta-authority.json"; then
+                      policy_dir="${nested_policy_dir}"
+                    else
+                      policy_dir="${flat_policy_dir}"
+                      gh api \
+                        -H "Accept: application/vnd.github.raw" \
+                        "repos/${TRUSTED_REPO}/contents/${policy_dir}/candidate-policy.json?ref=${authority_sha}" \
+                        > "${RUNNER_TEMP}/trusted/candidate-policy.json"
+                      gh api \
+                        -H "Accept: application/vnd.github.raw" \
+                        "repos/${TRUSTED_REPO}/contents/${policy_dir}/policy-delta-authority.json?ref=${authority_sha}" \
+                        > "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
+                    fi
+                    test -s "${RUNNER_TEMP}/trusted/candidate-policy.json"
+                    test -s "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
+                    echo "policy delta authority materialized from ${policy_dir}"
+                    echo "trusted_candidate_policy=${RUNNER_TEMP}/trusted/candidate-policy.json" >> "${GITHUB_OUTPUT}"
+                    echo "policy_delta_authority=${RUNNER_TEMP}/trusted/policy-delta-authority.json" >> "${GITHUB_OUTPUT}"
+                    # legacy-policy-delta-lookup:end
+                  fi
+                  # v3-policy-delta-lookup:end
                 fi
-                test -s "${RUNNER_TEMP}/trusted/candidate-policy.json"
-                test -s "${RUNNER_TEMP}/trusted/policy-delta-authority.json"
-                echo "policy delta authority materialized from ${policy_dir}"
-                echo "trusted_candidate_policy=${RUNNER_TEMP}/trusted/candidate-policy.json" >> "${GITHUB_OUTPUT}"
-                echo "policy_delta_authority=${RUNNER_TEMP}/trusted/policy-delta-authority.json" >> "${GITHUB_OUTPUT}"
-                # legacy-policy-delta-lookup:end
               fi
-              # v3-policy-delta-lookup:end
+              # v4-policy-delta-lookup:end
             fi
-            # v4-policy-delta-lookup:end
           else
             echo "candidate policy equals trusted base policy; no policy delta authority required"
           fi

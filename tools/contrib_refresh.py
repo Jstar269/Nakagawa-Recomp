@@ -32,19 +32,33 @@ It **does** reproduce, byte for byte, the two control files the maintainer's
 paths that already have public entries and whose classification is not
 ``unresolved``.  It never reads, writes, or needs the private trusted ledger.
 
+It also **publishes a new test file, or drops a deleted one,** when the trusted
+test-file class rule (``provenance_ledger.rule_refusal_for_test_file``) covers it:
+``tools/test_<name>.py``, ``tests/native/test_<name>.c`` or
+``tests/native/<name>_selftest.c`` under the project's own header, with no further
+notice, origin wording or encoded blob, and nothing but tests importing it. It adds
+the path to ``assets/public_source_profile.json`` (or drops it), writes its ledger
+entry with the class and evidence the rule gives it, and regenerates the export. No
+maintainer step is needed for such a file: the hosted attestation applies the same
+rule from the default branch's own copy and needs no private record for it. A new file
+the rule does not cover is still ``NEW_PUBLIC_PATH``.
+
 It **refuses** (named code, non-zero exit, nothing written) every case it cannot
 describe safely:
 
 * ``NEW_PUBLIC_PATH`` -- a changed path has no committed public entry, so there
-  is no claim to carry forward;
+  is no claim to carry forward, and the test-file class rule does not cover it
+  (the refusal names the rule's reason);
 * ``REMOVED_PUBLIC_PATH`` -- a changed path left the tree, so the refresh would
-  have to decide that a published path stops being published;
+  have to decide that a published path stops being published, and it is not a
+  test file the rule covers;
 * ``CHANGED_PATH_NOT_PUBLIC`` -- a changed path is in neither the committed
   ledger nor the change's scope;
 * ``UNRESOLVED_ENTRY`` -- the changed path's committed entry carries no resolved
   claim, so there is nothing to carry forward;
-* ``POLICY_CHANGED`` -- the publication profile itself changed, which needs the
-  externally blessed candidate policy and policy-delta authority.
+* ``POLICY_CHANGED`` -- the publication profile itself changed beyond the test files
+  the rule covers, which needs the externally blessed candidate policy and
+  policy-delta authority.
 
 Usage-level refusals are separate and also fatal: ``CANDIDATE_INDEX_STALE`` (the
 index has unstaged edits, so it is not the candidate the audit reads),
@@ -160,12 +174,63 @@ def _changed_paths(base_blobs: dict[str, bytes], candidate_blobs: dict[str, byte
     )
 
 
-def _generate(repo: Path, base: str) -> tuple[bytes, bytes, list[tuple[str, str]]]:
-    """Return (ledger bytes, export bytes, kept claims) for the staged candidate.
+def _rule_profile(
+    base_blobs: dict[str, bytes], candidate_blobs: dict[str, bytes], scratch: Path,
+) -> tuple[bytes, list[str], list[str]]:
+    """The staged profile with the test files the test-file class rule covers added or dropped.
+
+    Returns ``(profile bytes, rule-added paths, rule-removed paths)``. A new tracked file the
+    staged profile does not classify is added when the rule admits it; a path the profile
+    includes whose file is gone is dropped when it has a test shape. Whatever the result, the
+    profile change from the base must be the rule's alone, or the refresh is refused.
+    """
+    staged = candidate_blobs[POLICY]
+    document = verifier.strict_json(staged, code="CANDIDATE_POLICY_INVALID", label="staged profile")
+    staged_policy = verifier._load_policy_bytes(staged, scratch, "staged.json", code="CANDIDATE_POLICY_INVALID")
+    staged_includes = set(document.get("include_paths", []))
+    includes = set(staged_includes)
+    for path in sorted(set(candidate_blobs) - set(base_blobs)):
+        if staged_policy.resolve(path).disposition == "unclassified" and \
+                ledger_tool.rule_admits_test_file(path, candidate_blobs):
+            includes.add(path)
+    for path in sorted(includes):
+        if path not in candidate_blobs and ledger_tool.is_rule_test_path(path):
+            includes.discard(path)
+    profile = staged
+    if includes != staged_includes:
+        document["include_paths"] = sorted(includes)
+        try:
+            profile = ledger_tool.canonical_profile_bytes(document)
+        except ValueError as error:
+            raise RefreshRefused("CANDIDATE_POLICY_INVALID", POLICY, str(error)) from error
+    base_profile = base_blobs.get(POLICY)
+    if base_profile is None:
+        raise RefreshRefused("BASE_POLICY_MISSING", POLICY, "the base carries no publication profile")
+    if profile == base_profile:
+        return profile, [], []
+    split = verifier.rule_test_split(
+        base_policy_bytes=base_profile, candidate_policy_bytes=profile,
+        base_blobs=base_blobs, candidate_blobs=candidate_blobs,
+        trusted_policy=verifier._load_policy_bytes(base_profile, scratch, "base.json", code="BASE_POLICY_INVALID"),
+        candidate_policy=verifier._load_policy_bytes(profile, scratch, "candidate.json", code="CANDIDATE_POLICY_INVALID"),
+    )
+    if split.residual_policy_bytes is not None or not (split.added or split.removed):
+        raise RefreshRefused(
+            "POLICY_CHANGED", POLICY,
+            "the publication profile changes beyond the test files the test-file class rule covers; that "
+            "needs the externally blessed policy and policy-delta authority, which only a maintainer has; "
+            "revert the profile or explain the change in the pull request",
+        )
+    return profile, list(split.added), list(split.removed)
+
+
+def _generate(repo: Path, base: str) -> tuple[bytes, bytes, bytes, list[tuple[str, str]]]:
+    """Return (profile bytes, ledger bytes, export bytes, claims) for the staged candidate.
 
     The ledger is written in its committed claims form (#1673), which carries no content
     hash, so a change to an existing path keeps every claim and leaves the ledger's bytes as
-    the base's. The third value names each changed path with the claim it keeps.
+    the base's. A test file the test-file class rule covers is added to (or dropped from) the
+    profile and the ledger. The fourth value names each changed path with its claim.
     """
 
     if _git(repo, "diff", "--quiet").returncode:
@@ -186,14 +251,12 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, list[tuple[str, str]
     if tree_result.returncode or len(candidate_tree) != 40:
         raise RefreshRefused("CANDIDATE_TREE_INVALID", "", "cannot read the staged candidate tree")
     candidate_blobs = verifier.read_tree(repo, candidate_tree)
+    if POLICY not in candidate_blobs:
+        raise RefreshRefused("CANDIDATE_POLICY_MISSING", POLICY, "the staged tree carries no publication profile")
 
-    if candidate_blobs.get(POLICY) != base_blobs.get(POLICY):
-        raise RefreshRefused(
-            "POLICY_CHANGED", POLICY,
-            "a change to the publication profile needs the externally blessed policy and "
-            "policy-delta authority, which only a maintainer has; revert the profile or "
-            "explain the change in the pull request",
-        )
+    with tempfile.TemporaryDirectory(prefix="contrib-refresh-rule-") as scratch:
+        profile_bytes, rule_added, rule_removed = _rule_profile(base_blobs, candidate_blobs, Path(scratch))
+    candidate_blobs = {**candidate_blobs, POLICY: profile_bytes}
 
     base_ledger = verifier.strict_json(
         base_blobs[LEDGER], code="BASE_LEDGER_INVALID", label="committed public ledger",
@@ -205,17 +268,21 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, list[tuple[str, str]
     changed = _changed_paths(base_blobs, candidate_blobs)
     kept: list[tuple[str, str]] = []
     for path in changed:
+        if path in rule_added or path in rule_removed:
+            continue
         if path not in base_blobs:
+            reason = ledger_tool.rule_refusal_for_test_file(path, candidate_blobs)
             raise RefreshRefused(
                 "NEW_PUBLIC_PATH", path,
-                "this file has no committed public entry, so it cannot be refreshed; say in the "
-                "pull request what it is and where it came from, and a maintainer admits the path",
+                "this file has no committed public entry, so it cannot be refreshed, and the test-file "
+                f"class rule does not cover it ({reason}); say in the pull request what it is and where "
+                "it came from, and a maintainer admits the path",
             )
         if path not in candidate_blobs:
             raise RefreshRefused(
                 "REMOVED_PUBLIC_PATH", path,
-                "this file left the tree; removing a public path is a maintainer decision, not a "
-                "refresh",
+                "this file left the tree; removing a public path other than a test file the test-file "
+                "class rule covers is a maintainer decision, not a refresh",
             )
         entry = base_entries.get(path)
         if entry is None:
@@ -235,6 +302,16 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, list[tuple[str, str]
     # malformed base is refused rather than silently converted.
     errors = ledger_tool.validate_ledger(base_ledger, require_hashes=True, require_resolved=True)
     new_ledger = ledger_tool.claims_ledger(copy.deepcopy(base_ledger))
+    if rule_added or rule_removed:
+        # The entry the hosted attestation generates for a new path with no exact record: the
+        # class and evidence the gate's classifier gives it.
+        entries = [entry for entry in new_ledger["entries"] if entry["path"] not in set(rule_removed)]
+        for path in rule_added:
+            classification, evidence = ledger_tool._class_for(path, None)
+            entries.append({"path": path, "classification": classification, "evidence": evidence})
+            kept.append((path, f"{classification}, new under the test-file class rule"))
+        kept.extend((path, "dropped under the test-file class rule") for path in rule_removed)
+        new_ledger["entries"] = sorted(entries, key=lambda entry: entry["path"])
     errors += ledger_tool.validate_ledger(new_ledger, require_resolved=True)
     if errors:
         raise RefreshRefused("GENERATED_LEDGER_INVALID", "", errors[0])
@@ -252,7 +329,7 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, list[tuple[str, str]
     export_bytes = ledger_tool._canonical_json_bytes(
         public_export.build_control_document(export_document)
     )
-    return ledger_bytes, export_bytes, kept
+    return profile_bytes, ledger_bytes, export_bytes, kept
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -267,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = args.repo.resolve()
     try:
-        ledger_bytes, export_bytes, kept = _generate(repo, args.base)
+        profile_bytes, ledger_bytes, export_bytes, kept = _generate(repo, args.base)
     except RefreshRefused as error:
         print("contrib-refresh: REFUSED", file=sys.stderr)
         print(f"  {error.code}: {error.path or '<repository>'}: {error.detail}", file=sys.stderr)
@@ -279,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     for path, classification in kept:
         print(f"claim kept {path} ({classification})")
     changes = [
-        name for name, raw in ((LEDGER, ledger_bytes), (EXPORT, export_bytes))
+        name for name, raw in ((POLICY, profile_bytes), (LEDGER, ledger_bytes), (EXPORT, export_bytes))
         if not (repo / name).is_file() or (repo / name).read_bytes() != raw
     ]
 
@@ -291,9 +368,11 @@ def main(argv: list[str] | None = None) -> int:
     ledger_target = repo / LEDGER
     export_target = repo / EXPORT
     ledger_target.parent.mkdir(parents=True, exist_ok=True)
+    if (repo / POLICY).read_bytes() != profile_bytes:
+        (repo / POLICY).write_bytes(profile_bytes)
     ledger_target.write_bytes(ledger_bytes)
     export_target.write_bytes(export_bytes)
-    staged = _git(repo, "add", "--", LEDGER, EXPORT)
+    staged = _git(repo, "add", "--", POLICY, LEDGER, EXPORT)
     if staged.returncode:
         print("contrib-refresh: GIT_ERROR: could not stage the refreshed controls", file=sys.stderr)
         return 3

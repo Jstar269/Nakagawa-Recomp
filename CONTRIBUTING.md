@@ -35,8 +35,10 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
 6. **Refresh provenance controls.** If you changed files that already have public entries, run
    `python tools/contrib_refresh.py` (or `make contrib-refresh`) and commit what it stages; usually it
    stages nothing, because an edit changes no claim. Never hand-edit `PUBLIC_EXPORT.json` or
-   `assets/public_provenance_ledger.json`. Adding or removing a file is a new public path: the tool refuses
-   it, so say so in the pull request and a maintainer admits it. The table below lists each refusal.
+   `assets/public_provenance_ledger.json`. A new test file, or one you deleted, that the
+   [test-file class rule](#new-test-files) covers needs nothing more: the tool publishes it (or drops it) and
+   stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
+   so say so in the pull request and a maintainer admits it. The table below lists each refusal.
 7. **Disclose AI help.** If an AI tool helped, follow [docs/AI_USAGE.md](docs/AI_USAGE.md). Add one
    `Assisted-by: <tool> (<model>)` trailer per tool to each commit it helped produce (not `Co-Authored-By:`),
    and say so in the pull request. If you work with an AI agent, point it at [AGENTS.md](AGENTS.md): its
@@ -115,15 +117,45 @@ authority at landing, and that re-derivation — not this target — is what adm
 reports a provenance mismatch the refresh did not resolve, a maintainer refreshes those files on
 your branch.
 
+### New test files
+
+A new test file needs no maintainer step when the trusted **test-file class rule** covers it. It covers a file that
+is all of these:
+
+- `tools/test_<name>.py`, `tests/native/test_<name>.c` or `tests/native/<name>_selftest.c` (lower-case letters,
+  digits and `_`), with no font, binary-format, PGF/PGD, key, secret, token or oracle word in the name (the names
+  `tools/policy_sync.py --apply` never adds on its own);
+- UTF-8 text with LF line endings, no NUL and no byte-order mark, at most 1 MiB;
+- opening with the project's own two header lines, `SPDX-License-Identifier: GPL-3.0-or-later` and
+  `Copyright (C) <year> the Nakagawa Recomp authors` (after the `#!/usr/bin/env python3` line, if there is one);
+- carrying no other licence or copyright notice, no licence text, no "ported from", "translated from", "adapted
+  from", "copied from" or "lifted from" wording, and no encoded blob (a base64 or hex run of 200 characters or
+  more, 128 or more `\x..` escapes, or a list of 256 or more hexadecimal or 512 or more decimal values);
+- a real test: a Python file defines a `unittest` `TestCase` with a `test` method, and its
+  `if __name__ == "__main__":` block, if any, only runs `unittest.main()`; a C file defines `int main(`;
+- used only by other tests: no other Python file imports it and no other C file includes it.
+
+For such a file, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`,
+writes its ledger entry (class `synthetic_fixture`) and stages both. You do not
+need a provenance record, an admission or a policy delta, and **Trusted provenance attestation** passes once the
+rest of the pull request does. Deleting such a test works the same way. Say in the pull request, as for any change,
+who wrote it.
+
+Anything the rule does not cover keeps the per-path route below: a test inherited from or ported from another
+project (it keeps that project's notices, so the rule refuses it), test data under `tests/fixtures/`, headers,
+helpers and harnesses. `contrib-refresh` names the rule's reason in its `NEW_PUBLIC_PATH` refusal. The rule is part
+of the trusted attestation, which runs the default branch's copy of it, so a pull request cannot change the rule it
+is judged by ([the rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule)).
+
 **If the tool refuses, say so in the pull request.** It exits non-zero, prints a code, and writes
 nothing. A maintainer then admits, withdraws or resolves the path; you never need to work around the
 refusal.
 
 | Refusal | What it means | What to put in the pull request |
 | --- | --- | --- |
-| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
-| `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry. | That the path is gone and why; a maintainer withdraws the record. |
-| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`). | That you changed the profile and why; profile edits are a maintainer decision. |
+| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry that the [test-file class rule](#new-test-files) does not cover; the message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
+| `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry and is not a test the rule covers. | That the path is gone and why; a maintainer withdraws the record. |
+| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests the rule covers. | That you changed the profile and why; profile edits are a maintainer decision. |
 | `UNRESOLVED_ENTRY` | A changed path's public entry still carries no resolved claim. | Which path it is; a maintainer resolves the record. |
 | `CHANGED_PATH_NOT_PUBLIC` | A changed path has no committed public entry in either direction. | Which path it is and where its content came from. |
 
@@ -136,8 +168,9 @@ validator, which is a bug in the tool rather than in your change, so report it. 
 refreshed (or `--check` reported), 1 refused, 2 the verifier rejected an input, 3 the refreshed
 files could not be staged.
 
-**Expect Trusted provenance attestation to go red on a pull request that adds a file.** That is
-normal, not something you broke: it stays red until a maintainer admits the new path.
+**Expect Trusted provenance attestation to go red on a pull request that adds a file** other than a test the
+[test-file class rule](#new-test-files) covers. That is normal, not something you broke: it stays red until a
+maintainer admits the new path.
 
 **What a provenance failure means for you.** When the only findings are
 `TRUSTED_PATH_MISSING`, `TRUSTED_PATH_UNQUALIFIED`, or a new path the publication scope has not
@@ -426,7 +459,7 @@ a pass.
 ### What admission means for your pull request
 
 A new file is a new public path, and only the maintainer can admit one: the provenance record that covers it is
-private. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
+private. The exception is a test the [test-file class rule](#new-test-files) covers, which needs no admission. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
 another project, the project, exact revision and licence. List the new files in the pull request; do not edit `PUBLIC_EXPORT.json` or the ledger to make the check pass. The maintainer admits each new
 file's origin: its class and, for imported code, the upstream project, revision and licence. Your later edits to
 a file you wrote need no new admission, as long as that claim still holds. The exception is a file imported

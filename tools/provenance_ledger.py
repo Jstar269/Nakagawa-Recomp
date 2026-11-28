@@ -80,9 +80,11 @@ state -- never a hybrid.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -204,6 +206,244 @@ def _admission_requires_implementation(path: str) -> bool:
     if name in HARDENED_ADMISSION_NAMES:
         return True
     return PurePosixPath(path).suffix.lower() in HARDENED_ADMISSION_SUFFIXES
+
+
+# ---------------------------------------------------------------------------
+# The test-file class rule (owner decision 2026-11-28, #3231)
+# ---------------------------------------------------------------------------
+#
+# A new project test file needs no exact record in the private detailed ledger,
+# no admission and no policy-delta entry when this rule admits it. The rule is
+# trusted code: the hosted attestation runs the default branch's copy of it, so
+# a pull request cannot change the rule it is judged by. It reads the path and
+# the candidate's bytes, and every condition below can only withhold the rule:
+# no byte a candidate writes grants anything. A path the rule does not admit
+# takes the per-path route unchanged, and an exact trusted record, when one
+# exists, still decides the path's claim.
+#
+# It covers the two shapes of project test source and nothing else: test data
+# under ``tests/fixtures/``, headers, helpers and harnesses keep the per-path
+# route, because data can carry bytes no review sees. The content conditions
+# keep honest disclosures on that route too: a file inherited from or ported
+# from another project says so in its header, its notices or its origin
+# wording, and an encoded blob is the shape game or key bytes take in source.
+
+#: The paths the rule can cover: ``tools/test_<name>.py`` and the two native test shapes.
+TEST_RULE_PATHS = (
+    re.compile(r"tools/test_[a-z0-9_]+\.py"),
+    re.compile(r"tests/native/(?:test_[a-z0-9_]+|[a-z0-9_]+_selftest)\.c"),
+)
+#: A larger test is admitted per path, where a reviewer looks at its bytes once.
+TEST_RULE_MAX_BYTES = 1 << 20
+#: The names ``tools/policy_sync.py --apply`` never adds on its own (fonts, binary formats,
+#: PGF/PGD, keys and secrets, oracle and private-input names) take the per-path route.
+TEST_RULE_HIGH_RISK_NAMES = (
+    re.compile(r"(?:^|/)font/", re.IGNORECASE),
+    re.compile(r"\.(?:pgf|ttf|otf|bin|dat|prx|elf|iso|cso|pbp|psar|sfo|gim|vag|pmf|at3)$", re.IGNORECASE),
+    re.compile(r"pg[df]", re.IGNORECASE),
+    re.compile(r"(?:key|vkey|kirk|amctrl|secret|token)", re.IGNORECASE),
+    re.compile(r"(?:oracle|memstick|original_game|place_game_here)", re.IGNORECASE),
+)
+#: The project's own header, exactly: the licence line, then the project's copyright line.
+_TEST_RULE_HEADERS = {
+    ".py": re.compile(
+        r"(?:#!/usr/bin/env python3\n)?"
+        r"# SPDX-License-Identifier: GPL-3\.0-or-later\n"
+        r"# Copyright \(C\) 20\d\d(?:-20\d\d)? the Nakagawa Recomp authors\n"
+    ),
+    ".c": re.compile(
+        r"/\* SPDX-License-Identifier: GPL-3\.0-or-later \*/\n"
+        r"/\* Copyright \(C\) 20\d\d(?:-20\d\d)? the Nakagawa Recomp authors \*/\n"
+        r"|// SPDX-License-Identifier: GPL-3\.0-or-later\n"
+        r"// Copyright \(C\) 20\d\d(?:-20\d\d)? the Nakagawa Recomp authors\n"
+    ),
+}
+#: After the header: a second licence or copyright notice, third-party licence wording, or
+#: wording that says the text came from elsewhere.
+_TEST_RULE_NOTICE = re.compile(
+    r"spdx-license-identifier|copyright|©|\(c\)\s*(?:19|20)\d\d"
+    r"|permission is hereby granted|licensed under|all rights reserved|without (?:any )?warranty"
+    r"|redistribution and use|apache license|mozilla public license|gnu (?:lesser|library) general"
+    r"|\b(?:ported|translated|adapted|copied|lifted)\s+(?:verbatim\s+|directly\s+)?from\b",
+    re.IGNORECASE,
+)
+#: Encoded blobs: a long base64 or hex run, a long run of hex escapes, a long list of byte values.
+_TEST_RULE_BLOB = re.compile(
+    r"[A-Za-z0-9+/]{200,}"
+    r"|(?:\\x[0-9a-fA-F]{2}){128,}"
+    r"|(?:0x[0-9a-fA-F]{1,8}\s*,\s*){256,}"
+    r"|(?:\b\d{1,3}\s*,\s*){512,}"
+)
+_TEST_RULE_C_MAIN = re.compile(r"^int\s+main\s*\(", re.MULTILINE)
+
+
+def is_rule_test_path(path: str) -> bool:
+    """True when ``path`` has a shape the test-file class rule can cover (its bytes still decide)."""
+    return (
+        any(pattern.fullmatch(path) for pattern in TEST_RULE_PATHS)
+        and not any(pattern.search(path) for pattern in TEST_RULE_HIGH_RISK_NAMES)
+    )
+
+
+def _python_test_structure_refusal(text: str) -> str | None:
+    """Why a Python file is not a unittest module, or ``None`` when it is one.
+
+    It parses the file and runs nothing. A test module defines a ``TestCase`` subclass
+    with a ``test`` method, and its only script entry point, if it has one, runs the
+    unittest runner.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return "the file does not parse as Python"
+
+    def is_test_case(base: ast.expr) -> bool:
+        name = base.attr if isinstance(base, ast.Attribute) else base.id if isinstance(base, ast.Name) else ""
+        return name.endswith("TestCase")
+
+    has_test = any(
+        isinstance(node, ast.ClassDef)
+        and any(is_test_case(base) for base in node.bases)
+        and any(
+            isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")
+            for item in node.body
+        )
+        for node in tree.body
+    )
+    if not has_test:
+        return "the file defines no unittest TestCase with a test method"
+    for node in tree.body:
+        if not (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+        ):
+            continue
+        runs_unittest = all(
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and isinstance(statement.value.func, ast.Attribute)
+            and statement.value.func.attr == "main"
+            and isinstance(statement.value.func.value, ast.Name)
+            and statement.value.func.value.id == "unittest"
+            for statement in node.body
+        ) and not node.orelse
+        if not runs_unittest:
+            return "the file's script entry point does more than run unittest.main()"
+    return None
+
+
+def _test_module_users(path: str, blobs: dict[str, bytes]) -> list[str]:
+    """Files other than test files that import or include the test at ``path``."""
+    stem = PurePosixPath(path).stem
+    if path.endswith(".py"):
+        pattern = re.compile(
+            rb"^[ \t]*(?:from|import)[ \t]+(?:tools\.)?" + re.escape(stem.encode()) + rb"\b"
+            rb"|import_module\(\s*['\"](?:tools\.)?" + re.escape(stem.encode()) + rb"['\"]",
+            re.MULTILINE,
+        )
+        suffixes: tuple[str, ...] = (".py",)
+    else:
+        pattern = re.compile(rb"#[ \t]*include[ \t]*[\"<][^\">\n]*\b" + re.escape(stem.encode()) + rb"\.c[\">]")
+        suffixes = (".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".m", ".mm")
+    needle = stem.encode()
+    return sorted(
+        other for other, data in blobs.items()
+        if other != path and other.endswith(suffixes)
+        and needle in data
+        and not any(shape.fullmatch(other) for shape in TEST_RULE_PATHS)
+        and pattern.search(data)
+    )
+
+
+def rule_refusal_for_test_file(path: str, blobs: dict[str, bytes]) -> str | None:
+    """Why the test-file class rule does not admit ``path`` as ``blobs`` carry it, or ``None`` when it does.
+
+    ``blobs`` is the whole candidate tree (path to bytes): the rule also refuses a test
+    that a file other than a test imports or includes, since that file would make it
+    implementation. Every refusal leaves the path on the per-path route.
+    """
+    if not any(pattern.fullmatch(path) for pattern in TEST_RULE_PATHS):
+        return "the path is not tools/test_<name>.py, tests/native/test_<name>.c or tests/native/<name>_selftest.c"
+    if any(pattern.search(path) for pattern in TEST_RULE_HIGH_RISK_NAMES):
+        return "the name is one policy_sync.py --apply never adds on its own (font, binary, PGF/PGD, key, oracle)"
+    data = blobs.get(path)
+    if data is None:
+        return "the candidate tree does not carry the file"
+    if len(data) > TEST_RULE_MAX_BYTES:
+        return f"the file is larger than {TEST_RULE_MAX_BYTES} bytes"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "the file is not UTF-8 text"
+    if any(character in text for character in ("\x00", "\r", "﻿")):
+        return "the file holds a NUL, a carriage return or a byte-order mark"
+    suffix = PurePosixPath(path).suffix
+    header = _TEST_RULE_HEADERS[suffix].match(text)
+    if header is None:
+        return "the file does not open with the project's own SPDX GPL-3.0-or-later and copyright lines"
+    notice = _TEST_RULE_NOTICE.search(text, header.end())
+    if notice is not None:
+        return f"the file carries a further notice or origin wording ({notice.group(0)!r})"
+    if _TEST_RULE_BLOB.search(text) is not None:
+        return "the file carries an encoded blob (a long base64 or hex run, or a long list of byte values)"
+    if suffix == ".py":
+        structure = _python_test_structure_refusal(text)
+        if structure is not None:
+            return structure
+    elif _TEST_RULE_C_MAIN.search(text) is None:
+        return "the file defines no int main(), so it is not a test program"
+    users = _test_module_users(path, blobs)
+    if users:
+        return f"{users[0]} imports or includes it, which makes it implementation"
+    return None
+
+
+def rule_admits_test_file(path: str, blobs: dict[str, bytes]) -> bool:
+    """True when the test-file class rule admits ``path`` with the bytes ``blobs`` carry."""
+    return rule_refusal_for_test_file(path, blobs) is None
+
+
+def split_rule_test_files(
+    baseline_document: dict,
+    candidate_document: dict,
+    *,
+    base_blobs: dict[str, bytes],
+    candidate_blobs: dict[str, bytes],
+    base_disposition,
+    candidate_disposition,
+) -> tuple[dict, list[str], list[str]]:
+    """Take the test files the rule admits out of a profile change.
+
+    Returns ``(residual candidate profile, rule-added paths, rule-removed paths)``. A path the
+    candidate profile adds is the rule's when it is new to the base tree, the base profile does
+    not classify it, the candidate profile includes it and the rule admits its bytes. A path the
+    candidate profile drops is the rule's when it has a test shape, the candidate tree no
+    longer carries it and the candidate profile does not classify it. The residual profile is
+    the candidate's with those paths put back as the base had them; whatever else changed is
+    left for a policy-delta authority to approve. ``base_disposition`` and
+    ``candidate_disposition`` map a path to its ``resolve(...).disposition`` under the base
+    and the candidate policy.
+    """
+    delta = _classify_policy_delta(baseline_document, candidate_document)
+    added = [
+        path for path in delta["include_added"]
+        if path not in base_blobs
+        and base_disposition(path) == "unclassified"
+        and candidate_disposition(path) == "included"
+        and rule_admits_test_file(path, candidate_blobs)
+    ]
+    removed = [
+        path for path in delta["include_removed"]
+        if is_rule_test_path(path)
+        and path not in candidate_blobs
+        and candidate_disposition(path) == "unclassified"
+    ]
+    residual = dict(candidate_document)
+    includes = candidate_document.get("include_paths", [])
+    residual["include_paths"] = sorted((set(includes) - set(added)) | set(removed))
+    return residual, added, removed
 
 
 def _policy_value_equal(baseline: object, candidate: object) -> bool:
@@ -1305,8 +1545,12 @@ def _class_for(path: str, record: dict | None) -> tuple[str, dict]:
                                                    "upstream_attribution": record.get("upstream")}
 
     # The root ``fixtures/`` prefix stays while a trusted base can still carry the tree there:
-    # a refresh classes the base's entries with this rule too.
-    if path.startswith(("fixtures/", "tests/fixtures/")) or "/test_" in path or path.startswith("tools/test_"):
+    # a refresh classes the base's entries with this rule too. A path the test-file class rule
+    # can cover (``tests/native/<name>_selftest.c`` too) classes the same way; its bytes still
+    # decide whether it may go without an exact record (``rule_admits_test_file``), and one the
+    # rule refuses needs an exact record like any implementation path.
+    if (path.startswith(("fixtures/", "tests/fixtures/")) or "/test_" in path or path.startswith("tools/test_")
+            or is_rule_test_path(path)):
         return "synthetic_fixture", {"source": "path-reviewed fixture/test census",
                                       "statement": "fixture or test data is synthetic and contains no retail bytes"}
     if path.startswith("docs/") or path.endswith(DOCUMENTATION_SUFFIXES) or path in DOCUMENTATION_NAMES:
@@ -2089,7 +2333,16 @@ def _refresh_document(
                 f"{path} has non-implementation provenance class {entry.get('classification')!r}",
             )
         content_changed = trusted.blobs[path] != candidate.blobs[path]
-        requires_exact_record = content_changed and _admission_requires_implementation(path)
+        # A test the test-file class rule admits, with no exact record, keeps its deterministic
+        # class across an edit while the rule still admits its new bytes.
+        rule_admitted = (
+            (detailed_records is None or path not in detailed_records)
+            and entry.get("classification") == "synthetic_fixture"
+            and rule_admits_test_file(path, candidate.blobs)
+        )
+        requires_exact_record = (
+            content_changed and _admission_requires_implementation(path) and not rule_admitted
+        )
         refreshes_implementation = entry.get("classification") in REFRESHABLE_CLASSES
         if refreshes_implementation or requires_exact_record:
             if detailed_records is None:

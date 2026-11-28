@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import contrib_refresh  # noqa: E402
 import provenance_refresh  # noqa: E402
 import test_provenance_control_merge as merge_fixture  # noqa: E402
+import test_provenance_ledger  # noqa: E402
 
 POLICY = "assets/public_source_profile.json"
 LEDGER = "assets/public_provenance_ledger.json"
@@ -255,6 +256,92 @@ class ContribRefreshRefusalTests(unittest.TestCase):
         rc, output = self._run()
         self.assertEqual(rc, 1)
         self.assertIn("CANDIDATE_INDEX_STALE", output)
+
+
+class ContribRefreshTestFileClassRuleTests(unittest.TestCase):
+    """A contributor publishes a new test the test-file class rule covers with this tool alone.
+
+    The tool adds the path to the profile, writes its ledger entry and the export, and the
+    result equals what the maintainer's refresh (which replays the hosted verdict) generates
+    from the trusted side with no record and no delta. Failing-before: the tool refused every
+    new path (``NEW_PUBLIC_PATH``) and every profile change (``POLICY_CHANGED``).
+    """
+
+    TEST = "tools/test_gamma_rule.py"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fixture = TrustedLedgerRepository(self._tmp.name)
+        self.root = self.fixture.root
+
+    def _run(self) -> tuple[int, str]:
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = contrib_refresh.main(["--repo", str(self.root), "--base", self.fixture.base])
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_a_new_test_is_published_as_the_trusted_side_generates_it(self) -> None:
+        self.fixture._write({self.TEST: test_provenance_ledger.RULE_GOOD_PY})
+        _git(self.root, "add", self.TEST)
+        rc, output = self._run()
+        self.assertEqual(rc, 0, output)
+        self.assertIn(self.TEST, json.loads((self.root / POLICY).read_bytes())["include_paths"])
+        candidate_tree = _git(self.root, "write-tree").stdout.strip()
+        reference = provenance_refresh.generate_controls(
+            repo=self.root, base_rev=self.fixture.base, candidate_tree=candidate_tree,
+            trusted_ledger=self.fixture.trusted_ledger, workdir=self.fixture.work / "rule-reference",
+        )
+        self.assertEqual(reference.rule_test_added, (self.TEST,))
+        self.assertEqual((self.root / LEDGER).read_bytes(), reference.committed_ledger_bytes)
+        self.assertEqual((self.root / EXPORT).read_bytes(), reference.generated_export_bytes)
+        # The committed export records the profile's name, version and exclusions only, so a new
+        # include leaves it as it was.
+        self.assertEqual(sorted(_git(self.root, "diff", "--cached", "--name-only").stdout.split()),
+                         sorted([LEDGER, POLICY, self.TEST]))
+
+    def test_a_deleted_rule_test_is_dropped(self) -> None:
+        self.fixture._write({self.TEST: test_provenance_ledger.RULE_GOOD_PY})
+        _git(self.root, "add", self.TEST)
+        self.assertEqual(self._run()[0], 0)
+        added = self.fixture._commit("add a rule test")
+        _git(self.root, "rm", "-q", self.TEST)
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = contrib_refresh.main(["--repo", str(self.root), "--base", added])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertNotIn(self.TEST, json.loads((self.root / POLICY).read_bytes())["include_paths"])
+        self.assertNotIn(self.TEST, {entry["path"] for entry in json.loads((self.root / LEDGER).read_bytes())["entries"]})
+
+    def test_a_file_the_rule_refuses_is_still_a_new_public_path(self) -> None:
+        good = test_provenance_ledger.RULE_GOOD_PY
+        cases = {
+            "tools/test_gamma_rule.py": good[:good.index(b"import unittest")] + b"def run():\n    return 1\n",
+            "tools/test_notice_rule.py": test_provenance_ledger._rule_py(b"# Copyright (c) 2021 Another Project\n"),
+            "tools/gamma.py": good,
+        }
+        for path, raw in cases.items():
+            with self.subTest(path=path):
+                self.fixture._write({path: raw})
+                _git(self.root, "add", path)
+                before = (self.root / POLICY).read_bytes()
+                rc, output = self._run()
+                self.assertEqual(rc, 1)
+                self.assertIn("NEW_PUBLIC_PATH", output)
+                self.assertIn("test-file class rule does not cover it", output)
+                self.assertEqual((self.root / POLICY).read_bytes(), before)
+                _git(self.root, "rm", "-q", "--cached", path)
+                (self.root / path).unlink()
+
+    def test_a_rule_test_beside_another_profile_change_is_refused(self) -> None:
+        self.fixture._write({self.TEST: test_provenance_ledger.RULE_GOOD_PY})
+        document = json.loads((self.root / POLICY).read_bytes())
+        document["include_paths"] = [path for path in document["include_paths"] if path != PATH_A]
+        (self.root / POLICY).write_bytes(_canonical(document))
+        _git(self.root, "add", "-A")
+        rc, output = self._run()
+        self.assertEqual(rc, 1)
+        self.assertIn("POLICY_CHANGED", output)
 
 
 class ProvenanceRefreshApplyPolicyRollbackTests(unittest.TestCase):
