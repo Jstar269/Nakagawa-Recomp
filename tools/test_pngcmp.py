@@ -161,19 +161,102 @@ class PngCmpTests(unittest.TestCase):
                         pngcmp.decode(path)
                 self.assertEqual(inflater.called, ch == rows_at_limit)
 
-        # A stream that inflates past the declared image is refused by name, and data after the
-        # end of the zlib stream is refused, not ignored.
+        # A stream that inflates past the declared image is refused by name with bounded
+        # inflate calls (never materializing the 16 MiB payload), and data after the end
+        # of the zlib stream is refused, not ignored.
         complete = zlib.compress(b"\x00" + bytes(3))
         cases = {
             "expands": ([zlib.compress(bytes(16 * 1024 * 1024), 9)], "exceeds the declared 1x1 RGB image"),
             "trailing": ([complete, zlib.compress(b"x")], "extra PNG image data after the IDAT stream"),
         }
+        real_decompressobj = zlib.decompressobj
         for name, (idat, message) in cases.items():
             with self.subTest(name):
                 path = self.dir / f"{name}.png"
                 path.write_bytes(png(1, 1, idat))
-                with self.assertRaisesRegex(SystemExit, message):
+                inflate_calls = []
+
+                def make_observed_inflater():
+                    real = real_decompressobj()
+
+                    class ObservedInflater:
+                        def __getattr__(self, attr):
+                            return getattr(real, attr)
+
+                        def decompress(self, payload, max_length=0):
+                            raw = real.decompress(payload, max_length)
+                            inflate_calls.append((max_length, len(raw)))
+                            return raw
+
+                    return ObservedInflater()
+
+                with patch.object(pngcmp.zlib, "decompressobj", side_effect=make_observed_inflater):
+                    with self.assertRaisesRegex(SystemExit, message):
+                        pngcmp.decode(path)
+                if name == "expands":
+                    self.assertTrue(inflate_calls, "expands must inflate through a bounded decompressobj")
+                    self.assertTrue(all(0 < limit <= 5 for limit, _ in inflate_calls), inflate_calls)
+                    self.assertLessEqual(sum(got for _, got in inflate_calls), 5)
+
+    def test_trailing_data_after_iend_is_refused(self):
+        path = self.dir / "after-iend.png"
+        path.write_bytes(make_png() + b"\x00")
+        with self.assertRaisesRegex(SystemExit, "extra PNG file data after IEND"):
+            pngcmp.decode(path)
+
+    def test_zlib_stream_without_eof_is_refused(self):
+        # Cutting the Adler-32 trailer off a valid zlib stream delivers all declared scanline
+        # bytes while leaving inflater.eof False.
+        compressed = zlib.compress(b"\x00" + bytes(3))
+        for cut in (4, 1):
+            truncated = compressed[:-cut]
+            probe = zlib.decompressobj()
+            self.assertEqual(len(probe.decompress(truncated)), 4)
+            self.assertFalse(probe.eof)
+            with self.subTest(cut=cut):
+                path = self.dir / f"no-eof-{cut}.png"
+                path.write_bytes(
+                    b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                    + chunk(b"IDAT", truncated)
+                    + chunk(b"IEND", b"")
+                )
+                with self.assertRaisesRegex(SystemExit, "incomplete PNG image data"):
                     pngcmp.decode(path)
+
+    def test_chunk_exceeding_remaining_file_budget_is_refused_before_reading_body(self):
+        ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        remaining_after_chunk_hdr = pngcmp.MAX_FILE_BYTES - len(pngcmp.PNG_SIGNATURE) - len(ihdr) - 8
+        for label, declared_len in (
+            ("exceeds_total", pngcmp.MAX_FILE_BYTES),
+            ("crc_pushes_over", remaining_after_chunk_hdr - 3),
+        ):
+            with self.subTest(case=label):
+                data = (
+                    pngcmp.PNG_SIGNATURE
+                    + ihdr
+                    + struct.pack(">I4s", declared_len, b"IDAT")
+                    + b"A" * 16
+                )
+                stream = io.BytesIO(data)
+                reads = []
+                bytes_read = 0
+
+                def tracked_read(size=-1):
+                    nonlocal bytes_read
+                    reads.append(size)
+                    chunk_bytes = io.BytesIO.read(stream, size)
+                    bytes_read += len(chunk_bytes)
+                    return chunk_bytes
+
+                with patch("builtins.open", return_value=stream), \
+                        patch.object(stream, "read", side_effect=tracked_read):
+                    with self.assertRaisesRegex(SystemExit, "file byte limit"):
+                        pngcmp.decode("synthetic.png")
+                # Signature (8), IHDR hdr (8), IHDR body (13), IHDR CRC (4), chunk hdr (8):
+                # the oversized chunk body is never read.
+                self.assertEqual(reads, [8, 8, 13, 4, 8])
+                self.assertEqual(bytes_read, len(pngcmp.PNG_SIGNATURE) + len(ihdr) + 8)
 
     def test_a_truncated_or_foreign_ppm_is_refused_and_writes_no_png(self):
         px = base_pixels()
