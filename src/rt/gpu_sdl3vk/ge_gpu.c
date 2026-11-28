@@ -13,7 +13,8 @@
  * Architecture: ge.c keeps doing vertex decode + T&L + clipping + primitive acceptance
  * (the parts validated against PPSSPP), then hands SCREEN-SPACE primitives to this
  * backend through the GeGpuHooks seam. Primitives render on the GPU, except the states it
- * cannot draw exactly (gpu_state_unsupported_reason, points, textured lines): those go to
+ * cannot draw exactly (gpu_state_unsupported_reason, textured lines, clear-mode points, textured
+ * points with mip levels): those go to
  * ge.c's software rasterizer, counted by reason (GEGPU_FALLBACK_*); unmappable blend modes
  * are approximated (see build_state). GE framebuffers are PERSISTENT GPU images (color RGBA8 + shared D16
  * depth keyed by zbp): no guest-VRAM upload/readback per flush. Guest VRAM is read only
@@ -62,7 +63,8 @@
  *    ge.c's integer blend_chan()/factor_component() formulas verbatim. The snapshot is
  *    refreshed per state build (pending batches submit first), so the one remaining
  *    approximation is overlapping primitives INSIDE a single batch reading the
- *    pre-batch destination — the standard shader-blend hazard, same as PPSSPP.
+ *    pre-batch destination — the standard shader-blend hazard, same as PPSSPP. Points
+ *    avoid it: one on a pixel its batch drew opens the next batch (point_batch_place).
  *  - Stencil (the PSP keeps it in destination alpha): the fragment shader runs ge.c's
  *    stencil test and ops against the destination snapshot, with pipeline blending off.
  *    Where the depth test runs, its fail op (unless it always passes) and the stencil-fail
@@ -71,7 +73,9 @@
  *    a colour batch and a stencil batch (append_depth_blind);
  *    other states take the software rasterizer. A stencil state whose result depends on
  *    the stencil it overwrites (stencil_reads_own_writes) never shares a batch between
- *    primitives whose boxes meet, so each reads a snapshot holding the ones before it.
+ *    primitives whose boxes meet on the snapshot path, so each reads a snapshot holding the
+ *    ones before it. On the interlock path, which orders the fragments at each pixel, they
+ *    share it (interlock_orders, Batch.ordered), except in a depth-blind pair.
  *    The exception is a write-once state (stencil_write_once): the first fragment to pass
  *    at a pixel stores a stencil that rejects every later one, so the pixel is that fragment
  *    over the destination from before the run. Its primitives share the batch and are drawn
@@ -85,7 +89,8 @@
  *    colour write mask; any other mask (and in clear mode an alpha mask that is not) falls
  *    back to ge.c (gpu_state_unsupported_reason).
  *  - Lines: an untextured line runs ge.c draw_line_vtx's DDA here and draws its pixels as
- *    one-pixel quads (hook_line). Points and textured lines fall back to ge.c.
+ *    one-pixel quads (hook_line). A point is a one-pixel quad with ge.c's values (hook_point).
+ *    Textured lines, clear-mode points and textured points with mip levels fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
@@ -284,10 +289,21 @@ typedef struct {
     /* 1: a write-once stencil state (stencil_write_once). Primitives that overlap share the batch,
      * and the snapshot path draws its triangles last to first (submit_range). */
     uint8_t once;
+    /* 1: primitives whose boxes meet share this stencil batch that reads its own writes, because
+     * the interlock orders its fragments (interlock_orders). Its op must take the interlock
+     * (submit_list). */
+    uint8_t ordered;
     /* With a scaled copy bound (tex_scale.h): the entry's unscaled set, which a draw that maps one
      * texel to one pixel binds instead (xs_onetoone_plain). VK_NULL_HANDLE otherwise. */
     VkDescriptorSet dset_plain;
+    /* A render target read through a palette (pal_get, #3216): the palette's set, bound as set 3.
+     * VK_NULL_HANDLE for every other batch, which never reads set 3. */
+    VkDescriptorSet pset;
     uint32_t first, count;
+    /* A run of points that read the destination (point_batch_place): batch_extends joins only equal
+     * values, so a point that lands on a pixel the run drew starts a batch of its own. 0 for every
+     * other batch. */
+    uint8_t point;
 } Batch;
 
 /* Everything besides level 0 that shapes a cached mip chain and its sampler (#1373). All
@@ -384,6 +400,7 @@ typedef struct { PipeKey key; VkPipeline pipe; int used; } PipeEnt;
 
 #define TEX_FILTER_VARIANTS 4u
 #define FIXED_FILTER_DESCRIPTOR_SETS (TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u)
+#define PAL_SLOTS 16u                      /* palettes of render targets read as CLUT32 (pal_get) */
 
 /* TFLT stores independent min and mag base filters in bits 0 and 8. */
 static unsigned tex_filter_variant(uint32_t tflt) {
@@ -513,6 +530,9 @@ static unsigned long long s_cnt_rmw_zruns = 0;           /* runs that owned dept
 static unsigned long long s_cnt_twin_rmw_ops = 0;        /* interlock ops recorded into a twin too */
 /* Write-once stencil batches drawn last to first, and their triangles (submit_range). */
 static unsigned long long s_cnt_once_batches = 0, s_cnt_once_tris = 0;
+/* Primitives that joined a stencil batch that reads its own writes over a box they meet, because
+ * the interlock orders the batch's fragments (append, Batch.ordered). */
+static unsigned long long s_cnt_ordered_merges = 0;
 static VkImageUsageFlags s_target_usage = 0;              /* the last colour target's usage */
 
 static void target_note_drawn(Target *t, int x0, int y0, int x1, int y1) {
@@ -998,7 +1018,8 @@ static int s_log = 0;
 static int s_stats = 0;
 static int s_tex_shadow_enabled = 1;
 static size_t s_tex_shadow_bytes;
-static unsigned long s_cnt_submit = 0, s_cnt_tri = 0, s_cnt_spr = 0, s_cnt_line = 0;
+static unsigned long s_cnt_submit = 0, s_cnt_tri = 0, s_cnt_spr = 0, s_cnt_line = 0, s_cnt_point = 0;
+static unsigned long long s_cnt_point_splits = 0;  /* points that opened a batch on a drawn pixel */
 static unsigned long s_cnt_nonfinite = 0;
 static uint64_t s_cnt_batches = 0, s_cnt_verts = 0;
 unsigned long s_cnt_present_gpu = 0;
@@ -3113,6 +3134,10 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_record_commands.dst_set_binds++;
 #endif
+    /* set 3: the palette of a render target read as CLUT32 (psp.frag u_pal). Every pipeline's
+     * fragment shader names the set, so each pass binds one: white until a batch brings its own. */
+    VkDescriptorSet cur_pal = s_white_set;
+    vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 3, 1, &cur_pal, 0, NULL);
 
     VkPipeline cur = VK_NULL_HANDLE;
     /* Dynamic state and set 0 belong to this command buffer and this compatible layout. A fresh
@@ -3144,6 +3169,10 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         VkRect2D sc = { { b->sx * scale, b->sy * scale },
                         { (uint32_t)(b->sw * scale), (uint32_t)(b->sh * scale) } };
         VkDescriptorSet dset = twin ? twin_dset(b) : b->dset;
+        if (b->pset && b->pset != cur_pal) {
+            cur_pal = b->pset;
+            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 3, 1, &cur_pal, 0, NULL);
+        }
         BatchCommandEmit emit = batch_command_state_update(&batch_state, dset, &sc, b->bconst);
         if (emit.scissor) {
             vkCmdSetScissor(s_cmd, 0, 1, &sc);
@@ -3355,7 +3384,7 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
  * batches before that batch and the batch itself, which is what a copy taken when its state was
  * built held; every other shader-blend batch reads the snapshot unchanged, because nothing drawn
  * since its copy touches the pixels it reads. Leaves the color image SHADER_READ_ONLY. */
-static int submit_list(Target *t, const Batch *arr, uint32_t n) {
+static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
     if (n && op_rmw(t, arr, n)) {
         /* An interlock op (#2109): the whole list in one recording, no snapshot copy. */
         SnapRect drawn = batch_rect(&arr[0]);
@@ -3409,6 +3438,32 @@ static int submit_list(Target *t, const Batch *arr, uint32_t n) {
     return ok;
 }
 
+/* Does batch `b` keep a whole list off the interlock (op_rmw)? */
+static int batch_refuses_rmw(const Batch *b) {
+    return batch_reads_dst(b) && rmw_refuses(b);
+}
+
+/* Render all pending batches into s_cur (submit_list_ops). A batch whose primitives share it
+ * because the interlock orders its fragments (Batch.ordered) must take the interlock, so a list
+ * that holds one and a batch rmw_refuses names is recorded as runs: each run of batches the
+ * interlock accepts is one op, and each run of batches it refuses keeps the snapshot path. The
+ * runs are recorded in list order, and each op leaves the snapshot's dirty box as one op of the
+ * whole list does, so the result is the list's. */
+static int submit_list(Target *t, const Batch *arr, uint32_t n) {
+    int ordered = 0;
+    for (uint32_t i = 0; i < n && !ordered; i++) ordered = arr[i].ordered;
+    if (!ordered || op_rmw(t, arr, n)) return submit_list_ops(t, arr, n);
+    int ok = 1;
+    for (uint32_t i = 0; ok && i < n;) {
+        const int refuses = batch_refuses_rmw(&arr[i]);
+        uint32_t j = i + 1u;
+        while (j < n && batch_refuses_rmw(&arr[j]) == refuses) j++;
+        ok = submit_list_ops(t, arr + i, j - i);
+        i = j;
+    }
+    return ok;
+}
+
 /* The wing batches, each run of one canvas submitted like a target's own (snapshots for
  * destination reads included: the snapshot then holds the canvas, and s_snap_src says so). */
 static int submit_wings(void) {
@@ -3445,13 +3500,13 @@ static void stats_emit(int final) {
     if (!final && now - last_ms < 5000) return;
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
-            "tris=%lu spr=%lu lines=%lu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
+            "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
             "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
             "movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
             s_cnt_submit ? (double)s_cnt_batches / (double)s_cnt_submit : 0.0,
-            s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
+            s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
             s_cnt_rtt, s_cnt_snap,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
             s_cnt_dirty, s_cnt_xferblit, s_pipe_n, s_tex_n,
@@ -5881,15 +5936,19 @@ static void tex_repl_shutdown(void) {
  * disk. Skipped and counted: render targets sampled as textures and movie pictures
  * (sr_video_frame_recent), which are frames, not loaded textures, and textures with no pack
  * identity. Files are compressed PNGs (sr_png_encode_rgba) published without ever replacing a
- * file (sr_file_publish_new_tagged), so an image the player is enlarging in place is kept.
+ * file (sr_file_publish_new_tagged), so an image the player is enlarging in place is kept. The one
+ * exception is a mip level's file the dump wrote itself that holds an outdated level: a mip
+ * level's file is named for level 0's content, so it is checked and replaced
+ * (tex_dump_refresh_level); any file the player made or changed is still kept.
  *
  * Threads: the guest thread decides (skips, names, bounds) and decodes each level from guest
  * memory into a host buffer of the job's own; the encode and the write run on the texture
  * scaler's workers as work jobs (tex_scale.h, nk_tex_scale_submit_work), so the guest thread never
  * waits for either. Their results are taken back on the guest thread (tex_dump_collect: at each
  * look, at each present, and when the row is read) and only then counted. A job reads only its
- * own buffer and path and writes only its own file. A level is offered to the workers only when
- * nk_tex_scale_can_submit_work says the queue has room; when it has none the level is not
+ * own buffer and path and writes only its own file (and reads that file, for a mip level's
+ * check). A level is offered to the workers only when nk_tex_scale_can_submit_work says the
+ * queue has room; when it has none the level is not
  * dropped: it is counted (queue_full), said once a stretch, and the texture is looked at again
  * on its next draw. A file that is being written is not offered twice.
  *
@@ -5943,6 +6002,8 @@ typedef struct TexDumpJob {
     uint64_t bound;                /* sr_png_encode_bound: the budget it holds until taken back */
     unsigned long tag;             /* unique among the jobs: its temp file names */
     int put;                       /* SR_PUBLISH_* (SR_PUBLISH_FAILED also when the encode failed) */
+    int refresh;                   /* a mip level whose file is there: tex_dump_refresh_level */
+    int stale_kept;                /* its outdated file could not be replaced and is kept */
     size_t len;                    /* the PNG's bytes */
     char path[SR_TEXDUMP_DIR_MAX + 64u];
 } TexDumpJob;
@@ -5959,6 +6020,7 @@ typedef struct {
     unsigned long long churn_addrs;   /* addresses no longer dumped in this stretch */
     int on;
     int queue_noted;               /* the queue_full note was said in this stretch */
+    int stale_noted;               /* the stale_kept note was said in this stretch */
     TexDumpStop stop;
     unsigned long tag;             /* the last job's tag */
     unsigned inflight;             /* jobs in flight[] */
@@ -5986,7 +6048,71 @@ static void tex_dump_halt(TexDumpStop why) {
     tex_dump_line(line);
 }
 
-/* A worker: encode one level and publish it, never over a file that is there. Touches only `ctx`. */
+/* A worker, for a mip level (level 1 up) whose file is in the folder already: `png` (`len` bytes)
+ * is the level as drawn now. A level's file is named for level 0's content, not its own, so the
+ * game can change a level under the same name, and the file then holds an outdated level. It is
+ * replaced only when it is the dump's own: a PNG at the level's size that, decoded and encoded
+ * again, gives its own bytes back, as every file the dump wrote does (sr_png_encode_rgba is
+ * deterministic). Any other file at the name is the player's (an enlarged image, or one another
+ * program saved, at any size) and is kept as it is, as a file already there is. Returns
+ * SR_PUBLISH_EXISTS when the file is kept (up to date, or not the dump's), SR_PUBLISH_WRITTEN when
+ * it was replaced. The replacement is written whole to a temp file of its own and renamed over the
+ * file, so the file is never seen half written. A replacement that cannot be made (the temp file
+ * cannot be written, or the host refuses the rename, as Win32 does over a file the player marked
+ * read-only or holds open) removes its temp file and keeps the old file, as it was before the
+ * dump looked: SR_PUBLISH_EXISTS with `stale_kept` set, said once a stretch, never a stop of the
+ * dump. A file the player saves between the check and the rename is replaced: the check and the
+ * move are not one step. Touches only `j` and the file. */
+static int s_dump_refuse_replace;   /* the selftest's stand-in for a rename the host refuses */
+static int tex_dump_refresh_level(TexDumpJob *j, const uint8_t *png, size_t len) {
+    FILE *fp = nk_fopen_utf8(j->path, "rb");
+    if (!fp) return sr_file_publish_new_tagged(j->path, png, len, j->tag);   /* gone since the look: new again */
+    /* Read one byte more than the dump can write for this size: a longer file is not the dump's. */
+    const size_t cap = (size_t)j->bound + 1u;
+    uint8_t *old = (uint8_t *)malloc(cap);
+    const size_t n = old ? fread(old, 1, cap, fp) : 0u;
+    fclose(fp);
+    int put = SR_PUBLISH_EXISTS;
+    uint32_t *px = NULL;
+    uint8_t *again = NULL;
+    size_t again_len = 0;
+    int w = 0, h = 0;
+    char why[96];
+    if (!old) {
+        put = SR_PUBLISH_FAILED;
+    } else if ((n == len && memcmp(old, png, len) == 0) || n > (size_t)j->bound) {
+        put = SR_PUBLISH_EXISTS;   /* up to date, or larger than the dump writes: kept */
+    } else if (nk_texrepl_decode_png(old, n, 0, &px, &w, &h, why, sizeof(why)) && (uint32_t)w == j->w &&
+               (uint32_t)h == j->h && sr_png_encode_rgba(px, j->w, j->h, &again, &again_len) && again_len == n &&
+               memcmp(again, old, n) == 0) {
+        /* The dump's own file, holding another level than the one drawn now: replaced. */
+        char tmp[sizeof(j->path) + 48u];
+        FILE *out = NULL;
+        put = SR_PUBLISH_EXISTS;
+        j->stale_kept = 1;
+        if (snprintf(tmp, sizeof(tmp), "%s.tmp%lu.t%lu.r", j->path, nk_platform_process_id(), j->tag) <
+            (int)sizeof(tmp))
+            out = nk_fopen_utf8(tmp, "wbx");   /* only where no file is, as the publish's temp files are */
+        if (out) {
+            int ok = fwrite(png, 1, len, out) == len;
+            if (fflush(out) != 0) ok = 0;
+            if (fclose(out) != 0) ok = 0;
+            if (ok && !s_dump_refuse_replace && nk_rename_utf8(tmp, j->path) == 0) {
+                put = SR_PUBLISH_WRITTEN;
+                j->stale_kept = 0;
+            } else {
+                nk_remove_utf8(tmp);
+            }
+        }
+    }
+    free(again);
+    free(px);
+    free(old);
+    return put;
+}
+
+/* A worker: encode one level and publish it, never over a file that is there, except a mip
+ * level's outdated file the dump wrote itself (tex_dump_refresh_level). Touches only `ctx`. */
 static void tex_dump_job_run(void *ctx) {
     TexDumpJob *j = (TexDumpJob *)ctx;
     uint8_t *png = NULL;
@@ -5995,7 +6121,7 @@ static void tex_dump_job_run(void *ctx) {
     j->len = 0;
     if (sr_png_encode_rgba(j->rgba, j->w, j->h, &png, &len) && len <= j->bound) {
         j->len = len;
-        j->put = sr_file_publish_new_tagged(j->path, png, len, j->tag);
+        j->put = j->refresh ? tex_dump_refresh_level(j, png, len) : sr_file_publish_new_tagged(j->path, png, len, j->tag);
     }
     free(png);
     free(j->rgba);
@@ -6019,7 +6145,12 @@ static void tex_dump_collect(void) {
             s_dump.written++;
             s_dump.written_bytes += j->len;
         } else if (j->put == SR_PUBLISH_EXISTS) {
-            s_dump.present++;   /* made by someone else since the check: kept as it is */
+            s_dump.present++;   /* made by someone else since the check, or a mip level's file kept: as it is */
+            if (j->stale_kept && !s_dump.stale_noted) {
+                s_dump.stale_noted = 1;
+                fprintf(stderr, "TEX_DUMP: note: an outdated mip level file the dump wrote could not be replaced "
+                                "(read-only or in use); it is kept as it is (already_there= counts it)\n");
+            }
         } else {
             s_dump.failed++;
             if (s_dump.stop == TEX_DUMP_GOING) tex_dump_halt(TEX_DUMP_STOP_WRITE);
@@ -6166,6 +6297,7 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
     s_dump.starts++;
     s_dump.churn_addrs = 0;
     s_dump.queue_noted = 0;
+    s_dump.stale_noted = 0;
     memset(s_dump.churn, 0, sizeof(s_dump.churn));
     if (s_dump.stop == TEX_DUMP_STOP_WRITE) s_dump.stop = TEX_DUMP_GOING;   /* the budget and file limit stay spent */
     s_dump.on = 1;
@@ -6322,8 +6454,13 @@ static void tex_dump_note(TexEnt *e, uint32_t levels) {
             tex_dump_halt(TEX_DUMP_STOP_WRITE);
             return;
         }
-        if (nk_platform_file_exists(path)) { s_dump.present++; continue; }
-        if (tex_dump_in_flight(path)) continue;   /* being written: counted when taken back */
+        if (tex_dump_in_flight(path)) continue;   /* being written or checked: counted when taken back */
+        /* Level 0's file is named for its own content, so one there already holds it: kept and
+         * counted. A mip level's is named for level 0's content, so it can hold an outdated level:
+         * a worker checks it (tex_dump_refresh_level), under the same file limit and disk budget
+         * as a new file. */
+        const int refresh = nk_platform_file_exists(path);
+        if (refresh && level == 0u) { s_dump.present++; continue; }
         int lw = e->w >> level, lh = e->h >> level;
         if (lw < 1) lw = 1;
         if (lh < 1) lh = 1;
@@ -6360,7 +6497,7 @@ static void tex_dump_note(TexEnt *e, uint32_t levels) {
             }
             return;
         }
-        if (!churn_checked) {
+        if (!churn_checked && !refresh) {   /* a level already in the folder is not new content */
             churn_checked = 1;
             if (tex_dump_churning(id.addr)) {
                 e->dump_retry = 1u;   /* looked at again once the address holds still */
@@ -6386,6 +6523,7 @@ static void tex_dump_note(TexEnt *e, uint32_t levels) {
         job->w = (uint32_t)lw;
         job->h = (uint32_t)lh;
         job->bound = bound;
+        job->refresh = refresh;
         job->tag = ++s_dump.tag;
         if ((size_t)n >= sizeof(job->path)) {   /* the folder is under SR_TEXDUMP_DIR_MAX: not expected */
             free(job);
@@ -7724,6 +7862,75 @@ static DepthEnt *depth_containing(uint32_t a) {
 static int hook_vram_read(uint32_t addr, uint32_t bytes);
 
 /* Build pipeline key + push constants for the current GE state. Always succeeds. */
+/* ---- palettes of render targets read as CLUT32 (#3216) -----------------------------------
+ * A title may draw into an 8888 target and then sample it as a CLUT32 texture: each texel's four
+ * bytes are one index, and CLUTFORMAT's shift and mask pick the byte that reads the palette (a
+ * colour ramp applied one channel per pass). The target's image is bound directly and psp.frag
+ * does the lookup, so nothing is read back or decoded. The shader shifts the texel and keeps the
+ * low eight bits; the table here already holds, for each of those 256 values, the entry ge.c's
+ * clut_index picks ((value & mask) | start, inside CLUT RAM), which is the same entry because the
+ * mask has eight bits. Only an 8888 CLUT is handled: its entries are the image's bytes as they
+ * are. Other reads keep the VRAM decoder. */
+typedef struct {
+    int used;
+    uint64_t key;
+    uint32_t lru;
+    VkImage img; VkDeviceMemory mem; VkImageView view; VkSampler smp;
+    VkImageLayout layout;
+    VkDescriptorSet set;
+} PalEnt;
+static PalEnt s_pal[PAL_SLOTS];
+static uint32_t s_pal_clock;
+
+static void pal_release(void) {
+    for (unsigned i = 0; i < PAL_SLOTS; i++) {
+        PalEnt *e = &s_pal[i];
+        if (e->set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &e->set);
+        if (e->smp) vkDestroySampler(s_dev, e->smp, NULL);
+        if (e->view) vkDestroyImageView(s_dev, e->view, NULL);
+        if (e->img) vkDestroyImage(s_dev, e->img, NULL);
+        if (e->mem) vkFreeMemory(s_dev, e->mem, NULL);
+    }
+    memset(s_pal, 0, sizeof(s_pal));
+    s_pal_clock = 0;
+}
+
+/* The set of the loaded CLUT under the current CLUTFORMAT, or VK_NULL_HANDLE when it cannot be
+ * made (the caller then decodes from VRAM). */
+static VkDescriptorSet pal_get(const GeState *g) {
+    if ((g->clut_fmt & 3u) != 3u) return VK_NULL_HANDLE;
+    const uint64_t key = clut_hash();          /* the CLUT RAM and the whole CLUTFORMAT word */
+    PalEnt *e = NULL;
+    for (unsigned i = 0; i < PAL_SLOTS; i++) {
+        if (s_pal[i].used && s_pal[i].key == key) { s_pal[i].lru = ++s_pal_clock; return s_pal[i].set; }
+        if (!e || (e->used && (!s_pal[i].used || s_pal[i].lru < e->lru))) e = &s_pal[i];
+    }
+    uint32_t table[256];
+    const uint32_t mask = (g->clut_fmt >> 8) & 0xFFu, start = ((g->clut_fmt >> 16) & 0x1Fu) << 4;
+    for (uint32_t v = 0; v < 256u; v++)
+        memcpy(&table[v], &g->clutram[(((v & mask) | start) & 0xFFu) * 4u], 4);
+    if (!e->img) {
+        static const TexMipKey no_mip;
+        if (!tex_make(256, 1, 1u, 0u, 0, 0, 1, 1, &no_mip, &e->img, &e->mem, &e->view, &e->smp)) return VK_NULL_HANDLE;
+        e->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        e->set = make_descriptor(e->view, e->smp, s_dpool_fix);
+        if (!e->set) {
+            vkDestroySampler(s_dev, e->smp, NULL); vkDestroyImageView(s_dev, e->view, NULL);
+            vkDestroyImage(s_dev, e->img, NULL); vkFreeMemory(s_dev, e->mem, NULL);
+            memset(e, 0, sizeof(*e));
+            return VK_NULL_HANDLE;
+        }
+    } else if ((s_nbatch || s_nwbatch) && !submit_pending()) {
+        /* The slot's image is another palette's, which queued batches (wing batches too) still
+         * read: they are recorded before the new entries are uploaded. */
+        return VK_NULL_HANDLE;
+    }
+    e->used = 0;
+    if (!tex_upload_level(e->img, &e->layout, 0u, 1, table, 256, 1)) return VK_NULL_HANDLE;
+    e->used = 1; e->key = key; e->lru = ++s_pal_clock;
+    return e->set;
+}
+
 static void build_state(int persp, int sprite, Batch *b) {
     uint64_t key_started = cpu_profile_now();
     if (s_cpu_profile) s_cpu_profile_stats.state_key_builds++;
@@ -7948,6 +8155,8 @@ static void build_state(int persp, int sprite, Batch *b) {
      * RAM-texture cache, or white for untextured */
     b->dset = s_white_set;
     b->tsrc = NULL; b->tsnap = 0; b->tvar = (uint8_t)filter_variant;
+    b->pset = VK_NULL_HANDLE;
+    uint32_t pal_shift = 0u;               /* cfg.x bits 3-7 for a palette read */
     if (textured) {
         uint64_t lookup_started = cpu_profile_now();
         Target *src = is_vram(g->tex_addr) ? target_containing(vram_off(g->tex_addr)) : NULL;
@@ -7986,9 +8195,14 @@ static void build_state(int persp, int sprite, Batch *b) {
              * It decodes guest VRAM through the view, as ge.c does, once every target's pixels the
              * view can reach are there. */
             const int view_read = (g->tex_addr & 0x00200000u) != 0u;
-            if (src->gpu_valid && !depth_read && !view_read && !nortt && !ge_tex_mip_active(g) &&
-                g->tex_fmt == src->fmt &&
-                !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0) {
+            const int plain_read = src->gpu_valid && !depth_read && !view_read && !nortt && !ge_tex_mip_active(g) &&
+                !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0;
+            /* An 8888 target read as CLUT32 with nearest filtering both ways (#3216): the same
+             * direct bind, with the palette as set 3 (pal_get). A filtered read would blend
+             * palette entries, which the shader does not do: it decodes from VRAM. */
+            VkDescriptorSet pset = (plain_read && g->tex_fmt == 7u && src->fmt == 3u && filter_variant == 0u &&
+                                    (g->tex_filter & 0x101u) == 0u) ? pal_get(g) : VK_NULL_HANDLE;
+            if (plain_read && (g->tex_fmt == src->fmt || pset)) {
                 uint32_t pix = toff / bpp_s;
                 /* The texture's own size and clamp bits (#2052): psp.frag clamps or wraps each texel
                  * index at them, as ge.c does, not at the image's edge. A direct bind never has mip
@@ -7998,6 +8212,11 @@ static void build_state(int persp, int sprite, Batch *b) {
                 b->pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1) |
                                            ((g->tex_filter & 1u) << 2) | (((g->tex_filter >> 8) & 1u) << 3)) << 24);
                 s_cnt_rtt_direct++;
+                if (pset) {
+                    b->pset = pset;
+                    b->pc.cfg[1] |= (int32_t)(1u << 28);
+                    pal_shift = (g->clut_fmt >> 2) & 0x1Fu;
+                }
                 if (src == s_cur) {
                     /* feedback loop: sample a snapshot copy; reuse the previous snapshot
                      * while nothing new has rendered into the target */
@@ -8016,7 +8235,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                         cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION);
                     }
                     /* The twin's pass samples the source's twin (twin_dset). These conditions
-                     * are the twin sampling rule too (same psm, so no CLUT; no swizzle; no
+                     * are the twin sampling rule too (same psm, or the palette read; no swizzle; no
                      * mips; bufw == stride; pixel-aligned; no reordering view): any other read
                      * goes through VRAM in both passes. The source's twin may still be the
                      * presenter's blit source, and one that is behind its image is re-seeded
@@ -8090,7 +8309,7 @@ static void build_state(int persp, int sprite, Batch *b) {
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
-    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | ((uint32_t)flags << 8));
+    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (pal_shift << 3) | ((uint32_t)flags << 8));
 }
 
 /* ---- built-state template (state rebuilt per CHANGE, not per primitive) ------------------ */
@@ -8275,7 +8494,8 @@ static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
     return last->first + last->count == first && !memcmp(&last->key, &b->key, sizeof(b->key)) &&
            last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
            !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
-           !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset;
+           !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset && last->pset == b->pset &&
+           last->point == b->point;
 }
 
 static void depth_blind_pair(const Batch *b, Batch *colour, Batch *stencil) {
@@ -8314,6 +8534,17 @@ static void append_depth_blind(const Batch *b, uint32_t first, uint32_t count, i
     s_tail_prims = *prim;
 }
 
+/* Will the interlock order the fragments of batch `b` into s_cur? Its op then takes the interlock
+ * (op_rmw: the target has its RMW objects, made with it and its depth binding, which a pending
+ * list never outlives, and rmw_refuses does not name the batch; submit_list records a batch the
+ * interlock accepts apart from one it refuses). psp.frag reads and writes each pixel inside
+ * the ordered interlock, in primitive order, and the depth test runs in the pipeline in the same
+ * order, or in the shader inside the interlock (rmw_shader_depth), so a primitive reads the
+ * colour, stencil and depth that the primitives before it in the batch left, as in ge.c. */
+static int interlock_orders(const Batch *b) {
+    return s_dst_interlock && s_cur && s_cur->rmw_set && s_cur->fb_rmw && !rmw_refuses(b);
+}
+
 static void append(Batch *b, uint32_t first, uint32_t count) {
     if (__builtin_expect(s_wing_dst != NULL, 0)) { append_wing(b, first, count); return; }
     if (s_cpu_profile) s_cpu_profile_stats.append_calls++;
@@ -8327,6 +8558,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
     const int self_dep = !(b->once && !b->key.tnl) && stencil_reads_own_writes(b);
     SnapRect prim = !self_dep ? k_snap_rect_empty
                   : b->key.tnl ? tnl_rect(b, first, count) : verts_rect(b, first, count);
+    b->ordered = 0;
     if (stencil_depth_blind(b)) {
         append_depth_blind(b, first, count, self_dep, &prim);
         return;
@@ -8335,9 +8567,15 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
         Batch *last = &s_batch[s_nbatch - 1];
         if (s_cpu_profile) s_cpu_profile_stats.append_compare_calls++;
         if (batch_extends(last, b, first)) {
-            if (!self_dep || !snap_rect_overlap(&s_tail_prims, &prim)) {
+            /* Where the boxes meet, the primitive shares the batch only when the interlock orders
+             * its fragments; on the snapshot path it would read the destination from before the
+             * batch. A depth-blind pair (above) splits on either path: its colour batch draws every
+             * primitive before its stencil batch writes the stencil they test. */
+            const int meets = self_dep && snap_rect_overlap(&s_tail_prims, &prim);
+            if (!meets || interlock_orders(b)) {
                 last->count += count;
                 if (self_dep) snap_rect_union(&s_tail_prims, &prim);
+                if (meets) { last->ordered = 1; s_cnt_ordered_merges++; }
                 if (s_cpu_profile) s_cpu_profile_stats.append_merges++;
                 return;
             }
@@ -8468,8 +8706,9 @@ static int tri_colours_vary(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
 /* Software primitives by reason, always counted (gegpu_fallback_counts, #2151). */
 static unsigned long long s_fallback_sw_prims[GEGPU_FALLBACK_REASONS];
 
-/* `forced` is the reason a primitive kind always falls back (lines, points), or -1 for one
- * that falls back only under an unsupported state. `counted` 0 leaves the primitive out of the
+/* `forced` is the reason a primitive falls back whatever its fragment state (a textured line, a
+ * clear-mode or mip-textured point, a colour test the GPU cannot match), or -1 for one that falls
+ * back only under an unsupported state. `counted` 0 leaves the primitive out of the
  * per-reason count: a T&L primitive declined here reaches hook_tri as triangles, and hook_tri counts
  * those it hands to ge.c (it may draw some on the GPU instead). The readback, if any, is counted
  * either way.
@@ -9157,30 +9396,122 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     return cpu_profile_hook_leave(1);
 }
 
+/* A point's texel coordinate on one axis, moved to where psp.frag's own rounding and filter
+ * rule return ge.c sample_level_f's sample unchanged: the centre of texel floor(u) for nearest,
+ * and for linear the tap pair and 1/16 weight ge.c truncates from u - 0.5. Both are multiples of
+ * 1/32, which psp.frag's 1/4096 rounding keeps, so a coordinate within 1/8192 below a texel edge
+ * samples ge.c's texel instead of the next one. */
+static float point_texel_axis(float u, int linear) {
+    if (!linear) return floorf(u) + 0.5f;
+    const float su = u - 0.5f, u0 = floorf(su);
+    int fx = (int)((su - u0) * 16.0f);
+    if (fx < 0) fx = 0;
+    if (fx > 15) fx = 15;
+    return u0 + (float)fx / 16.0f + 0.5f;
+}
+
+/* Points whose state reads the destination in the shader (F_SHBLEND, which state_get sets for a
+ * blend on a 16-bit target, under dithering, under the stencil test or in a mode fixed-function
+ * blending cannot express, and F_STENCIL). On the snapshot path every primitive of a batch reads
+ * the destination from before the batch, so two such points of one batch on one pixel would not
+ * see each other, where ge.c blends the second over the first. They share a batch until one lands
+ * on a guest pixel an earlier point of the batch drew; that point opens the next batch (Batch.point
+ * differs, so batch_extends keeps them apart), and submit_list copies the destination for it where
+ * the copy is stale. A point's quad covers one guest pixel at every render scale. s_point_stamp
+ * marks the pixels of the open batch; s_point_open says which batch that is, and any other batch
+ * last in the list (another primitive, a flush) opens a new one. A widescreen wing canvas draws
+ * from s_wbatch, which s_point_open does not follow: there each such point is a batch of its own. */
+static uint32_t s_point_stamp[FB_W * FB_H], s_point_stamp_now = 1u;
+static struct { uint32_t flushgen, nbatch, first, count; } s_point_open;
+static uint8_t s_point_gen = 1u;
+
+static void point_batch_place(Batch *b, float x, float y) {
+    if (!batch_reads_dst(b)) { b->point = 0; return; }
+    const Batch *last = s_nbatch ? &s_batch[s_nbatch - 1u] : NULL;
+    const int open = !s_wing_dst && last && last->point == s_point_gen && s_point_open.flushgen == s_flushgen &&
+                     s_point_open.nbatch == s_nbatch && s_point_open.first == last->first &&
+                     s_point_open.count == last->count;
+    const int inside = x >= 0.0f && y >= 0.0f && x < (float)FB_W && y < (float)FB_H;
+    const uint32_t px = inside ? (uint32_t)y * FB_W + (uint32_t)x : 0u;
+    const int hit = open && inside && s_point_stamp[px] == s_point_stamp_now;
+    if (!open || hit) {
+        if (hit) s_cnt_point_splits++;
+        /* The new value never equals the last batch's, which batch_extends would join. */
+        do s_point_gen = (uint8_t)(s_point_gen == 255u ? 1u : s_point_gen + 1u);
+        while (last && last->point == s_point_gen);
+        if (++s_point_stamp_now == 0u) {
+            memset(s_point_stamp, 0, sizeof s_point_stamp);
+            s_point_stamp_now = 1u;
+        }
+    }
+    b->point = s_point_gen;
+    if (inside) s_point_stamp[px] = s_point_stamp_now;
+}
+
+/* After append: the batch a point that reads the destination went into is the open one. */
+static void point_batch_note(const Batch *b) {
+    if (!b->point || s_wing_dst || !s_nbatch || s_batch[s_nbatch - 1u].point != b->point) return;
+    s_point_open.flushgen = s_flushgen;
+    s_point_open.nbatch = s_nbatch;
+    s_point_open.first = s_batch[s_nbatch - 1u].first;
+    s_point_open.count = s_batch[s_nbatch - 1u].count;
+}
+
+/* Points draw ge.c draw_point_vtx's pixel: a one-pixel quad at the vertex's position truncated
+ * toward zero, carrying the values ge.c gives it, constant across the quad. A transform-mode
+ * point outside [minz, maxz] is dropped before anything else, as ge.c drops it whatever its state;
+ * its depth is the one ge.c stores (clamp_z) and its fog factor ge.c's, as for lines. A point has
+ * no footprint (ge.c samples it with rho2 0), so its texture is sampled at one coordinate with the
+ * magnification filter at level 0, which psp.frag gets from a constant coordinate: the CPU divides
+ * it by rw as ge.c does and places it with point_texel_axis. Two kinds stay on ge.c
+ * (GEGPU_FALLBACK_POINT): a point in clear mode, which ge.c draws with its tests and without
+ * touching alpha (draw_point_vtx has no clear branch) where the GPU path's clear state is a
+ * sprite's; and a textured point with mip levels, whose level comes from ge.c's level of detail,
+ * which for a slope level reads the point's q. Everything else is the fragment stage of any
+ * primitive, so a state the GPU path cannot draw falls back as for a sprite. */
 static int hook_point(const GeVtx *A, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
     { const GeVtx *vv[1] = { A };
       if (!hook_finite(vv, 1)) return cpu_profile_hook_leave(1); }
-    const int fb = fallback_hook_result(software_fallback_begin(GEGPU_FALLBACK_POINT));
+    /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
+    if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
+    const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+    const int forced = s_ge->clear || (textured && ge_tex_mip_active(s_ge)) ? GEGPU_FALLBACK_POINT
+                     : color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
+    const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
-    state_get(persp, 1, &b);
+    state_get(persp, 1, &b);              /* sprite semantics: no culling */
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
-    float x0 = floorf(A->x), y0 = floorf(A->y);
+    const float x0 = truncf(A->x), y0 = truncf(A->y);   /* ge.c: (int)A->x, (int)A->y */
+    const float z = A->z < 0.0f ? 0.0f : A->z > 65535.0f ? 65535.0f : (float)(uint16_t)A->z;
+    const int use_fog = persp && s_ge->fog_enable;
+    const float fog = ((float)(use_fog ? (int)(line_clamp01(A->fog) * 256.0f) : 256) + 0.5f) / 256.0f;
+    float u = 0.0f, v = 0.0f;
+    if (textured) {
+        u = A->u; v = A->v;
+        if (persp && A->rw != 0.0f) { u /= A->rw; v /= A->rw; }
+        const int linear = (s_ge->tex_filter >> 8) & 1u;   /* no footprint: magnification */
+        u = point_texel_axis(u, linear);
+        v = point_texel_axis(v, linear);
+    }
     ensure_room(6);
+    point_batch_place(&b, x0, y0);
     uint64_t vertex_started = cpu_profile_now();
     uint32_t first = s_nverts;
-    put_vert(x0,        y0,        A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0,        A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
-    put_vert(x0,        y0 + 1.0f, A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0,        A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0 + 1.0f, A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
-    put_vert(x0,        y0 + 1.0f, A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
+    memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+    put_vert(x0,        y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
+    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
+    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
+    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
+    put_vert(x0 + 1.0f, y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
+    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
-    movie_note_write(s_cur, 0, 1, x0, y0, x0 + 1.0f, y0 + 1.0f);   /* #2111 */
-    s_cnt_line++;
+    point_batch_note(&b);
+    movie_note_write(s_cur, movie_draw_samples(&b), 1, x0, y0, x0 + 1.0f, y0 + 1.0f);   /* #2111 */
+    s_cnt_point++;
     return cpu_profile_hook_leave(1);
 }
 
@@ -9451,7 +9782,7 @@ void gegpu_fallback_counts(GeGpuFallbackCounts *out) {
     memset(out, 0, sizeof(*out));
     if (!s_ready) return;
     out->ready = 1;
-    out->gpu_prims = (uint32_t)(s_cnt_tri + s_cnt_spr + s_cnt_line + s_cnt_tnl_tris);
+    out->gpu_prims = (uint32_t)(s_cnt_tri + s_cnt_spr + s_cnt_line + s_cnt_point + s_cnt_tnl_tris);
     for (int i = 0; i < GEGPU_FALLBACK_REASONS; i++) {
         out->sw_prims[i] = s_fallback_sw_prims[i];
         out->readbacks[i] = s_replay_stats.fallback_readbacks[i];
@@ -10320,10 +10651,10 @@ static int gegpu_init_parts(void) {
     dpc.maxSets = tex_sets; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dps;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;   /* LRU eviction */
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_tex));
-    /* the targets' and snapshot's sets, the white set, and s_dst_set */
+    /* the targets' and snapshot's sets, the white set, s_dst_set, and the palettes' sets */
     VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                  FIXED_FILTER_DESCRIPTOR_SETS + 1u };
-    dpc.maxSets = FIXED_FILTER_DESCRIPTOR_SETS + 1u; dpc.pPoolSizes = &dpsf;
+                                  FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS };
+    dpc.maxSets = FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS; dpc.pPoolSizes = &dpsf;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_fix));
 
@@ -10341,9 +10672,10 @@ static int gegpu_init_parts(void) {
     VKC(vkCreateDescriptorPool(s_dev, &tdpc, NULL, &s_tnl_dpool));
 
     VkPushConstantRange pcr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushPC) };
-    VkDescriptorSetLayout set_layouts[3] = { s_dlayout, s_tnl_dlayout, s_dst_dlayout };
+    /* Set 3 is a palette (pal_get): one sampled image, so it shares set 0's layout. */
+    VkDescriptorSetLayout set_layouts[4] = { s_dlayout, s_tnl_dlayout, s_dst_dlayout, s_dlayout };
     VkPipelineLayoutCreateInfo plc = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-    plc.setLayoutCount = 3; plc.pSetLayouts = set_layouts;
+    plc.setLayoutCount = 4; plc.pSetLayouts = set_layouts;
     plc.pushConstantRangeCount = 1; plc.pPushConstantRanges = &pcr;
     VKC(vkCreatePipelineLayout(s_dev, &plc, NULL, &s_playout));
     if (s_dst_interlock) {
@@ -10357,7 +10689,7 @@ static int gegpu_init_parts(void) {
         VkDescriptorSetLayoutCreateInfo rlc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
         rlc.bindingCount = 2; rlc.pBindings = rb;
         VKC(vkCreateDescriptorSetLayout(s_dev, &rlc, NULL, &s_rmw_dlayout));
-        VkDescriptorSetLayout rmw_layouts[3] = { s_dlayout, s_tnl_dlayout, s_rmw_dlayout };
+        VkDescriptorSetLayout rmw_layouts[4] = { s_dlayout, s_tnl_dlayout, s_rmw_dlayout, s_dlayout };
         plc.pSetLayouts = rmw_layouts;
         VKC(vkCreatePipelineLayout(s_dev, &plc, NULL, &s_playout_rmw));
         VkDescriptorPoolSize rps[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u * MAX_TGT },
@@ -10648,6 +10980,7 @@ static void gegpu_release(void) {
         if (s_snap_set[i]) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &s_snap_set[i]);
     if (s_dst_set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &s_dst_set);
     s_dst_set = VK_NULL_HANDLE;
+    pal_release();
     if (s_dpool_tex) vkDestroyDescriptorPool(s_dev, s_dpool_tex, NULL);
     if (s_dpool_fix) vkDestroyDescriptorPool(s_dev, s_dpool_fix, NULL);
     if (s_twin || s_cnt_twin_alloc_fail)

@@ -1053,10 +1053,14 @@ native-core-tests: asset-index-selftest
 # uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
 # at the render scale and not at 1x, then read by the CPU) and rtt-edge (a texture inside a target
-# clamps and repeats at its own size) run alone at scales 2 and 4, rtt-depth-alias (a depth read
+# clamps and repeats at its own size) run alone at scales 2 and 4, rtt-palette (#3216: an 8888
+# target read as CLUT32, bound directly with the palette looked up in the shader, plain and blended
+# against the destination) at 2 and 4, with the native twin and on the snapshot path, rtt-depth-alias (a depth read
 # inside a colour target's span) at 4, and rtt-1x-reads (#2279: the render-target reads that
 # decode guest VRAM at 1x at every scale) and rtt-vram-view (a target read through each view of
-# VRAM) at 2 and 4 (the whole-suite run covers 1x). The 32-bit host depth buffer (#2051) runs
+# VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
+# no readback, equal to ge.c) runs alone at 2 and 4, with the native twin at 4, and on each
+# destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
 # writing the depth readback's hash that the key-on run must match (`--depth-ref`), then the
 # whole suite with the key on, and host-depth once more with the native twin. soft-shadow (Ace's
@@ -1094,11 +1098,15 @@ native-core-tests: asset-index-selftest
 # cells (#2109) run alone at scales 1 and 4 on each destination-read path (`--dst-read snapshot`,
 # `--dst-read interlock`; a device that refuses the interlock prints a SKIP line), and so does
 # stencil-once (write-once stencil batches: at scales 1 and 4 on the snapshot path, where they are
-# drawn last to first, and at scale 1 on the interlock path). The dst-read cells run once more on
+# drawn last to first, and at scale 1 on the interlock path), and so does stencil-order (#3244:
+# stencil states that read their own writes, split on the snapshot path and one batch in interlock
+# order on the interlock path, at scales 1 and 4 on each, and with depth=32 on the interlock path,
+# where the shader-depth list keeps the snapshot path and splits). The dst-read cells run once more on
 # the interlock path with depth=32 (`--depth 32`): the depth-writing kill cells must keep the
 # snapshot path there, since the shader's depth copy is 16-bit. The dst-read cells then run with the
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
-# path the op took), and stencil-once with the native twin on the interlock path.
+# path the op took), stencil-once with the native twin on the interlock path, and stencil-order
+# with it on the interlock path at scales 1 and 4 and on the snapshot path at 4.
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
 # cache, a warm run must start from it and draw the same frames, and a reject run re-opens it
@@ -1170,11 +1178,22 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
+	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
+	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-palette
+	$(GPU_COHERENCE_RUN) --twin native --case rtt-palette
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --scale 2 --case points
+	$(GPU_COHERENCE_RUN) --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --twin native --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
+	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt
@@ -1266,6 +1285,11 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-once
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case stencil-once
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-once
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-order
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case stencil-order
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-order
+	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case stencil-order
+	$(GPU_COHERENCE_RUN) --depth 32 --dst-read interlock --case stencil-order
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
@@ -1275,6 +1299,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin 1 --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --twin 1 --dst-read interlock --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case stencil-once
+	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case stencil-order
+	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case stencil-order
+	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
 	@"$(PYTHON)" -c "import shutil; shutil.rmtree('$(BUILD_DIR)/pipeline_cache_test', ignore_errors=True)"
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-cold
@@ -1948,8 +1975,9 @@ $(GPU_CAPTURE_BIN): shader-verify
 		tests/native/gpu_capture_selftest.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(LIBS)
 
-# The terminal-fault legs gpu-capture-selftest runs after its default run;
-# gpu-selftest-status runs the same legs, so the manager's gate covers them too.
+# The present-fault legs gpu-capture-selftest runs after its default run: unclassified and
+# device-lost turn the renderer terminal; surface-lost replaces the window's surface and goes on
+# (#360). gpu-selftest-status runs the same legs, so the manager's gate covers them too.
 GPU_CAPTURE_TERMINAL_CASES := surface-lost unclassified device-lost
 
 gpu-capture-selftest: $(GPU_CAPTURE_BIN)

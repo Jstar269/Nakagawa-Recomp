@@ -385,7 +385,7 @@ MUTANTS: tuple[Mutant, ...] = (
             # spelled through the generator's address space, G(addr), which a
             # runtime-placed module translates base-relative.
             (
-                "    out.append(f\"    {{ uint32_t _t = {R(a)};\")\n"
+                "    out.append(f\"    {{ uint32_t _t = {emit_latched_target(a)};\")\n"
                 "    out.append(f\"      {emit_code_pointer_check('_t', addr)}\")\n"
                 "    out.append(f\"      sr_begin(s, {G(addr)}, 0x{w:08x}u); "
                 "{link}sr_end(s, 0u, 0);\")\n"
@@ -395,7 +395,7 @@ MUTANTS: tuple[Mutant, ...] = (
                 "{link}sr_end(s, 0u, 0);\")\n"
                 "    out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,\n"
                 "                                indent=\"      \", options=ctx.options))\n"
-                "    out.append(f\"    {{ uint32_t _t = {R(a)};\")\n"
+                "    out.append(f\"    {{ uint32_t _t = {emit_latched_target(a)};\")\n"
                 "    out.append(f\"      {emit_code_pointer_check('_t', addr)}\")",
                 1,
             ),
@@ -409,8 +409,21 @@ MUTANTS: tuple[Mutant, ...] = (
             # The pre-measurement emission: ctc1 stored the guest word wholesale.
             # PSP-FPU-CC-001 measured that a ctc1 of 0xFE800000 reads back
             # 0x00800000; the FPU oracle's ctc1/FCR31 check must report it.
-            'if ({fs} == 31) {{ s->fcr31 = {R(rt(w))} & ~0xfe000000u; "',
+            'if ({fs} == 31) {{ s->fcr31 = {R(rt(w))} & ~0xfe7c0000u; "',
             'if ({fs} == 31) {{ s->fcr31 = {R(rt(w))}; "',
+            1,
+        )],
+        target="generator",
+    ),
+    # A branch onto the delay slot of a call whose link is another entry (#3128): the
+    # labelled copy of the slot loses the continuation into that entry, so the body
+    # returns to its caller after it. Cell `cslot_call` must diverge.
+    Mutant(
+        "codegen-walk-labelled-slot-loses-entry",
+        "GENERATOR: a branch onto a call's delay slot before another entry returns instead of entering it",
+        [(
+            "        elif pc in seen and continuations.get(pc - 4) == pc + 4:\n",
+            "        elif False and pc in seen and continuations.get(pc - 4) == pc + 4:\n",
             1,
         )],
         target="generator",
@@ -438,6 +451,26 @@ MUTANTS: tuple[Mutant, ...] = (
             ("                and in_ranges(label + 4, ranges)):\n",
              "                and False):\n", 1),
         ],
+        target="generator",
+    ),
+    # A body entered at a delay slot (#3163): the eslot cells must diverge.
+    Mutant(
+        "codegen-entry-slot-runs-again",
+        "GENERATOR: a transfer whose delay slot is the body's entry falls into the entry label",
+        [(
+            # The pre-fix order: the skips are planned first, then the entry label joins.
+            "    if entry_label:\n"
+            "        labels = set(labels) | {start}\n"
+            "    dup_slot_skips = _dup_slot_skips(elf, insns, labels)\n"
+            "    if dup_slot_skips:\n"
+            "        labels = set(labels) | set(dup_slot_skips.values())\n",
+            "    dup_slot_skips = _dup_slot_skips(elf, insns, labels)\n"
+            "    if dup_slot_skips:\n"
+            "        labels = set(labels) | set(dup_slot_skips.values())\n"
+            "    if entry_label:\n"
+            "        labels = set(labels) | {start}\n",
+            1,
+        )],
         target="generator",
     ),
     Mutant(
@@ -589,6 +622,22 @@ MUTANTS: tuple[Mutant, ...] = (
         )],
         target="split-generator",
     ),
+    Mutant(
+        # The call form keeps its continuation, so the chain gets through `cslot_call`'s own
+        # body. It ends after `cslot_branch`'s labelled slot, whose conditional stops at the
+        # next entry only when split: the first report is in the chain's case (`cslot_call`,
+        # 9 traced instructions against the interpreter's 12).
+        "split-labelled-branch-slot-loses-entry",
+        "SPLIT GENERATOR: a branch onto a conditional branch's delay slot before another entry "
+        "does not continue into it",
+        [(
+            "        elif pc in seen and continuations.get(pc - 4) == pc + 4:\n",
+            "        elif (pc in seen and continuations.get(pc - 4) == pc + 4\n"
+            "              and ((read32(elf, pc - 4) or 0) >> 26) == 3):\n",
+            1,
+        )],
+        target="split-generator",
+    ),
     # The resume-at-PC lane (#2172): the cosimulation translated with --state-resume, where
     # every yield point of the resume cells parks and the resumed run is compared with the
     # uninterrupted one. Each mutant is one defect in the pass that writes the resume points.
@@ -726,7 +775,7 @@ LLVM_MUTANTS: tuple[Mutant, ...] = (
         "llvm-computed-transfer-timing",
         "LLVM BACKEND: jalr/jr read their target after the delay slot (PR #126 regression)",
         [(
-            "            latched = self.R(t.target_reg)                     # PR #126: latched at the transfer\n"
+            "            latched = self.latched_target(t.target_reg)        # PR #126: latched at the transfer\n"
             "            self.code_pointer_check(latched, t.addr)\n"
             "            self.begin(t.addr, t.word)\n"
             "            if t.link_reg is not None:\n"
@@ -738,7 +787,7 @@ LLVM_MUTANTS: tuple[Mutant, ...] = (
             "                self.W(t.link_reg, link_value)\n"
             "            self.end()\n"
             "            self.instruction(_require_delay_slot(t))\n"
-            "            latched = self.R(t.target_reg)\n"
+            "            latched = self.latched_target(t.target_reg)\n"
             "            self.code_pointer_check(latched, t.addr)\n",
             1,
         )],

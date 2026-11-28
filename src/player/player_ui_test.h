@@ -97,7 +97,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                  uint64_t validation_calls,
                                  const char *invalid_disc_message);
 
-/* One run's harness state: what main() used to keep in ui_test_* locals. */
+/* One run's harness state, kept here rather than in main() locals. */
 typedef struct PlayerUiTest {
     const char *events;
     const char *screenshot_path;
@@ -221,6 +221,7 @@ void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
+PackageHttpOpen player_ui_test_cheat_db_transport(void);
 bool player_ui_test_update_signing_key(NkMinisignKey *out, bool *handled);
 
 #else /* shipped player: the hooks do nothing */
@@ -346,6 +347,7 @@ static inline void player_ui_test_report_copied_details(bool copied, const char 
 static inline PackageHttpOpen player_ui_test_update_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
+static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline bool player_ui_test_update_signing_key(NkMinisignKey *out, bool *handled) {
     (void)out;
     *handled = false;

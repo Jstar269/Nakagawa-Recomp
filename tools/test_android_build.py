@@ -219,6 +219,122 @@ class AndroidAppContractTests(unittest.TestCase):
             text = manifest.read_text(encoding="utf-8")
             self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
 
+    def test_the_activities_have_no_title_bar(self) -> None:
+        """The activities show only SDL's surface: the default theme's ActionBar put a separate
+        "Nakagawa" title bar, about 270 px tall on a phone, over the top of the player."""
+        for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
+            text = manifest.read_text(encoding="utf-8")
+            # No activity, in any source set, brings a theme of its own back.
+            self.assertNotRegex(text, r'<activity[^>]*android:theme=', f"{manifest} themes an activity")
+        text = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        application = re.search(r"<application\b([^>]*)>", text, re.S)
+        self.assertIsNotNone(application)
+        assert application is not None
+        theme = re.search(r'android:theme="([^"]+)"', application.group(1))
+        self.assertIsNotNone(theme, "the application names no theme, so it gets the ActionBar default")
+        assert theme is not None
+        self.assertRegex(theme.group(1), r"^@android:style/Theme\.[A-Za-z.]*\.NoActionBar(\.|$)")
+
+    def test_no_accelerometer_request_on_a_device_without_one(self) -> None:
+        """SDL asks for the accelerometer on every resume; on a device with none (a headset's
+        panel) Android logged "sensor or listener is null" each time. Both activities use
+        NakagawaHost's surface, which makes the request only when the sensor exists."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        for name in ("LauncherActivity.java", "TitleActivity.java"):
+            source = (java / name).read_text(encoding="utf-8")
+            self.assertRegex(source, r"protected SDLSurface createSDLSurface\(Context context\) \{\s*"
+                                     r"return new NakagawaHost\.Surface\(context\);", name)
+        host = (java / "NakagawaHost.java").read_text(encoding="utf-8")
+        surface = re.search(r"protected void enableSensor\(int sensortype, boolean enabled\) \{(.*?)\n        \}",
+                            host, re.S)
+        self.assertIsNotNone(surface)
+        assert surface is not None
+        body = surface.group(1)
+        self.assertLess(body.index("if (sensor == null) return;"),
+                        body.index("super.enableSensor(sensortype, enabled);"))
+
+    def test_back_reaches_sdl_on_android_16_and_newer(self) -> None:
+        """On Android 16 and newer an app that targets API 36+ gets no KEYCODE_BACK and no
+        onBackPressed. With no back callback registered, the system finished the activity
+        itself, so Back ended a running title unsaved and never reached the launcher (#3220).
+        Both activities register a callback once SDL's library is loaded, and it sends SDL the
+        key. The manifest does not opt in on Android 13 to 15, so there the key still arrives
+        as before and is never sent twice."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        target = re.search(r"targetSdk = (\d+)", gradle)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertGreaterEqual(int(target.group(1)), 36, "predictive back is the default from API 36")
+        manifest = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertNotIn("enableOnBackInvokedCallback", manifest)
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        host = (java / "NakagawaHost.java").read_text(encoding="utf-8")
+        start = host.index("    static void sendBackToSdl(Activity activity) {\n")
+        body = host[start:host.index("\n    }\n", start)]
+        self.assertIn("if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return;", body)
+        self.assertIn("registerOnBackInvokedCallback(\n                OnBackInvokedDispatcher.PRIORITY_DEFAULT", body)
+        self.assertLess(body.index("SDLActivity.onNativeKeyDown(KeyEvent.KEYCODE_BACK);"),
+                        body.index("SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_BACK);"))
+        for name, call in (("LauncherActivity.java", "if (!mBrokenLibraries) NakagawaHost.sendBackToSdl(this);"),
+                           ("TitleActivity.java", "NakagawaHost.sendBackToSdl(this);")):
+            source = (java / name).read_text(encoding="utf-8")
+            created = source[source.index("    protected void onCreate(Bundle savedInstanceState) {"):]
+            created = created[:created.index("\n    }\n")]
+            self.assertLess(created.index("super.onCreate(savedInstanceState);"), created.index(call), name)
+        title = (java / "TitleActivity.java").read_text(encoding="utf-8")
+        broken = title[title.index("        if (mBrokenLibraries) {"):]
+        self.assertLess(broken.index("endProcess(EXIT_NOT_STARTED);\n            return;\n        }"),
+                        broken.index("NakagawaHost.sendBackToSdl(this);"))
+
+    def test_the_title_runtime_traps_the_system_back(self) -> None:
+        """A title runs in its own process with its own SDL. Untrapped, SDL's onBackPressed let
+        the system finish TitleActivity on Back (#3220): the runtime traps it before SDL starts,
+        and takes SDLK_AC_BACK as Esc (the pause selftest in sdl3vk_selftest.inc checks that)."""
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        init = sdl3vk[sdl3vk.index("int sdl3vk_init(const char *title) {"):]
+        self.assertLess(init.index('SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");'),
+                        init.index("SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)"))
+        poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
+        self.assertLess(poll.index("back_key_as_escape(&ev);"), poll.index("if (s_claim_sink) {"))
+
+    def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
+        """On Android the player's output reached only the system log, which some devices'
+        firmware filters down to warnings: the launcher (no run log named) now also writes
+        player-output.txt in its logs folder, rotated, through the one line writer that both
+        the system log and the file take every line from."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        setup = re.search(r"void nk_platform_setup_standard_streams\(const char \*fallback_log_name\) \{"
+                          r"(.*?)\n\}", posix, re.S)
+        self.assertIsNotNone(setup)
+        assert setup is not None
+        self.assertRegex(setup.group(1), r"#if defined\(__ANDROID__\)[^#]*android_open_own_log\(fallback_log_name\);")
+        own = posix[posix.index("static void android_open_own_log(const char *name) {"):]
+        own = own[:own.index("\n}\n")]
+        self.assertIn("nk_platform_get_path(NK_PATH_LOGS, dir, sizeof(dir))", own)
+        self.assertLess(own.index("nk_platform_rotate_log_files(path, NK_ANDROID_LOG_KEEP)"),
+                        own.index('fopen(path, "we")'))
+        self.assertIn("if (has_file) return;", own)   # a title's run log stays the launcher's
+        pump = posix[posix.index("static void *android_log_pump(void *arg) {"):]
+        pump = pump[:pump.index("\n}\n")]
+        # Every line, the overlong and the unterminated last one included, goes to both.
+        self.assertEqual(pump.count("android_log_line("), 3)
+        self.assertNotIn("__android_log_write", pump)
+        self.assertNotIn("fprintf(", pump)
+        line = posix[posix.index("static void android_log_line(const char *line) {"):]
+        line = line[:line.index("\n}\n")]
+        self.assertIn("NK_ANDROID_LOG_MAX_BYTES", line)
+        # A failed write (a full disk) is said by name, once until a write succeeds again
+        # (AGENTS.md section 6: no hidden failures).
+        self.assertIn("if (fflush(s_android_log_file) != 0) wrote = false;", line)
+        failed = line[line.index("} else if (!s_android_log_write_failed) {"):]
+        self.assertLess(failed.index("s_android_log_write_failed = true;"),
+                        failed.index('"NK_LOG_WRITE_FAILED %s (%s)'))
+        self.assertLess(line.index("s_android_log_write_failed = false;"),
+                        line.index("} else if (!s_android_log_write_failed) {"))
+        player = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        self.assertLess(player.index('nk_platform_host_startup("nakagawa");'),
+                        player.index('nk_platform_setup_standard_streams("player-output.txt");'))
+
     def test_title_activity_runs_in_its_own_process(self) -> None:
         text = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
         block = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', text, re.S)
@@ -848,6 +964,17 @@ class AndroidTitleLibraryTests(unittest.TestCase):
                                   r"[^}]*endProcess\(EXIT_NOT_STARTED\);")
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
         self.assertIn("    __wrap_exit(main(argc, argv));\n}", shim)
+
+    def test_the_launcher_takes_the_system_back_itself(self) -> None:
+        """Untrapped, SDL let the system end the launcher on every Back, whatever page was
+        open, after sending SDLK_AC_BACK too (SDLActivity.onBackPressed): the player traps it
+        before SDL starts and goes back one view, as Esc does (#3215)."""
+        player = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        opened = player[player.index("static int player_open_window(PlayerRun *run) {"):]
+        self.assertLess(opened.index('SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");'),
+                        opened.index("SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)"))
+        back = player[player.index("static const SDL_Event *player_back_as_escape("):]
+        self.assertIn("event->key.key == SDLK_AC_BACK", back[:back.index("\n}\n")])
 
     def test_a_failed_bundled_file_unpack_is_shown(self) -> None:
         """A failed copy of the bundled files is shown by the launcher, and does not also hide

@@ -758,7 +758,9 @@ Decrypted guest modules in `<user data>/titles/<DISC_ID>/decrypted/` may be name
 
 ### Encrypted executables
 
-The player decrypts the encrypted `EBOOT.BIN` and modules of the disc you added, locally, the way PPSSPP does, with the public game key tables in `src/core/nk_psp_builtin_keys.c` ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). It reads no key file and makes no network request. Each output is written beside its destination in the per-title folder above, checked as a PSP ELF32/MIPS program, then renamed into place; a file already there is never replaced. Firmware is never decrypted: an updater archive (PSAR), a bare KIRK block (the boot loader's form) and any module with a firmware-only tag stop as `FIRMWARE_OUT_OF_SCOPE` before any key is read. `nk_decrypt` (built by `tools/nk_core/decrypt_tool.py`) runs the same boundary from the command line.
+The player decrypts the encrypted `EBOOT.BIN` and modules of the disc you added, locally, the way PPSSPP does, with the public game key tables in `src/core/nk_psp_builtin_keys.c` ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). It reads no key file and makes no network request. Each output is written beside its destination in the per-title folder above, checked as a PSP ELF32/MIPS program, then renamed into place; a file already there is never replaced. Firmware is never decrypted: an updater archive (PSAR), a bare KIRK block (the boot loader's form), any module whose tag is in the refusal list (`nk_psp_firmware_tags`), and, when read from the disc image, anything in the disc's own `PSP_GAME/SYSDIR/UPDATE` folder stop as `FIRMWARE_OUT_OF_SCOPE` before any key is read. `nk_decrypt` (built by `tools/nk_core/decrypt_tool.py`) runs the same boundary from the command line: `decrypt --in FILE` for a loose file, and `disc-member --iso IMAGE --member PATH` for a file of a disc image.
+
+The library modules a game ships on its own disc (`libfont.prx`, `psmf.prx`, `libpsmfplayer.prx`, `libccc.prx`, `libadler.prx` and Sony's other SDK libraries) are part of that game, and the player decrypts them like the game's other modules ([#3235](https://github.com/Jstar269/nakagawa-recomp/issues/3235)). Two of the tags they carry, `0x457B05F0` and `0x457B06F0`, are tags system software modules carry too (PPSSPP's table names their keys for versions 2.80 and 3.00), so the tag cannot tell a game's library from a firmware file. Where the file came from can, and the boundary establishes that itself: it reads the file out of your disc image by its path, and opens these two tags only for a file under `PSP_GAME/USRDIR` of an image that has a `PSP_GAME/PARAM.SFO` with a `DISC_ID`, when the file's header declares a user module (no kernel or VSH attribute, decrypt mode 4) and it is not inside a package. The same bytes as a loose file, in a package, under `PSP_GAME/SYSDIR`, or from anywhere else stop as `FIRMWARE_OUT_OF_SCOPE`; no option tells the boundary where a loose file came from. Every tag in the refusal list other than these two is refused from every source, a game disc included, and no key for the listed kernel, VSH, updater-archive, Media Engine or system-menu tags is carried. The refusal goes by the tag, the form and, for a disc image, the path, not by what a header declares: three tags of the 1.x and 2.x era that the game table carries (`0x00000000`, `0x02000000`, `0x4467415D`) are decrypted from any source whatever the header's attribute, and the `UPDATE` folder is refused only when the boundary reads it from the disc image, so a copy of a file from it handed over as a loose file is judged by its tag alone ([#3235](https://github.com/Jstar269/nakagawa-recomp/issues/3235) tracks whether to narrow that). A disc image carries no signature the player can check, so this is a rule about the source, not proof of it.
 
 A file the boundary can't decrypt stops with a named result:
 
@@ -963,7 +965,7 @@ with no options it opens the launcher window and your usual library.
 
 ### System fonts
 
-Firmware follows PPSSPP's model. The operating system is HLE, the modules a game ships on its disc may run as LLE, and Nakagawa ships no firmware and decrypts none. It ships open replacement fonts. Authentic in-game typography needs the PSP's own system fonts in Sony's PlayStation Glyph Format (`.pgf`): you may copy those plain files from your own console's `flash0:/font/` into a local folder that Nakagawa reads. They stay on your PC. The project never bundles, commits, packages or uploads them, and it does not decrypt anything from `flash0`.
+Firmware follows PPSSPP's model. The operating system is HLE, the modules a game ships on its disc may run as LLE, and Nakagawa ships no firmware and decrypts none. A library module on the game's disc is the game's, even when system software has one of the same name and tag; the player takes it only from the disc image ([Encrypted executables](#encrypted-executables)). It ships open replacement fonts. Authentic in-game typography needs the PSP's own system fonts in Sony's PlayStation Glyph Format (`.pgf`): you may copy those plain files from your own console's `flash0:/font/` into a local folder that Nakagawa reads. They stay on your PC. The project never bundles, commits, packages or uploads them, and it does not decrypt anything from `flash0`.
 
 > [!NOTE]
 > Do not confuse system fonts with `libfont.prx`. `libfont.prx` (located under `place_game_here/EXTRACTED/decrypted/libfont.prx` or `<user data>/titles/<DISC_ID>/decrypted/libfont.prx`) is a game-supplied guest middleware PRX executable module implementing the `sceFont` API; it does not contain the actual font glyph outlines. Typography requires the separate `.pgf` font files.
@@ -1291,8 +1293,9 @@ The full `make verify` command needs external trace data that is not in the repo
 ### Cheats (CWCheat files)
 
 Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
-The project ships no cheats and downloads none: you supply the file, as text in the CWCheat format
-that PPSSPP's per-game cheat files and `cheat.db` use.
+The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
+per-game cheat files and `cheat.db` use, or you ask the player to download a community database
+(below).
 
 **Where the file goes.** One file per game, named by the disc ID without its hyphen, in the
 `cheats` folder of the user data folder (create the folder if it is not there):
@@ -1300,6 +1303,29 @@ that PPSSPP's per-game cheat files and `cheat.db` use.
 ```text
 <user data>/cheats/<DISC_ID>.ini      for example  <user data>/cheats/ULUS12345.ini
 ```
+
+**A cheat database.** A game with no file of its own reads its `_S` section of
+`<user data>/cheats/cheat.db`, a database of many games; the game's own file always wins. Settings >
+Online and developer options > **Cheat database** fills it in either of two ways:
+
+- **DOWNLOAD** (Windows) asks the project's list of sources (`assets/cheat_db_sources.json` in this
+  repository, read from its `main` branch, so the project can change a source without a release)
+  which database to fetch, then shows its name, its maintainer and its licence as stated (the
+  first and only source, CWCheat-Database-Plus by Saramagrean, states no licence), warns that
+  cheats can break a game or its saves, and asks before it replaces a `cheat.db` you already have.
+  Only your second click fetches the file. Cancel the confirmation to leave without fetching the
+  database. After you confirm, Back returns to Settings while the download finishes.
+  Each source in the list is pinned to one commit of its
+  repository with the file's exact size and SHA-256: a download that differs is refused by name
+  (`CHEAT_DB_SIZE_MISMATCH`, `CHEAT_DB_HASH_MISMATCH`) and nothing is written. The file is also
+  read by the cheat reader before it replaces anything; one with a cheat outside every game's
+  `_S` line, which would apply to every game, is refused (`CHEAT_DB_NOT_A_DATABASE`).
+- **USE MY OWN FILE** lets you pick a database from disk, then confirm its import. The player
+  checks it the same way without a download pin.
+
+Any downloaded or imported database that contains an enabled code is refused by name
+(`CHEAT_DB_NOT_A_DATABASE`). Turning a code on later means changing its `_C0` to `_C1` in
+the file, or copying the game's section into its own `<DISC_ID>.ini` and editing that.
 
 **Turning them on.** Either of:
 
@@ -1605,6 +1631,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
+| Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
 **RetroAchievements** is off by default. Its consent card, a launcher page, names `retroachievements.org` and
 `media.retroachievements.org` and the data sent:
@@ -1701,8 +1728,14 @@ The disc check needs no connection either: Redump's PSP list ships beside the pl
 ([Disc check](COMPATIBILITY.md#updating-the-disc-list)).
 
 **Cheats** (Settings > Online and developer options, off by default) make no network connection
-either: the cheat file is one you put in the user data folder yourself
-([Cheats](#cheats-cwcheat-files)).
+either: the runtime reads only files in the user data folder ([Cheats](#cheats-cwcheat-files)).
+**Download cheat database** sends two anonymous GET requests that name themselves
+`NakagawaRecomp/CheatDatabase` and carry no ID, setting, path or anything about your games:
+`https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/cheat_db_sources.json`,
+then the pinned file the list names (today
+`https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/<commit>/cheat.db`, about
+9 MB). GitHub, which runs that host, sees your IP address as any web host does. Redirects to
+another host are refused. Nothing is uploaded, and nothing repeats on its own.
 
 **Discord status** (Settings > Online and developer, off by default) makes no network
 connection either. While a game runs, the player passes three things to the Discord app on this
@@ -1761,6 +1794,20 @@ the table and, for the source releases of the libraries built into the CPython r
 `github.com` (whose downloads redirect to `release-assets.githubusercontent.com` and
 `codeload.github.com`), `www.sqlite.org`, `sourceware.org` and `www.bytereef.org`. The player
 never passes those options.
+
+#### Adding an opt-in host or feature
+
+This is the checklist [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries) points to; it binds every
+network change to the player or runtime. The maintainer approves opt-in network features in principle
+(#1139, #1316, #2632); that does not authorize an upload, or any connection before the player has opted in to the
+feature, each of which needs its own maintainer decision. A host that an approved opt-in feature needs may be
+added without a separate decision when all of this holds: it is contacted only after that feature's opt-in; it
+receives nothing beyond what the feature's consent text names; and the pull request names the host and lists it
+in the feature's public issue, its consent text, `docs/SETUP.md` Network use and the allowlist test
+`tools/test_prereq_fetcher.py`. A first-run question may offer a documented opt-in feature: nothing connects
+before the player answers, and no answer means off. Each feature's public issue must name its hosts, payload,
+consent and data boundaries; before it ships it is off by default, listed in `docs/SETUP.md` Network use and in
+the allowlist test.
 
 ### Build lifecycle and cleanup targets
 

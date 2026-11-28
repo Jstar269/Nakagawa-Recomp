@@ -48,6 +48,13 @@ aspect-correct letterbox). Input moves to SDL3 (keyboard + SDL_Gamepad, same PSP
 mapping as gui.c). Deliverable: pixel-identical output to the GDI build at lower CPU cost,
 resizable window, fullscreen-capable.
 
+Device choice (#3187): among the first 16 physical devices the instance lists, those with a
+graphics queue that can present to the window are candidates. A discrete GPU wins, then an
+integrated GPU, a virtual GPU, any other type, and last a CPU (software) implementation such
+as llvmpipe, lavapipe or SwiftShader; devices of equal rank keep the loader's order. There is
+no device override setting. Init logs `sdl3vk: device <n> of <count> presentable: <type>`
+before `sdl3vk: using <name>`.
+
 ### Phase 1 — GE draw capture → Vulkan rasterization (DONE, `ge_gpu.c`)
 
 Enabled with `SR_GPU_GE=1`. Implementation:
@@ -66,7 +73,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
-  format (16-bit round trip is lossless). Anything unsupported — lines, points,
+  format (16-bit round trip is lossless). Anything unsupported — textured lines, clear-mode
+  points, textured points with mip levels,
   doubled-alpha blend factors, min/max/absdiff blend equations, two distinct FIX
   constants, partial-byte write masks — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
@@ -88,12 +96,16 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   at a pixel stores a stencil that rejects every later one, with no depth write that could
   change which fragment passes): the pixel is that one fragment over the pre-batch
   destination, so its primitives share the batch, drawn last to first, and match `ge.c` with
-  one copy. On the interlock path (`VK_EXT_fragment_shader_interlock`
+  one copy. Points that read the destination share a batch until one lands on a guest pixel
+  an earlier point of the batch drew; that point opens the next batch, with a new copy
+  (`point_batch_place`), so points match `ge.c` on this path too. On the interlock path (`VK_EXT_fragment_shader_interlock`
   with `fragmentShaderPixelInterlock` and `fragmentStoresAndAtomics`) such batches run
   `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK`. Each fragment loads the
   target as a storage image, blends, and stores it inside a pixel-ordered interlock, so
-  overlapping primitives match `ge.c`. These batches record in a depth-only render pass with
-  the colour image in `GENERAL`. The other batches of the op keep the fixed-function pass, with
+  overlapping primitives match `ge.c`, and a stencil state that reads its own writes keeps its
+  overlapping primitives in one batch (#3244; a depth-blind pair still splits, and a list that
+  also holds a batch the interlock refuses records the two in separate ops). These batches
+  record in a depth-only render pass with the colour image in `GENERAL`. The other batches of the op keep the fixed-function pass, with
   a barrier at each switch, and the op takes no snapshot copy. The variant tests depth early.
   A run of these batches that holds one that writes depth and may still kill a fragment in the
   shader (the alpha test, the color test, the transform-mode depth range when it is narrower
@@ -313,12 +325,38 @@ go on decides the transition:
   fails before it is enqueued: `recover_unenqueued_present` waits for the frame and replaces its
   semaphore, and the swapchain is rebuilt, which hands back the image the present still held.
   The next present tries again.
+- A lost window surface (`VK_ERROR_SURFACE_LOST_KHR` from an acquire or a present, or SDL's
+  background events: Android destroys the window's surface in the background) is replaced
+  (#360): once the queue is idle the swapchain and the `VkSurfaceKHR` are destroyed, a new
+  surface is made for the same window with `SDL_Vulkan_CreateSurface`, its present support is
+  checked, and a swapchain is built on it. The device and everything made on it stay. The
+  present that met the loss returns -1 and the next one is shown. While the app is in the
+  background (`SDL_EVENT_WILL_ENTER_BACKGROUND` or `SDL_EVENT_DID_ENTER_BACKGROUND` until
+  `SDL_EVENT_DID_ENTER_FOREGROUND`), or on Android while SDL holds no native window, a present
+  returns `SDL3VK_PRESENT_DISPLAY_BUSY`; one line marks when frames start being held back, naming
+  why (the background, no window surface, or a minimized window), and one when presenting
+  resumes, and shutdown prints how many were held back. A swapchain rebuild (a suboptimal or
+  out-of-date result, such as a rotation, or a present that was not enqueued) that finds the
+  surface lost, at its capabilities query or at `vkCreateSwapchainKHR`, marks it lost the same
+  way instead of turning the renderer terminal; the next present replaces it. A new surface that
+  cannot be made, or cannot be presented to, with the window in the foreground is terminal, as
+  is a swapchain that cannot be made on it for a window with pixels, and a new surface lost as
+  its swapchain is made while the platform still has a window (otherwise every present would
+  replace the surface again). Likewise a surface made to replace a lost one that is lost again,
+  at an acquire, a present or a rebuild, before any frame was shown on it, while the platform
+  still has a window, is terminal with one line instead of being replaced again; a frame shown on
+  it, or the platform taking the window away in between, lets it be replaced. The pause overlay
+  replaces the surface the same way and asks for its image to be composed again (2). Its extent
+  query replaces a lost surface first; when that turns the renderer terminal the query returns
+  -1, and the pause ends so the game meets the terminal renderer, as after a failed overlay
+  present.
 - The renderer turns terminal (`sdl3vk_renderer_terminal()`; every later present returns -1 at
-  once) when the device or surface is lost, a fence wait fails (the frame's work may still run),
+  once) when the device is lost, a fence wait fails (the frame's work may still run),
   or any step between a successful acquire and the submit fails (the image stays acquired and its
   semaphore stays to be signalled, and neither can be handed back without a present). It also
   turns terminal when the swapchain cannot be rebuilt: the queue-idle wait fails,
-  `vkCreateSwapchainKHR` fails (the old swapchain is retired anyway, so it is destroyed), or
+  `vkCreateSwapchainKHR` fails with anything but a lost surface (the old swapchain is retired
+  anyway, so it is destroyed), or
   its images cannot be read.
 - A suboptimal acquire has acquired its image: the frame is presented and the present, which
   reports it again, rebuilds the swapchain. When that rebuild finds the window minimized (a 0x0
@@ -339,6 +377,25 @@ validation layer on, and expects no leaked object and no validation error from e
 - a failure at each checked present step, through a one-shot present-step fault seam, and the
   two faults above the renderer goes on from (a capture buffer that cannot be made, a suboptimal
   present whose rebuild finds a minimized window).
+
+`sdl3vk_surface_selftest` (also inside `gpu-capture-selftest`) checks the window-surface cases
+with the validation layer on: a surface lost at the acquire and at the present, twice each in
+one session; SDL's background and foreground events, and a loss while the platform has no window
+surface (a seam), each twice; the pause overlay meeting a loss at its acquire or its present; a
+loss at the rebuild's capabilities query and at its `vkCreateSwapchainKHR`, after a suboptimal
+present and after a present that was not enqueued (a game frame and the pause overlay); a new
+surface lost at once as the window goes; a surface lost again as the window goes, and lost and
+shown in turn; a loss followed by a background and return in one event poll; the pause overlay
+alone losing its surface, showing a frame and losing it again; and the terminal cases (a new
+surface that cannot be made, after a lost acquire, a lost present, in the pause overlay or in
+the pause overlay's extent query after a background and return, cannot be presented to (also
+in that query), or is lost at once with the window still there or minimized; a surface
+lost at every acquire, at every present, or at every pause-overlay present; a device lost at the
+acquire or the present), each with one line. The minimized window is a seam that exists only in
+the selftest build (`SR_VIDEOREC_SELFTEST`), so that case runs on every host. The
+`surface-lost` leg of `gpu-capture-selftest` checks that a present that met the loss is not
+shown, the renderer is not terminal and the next present is shown. These run on desktop
+drivers; they do not show what an Android device does.
 
 ## Render scale and render targets read as textures (#2052)
 
@@ -373,6 +430,16 @@ into one target and read it back as a texture keep the scale in these cases:
   - A texture that starts inside the target, at a pixel-aligned offset, is read through that
     offset (`texsize.zw`): `rtt-scale-offset` runs the bloom-like pass with its buffer as a
     sub-rectangle of a 512-wide target.
+- **An 8888 target read as CLUT32 through an 8888 palette, with nearest filtering both ways**, is
+  bound directly too (#3230): a colour ramp a title applies to its own picture, one pass per
+  channel, many draws a frame. Each texel's four bytes are the index (red lowest, as in guest
+  VRAM), and CLUTFORMAT's shift and mask pick the byte that reads the palette. `psp.frag` shifts
+  the texel and reads `u_pal` (descriptor set 3, a 256 x 1 image `pal_get` builds from CLUT RAM
+  with the mask and start offset already applied); the shift rides in `cfg.x` bits 3 to 7 and
+  `cfg.y` bit 28 marks the read. Nothing is read back or decoded (`rtt-palette`, at 1x, 2x and
+  4x and with the native twin; four of its eight reads blend against the destination, on the
+  interlock path by default and on the snapshot path in its own leg). A filtered read, a 16-bit
+  palette, or a CLUT16 read of a 16-bit target still decodes from guest VRAM.
 - **A CPU read of a target a draw sampled** returns its top-left device samples in the target's own
   format, the readback-rows contract: 1x pixels, the software renderer's except where an edge
   passes between a guest pixel's centre and its top-left device sample (`rtt-scale` reads its
@@ -382,7 +449,8 @@ into one target and read it back as a texture keep the scale in these cases:
 A texture is a render-target read when its address lies inside the span of a colour target the
 GPU has drawn (one whose image is valid): from the target's base address, its stride times 272
 rows (`target_containing` in `ge_gpu.c`). The direct
-bind then needs all of these: the texture format equals the target's pixel format, the texture is
+bind then needs all of these: the texture format equals the target's pixel format (or the read
+is the palette read below), the texture is
 not swizzled and mipmapping is not active (a mipmap filter with a maximum level above 0), its
 buffer width equals the target's stride (or is 0), the texture address is pixel-aligned inside the
 target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
@@ -391,8 +459,8 @@ target reads the target back to guest VRAM and decodes it there at 1x, the way t
 the effect shows 1x detail at any render scale. Those reads include:
 
 - a read in any texture format other than the target's pixel format: CLUT4, CLUT8, CLUT16,
-  CLUT32, DXT, or another direct-colour format (a 16-bit target read as 8888 or as another 16-bit
-  format, an 8888 target read as 16-bit);
+  CLUT32 (but for the palette read below), DXT, or another direct-colour format (a 16-bit target
+  read as 8888 or as another 16-bit format, an 8888 target read as 16-bit);
 - a swizzled read;
 - a read with mipmapping active;
 - a read with another buffer width;
@@ -464,12 +532,16 @@ depth value, of a buffer the GPU holds at render scale: the read is in a format 
 of the buffer's values (the target's own format, another format of the same size, CLUT16 of a
 16-bit target or CLUT32 of an 8888 target; for depth, a 16-bit format or CLUT16), so a scaled read
 is possible. These read at 1x only because no such path is implemented; #2279 stays open for them.
+One has its path: CLUT32 of an 8888 target through an 8888 palette with nearest filtering binds the
+target's image (the palette read above, #3230).
 What each path would need:
 
 - a 16-bit target read as another 16-bit format (5650, 5551, 4444): repack each filter tap from
   the target's format into the texture's, in the shader, before filtering;
-- CLUT16 of a 16-bit target, CLUT32 of an 8888 target: take each tap's value in the target's
-  format and look it up in the palette, a lookup that runs only in the texture decoder today;
+- CLUT16 of a 16-bit target, and CLUT32 of an 8888 target with linear filtering or a 16-bit
+  palette: take each tap's value in the target's format and look it up in the palette before
+  filtering (the shader's lookup handles one nearest tap of an 8888 target through an 8888
+  palette);
 - a swizzled read, or a read with another non-zero buffer width: find the target pixel that holds
   each tap's texel (a swizzled texture takes the buffer's 16-byte by 8-row blocks in another order;
   another width puts texture rows across the target's rows), and filter only between texels,
@@ -492,13 +564,14 @@ A depth read outside every colour target goes through the GE's CPU-read path
 at 1x through each of the three views. Like any texture outside every colour target, that 1x decode
 may then be upscaled by texture scaling when it is on; a read inside a colour target never is.
 
-`rtt-1x-reads` in `gpu-coherence-selftest` runs thirteen of these reads at 1x, 2x and 4x: an 8888
-target read as 4444, CLUT8, CLUT4, DXT1, CLUT32, and in its own format swizzled, mipmapped and at
+`rtt-1x-reads` in `gpu-coherence-selftest` runs twelve of these reads at 1x, 2x and 4x: an 8888
+target read as 4444, CLUT8, CLUT4, DXT1, and in its own format swizzled, mipmapped and at
 half its buffer width; a 5650 target read as 5551 and as 8888; and Z, the targets' depth buffer,
 outside every colour target, as 4444 through the three views. None binds a target's image, each
 depth read commits depth the GPU wrote since the last commit, and the reading target's guest VRAM
 equals the software renderer's exactly. A control read in the target's own format binds its image
-directly. A read that gains a scaled path leaves this cell for one like `rtt-scale`. The reads the
+directly, and so does the cell's nearest CLUT32 read of the 8888 target (the palette read above),
+kept here as a second control beside `rtt-palette`. A read that gains a scaled path leaves this cell for one like `rtt-scale`. The reads the
 cell does not run, among them an unaligned read, CLUT16, DXT3 and DXT5, the other pairs of formats,
 and swizzled, mipmapped or other-width reads of a 16-bit target, take the same 1x path by the bind
 rule above.

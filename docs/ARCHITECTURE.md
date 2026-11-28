@@ -663,6 +663,35 @@ stamps. C objects emit `-MMD -MP` dependency files so transitive headers partici
 The [`Makefile`](../Makefile) is the source of truth for the current optimization split and
 generated chunk policy.
 
+## Current execution contract
+
+[AGENTS.md section 7](../AGENTS.md#7-current-execution-contract) points here, and this contract binds every change to
+the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
+
+- **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+- **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
+- **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
+- **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
+- **Issue #2172:** resume at a PC is native re-entry and opt-in (`codegen.py --state-resume`; default output stays
+  byte-identical; [contract](#resume-at-a-pc-direct-save-states)): a parked thread is a frame
+  list (body entry, resume point and kind, entry `$sp`) read from its return-boundary records, never from live
+  `$ra` or host frames; anything not exactly describable or resumable is refused by name, and it does not extend
+  the interpreter floor.
+- Nested interpreted calls outside that floor are unproven; broader claims need a new contract and test.
+- `src/rt/recomp.h` is a load-bearing ABI: `$ra` is `r[31]`; `CpuState` is versioned by `SR_CPUSTATE_ABI_VERSION`.
+- Chunk count is dynamic; `FUNCS_PER_CHUNK` is not a fixed ABI.
+- LLE CPU and import seam are opt-in (`--lle-cpu`, `--lle-import-seam`; the seam implies `--lle-cpu`); default
+  output stays byte-identical.
+- An unmeasured cell normally stops by name. A limited second tier may use a public PPSSPP or JPCSP implementation
+  for a known, named cell whose exact behavior it supports, unless the issue prohibits emulator-derived work:
+  record the repository, exact upstream revision and symbol; classify adapted code `derived-translated`; label it
+  in code `PPSSPP-derived, not PSP-measured` or `JPCSP-derived, not PSP-measured`; add a production-path
+  regression; log first use once per run. A PSP measurement for the same scope supersedes it, and it proves
+  neither PSP behavior nor independence. It never fills an unknown NID or unowned dispatch, enables save-data and
+  flash writes whose behavior is unmeasured, or supplies behavior with no public reference; those stay named
+  fail-closed boundaries, and [AGENTS.md section 3](../AGENTS.md#3-human-only-hard-stops) still forbids device writes.
+- HLE arguments 1-4 are `A0`-`A3`, 5-8 `t0`-`t3` (`stack_arg`), 9+ the stack; never read past the public signature.
+
 ## Runtime Execution Model
 
 ### Dispatch
@@ -697,6 +726,14 @@ coroutine stack has a `PROT_NONE` guard band below it, as Windows fiber stacks h
 so an overrun that escapes the check faults instead of writing into the next guest thread's
 stack.
 
+A `jr` or `jalr` latches its target register at the transfer, before its link write and delay
+slot (PR #126), with bits 1:0 cleared: the PSP runs a jump to an aligned address + 1, + 2 or + 3
+from the aligned word and links next+0 (pspautotests e37443a6 `tests/cpu/jump/unaligned.expected`,
+recorded on a PSP). The null code pointer check, the dispatch and the return-boundary comparison
+judge that aligned address, in generated code and in the interpreter alike, so a target that is
+still unowned or null once cleared stops by that name. A dispatch entered at a misaligned address
+by any other route stays the named `misaligned-control-target` stop.
+
 A guest TAIL transfer (`j`, `jr` on a register other than `$ra`, `jalr $zero`, a non-calling
 branch out of the body, or a fall-through into another entry) does not nest (#855). The body records the
 transfer in one runtime slot (`sr_tail_record`) and returns, and whoever invoked that body
@@ -709,9 +746,8 @@ drains it:
 
 Each drained body may record the next transfer, so a loop of tail transfers runs in constant host
 stack. A transfer to a computed target is one dispatch (`dispatch_tail_step`). That dispatch runs
-the direct transfers that follow it, which used to nest inside it, so exception and ERET flow
-they raise is still handled there. It hands only the next computed transfer back to the
-enclosing drain.
+the direct transfers that follow it and handles the exception and ERET flow they raise. It hands
+only the next computed transfer back to the enclosing drain.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
@@ -738,7 +774,12 @@ reached it: on one compilation disc a module of about 100,000 instructions becam
 branch may also land on the delay slot of such a transfer; on that path the slot is an ordinary
 instruction, so the body owns the word after it too, whichever the walk meets first. The emitter
 refuses a body whose slot label has no owned successor. `cosim-selftest` covers both (`bjoin`,
-`bslot`, `jslot`, `bself`).
+`bslot`, `jslot`, `bself`). A labelled delay slot of a transfer that can fall through is
+translated twice, inline at the transfer and under its label, and the transfer's fall-through
+jumps over the labelled copy. The body's own entry counts as such a label when it lies above the
+body's lowest address (#3163): a body entered at the delay slot of a branch or call it loops back
+to runs that word once as its entry and then only as the slot (`eslot`, `eslot_likely`,
+`eslot_call`).
 
 **Entry splitting.** A body owns the code it reaches from its entry. Straight-line fall-through and
 `j` into another entry already leave through TAIL transfers, but a conditional branch, taken or not
@@ -754,7 +795,10 @@ emitter, the stale-code records, the LLVM backend's lowering plan) gets the same
 the LLVM backend lowers a crossing as the same TAIL transfer. Bodies within the threshold are
 byte-identical to the unsplit output. `mingw32-make cosim-selftest-split` runs the cosimulation
 with every body split (`xing_*` cells), and the split-generator mutants show it catches a crossing
-that drops or misplaces its delay slot, ignores its condition or loses its fall-through.
+that drops or misplaces its delay slot, ignores its condition or loses its fall-through. A branch
+may land on the delay slot of a call, or of a split body's conditional branch, whose next word is
+another entry: on that path the slot is an ordinary instruction and the body takes the same
+continuation into that entry after it (#3128; `cslot_call` in both lanes, `cslot_branch` when split).
 
 Some paths still nest:
 
@@ -1100,7 +1144,10 @@ Clock ownership:
   not pause the guest.
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
-  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). The
+  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
+  Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the
+  runtime traps it, so it never ends `TitleActivity`. On Android 16 and newer,
+  `TitleActivity` registers a back callback that sends it to SDL. The
   request opens the pause at the scheduler's next switch point. It is refused while the
   on-screen keyboard is open, once the presenter can no longer present, without a window
   presenter (headless, offscreen or GDI runs) and under automation; `SR_PAUSE: refused` names

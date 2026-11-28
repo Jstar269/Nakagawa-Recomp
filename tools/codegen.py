@@ -25,6 +25,7 @@ import os
 import sys
 from collections import Counter
 from dataclasses import dataclass, field as dataclass_field
+from io import BufferedReader, RawIOBase, TextIOWrapper
 from typing import Any
 
 # The packaged Windows embeddable interpreter can omit this script's directory
@@ -72,6 +73,10 @@ class CodegenOptions:
     # byte-for-byte HLE behavior. MFC0/MTC0/ERET have no prior HLE behavior
     # (they were untranslatable) and emit helper calls in both modes.
     lle_cpu: bool = False
+
+    # The validated disc identity from the normal native package builder. An absent
+    # option preserves existing codegen callers' original output.
+    timing_run_identity: tuple[str, str] | None = dataclass_field(default=None, kw_only=True)
 
     # LLE import seam (PR 3): when True, generated import stubs route through
     # sr_import_call(s, nid, stub_pc) instead of calling sr_syscall(s, nid)
@@ -702,8 +707,8 @@ class _OmitAot:
 # replacement behavior: every address is translated from the guest ELF.  Keep the
 # profile explicit so unrelated zero-based MIPS ELFs do not inherit title addresses.
 #
-# Only resume entries are left.  The six callable seeds the profile used to add here
-# ("address-taken-tiny-leaf") are retired (#363): the analyzer finds a leaf entered only
+# The profile holds only resume entries and adds no callable seed (no
+# "address-taken-tiny-leaf" entry, #363): the analyzer finds a leaf entered only
 # through a pointer on its own (analyze._is_address_taken_entry and the data-pointer
 # census), so a callable entry comes from the image under every profile and no profile
 # adds one.
@@ -814,8 +819,8 @@ def build_entry_catalog(analyzed, ranges, profile=None, elf=None):
                     "RESUME ROLE NOT CONFIRMED BY IMAGE: " + "; ".join(problems)
                 )
             callables = {a for a, info in catalog.items() if info.callable}
-            # The extent claim itself -- that the owner's recovered extent
-            # reaches the resume PC -- previously had no assertion anywhere.
+            # Assert the extent claim itself: the owner's recovered extent
+            # reaches the resume PC.
             if not entry_frame_balance.owner_covers(
                 elf, owner, addr, ranges, callables
             ):
@@ -879,41 +884,71 @@ def load_symbol_map(path):
     A malformed line, an address that does not fit 32 bits, or two different
     names (or sizes) for one address is an error naming the file and line.
     """
-    symbols = {}
     with open(path, encoding="utf-8") as source:
-        for line_no, line in enumerate(source, 1):
-            text = line.strip()
-            if not text or text.startswith(("#", "//")):
-                continue
-            where = f"{path}:{line_no}"
-            match = _SYMBOL_MAP_LINE.fullmatch(text)
-            if match is None:
-                raise SymbolMapError(f"{where}: expected `name = 0xADDR;`, got {text!r}")
-            name, addr_text, comment = match.groups()
-            attributes = dict(_SYMBOL_MAP_ATTRIBUTE.findall(comment or ""))
-            if attributes.get("type", "func") != "func":
-                continue
-            addr = int(addr_text, 16)
-            if addr > 0xFFFFFFFF:
-                raise SymbolMapError(f"{where}: address {addr_text} does not fit 32 bits")
-            size = 0
-            if "size" in attributes:
-                try:
-                    size = int(attributes["size"], 0)
-                except ValueError:
-                    raise SymbolMapError(
-                        f"{where}: size {attributes['size']!r} is not a number") from None
-                if not 0 < size <= 0x100000000 - addr:
-                    raise SymbolMapError(
-                        f"{where}: size {attributes['size']} does not fit the address space")
-            previous = symbols.get(addr)
-            if previous is not None and previous != (name, size):
-                raise SymbolMapError(
-                    f"{where}: 0x{addr:08x} is already {previous[0]} "
-                    f"(size 0x{previous[1]:x}), not {name} (size 0x{size:x})")
-            symbols[addr] = (name, size)
-    return symbols
+        return _parse_symbol_map(path, source)
 
+
+class _SymbolMapDigestReader(RawIOBase):
+    """Hash the source bytes before the text reader decodes and normalizes them."""
+
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.digest = hashlib.sha256()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        count = self.source.readinto(buffer)
+        if count:
+            self.digest.update(memoryview(buffer)[:count])
+        return count
+
+
+def _load_symbol_map_with_digest(path):
+    """Parse and hash an explicit guest symbol map in one streaming read."""
+    with open(path, "rb", buffering=0) as raw:
+        reader = _SymbolMapDigestReader(raw)
+        with TextIOWrapper(BufferedReader(reader), encoding="utf-8") as source:
+            symbols = _parse_symbol_map(path, source)
+        return symbols, reader.digest.hexdigest()
+
+
+def _parse_symbol_map(path, source):
+    symbols = {}
+    for line_no, line in enumerate(source, 1):
+        text = line.strip()
+        if not text or text.startswith(("#", "//")):
+            continue
+        where = f"{path}:{line_no}"
+        match = _SYMBOL_MAP_LINE.fullmatch(text)
+        if match is None:
+            raise SymbolMapError(f"{where}: expected `name = 0xADDR;`, got {text!r}")
+        name, addr_text, comment = match.groups()
+        attributes = dict(_SYMBOL_MAP_ATTRIBUTE.findall(comment or ""))
+        if attributes.get("type", "func") != "func":
+            continue
+        addr = int(addr_text, 16)
+        if addr > 0xFFFFFFFF:
+            raise SymbolMapError(f"{where}: address {addr_text} does not fit 32 bits")
+        size = 0
+        if "size" in attributes:
+            try:
+                size = int(attributes["size"], 0)
+            except ValueError:
+                raise SymbolMapError(
+                    f"{where}: size {attributes['size']!r} is not a number") from None
+            if not 0 < size <= 0x100000000 - addr:
+                raise SymbolMapError(
+                    f"{where}: size {attributes['size']} does not fit the address space")
+        previous = symbols.get(addr)
+        if previous is not None and previous != (name, size):
+            raise SymbolMapError(
+                f"{where}: 0x{addr:08x} is already {previous[0]} "
+                f"(size 0x{previous[1]:x}), not {name} (size 0x{size:x})")
+        symbols[addr] = (name, size)
+    return symbols
 
 def site_names_from_symbol_map(symbols):
     """Turn a load_symbol_map result into {name: address} for enhancement-package sites.
@@ -1745,6 +1780,19 @@ def _sp_load_check(line, indent="    "):
             f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, _sp_load, s->r[29]); }} }}")
 
 
+def emit_latched_target(reg):
+    """The target a jr/jalr latches from GPR ``reg`` at the transfer (PR #126), bits 1:0 clear.
+
+    The PSP ignores the low two bits of a register jump target: a jr or jalr to an aligned
+    address + 1, + 2 or + 3 runs the aligned word, links next+0, and the PC it then runs at
+    carries no low bits (pspautotests e37443a6 tests/cpu/jump/unaligned.expected, recorded on
+    a PSP: `ran=003`, `link=next+0`, `bal ra=next+0`). The null code pointer check, the
+    dispatch and the return capture all see the aligned value, as in the interpreter
+    (classify_control in src/rt/guest_interp.c). The register itself keeps its bits.
+    """
+    return f"({R(reg)} & ~3u)"
+
+
 def emit_code_pointer_check(target_expr, transfer_pc):
     """A computed jr/jalr refuses a null code pointer before its link write and slot (#1375).
 
@@ -2019,8 +2067,8 @@ def vreg_indices(reg, size):
     # Origin: written from PPSSPP's voffset-integrated addressing
     # (MIPSVFPUUtils.cpp). That lineage is real and is retained.
     #
-    # Authority: as of HQ-1 the correctness of this decode no longer rests on
-    # agreement with an emulator. It was measured on a PSP-3001 (6.61-ARK,
+    # Authority: the correctness of this decode rests on PSP measurement (HQ-1),
+    # not on agreement with an emulator. It was measured on a PSP-3001 (6.61-ARK,
     # 2/2 reproducible runs) and matched for all 128 scalar encodings and for
     # 14 selected wide encodings, including the two that discriminate between
     # candidate rules: triple width selects its row from bit 6 alone, and
@@ -2528,22 +2576,6 @@ def _vfpu_mem_interp_stmt(addr, w):
             "sr_end(s, 0u, 0); return; } }")
 
 
-def _half_to_f32_bits(h):
-    s = (h >> 15) & 1
-    e = (h >> 10) & 0x1F
-    m = h & 0x3FF
-    if e == 0:
-        if m == 0:
-            return s << 31
-        e2 = 127 - 15 + 1
-        while not (m & 0x400):
-            m <<= 1
-            e2 -= 1
-        return (s << 31) | (e2 << 23) | ((m & 0x3FF) << 13)
-    if e == 31:
-        return (s << 31) | (0xFF << 23) | (m << 13)
-    return (s << 31) | ((e - 15 + 127) << 23) | (m << 13)
-
 def _f32(x):
     return struct.unpack("<f", struct.pack("<f", x))[0]
 
@@ -2592,8 +2624,21 @@ _VFPU7_INTERP_ROUTED = {
     0x02: ("vrndf1", (2, 3, 4)),
     0x03: ("vrndf2", (2, 3, 4)),
     0x12: ("vf2h", (2, 4)),
-    0x19: ("vc2i", (1,)),
+    0x19: ("vc2i", (1, 4)),
 }
+
+
+def _byte_unpack_source_ok(w):
+    """vc2i and vuc2i read one source word at the size bits a PSP was recorded executing.
+
+    pspautotests e37443a6 tests/cpu/vfpu/convert.expected (recorded on a PSP) runs both as
+    the words 0xd0398081 and 0xd0388081, whose .q size bits name C010 and S000: the PSP widens
+    S000 as the .s forms do. A .q source field with the transpose or row-offset bit (bits 5-6)
+    names another word as a quad than as a single, so it, and the .p and .t size bits, stay
+    unsupported, as sr_vfpu_interp refuses them.
+    """
+    n = vec_size(w)
+    return n == 1 or (n == 4 and not (w >> 8) & 0x60)
 
 
 def _vrndi_single_stmt(addr, w):
@@ -2608,12 +2653,14 @@ def _vrndi_single_stmt(addr, w):
         addr, w, "vrndi.s", f"s->vi[{d0}]=sr_vfpu_rnd_step(&s->vfpuCtrl[8]);")
 
 def _vfpu_forms_stmt(addr, w, what, body):
-    """A PSP-VFPU-FORMS-001 form (issue #326) under identity prefixes.
+    """A form recorded under identity prefixes only (issue #326).
 
     vh2f.s/.p, vuc2i.s, vsocp.s/.p, vwbn.s and vrndf1.s/vrndf2.s were measured on a
-    PSP-3000 (2026-10-28) under identity S/T/D prefixes only; the rules are the recomp.h
-    helpers sr_vfpu_interp also calls. A pending prefix is unmeasured, so it stops the run
-    with no state change, as sr_vfpu_interp refuses it. None of these forms writes VFPU_CC.
+    PSP-3000 (2026-10-28, PSP-VFPU-FORMS-001), and vdet, vsbn.s and vuc2i with .q size bits
+    come from pspautotests e37443a6 words recorded on a PSP, all under identity S/T/D
+    prefixes only; the rules are the recomp.h helpers sr_vfpu_interp also calls. A pending
+    prefix is unrecorded, so it stops the run with no state change, as sr_vfpu_interp
+    refuses it. None of these forms writes VFPU_CC.
     """
     return ("{ if (s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[1]!=0xe4u || s->vfpuCtrl[2]!=0u) { "
             f"s->pc={G(addr)}; "
@@ -2674,10 +2721,13 @@ def _vfpu_form_vus2i(addr, w):
 
 
 def _vfpu_form_vuc2i(addr, w):
+    if not _byte_unpack_source_ok(w):
+        return None
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
     s0, di = vreg_indices(vs, 1)[0], vreg_indices(vd, 4)
     writes = " ".join(f"s->vi[{di[i]}]=sr_vfpu_uc2i(_s>>{8 * i});" for i in range(4))
-    return _vfpu_forms_stmt(addr, w, "vuc2i.s", f"uint32_t _s=s->vi[{s0}]; {writes}")
+    return _vfpu_forms_stmt(addr, w, f"vuc2i.{'sq'[vec_size(w) == 4]}",
+                            f"uint32_t _s=s->vi[{s0}]; {writes}")
 
 
 def _vfpu_form_vsocp(addr, w):
@@ -2695,7 +2745,7 @@ _VFPU_SPECIAL_FORM_TABLE: dict[tuple[int, int | None, int], Any] = {
     **{(jump, None, 1): _vfpu_form_vwbn for jump in range(24, 32)},
     (1, 2, 1): _vfpu_form_vrndf, (1, 3, 1): _vfpu_form_vrndf,
     (1, 19, 1): _vfpu_form_vh2f, (1, 19, 2): _vfpu_form_vh2f,
-    (1, 24, 1): _vfpu_form_vuc2i,
+    (1, 24, 1): _vfpu_form_vuc2i, (1, 24, 4): _vfpu_form_vuc2i,
     (1, 26, 1): _vfpu_form_vus2i, (1, 26, 2): _vfpu_form_vus2i, (1, 26, 3): _vfpu_form_vus2i,
     (2, 5, 1): _vfpu_form_vsocp, (2, 5, 2): _vfpu_form_vsocp,
 }
@@ -2716,6 +2766,10 @@ _VFPU9_INTERP_ROUTED = {
     0x07: ("vavg", (2, 3, 4)),
     0x0A: ("vsgn", (1, 2, 3, 4)),
     0x19: ("vt4444", (4,)),
+    # pspautotests e37443a6 colors.expected and overlap.expected (recorded on a PSP), identity
+    # prefixes only.
+    0x1A: ("vt5551", (4,)),
+    0x1B: ("vt5650", (4,)),
 }
 
 
@@ -2795,12 +2849,14 @@ def _vfpu37_immediate_register(addr, w, options, delay_branch_pc):
     vt = (w >> 16) & 0x7F
     imm = w & 0xFFFF
     if (w >> 23) & 1:
-        bits = _half_to_f32_bits(imm)
+        # vfim.s maps the half as vh2f does (sr_vfpu_h2f; pspautotests e37443a6
+        # tests/cpu/vfpu/vfim.expected and the PSP-VFPU-PREFIX-001 cells).
+        bits = f"sr_vfpu_h2f(0x{imm:04x}u)"
     else:
         iv = imm - 0x10000 if imm & 0x8000 else imm
-        bits = struct.unpack("<I", struct.pack("<f", float(iv)))[0]
+        bits = f"0x{struct.unpack('<I', struct.pack('<f', float(iv)))[0]:08x}u"
     i0 = vreg_indices(vt, 1)[0]
-    body = (f"uint32_t _bits=0x{bits:08x}u; float _d[1]; memcpy(_d,&_bits,4); "
+    body = (f"uint32_t _bits={bits}; float _d[1]; memcpy(_d,&_bits,4); "
             f"sr_vwrite(s,{_arr([i0])},_d,1,s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 
@@ -2822,7 +2878,8 @@ def _vfpu4_effect(addr, w, options, delay_branch_pc):
     if forms is not None:
         return forms, None, 0
     routed = _VFPU7_INTERP_ROUTED.get(rt_selector) if jump == 0x01 else None
-    if routed is not None and vec_size(w) in routed[1]:
+    if (routed is not None and vec_size(w) in routed[1]
+            and (rt_selector != 0x19 or _byte_unpack_source_ok(w))):
         return _vfpu_interp_stmt(addr, w), None, 0
     handler = _VFPU4_JUMP_FORMS.get(jump)
     if handler is None:
@@ -2885,7 +2942,7 @@ def _vfpu4_vocp(addr, w, options, delay_branch_pc):
     routed = _VFPU9_INTERP_ROUTED.get(op9)
     if routed is not None and n in routed[1]:
         # Measured rules (forced vbfy prefixes, canonical NaN, denormal
-        # flush, sign-bit vsgn, vt4444 nibble packing) have one owner.
+        # flush, sign-bit vsgn, vt4444/vt5551/vt5650 packing) have one owner.
         return _vfpu_interp_stmt(addr, w), None, 0
     raise Unsupported(f"VFPU9 op 0x{op9:02x} at 0x{addr:08x}")
 
@@ -2897,7 +2954,7 @@ def _vfpu4_vocp_direct(addr, w, options, delay_branch_pc):
     body = (f"float _s[4],_t[4],_d[4]; "
             f"sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]|0xF0000u); "
             f"sr_vread(_t,s,{_arr(si)},{n},(s->vfpuCtrl[1]&~0xFFu)|0x55u|0xF000u); "
-            f"for(int _i=0;_i<{n};_i++) _d[_i]=isnan(_s[_i])?fabsf(_s[_i]):_t[_i]+_s[_i]; "
+            f"for(int _i=0;_i<{n};_i++) _d[_i]=isnan(_s[_i])?sr_vfpu_from_bits(0x7f800001u):_t[_i]+_s[_i]; "
             + _nanv(addr, "vocp.s", vd, "_d", n, "_s", n, "_t", n,
                     options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
@@ -3264,11 +3321,24 @@ def _vfpu_cop2_effect(addr, w, options, delay_branch_pc):
     handler = _VFPU_COP2_MOVE_FORMS.get(sub)
     if handler is None:
         raise Unsupported(f"cop2 sub {sub} or register {imm} at 0x{addr:08x}")
-    if sub == 7 and imm == 131:
-        # VFPU_CC keeps only bits 0..5: mtvc then mfvc read back written & 0x3f in every cell
-        # (PSP-VFPU-CCCMOV-001, PSP-3000, 2026-11-08, issue #326, probe case vfpu-cc-cmov).
-        return f"{dst} = {R(rt(w))} & 0x3fu;", None, 0
+    if sub == 7 and imm >= 128 and imm - 128 in _VFPU_MTVC_KEPT:
+        keep, fixed = _VFPU_MTVC_KEPT[imm - 128]
+        value = f"{R(rt(w))} & 0x{keep:x}u"
+        return (f"{dst} = ({value}) | 0x{fixed:08x}u;" if fixed else f"{dst} = {value};"), None, 0
     return handler(w, src, dst)
+
+
+# What mtvc stores in a VFPU control register: (bits kept from the written word, bits that
+# always read set). VFPU_CC keeps bits 0..5 (PSP-VFPU-CCCMOV-001, PSP-3000, 2026-11-08, issue
+# #326, probe case vfpu-cc-cmov: mtvc then mfvc read back written & 0x3f in every cell). The
+# S/T/D prefixes keep bits 0..19, 0..19 and 0..11 (pspautotests e37443a6
+# tests/cpu/vfpu/prefix_ctrl.expected, recorded on a PSP: 0xffffffff reads back 000fffff,
+# 000fffff, 00000fff; 0xfff00000, 0xfff00000, 0xffffff00 read 0, 0, 00000f00). RCX0-7 keep
+# bits 0..19 and read 0x3f8 above them (pspautotests e37443a6 tests/cpu/vfpu/vrnd.expected,
+# recorded on a PSP: 00000001 reads 3f800001, ffffffff reads 3f8fffff, 12345678 reads
+# 3f845678). Controls 4-7 have no recorded write and store the word as written.
+_VFPU_MTVC_KEPT = {0: (0xFFFFF, 0), 1: (0xFFFFF, 0), 2: (0xFFF, 0), 3: (0x3F, 0),
+                   **{ctrl: (0xFFFFF, 0x3F800000) for ctrl in range(8, 16)}}
 
 
 def _vfpu_cop2_mfv(w, src, dst):
@@ -3533,6 +3603,37 @@ def _vfpu_dot_effect(addr, w, options, delay_branch_pc):
             + _nanv(addr, "vdot.s", vd, "_dd", 1, "_s", n, "_t", n, options=options)
             + f" sr_vwrite(s,{_arr([dst])},_dd,1,s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
+def _vfpu_det_effect(addr, w, options, delay_branch_pc):
+    """vdet.p/.t/.q under identity prefixes: sr_vfpu_det (src/rt/recomp.h), as sr_vfpu_interp.
+
+    pspautotests e37443a6 records vdet.s once (+0), too little to fix a rule, so it stays
+    unsupported."""
+    n = vec_size(w)
+    if n == 1:
+        raise Unsupported(f"vdet size {n} at 0x{addr:08x}")
+    vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
+    si, ti = vreg_indices(vs, n), vreg_indices(vt, n)
+    dst = vreg_indices(vd, 1)[0]
+    reads = ",".join(f"s->v[{i}]" for i in si), ",".join(f"s->v[{i}]" for i in ti)
+    body = (f"float _s[4]={{{reads[0]}}},_t[4]={{{reads[1]}}}; "
+            f"float _dd[1]={{sr_vfpu_det(_s,_t,{n})}};"
+            + _nanv(addr, "vdet", vd, "_dd", 1, "_s", n, "_t", n, options=options)
+            + f" s->v[{dst}]=_dd[0];")
+    return _vfpu_forms_stmt(addr, w, f"vdet.{'sptq'[n - 1]}", body), None, 0
+
+
+def _vfpu_sbn_effect(addr, w, options, delay_branch_pc):
+    """vsbn.s under identity prefixes: sr_vfpu_sbn (src/rt/recomp.h), as sr_vfpu_interp."""
+    n = vec_size(w)
+    if n != 1:
+        raise Unsupported(f"vsbn size {n} at 0x{addr:08x}")
+    d0 = vreg_indices(w & 0x7F, 1)[0]
+    s0 = vreg_indices((w >> 8) & 0x7F, 1)[0]
+    t0 = vreg_indices((w >> 16) & 0x7F, 1)[0]
+    return _vfpu_forms_stmt(addr, w, "vsbn.s",
+                            f"s->vi[{d0}]=sr_vfpu_sbn(s->vi[{s0}],s->vi[{t0}]);"), None, 0
+
+
 def _vfpu_horizontal_dot_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -3558,7 +3659,7 @@ def _vfpu_cross_effect(addr, w, options, delay_branch_pc):
     ti = vreg_indices(vt, n)
     di = vreg_indices(vd, n)
     ss, ts = (1, 2, 0, 3), (2, 0, 1, 3)
-    muls = " ".join(f"_d[{i}]=sr_vf_mul(_s[{ss[i]}],_t[{ts[i]}]);" for i in range(n))
+    muls = " ".join(f"_d[{i}]=sr_vfpu_mul(_s[{ss[i]}],_t[{ts[i]}]);" for i in range(n))
     body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"sr_vread(_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); {muls} "
             + _nanv(addr, "vcrs.t", vd, "_d", n, "_s", n, "_t", n, options=options)
@@ -3573,8 +3674,8 @@ def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
     for a in range(side):
         for b in range(side):
             # Accumulate into a local float one term at a time, in the same
-            # term order as sr_vfpu_interp's vmmul loop, through the sr_vf_*
-            # helpers: x86-64 SSE keeps the *first* NaN source on NaN+NaN and
+            # term order as sr_vfpu_interp's vmmul loop, through sr_vfpu_sop,
+            # which fixes the NaN word: x86-64 SSE keeps the *first* NaN source on NaN+NaN and
             # an optimiser may swap the operands of a plain + or *, so the two
             # paths could keep different NaN payloads for exotic inputs (issue
             # #40 at -O0, issue #326 at -O1/-O2). Finite results are unchanged.
@@ -3666,11 +3767,13 @@ _VFPU_OPCODE_FORM_TABLE = {
     (0x3c, (7, 29)): _vfpu_rotation_effect,
     (0x18, 0): _vfpu_binary_arithmetic,
     (0x18, 1): _vfpu_binary_arithmetic,
+    (0x18, 2): _vfpu_sbn_effect,
     (0x18, 7): _vfpu_binary_arithmetic,
     (0x19, 0): _vfpu_binary_arithmetic,
     (0x19, 1): _vfpu_dot_effect,
     (0x19, 4): _vfpu_horizontal_dot_effect,
     (0x19, 5): _vfpu_cross_effect,
+    (0x19, 6): _vfpu_det_effect,
     (0x3c, (0, None)): _vfpu_matrix_multiply_effect,
     (0x3c, (1, None)): _vfpu_matrix_transform_effect,
     (0x3c, (2, None)): _vfpu_matrix_transform_effect,
@@ -3700,13 +3803,14 @@ def fpu_effect(addr, w, options=None):
     if fmt == 0x00: return wr(rt(w), f"s->fi[{fs}]"), None, 0          # mfc1
     if fmt == 0x02: return wr(rt(w), f"({fs} == 31 ? s->fcr31 : ({fs} == 0 ? 0x00003351u : 0u))"), None, 0  # cfc1
     if fmt == 0x04: return f"s->fi[{fs}] = {R(rt(w))};", None, 0       # mtc1
-    # ctc1 stores the guest FCSR except bits 25..31: the PSP FPU has FCC0 only, and
-    # a ctc1 of 0xFE800000 reads back 0x00800000 (PSP-FPU-CC-001, measured on a
-    # PSP-3000). No other bit was measured as unwritable, so no other bit is
-    # masked; src/rt/fp_convert.h names the word SR_FCR31_CTC1_UNWRITABLE. FCC0 is
-    # the architectural compare condition, so the cached fpcond mirror resyncs
-    # from the written bits.
-    if fmt == 0x06: return (f"if ({fs} == 31) {{ s->fcr31 = {R(rt(w))} & ~0xfe000000u; "
+    # ctc1 stores the guest FCSR except bits 18..22 and 25..31. The PSP FPU has FCC0
+    # only: a ctc1 of 0xFE800000 reads back 0x00800000 (PSP-FPU-CC-001, measured on
+    # a PSP-3000). A ctc1 of 0x00400000, 0x00200000 or 0x001C0000 reads back 0
+    # (pspautotests e37443a6 tests/cpu/fpu/fcr.expected, recorded on a PSP).
+    # src/rt/fp_convert.h names the word SR_FCR31_CTC1_UNWRITABLE. FCC0 is the
+    # architectural compare condition, so the cached fpcond mirror resyncs from
+    # the written bits.
+    if fmt == 0x06: return (f"if ({fs} == 31) {{ s->fcr31 = {R(rt(w))} & ~0xfe7c0000u; "
                             f"s->fpcond = (s->fcr31 >> 23) & 1u; }}"), None, 0
     if fmt == 0x10:
         fn = funct(w)
@@ -4552,14 +4656,15 @@ def sv_points(elf, insns, labels, hst_profile=False, options=None, entry=None):
         return {}
     if ENHANCEMENT_ACE_SITES and (insns & set(ENHANCEMENT_ACE_SITES.keys())):
         return {}
-    # A labelled delay slot's copy is skipped by its transfer's fall-through, which enters
-    # the next word with the slot run inline, annulled or followed by a call: a join, as a
-    # label is (the emitter's planned skip targets).
-    labels = set(labels) | set(_dup_slot_skips(elf, insns, labels).values())
     # An entry above the body's lowest address is entered past the words below it (emit_function
     # jumps to its label), so the first pass from it did not run them: a join, as a label is.
+    labels = set(labels)
     if entry is not None and entry != min(insns):
         labels.add(entry)
+    # A labelled delay slot's copy is skipped by its transfer's fall-through, which enters
+    # the next word with the slot run inline, annulled or followed by a call: a join, as a
+    # label is (the emitter's planned skip targets, the entry's own label among them).
+    labels |= set(_dup_slot_skips(elf, insns, labels).values())
     points, total = {}, 0
     regs: list[int | None] = [None] * 32
     regs[0] = 0
@@ -4888,7 +4993,7 @@ def _emit_jalr(ctx, out, addr, w, ds, dsw):
     # runs. Reading it after the slot lets a slot that writes the target
     # register redirect the call -- proven divergent against the
     # production interpreter by the `jrslot` cosim cell.
-    out.append(f"    {{ uint32_t _t = {R(a)};")
+    out.append(f"    {{ uint32_t _t = {emit_latched_target(a)};")
     out.append(f"      {emit_code_pointer_check('_t', addr)}")
     out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); {link}sr_end(s, 0u, 0);")
     out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,
@@ -4914,7 +5019,7 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
     if a == 31:
         # Capture the architectural target at transfer, before a delay
         # slot (or syscall bridge) can rewrite the live register.
-        out.append(f"    {{ uint32_t _sr_return_target = {R(a)};")
+        out.append(f"    {{ uint32_t _sr_return_target = {emit_latched_target(a)};")
         out.append(f"      SR_AOT_RETURN_CAPTURE(s, _sr_return_target);")
         if ds_is_syscall and dsw is not None and not lle_cpu:
             out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
@@ -4946,7 +5051,7 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
     else:
         # Computed return/tail-call: same contract as jalr above -- the
         # target register is read at the transfer, not after the slot.
-        out.append(f"    {{ uint32_t _t = {R(a)};")
+        out.append(f"    {{ uint32_t _t = {emit_latched_target(a)};")
         out.append(f"      {emit_code_pointer_check('_t', addr)}")
         out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
         out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,
@@ -5214,6 +5319,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     # A variable-import site's immediate is the linker's too, so its body carries none either.
     sv_points = ({} if ADDRESS_SPACE.runtime_module or not ADDRESS_SPACE.patched.keys().isdisjoint(insns)
                  else sv_plan(elf, insns, labels, hst_profile=hst_profile, options=options, entry=start))
+    # An entry above the body's lowest address is a label too (the body jumps to it below).
+    # It joins the labels before the skips are planned: a transfer whose delay slot is that
+    # entry must skip the labelled copy on fall-through like any other labelled slot (#3163).
+    entry_label = bool(insns) and start != min(insns)
+    if entry_label:
+        labels = set(labels) | {start}
     dup_slot_skips = _dup_slot_skips(elf, insns, labels)
     if dup_slot_skips:
         labels = set(labels) | set(dup_slot_skips.values())
@@ -5227,9 +5338,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     if sp_kept:
         out.append("    uint32_t _sp_kept = 1u; (void)_sp_kept;")
         out.append("    uint32_t _sp_named = _sp_entry; (void)_sp_named;")
-    if insns and start != min(insns):
-        labels = set(labels)
-        labels.add(start)
+    if entry_label:
         out.append(f"    goto L_{start:08x};")
     ctx = _BodyContext(elf, ranges, known, resume_owners, dispatch_boundaries, labels, continuations,
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
@@ -6528,6 +6637,7 @@ def _command_line_parser():
     parser.add_argument("--omit-aot", action="append", default=[], metavar="ADDR[,ADDR...]",
                         help="leave these entries to the dispatcher instead of direct C calls")
     value("--enhancement-package", "enhancement package to apply")
+    value("--record-timing-identity", "observe native startup timing for a verified DISC_ID:DISC_VERSION")
     value("--code-hook-package", "a guest_memory_code_hook package applied beside --enhancement-package")
     value("--enhancement-data-root", "the title's extracted files, for package data_files")
     value("--region-split-threshold", "split regions at this many conditional edges, or off")
@@ -6783,6 +6893,11 @@ def _apply_options(cli, checked, options):
     The options are set only once every option has been accepted. Each default (the switch absent)
     reproduces the historical output byte for byte.
     """
+    if cli.record_timing_identity is not None:
+        disc_id, _, disc_version = cli.record_timing_identity.partition(":")
+        if enhancement_package.timing_disc_identity(disc_id, disc_version) is None:
+            raise _Refusal(2, "--record-timing-identity expects DISC_ID:DISC_VERSION\n")
+        options.timing_run_identity = disc_id, disc_version
     if cli.static_verify:
         options.static_verify = True
     if cli.lle_cpu:
@@ -6819,8 +6934,8 @@ def _apply_options(cli, checked, options):
 
 
 def _package_symbol_map(elf, pkg_validated, pkg_path, symbols, symbol_map_path, data_root,
-                        read_words, read_loaded_data):
-    """The validated package and the {symbol: address} map its sites resolve through.
+                        read_words, read_loaded_data, *, explicit_map_digest=None):
+    """The validated package, the resolved symbols and any effective external map digest.
 
     A published package (ENHANCEMENT_CONTRACT.md section 5.1) resolves only through its own
     site map, after its keyed digests match this executable. A private one uses the ELF's own
@@ -6829,20 +6944,24 @@ def _package_symbol_map(elf, pkg_validated, pkg_path, symbols, symbol_map_path, 
     """
     from pathlib import Path
     if enhancement_package.is_published_package(pkg_validated):
-        return enhancement_package.resolve_published_package(
+        resolved, sym_map = enhancement_package.resolve_published_package(
             pkg_validated, executable=elf.data, read_words_fn=read_words,
             read_data_fn=read_loaded_data, data_root=data_root,
         )
+        return resolved, sym_map, None
     sym_map = enhancement_package.extract_elf_func_symbols(elf)
+    map_digest = None
     if symbol_map_path is not None:
         # The guest symbol map names the package's sites too, in place of the
         # <package>.symbols.json sidecar.
         sym_map.update(site_names_from_symbol_map(symbols))
+        map_digest = explicit_map_digest
     else:
         sidecar = Path(pkg_path).with_suffix(".symbols.json")
         if sidecar.is_file():
-            sym_map.update(enhancement_package.load_symbol_map(sidecar))
-    return pkg_validated, sym_map
+            sidecar_symbols, map_digest = enhancement_package.load_symbol_map_with_digest(sidecar)
+            sym_map.update(sidecar_symbols)
+    return pkg_validated, sym_map, map_digest
 
 
 def _refuse_uncallable_control_sites(sites):
@@ -6901,7 +7020,7 @@ def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_
         raise enhancement_package.EnhancementPackageError(
             f"code-hook package {pkg['id']!r}: target_title_id {pkg['target_title_id']!r} is not "
             f"the enhancement package's {enhancement_pkg['target_title_id']!r} (fail-closed refusal)")
-    pkg, sym_map = _package_symbol_map(elf, pkg, code_hook_pkg_path, symbols, symbol_map_path, None,
+    pkg, sym_map, _ = _package_symbol_map(elf, pkg, code_hook_pkg_path, symbols, symbol_map_path, None,
                                        read_words, read_loaded_data)
     sites = enhancement_package.verify_and_resolve_sites(
         pkg,
@@ -6986,7 +7105,7 @@ def _reset_enhancement_tables() -> None:
 
 
 def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhancement_data_root,
-                              symbol_map_path, code_hook_pkg_path=None):
+                              symbol_map_path, code_hook_pkg_path=None, *, explicit_map_digest=None):
     """Load, verify and resolve the ``--enhancement-package`` into the ``ENHANCEMENT_*`` tables,
     then the ``--code-hook-package`` beside it, if any (``_load_code_hook_package``).
 
@@ -7001,13 +7120,16 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
         try:
             pkg_raw = enhancement_package.load_package(enhancement_pkg_path)
             pkg_validated = enhancement_package.validate_package(pkg_raw)
+            declaration_digest = enhancement_package.compute_package_digest(pkg_validated)
+            declaration_disc_id = pkg_validated.get("disc_id")
             elf_sha256 = hashlib.sha256(elf.data).hexdigest()
             # Instruction words as codegen reads them, and initialised data as the loader
             # places it (enhancement_package.elf_readers).
             _read_words, _read_loaded_data = enhancement_package.elf_readers(elf)
-            pkg_validated, sym_map = _package_symbol_map(
+            pkg_validated, sym_map, map_digest = _package_symbol_map(
                 elf, pkg_validated, enhancement_pkg_path, symbols, symbol_map_path,
-                enhancement_data_root, _read_words, _read_loaded_data)
+                enhancement_data_root, _read_words, _read_loaded_data,
+                explicit_map_digest=explicit_map_digest)
 
             ENHANCEMENT_SITES = enhancement_package.verify_and_resolve_sites(
                 pkg_validated,
@@ -7072,6 +7194,11 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 "version": pkg_validated["version"],
                 "epoch": enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH,
                 "digest": enhancement_package.compute_package_digest(pkg_validated),
+                "declaration_digest": declaration_digest,
+                "disc_id": declaration_disc_id,
+                "game_version": pkg_validated.get("game_version"),
+                "timing": pkg_validated["category"] == "timing_frame_presentation",
+                "symbol_map_sha256": map_digest,
                 "sites_count": len(ENHANCEMENT_SITES),
                 "data_sites_count": len(ENHANCEMENT_DATA_PATCHES),
                 "data_files_count": len(ENHANCEMENT_DATA_FILES),
@@ -7175,6 +7302,37 @@ def _symbol_names(symbol_map_path, name_imports, symbols, import_nids, emitted, 
     return renames, symbol_table
 
 
+# The generated image is compiled with only the build directory and src/rt on its include
+# path (mk/pipeline.mk), so it declares the src/core diagnostic itself rather than including
+# nk_shared_helpers.h. The declaration must stay identical to the one in that header.
+TIMING_RUN_OBSERVED_PROTOTYPE = (
+    "void nk_shared_timing_run_observed(bool timing, const char *disc_id, const char *disc_version,\n"
+    "                                   const char *executable_sha256, const char *declaration_id,\n"
+    "                                   const char *declaration_sha256, const char *symbol_map_sha256);"
+)
+
+
+def _timing_run_observation(elf, identity):
+    """Emit only observations tied to the verified primary image's startup."""
+    if identity is None:
+        return []
+    disc_id, disc_version = identity
+    package = ENHANCEMENT_PKG_META
+    timing = package is not None and package["timing"]
+    if timing and (package["game_version"] != disc_version
+                   or package["disc_id"] not in (None, disc_id)):
+        # Preserve launch semantics for existing local declarations, but don't
+        # report a mismatched declaration as an observed timing identity.
+        return []
+    declaration_id = package["id"] if timing else "-"
+    declaration_digest = package["declaration_digest"] if timing else "-"
+    symbols = (package["symbol_map_sha256"] or "-") if timing else "-"
+    mode = "nk_enhancement_on()" if timing else "0"
+    facts = (disc_id, disc_version, hashlib.sha256(elf.data).hexdigest(),
+             declaration_id, declaration_digest, symbols)
+    return [f"    nk_shared_timing_run_observed({mode}, {', '.join(c_string(value) for value in facts)});"]
+
+
 def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resume_owners, dispatch_boundaries,
                         *, stack_census, module_translations, symbol_table, module_record, main_var_imports,
                         main_var_exports, main_func_exports, fixed_var_imports, exec_spans, stale_funcs,
@@ -7191,6 +7349,9 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         "#include <stdio.h>",
         ""
     ]
+    timing_run_observation = _timing_run_observation(elf, options.timing_run_identity)
+    if timing_run_observation:
+        main_out.extend((TIMING_RUN_OBSERVED_PROTOTYPE, ""))
     if ENHANCEMENT_PKG_META is not None:
         main_out.append(
             f"/* AOT Enhancement Epoch: {ENHANCEMENT_PKG_META['epoch']} "
@@ -7345,6 +7506,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
     main_out.append(f'    fprintf(stderr, "sr_register_all: starting {len(emitted)} registrations\\n");')
     for i in range(num_files):
         main_out.append(f"    sr_register_chunk_{i}();")
+    main_out.extend(timing_run_observation)
     main_out.append('    fprintf(stderr, "sr_register_all: completed\\n");\n}')
     return main_out
 
@@ -7521,10 +7683,14 @@ def _translate(argv):
         cfg_gate = True
 
     symbols = {}
+    explicit_map_digest = None
     if symbol_map_path is not None:
         # Read before the analysis so a bad map fails in a second, not after it.
         try:
-            symbols = load_symbol_map(symbol_map_path)
+            if options.timing_run_identity is not None and enhancement_pkg_path is not None:
+                symbols, explicit_map_digest = _load_symbol_map_with_digest(symbol_map_path)
+            else:
+                symbols = load_symbol_map(symbol_map_path)
         except (OSError, UnicodeDecodeError, SymbolMapError) as exc:
             sys.stderr.write(f"codegen: symbol map: {exc}\n")
             return 2
@@ -7594,7 +7760,8 @@ def _translate(argv):
 
     GUEST_SP_ENTRIES.clear()
     _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhancement_data_root,
-                              symbol_map_path, code_hook_pkg_path)
+                              symbol_map_path, code_hook_pkg_path,
+                              explicit_map_digest=explicit_map_digest)
 
     try:
         impmap = primary_import_map(elf)

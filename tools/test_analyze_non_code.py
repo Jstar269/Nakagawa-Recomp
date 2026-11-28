@@ -39,7 +39,7 @@ BLOB_WORDS = 34000
 PROLOGUE = 0x27BDFFE0          # addiu sp, sp, -32
 RESERVED = 0x68000000          # opcode 0x1a: a reserved opcode
 JR_RA = 0x03E00008
-VSBN_S = 0x61394C10            # vsbn.s: valid; the emitter has no native form for it
+VSBZ_S = 0xD0364C10            # vsbz.s: valid; the emitter has no native form for it
 VTABLE = 0x08C10000            # 64 KiB aligned: the sweep's vtable rule reads `lui` alone
 JUMP_TABLE = 0x08C20000
 
@@ -65,8 +65,8 @@ def real_function(rng, call=None):
 
 def unsupported_function():
     """A real function reached only by a call: its `bne $a0, $zero` is not taken in any run, and the
-    `vsbn.s` it would reach is a valid instruction the emitter does not support."""
-    return [PROLOGUE, 0x14800004, 0, 0x8FBF001C, JR_RA, 0x27BD0020, VSBN_S, JR_RA, 0]
+    `vsbz.s` it would reach is a valid instruction the emitter does not support."""
+    return [PROLOGUE, 0x14800004, 0, 0x8FBF001C, JR_RA, 0x27BD0020, VSBZ_S, JR_RA, 0]
 
 
 class Overlay:
@@ -190,7 +190,7 @@ class ReservedEncodingTest(unittest.TestCase):
         for rt in (0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13):
             self.assertIsNone(analyze.reserved_encoding((1 << 26) | (rt << 16)), hex(rt))
         # COP3 and jalx are named by the PSP toolchain's disassembler: never judged.
-        for word in (0x18000000, 0x4C000000, 0x74000000, VSBN_S, PROLOGUE, JR_RA):
+        for word in (0x18000000, 0x4C000000, 0x74000000, VSBZ_S, PROLOGUE, JR_RA):
             self.assertIsNone(analyze.reserved_encoding(word))
 
 
@@ -267,12 +267,12 @@ class NonCodeOverlayTest(unittest.TestCase):
         callee = self.overlay.unsupported
         self.assertIn(callee, self.entries(self.module))
         self.assertNotIn(callee, {a for a, *_ in self.module.non_code})
-        # The emitter hands vsbn.s to the VFPU interpreter at run time: the body is translated,
+        # The emitter hands vsbz.s to the VFPU interpreter at run time: the body is translated,
         # word for word as without the change.
         self.assertNotIn(callee, dict(self.module.stubbed))
         text = dict(zip((a for a, _ in self.module.functions), self.module.texts, strict=True))[callee]
         stock = dict(zip((a for a, _ in self.stock.functions), self.stock.texts, strict=True))[callee]
-        self.assertIn(f"sr_vfpu_interp(s,0x{VSBN_S:08x}u)", text)
+        self.assertIn(f"sr_vfpu_interp(s,0x{VSBZ_S:08x}u)", text)
         self.assertEqual(str(text), str(stock))
 
     def test_body_sizes_and_codegen_are_bounded_by_the_code(self):
@@ -1241,15 +1241,28 @@ class PublicFixtureTest(unittest.TestCase):
     # address moves by four bytes. On that same input, main's codegen and this one differ only
     # in the three div lines' overflow branch, which now writes `s->hi=0u` for
     # `s->hi=0xFFFFFFFFu`.
+    # #3163 adds the entry-slot cells (`eslot`, `eslot_likely`, `eslot_call`); their entry calls
+    # and words move the other cells. On the old inputs main's codegen and this one write
+    # identical files. On the expanded inputs they differ only in the relocated PRX, in six
+    # lines: each cell's transfer ends in a `goto` to the word after the entry, and that word
+    # carries a label. The fixed-address executable's `jal`s are not relocated, so no body
+    # there is entered at a delay slot.
+    # #3128's cells (`cslot_call`, `cslot_branch`, `cslot_dst`) and their entry calls move the
+    # other cells. They come with no codegen change: on the old and on the expanded inputs
+    # main's codegen and this one write identical files.
+    # Every digest changes because a jr/jalr latches its target with bits 1:0 clear, as the PSP
+    # runs it (`_t = (s->r[N] & ~3u)`, codegen.emit_latched_target), and ctc1 drops FCR31 bits
+    # 18..22 as well as 25..31 (`& ~0xfe7c0000u`, #3197); nothing else in any output differs.
+    # The cosim guest also gains the jrlow cells.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "6645951c37c9ae4ee578d3d6e7033ff28f93cea259e5361229c9a973caaf4614",
-        ("cosim", "exec"): "7fcdd2b3ad308bd182f2778449bff5573be6e22f88bd6786528c3887461c7a74",
-        ("display_smoke", "prx"): "1da0e0efdf775dff837b3198dea52a8aa7935f30b025a3e73b3c932710456b3d",
-        ("display_smoke", "exec"): "5147b3e75ae67fd626117c140fab2b0be5b0e284e918fd814847eda530f90607",
-        ("production_smoke", "prx"): "0b579f0cbb5a73ede2896d262891779005bbd3697700d1ae7af0f8007f9cea8d",
-        ("production_smoke", "exec"): "acbdb8137bd7571cb89a9e869887a5a0b23358bf2d2d66cc31debf08d2871cfe",
-        ("snapshot", "prx"): "de84e29d48cb0dc50af0e01b629164536e0891d9c92dbd9dfd41c7c8e9c91d17",
-        ("snapshot", "exec"): "690e7881258920bc57859594e9b8a1c119fbc830ac9466a849a55f40504e4fb2",
+        ("cosim", "prx"): "fc6910b20de5e3ba20ccab88df1b524fc40eb03cede69b0397a96344f764d2d7",
+        ("cosim", "exec"): "9347defaf5236f50382294471057c486db410a04f1e603a10782c205457981fe",
+        ("display_smoke", "prx"): "9d003fad6b10ceb2246b75b9fd15a1f9da009f9da2769e69b4c117c9dfa2dce2",
+        ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
+        ("production_smoke", "prx"): "d7708c6c84d4e8bf47988cce66ebee1223435360883b268e49d2feac7333197d",
+        ("production_smoke", "exec"): "77bb5eda3e87d99152eca0029c6eee04316bb7c74888c2519accc1c318e2b2cf",
+        ("snapshot", "prx"): "f8c8e950be519899c4af93669f577cf09ce9ea1e0fd9debaaca500132b3b8916",
+        ("snapshot", "exec"): "ee5e1de99992d161d56a98ea21c305ea457dfe4a6c463d7830efae1189e1d4b0",
     }
 
     def test_generated_output_is_byte_identical_to_main(self):
