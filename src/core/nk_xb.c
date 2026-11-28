@@ -1640,13 +1640,90 @@ static bool xb_folded_names_equal(const char *a, const char *b) {
     }
 }
 
+/* Whether members a and b decode to the same bytes: the same expanded size, then the
+   same content, compared after decoding so a different compression of the same bytes
+   counts as the same. A member that cannot be read is an error, named in
+   error_message, not a difference. */
+static NkResult xb_members_same_content(const NkXbArchive *archive, size_t a, size_t b,
+                                        bool *same, char *error_message,
+                                        size_t error_message_size) {
+    *same = false;
+    const NkXbEntry *first = &archive->entries[a];
+    const NkXbEntry *second = &archive->entries[b];
+    if (first->expanded_size != second->expanded_size) return NK_OK;
+    if (first->expanded_size > SIZE_MAX) {
+        return xb_fail(error_message, error_message_size,
+                       "XB member is too large for this host");
+    }
+    size_t size = (size_t)first->expanded_size;
+    if (size == 0u) {
+        *same = true;
+        return NK_OK;
+    }
+    uint8_t *first_bytes = (uint8_t *)malloc(size);
+    uint8_t *second_bytes = (uint8_t *)malloc(size);
+    NkResult result = NK_OK;
+    if (!first_bytes || !second_bytes) {
+        result = NK_ERROR_OUT_OF_MEMORY;
+    } else {
+        size_t first_size = 0;
+        size_t second_size = 0;
+        result = nk_xb_read_entry(archive, a, first_bytes, size, &first_size,
+                                  error_message, error_message_size);
+        if (result == NK_OK) {
+            result = nk_xb_read_entry(archive, b, second_bytes, size, &second_size,
+                                      error_message, error_message_size);
+        }
+        if (result == NK_OK) {
+            *same = first_size == size && second_size == size &&
+                    memcmp(first_bytes, second_bytes, size) == 0;
+        }
+    }
+    free(first_bytes);
+    free(second_bytes);
+    return result;
+}
+
+/* A member name for an error message: printable ASCII kept, every other byte (a
+   Shift-JIS character, for one) shown as '?', cut to fit. */
+static void xb_name_for_message(const char *name, char *out, size_t out_size) {
+    size_t used = 0;
+    for (size_t i = 0; name[i] != '\0' && used + 1u < out_size; i++) {
+        unsigned char c = (unsigned char)name[i];
+        out[used++] = c >= 0x20u && c < 0x7fu ? (char)c : '?';
+    }
+    out[used] = '\0';
+}
+
+/* Two different names that land on one host file are safe to unpack exactly when the
+   two members hold the same bytes: writing either gives the same file, and the guest
+   reads the right bytes under either name. Otherwise the second would silently replace
+   the first, so the pair is refused, naming both members. `what` starts the message. */
+static NkResult xb_check_folded_pair(const NkXbArchive *archive, size_t a, size_t b,
+                                     const char *what, char *error_message,
+                                     size_t error_message_size) {
+    bool same = false;
+    NkResult result = xb_members_same_content(archive, a, b, &same, error_message,
+                                              error_message_size);
+    if (result != NK_OK || same) return result;
+    char first[64];
+    char second[64];
+    xb_name_for_message(archive->entries[a].path, first, sizeof(first));
+    xb_name_for_message(archive->entries[b].path, second, sizeof(second));
+    return xb_fail(error_message, error_message_size,
+                   "%s, and their contents differ, so one would replace the other: '%s' "
+                   "and '%s'", what, first, second);
+}
+
 /* Refuses two members whose names differ only in letter case (ASCII, or the
-   full-width Latin, Greek and Cyrillic letters of xb_sjis_upper_trail): Windows opens
-   both as one file, so the second would silently replace the first. It applies on
-   every host, as the ZIP reader's duplicate rule does; xb_check_host_names_distinct
-   adds the rest of the host's own aliases. Names that are byte-identical are the
-   parser's accepted duplicates (their bytes were found identical), and writing
-   either gives the same file. */
+   full-width Latin, Greek and Cyrillic letters of xb_sjis_upper_trail) and whose
+   contents differ: Windows opens both names as one file, so the second would silently
+   replace the first. It applies on every host, as the ZIP reader's duplicate rule does;
+   xb_check_host_names_distinct adds the rest of the host's own aliases. A pair with the
+   same content is kept (a retail disc has them: Hot Shots Tennis, #3262), and each
+   further name of the group is compared with the group's first. Names that are
+   byte-identical are the parser's accepted duplicates (their bytes were found
+   identical), and writing either gives the same file. */
 static NkResult xb_check_member_names_distinct(const NkXbArchive *archive,
                                                char *error_message,
                                                size_t error_message_size) {
@@ -1662,12 +1739,14 @@ static NkResult xb_check_member_names_distinct(const NkXbArchive *archive,
         const char *name = archive->entries[i].path;
         size_t slot = (size_t)xb_folded_name_hash(name) & (slot_count - 1u);
         while (slots[slot] != -1) {
-            const char *prev = archive->entries[(size_t)slots[slot]].path;
+            size_t prev_index = (size_t)slots[slot];
+            const char *prev = archive->entries[prev_index].path;
             if (xb_folded_names_equal(prev, name)) {
                 if (strcmp(prev, name) != 0) {
-                    result = xb_fail(error_message, error_message_size,
-                                     "two XB members have names that differ only in letter "
-                                     "case, so one would replace the other on Windows");
+                    result = xb_check_folded_pair(
+                        archive, prev_index, i,
+                        "two XB members have names that differ only in letter case",
+                        error_message, error_message_size);
                 }
                 break;
             }
@@ -1682,6 +1761,7 @@ static NkResult xb_check_member_names_distinct(const NkXbArchive *archive,
 typedef struct {
     char *host;          /* the name as the host writes it (UTF-8) */
     const char *member;  /* the archive's Shift-JIS name */
+    size_t index;        /* the member's entry index */
 } XbHostName;
 
 static int xb_host_name_order(const void *a, const void *b) {
@@ -1692,10 +1772,12 @@ static int xb_host_name_order(const void *a, const void *b) {
 /* Refuses two members the host writes as one file, judged on the names it is given:
    on Windows the CP932 name converted to UTF-16, compared as the file system matches
    names (nk_platform_compare_file_names). That covers what xb_sjis_upper_trail does
-   not: two CP932 encodings of one character, and case pairs outside its letters. On a
-   host whose names are bytes there is nothing more to find. Byte-identical names stay
-   the parser's accepted duplicates. A name that cannot be converted is refused here,
-   as the unpack would refuse it, so nothing is written. */
+   not: two CP932 encodings of one character, and case pairs outside its letters. As
+   there, two such names with the same content are kept (xb_check_folded_pair); the
+   names are sorted, so neighbours are compared and equal content runs through a group.
+   On a host whose names are bytes there is nothing more to find. Byte-identical names
+   stay the parser's accepted duplicates. A name that cannot be converted is refused
+   here, as the unpack would refuse it, so nothing is written. */
 static NkResult xb_check_host_names_distinct(const NkXbArchive *archive,
                                              char *error_message,
                                              size_t error_message_size) {
@@ -1708,6 +1790,7 @@ static NkResult xb_check_host_names_distinct(const NkXbArchive *archive,
     char host[NK_PLATFORM_FILE_NAME_UNITS];
     for (size_t i = 0; i < count && result == NK_OK; i++) {
         names[i].member = archive->entries[i].path;
+        names[i].index = i;
         if (!xb_member_path_to_host_utf8(names[i].member, host, sizeof(host))) {
             result = xb_fail(error_message, error_message_size,
                              "XB member path is too long or cannot be contained");
@@ -1720,11 +1803,12 @@ static NkResult xb_check_host_names_distinct(const NkXbArchive *archive,
         for (size_t i = 1; i < count; i++) {
             if (nk_platform_compare_file_names(names[i - 1u].host, names[i].host) == 0 &&
                 strcmp(names[i - 1u].member, names[i].member) != 0) {
-                result = xb_fail(error_message, error_message_size,
-                                 "two XB members have different names that are one file on "
-                                 "this host (letter case, or two Shift-JIS spellings of one "
-                                 "character), so one would replace the other");
-                break;
+                result = xb_check_folded_pair(
+                    archive, names[i - 1u].index, names[i].index,
+                    "two XB members have different names that are one file on this host "
+                    "(letter case, or two Shift-JIS spellings of one character)",
+                    error_message, error_message_size);
+                if (result != NK_OK) break;
             }
         }
     }
