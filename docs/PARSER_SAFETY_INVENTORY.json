@@ -2173,45 +2173,55 @@
       "status": "PARTIAL"
     },
     {
-      "boundary": "Frame-dump visual tooling: the PPM reader in tools/ppmdiff.py, the PPM-to-PNG converter in tools/ppm2png.py, and the PNG comparator in tools/pngcmp.py, which decodes PNG (the format ppm2png.py emits) and not PPM",
+      "boundary": "Frame-dump visual tooling: PPM comparison and conversion, offline PNG comparison, and the picture gate's PNG and PPM ingress.",
       "id": "python-ppm-visual-tools",
-      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode",
+      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode tools/picture_gate.py:load_picture tools/picture_gate.py:accept",
       "source_paths": [
         "tools/ppmdiff.py",
         "tools/ppm2png.py",
-        "tools/pngcmp.py"
+        "tools/pngcmp.py",
+        "tools/picture_gate.py"
       ],
       "test_paths": [
-        "tools/test_ppmdiff_coverage.py"
+        "tools/test_ppmdiff_coverage.py",
+        "tools/test_pngcmp.py",
+        "tools/test_picture_gate.py",
+        "tools/test_ppsspp_ref.py"
       ],
-      "max_input": "No byte cap and no dimension cap anywhere in the row. read_ppm reads the whole file, then requires w*h*3 payload bytes. ppm2png parses with picture_gate.parse_ppm, which requires the P6 magic, maxval 255 and exactly w*h*3 payload bytes before any slicing. pngcmp.py reads each whole PNG and zlib-decompresses every IDAT chunk into one buffer, so its accepted size is the decompressed image: an image is rejected only when it is not 8-bit RGB non-interlaced with filter 0 on every scanline, and w*h is never bounded.",
+      "max_input": "The shared PNG decoder limits the file and filtered scanlines to 128 MiB each, with at most 8192 pixels per axis. It accepts non-interlaced 8-bit RGB with filter 0, including a zlib stream split across multiple IDAT chunks. Its file budget covers the signature and framing, with one extra read byte used to detect trailing data. The PPM paths read a whole file and require P6, maxval 255 and exactly w*h*3 payload bytes.",
       "tables_nesting": "No recursive structure; directory comparison is over the two frame directories.",
       "arithmetic": {
         "safe": "PARTIAL",
         "evidence": [
           "tools/ppmdiff.py:read_ppm",
           "tools/ppmdiff.py:run_diff",
-          "tools/pngcmp.py:decode"
+          "tools/pngcmp.py:decode",
+          "tools/picture_gate.py:load_picture"
         ]
       },
-      "allocation_time": "A whole-frame read plus a per-frame bytes object; run_diff holds one frame from each side at a time. pngcmp.py holds both decoded images and the full decompressed scanline buffer at once, so its peak memory is roughly the frame size times three.",
-      "failure_atomicity": "read_ppm raises CoverageError on any I/O, format, or truncation problem so coverage cannot be silently lost, and run_diff reports missing frames as failures. ppm2png refuses a malformed, non-P6, non-255-maxval, truncated or over-long file by name (picture_gate.PictureError) and exits 1 before writing any PNG. pngcmp.py does fail closed, but through SystemExit, which is the manual-developer route rather than the coverage route.",
-      "harness": "tools/test_ppmdiff_coverage.py",
-      "gap": "ppmdiff fails closed and is covered; ppm2png refuses a malformed frame through picture_gate.parse_ppm, and tools/test_pngcmp.py covers that refusal. pngcmp.py is a manual developer comparator: it has no direct test and no CI job.",
+      "allocation_time": "The PNG paths read framing and data in bounded chunks on one handle per decode. IDAT inflation is limited by both the block size and the declared remaining output before each call. The reader retains the decoded RGB and an incomplete scanline plus bounded working blocks. The two-input comparator can retain both RGB images. PNG repeat checks hash encoded bytes during the bounded decode. Acceptance writes validated RGB with a PPM header. PPM still has a whole-file read plus a per-frame bytes object, and acceptance preserves its original bytes.",
+      "failure_atomicity": "read_ppm raises CoverageError on I/O, format or truncation errors. run_diff reports missing frames as failures. ppm2png exits 1 before writing any PNG for an invalid source PPM. The PNG comparator refuses incomplete or over-budget files before returning decoded pixels. load_picture maps the refusal to PictureError for the picture gate and PPSSPP reference routes.",
+      "harness": "tools/test_ppmdiff_coverage.py, tools/test_pngcmp.py, tools/test_picture_gate.py, tools/test_ppsspp_ref.py",
+      "gap": "The PNG byte and geometry budgets have deterministic tests. The PPM paths still lack file byte and dimension budgets. No dedicated seeded mutation or sanitizer campaign covers this boundary.",
       "malformed_input_coverage": [
         "missing, empty, non-P6, bad-dimension, non-255-maxval, and truncated frames through ppmdiff's coverage cases",
-        "truncated, over-long, non-P6 and non-255-maxval frames refused by ppm2png in tools/test_pngcmp.py"
+        "truncated, over-long, non-P6 and non-255-maxval frames refused by ppm2png in tools/test_pngcmp.py",
+        "PNG encoded and decoded bounds, incomplete zlib stream, mismatched scanline lengths, and unsupported PNG depth, mode and filter",
+        "valid split IDAT stream accepted at reduced exact limits, single-open PNG and PPM acceptance with exact output digests, and retention of the verified frame for route comparison and acceptance",
+        "the shipped limits: 8192x4320 RGB decoded, 8193 pixels on either axis and one row past the 128 MiB filtered budget refused before any zlib object exists, a stream inflating past the declared image, and zlib data after the end of the stream"
       ],
       "resource_gaps": [
-        "None of the three tools caps file size or frame dimensions; pngcmp.py bounds neither the PNG byte length nor w*h.",
-        "pngcmp.py has no direct test and is not invoked by any CI job; it is a manual comparator over the PNGs ppm2png.py writes.",
+        "No file-size or dimension cap on the PPM paths.",
         "No seeded mutation or sanitizer campaign."
       ],
       "campaigns": {
         "deterministic_regression": {
           "status": "IN_CI",
           "tests": [
-            "tools/test_ppmdiff_coverage.py"
+            "tools/test_ppmdiff_coverage.py",
+            "tools/test_pngcmp.py",
+            "tools/test_picture_gate.py",
+            "tools/test_ppsspp_ref.py"
           ],
           "runner": "Python unit-test shards in .github/workflows/ci.yml"
         },
