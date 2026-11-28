@@ -122,8 +122,8 @@ static int sched_status_is_negative(int32_t status) {
  * descending from its top. The runtime's own guest-visible stacks (the VBLANK interrupt
  * stack below and the nested host->guest frames, nested_frames.h) live in kernel RAM below
  * the volatile partition, so none of the user partition is withheld from the game: a
- * fixed 21 MB request that fits on a PSP used to be refused here because the arena ended
- * 1.06 MiB early, at 0x09ef0000. */
+ * fixed 21 MB request that fits on a PSP fits here too; an arena ending 1.06 MiB early, at
+ * 0x09ef0000, would refuse it. */
 #define SR_STACK_ARENA_FLOOR 0x08800000u
 #define SR_STACK_ARENA_CEIL  0x0a000000u
 /* Dedicated VBLANK interrupt stack reservation (Issue #98 / PORTING.md Section C-6).
@@ -561,8 +561,8 @@ void sched_liveness_set_starvation_limit(unsigned limit) {
  * are the threads whose entry matches the build's configured worker/launcher binding
  * (see title_config.h). With no title configuration neither role is ever claimed.
  *
- * All three start UNCAPTURED. They previously started at the historical HST allocation
- * (0x110 / 0x114 / 0x111), which made them live comparison values before any capture:
+ * All three start UNCAPTURED, not at the HST allocation (0x110 / 0x114 / 0x111):
+ * starting there would make them live comparison values before any capture.
  * UIDs are handed out from 0x110 upward, so an ordinary thread in a build with no
  * launcher binding could be allocated 0x111 and then inherit launcher-only treatment
  * (master-reent seeding, skipped guest reent registration) purely by its number. A role
@@ -998,8 +998,8 @@ uint32_t sr_thread_k0(void)        { return s_cur >= 0 ? s_tcb[s_cur].k0_init : 
  * schedules -- no guest handler may run from inside CpuSuspendIntr. */
 /* Entering a masked window.
  *
- * The clamp that used to live here -- "keep exactly one owed episode" -- destroyed
- * periods that had elapsed with the I-bit SET, and that is the wrong half of the
+ * No clamp here may "keep exactly one owed episode": such a clamp destroys
+ * periods that elapsed with the I-bit SET, and that is the wrong half of the
  * level to collapse.  Two different things are being modelled and only one of them
  * is a level:
  *
@@ -1012,15 +1012,15 @@ uint32_t sr_thread_k0(void)        { return s_cur >= 0 ? s_tcb[s_cur].k0_init : 
  *   - Edges that arrived while IE was SET do NOT collapse.  That is the runtime's own
  *     documented model rather than a guess: with the I-bit set the source latch advances
  *     guest VCOUNT by every elapsed period (docs/ARCHITECTURE.md, display domain), so
- *     those periods are counted as owed, and a clamp that destroyed the delivery left the
+ *     those periods are counted as owed, and a clamp that destroys the delivery leaves the
  *     guest with a VCOUNT claiming periods the VBLANK handler never saw.  It also matches
  *     the qualified record: the coalesced delivery in PSP-DISPLAY-001 was observed across
  *     a MASKED window, so the collapse it measured is the window's, not the backlog's.
  *     The runtime only recognises an interrupt at a service point, so a period that came
- *     due inside a long syscall is still owed when the guest masks -- and the clamp's only
- *     caller is sceKernelCpuSuspendIntr, so a title that masks around every allocation
- *     paid the whole cost.  A/B on the flagship (one build, 480 s runs, machine otherwise
- *     idle): with the clamp 1,337 episodes owed and never delivered over 419 presenting
+ *     due inside a long syscall is still owed when the guest masks -- and such a clamp's
+ *     only caller is sceKernelCpuSuspendIntr, so a title that masks around every allocation
+ *     pays the whole cost.  A/B on the flagship (one build, 480 s runs, machine otherwise
+ *     idle): with the clamp, 1,337 episodes owed and never delivered over 419 presenting
  *     seconds -- 3.19 Hz -- and a delivered rate of 56.73 Hz against the 59.94 Hz source,
  *     so the two agree to 0.02 Hz and the clamp is the entire residual; without it, three
  *     runs measured 59.86, 59.93 and 59.94 Hz with dropped=0.
@@ -1180,7 +1180,7 @@ uint32_t sched_pending_interrupts(void) {
 
 /* Accessor for the HLE callback dispatcher: the callback code in hle.c (a separate
  * translation unit) needs to mutate CpuState in interrupt context, so we expose the
- * live CpuState pointer. $gp is no longer exposed separately: callbacks inherit it
+ * live CpuState pointer. $gp is not exposed separately: callbacks inherit it
  * from the interrupted thread's context rather than a callback-global value. */
 CpuState *sr_cpu_for_callbacks(void) { return s_cpu; }
 
@@ -1467,17 +1467,17 @@ static uint32_t sr_rt_current_uid(void) {
  * `display-wait-late`, `display-vblank-window`; records PSP-DISPLAY-002 and
  * PSP-DISPLAY-004).
  *
- * There is no per-thread missed-edge memory. The scheduler used to carry a
- * per-thread `vbl_seen` latch: if a VBLANK had been delivered since this thread
- * last completed a display wait, the wait returned immediately and consumed the
+ * There is no per-thread missed-edge memory, such as a per-thread `vbl_seen`
+ * latch under which, if a VBLANK had been delivered since this thread last
+ * completed a display wait, the wait would return immediately and consume the
  * missed edge, on the theory that blocking would hard-quantize a frame whose
  * work crossed the period. Hardware says otherwise, and says it without
  * ambiguity. With 0.25, 0.75, 1.25, 1.75 and 2.5 periods of un-yielded CPU spin
  * since the last edge, sceDisplayWaitVblankStart blocked on all 240 trials,
  * waited exactly the remainder of the period in progress, and advanced VCOUNT by
  * exactly 1 -- never 0, and never 2 even when two whole edges had been missed.
- * A late caller is not owed the edges it slept through. The latch is therefore
- * gone, along with the TCB field that backed it.
+ * A late caller is not owed the edges it slept through. So there is no such
+ * latch, and no TCB field to back one.
  *
  * The source itself is not memoryless, though. Edges are latched at a service
  * point, so an edge that falls due during a stretch with no service point stays
@@ -1562,9 +1562,9 @@ int sched_wait_vblank_cb(int wait_start) {
  * The scheduler keeps a microsecond clock (s_vtime_us) that all timed waits compare against.
  * With vblank pacing ON (default) it tracks SDL's monotonic clock, so sceKernelDelayThread and
  * timed sema/event waits elapse in REAL time -- the same timebase the paced vblanks run on.
- * (They used to be counted in scheduler "ticks" -- one tick per yield -- an elastic unit
- * that passed in microseconds while threads were busy and was jumped over when idle. Game
- * speed then depended on incidental scheduling: menus pacing via DelayThread ran 2x, and
+ * (Counting them in scheduler "ticks" -- one tick per yield -- gives an elastic unit that
+ * passes in microseconds while threads are busy and is jumped over when idle. Game speed
+ * then depends on incidental scheduling; measured: menus pacing via DelayThread ran 2x, and
  * mission logic threads ran a random number of iterations per frame.)
  * With SR_NOVBPACE=1 (turbo) it advances 1/59.94 s per delivered vblank and jumps over idle
  * delay waits, so everything runs as fast as the host allows. */
@@ -1976,10 +1976,10 @@ static void scheduler_latch_due_events(void) {
             count--;
         /* Separate the two concepts the source owns: the elapsed display period
          * count (guest-visible VCOUNT, advanced at source-latch boundaries)
-         * advances by `count`, and the serviced VBLANK event is now a COUNT of
-         * `count` episodes rather than one coalesced bit.  Both halves advanced
-         * by the elapsed period count; the VBLANK side used to stop at one,
-         * which is why a title whose frame work crossed a period saw a whole
+         * advances by `count`, and the serviced VBLANK event is a COUNT of
+         * `count` episodes rather than one coalesced bit.  Both halves advance
+         * by the elapsed period count; a VBLANK side that stopped at one would
+         * make a title whose frame work crossed a period see a whole
          * period disappear while VCOUNT kept counting.
          *
          * CPU interrupt masking is a third, distinct state, and it gates this
@@ -2148,17 +2148,17 @@ static void vblank_pace(void) {
  *
  * What that comparison DOES depends on the profile, and the split is the #70 slice B contract:
  *
- *   turbo (SR_NOVBPACE=1): the quantum is not consulted (#2037). It used to latch an
- *     out-of-band VBLANK source from the host wall clock, so two identical runs saw VBLANKs at
- *     different guest times; every sr_yield now charges turbo a quantum of guest time, which
+ *   turbo (SR_NOVBPACE=1): the quantum is not consulted (#2037). Latching an out-of-band
+ *     VBLANK source from the host wall clock would make two identical runs see VBLANKs at
+ *     different guest times; every sr_yield charges turbo a quantum of guest time, which
  *     is its only VBLANK source.
  *
  *   paced (default): the quantum produces NOTHING. scheduler_progress_time() at the top of the
  *     same sr_yield already sampled the host clock and scheduler_latch_due_events() already
  *     latched every elapsed rational deadline from that sample, so the scheduler's rational
- *     60000/1001 source is the single producer. Raising here as well used to insert a second
+ *     60000/1001 source is the single producer. Raising here as well would insert a second
  *     guest VBLANK per period at the ~16.000 ms quantum boundary, 683 us ahead of the
- *     ~16.683 ms rational one. The quantum is now read only as a diagnostic.
+ *     ~16.683 ms rational one. The quantum is read only as a diagnostic.
  *
  * Either way the pending source is serviced at the normal eligible-delivery phase, without
  * bypassing interrupt-disable state; pacing on the host-clock deadline still happens inside
@@ -3256,9 +3256,9 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
         g_launcher_uid = t->uid;
         if (getenv("SR_THLOG")) fprintf(stderr, "LAUNCHER_UID_CAPTURE: launcher uid=0x%x\n", t->uid);
     }
-    /* A captured role never changes the priority its creator passed. The launcher used to
-     * be demoted to 50 here (#363) against a launcher that out-prioritized the worker and
-     * never blocked; under strict priority (pick_next) a launcher that blocks, for example
+    /* A captured role never changes the priority its creator passed. The launcher is not
+     * demoted to 50 here (#363), a guard against a launcher that out-prioritizes the worker
+     * and never blocks: under strict priority (pick_next) a launcher that blocks, for example
      * in sceKernelSleepThread after starting its worker, lets that worker run on its own. */
     /* Give the thread a stack, the module gp, and its k0 (r26) block. Measured on a PSP-3000
      * (6.61, docs/HARDWARE_ORACLE.md PSP-THREAD-K0-001): k0 points at the top 0x100 bytes of
@@ -3603,9 +3603,9 @@ static void sched_idle_wait(void) {
     }
     scheduler_progress_time();
     /* A wait that came due, by the host clock or by the slice just charged, runs now, on every
-     * clock. On a virtual clock it used to fall into the display-period step below, so a wait
-     * no longer than a slice (100 us on the deterministic clock) cost 16.7 ms and a VBLANK
-     * whenever its thread was the only one (#1296). */
+     * clock. On a virtual clock it must not fall into the display-period step below, where a
+     * wait no longer than a slice (100 us on the deterministic clock) would cost 16.7 ms and a
+     * VBLANK whenever its thread is the only one (#1296). */
     if (soonest_runnable != SCHED_WAIT_FOREVER && soonest_runnable <= s_vtime_us)
         return;
     if (s_pace_on && soonest != (uint64_t)-1 && soonest > s_vtime_us &&
@@ -3618,8 +3618,8 @@ static void sched_idle_wait(void) {
          * ahead when that comes before the next VBLANK, and no VBLANK comes due on the way; a
          * suspended thread's deadline already behind the clock holds nothing. Only when the
          * next deadline is at or past the next VBLANK does the clock step a display period:
-         * it used to step one every time, so a load of a thousand disc reads, each waiting
-         * for the drive, took a thousand VBLANKs under the deterministic clock. */
+         * stepping one every time would make a load of a thousand disc reads, each waiting
+         * for the drive, take a thousand VBLANKs under the deterministic clock. */
         uint64_t ahead = SCHED_WAIT_FOREVER;
         int source_due = 0;
         for (int i = 0; i < s_ntcb; i++)
@@ -4210,10 +4210,10 @@ void sr_yield(CpuState *s) {
     /* The PSP VBLANK is an interrupt source: time crossing its deadline latches
      * the bit, and only the eligible-delivery phase runs the handler. */
     scheduler_latch_due_events();
-    /* The SR_YIELD macro no longer calls sr_vblank_quantum_due() (perf: it was invoking
+    /* The SR_YIELD macro does not call sr_vblank_quantum_due() (perf: there it would invoke
      * SDL_GetTicksNS on 99.9% of all yield points). Instead, check it here inside
-     * sr_yield() which fires once per TIMESLICE (1000 yields). This preserves the
-     * safety net for sparse yield cadences while eliminating millions of clock queries.
+     * sr_yield(), which fires once per TIMESLICE (1000 yields). This keeps the
+     * safety net for sparse yield cadences without millions of clock queries.
      *
      * #70 slice B -- VBLANK production has exactly one owner. The quantum is a
      * host-wall-clock watchdog on the interval since the last DELIVERY; it never
@@ -4417,10 +4417,10 @@ SrResumeStatus sched_resume_switched_out(uint32_t uid, const SrAotReturnBoundary
  * output would never let the worker run. Call after any op that readies a thread.
  *
  * #70 slice C: a thread also becomes ready when its own deadline passes, with nobody calling
- * anything. That expiry used to be noticed only inside pick_next(), which runs on the
- * scheduler coroutine, so the scan below -- the check that actually takes the CPU away --
- * could not see it and a stronger-priority thread whose delay came due waited for the weaker
- * runner to yield or block. Promote first, then apply the unchanged strict-priority rule.
+ * anything. Noticed only inside pick_next(), which runs on the scheduler coroutine, that
+ * expiry would be invisible to the scan below -- the check that actually takes the CPU away --
+ * and a stronger-priority thread whose delay came due would wait for the weaker runner to
+ * yield or block. Promote first, then apply the unchanged strict-priority rule.
  *
  * This stays a boundary-triggered check, not continuous preemption: the caller decides when
  * a scheduler/interrupt boundary is reached, and the interrupt-disabled / dispatch-disabled

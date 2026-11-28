@@ -99,7 +99,7 @@ int sr_coro_thread_stack_calls_switch(void);
  * Why this exists. The lifecycle rules that keep the HLE thread selftest safe -- adopt the
  * main coroutine exactly once, never adopt from inside a child, always park on that one
  * established identity, never self-switch, destroy each coroutine exactly once and never
- * while it is running -- were previously defended by scanning the selftest source for
+ * while it is running -- are checked here, not by scanning the selftest source for
  * forbidden call shapes. Source scanning is evadable (line splicing, macro aliases,
  * indirect aliases, reordered guards) and, worse, the textual presence of a guard does not
  * prove any control dependence on it. These counters are recorded by the real
