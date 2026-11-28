@@ -1500,7 +1500,7 @@ def collect(
             except urllib.error.HTTPError:
                 raw["label_actor_permission"] = None
     # The rules read jobs only from each producer's newest live run at this head (``_check_producer``), so only
-    # those runs' jobs are fetched: one call per run, and superseded or cancelled runs used to cost one each.
+    # those runs' jobs are fetched: one call per run, and no call for a superseded or cancelled run.
     jobs: dict[str, list] = {}
     for producer in producers:
         while (run := latest_live_run(workflow_runs, producer, head_sha, default_branch)) is not None:

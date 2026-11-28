@@ -1141,16 +1141,6 @@ def conformance_cells(header_text: str) -> dict[int, list[dict]]:
     return cells
 
 
-def _blank_literals(stripped: str) -> str:
-    """Blank string and character literal contents, keeping quotes, offsets and newlines.
-
-    Run on comment-free text. A name inside a string (an ``expect`` message, a log
-    line) is then not a use, and a brace inside one cannot unbalance a function body.
-    """
-    blanked: str = hle_sources.blank_comments_and_literals(stripped)
-    return blanked
-
-
 #: A top-level function definition: a column-0 head up to its opening brace.
 _SELFTEST_FUNC_HEAD_RE = re.compile(
     r"^(?:[A-Za-z_][A-Za-z0-9_]*[ \t\*]+)+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*"

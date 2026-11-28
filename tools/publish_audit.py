@@ -57,10 +57,6 @@ def default_policy_path() -> Path:
     return ROOT / "assets" / "public_source_profile.json"
 
 
-#: Generated evidence artifact that must describe the current policy.
-def default_export_path() -> Path:
-    return ROOT / "PUBLIC_EXPORT.json"
-
 # Which bytes an audit actually reads. The path set always comes from Git (or from a
 # materialized candidate directory); this selects the *content* behind each path, and
 # the three answers are genuinely different trees:
@@ -3213,8 +3209,8 @@ def _export_content_findings(
     included_digest = export_content_digest(audited_files)
     # The tree-derived fields are optional in the committed control: they are
     # recomputed HERE from the exact bytes this audit read, which is the only
-    # value that can be trusted, and committing them is what used to make every
-    # unrelated merge rewrite the same line.  A declared value is still checked
+    # value that can be trusted, and leaving them out keeps every unrelated merge
+    # from rewriting the same line.  A declared value is still checked
     # against this recomputation, so a stale or forged one is still refused --
     # absence removes a conflict, not a check.
     recorded = export_document.get("included_content_sha256")
@@ -3522,9 +3518,9 @@ def audit_entries_with_semantics(
         # A path the canonical policy excludes is *expected* to be absent from any
         # tree the auditor reads -- that is the whole point of excluding it. Its
         # absence is compliance, not an orphan, and that is true in every mode.
-        # (Previously this skip applied only under --public-scope, so a default
-        # run reported the four excluded fonts as orphans purely for obeying the
-        # policy.)
+        # The skip therefore applies in a default run too, not only under
+        # --public-scope, so the four excluded fonts are not reported as orphans
+        # purely for obeying the policy.
         if policy is not None and policy.resolve(m_path).is_excluded:
             continue
         # Components declared as excluded from the public scope are expected to
