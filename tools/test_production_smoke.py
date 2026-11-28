@@ -4616,14 +4616,14 @@ class TestProductStatusCopy(unittest.TestCase):
             english["WIZARD_PRIVACY_NOTE"],
             '"Your games stay on this PC. Nakagawa never uploads anything, and '
             'downloads only the build tools you approve. It decrypts your own disc '
-            'here and never touches firmware."',
+            'here and refuses firmware."',
         )
         self._assert_ui_copy(
             wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
             "WIZARD_PRIVACY_NOTE_DEVICE",
             "Your games stay on this device. Nakagawa never uploads anything, and "
             "downloads only the build tools you approve. It decrypts your own disc "
-            "here and never touches firmware.", english,
+            "here and refuses firmware.", english,
         )
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("key file", wizard_copy)

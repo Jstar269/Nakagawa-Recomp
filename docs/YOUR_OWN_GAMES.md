@@ -33,7 +33,7 @@ Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the ga
 - **PSP system fonts (optional, recommended for in-game text).** To see a
   game's text in the PSP's own lettering, copy the Sony font files (`.pgf`)
   from your own PSP's `flash0:/font/`. They are plain files; Nakagawa reads them
-  from a local folder and never decrypts anything from `flash0`. The project
+  from a local folder as they are and decrypts nothing. The project
   doesn't include, share or upload them. Connect your PSP by USB as [Copying the fonts from your PSP](SETUP.md#copying-the-fonts-from-your-psp)
   describes and choose **GET FONTS FROM MY PSP** in **Settings > PSP FONTS**, or
   copy them to a folder and run `python tools/nk_cli.py fonts import <folder>`.
@@ -167,9 +167,11 @@ before BUILD PACKAGE), it decrypts the disc's encrypted `EBOOT.BIN` and
 encrypted modules on your PC, the way PPSSPP does, with the public game key
 tables it carries. Each decrypted file goes into the per-title folder below
 only after it checks out as a valid PSP program. Nothing is downloaded or
-uploaded, and nothing leaves your PC. Nakagawa never reads a key file and never
-decrypts PSP firmware: an updater, the boot loader or other system software is
-refused by name. The library files a game ships in its own folder on the disc
+uploaded, and nothing leaves your PC. Nakagawa never reads a key file, and it
+is built to refuse PSP system software: it refuses those files by tag, by form
+and, in a disc image, by path, and carries no key for the kernel, VSH,
+updater-archive, Media Engine or system-menu tags
+([how](SETUP.md#encrypted-executables)). The library files a game ships in its own folder on the disc
 (`libfont.prx`, `psmf.prx` and the like) are part of the game and are decrypted
 with it; the same file from anywhere but your disc image is refused. You only
 need to put files there yourself when a file can't be decrypted.

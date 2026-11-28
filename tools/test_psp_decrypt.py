@@ -1296,7 +1296,7 @@ class TestBuiltinTables(unittest.TestCase):
                     out, dst = self._run(f"fw_{name}", data, *extra)
                     self.assertEqual(out.returncode, 10, out.stdout + out.stderr)
                     self.assertIn("FIRMWARE_OUT_OF_SCOPE", out.stdout)
-                    self.assertIn("never decrypts firmware", out.stdout)
+                    self.assertIn("refuses it as firmware", out.stdout)
                     self.assertNotIn("KEY_REQUIRED", out.stdout)
                     self.assertFalse(dst.exists())
 
@@ -2547,7 +2547,7 @@ class TestNpumdimg(unittest.TestCase):
             with self.subTest(updater=name):
                 out, dst = self._run(f"updater_{name}", pbp, keyfile=empty)
                 self._refused(out, dst, 10, "FIRMWARE_OUT_OF_SCOPE")
-                self.assertIn("never decrypts firmware", out.stdout)
+                self.assertIn("refuses it as firmware", out.stdout)
 
     def test_other_packages_are_refused_by_name(self):
         out, dst = self._run("homebrew", npumdimg_pbp("TEST80903", b"\0" * 0x40))
@@ -2717,7 +2717,7 @@ class TestDiscLibraryModules(unittest.TestCase):
             args += ["--out", str(dst)]
         return run_bounded(args, capture_output=True, text=True), dst
 
-    def _refused_as_firmware(self, out, dst, needle: str = "never decrypts firmware"):
+    def _refused_as_firmware(self, out, dst, needle: str = "refuses it as firmware"):
         self.assertEqual(out.returncode, 10, out.stdout + out.stderr)
         self.assertIn("FIRMWARE_OUT_OF_SCOPE", out.stdout)
         self.assertIn(needle, out.stdout)

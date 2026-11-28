@@ -55,7 +55,7 @@ own disc, the way PPSSPP does. Before a title is built, the player checks it
 encrypted `EBOOT.BIN` that check calls `player_decrypt_disc_eboot()`, which reads the file from
 the image and decrypts it with `nk_container_decrypt()` in `src/core/nk_psp_container.c` and the
 other `src/core/nk_psp_*.c` files. The same code is also a command-line program, `nk_decrypt`
-(`src/core/nk_decrypt_main.c`). Firmware files are refused by name before any decryption step,
+(`src/core/nk_decrypt_main.c`). The firmware refusal (by tag, by form and, in a disc image, by path) runs before any decryption step,
 and decrypted output never leaves the user's machine.
 
 ## 3. Building the runtime package

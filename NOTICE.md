@@ -12,7 +12,8 @@ PSP are trademarks of Sony Interactive Entertainment Inc., and game titles are
 trademarks of their owners; they are named only to say what the project works
 with. The repository contains no game files, firmware or Sony system fonts. Users
 supply their own game; Nakagawa decrypts it locally with the public game key
-tables PPSSPP ships, never downloads games, and never decrypts firmware.
+tables PPSSPP ships, never downloads games, and is built to refuse PSP system
+software ([how](docs/SETUP.md#encrypted-executables)).
 
 Rights holders with a concern about anything in this repository can contact the
 maintainer privately through
@@ -44,8 +45,10 @@ We aim to respond promptly and will remove material where appropriate.
   through it except the KIRK engine is GPL-3.0-only. The built-in game key tables
   (`nk_psp_builtin_keys.*`) come from PPSSPP at
   `b4386554795949491a26e51b7d74082bb9b2470f` (GPL-2.0-or-later) and its bundled
-  KIRK-ENGINE (GPL-3.0-or-later), with every firmware entry left out; Nakagawa
-  decrypts a game the user owns, locally, and never decrypts firmware. The
+  KIRK-ENGINE (GPL-3.0-or-later), and carry no key for the kernel, VSH,
+  updater-archive, Media Engine or system-menu tags; Nakagawa decrypts a game
+  the user owns, locally, and refuses firmware by tag, by form and, in a disc
+  image, by path. The
   PSN UMD image reader is adapted from the same PPSSPP revision:
   `nk_psp_amctrl.*` from `ext/libkirk/amctrl.c` (written by tpu, shipped with
   no notice of its own; conveyed as GPL-3.0-or-later), `nk_psp_lzrc.*` from

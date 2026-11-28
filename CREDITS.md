@@ -21,7 +21,8 @@ Nakagawa has since substantially extended and modified that codebase. This repos
 - **PPSSPP game key tables** — the built-in game-decryption tables in
   [`src/core/nk_psp_builtin_keys.c`](src/core/PROVENANCE.md) are taken from PPSSPP at
   `b4386554795949491a26e51b7d74082bb9b2470f` (`Core/ELF/PrxDecrypter.cpp`, GPL-2.0-or-later, and
-  `ext/libkirk/kirk_engine.c`, KIRK-ENGINE by Draan, GPL-3.0-or-later), firmware entries left out.
+  `ext/libkirk/kirk_engine.c`, KIRK-ENGINE by Draan, GPL-3.0-or-later), with no key for the kernel, VSH,
+  updater-archive, Media Engine or system-menu tags.
 - **PPSSPP PSN image reader** — the PSN UMD image (NPUMDIMG) reader in [`src/core/`](src/core/PROVENANCE.md) is
   adapted from PPSSPP at `b4386554795949491a26e51b7d74082bb9b2470f`: the DRM BB MAC and cipher from
   `ext/libkirk/amctrl.c` (amctrl.prx reverse engineering by tpu), the LZRC decoder from

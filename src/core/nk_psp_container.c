@@ -9,7 +9,7 @@
  * container reports MALFORMED_INPUT rather than a key diagnostic,
  * and a well-formed one reports exactly the key entry it needs.
  *
- * Firmware is never decrypted (AGENTS.md section 5): a firmware updater
+ * The firmware refusal (AGENTS.md section 5): a firmware updater
  * archive (PSAR), a raw KIRK block in the IPL form, and a module whose tag
  * is in nk_psp_firmware_tags are refused by name here, before any key
  * lookup or decryption step runs.
@@ -105,7 +105,7 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
         if (origin == ORIGIN_DISC_NOT_GAME) {
             return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                                "container tag 0x%08X marks a %s; Nakagawa "
-                               "never decrypts firmware, and this disc image "
+                               "refuses it as firmware: this disc image "
                                "has no PSP_GAME/PARAM.SFO with a DISC_ID, so "
                                "it is not read as a game disc",
                                (unsigned)tag, what);
@@ -113,7 +113,7 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
         if (origin != ORIGIN_GAME_DISC_USRDIR) {
             return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                                "container tag 0x%08X marks a %s; Nakagawa "
-                               "never decrypts firmware, and opens a game's "
+                               "refuses it as firmware, and opens a game's "
                                "own copy of such a library only when it "
                                "reads it from PSP_GAME/USRDIR of the game's "
                                "disc image",
@@ -126,7 +126,7 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
                                "container tag 0x%08X marks a %s, and this "
                                "one is not a plain user-mode library module "
                                "(it is in a package, or its header declares "
-                               "kernel or VSH mode); Nakagawa never decrypts "
+                               "kernel or VSH mode); Nakagawa refuses it as "
                                "firmware",
                                (unsigned)tag, what);
         }
@@ -135,7 +135,7 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
     if (what != NULL) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "container tag 0x%08X marks a %s; Nakagawa "
-                           "never decrypts firmware",
+                           "refuses it as firmware",
                            (unsigned)tag, what);
     }
     return NK_PSP_OK;
@@ -148,7 +148,7 @@ static int refuse_firmware_form(NkPspCtx *ctx, const uint8_t *d, size_t size)
     if (has_magic(d, size, "PSAR", 4) || has_magic(d, size, "\0PSAR", 5)) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "this is a firmware updater archive (PSAR); "
-                           "Nakagawa never decrypts firmware");
+                           "Nakagawa refuses it as firmware");
     }
     if (size >= NK_KIRK_CMD1_MODE_OFFSET + 4u &&
         rd32(d + NK_KIRK_CMD1_MODE_OFFSET) == 1u &&
@@ -157,8 +157,8 @@ static int refuse_firmware_form(NkPspCtx *ctx, const uint8_t *d, size_t size)
         !has_magic(d, size, "\x1f\x8b", 2)) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "this is a bare KIRK block, the form the boot "
-                           "loader (IPL) is stored in; Nakagawa never "
-                           "decrypts firmware");
+                           "loader (IPL) is stored in; Nakagawa refuses it "
+                           "as firmware");
     }
     return NK_PSP_OK;
 }
@@ -812,7 +812,7 @@ static int disc_path_admit(NkPspCtx *ctx, const char *member_path, DiscPath *pat
     if (part_is(path, 1, "SYSDIR") && part_is(path, 2, "UPDATE")) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "PSP_GAME/SYSDIR/UPDATE holds the disc's system "
-                           "software update; Nakagawa never decrypts firmware");
+                           "software update; Nakagawa refuses it as firmware");
     }
     return NK_PSP_OK;
 }

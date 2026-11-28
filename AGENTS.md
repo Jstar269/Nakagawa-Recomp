@@ -169,9 +169,12 @@ swaps, cables) are the person's, never simulated or assumed, and the device writ
 - **Decryption and firmware**, as in PPSSPP ([details](docs/SETUP.md)): a user's own game is decrypted locally into
   the private per-title folder and stays there. Key literals live only in `src/core/nk_psp_builtin_keys.c`.
   Console-bound values (fuse ID, secure-install ID, licence files) come only from the user and are never
-  committed. The project ships no firmware or firmware-only key and never decrypts firmware, even privately:
-  updater PSAR archives, the IPL, the Media Engine image, system-menu files and encrypted `flash0` modules are
-  refused by name before any decryption step. A library module a game ships on its own disc is part of that
+  committed. The project ships no firmware or firmware-only key and never decrypts firmware, even privately. The
+  software is built to refuse PSP system software before any decryption step: updater PSAR archives and the
+  IPL's bare KIRK form by form, the tags it lists (the Media Engine image, system-menu files and encrypted
+  `flash0` modules) by tag, and a disc's `PSP_GAME/SYSDIR/UPDATE` folder by path; it carries no key for the kernel, VSH,
+  updater-archive, Media Engine or system-menu tags ([how](docs/SETUP.md#encrypted-executables)). A library
+  module a game ships on its own disc is part of that
   game, even under a tag a firmware module also carries: the boundary opens it only when it reads it itself
   from `PSP_GAME/USRDIR` of the user's game disc image, and refuses as firmware the same bytes from any other
   source and anything it is asked to read from that image's `PSP_GAME/SYSDIR/UPDATE` folder; a disc image
