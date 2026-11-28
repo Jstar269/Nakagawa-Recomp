@@ -10,6 +10,7 @@
 #include "nk_json.h"
 #include "nk_platform.h"
 #include "nk_psp_inflate.h"
+#include "nk_shared_helpers.h"
 #include "nk_types.h"
 
 #include <stdarg.h>
@@ -177,15 +178,6 @@ uint32_t nk_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
 
 /* ---- whole-image hash -------------------------------------------------- */
 
-static void hex_encode(const uint8_t *bytes, size_t count, char *out) {
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < count; i++) {
-        out[2u * i] = hex[bytes[i] >> 4];
-        out[2u * i + 1u] = hex[bytes[i] & 0x0Fu];
-    }
-    out[2u * count] = '\0';
-}
-
 bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
                        NkDiscDigest *out, NkDiscExpandStatus *status) {
     verify_status_clear(status);
@@ -250,7 +242,7 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
     if (!ok) return false;
     uint8_t digest[20];
     nk_sha1_finish(&sha1, digest);
-    hex_encode(digest, sizeof(digest), out->sha1);
+    nk_hex_encode(digest, sizeof(digest), out->sha1);
     snprintf(out->crc32, sizeof(out->crc32), "%08x", (unsigned)crc);
     out->size_bytes = done;
     return true;

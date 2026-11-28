@@ -261,6 +261,61 @@ uint16_t nk_render_fallback_window_step(NkRenderFallbackWindow *window,
 NkRenderFallbackEvent nk_render_fallback_window_event(const NkRenderFallbackWindow *window,
                                                       NkRenderEffect effect);
 
+/* Small byte and text helpers that several core and player files share. They are static inline,
+ * like the SHA-256 below, so a file that includes this header needs no change to its link line. */
+
+/* The value (0 to 15) of one hexadecimal digit, either case, or -1 for any other character. */
+static inline int nk_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Writes count bytes as 2 * count lowercase hexadecimal digits and a NUL, so out needs room for
+ * 2 * count + 1 characters (a lone NUL when count is 0). */
+static inline void nk_hex_encode(const uint8_t *bytes, size_t count, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < count; i++) {
+        out[i * 2u] = hex[bytes[i] >> 4];
+        out[i * 2u + 1u] = hex[bytes[i] & 0x0Fu];
+    }
+    out[count * 2u] = '\0';
+}
+
+/* ASCII-only case folding and comparison. strcasecmp is POSIX and _stricmp Win32 (and under
+ * -std=c99 on Linux strcasecmp is not declared at all), and both are locale-sensitive: in a
+ * Turkish locale 'I' and 'i' do not fold onto each other. Identifiers in manifests and profiles
+ * are ASCII by schema, so these fold 'A' to 'Z' only and give the same answer on every host. */
+static inline int nk_ascii_lower(int c) {
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+/* Like strcasecmp with ASCII folding: below zero, zero or above zero as a sorts before, equal to
+ * or after b, comparing bytes as unsigned char. Two NULLs are equal; a NULL sorts before any
+ * string. */
+static inline int nk_ascii_casecmp(const char *a, const char *b) {
+    if (!a || !b) return a == b ? 0 : (a ? 1 : -1);
+    while (*a && *b) {
+        int ca = nk_ascii_lower((unsigned char)*a);
+        int cb = nk_ascii_lower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return nk_ascii_lower((unsigned char)*a) - nk_ascii_lower((unsigned char)*b);
+}
+
+/* Little-endian loads from any byte address (no alignment needed). */
+static inline uint16_t nk_read_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t nk_read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
 /* SHA-256 (FIPS 180-4), the one implementation the player and the runtime share: the disc,
  * package and profile identities (nk_iso.c, nk_title_manifest.c, nk_pbp_homebrew.c), the
  * imported font identities (nk_font.c), and the runtime's table, save-state, checkpoint,
