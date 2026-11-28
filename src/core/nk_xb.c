@@ -1643,7 +1643,9 @@ static bool xb_folded_names_equal(const char *a, const char *b) {
 /* Whether members a and b decode to the same bytes: the same expanded size, then the
    same content, compared after decoding so a different compression of the same bytes
    counts as the same. A member that cannot be read is an error, named in
-   error_message, not a difference. */
+   error_message, not a difference. (The parser's entries_content_identical works on
+   entries not yet in the archive, wants one compression, and reads a failed decode as
+   a difference, so it does not fit here.) */
 static NkResult xb_members_same_content(const NkXbArchive *archive, size_t a, size_t b,
                                         bool *same, char *error_message,
                                         size_t error_message_size) {
