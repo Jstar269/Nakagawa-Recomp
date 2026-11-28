@@ -1790,7 +1790,7 @@
       "test_paths": [
         "tools/test_font_provisioning.py"
       ],
-      "max_input": "No byte cap on manifest.json or PGF reads in this Python route; validate_pgf_data bounds the PGF structurally, not by file size.",
+      "max_input": "MANIFEST_MAX_BYTES caps manifest.json at 1 MiB, matching src/core/nk_font.c. A single open file is read up to the inclusive limit plus one byte before UTF-8 decoding or JSON parsing. Standalone PGF validation and initial import preflight check the file's size against PGF_MAX_BYTES (16 MiB). Reads of cached slots and the import's subsequent read of a selected file have no byte bound during the read.",
       "tables_nesting": "Standard-library json.loads with no post-parse depth or member-count ceiling.",
       "arithmetic": {
         "safe": "PARTIAL",
@@ -1799,15 +1799,16 @@
           "tools/nk_core/fonts.py:validate_pgf_data"
         ]
       },
-      "allocation_time": "Reads the whole manifest and each PGF into memory; import_fonts copies verified files into the cache.",
+      "allocation_time": "The manifest byte buffer is bounded before decoding or parsing. Each PGF is still read in full; import_fonts copies verified files into the cache.",
       "failure_atomicity": "inspect_font_cache returns a status string plus remediation rather than raising, and import_fonts stages manifest.json through a temporary file before replacing the cache manifest.",
       "harness": "tools/test_font_provisioning.py",
-      "gap": "No byte, depth, or member-count cap and no seeded mutation or sanitizer campaign; import_fonts performs the file mutations the native reader only verifies.",
+      "gap": "No independent manifest depth or member-count cap and no seeded mutation or sanitizer campaign; import_fonts performs the file mutations the native reader only verifies.",
       "malformed_input_coverage": [
-        "missing manifest, unreadable or non-object manifest, schema mismatch, absent 'files' dictionary, and absent jpn0.pgf declaration"
+        "missing or unreadable manifest, malformed JSON, duplicate keys, a schema mismatch, and a slot entry whose declared cache file is missing",
+        "acceptance at 1 MiB, over-limit refusal before JSON parsing, and recovery after atomic replacement with a valid manifest"
       ],
       "resource_gaps": [
-        "No byte/depth/member-count cap on manifest.json or PGF reads.",
+        "No independent manifest depth or member-count cap. PGF stat preflights do not bound reads of a file that grows or is replaced. Reads of cached slots and the import's subsequent selected-file reads have no size preflight.",
         "No seeded mutation or sanitizer coverage."
       ],
       "campaigns": {
@@ -2312,7 +2313,7 @@
   },
   "issue_acceptance_remaining": [
     "No coverage-guided fuzzer is configured.",
-    "nk_json, nk_input_profile, nk_font, the player package-builder and settings routes, Python library/cache/font/flight/tooling JSON, and GIM still lack sanitizer-backed mutation coverage; the Python library/cache/font/flight/tooling readers also lack byte/depth/count ceilings, direct Python SFO/manifest buffers lack independent byte caps, and direct PSP container APIs lack a raw-input cap.",
+    "nk_json, nk_input_profile, nk_font, the player package-builder and settings routes, Python library/cache/font/flight/tooling JSON, and GIM still lack sanitizer-backed mutation coverage; the Python library/cache/flight/tooling readers also lack byte/depth/count ceilings, the Python font manifest lacks independent depth/count ceilings, direct Python SFO/manifest buffers lack independent byte caps, and direct PSP container APIs lack a raw-input cap.",
     "tools/ppm2png.py validates nothing: a truncated or non-P6 frame dump raises an unhandled Python exception, and the tool has no malformed-input test.",
     "The Windows Media Foundation demux seam is not exercised by the Linux sanitizer route and has no current Windows sanitizer campaign.",
     "No overflow/out-of-bounds semantic mutation-kill result is recorded.",
