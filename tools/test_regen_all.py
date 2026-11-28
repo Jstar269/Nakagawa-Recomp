@@ -212,17 +212,21 @@ class WriteModeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             git = mock.Mock(return_value=mock.Mock(returncode=0, stderr=""))
             with mock.patch.object(regen_all, "ROOT", Path(root)), \
-                    mock.patch.object(contrib_refresh, "_generate", return_value=(b"ledger\n", b"export\n", [])) as gen, \
+                    mock.patch.object(contrib_refresh, "_generate",
+                                      return_value=(b"profile\n", b"ledger\n", b"export\n", [])) as gen, \
                     mock.patch.object(regen_all, "_git", git), \
                     mock.patch.object(regen_all.subprocess, "run",
                                       side_effect=AssertionError("no second generation")):
                 status, paths, detail = regen_all._provenance(False, None)
             self.assertEqual(status, "WROTE", detail)
-            self.assertEqual(sorted(paths), sorted([contrib_refresh.LEDGER, contrib_refresh.EXPORT]))
+            self.assertEqual(sorted(paths),
+                             sorted([contrib_refresh.POLICY, contrib_refresh.LEDGER, contrib_refresh.EXPORT]))
             self.assertEqual(gen.call_count, 1)
             self.assertEqual((Path(root) / contrib_refresh.LEDGER).read_bytes(), b"ledger\n")
             self.assertEqual((Path(root) / contrib_refresh.EXPORT).read_bytes(), b"export\n")
-            git.assert_called_once_with("add", "--", contrib_refresh.LEDGER, contrib_refresh.EXPORT)
+            self.assertEqual((Path(root) / contrib_refresh.POLICY).read_bytes(), b"profile\n")
+            git.assert_called_once_with(
+                "add", "--", contrib_refresh.POLICY, contrib_refresh.LEDGER, contrib_refresh.EXPORT)
 
 
 class ShaderStepTests(unittest.TestCase):
