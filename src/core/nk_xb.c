@@ -1700,7 +1700,9 @@ static void xb_name_for_message(const char *name, char *out, size_t out_size) {
 /* Two different names that land on one host file are safe to unpack exactly when the
    two members hold the same bytes: writing either gives the same file, and the guest
    reads the right bytes under either name. Otherwise the second would silently replace
-   the first, so the pair is refused, naming both members. `what` starts the message. */
+   the first, so the pair is refused, naming both members. The names come first and the
+   message stays under 256 bytes with both at their longest (63 characters each), so a
+   256-byte buffer, staging's included, never cuts the second name. `what` follows them. */
 static NkResult xb_check_folded_pair(const NkXbArchive *archive, size_t a, size_t b,
                                      const char *what, char *error_message,
                                      size_t error_message_size) {
@@ -1713,8 +1715,7 @@ static NkResult xb_check_folded_pair(const NkXbArchive *archive, size_t a, size_
     xb_name_for_message(archive->entries[a].path, first, sizeof(first));
     xb_name_for_message(archive->entries[b].path, second, sizeof(second));
     return xb_fail(error_message, error_message_size,
-                   "%s, and their contents differ, so one would replace the other: '%s' "
-                   "and '%s'", what, first, second);
+                   "XB members '%s' and '%s' %s; their contents differ", first, second, what);
 }
 
 /* Refuses two members whose names differ only in letter case (ASCII, or the
@@ -1747,7 +1748,7 @@ static NkResult xb_check_member_names_distinct(const NkXbArchive *archive,
                 if (strcmp(prev, name) != 0) {
                     result = xb_check_folded_pair(
                         archive, prev_index, i,
-                        "two XB members have names that differ only in letter case",
+                        "have names that differ only in letter case",
                         error_message, error_message_size);
                 }
                 break;
@@ -1807,8 +1808,7 @@ static NkResult xb_check_host_names_distinct(const NkXbArchive *archive,
                 strcmp(names[i - 1u].member, names[i].member) != 0) {
                 result = xb_check_folded_pair(
                     archive, names[i - 1u].index, names[i].index,
-                    "two XB members have different names that are one file on this host "
-                    "(letter case, or two Shift-JIS spellings of one character)",
+                    "are one file on this host (letter case or Shift-JIS spelling)",
                     error_message, error_message_size);
                 if (result != NK_OK) break;
             }
