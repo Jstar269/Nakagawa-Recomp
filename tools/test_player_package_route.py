@@ -71,7 +71,13 @@ from test_iso_parity import (  # noqa: E402
     create_test_iso_with_modules,
 )
 from nk_core.iso_inspect import decrypted_module_dir  # noqa: E402
-from test_psp_decrypt import seal_with_builtin_table  # noqa: E402
+from test_psp_decrypt import (  # noqa: E402
+    build_npumdimg,
+    npumdimg_entries,
+    npumdimg_pbp,
+    seal_with_builtin_table,
+)
+from test_disc_expand import BUILDERS as COMPRESSED_BUILDERS  # noqa: E402
 
 SHOWCASE_FIXTURE_DIR = ROOT / "tests" / "fixtures" / "showcase"
 if str(SHOWCASE_FIXTURE_DIR) not in sys.path:
@@ -1290,6 +1296,41 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertFalse((self.user_root / "experimental" / DISC_ID).exists())
         self.assertFalse((self.user_root / "library.json").exists())
         self.assertFalse((self.user_root / "packages").exists())
+
+    def test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing(self):
+        """The same refusal for every form --game accepts besides .iso (#3183 review): a PSN
+        package names its disc before it is converted; a CSO, ZSO or CHD image is known only
+        once expanded, and the refusal removes the expansion with the lock file and folders the
+        import made. No file is added or changed in the data folder: no disc image, ref or lock,
+        and no discs folder (the empty per-user folders every run makes at start-up, such as
+        config, are not the disc's)."""
+        self.skip_if_toolchain_unavailable()
+        iso_path = self.root / "another game.iso"
+        create_test_iso_with_executables(
+            iso_path, build_plain_mips_elf() + bytes(i % 251 for i in range(70000)),
+            disc_id=DISC_ID, title="Synthetic Experimental Disc",
+        )
+        data = iso_path.read_bytes()
+        forms = {ext: build(data) for ext, build in COMPRESSED_BUILDERS.items()}
+        forms["PBP"] = npumdimg_pbp(DISC_ID, build_npumdimg(data, npumdimg_entries()))
+
+        def tree() -> list[tuple[str, int, int]]:
+            return sorted((str(path.relative_to(self.user_root)), path.stat().st_size,
+                           path.stat().st_mtime_ns)
+                          for path in self.user_root.rglob("*") if path.is_file())
+
+        for extension, image_bytes in forms.items():
+            with self.subTest(form=extension):
+                image = self.root / f"another game.{extension}"
+                image.write_bytes(image_bytes)
+                before = tree()
+                completed = self.run_prepare("--expect-disc=UCUS-98701", f"--game={image}")
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                self.assertRegex(completed.stderr,
+                                 rf"This (disc image|package) is {DISC_ID} \(.+\), not UCUS-98701\. "
+                                 r"Pick your copy of UCUS-98701, then set up again\.")
+                self.assertEqual(tree(), before)
+                self.assertFalse((self.user_root / "discs").exists())
 
     def test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list(self):
         """--prepare takes the --stage-only route first: a disc outside the title list stops

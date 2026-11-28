@@ -4439,10 +4439,12 @@ static bool player_prepare_package_outdated(PlayerApp *app, const GameRecord *ga
 /* One package of --prepare: the one app->games[index] selects now (its authentic package, or
  * the Ace build its enhancement_package_id names), built through the same session as BUILD
  * PACKAGE while this thread waits for its child, and counted only once it validates. A package
- * that validates and is not from an older Nakagawa is kept. Its progress fills [base, base +
- * span] of the bar. Returns 0 or the exit code. */
+ * that validates and is not from an older Nakagawa is kept, reported as `built` (the
+ * "Already built: ..." line docs/SETUP.md names). Its progress fills [base, base + span] of the
+ * bar. Returns 0 or the exit code. */
 static int player_prepare_build_package(PlayerApp *app, int index, bool outdated, float base,
-                                        float span, const char *what) {
+                                        float span, const char *what,
+                                        const char *built) {
     const GameRecord *game = &app->games[index];
     char reason[1024] = "";
     char line[160];
@@ -4451,8 +4453,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         printf("[PLAYER] PREPARE_PACKAGE status=PASS disc_id=%s variant=%s build=reused\n",
                game->disc_id, game->enhancement_package_id[0] ? game->enhancement_package_id
                                                               : "authentic");
-        snprintf(line, sizeof(line), "%s is already built", what);
-        player_prepare_progress(base + span, line);
+        player_prepare_progress(base + span, built);
         return 0;
     }
 
@@ -4549,14 +4550,14 @@ static int player_prepare_build(PlayerApp *app) {
     game->enhancement_package_id[0] = '\0';
     game->enhancement_hook_only = false;
     int code = player_prepare_build_package(app, index, outdated, 0.20f, authentic_span,
-                                            "the game");
+                                            "the game", "Already built: the game");
     if (code == 0 && selected[0]) {
         game = &app->games[index];
         snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s",
                  selected);
         game->enhancement_hook_only = selected_hook_only;
         code = player_prepare_build_package(app, index, outdated, 0.20f + authentic_span, 0.40f,
-                                            "its Ace build");
+                                            "its Ace build", "Already built: its Ace build");
     }
     if (code != 0) return code;
     printf("[PLAYER] PREPARE_RESULT status=PASS disc_id=%s\n", app->games[index].disc_id);
@@ -7004,6 +7005,15 @@ static int player_load_library(PlayerRun *run) {
         char message[512];
         bool ok = player_psn_package_inspect(run->initial_iso_path, &package, code, sizeof(code),
                                              message, sizeof(message));
+        if (ok && run->expect_disc && !player_disc_ids_match(package.disc_id, run->expect_disc)) {
+            /* A package names its disc before it is converted: refused before anything is
+               written, as an .iso is below. */
+            fprintf(stderr, "[PLAYER] This package is %s (%s), not %s. Pick your copy of %s, "
+                    "then set up again.\n", package.disc_id,
+                    package.title[0] ? package.title : "another game", run->expect_disc,
+                    run->expect_disc);
+            return 2;
+        }
         if (ok && !package.iso_ready) {
             int last_percent = -1;
             PlayerPsnConvertCallbacks hooks = { psn_console_progress, NULL, &last_percent };
@@ -7049,6 +7059,7 @@ static int player_load_library(PlayerRun *run) {
                    "before...\n", nk_disc_format_extension(package.disc_format));
             snprintf(package.library_path, sizeof(package.library_path), "%s",
                      run->app.library.library_path);
+            package.expect_disc = run->expect_disc;
             ok = player_disc_image_expand(&package, &hooks, code, sizeof(code), message,
                                           sizeof(message));
             if (ok) {
@@ -7056,6 +7067,12 @@ static int player_load_library(PlayerRun *run) {
                                       : "[PLAYER] Expanded disc image %s into a plain disc image\n",
                        nk_disc_format_extension(package.disc_format));
             }
+        }
+        if (!ok && strcmp(code, NK_DISC_WRONG_DISC) == 0) {
+            /* Known only once expanded; the expansion was removed again (nothing is left). */
+            fprintf(stderr, "[PLAYER] %s Pick your copy of %s, then set up again.\n", message,
+                    run->expect_disc);
+            return 2;
         }
         if (!ok) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);

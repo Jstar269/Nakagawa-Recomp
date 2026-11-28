@@ -11647,6 +11647,26 @@ static void test_play_mode_settings_mapping(void) {
     assert(back->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC);
     assert(back->settings.title_play_count == 0);
 
+    /* A title's choice with no "enhanced" block (the launcher writes only
+       "title_play/<ID>/mode", #3183): the library keeps the fresh defaults and the title plays
+       Ace with the default Enhanced parts. Read after the development keys, "title_play" wins
+       for a title both name. */
+    write_text_file(path,
+        "{\"schema_version\": 2, \"title_play\": {\"TEST91008\": {\"mode\": \"ace\"},"
+        " \"TEST91009\": {\"mode\": \"authentic\"}},"
+        " \"ace_titles\": {\"TEST91009\": {\"mode\": \"ace\"}}}");
+    memset(back, 0, sizeof(*back));
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(back->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC &&
+           back->settings.enhanced.part[PLAYER_PART_FILTERING] == 16 &&
+           back->settings.enhanced.part[PLAYER_PART_TEXT] == 1);
+    assert(back->settings.title_play_count == 2);
+    player_play_resolve(&back->settings, "TEST91008", &r);
+    assert(r.chosen == PLAYER_PLAY_ACE && r.on && r.logic_60 &&
+           r.part[PLAYER_PART_FILTERING] == 16 && r.part[PLAYER_PART_TEXT] == 1);
+    player_play_resolve(&back->settings, "TEST91009", &r);
+    assert(r.chosen == PLAYER_PLAY_AUTHENTIC && !r.on);
+
     remove(path);
     (void)test_rmdir(root);
     free(back);

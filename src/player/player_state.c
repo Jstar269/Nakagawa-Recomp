@@ -1687,6 +1687,8 @@ static const char *play_mode_word(PlayerPlayMode mode) {
    off, as does a part missing from a library block that exists, so a part a later build adds
    stays off for an existing file until the player turns it on; a library default other than
    "enhanced" is Authentic; a title mode this build does not know follows the library. */
+static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles);
+
 static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhanced,
                                const NkJsonNode *titles) {
     const char *library = nk_json_get_string(nk_json_obj_get(enhanced, "default"));
@@ -1697,6 +1699,13 @@ static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhan
             p, nk_json_get_string(nk_json_obj_get(enhanced, k_enhanced_parts[p].key)));
         settings->enhanced.part[p] = value >= 0 ? value : 0;
     }
+    play_settings_read_titles(settings, titles);
+}
+
+/* Reads the "title_play" map, with or without an "enhanced" block: a file that names a title's
+   mode but not the library's keeps the library's fresh defaults and still honours the title's
+   choice (a launcher that writes only "title_play/<ID>/mode" relies on it). */
+static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles) {
     if (!titles || !nk_json_is_object(titles)) return;
     for (size_t i = 0; i < titles->u.obj.count; i++) {
         const NkJsonMember *member = &titles->u.obj.members[i];
@@ -2264,16 +2273,18 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         }
     }
 
-    /* The play modes (#2055): "enhanced" and "title_play", else the development builds'
-       "ace", "ace_titles" and "enhancement_60hz_discs". Nothing but a title's Ace turns
-       its 60 FPS game logic on: the global "experimental_60hz" switch of earlier builds is
-       not read. */
+    /* The play modes (#2055): "enhanced" and "title_play". Without "enhanced" the library
+       keeps the fresh defaults, the development builds' "ace", "ace_titles" and
+       "enhancement_60hz_discs" are mapped, and "title_play" is read after them, so its choice
+       for a title wins. Nothing but a title's Ace turns its 60 FPS game logic on: the global
+       "experimental_60hz" switch of earlier builds is not read. */
     {
         NkJsonNode *enhanced = nk_json_obj_get(root, "enhanced");
         if (enhanced && nk_json_is_object(enhanced)) {
             play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"));
         } else {
             play_settings_read_legacy(&app->settings, root);
+            play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
         }
         packs_dropped = texture_packs_read(&app->settings, nk_json_obj_get(root, "texture_packs"));
         font_notes_dropped = font_note_hidden_read(&app->settings,
@@ -11482,8 +11493,9 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
     hooks.on_progress = player_disc_bridge_progress;
     hooks.is_cancelled = player_disc_bridge_cancelled;
     hooks.user = &bridge;
-    bool imported = nk_disc_import_for_library(package->pbp_path, data_root, library->entries,
-                                               library->count, &hooks, &result, &status);
+    bool imported = nk_disc_import_expecting(package->pbp_path, data_root, library->entries,
+                                             library->count, package->expect_disc, &hooks,
+                                             &result, &status);
     free(library);
     if (!imported) {
         if (strcmp(status.code, NK_DISC_CANCELLED) != 0) {

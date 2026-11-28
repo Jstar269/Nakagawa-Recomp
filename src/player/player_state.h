@@ -921,6 +921,9 @@ typedef struct {
        for the default one): player_disc_image_expand reads it to expand the disc
        into the folder of the key it is added under. */
     char library_path[NK_MAX_PATH];
+    /* The disc a compressed image must be (--prepare --expect-disc); NULL takes any.
+       player_disc_image_expand refuses another as NK_DISC_WRONG_DISC, leaving nothing. */
+    const char *expect_disc;
 } PlayerPsnPackage;
 
 typedef struct {

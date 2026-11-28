@@ -1316,6 +1316,49 @@ static void test_import_and_reuse(void) {
     printf("PASS import, reuse and per-title placement\n");
 }
 
+/* nk_disc_import_expecting (--prepare --expect-disc, #3183): a compressed image of another
+   disc is refused as NK_DISC_WRONG_DISC, naming the disc it is, and leaves nothing in a
+   fresh data folder: no expansion, ref, lock or discs folder. The disc asked for, written
+   as a user may write it, imports; an image recorded earlier is refused again untouched. */
+static void test_import_expecting_a_disc(void) {
+    Buf image = { NULL, 0, 0 };
+    char src[NATIVE_TEST_PATH_MAX];
+    char root[NATIVE_TEST_PATH_MAX];
+    char discs[NATIVE_TEST_PATH_MAX + 16];
+    char kept[NATIVE_TEST_PATH_MAX + 64];
+    char sep = nk_platform_path_separator();
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    path_in(root, sizeof(root), "expect-root");
+    CHECK(nk_platform_mkdir_p(root));
+    snprintf(discs, sizeof(discs), "%s%cdiscs", root, sep);
+    path_in(src, sizeof(src), "expect.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    write_bytes(src, image.data, image.len);
+
+    CHECK(!nk_disc_import_expecting(src, root, NULL, 0, "UCUS98701", NULL, &result, &status));
+    CHECK(strcmp(status.code, NK_DISC_WRONG_DISC) == 0);
+    CHECK(strstr(status.message, "TEST00042") != NULL &&
+          strstr(status.message, "not UCUS98701") != NULL);
+    CHECK(result.iso_path[0] == '\0');
+    CHECK(nk_platform_path_missing(discs));
+
+    /* The disc asked for, as "test-00042": imported as nk_disc_import would. */
+    CHECK(nk_disc_import_expecting(src, root, NULL, 0, "test-00042", NULL, &result, &status));
+    CHECK(!result.reused && strcmp(result.disc_id, "TEST00042") == 0);
+    CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    snprintf(kept, sizeof(kept), "%s", result.iso_path);
+
+    /* Recorded now: another disc is still refused, and the recorded image stays. */
+    CHECK(!nk_disc_import_expecting(src, root, NULL, 0, "UCUS98701", NULL, &result, &status));
+    CHECK(strcmp(status.code, NK_DISC_WRONG_DISC) == 0);
+    CHECK(file_equals(kept, g_iso, ISO_BYTES));
+    CHECK(nk_disc_import_expecting(src, root, NULL, 0, NULL, NULL, &result, &status) &&
+          result.reused && strcmp(result.iso_path, kept) == 0);
+    free(image.data);
+    printf("PASS import expecting a disc refuses another one, leaving nothing\n");
+}
+
 /* The SHA-1 a CHD header records for its data (offset 64 in a v5 header). */
 static void chd_set_raw_sha1(Buf *image, const uint8_t *iso, size_t iso_len) {
     SHA_CTX ctx;
@@ -2871,6 +2914,7 @@ int main(void) {
     test_chd_huff_allocation_failures();
     test_cancel_removes_partial();
     test_import_and_reuse();
+    test_import_expecting_a_disc();
     test_chd_damaged_metadata();
     test_chd_raw_sha1();
     test_chd_header_caps();

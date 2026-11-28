@@ -940,12 +940,15 @@ beside `bin\`; the same file is at the top of the source tree. Starting `nakagaw
 with no options it opens the launcher window and your usual library.
 
 - **Setup step:** `nakagawa_player.exe --prepare --user-data-root=<folder> --expect-disc=UCUS98701 --game=<disc image>`.
-  It takes the same images as the library (`.iso`, `.cso`, `.zso`, `.chd` or a PSN `EBOOT.PBP`), refuses any other
-  disc before writing anything, sets up the game's files, and builds the game for your PC with the build tools in
+  It takes the same images as the library (`.iso`, `.cso`, `.zso`, `.chd` or a PSN `EBOOT.PBP`) and refuses any
+  other disc with exit code 2, leaving the folder as it was: an `.iso` or a package names its disc before anything
+  is written, and a `.cso`, `.zso` or `.chd` once it is expanded, after which the expansion is removed again
+  (`DISC_IMAGE_WRONG_DISC`). It then sets up the game's files, and builds the game for your PC with the build tools in
   the ZIP's `prereqs\` folder, without a window and without asking anything. It prints `progress <0 to 1> <text>`
   lines as it goes and ends with the reason when it stops. `--game` is the same as `--iso`. The authentic build is
   always made; when the settings choose Ace for the game, its Ace build follows. Run again with nothing to do, it
-  says `Already built` and exits 0; after an update of Nakagawa it builds again.
+  says `Already built: the game` (and `Already built: its Ace build` with Ace) and exits 0; after an update of
+  Nakagawa it builds again.
 - **Done when:** `<folder>\packages\UCUS98701\package.json` exists. The build moves the finished package into place
   in one step, so that file is never there for a half-built game. The build reads the disc image, so it cannot run
   again without it.
