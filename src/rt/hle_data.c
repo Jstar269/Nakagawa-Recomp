@@ -1973,11 +1973,11 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
      * guest passes. */
     /* Each test must strip the separator along with the name, which means the
      * count has to include it: "PSP_GAME/" is nine characters, "USRDIR/" is seven.
-     * The PSP_GAME test compared and advanced eight -- the name without its
-     * separator -- so `p` became "/USRDIR/<rel>", the USRDIR test could no longer
-     * match, and the key came out as "/usrdir/<rel>".  Every
-     * `disc0:/PSP_GAME/USRDIR/<rel>` lookup therefore missed the index and fell
-     * through to the ISO route. This was an implementation off-by-one, not a
+     * A PSP_GAME test that compares and advances eight -- the name without its
+     * separator -- leaves `p` as "/USRDIR/<rel>", so the USRDIR test cannot
+     * match and the key comes out as "/usrdir/<rel>".  Every
+     * `disc0:/PSP_GAME/USRDIR/<rel>` lookup would then miss the index and fall
+     * through to the ISO route. That is an implementation off-by-one, not a
      * property of the PSP path grammar. */
     if (sr_vfs_strnicmp(p, "PSP_GAME/", 9) == 0 || sr_vfs_strnicmp(p, "PSP_GAME\\", 9) == 0) p += 9;
     if (sr_vfs_strnicmp(p, "USRDIR/", 7) == 0 || sr_vfs_strnicmp(p, "USRDIR\\", 7) == 0) p += 7;

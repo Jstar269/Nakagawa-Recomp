@@ -473,9 +473,9 @@ static int sr_heap_free_nodes_overlap(uint32_t a, uint32_t a_size, uint32_t b, u
  * walked. Each node is read and validated once (the earlier Floyd walk validated
  * each node about three times, #1296/#1309).
  *
- * Allocation no longer runs this walk on every call: sr_newlib_malloc validates
+ * Allocation does not run this walk on every call: sr_newlib_malloc validates
  * every node first-fit visits, and runs this full walk on an amortized budget
- * (see SR_HEAP_FULL_CHECK_BUDGET). Running it on every call made one HST match
+ * (see SR_HEAP_FULL_CHECK_BUDGET). Running it on every call makes one HST match
  * load validate ~88 million nodes for ~122,000 allocations, about 5.5 s of a
  * load measured at about 9 s. */
 static int sr_heap_free_list_walk(uint32_t *len_out) {
@@ -943,10 +943,10 @@ uint32_t sr_newlib_malloc(uint32_t size, uint32_t guest_ra) {
     uint32_t alloc;
     if (!sr_heap_allocation_size(size, &alloc)) return 0u;
 
-    /* Reuse defaults ON (see sr_newlib_free below for the root cause that used to
-     * gate it off and the fix that made it safe: an arena-membership check on the
-     * pointer passed to free). Set SR_HEAP_REUSE_OFF to opt back out for A/B
-     * comparison against the old bump-only behavior. */
+    /* Reuse defaults ON (see sr_newlib_free below for the root cause that makes reuse
+     * unsafe without its guard, and the guard that makes it safe: an arena-membership
+     * check on the pointer passed to free). Set SR_HEAP_REUSE_OFF to opt out for A/B
+     * comparison against bump-only allocation, which never reuses a block. */
     static int reuse_on = -1;
     if (reuse_on < 0) reuse_on = getenv("SR_HEAP_REUSE_OFF") ? 0 : 1;
 
@@ -1076,17 +1076,17 @@ void sr_newlib_free(uint32_t ptr, uint32_t guest_ra) {
     if (ptr == 0u) return;
     static int reuse_on = -1;
     if (reuse_on < 0) reuse_on = getenv("SR_HEAP_REUSE_OFF") ? 0 : 1;
-    if (!reuse_on) return;   /* matches the arena's original no-op-free behavior exactly */
+    if (!reuse_on) return;   /* matches bump-only no-op-free behavior exactly */
     uint32_t hdr = ptr - 8u;
     /* Arena-membership check: reject any pointer this allocator never handed out.
-     * ROOT CAUSE (previously misdiagnosed as an "INIT_ARRAY/constructor ordering"
-     * race -- that theory was checked and refuted, nothing at runtime legitimately
-     * writes 0x3070c0 except this function): some guest free() call path was
-     * passing a foreign/non-heap pointer that happened to land near 0x3070c0, a
+     * ROOT CAUSE (not an "INIT_ARRAY/constructor ordering" race: that theory was
+     * checked and refuted, nothing at runtime legitimately
+     * writes 0x3070c0 except this function): some guest free() call path
+     * passes a foreign/non-heap pointer that happens to land near 0x3070c0, a
      * static C++ vtable region baked into the image as link-time rodata. Without
-     * this check, the zero-fill loop below trusted that address's in-place
-     * "size|flags" word and wiped out the vtable, and every subsequent object
-     * whose vptr pointed into it null-faulted on dispatch forever. Confirmed via
+     * this check, the zero-fill loop below trusts that address's in-place
+     * "size|flags" word and wipes out the vtable, and every later object
+     * whose vptr points into it null-faults on dispatch forever. Confirmed via
      * live A/B repro: baseline (reuse off) healthy for 65s; reuse on without this
      * check produced NULL_CALLs within seconds. Bounding hdr to [SR_HEAP_BASE,
      * s_heap_bump_ptr) -- the range this allocator has actually carved out --
@@ -1096,7 +1096,7 @@ void sr_newlib_free(uint32_t ptr, uint32_t guest_ra) {
          * thousands of times per run (mostly small non-pointer values like 1,
          * 0xff, 0xcf that were never real heap allocations), so it's gated behind
          * SR_HEAP_DIAG rather than logged unconditionally. The generated allocator
-         * bridge now forwards the guest return address, which makes the rejecting
+         * bridge forwards the guest return address, which makes the rejecting
          * free call site and owning thread visible without changing free semantics. */
         static int diag_on = -1;
         if (diag_on < 0) diag_on = getenv("SR_HEAP_DIAG") ? 1 : 0;
@@ -2095,9 +2095,9 @@ static void dispatch_report_host_stack_boundary(int result) {
                 boundary);
     }
     fflush(stderr);
-    /* TAIL transfers no longer consume host stack (#855); this boundary now bounds guest
+    /* TAIL transfers do not consume host stack (#855); this boundary bounds guest
      * CALL depth, dispatched or direct (sr_host_stack_entry_slow), and interpreter<->AOT
-     * crossings, which still nest. */
+     * crossings, which do nest. */
     dispatch_record_semantic_stop_issue(boundary, 855u);
 }
 
@@ -2869,10 +2869,10 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
     if (resuming) sr_resume_inner(s);
     else fn(s);
-    /* Complete the body's TAIL chain (#855) where the nested calls used to complete it:
+    /* Complete the body's TAIL chain (#855) where nested calls would complete it:
      * inside this span, and before dispatch_after_aot looks for
      * exception flow a chained body may raise. A computed step (dispatch_tail_step) runs
-     * only its direct successors here, which used to nest inside its dispatch, and leaves
+     * only its direct successors here, which would otherwise nest inside its dispatch, and leaves
      * the next computed transfer to the enclosing drain, so a chain never nests drains. */
     if (sr_tail_transfer.pending) {
         if (drain == SR_DRAIN_CHAIN) sr_tail_drain(s);
@@ -2964,10 +2964,10 @@ static int dispatch_try_with_boundary(
         dispatch_report_null_dispatch(s);
         return SR_GUEST_INTERP_NULL_CODE_POINTER;
     }
-    /* The every-100-dispatch sr_timeslice=0 resets that used to sit here (one for the
-     * worker thread, one for every other thread) were a defensive backstop against
-     * priority inversion. Removed per Phase 1.4 — pure dispatch overhead. The launcher
-     * demotion that replaced them is retired too (#363): pick_next is strict priority, and
+    /* No every-100-dispatch sr_timeslice=0 reset runs here (one for the worker thread,
+     * one for every other thread, as a defensive backstop against priority inversion):
+     * per Phase 1.4 it is pure dispatch overhead. Nor is the launcher demoted in its
+     * place (#363): pick_next is strict priority, and
      * every thread keeps the priority its creator passed. The yield point keeps s->pc, the
      * last return or yield point, and counts no SR_PROFILE block: s->pc is not this
      * dispatch's target, and the entered body's own entry yield counts its block. */

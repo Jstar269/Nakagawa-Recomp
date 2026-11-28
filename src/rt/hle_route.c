@@ -2139,9 +2139,9 @@ GeCallback s_ge_cb[16];
 
 /* Every nested guest call this runtime makes -- GE callbacks here and the MPEG
  * ring-refill callback in mpeg.c -- runs on a guest stack that is NOT the
- * calling thread's own $sp.  It used to be one hard-coded address (0x09df8000)
- * shared by every such call, on every thread, at every depth; nested_frames.c
- * replaces that with a per-owner, per-depth frame out of a reserved region.
+ * calling thread's own $sp.  nested_frames.c gives each a per-owner, per-depth
+ * frame out of a reserved region, not one hard-coded address (0x09df8000)
+ * shared by every such call, on every thread, at every depth.
  *
  * Only $sp changes here.  The zeroed CpuState, the inherited $gp, $ra = 0, the
  * 0xe4 VFPU prefix seeds and the full caller-state restore are unchanged, and

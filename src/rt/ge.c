@@ -2368,10 +2368,10 @@ static void ge_transition_trace_floats(FILE *fp, const float *v, int n) {
 
 /* Non-finite values among the four EFFECTIVE matrices, so one record carries the
  * count the GE drops this draw from. It joins the two halves of a corruption
- * report that used to live in different files: the SR_NAN_TRAP line naming the
+ * report that otherwise live in different files: the SR_NAN_TRAP line naming the
  * instruction that produced the bad value (same vblank) and the trace record
- * naming the draw that could not be drawn. Counting nulls by hand was the only
- * way to get it before. */
+ * naming the draw that could not be drawn. Without it, the count is found only by
+ * counting nulls by hand. */
 static int ge_transition_trace_nonfinite(void) {
     const float *v[4] = { ge.bone, ge.world, ge.view, ge.proj };
     const int len[4] = { 96, 12, 12, 16 };
@@ -4044,8 +4044,8 @@ static void who_init(void) {
  * (clip position, projected screen position and lit colour) and drops before it gets here;
  * this gate covers what that verdict cannot see:
  *   - THROUGH mode, where load_vtx reads raw screen coordinates straight out of guest VRAM
- *     with no finiteness test at all - a game that writes a NaN float into a through vertex
- *     previously reached both rasterizers unchecked;
+ *     with no finiteness test at all - without this gate, a NaN float a game writes into a
+ *     through vertex reaches both rasterizers unchecked;
  *   - patch/spline tessellation, whose control-point evaluation writes the position
  *     straight into a Vtx;
  *   - a clip-created vertex whose interpolation overflowed.
