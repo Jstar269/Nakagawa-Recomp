@@ -2176,7 +2176,7 @@
     {
       "boundary": "Frame-dump visual tooling: PPM comparison and conversion, offline PNG comparison, and the picture gate's PNG and PPM ingress.",
       "id": "python-ppm-visual-tools",
-      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode tools/picture_gate.py:load_picture tools/picture_gate.py:accept",
+      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode tools/picture_gate.py:read_ppm_stream tools/picture_gate.py:load_picture tools/picture_gate.py:accept",
       "source_paths": [
         "tools/ppmdiff.py",
         "tools/ppm2png.py",
@@ -2189,30 +2189,31 @@
         "tools/test_picture_gate.py",
         "tools/test_ppsspp_ref.py"
       ],
-      "max_input": "The shared PNG decoder limits the file and filtered scanlines to 128 MiB each, with at most 8192 pixels per axis. It accepts non-interlaced 8-bit RGB with filter 0, including a zlib stream split across multiple IDAT chunks. Its file budget covers the signature and framing, with one extra read byte used to detect trailing data. The PPM paths read a whole file and require P6, maxval 255 and exactly w*h*3 payload bytes.",
+      "max_input": "The shared PNG decoder limits the file and filtered scanlines to 128 MiB each, with at most 8192 pixels per axis. It accepts non-interlaced 8-bit RGB with filter 0, including a zlib stream split across multiple IDAT chunks. Its file budget covers the signature and framing (checked before each chunk body is read), with zlib EOF validation and one extra read byte to detect trailing data after IEND. The PPM paths (tools/picture_gate.py:read_ppm_stream, also used by tools/ppm2png.py:main, and tools/ppmdiff.py:read_ppm) cap the header at 64 KiB (MAX_PPM_HEADER_BYTES), require P6 and maxval 255, cap each axis at 8192 pixels (MAX_PPM_AXIS), read only the declared w*h*3 pixel bytes in 64 KiB blocks, and probe one extra byte to refuse trailing data.",
       "tables_nesting": "No recursive structure; directory comparison is over the two frame directories.",
       "arithmetic": {
-        "safe": "PARTIAL",
+        "safe": "SAFE",
         "evidence": [
           "tools/ppmdiff.py:read_ppm",
           "tools/ppmdiff.py:run_diff",
           "tools/pngcmp.py:decode",
+          "tools/picture_gate.py:read_ppm_stream",
           "tools/picture_gate.py:load_picture"
         ]
       },
-      "allocation_time": "The PNG paths read framing and data in bounded chunks on one handle per decode. IDAT inflation is limited by both the block size and the declared remaining output before each call. The reader retains the decoded RGB and an incomplete scanline plus bounded working blocks. The two-input comparator can retain both RGB images. PNG repeat checks hash encoded bytes during the bounded decode. Acceptance writes validated RGB with a PPM header. PPM still has a whole-file read plus a per-frame bytes object, and acceptance preserves its original bytes.",
+      "allocation_time": "The PNG paths read framing and data in bounded chunks on one handle per decode. IDAT inflation is limited by both the block size and the declared remaining output before each call. The reader retains the decoded RGB and an incomplete scanline plus bounded working blocks. The two-input comparator can retain both RGB images. PNG repeat checks hash encoded bytes during the bounded decode. Acceptance writes validated RGB with a PPM header. The PPM paths stream the bounded header and read only the declared w*h*3 payload in 64 KiB chunks on one handle without whole-file reads; acceptance preserves the original PPM header and pixels.",
       "failure_atomicity": "read_ppm raises CoverageError on I/O, format or truncation errors. run_diff reports missing frames as failures. ppm2png exits 1 before writing any PNG for an invalid source PPM. The PNG comparator refuses incomplete or over-budget files before returning decoded pixels. load_picture maps the refusal to PictureError for the picture gate and PPSSPP reference routes.",
       "harness": "tools/test_ppmdiff_coverage.py, tools/test_pngcmp.py, tools/test_picture_gate.py, tools/test_ppsspp_ref.py",
-      "gap": "The PNG byte and geometry budgets have deterministic tests. The PPM paths still lack file byte and dimension budgets. No dedicated seeded mutation or sanitizer campaign covers this boundary.",
+      "gap": "The PNG and PPM byte and geometry budgets have deterministic tests. No dedicated seeded mutation or sanitizer campaign covers this boundary.",
       "malformed_input_coverage": [
         "missing, empty, non-P6, bad-dimension, non-255-maxval, and truncated frames through ppmdiff's coverage cases",
         "truncated, over-long, non-P6 and non-255-maxval frames refused by ppm2png in tools/test_pngcmp.py",
-        "PNG encoded and decoded bounds, incomplete zlib stream, mismatched scanline lengths, and unsupported PNG depth, mode and filter",
+        "PNG encoded and decoded bounds, incomplete zlib stream (including missing Adler-32 EOF), per-chunk file-budget refusal before reading the chunk body, post-IEND trailing data, mismatched scanline lengths, and unsupported PNG depth, mode and filter",
         "valid split IDAT stream accepted at reduced exact limits, single-open PNG and PPM acceptance with exact output digests, and retention of the verified frame for route comparison and acceptance",
-        "the shipped limits: 8192x4320 RGB decoded, 8193 pixels on either axis and one row past the 128 MiB filtered budget refused before any zlib object exists, a stream inflating past the declared image, and zlib data after the end of the stream"
+        "the shipped PNG limits: 8192x4320 RGB decoded, 8193 pixels on either axis and one row past the 128 MiB filtered budget refused before any zlib object exists, a 16 MiB expansion stream refused with observed bounded max_length calls, and zlib data after the end of the stream",
+        "the PPM limits in tools/picture_gate.py and tools/ppmdiff.py: 8192x1 and 1x8192 accepted, 8193x1 and 1x8193 refused before reading pixels, 8192x8192 declared on a short file refused with bounded chunk reads, oversized headers above 64 KiB refused, and trailing bytes stopped after one probe byte"
       ],
       "resource_gaps": [
-        "No file-size or dimension cap on the PPM paths.",
         "No seeded mutation or sanitizer campaign."
       ],
       "campaigns": {
@@ -2240,7 +2241,7 @@
         "coverage_guided_fuzzer": "NOT_CONFIGURED",
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
-      "status": "GAP"
+      "status": "PARTIAL"
     },
     {
       "boundary": "App icon .ico and embedded PNG/BMP reader",
