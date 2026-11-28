@@ -347,6 +347,12 @@ typedef struct GeGpuHooks {
                      const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp);
     int  (*wing_sprite)(uint32_t fb, int x0, int x1,
                         const GeVtx *p0, const GeVtx *p1, int persp);
+    /* 1 when vram_read(addr, bytes) would submit nothing and read nothing back, so neither
+     * would vram_read of any span inside it: a caller about to read many small fields of that
+     * span (ge.c's vertex decode) may then read the bytes as they are. It submits, reads back
+     * and invalidates nothing.
+     * NULL: the caller asks vram_read for every read. */
+    int  (*vram_read_quiet)(uint32_t addr, uint32_t bytes);
 } GeGpuHooks;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
@@ -875,6 +881,9 @@ void      ge_cpu_profile_get(GeCpuProfileStats *out);
  * use an address twice (a non-indexed list, or a non-indexed strip with its rolling pair),
  * none counts. */
 extern unsigned long g_ge_vertex_cache_hits, g_ge_vertex_cache_misses, g_ge_vertex_cache_bypasses;
+/* Vertex decodes, whole run, that read a vertex in VRAM from its host bytes after one check of
+ * its span (ge_vram_quiet_span), in place of one read preparation per field. */
+extern unsigned long g_ge_vertex_vram_spans;
 /* Re-read SR_GE_VERTEX_CACHE_DISABLE at the next draw (ge.c latches it); for selftests that
  * compare both settings in one process. */
 void      ge_vertex_cache_reload_env(void);

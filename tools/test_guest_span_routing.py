@@ -213,16 +213,19 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "movie_mutant_fold": ("sr_guest_span_readable",),
                 "sr_enhancement_widen_clip_x": ("sr_guest_span_writable_at",),
                 "cull_sweep": ("sr_guest_span_readable",),
-                "ge_read_span": ("sr_vram_cpu_aperture", "sr_guest_vram_read_prepare_bytes"),
+                "ge_read_span": ("ge_vram_view_span", "sr_guest_vram_read_prepare_bytes"),
+                "ge_vram_view_span": ("sr_vram_cpu_aperture", "0x00200000u"),
+                # A VRAM vertex span is read as it is only after one check of the whole span
+                # finds nothing any load inside it would collect.
+                "ge_vram_quiet_span": ("ge_vram_view_span", "ge_zbuf_range_overlaps",
+                                       "vram_read_quiet"),
                 "ge_zbuf_materialize_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_zbuf_prepare_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_ram_span": ("phys < SR_RAM_BASE", "bytes > 0x0c000000u - phys"),
-                # The vertex readers take the linear path only while vtx_linear_begin has
-                # proven the whole vertex span through ge_ram_span.
-                "vtx_r8": ("s_vtx_linear",),
-                "vtx_r16": ("s_vtx_linear",),
-                "vtx_r32": ("s_vtx_linear",),
-                "vtx_linear_begin": ("ge_ram_span(addr, (uint32_t)v->stride)",),
+                # The vertex readers load host bytes only from the span vtx_linear_begin
+                # proved whole through ge_ram_span or ge_vram_quiet_span.
+                "vtx_linear_begin": ("ge_ram_span(addr, (uint32_t)v->stride)",
+                                     "ge_vram_quiet_span(addr, (uint32_t)v->stride)"),
                 "ge_fb_host": ("phys < SR_VRAM_CPU_BASE", "phys > 0x04200000u - width"),
             },
             ROOT / "src" / "rt" / "ge_capture.c": {

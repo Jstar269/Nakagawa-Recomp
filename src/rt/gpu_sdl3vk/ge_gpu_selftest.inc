@@ -636,6 +636,175 @@ static int coherence_run_undrawn_rows(void) {
     return 1;
 }
 
+/* Vertices in VRAM (#3244). A title that keeps its vertex buffers in VRAM, beside targets the GPU
+ * has drawn or has queued, used to pay one read preparation for each field of each vertex. ge.c
+ * now checks a vertex's whole span once (vram_read_quiet) and reads the fields as they are when
+ * nothing there is the GPU's; any other vertex still prepares each field, so it collects exactly
+ * what its fields read and nothing its padding touches. The counting hook sees every vram_read
+ * ge.c makes while the list runs. */
+static unsigned long s_vq_reads;
+static int vq_count_vram_read(uint32_t addr, uint32_t bytes) {
+    s_vq_reads++;
+    return hook_vram_read(addr, bytes);
+}
+
+/* One GE list: `count` vertices of `vtype` at VRAM address `vaddr`, drawn as `prim` into the
+ * target at `base`, with no texture, test or depth write. */
+static void vq_run_list(uint32_t base, uint32_t stride, uint32_t fmt, uint32_t vtype, uint32_t vaddr,
+                        uint32_t prim, uint32_t count) {
+    static GeGpuHooks counting;
+    counting = k_hooks;
+    counting.vram_read = vq_count_vram_read;
+    const uint32_t list_addr = 0x00100000u;
+    uint32_t *dl = (uint32_t *)SR_HOST(list_addr);
+    int p = 0;
+    #define DL_EMIT(cmd, val) dl[p++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(val) & 0x00FFFFFFu)
+    DL_EMIT(0x10, (vaddr & 0xFF000000u) >> 8);             /* BASE: the vertices' high byte */
+    DL_EMIT(0x9C, base & 0x00FFFFFFu);
+    DL_EMIT(0x9D, stride | ((base & 0xFF000000u) >> 8));
+    DL_EMIT(0xD2, fmt);
+    DL_EMIT(0xD3, 0);
+    for (uint32_t cmd = 0x1Du; cmd <= 0x28u; cmd++) DL_EMIT(cmd, 0);   /* cull ... logic op: off */
+    DL_EMIT(0xE7, 1); DL_EMIT(0xE8, 0); DL_EMIT(0xE9, 0);  /* no depth write, no masks */
+    DL_EMIT(0x15, 0); DL_EMIT(0x16, ((FB_H - 1) << 10) | (FB_W - 1));
+    DL_EMIT(0xD4, 0); DL_EMIT(0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    DL_EMIT(0x12, vtype);
+    DL_EMIT(0x01, vaddr & 0x00FFFFFFu);
+    DL_EMIT(0x04, (prim << 16) | count);
+    DL_EMIT(0x0F, 0);
+    DL_EMIT(0x0C, 0);
+    #undef DL_EMIT
+    ge_set_gpu_hooks(&counting);
+    ge_run_list(list_addr, 0);
+    ge_set_gpu_hooks(&k_hooks);
+}
+
+/* Queue a clear sprite over [x0, x1) x [y0, y1) of the target at `base`. */
+static int vq_queue_box(uint32_t base, uint32_t stride, uint32_t fmt, float x0, float y0, float x1, float y1) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = base;
+    s_ge->fbw = stride;
+    s_ge->fbfmt = fmt;
+    s_ge->zbp = 0x04080000u;
+    s_ge->zbw = stride;
+    s_ge->scis_x2 = (int)FB_W - 1;
+    s_ge->scis_y2 = (int)FB_H - 1;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    const uint32_t rgba = fb_unpack(coherence_gbatch(fmt), fmt);
+    GeVtx p0 = { x0, y0, 1.0f, 1.0f, 0, 0, 1.0f,
+                 rgba & 0xff, (rgba >> 8) & 0xff, (rgba >> 16) & 0xff, rgba >> 24 };
+    GeVtx p1 = p0;
+    p1.x = x1;
+    p1.y = y1;
+    if (!hook_sprite(&p0, &p1, 0) || !s_nbatch) return 0;
+    sr_vram_mark_renderer_pending();
+    return 1;
+}
+
+static int coherence_run_vertex_vram_quiet(void) {
+    const char *name = "vertex-vram-quiet";
+    /* a: 8888 at stride 256, rows 10 to 19 and columns 10 to 19 queued; b: 5650 at stride 512 */
+    const uint32_t stride_a = 256u, row_a = stride_a * 4u, base_a = 0x04000000u | 0x00100000u;
+    const uint32_t stride_b = 512u, row_b = stride_b * 2u, base_b = 0x04000000u | 0x00160000u;
+    const uint32_t vt_float = (7u << 2) | (3u << 7) | (1u << 23);   /* 8888 colour, float position: 16 bytes */
+    const uint32_t vt_s16 = (7u << 2) | (2u << 7) | (1u << 23);     /* 8888 colour, s16 position: 10 + 2 padding */
+    const float sprite[2][4] = { { 0.0f, 300.0f, 300.0f, 0.0f }, { 0.0f, 310.0f, 310.0f, 0.0f } };
+    int ok = 1;
+
+    /* 1. Below the queued box: both vertices read as they are, with no vram_read at all. */
+    coherence_reset_targets();
+    memset(SR_HOST(base_a), 0, 272u * row_a);
+    memset(SR_HOST(base_b), 0, 272u * row_b);
+    sr_gpu_vram_dirty(base_a, 272u * row_a);
+    sr_gpu_vram_dirty(base_b, 272u * row_b);
+    const uint32_t below = base_a + 200u * row_a;
+    for (int k = 0; k < 2; k++) {
+        uint32_t c = 0xff00ff00u;
+        memcpy(SR_HOST(below + 16u * (uint32_t)k), &c, 4u);
+        memcpy(SR_HOST(below + 16u * (uint32_t)k + 4u), &sprite[k][1], 12u);
+    }
+    if (!vq_queue_box(base_a, stride_a, 3u, 10.0f, 10.0f, 20.0f, 20.0f)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: the queued box was not queued\n", name);
+        coherence_reset_targets();
+        return 0;
+    }
+    unsigned long spans0 = g_ge_vertex_vram_spans, readbacks0 = s_cnt_readback;
+    s_vq_reads = 0;
+    vq_run_list(base_a, stride_a, 3u, vt_float, below, 6u, 2u);
+    if (g_ge_vertex_vram_spans - spans0 != 2u || s_vq_reads != 0u || s_cnt_readback != readbacks0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: two VRAM vertices below the queued box: %lu quiet spans "
+                        "(want 2), %lu vram_read calls (want 0), %lu readbacks (want 0)\n", name,
+                g_ge_vertex_vram_spans - spans0, s_vq_reads, s_cnt_readback - readbacks0);
+        ok = 0;
+    }
+
+    /* 2. Inside the queued box: the first field's read submits the box and reads it back, so the
+     * vertex holds what the GPU drew there, as when each field asked for itself. */
+    const uint32_t inside = base_a + 15u * row_a + 12u * 4u;
+    if (ok) {
+        coherence_reset_targets();
+        memset(SR_HOST(base_a), 0, 272u * row_a);
+        sr_gpu_vram_dirty(base_a, 272u * row_a);
+        ok = vq_queue_box(base_a, stride_a, 3u, 10.0f, 10.0f, 20.0f, 20.0f);
+        spans0 = g_ge_vertex_vram_spans;
+        readbacks0 = s_cnt_readback;
+        const unsigned long submits0 = s_cnt_submit;
+        s_vq_reads = 0;
+        if (ok) vq_run_list(base_a, stride_a, 3u, vt_float, inside, 6u, 2u);
+        uint32_t first = 0u;
+        memcpy(&first, SR_HOST(inside), sizeof first);
+        if (!ok || s_vq_reads == 0u || s_cnt_submit == submits0 || s_cnt_readback == readbacks0 ||
+            g_ge_vertex_vram_spans - spans0 >= 2u || first != coherence_gbatch(3u)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: two VRAM vertices inside the queued box: queued=%d "
+                            "%lu vram_read calls (want some), %lu submits, %lu readbacks (want some), %lu quiet "
+                            "spans (want under 2), first word 0x%08x (want 0x%08x)\n", name, ok, s_vq_reads,
+                    s_cnt_submit - submits0, s_cnt_readback - readbacks0, g_ge_vertex_vram_spans - spans0,
+                    first, coherence_gbatch(3u));
+            ok = 0;
+        }
+    }
+
+    /* 3. Only the padding over drawn pixels: a vertex whose colour and position end where the first
+     * drawn row of b's drawn box starts has only its two padding bytes there. Its span is not quiet,
+     * and its fields, read one at a time, read nothing back. The box's first column must be odd so
+     * that the vertex, 10 bytes before it, starts on a word. */
+    if (ok) {
+        coherence_reset_targets();
+        memset(SR_HOST(base_b), 0, 272u * row_b);
+        sr_gpu_vram_dirty(base_b, 272u * row_b);
+        ok = vq_queue_box(base_b, stride_b, 1u, 12.0f, 10.0f, 20.0f, 20.0f) && submit_pending();
+        Target *b = target_find_by_fba(base_b & 0x00FFFFFFu);
+        ok = ok && b && (b->draw_x0 & 1) && b->draw_y0 > 0 && b->clean_gen != b->render_gen;
+        const uint32_t padded = ok ? base_b + (uint32_t)b->draw_y0 * row_b + (uint32_t)b->draw_x0 * 2u - 10u
+                                   : base_b;
+        const uint32_t c = 0xff0000ffu;
+        const int16_t pos[3] = { 100, 100, 0 };
+        memcpy(SR_HOST(padded), &c, 4u);
+        memcpy(SR_HOST(padded + 4u), pos, sizeof pos);
+        spans0 = g_ge_vertex_vram_spans;
+        readbacks0 = s_cnt_readback;
+        s_vq_reads = 0;
+        if (ok) vq_run_list(base_b, stride_b, 1u, vt_s16, padded, 0u, 1u);
+        if (!ok || g_ge_vertex_vram_spans != spans0 || s_vq_reads == 0u || s_cnt_readback != readbacks0 ||
+            b->clean_gen == b->render_gen) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a VRAM vertex whose padding alone lies on drawn pixels: "
+                            "drawn from x=%d y=%d, %lu quiet spans (want 0), %lu vram_read calls (want some), "
+                            "%lu readbacks (want 0)\n", name, b ? b->draw_x0 : -1, b ? b->draw_y0 : -1,
+                    g_ge_vertex_vram_spans - spans0, s_vq_reads, s_cnt_readback - readbacks0);
+            ok = 0;
+        }
+    }
+    coherence_reset_targets();
+    sr_gpu_vram_dirty(base_a, 272u * row_a);
+    sr_gpu_vram_dirty(base_b, 272u * row_b);
+    if (ok) printf("gpu coherence selftest: PASS %-22s VRAM vertices read as they are only where nothing is "
+                   "the GPU's\n", name);
+    else fprintf(stderr, "gpu coherence selftest: FAIL %s\n", name);
+    return ok;
+}
+
 /* A title may keep its palettes in the stride padding of its own render target: a 16-bit target
  * at stride 512 that the GPU draws 480 pixels wide leaves x = 480 to 511 of every row to the CPU.
  * A CLUT load, or a CPU read, of those columns reads plain guest VRAM, so it must neither submit
@@ -18551,6 +18720,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "sprite-scaled") == 0) return coherence_run_sprite_scaled();
         if (strcmp(only, "uv-edge-clamp") == 0) return coherence_run_uv_edge_clamp();
         if (strcmp(only, "undrawn-rows") == 0) return coherence_run_undrawn_rows();
+        if (strcmp(only, "vertex-vram-quiet") == 0) return coherence_run_vertex_vram_quiet();
         if (strcmp(only, "through-float-z") == 0) return coherence_run_through_float_z();
         if (strcmp(only, "clut-stride-padding") == 0) return coherence_run_clut_stride_padding();
         if (strcmp(only, "texture-ram-linear-tail") == 0) return coherence_run_texture_ram_linear_tail();
@@ -18674,6 +18844,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_through_float_z()) ok = 0;
     if (!coherence_run_blend_parity()) ok = 0;
     if (!coherence_run_undrawn_rows()) ok = 0;
+    if (!coherence_run_vertex_vram_quiet()) ok = 0;
     if (!coherence_run_clut_stride_padding()) ok = 0;
     if (!coherence_run_depth_alias_no_zwrite()) ok = 0;
     if (!coherence_run_scalar_vram_read(0x04080000u)) ok = 0;
