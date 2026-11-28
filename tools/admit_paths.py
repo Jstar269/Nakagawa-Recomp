@@ -138,8 +138,6 @@ TRUSTED_LEDGER = "docs/provenance/IMPLEMENTATION_PROVENANCE.json"
 ADMISSIONS = "docs/provenance/admissions"
 #: Nested and flat V1/V2 deltas from before #1673; the attestation still reads them, nothing writes them.
 POLICY_DELTAS = "docs/provenance/policy-deltas"
-#: Byte-bound V3 deltas from before V4; the attestation still reads them, ``--rekey`` replaces them.
-POLICY_DELTAS_V3 = provenance_ledger.POLICY_DELTA_V3_DIR
 POLICY_DELTAS_V4 = provenance_ledger.POLICY_DELTA_V4_DIR
 PRE_COMMIT_CONFIG = ".pre-commit-config.yaml"
 #: The pre-commit hooks that rewrite file bytes, each checked in pure Python on the committed

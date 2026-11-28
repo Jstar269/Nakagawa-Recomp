@@ -1542,8 +1542,8 @@ def _changed_files_from_git(event_name: str, event: Mapping[str, object]) -> lis
 
 #: The two CI tiers (docs/CI.md, "Quick and full checks"). ``light`` is what the
 #: documentation calls the quick checks: classification, hygiene, the export audit and the
-#: quick-check job, about 5 runner-minutes. ``full`` adds every substantive gate the
-#: changed paths route, about 144 for a change that routes them all.
+#: quick-check job. ``full`` adds every substantive gate the changed paths route. That
+#: section gives the measured runner-minutes of each tier.
 TIER_LIGHT = "light"
 TIER_FULL = "full"
 #: ``NK_CI_TIERS``, a repository variable: only this value lets a pull request that is not
