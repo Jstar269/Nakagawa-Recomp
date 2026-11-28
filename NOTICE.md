@@ -46,9 +46,9 @@ We aim to respond promptly and will remove material where appropriate.
   (`nk_psp_builtin_keys.*`) come from PPSSPP at
   `b4386554795949491a26e51b7d74082bb9b2470f` (GPL-2.0-or-later) and its bundled
   KIRK-ENGINE (GPL-3.0-or-later), and carry no key for the kernel, VSH,
-  updater-archive, Media Engine or system-menu tags; Nakagawa decrypts a game
-  the user owns, locally, and refuses firmware by tag, by form and, in a disc
-  image, by path. The
+  updater, Media Engine or system-menu tags on Nakagawa's refusal list;
+  Nakagawa decrypts a game the user owns, locally, and refuses firmware by tag,
+  by form and, in a disc image, by path. The
   PSN UMD image reader is adapted from the same PPSSPP revision:
   `nk_psp_amctrl.*` from `ext/libkirk/amctrl.c` (written by tpu, shipped with
   no notice of its own; conveyed as GPL-3.0-or-later), `nk_psp_lzrc.*` from

@@ -99,8 +99,8 @@ you are authorized to use.
 The player decrypts the encrypted executable and modules of a disc the user owns, locally, with built-in game tables
 (`src/core/nk_psp_*`, [#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). It never reads a key file, and
 it is built to refuse PSP system software: it refuses those files by tag, by form and, in a disc image, by path,
-before any key is read, and carries no key for the kernel, VSH, updater-archive, Media Engine or system-menu tags
-([Encrypted executables](docs/SETUP.md#encrypted-executables)). Every container is
+before any key is read, and carries no key for the kernel, VSH, updater, Media Engine or system-menu tags on its
+refusal list ([Encrypted executables](docs/SETUP.md#encrypted-executables)). Every container is
 size-bounded, integrity-checked (CMAC, SHA-1 or ECDSA) before its payload is used, and each output is validated as
 ELF32/MIPS before it is kept; one it cannot decrypt is refused by name. Every file is treated as untrusted input by the bounds-checked, fuzzed parsers listed in
 [`docs/PARSER_SAFETY_INVENTORY.json`](docs/PARSER_SAFETY_INVENTORY.json).

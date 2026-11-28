@@ -4,10 +4,10 @@ The decryption boundary that turns the encrypted executable and modules of a gam
 locally, from the user's own disc image (issue #295). It was added in PRs #548 and #550, removed as a temporary measure
 in PR #1187, and restored with built-in key tables after the maintainer's decision of 2026-10-27 to decrypt the way
 PPSSPP does. The boundary is built to refuse PSP system software (`AGENTS.md` section 5), before any decryption step
-runs: updater PSAR archives and the IPL's bare KIRK form by form, the tags `nk_psp_firmware_tags` lists (the Media
-Engine image, system-menu files and encrypted `flash0` modules) by tag, and the disc's own
-`PSP_GAME/SYSDIR/UPDATE` folder by path; it carries no key for the kernel, VSH, updater-archive, Media Engine or
-system-menu tags. A library module a game ships on its own disc is opened only when the boundary reads it itself from
+runs: updater PSAR archives and the IPL's bare KIRK form by form, the tags on its refusal list,
+`nk_psp_firmware_tags` (those of the Media Engine image, the system-menu index, updater files and the `flash0`
+module tags that list names), by tag, and the disc's own `PSP_GAME/SYSDIR/UPDATE` folder by path; it carries no
+key for the kernel, VSH, updater, Media Engine or system-menu tags on its refusal list. A library module a game ships on its own disc is opened only when the boundary reads it itself from
 `PSP_GAME/USRDIR` of the user's game disc image and its header declares a user module (issue #3235). Only for
 the two tags such a library carries (`0x457B05F0`, `0x457B06F0`) does the header count: the three older game-table
 tags `0x00000000`, `0x02000000` and `0x4467415D` decrypt from any source whatever the header declares

@@ -33,7 +33,7 @@ Windows program. It doesn't include any game.
   console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
   decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software: it
   refuses those files by tag, by form and, in a disc image, by path, and carries no key for the kernel, VSH,
-  updater-archive, Media Engine or system-menu tags ([how](docs/SETUP.md#encrypted-executables)).
+  updater, Media Engine or system-menu tags on its refusal list ([how](docs/SETUP.md#encrypted-executables)).
 - **You bring your own copy.** You add a disc image of a game you own. Nakagawa decrypts and recompiles it on your
   own computer, and nothing uploads your game, its decrypted files, the program built from it or your saves, or
   shares anything built from it.
