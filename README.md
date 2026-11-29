@@ -22,6 +22,13 @@ Experimental pre-release: one game is playable so far. [See what works](docs/COM
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2F6FD0.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/platform-Windows%2011%20x64-2F6FD0.svg)](docs/SETUP.md)
 
+[<img src="https://img.youtube.com/vi/mddOVOH1U6g/maxresdefault.jpg" width="720" alt="Watch the Nakagawa Recomp showcase on YouTube: PSP games rebuilt to run on PC, sharper and at up to 60 FPS">](https://youtu.be/mddOVOH1U6g)
+
+**[Watch the showcase video](https://youtu.be/mddOVOH1U6g)** (2:53, YouTube): the launcher, Enhanced and Ace modes, and
+games still in development.
+
+<sub>The games shown belong to their publishers. This repository contains no game data: you need your own copy of a game, and nothing here downloads one.</sub>
+
 </div>
 
 ## What Nakagawa is, and what it isn't
@@ -68,13 +75,9 @@ generates. Set up on [Windows](docs/SETUP.md) or [Linux](docs/LINUX_DEVELOPMENT.
 [Contributing without a game disc](CONTRIBUTING.md#contributing-without-a-game-disc) or pick an issue labelled
 [`no-disc-needed`](https://github.com/Jstar269/Nakagawa-Recomp/labels/no-disc-needed).
 
-[![A rally in Hot Shots Tennis: Get a Grip, running natively in Nakagawa Recomp; play the clip](docs/media/hst-rally-poster.png)](https://jstar269.github.io/Nakagawa-Recomp/media/hst-rally.mp4)
-
-[Watch a 28-second rally with sound](https://jstar269.github.io/Nakagawa-Recomp/media/hst-rally.mp4) (MP4, 4.5 MB),
-recorded with v0.0.1. The [v0.0.2 release page](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.2) has
-screenshots of Enhanced mode.
-
-<div align="center"><sub>Hot Shots Tennis: Get a Grip belongs to its publisher. This repository contains no game data: you need your own copy of the game, and nothing here downloads one.</sub></div>
+There is also a [28-second rally with sound](https://jstar269.github.io/Nakagawa-Recomp/media/hst-rally.mp4) (MP4,
+4.5 MB), recorded with v0.0.1, and the [v0.0.2 release page](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.2)
+has screenshots of Enhanced mode.
 
 ## What works today
 
