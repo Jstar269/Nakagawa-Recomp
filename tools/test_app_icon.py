@@ -100,11 +100,12 @@ def _make_icon_png(width: int, height: int, idat_chunks: list[bytes], *,
                    depth: int = 8, colour: int = 6, comp: int = 0,
                    filt: int = 0, interlace: int = 0, extra_after_iend: bytes = b"") -> bytes:
     ihdr = struct.pack(">IIBBBBB", width, height, depth, colour, comp, filt, interlace)
-    return (make_app_icon.PNG_SIGNATURE
-            + _png_chunk(b"IHDR", ihdr)
-            + b"".join(_png_chunk(b"IDAT", chunk) for chunk in idat_chunks)
-            + _png_chunk(b"IEND", b"")
-            + extra_after_iend)
+    png: bytes = (make_app_icon.PNG_SIGNATURE
+                  + _png_chunk(b"IHDR", ihdr)
+                  + b"".join(_png_chunk(b"IDAT", chunk) for chunk in idat_chunks)
+                  + _png_chunk(b"IEND", b"")
+                  + extra_after_iend)
+    return png
 
 
 class IconReaderBoundsTests(unittest.TestCase):
@@ -149,7 +150,7 @@ class IconReaderBoundsTests(unittest.TestCase):
                     return getattr(real, attr)
 
                 def decompress(self, payload: bytes, max_length: int = 0) -> bytes:
-                    raw = real.decompress(payload, max_length)
+                    raw: bytes = real.decompress(payload, max_length)
                     inflate_calls.append((max_length, len(raw)))
                     return raw
 
