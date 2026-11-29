@@ -218,23 +218,6 @@ def build_homebrew_eboot(out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> 
     return eboot
 
 
-def launch_snapshot_frames(snapshots: list[Path], label: str) -> set[int]:
-    """The complete guest frames among a launch's SR_FBSNAP snapshots, every picture checked.
-
-    The runtime snapshots each present, and a VBLANK that comes while the guest draws a frame
-    in place presents it part drawn (#2997), so a snapshot is either one complete frame or the
-    guest's draw of frame k part of the way over frame k - 1; both are checked pixel for pixel
-    (``_require_present_pixels_or_partial_draw``), and anything else fails.
-    """
-    frames: set[int] = set()
-    for snapshot in snapshots:
-        frame, complete = display_smoke_generator._require_present_pixels_or_partial_draw(
-            snapshot, FRAMES, f"{label} {snapshot.name}")
-        if complete:
-            frames.add(frame)
-    return frames
-
-
 def synthetic_manifest() -> dict:
     """The hand-written title manifest this route binds the imported disc to.
 
@@ -873,58 +856,6 @@ def build_failure_report(
     if kept_scratch is not None:
         parts.append(f"--- scratch directory kept for inspection: {kept_scratch} ---")
     return "\n".join(parts)
-
-
-class TestLaunchSnapshotOracle(unittest.TestCase):
-    """What the sealed-disc launch accepts as a presented picture (#3159).
-
-    Failing before: the launch required every snapshot to be one complete guest frame, so a
-    VBLANK that came while the guest drew (#2997 presents the framebuffer as it is) failed the
-    route at a different pixel each time, on a busy machine more often: on 2026-11-28,
-    "snap_1.ppm presented pixel (423,173) R mismatch in frame 3: got=0xbc expected=0xbd",
-    frame 3 drawn down to that pixel over frame 2.
-    """
-
-    WIDTH = display_smoke_generator.DISPLAY_WIDTH
-
-    def picture(self, frame: int, *, over: int | None = None, cut: tuple[int, int] = (0, 0)) -> bytes:
-        """Frame *frame*, or, with *over*, frame *frame* drawn up to pixel *cut* over frame *over*."""
-        drawn = display_smoke_generator._expected_present_pixels(frame)
-        if over is None:
-            return drawn
-        offset = (cut[1] * self.WIDTH + cut[0]) * 3
-        return drawn[:offset] + display_smoke_generator._expected_present_pixels(over)[offset:]
-
-    def snapshot(self, name: str, pixels: bytes) -> Path:
-        directory = Path(tempfile.mkdtemp(prefix="nk-snapshot-oracle-"))
-        self.addCleanup(shutil.rmtree, directory, True)
-        path = directory / name
-        header = (f"P6\n{self.WIDTH} {display_smoke_generator.DISPLAY_HEIGHT}\n255\n").encode("ascii")
-        path.write_bytes(header + pixels)
-        return path
-
-    def test_a_frame_drawn_part_way_over_the_one_before_is_checked_and_not_counted(self) -> None:
-        torn = self.snapshot("snap_1.ppm", self.picture(3, over=2, cut=(423, 173)))
-        with self.assertRaisesRegex(RuntimeError, r"pixel \(423,173\) R mismatch in frame 3: got=0xbc"):
-            display_smoke_generator._require_exact_present_pixels(torn, FRAMES, "launch snap_1.ppm")
-        complete = [self.snapshot(f"snap_{frame}.ppm", self.picture(frame)) for frame in (2, 3, 7)]
-        self.assertEqual(launch_snapshot_frames([*complete, torn], "launch"), {2, 3, 7})
-
-    def test_a_picture_that_is_not_the_guests_draw_still_fails(self) -> None:
-        cases = {
-            "drawn over a frame that is not the one before":
-                (self.picture(3, over=1, cut=(10, 20)), r"pixel \(10,20\) R mismatch in frame 3 drawn over frame 2"),
-            "a frame 0 drawn over nothing":
-                (self.picture(0, over=7, cut=(5, 5)), r"pixel \(5,5\) R mismatch in frame 0: got="),
-            "outside the guest's run":
-                (self.picture(9), r"encodes frame 9, outside the 8-frame guest run"),
-        }
-        flipped = bytearray(self.picture(4, over=3, cut=(100, 100)))
-        flipped[(200 * self.WIDTH + 3) * 3 + 1] ^= 0x01
-        cases["one wrong pixel after the cut"] = (bytes(flipped), r"pixel \(3,200\) G mismatch in frame 4 drawn over frame 3")
-        for name, (pixels, message) in cases.items():
-            with self.subTest(name), self.assertRaisesRegex(RuntimeError, message):
-                launch_snapshot_frames([self.snapshot("snap_0.ppm", pixels)], "launch")
 
 
 class TestPlayerPackageRoute(unittest.TestCase):
@@ -1599,12 +1530,19 @@ class TestPlayerPackageRoute(unittest.TestCase):
         No game data and no key outside the built-in table: the guest is generated from
         the committed tests/fixtures/display_smoke recipe, and the seal reads the table at run
         time.
+
+        The guest is the recipe's double-buffered layout: it draws each frame into the buffer
+        it does not show, so every present shows one whole frame. The single-buffered layout
+        draws over the frame on screen, and a VBLANK that comes while it draws presents that
+        picture part drawn (#2997), which counts as a present: on a busy host this route then
+        failed at a different pixel each run, or stopped at FRAMES presents before the
+        guest's last frame (#3159).
         """
         self.skip_if_toolchain_unavailable()
         before = tracked_status()
 
         elf_bytes = fixed_address_exec_elf(
-            align_executable((self.fixture_dir / "guest.prx").read_bytes()),
+            align_executable(display_smoke_generator.build_prx(FRAMES, double_buffer=True)),
             LOW_FIXED_ADDRESS_BASE,
         )
         sealed = seal_with_builtin_table(elf_bytes)
@@ -1758,15 +1696,18 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(launched.returncode, 0, output[-4000:])
         self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout)
         self.assertIn("HEADLESS_ACCEPTANCE status=PASS", launched.stdout)
-        # The guest's own result: every presented picture is, pixel for pixel, the
-        # stripe pattern its MIPS computes, recomputed here by the fixture's oracle, and
-        # the complete frames advance up to the guest's last one.
+        # The guest's own result: every presented frame is exactly one frame of the
+        # stripe pattern its MIPS computes, recomputed here by the fixture's oracle,
+        # and the frames advance up to the guest's last one.
         snapshots = sorted(package_dir.glob(legacy_snapshots))
         self.assertTrue(snapshots, "the launch presented no frame the runtime could snapshot")
-        try:
-            frames_seen = launch_snapshot_frames(snapshots, "sealed-disc launch")
-        except RuntimeError as exc:
-            self.fail(str(exc))
+        frames_seen = set()
+        for snapshot in snapshots:
+            try:
+                frames_seen.add(display_smoke_generator._require_exact_present_pixels(
+                    snapshot, FRAMES, f"sealed-disc launch {snapshot.name}"))
+            except RuntimeError as exc:
+                self.fail(str(exc))
         self.assertGreater(len(frames_seen), 1, f"the guest's frames never advanced: {frames_seen}")
         self.assertIn(FRAMES - 1, frames_seen, f"the guest's last frame was not presented: {frames_seen}")
         # With --user-data-root, the player's cache folder is that root's cache

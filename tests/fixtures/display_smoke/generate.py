@@ -283,42 +283,6 @@ def _require_exact_present_pixels(path: Path, frames: int, label: str) -> int:
     return frame
 
 
-def _require_present_pixels_or_partial_draw(path: Path, frames: int, label: str) -> tuple[int, bool]:
-    """Require a submitted picture to be one complete guest frame, or the guest's draw of one
-    frame part of the way over the frame before it; return the frame and whether it is complete.
-
-    The guest draws every frame in place, in raster order, into the framebuffer it shows. A
-    VBLANK that arrives while it draws presents that framebuffer as it is (#2997): guest frame
-    k up to the draw cursor and frame k - 1 after it, the partial picture
-    ``_require_partial_stripe`` checks at a fixed VBLANK. When that happens depends on how fast
-    the host runs the guest, so a route that snapshots every present may see one. Every pixel
-    is still checked exactly: those before the cut against frame k, the rest against frame
-    k - 1. Frame 0 has no frame before it on screen, so it can only be complete.
-    """
-    actual = _present_pixels(path, label)
-    frame = actual[0]
-    if frames <= 256 and frame >= frames:
-        raise RuntimeError(
-            f"{label} first-frame PPM encodes frame {frame}, outside the {frames}-frame guest run"
-        )
-    expected = _expected_present_pixels(frame)
-    if actual == expected:
-        return frame, True
-    cut = next(i for i in range(0, len(expected), 3) if actual[i:i + 3] != expected[i:i + 3])
-    previous = _expected_present_pixels(frame - 1) if frame > 0 else None
-    for byte_index in range(cut, len(actual)):
-        if previous is None or actual[byte_index] != previous[byte_index]:
-            pixel_index = byte_index // 3
-            want = expected[byte_index] if previous is None else previous[byte_index]
-            raise RuntimeError(
-                f"{label} presented pixel ({pixel_index % DISPLAY_WIDTH},{pixel_index // DISPLAY_WIDTH}) "
-                f"{'RGB'[byte_index % 3]} mismatch in frame {frame}"
-                + ("" if previous is None else f" drawn over frame {frame - 1}")
-                + f": got=0x{actual[byte_index]:02x} expected=0x{want:02x}"
-            )
-    return frame, False
-
-
 def _entry_words(frames: int, double_buffer: bool = False) -> list[int]:
     """The guest submits a GE list, then fills and presents each frame."""
     if not 1 <= frames <= 0x7FFF:
