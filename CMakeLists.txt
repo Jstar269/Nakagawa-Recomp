@@ -240,6 +240,10 @@ target_link_libraries(test_disc_expand PRIVATE nakagawa_core nk_libchdr)
 if(NOT MSVC AND NOT APPLE)
     target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_MALLOC)
     target_link_options(test_disc_expand PRIVATE "-Wl,--wrap=malloc")
+    # A failed import deletes its lock file before it lets the lock go: the release is wrapped
+    # to look at the file at that moment.
+    target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_LOCK_RELEASE)
+    target_link_options(test_disc_expand PRIVATE "-Wl,--wrap=nk_platform_file_lock_release")
     target_compile_definitions(test_shared_helpers PRIVATE NK_TEST_WRAP_MALLOC)
     target_link_options(test_shared_helpers PRIVATE "-Wl,--wrap=malloc")
 endif()

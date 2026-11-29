@@ -77,6 +77,7 @@ The **Where** column of each table names the places a code can appear:
 | `DISC_IMAGE_TRUNCATED` | disc, player | The disc image ends before its data does. |
 | `DISC_IMAGE_VERSION_UNSUPPORTED` | disc, player | The compressed disc image uses a format version Nakagawa does not read. |
 | `DISC_IMAGE_WRITE_FAILED` | disc, player | The expanded disc image could not be written. |
+| `DISC_IMAGE_WRONG_DISC` | disc, player | `--prepare --expect-disc` was given a compressed disc image of another game; its expansion and anything else the import made were removed. |
 | `DISC_NOT_PSP` | disc, player | The disc image is not a PSP game: it has no `PSP_GAME` folder. |
 | `EXECUTABLE_UNSUPPORTED` | report | The disc's executable is missing, encrypted with no decrypted copy, or breaks a PSP layout rule. |
 | `INVALID_ISO` | report | The input is not a readable PSP disc image, or its title information is invalid. |

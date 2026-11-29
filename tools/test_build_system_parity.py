@@ -181,6 +181,15 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_MALLOC)", guarded.group(1))
         outside = self.cmake_text.replace(guarded.group(0), "")
         self.assertNotIn("--wrap=malloc", outside)
+        # The lock-release wrap (a failed import deletes its lock file while it holds it) rides
+        # on the same choice in both builds.
+        self.assertIn("-DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release", choice.group(2))
+        self.assertNotIn("nk_platform_file_lock_release", choice.group(1))
+        self.assertIn('target_link_options(test_disc_expand PRIVATE "-Wl,--wrap=nk_platform_file_lock_release")',
+                      guarded.group(1))
+        self.assertIn("target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_LOCK_RELEASE)",
+                      guarded.group(1))
+        self.assertNotIn("--wrap=nk_platform_file_lock_release", outside)
 
     def test_nk_zip_fread_wrap_is_conditional_in_both(self) -> None:
         """test_nk_zip counts the reads of its nested-header archive by wrapping fread, which

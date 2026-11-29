@@ -1192,10 +1192,13 @@ A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does 
 Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
 does not know is off, and a default other than `enhanced` is Authentic; a title's unknown mode follows the library,
 and an unknown part value is off. A file with no `"enhanced"` block starts from the fresh defaults: Authentic, with
-16x filtering, crisp text and the game badge set for when the player turns Enhanced on.
+16x filtering, crisp text and the game badge set for when the player turns Enhanced on. Its `"title_play"` map is
+still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
+default Enhanced parts.
 
 Development builds after v0.0.1 saved `"ace"`, `"ace_titles"` and `"enhancement_60hz_discs"`. The player reads them only
-when `"enhanced"` is absent, maps them as below, and writes the new keys from then on:
+when `"enhanced"` is absent, maps them as below (a title that `"title_play"` also names takes its `"title_play"`
+choice), and writes the new keys from then on:
 
 - `"ace"`: `"enabled": true` is an Enhanced library default, `false` Authentic; its feature values become the library's
   parts (a value those builds did not know keeps the fresh default, as they did).
