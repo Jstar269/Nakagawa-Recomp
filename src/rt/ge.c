@@ -8112,6 +8112,7 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     texdump_maybe();
     ge_note_mip_draw();
 
+    if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);   /* the picture a present of fbp shows */
     DrawPrimCtx c = { type, count, idxfmt, vf, vbase, ibase, prim_index, watch_now };
     /* ---- THROUGH-MODE (2D, screen coords) ---- */
 #ifdef SR_GE_FRONTEND_PROFILE
@@ -8553,6 +8554,7 @@ static void ge_block_transfer(uint32_t startdata) {
                 w, h, bpp);
         return;
     }
+    if (sr_perf_enabled) sr_perf_note_render(dst.first, (h - 1u) * dst.row_pitch + dst.row_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
     if (s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");

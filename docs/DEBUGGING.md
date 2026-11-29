@@ -59,7 +59,10 @@ entirely. The benchmark command measures the remaining runtime branch cost rathe
 zero-cost binary.
 
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
-included. `new_frames` counts new game frames as the overlay does, and over `new_frame_intervals`
+included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other than the
+previous present's, or of one the GE drew to, blitted into or the CPU wrote since the last present of
+it (a title that redraws one address and presents it again, #3289; only VRAM buffers are tracked, the
+log-reading `tools/perf_attribution.py` still counts address changes alone), and over `new_frame_intervals`
 intervals between them, `new_frame_vblanks` VBlanks. Game frames per second are `new_frames`
 divided by the interval's `wall_ms`, and VBlanks per frame are
 `new_frame_vblanks / new_frame_intervals`. The columns after them (#1296):
