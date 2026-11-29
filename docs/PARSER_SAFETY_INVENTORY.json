@@ -2981,7 +2981,7 @@
       "test_paths": [
         "tools/test_vblank_ledger.py"
       ],
-      "max_input": "No byte cap on the run stderr log; tools/vblank_ledger.py:_iter_log_lines streams physical lines in bounded reads of at most tools/vblank_ledger.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS), discarding overlong tails in bounded pieces and retaining only the last vblank_owed and vblank_late rows in O(1) memory.",
+      "max_input": "No byte cap on the run stderr log; tools/vblank_ledger.py:_iter_log_lines streams physical lines in bounded reads of at most tools/vblank_ledger.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS), discarding overlong noise tails in bounded pieces, visibly refusing truncated PERF_ATTRIB vblank_owed/vblank_late rows as FAIL rather than parsing truncated digits, and retaining only the last valid rows in O(1) memory.",
       "tables_nesting": "Flat line-by-line regex matching for PERF_ATTRIB vblank_owed and vblank_late rows plus CSV rows; no nesting.",
       "arithmetic": {
         "safe": "SAFE",

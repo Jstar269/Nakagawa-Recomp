@@ -213,8 +213,12 @@ def check_rate(report: Report, cadence: Cadence | None, max_ratio: float, min_ra
     report.add("rate", ok, detail)
 
 
-def _iter_log_lines(path: Path) -> Iterator[str]:
-    """Stream physical lines from *path*, reading at most ``MAX_LINE_CHARS + 1`` chars per call."""
+def _iter_log_lines(path: Path) -> Iterator[tuple[str, bool]]:
+    """Stream physical lines from *path*, reading at most ``MAX_LINE_CHARS + 1`` chars per call.
+
+    Yields ``(head, truncated)`` where ``truncated`` is True when a physical line exceeded
+    ``MAX_LINE_CHARS`` characters before its newline or EOF.
+    """
     limit = MAX_LINE_CHARS + 1
     with path.open("r", encoding="utf-8", errors="ignore") as handle:
         while True:
@@ -225,16 +229,28 @@ def _iter_log_lines(path: Path) -> Iterator[str]:
                 head = chunk
                 while chunk and not chunk.endswith("\n"):
                     chunk = handle.readline(limit)
-                yield head.rstrip("\r\n")
+                yield head.rstrip("\r\n"), True
             else:
-                yield chunk.rstrip("\r\n")
+                yield chunk.rstrip("\r\n"), False
 
 
-def _scan_stderr_ledgers(path: Path) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
-    """Stream *path* once and retain only the final vblank_owed and vblank_late rows."""
+def _scan_stderr_ledgers(
+    path: Path,
+) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None, str | None, str | None]:
+    """Stream *path* once and retain the final vblank_owed/vblank_late rows or truncation errors."""
     last_owed: tuple[str, ...] | None = None
     last_late: tuple[str, ...] | None = None
-    for line in _iter_log_lines(path):
+    owed_error: str | None = None
+    late_error: str | None = None
+    for line, truncated in _iter_log_lines(path):
+        if truncated:
+            if line.startswith("PERF_ATTRIB vblank_owed "):
+                owed_error = f"refused truncated PERF_ATTRIB vblank_owed row (> {MAX_LINE_CHARS} chars)"
+                last_owed = None
+            elif line.startswith("PERF_ATTRIB vblank_late "):
+                late_error = f"refused truncated PERF_ATTRIB vblank_late row (> {MAX_LINE_CHARS} chars)"
+                last_late = None
+            continue
         owed_match = OWED_ROW.match(line)
         if owed_match:
             last_owed = owed_match.groups()
@@ -242,10 +258,17 @@ def _scan_stderr_ledgers(path: Path) -> tuple[tuple[str, ...] | None, tuple[str,
         late_match = LATE_ROW.match(line)
         if late_match:
             last_late = late_match.groups()
-    return last_owed, last_late
+    return last_owed, last_late, owed_error, late_error
 
 
-def _report_identity(report: Report, last_owed: tuple[str, ...] | None) -> None:
+def _report_identity(
+    report: Report,
+    last_owed: tuple[str, ...] | None,
+    owed_error: str | None = None,
+) -> None:
+    if owed_error is not None:
+        report.add("identity", False, owed_error)
+        return
     if last_owed is None:
         report.add(
             "identity", None, "no PERF_ATTRIB vblank_owed ledger in the stderr log (run with SR_PERF=1)"
@@ -266,8 +289,18 @@ def _report_identity(report: Report, last_owed: tuple[str, ...] | None) -> None:
 
 
 def _report_masked(
-    report: Report, last_owed: tuple[str, ...] | None, last_late: tuple[str, ...] | None
+    report: Report,
+    last_owed: tuple[str, ...] | None,
+    last_late: tuple[str, ...] | None,
+    owed_error: str | None = None,
+    late_error: str | None = None,
 ) -> None:
+    if late_error is not None:
+        report.add("masked", False, late_error)
+        return
+    if owed_error is not None:
+        report.add("masked", False, owed_error)
+        return
     if last_owed is None or last_late is None:
         report.add("masked", None, "no vblank ledger in the stderr log (run with SR_PERF=1)")
         return
@@ -318,9 +351,9 @@ def audit(args: argparse.Namespace) -> Report:
         check_identity(report, None)
         check_masked(report, None)
     else:
-        last_owed, last_late = _scan_stderr_ledgers(args.stderr)
-        _report_identity(report, last_owed)
-        _report_masked(report, last_owed, last_late)
+        last_owed, last_late, owed_error, late_error = _scan_stderr_ledgers(args.stderr)
+        _report_identity(report, last_owed, owed_error)
+        _report_masked(report, last_owed, last_late, owed_error, late_error)
     return report
 
 
