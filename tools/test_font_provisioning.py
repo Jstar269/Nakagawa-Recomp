@@ -497,6 +497,49 @@ class FontProvisioningTests(unittest.TestCase):
         }), encoding="utf-8")
         self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
 
+    def test_manifest_accepts_native_byte_limit_and_recovers_after_replacement(self) -> None:
+        user_data = self.temp_path / "ud_manifest_limit"
+        manifest = get_font_cache_dir(user_data) / "manifest.json"
+        self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "MISSING")
+        folder = self._folder("manifest_limit", {"ltn0.pgf": latin_pgf()})
+        import_fonts(folder, user_data_root=user_data)
+        original = manifest.read_bytes()
+        at_limit = original.ljust(1024 * 1024, b" ")
+        manifest.write_bytes(at_limit)
+        self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+
+        manifest.write_bytes(at_limit + b" ")
+        status, message = inspect_font_cache(user_data_root=user_data)
+        self.assertEqual(status, "INVALID")
+        self.assertIn("larger than 1 MiB", message)
+        self.assertIn("run fonts import <folder>", message)
+        self.assertIsNone(resolve_font_directory(user_data_root=user_data))
+
+        replacement = manifest.with_suffix(".replacement")
+        replacement.write_bytes(original)
+        replacement.replace(manifest)
+        self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+
+    def test_manifest_reads_only_the_byte_budget_and_skips_json_over_limit(self) -> None:
+        cache = self.temp_path / "cache_manifest_limit"
+        cache.mkdir()
+        manifest = cache / "manifest.json"
+        payload = b'{"schema_version":2,"files":{}}'
+        manifest.write_bytes(payload)
+        limit = len(payload)
+        # Simulate a stream longer than the initial on-disk size seen by the cache.
+        opened = mock.mock_open(read_data=payload + b" ")
+        with (
+            mock.patch.object(fonts_module, "MANIFEST_MAX_BYTES", limit, create=True),
+            mock.patch.object(Path, "open", opened),
+            mock.patch.object(fonts_module.json, "loads") as parse,
+        ):
+            status, _message = inspect_font_cache(cache_dir=cache)
+        self.assertEqual(status, "INVALID")
+        opened.assert_called_once_with("rb")
+        opened.return_value.read.assert_called_once_with(limit + 1)
+        parse.assert_not_called()
+
     def test_duplicate_manifest_key_is_malformed_like_the_c_reader(self) -> None:
         # The C reader (nk_json.c parse_object) refuses a repeated key at any depth, so the manifest
         # is malformed and the cache is not used. json.loads would keep the last value instead.

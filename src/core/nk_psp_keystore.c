@@ -35,6 +35,7 @@
 #include "nk_psp_crypto.h"
 #include "nk_psp_keystore.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 
 void nk_secure_zero(void *p, size_t len)
 {
@@ -100,14 +101,6 @@ struct NkKeystore {
     size_t tag_count;
 };
 
-static int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static int decode_hex(const char *text, uint8_t *out, size_t out_len,
                       char *err, size_t err_len)
 {
@@ -119,8 +112,8 @@ static int decode_hex(const char *text, uint8_t *out, size_t out_len,
         return -1;
     }
     for (size_t i = 0; i < out_len; i++) {
-        int hi = hex_nibble(text[i * 2]);
-        int lo = hex_nibble(text[i * 2 + 1]);
+        int hi = nk_hex_nibble(text[i * 2]);
+        int lo = nk_hex_nibble(text[i * 2 + 1]);
         if (hi < 0 || lo < 0) {
             snprintf(err, err_len, "value must be hexadecimal");
             return -1;
@@ -180,7 +173,7 @@ static int parse_tag_name(const char *name, uint32_t *tag)
     if (strlen(p) != 8) return -1;
     uint32_t tag_value = 0;
     for (; *p; p++) {
-        int nib = hex_nibble(*p);
+        int nib = nk_hex_nibble(*p);
         if (nib < 0) return -1;
         tag_value = (tag_value << 4) | (uint32_t)nib;
     }

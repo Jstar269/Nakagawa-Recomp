@@ -71,12 +71,12 @@ endef
 
 .PHONY: adhoc-servers-selftest
 adhoc-servers-selftest: native-core-objects-player
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ADHOC_SERVERS_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_adhoc_servers$(EXE_EXT)
 
 player-state-test-bin:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call PLAYER_STATE_TEST_BIN_CMD)
 
 # osk-overlay-paint-selftest - the in-window on-screen keyboard drawn over a synthetic frame
@@ -93,7 +93,7 @@ osk-overlay-paint-selftest:
 .PHONY: ui-font-selftest
 ifeq ($(SDL3_TTF_AVAILABLE),yes)
 ui-font-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c11 -Wall -Wextra -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(SDL3_TTF_CFLAGS) tests/native/test_ui_font_assets.c \
 		-o $(BUILD_ROOT)/test_ui_font_assets$(EXE_EXT) $(SDL3_TTF_LIBS)
 	$(BUILD_ROOT_RUN)/test_ui_font_assets$(EXE_EXT) \
@@ -108,7 +108,7 @@ endif
 # player itself builds rather than in the SDL-free native-core-tests set. The
 # optional UI font selftest reports a named skip when SDL3_ttf is unavailable.
 player-ui-tests: osk-overlay-paint-selftest ui-font-selftest nk-ui-player-screens-selftest nk-ui-overlay-screens-selftest nk-ui-overlay-host-selftest launcher-secret-selftest $(PLAYER_ATRAC_OBJS)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra $(PLAYER_INCLUDES) $(LDFLAGS) tests/native/test_ui_clip.c -lSDL3 \
 		-o $(BUILD_ROOT)/test_ui_clip$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_ui_clip$(EXE_EXT)
@@ -135,7 +135,7 @@ else
 nk-ui-player-screens-capture: export SDL_VIDEODRIVER := dummy
 nk-ui-player-screens-capture: export SDL_RENDER_DRIVER := software
 nk-ui-player-screens-capture:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
@@ -151,16 +151,16 @@ nk-ui-player-screens-capture:
 endif
 
 input-settings-test-bin: native-core-objects-player
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call INPUT_SETTINGS_TEST_BIN_CMD)
 
 package-builder-test-bin: native-core-objects-player
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call PACKAGE_BUILDER_TEST_BIN_CMD)
 
 .PHONY: clay-layout-selftest
 clay-layout-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_DIR))
 	$(CC) -std=c99 -Wall -Wextra -Ithird_party/clay -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		-o $(BUILD_DIR)/clay_layout_selftest$(EXE_EXT) tests/native/test_clay_layout.c
 	$(BUILD_DIR)/clay_layout_selftest$(EXE_EXT)
@@ -178,7 +178,7 @@ endef
 
 .PHONY: ed25519-verify-selftest
 ed25519-verify-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ED25519_VERIFY_SELFTEST_CMD)
 
 # The ad hoc relay's wire format (src/core/nk_adhoc_relay.c, #1139): every lobby and relay packet
@@ -213,17 +213,17 @@ endef
 
 .PHONY: adhoc-net-selftest
 adhoc-net-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ADHOC_NET_SELFTEST_CMD)
 
 .PHONY: relay-codec-selftest
 relay-codec-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call RELAY_CODEC_SELFTEST_CMD)
 
 .PHONY: relay-client-selftest
 relay-client-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call RELAY_CLIENT_SELFTEST_CMD)
 # The console nickname rule (#2197, src/core/nk_nickname.h) that the player's Nickname setting
 # and the runtime's SR_NICKNAME share: the default, the 32-byte cap and the refused values.
@@ -235,7 +235,7 @@ endef
 
 .PHONY: nk-nickname-selftest
 nk-nickname-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call NK_NICKNAME_SELFTEST_CMD)
 
 # Cheat files (#2639, src/core/nk_cheats.h): the CWCheat reader, the checks that refuse a cheat
@@ -249,7 +249,7 @@ endef
 
 .PHONY: nk-cheats-selftest
 nk-cheats-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call NK_CHEATS_SELFTEST_CMD)
 
 # The RetroAchievements bridge (src/core/nk_achievements.c, #1316) on the vendored rcheevos
@@ -278,12 +278,12 @@ endef
 
 .PHONY: achievements-selftest
 achievements-selftest: native-core-objects-core
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 
 .PHONY: nk-ui-core-selftest
 nk-ui-core-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c -lm \
@@ -292,7 +292,7 @@ nk-ui-core-selftest:
 
 .PHONY: nk-ui-player-screens-selftest
 nk-ui-player-screens-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
@@ -322,7 +322,7 @@ nk-ui-player-pseudo-selftest:
 # the Love All table generated from CREDITS.md.
 .PHONY: launcher-secret-selftest
 launcher-secret-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
@@ -335,7 +335,7 @@ launcher-secret-selftest:
 # page flow, focus, actions, fit at every capture size, and tests/fixtures/nk_ui/overlay.golden.
 .PHONY: nk-ui-overlay-screens-selftest
 nk-ui-overlay-screens-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) $(NK_UI_OVERLAY_C9C_SRCS) $(NK_UI_OVERLAY_CORE_SRCS) \
@@ -354,7 +354,7 @@ else
 nk-ui-overlay-screens-capture: export SDL_VIDEODRIVER := dummy
 nk-ui-overlay-screens-capture: export SDL_RENDER_DRIVER := software
 nk-ui-overlay-screens-capture:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
 		-Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
@@ -381,7 +381,7 @@ endif
 .PHONY: nk-ui-overlay-host-selftest
 nk-ui-overlay-host-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)/overlay-host').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT)/overlay-host)
 	@sdl_defs=""; sdl_libs=""; host_srcs=""; \
 	if printf '%s\n' '#include <SDL3/SDL.h>' '#include <SDL3_ttf/SDL_ttf.h>' '#include <SDL3_ttf/SDL_textengine.h>' | $(CC) -E -x c $(SDL3_INC_FLAGS) - >/dev/null 2>&1; then \
 		sdl_defs="-DNK_UI_WITH_SDL -DNK_UI_WITH_SDL3 -DNK_UI_WITH_SDL_TTF"; sdl_libs="$(LDFLAGS) -lSDL3"; \
@@ -406,7 +406,7 @@ nk-ui-overlay-host-selftest:
 .PHONY: nk-ui-sdlr-selftest
 nk-ui-sdlr-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	@sdl_defs=""; sdl_libs=""; \
 	if printf '%s\n' '#include <SDL3/SDL.h>' '#include <SDL3_ttf/SDL_ttf.h>' '#include <SDL3_ttf/SDL_textengine.h>' | $(CC) -E -x c $(SDL3_INC_FLAGS) - >/dev/null 2>&1; then \
 		sdl_defs="-DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF"; sdl_libs="$(LDFLAGS) -lSDL3"; \
@@ -434,7 +434,7 @@ NK_UI_VK_SELFTEST_LIBS := $(if $(filter Windows_NT,$(OS)),,-ldl)
 .PHONY: nk-ui-vk-selftest
 nk-ui-vk-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	@vk_defs=""; \
 	if printf '%s\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(VULKAN_INC_FLAGS) - >/dev/null 2>&1; then \
 		vk_defs="-DNK_UI_WITH_VULKAN"; \
@@ -462,7 +462,7 @@ native-core-tests: ace-smooth-selftest
 .PHONY: ace-smooth-selftest
 ace-smooth-selftest: shader-verify
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	@if ! printf '%s\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(VULKAN_INC_FLAGS) - >/dev/null 2>&1; then \
 		echo "SKIP ace-smooth-selftest (the Vulkan headers were not found)"; \
 		if [ "$(NK_UI_VK_REQUIRE)" = 1 ]; then exit 1; fi; exit 0; \
@@ -489,7 +489,7 @@ native-core-tests: fsr1-selftest
 .PHONY: fsr1-selftest
 fsr1-selftest: shader-verify
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	@if ! printf '%s\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(VULKAN_INC_FLAGS) - >/dev/null 2>&1; then \
 		echo "SKIP fsr1-selftest (the Vulkan headers were not found)"; \
 		if [ "$(NK_UI_VK_REQUIRE)" = 1 ]; then exit 1; fi; exit 0; \
@@ -514,7 +514,7 @@ native-core-tests: anime4k-selftest
 .PHONY: anime4k-selftest
 anime4k-selftest: shader-verify
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	@if ! printf '%s\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(VULKAN_INC_FLAGS) - >/dev/null 2>&1; then \
 		echo "SKIP anime4k-selftest (the Vulkan headers were not found)"; \
 		if [ "$(NK_UI_VK_REQUIRE)" = 1 ]; then exit 1; fi; exit 0; \
@@ -547,7 +547,7 @@ native-core-tests: ace-ui-selftest
 .PHONY: ace-ui-selftest
 ace-ui-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	@if ! printf '%s\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(VULKAN_INC_FLAGS) - >/dev/null 2>&1; then \
 		echo "SKIP ace-ui-selftest (the Vulkan headers were not found)"; \
 		if [ "$(NK_UI_VK_REQUIRE)" = 1 ]; then exit 1; fi; exit 0; \
@@ -576,7 +576,7 @@ NK_UI_FOCUS_SDL_CFLAGS := $(if $(NK_UI_FOCUS_SDL_READY),-DNK_UI_WITH_SDL3 $(SDL3
 NK_UI_FOCUS_SDL_LIBS := $(if $(NK_UI_FOCUS_SDL_READY),$(SDL3_LDFLAGS) -lSDL3,)
 nk-ui-focus-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_sdl_input.c tests/native/test_nk_ui_focus.c -lm \
@@ -594,7 +594,7 @@ nk-ui-focus-selftest:
 
 .PHONY: shared-helpers-selftest
 shared-helpers-selftest:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) $(NC_CFLAGS_CORE) -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		src/core/nk_shared_helpers.c tests/native/test_shared_helpers.c $(SHARED_HELPERS_WRAP_MALLOC) \
 		-o $(BUILD_ROOT)/test_shared_helpers$(EXE_EXT)
@@ -704,7 +704,7 @@ endif
 DISC_EXPAND_UBSAN_FLAGS := -fsanitize=undefined -fno-sanitize-recover=all
 
 fuzz-parsers:
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra $(FUZZ_SAN_FLAGS) -Isrc/core -Isrc/core/generated -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/archive_vfs.c \
 		tests/native/test_fuzz_parsers.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_fuzz_parsers$(EXE_EXT)
@@ -719,7 +719,7 @@ ifneq ($(strip $(FUZZ_SAN_FLAGS)),)
 # (the crafted CHD FLAC frames reach dr_flac's sample reconstruction). UBSan only: the test's
 # failing-allocator cases wrap malloc, which AddressSanitizer's allocator does not go through.
 	$(MAKE) --no-print-directory native-core-objects-core
-	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_ROOT)/disc-expand-ubsan').mkdir(parents=True, exist_ok=True)"
+	@$(call nk_mkdir,$(BUILD_ROOT)/disc-expand-ubsan)
 	$(foreach s,$(LIBCHDR_SRCS),$(CC) $(LIBCHDR_CFLAGS) $(DISC_EXPAND_UBSAN_FLAGS) -c $(s) -o $(BUILD_ROOT)/disc-expand-ubsan/$(notdir $(s:.c=.o))$(NEWLINE))
 	$(CC) $(NC_CFLAGS_CORE) -Werror $(DISC_EXPAND_UBSAN_FLAGS) $(LIBCHDR_INC) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) $(PLAYER_CHD_SRCS) \
 		tests/native/native_test_isolation.c tests/native/test_disc_expand.c $(BUILD_ROOT)/disc-expand-ubsan/*.o $(PLAYER_PLATFORM_LIBS) $(DISC_EXPAND_WRAP_MALLOC) \

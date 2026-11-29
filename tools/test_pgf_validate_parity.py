@@ -635,16 +635,17 @@ class FontCacheImportTransactionTests(unittest.TestCase):
         fonts.import_fonts(source, user_data_root=user_root)
         manifest_path = fonts.get_font_cache_dir(user_root) / fonts.MANIFEST_NAME
         manifest_reads = 0
-        original_read_text = Path.read_text
+        original_open = Path.open
 
+        # The reader opens the manifest once per parse to apply its byte limit; count the opens.
         def count_manifest_reads(path, *args, **kwargs):
             nonlocal manifest_reads
             if path == manifest_path:
                 manifest_reads += 1
-            return original_read_text(path, *args, **kwargs)
+            return original_open(path, *args, **kwargs)
 
         with mock.patch.object(fonts, "_inspect", wraps=fonts._inspect) as inspected, \
-                mock.patch.object(Path, "read_text", new=count_manifest_reads):
+                mock.patch.object(Path, "open", new=count_manifest_reads):
             self.assertEqual(fonts.inspect_font_cache(user_data_root=user_root)[0], "OK")
             fonts.slot_states(user_data_root=user_root)
             fonts.latin_index_states(user_data_root=user_root)

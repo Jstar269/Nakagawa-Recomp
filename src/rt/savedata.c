@@ -328,9 +328,9 @@ static int save_leaf(char *out, size_t cap, const char *game, const char *save) 
 
 /* memstick/PSP/SAVEDATA/<gameName><saveName> — resolved through the shared
  * sr_ms0_resolve so savedata and ordinary sceIo* agree on one host path. Returns 0, with `out`
- * empty, for a name no save directory can have: the caller refuses the request by name. (It
- * used to fall back to one shared PSP/SAVEDATA/INVALID directory, so unrelated refused requests
- * saved over and loaded each other's data.) */
+ * empty, for a name no save directory can have: the caller refuses the request by name. (A
+ * fallback to one shared PSP/SAVEDATA/INVALID directory would let unrelated refused requests
+ * save over and load each other's data.) */
 static int save_dir(char *out, int cap, const char *game, const char *save) {
     char leaf[64], guest[96];
     out[0] = '\0';

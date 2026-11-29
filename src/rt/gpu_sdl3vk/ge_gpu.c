@@ -9592,32 +9592,54 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     }
 }
 
+/* What a CPU read of the canonical VRAM span [addr, addr + bytes) must collect first (`off0` and
+ * `off1` are its offsets from the start of VRAM). Each is an overlap of the span with a region,
+ * so a span inside one that overlaps nothing overlaps nothing either (hook_vram_read_quiet). */
+static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, uint32_t bytes) {
+    if (!s_nbatch) return 0;
+    if (s_cur && s_cur->used && s_cur->gpu_valid) {
+        const SnapRect q = pending_box();
+        if (target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1)) return 1;
+    }
+    return s_cur && s_cur->dep && depth_span_overlaps(s_cur->dep, addr, bytes);
+}
+
+static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1) {
+    return t->used && t->gpu_valid && t->clean_gen != t->render_gen && target_drawn_hit(t, off0, off1);
+}
+
+static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
+    return d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes);
+}
+
 static int hook_vram_read(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return 1;
     uint64_t read0 = SR_PHYS(addr);
     uint64_t read1 = read0 + bytes;
     /* Offsets from the start of VRAM; a read below it wraps to where no target lies. */
     const uint64_t off0 = read0 - UINT64_C(0x04000000), off1 = read1 - UINT64_C(0x04000000);
-    if (s_nbatch) {
-        int queued_overlap = 0;
-        if (s_cur && s_cur->used && s_cur->gpu_valid) {
-            const SnapRect q = pending_box();
-            queued_overlap = target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1);
-        }
-        if (!queued_overlap && s_cur && s_cur->dep)
-            queued_overlap = depth_span_overlaps(s_cur->dep, addr, bytes);
-        if (queued_overlap && !submit_pending()) return 0;
-    }
+    if (vram_read_meets_queued(off0, off1, addr, bytes) && !submit_pending()) return 0;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
-        if (!t->used || !t->gpu_valid || t->clean_gen == t->render_gen) continue;
-        if (target_drawn_hit(t, off0, off1) && !target_readback(t)) return 0;
+        if (vram_read_meets_drawn(t, off0, off1) && !target_readback(t)) return 0;
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes) &&
-            !depth_readback_to_guest(d)) return 0;
+        if (vram_read_meets_depth(d, addr, bytes) && !depth_readback_to_guest(d)) return 0;
     }
+    return 1;
+}
+
+/* Whether hook_vram_read(addr, bytes) would return at once: it submits nothing and reads nothing
+ * back. Its tests are the same overlaps, on a state this function does not change. */
+static int hook_vram_read_quiet(uint32_t addr, uint32_t bytes) {
+    if (!s_ready || !bytes) return 1;
+    const uint64_t off0 = SR_PHYS(addr) - UINT64_C(0x04000000), off1 = off0 + bytes;
+    if (vram_read_meets_queued(off0, off1, addr, bytes)) return 0;
+    for (int i = 0; i < MAX_TGT; i++)
+        if (vram_read_meets_drawn(&s_tgts[i], off0, off1)) return 0;
+    for (int i = 0; i < MAX_DEP; i++)
+        if (vram_read_meets_depth(&s_deps[i], addr, bytes)) return 0;
     return 1;
 }
 
@@ -10187,7 +10209,7 @@ void gegpu_wide_counts(unsigned long *drawn, unsigned long *dropped) {
 static const GeGpuHooks k_hooks = {
     hook_tri, hook_sprite, hook_line, hook_point, gegpu_flush, hook_vram_dirty, hook_xfer,
     gegpu_capture_materialize, hook_vram_read, hook_vram_write_prepare, hook_vram_pending,
-    hook_tnl_prim, hook_wing_tri, hook_wing_sprite,
+    hook_tnl_prim, hook_wing_tri, hook_wing_sprite, hook_vram_read_quiet,
 };
 
 /* Supersampling's size check (ENHANCEMENT_CONTRACT.md 10.21). SSAA_EST_TARGETS is the render

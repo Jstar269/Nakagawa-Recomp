@@ -202,13 +202,6 @@ uint32_t nk_zip_crc32(uint32_t crc, const void *data, size_t size) {
 
 /* ---- Little-endian fields ---- */
 
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
-
-static uint32_t rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
 #ifndef NK_ZIP_NO_HOST_IO
 static void wr16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -499,8 +492,8 @@ static bool zip_extra_scan(const uint8_t *extra, size_t size, bool *zip64) {
     size_t at = 0;
     *zip64 = false;
     while (size - at >= 4u) {
-        uint16_t id = rd16(extra + at);
-        uint16_t len = rd16(extra + at + 2);
+        uint16_t id = nk_read_le16(extra + at);
+        uint16_t len = nk_read_le16(extra + at + 2);
         if ((size_t)len > size - at - 4u) return false;
         if (id == ZIP_EXTRA_ZIP64) *zip64 = true;
         at += 4u + len;
@@ -563,10 +556,10 @@ static NkZipStatus zip_find_end(NkZipReader *r, uint64_t *end_offset, uint8_t re
     /* A signature in the last 21 bytes is an end record cut short: damaged,
        not "not a ZIP". */
     for (size_t pos = tail_size >= 4u ? (size_t)tail_size - 4u : 0u; tail_size >= 4u; --pos) {
-        if (rd32(tail + pos) == ZIP_SIG_END) {
+        if (nk_read_le32(tail + pos) == ZIP_SIG_END) {
             signature_seen = true;
             if ((uint64_t)pos + ZIP_END_SIZE <= tail_size &&
-                (uint64_t)pos + ZIP_END_SIZE + rd16(tail + pos + 20) == tail_size) {
+                (uint64_t)pos + ZIP_END_SIZE + nk_read_le16(tail + pos + 20) == tail_size) {
                 if (found) {
                     free(tail);
                     return NK_ZIP_ERR_END_RECORD;
@@ -609,12 +602,12 @@ static NkZipStatus zip_reader_parse(NkZipReader *r, NkZipError *err) {
     if (r->size > zip_max_archive_bytes(r)) return zip_fail(err, NK_ZIP_ERR_TOO_LARGE, NULL, 0);
     status = zip_find_end(r, &end_offset, end);
     if (status != NK_ZIP_OK) return zip_fail(err, status, NULL, 0);
-    disk = rd16(end + 4);
-    central_disk = rd16(end + 6);
-    disk_entries = rd16(end + 8);
-    total_entries = rd16(end + 10);
-    central_size = rd32(end + 12);
-    central_offset = rd32(end + 16);
+    disk = nk_read_le16(end + 4);
+    central_disk = nk_read_le16(end + 6);
+    disk_entries = nk_read_le16(end + 8);
+    total_entries = nk_read_le16(end + 10);
+    central_size = nk_read_le32(end + 12);
+    central_offset = nk_read_le32(end + 16);
     /* APPNOTE 4.4.1.4: these values say "look in the ZIP64 record". */
     if (disk == 0xFFFFu || central_disk == 0xFFFFu || disk_entries == 0xFFFFu ||
         total_entries == 0xFFFFu || central_size == 0xFFFFFFFFu ||
@@ -632,7 +625,7 @@ static NkZipStatus zip_reader_parse(NkZipReader *r, NkZipError *err) {
         uint8_t sig[4];
         if (end_offset >= ZIP_ZIP64_LOCATOR_SIZE &&
             zip_read_at(r, end_offset - ZIP_ZIP64_LOCATOR_SIZE, sig, sizeof(sig)) == NK_ZIP_OK &&
-            rd32(sig) == ZIP_SIG_ZIP64_LOCATOR) {
+            nk_read_le32(sig) == ZIP_SIG_ZIP64_LOCATOR) {
             return zip_fail(err, NK_ZIP_ERR_ZIP64, NULL, 0);
         }
         return zip_fail(err, NK_ZIP_ERR_CENTRAL_DIRECTORY, NULL, 0);
@@ -670,20 +663,20 @@ static NkZipStatus zip_reader_parse(NkZipReader *r, NkZipError *err) {
             goto done;
         }
         h = central + at;
-        if (rd32(h) != ZIP_SIG_CENTRAL) {
+        if (nk_read_le32(h) != ZIP_SIG_CENTRAL) {
             status = zip_fail(err, NK_ZIP_ERR_CENTRAL_DIRECTORY, NULL, 0);
             goto done;
         }
-        flags = rd16(h + 8);
-        method = rd16(h + 10);
-        crc = rd32(h + 16);
-        packed = rd32(h + 20);
-        size = rd32(h + 24);
-        name_size = rd16(h + 28);
-        extra_size = rd16(h + 30);
-        comment_size = rd16(h + 32);
-        start_disk = rd16(h + 34);
-        local = rd32(h + 42);
+        flags = nk_read_le16(h + 8);
+        method = nk_read_le16(h + 10);
+        crc = nk_read_le32(h + 16);
+        packed = nk_read_le32(h + 20);
+        size = nk_read_le32(h + 24);
+        name_size = nk_read_le16(h + 28);
+        extra_size = nk_read_le16(h + 30);
+        comment_size = nk_read_le16(h + 32);
+        start_disk = nk_read_le16(h + 34);
+        local = nk_read_le32(h + 42);
         record = (size_t)ZIP_CENTRAL_SIZE + name_size + extra_size + comment_size;
         if ((size_t)central_size - at < record) {
             status = zip_fail(err, NK_ZIP_ERR_CENTRAL_DIRECTORY, NULL, 0);
@@ -791,19 +784,19 @@ static NkZipStatus zip_reader_parse(NkZipReader *r, NkZipError *err) {
             status = zip_fail(err, status, e->name, e->name_size);
             goto done;
         }
-        if (rd32(h) != ZIP_SIG_LOCAL) {
+        if (nk_read_le32(h) != ZIP_SIG_LOCAL) {
             status = zip_fail(err, NK_ZIP_ERR_LOCAL_MISMATCH, e->name, e->name_size);
             goto done;
         }
-        name_size = rd16(h + 26);
-        extra_size = rd16(h + 28);
+        name_size = nk_read_le16(h + 26);
+        extra_size = nk_read_le16(h + 28);
         header_end = (uint64_t)e->local_offset + ZIP_LOCAL_SIZE + name_size + extra_size;
         if (header_end > central_offset) {
             status = zip_fail(err, NK_ZIP_ERR_OFFSET, e->name, e->name_size);
             goto done;
         }
         {
-            NkZipStatus local_flags = zip_check_flags(r, rd16(h + 6), rd16(h + 8));
+            NkZipStatus local_flags = zip_check_flags(r, nk_read_le16(h + 6), nk_read_le16(h + 8));
             if (local_flags != NK_ZIP_OK) {
                 status = zip_fail(err, local_flags, e->name, e->name_size);
                 goto done;
@@ -811,10 +804,12 @@ static NkZipStatus zip_reader_parse(NkZipReader *r, NkZipError *err) {
         }
         /* With a data descriptor the local header may leave the CRC and both
            sizes zero (APPNOTE 4.4.4, bit 3); the central entry has them. */
-        if (rd16(h + 6) != e->flags || rd16(h + 8) != e->method || name_size != e->name_size ||
-            (!((e->flags & ZIP_FLAG_DESCRIPTOR) && rd32(h + 14) == 0u && rd32(h + 18) == 0u &&
-               rd32(h + 22) == 0u) &&
-             (rd32(h + 14) != e->crc || rd32(h + 18) != e->packed || rd32(h + 22) != e->size))) {
+        if (nk_read_le16(h + 6) != e->flags || nk_read_le16(h + 8) != e->method ||
+            name_size != e->name_size ||
+            (!((e->flags & ZIP_FLAG_DESCRIPTOR) && nk_read_le32(h + 14) == 0u &&
+               nk_read_le32(h + 18) == 0u && nk_read_le32(h + 22) == 0u) &&
+             (nk_read_le32(h + 14) != e->crc || nk_read_le32(h + 18) != e->packed ||
+              nk_read_le32(h + 22) != e->size))) {
             status = zip_fail(err, NK_ZIP_ERR_LOCAL_MISMATCH, e->name, e->name_size);
             goto done;
         }

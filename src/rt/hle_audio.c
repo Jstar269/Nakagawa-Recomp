@@ -555,7 +555,7 @@ static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t
      * sentinel is excluded, keep the frame comparison/subtraction unsigned;
      * never narrow the guest-derived frame count into the signed queue domain.
      * This form is defense in depth, not a repaired defect: with the reserve and
-     * SetChannelDataLen size contracts, a period can no longer exceed INT_MAX, so
+     * SetChannelDataLen size contracts, a period cannot exceed INT_MAX, so
      * no production dispatch distinguishes it and it has no failing-before.
      *
      * Release at a two-period lead, not one (#67). A delayed thread is only woken

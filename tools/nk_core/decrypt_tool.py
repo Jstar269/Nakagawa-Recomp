@@ -8,7 +8,7 @@ cached helper binary under ``build/`` that the Python tooling and the
 test suite invoke.  The binary decrypts with the built-in game tables
 ; a test may replace them with a key file of
 synthetic keys.  A missing entry fails closed naming the exact entry the
-container needs, and firmware is refused before any key lookup.
+container needs, and the firmware refusal runs before any key lookup.
 """
 
 from __future__ import annotations
@@ -144,7 +144,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     for them. A decrypted copy already there is kept. Returns one row per encrypted file: the
     disc member, the name written, the engine's exit status (0 for a kept copy), its decrypt
     code (``status_code``; None on success) and its last message line. A file the engine
-    refuses (firmware is refused by name) stays encrypted and the bring-up names that
+    refuses (a firmware refusal included) stays encrypted and the bring-up names that
     boundary. A member gone from the image after discovery is a row with status -1 and code
     ``DISC_DECRYPT_MEMBER_MISSING``; the other members are still decrypted.
 

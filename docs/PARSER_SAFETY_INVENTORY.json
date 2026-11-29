@@ -1790,7 +1790,7 @@
       "test_paths": [
         "tools/test_font_provisioning.py"
       ],
-      "max_input": "No byte cap on manifest.json or PGF reads in this Python route; validate_pgf_data bounds the PGF structurally, not by file size.",
+      "max_input": "MANIFEST_MAX_BYTES caps manifest.json at 1 MiB, matching src/core/nk_font.c. A single open file is read up to the inclusive limit plus one byte before UTF-8 decoding or JSON parsing. Standalone PGF validation and initial import preflight check the file's size against PGF_MAX_BYTES (16 MiB). Reads of cached slots and the import's subsequent read of a selected file have no byte bound during the read.",
       "tables_nesting": "Standard-library json.loads with no post-parse depth or member-count ceiling.",
       "arithmetic": {
         "safe": "PARTIAL",
@@ -1799,15 +1799,16 @@
           "tools/nk_core/fonts.py:validate_pgf_data"
         ]
       },
-      "allocation_time": "Reads the whole manifest and each PGF into memory; import_fonts copies verified files into the cache.",
+      "allocation_time": "The manifest byte buffer is bounded before decoding or parsing. Each PGF is still read in full; import_fonts copies verified files into the cache.",
       "failure_atomicity": "inspect_font_cache returns a status string plus remediation rather than raising, and import_fonts stages manifest.json through a temporary file before replacing the cache manifest.",
       "harness": "tools/test_font_provisioning.py",
-      "gap": "No byte, depth, or member-count cap and no seeded mutation or sanitizer campaign; import_fonts performs the file mutations the native reader only verifies.",
+      "gap": "No independent manifest depth or member-count cap and no seeded mutation or sanitizer campaign; import_fonts performs the file mutations the native reader only verifies.",
       "malformed_input_coverage": [
-        "missing manifest, unreadable or non-object manifest, schema mismatch, absent 'files' dictionary, and absent jpn0.pgf declaration"
+        "missing or unreadable manifest, malformed JSON, duplicate keys, a schema mismatch, and a slot entry whose declared cache file is missing",
+        "acceptance at 1 MiB, over-limit refusal before JSON parsing, and recovery after atomic replacement with a valid manifest"
       ],
       "resource_gaps": [
-        "No byte/depth/member-count cap on manifest.json or PGF reads.",
+        "No independent manifest depth or member-count cap. PGF stat preflights do not bound reads of a file that grows or is replaced. Reads of cached slots and the import's subsequent selected-file reads have no size preflight.",
         "No seeded mutation or sanitizer coverage."
       ],
       "campaigns": {
@@ -2173,45 +2174,55 @@
       "status": "PARTIAL"
     },
     {
-      "boundary": "Frame-dump visual tooling: the PPM reader in tools/ppmdiff.py, the PPM-to-PNG converter in tools/ppm2png.py, and the PNG comparator in tools/pngcmp.py, which decodes PNG (the format ppm2png.py emits) and not PPM",
+      "boundary": "Frame-dump visual tooling: PPM comparison and conversion, offline PNG comparison, and the picture gate's PNG and PPM ingress.",
       "id": "python-ppm-visual-tools",
-      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode",
+      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode tools/picture_gate.py:load_picture tools/picture_gate.py:accept",
       "source_paths": [
         "tools/ppmdiff.py",
         "tools/ppm2png.py",
-        "tools/pngcmp.py"
+        "tools/pngcmp.py",
+        "tools/picture_gate.py"
       ],
       "test_paths": [
-        "tools/test_ppmdiff_coverage.py"
+        "tools/test_ppmdiff_coverage.py",
+        "tools/test_pngcmp.py",
+        "tools/test_picture_gate.py",
+        "tools/test_ppsspp_ref.py"
       ],
-      "max_input": "No byte cap and no dimension cap anywhere in the row. read_ppm reads the whole file, then requires w*h*3 payload bytes. ppm2png parses with picture_gate.parse_ppm, which requires the P6 magic, maxval 255 and exactly w*h*3 payload bytes before any slicing. pngcmp.py reads each whole PNG and zlib-decompresses every IDAT chunk into one buffer, so its accepted size is the decompressed image: an image is rejected only when it is not 8-bit RGB non-interlaced with filter 0 on every scanline, and w*h is never bounded.",
+      "max_input": "The shared PNG decoder limits the file and filtered scanlines to 128 MiB each, with at most 8192 pixels per axis. It accepts non-interlaced 8-bit RGB with filter 0, including a zlib stream split across multiple IDAT chunks. Its file budget covers the signature and framing, with one extra read byte used to detect trailing data. The PPM paths read a whole file and require P6, maxval 255 and exactly w*h*3 payload bytes.",
       "tables_nesting": "No recursive structure; directory comparison is over the two frame directories.",
       "arithmetic": {
         "safe": "PARTIAL",
         "evidence": [
           "tools/ppmdiff.py:read_ppm",
           "tools/ppmdiff.py:run_diff",
-          "tools/pngcmp.py:decode"
+          "tools/pngcmp.py:decode",
+          "tools/picture_gate.py:load_picture"
         ]
       },
-      "allocation_time": "A whole-frame read plus a per-frame bytes object; run_diff holds one frame from each side at a time. pngcmp.py holds both decoded images and the full decompressed scanline buffer at once, so its peak memory is roughly the frame size times three.",
-      "failure_atomicity": "read_ppm raises CoverageError on any I/O, format, or truncation problem so coverage cannot be silently lost, and run_diff reports missing frames as failures. ppm2png refuses a malformed, non-P6, non-255-maxval, truncated or over-long file by name (picture_gate.PictureError) and exits 1 before writing any PNG. pngcmp.py does fail closed, but through SystemExit, which is the manual-developer route rather than the coverage route.",
-      "harness": "tools/test_ppmdiff_coverage.py",
-      "gap": "ppmdiff fails closed and is covered; ppm2png refuses a malformed frame through picture_gate.parse_ppm, and tools/test_pngcmp.py covers that refusal. pngcmp.py is a manual developer comparator: it has no direct test and no CI job.",
+      "allocation_time": "The PNG paths read framing and data in bounded chunks on one handle per decode. IDAT inflation is limited by both the block size and the declared remaining output before each call. The reader retains the decoded RGB and an incomplete scanline plus bounded working blocks. The two-input comparator can retain both RGB images. PNG repeat checks hash encoded bytes during the bounded decode. Acceptance writes validated RGB with a PPM header. PPM still has a whole-file read plus a per-frame bytes object, and acceptance preserves its original bytes.",
+      "failure_atomicity": "read_ppm raises CoverageError on I/O, format or truncation errors. run_diff reports missing frames as failures. ppm2png exits 1 before writing any PNG for an invalid source PPM. The PNG comparator refuses incomplete or over-budget files before returning decoded pixels. load_picture maps the refusal to PictureError for the picture gate and PPSSPP reference routes.",
+      "harness": "tools/test_ppmdiff_coverage.py, tools/test_pngcmp.py, tools/test_picture_gate.py, tools/test_ppsspp_ref.py",
+      "gap": "The PNG byte and geometry budgets have deterministic tests. The PPM paths still lack file byte and dimension budgets. No dedicated seeded mutation or sanitizer campaign covers this boundary.",
       "malformed_input_coverage": [
         "missing, empty, non-P6, bad-dimension, non-255-maxval, and truncated frames through ppmdiff's coverage cases",
-        "truncated, over-long, non-P6 and non-255-maxval frames refused by ppm2png in tools/test_pngcmp.py"
+        "truncated, over-long, non-P6 and non-255-maxval frames refused by ppm2png in tools/test_pngcmp.py",
+        "PNG encoded and decoded bounds, incomplete zlib stream, mismatched scanline lengths, and unsupported PNG depth, mode and filter",
+        "valid split IDAT stream accepted at reduced exact limits, single-open PNG and PPM acceptance with exact output digests, and retention of the verified frame for route comparison and acceptance",
+        "the shipped limits: 8192x4320 RGB decoded, 8193 pixels on either axis and one row past the 128 MiB filtered budget refused before any zlib object exists, a stream inflating past the declared image, and zlib data after the end of the stream"
       ],
       "resource_gaps": [
-        "None of the three tools caps file size or frame dimensions; pngcmp.py bounds neither the PNG byte length nor w*h.",
-        "pngcmp.py has no direct test and is not invoked by any CI job; it is a manual comparator over the PNGs ppm2png.py writes.",
+        "No file-size or dimension cap on the PPM paths.",
         "No seeded mutation or sanitizer campaign."
       ],
       "campaigns": {
         "deterministic_regression": {
           "status": "IN_CI",
           "tests": [
-            "tools/test_ppmdiff_coverage.py"
+            "tools/test_ppmdiff_coverage.py",
+            "tools/test_pngcmp.py",
+            "tools/test_picture_gate.py",
+            "tools/test_ppsspp_ref.py"
           ],
           "runner": "Python unit-test shards in .github/workflows/ci.yml"
         },
@@ -2312,7 +2323,7 @@
   },
   "issue_acceptance_remaining": [
     "No coverage-guided fuzzer is configured.",
-    "nk_json, nk_input_profile, nk_font, the player package-builder and settings routes, Python library/cache/font/flight/tooling JSON, and GIM still lack sanitizer-backed mutation coverage; the Python library/cache/font/flight/tooling readers also lack byte/depth/count ceilings, direct Python SFO/manifest buffers lack independent byte caps, and direct PSP container APIs lack a raw-input cap.",
+    "nk_json, nk_input_profile, nk_font, the player package-builder and settings routes, Python library/cache/font/flight/tooling JSON, and GIM still lack sanitizer-backed mutation coverage; the Python library/cache/flight/tooling readers also lack byte/depth/count ceilings, the Python font manifest lacks independent depth/count ceilings, direct Python SFO/manifest buffers lack independent byte caps, and direct PSP container APIs lack a raw-input cap.",
     "tools/ppm2png.py validates nothing: a truncated or non-P6 frame dump raises an unhandled Python exception, and the tool has no malformed-input test.",
     "The Windows Media Foundation demux seam is not exercised by the Linux sanitizer route and has no current Windows sanitizer campaign.",
     "No overflow/out-of-bounds semantic mutation-kill result is recorded.",
