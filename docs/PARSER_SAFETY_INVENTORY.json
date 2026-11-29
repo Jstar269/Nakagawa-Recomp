@@ -2918,19 +2918,20 @@
     {
       "boundary": "Soak-run stderr log streamer and perf/process CSV auditor",
       "id": "python-soak-audit-stderr-log",
-      "entry": "tools/soak_audit.py:_iter_log_lines; tools/soak_audit.py:_scan_stderr_log; tools/soak_audit.py:audit",
+      "entry": "tools/soak_audit.py:_iter_log_pieces; tools/soak_audit.py:_scan_stderr_log; tools/soak_audit.py:audit",
       "source_paths": [
         "tools/soak_audit.py"
       ],
       "test_paths": [
         "tools/test_soak_audit.py"
       ],
-      "max_input": "No byte cap on the run stderr log; tools/soak_audit.py:_iter_log_lines streams physical lines in bounded reads of at most tools/soak_audit.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS) and discards overlong line tails in bounded pieces.",
+      "max_input": "No byte cap on the run stderr log; tools/soak_audit.py:_iter_log_pieces streams physical lines in bounded reads of at most tools/soak_audit.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS) and scans continuation pieces with a bounded tools/soak_audit.py:LINE_CARRY_CHARS (256-char) overlap so unanchored markers are never missed.",
       "tables_nesting": "Flat line-by-line regex extraction and CSV row scans; no nesting.",
       "arithmetic": {
         "safe": "SAFE",
         "evidence": [
-          "tools/soak_audit.py:_iter_log_lines",
+          "tools/soak_audit.py:_iter_log_pieces",
+          "tools/soak_audit.py:_find_piece_matches",
           "tools/soak_audit.py:_scan_stderr_log",
           "tools/soak_audit.py:_number"
         ]

@@ -46,8 +46,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-#: Maximum characters retained per streamed stderr line (matching tools/perf_attribution.py:MAX_LINE_CHARS).
+#: Maximum characters read per bounded stderr readline call (matching tools/perf_attribution.py:MAX_LINE_CHARS).
 MAX_LINE_CHARS = 4096
+#: Carry-over characters preserved across continuation pieces of an overlong stderr line so
+#: unanchored markers (FATAL, ROUTE_OK, AUDIOSTAT_*) straddling a read boundary are still seen
+#: (>= 64 chars; 256 also spans full AUDIOSTAT_HOST / AUDIOSTAT_DRIFT tokens in O(1) memory).
+LINE_CARRY_CHARS = 256
 
 FATAL_PATTERNS = (
     "FATAL",
@@ -453,21 +457,63 @@ def check_compat_patches(report: Report, text: str, counts_only: bool) -> None:
     report.add("compat_patches", None, "no COMPAT_PATCH_REPORT in the log (build predates #1274?)")
 
 
-def _iter_log_lines(path: Path) -> Iterator[str]:
-    """Stream physical lines from *path*, reading at most ``MAX_LINE_CHARS + 1`` chars per call."""
+def _iter_log_pieces(path: Path) -> Iterator[tuple[str, str, bool, bool, int, int]]:
+    """Stream physical lines from *path* as bounded pieces with carry-over.
+
+    Yields ``(piece, line_head, is_first, is_final, carry_len, carry_limit)`` while
+    requesting at most ``MAX_LINE_CHARS + 1`` characters per ``readline`` call.
+    """
     limit = MAX_LINE_CHARS + 1
+    carry_limit = min(LINE_CARRY_CHARS, MAX_LINE_CHARS)
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         while True:
             chunk = handle.readline(limit)
             if not chunk:
                 return
-            if len(chunk) == limit and not chunk.endswith("\n"):
-                head = chunk
-                while chunk and not chunk.endswith("\n"):
-                    chunk = handle.readline(limit)
-                yield head.rstrip("\r\n")
-            else:
-                yield chunk.rstrip("\r\n")
+            if chunk.endswith("\n") or len(chunk) < limit:
+                text = chunk.rstrip("\r\n")
+                yield text, text[:120], True, True, 0, carry_limit
+                continue
+            line_head = chunk[:120]
+            nxt = handle.readline(limit)
+            if not nxt:
+                text = chunk.rstrip("\r\n")
+                yield text, text[:120], True, True, 0, carry_limit
+                return
+            yield chunk, line_head, True, False, 0, carry_limit
+            tail = chunk[-carry_limit:] if carry_limit > 0 else ""
+            while True:
+                if nxt.endswith("\n") or len(nxt) < limit:
+                    body = nxt.rstrip("\r\n")
+                    yield tail + body, line_head, False, True, len(tail), carry_limit
+                    break
+                after = handle.readline(limit)
+                if not after:
+                    body = nxt.rstrip("\r\n")
+                    yield tail + body, line_head, False, True, len(tail), carry_limit
+                    return
+                piece = tail + nxt
+                yield piece, line_head, False, False, len(tail), carry_limit
+                tail = piece[-carry_limit:] if carry_limit > 0 else ""
+                nxt = after
+
+
+def _find_piece_matches(
+    pattern: re.Pattern[str],
+    piece: str,
+    carry_len: int,
+    is_final: bool,
+    carry_limit: int,
+) -> Iterator[re.Match[str]]:
+    """Yield each match in *piece* once across overlap windows without duplicating or truncating."""
+    piece_len = len(piece)
+    for match in pattern.finditer(piece):
+        end = match.end()
+        if end < carry_len:
+            continue
+        if not is_final and end == piece_len and (end - match.start()) <= carry_limit:
+            continue
+        yield match
 
 
 def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> None:
@@ -485,29 +531,57 @@ def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> No
     windows: list[tuple[str, ...]] = []
     drift_readings: list[tuple[str, str]] = []
 
-    for line in _iter_log_lines(path):
-        matched_fatal = [p for p in FATAL_PATTERNS if p in line]
+    for piece, line_head, is_first, is_final, carry_len, carry_limit in _iter_log_pieces(path):
+        matched_fatal = [p for p in FATAL_PATTERNS if p in piece]
         if matched_fatal:
-            fatal_hits.add(line[:120])
+            fatal_hits.add(line_head)
             fatal_kinds.update(matched_fatal)
         if route_ok is None:
-            route_ok = ROUTE_OK.search(line)
-        if not route_narration and line.startswith("ROUTE"):
-            route_narration = True
-        if compat_summary is None:
-            compat_summary = COMPAT_PATCH_REPORT.match(line)
-        fired_match = COMPAT_PATCH_FIRED.match(line)
-        if fired_match:
-            compat_fired.append((fired_match.group(1), fired_match.group(2).strip()))
-        first_hit_match = COMPAT_PATCH_FIRST_HIT.match(line)
-        if first_hit_match:
-            compat_first_hits.append(first_hit_match.group(1).strip())
+            for match in _find_piece_matches(ROUTE_OK, piece, carry_len, is_final, carry_limit):
+                route_ok = match
+                break
+        if is_first:
+            if not route_narration and piece.startswith("ROUTE"):
+                route_narration = True
+            if compat_summary is None:
+                compat_summary = COMPAT_PATCH_REPORT.match(piece)
+            fired_match = COMPAT_PATCH_FIRED.match(piece)
+            if fired_match:
+                compat_fired.append((fired_match.group(1), fired_match.group(2).strip()))
+            first_hit_match = COMPAT_PATCH_FIRST_HIT.match(piece)
+            if first_hit_match:
+                compat_first_hits.append(first_hit_match.group(1).strip())
         if args.audio:
-            host.extend(AUDIOSTAT_HOST.findall(line))
-            pushes.extend(AUDIOSTAT_PUSH.findall(line))
-            callbacks.extend(AUDIOSTAT_CB.findall(line))
-            windows.extend(AUDIOSTAT_WIN.findall(line))
-            drift_readings.extend(AUDIOSTAT_DRIFT.findall(line))
+            host.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_HOST, piece, carry_len, is_final, carry_limit
+                )
+            )
+            pushes.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_PUSH, piece, carry_len, is_final, carry_limit
+                )
+            )
+            callbacks.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_CB, piece, carry_len, is_final, carry_limit
+                )
+            )
+            windows.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_WIN, piece, carry_len, is_final, carry_limit
+                )
+            )
+            drift_readings.extend(
+                (match.group(1), match.group(2))
+                for match in _find_piece_matches(
+                    AUDIOSTAT_DRIFT, piece, carry_len, is_final, carry_limit
+                )
+            )
 
     hits = sorted(fatal_hits)
     if hits and args.compat_counts_only:
