@@ -5420,9 +5420,11 @@ static int coherence_run_native_bulk_copy(void) {
  * background, so the second sprite reads what the first wrote: a state that reads its own
  * writes must split there (stencil_splits). The depth list fills a striped depth buffer in
  * clear mode, with the stencil test on, which clear mode ignores, then draws the states the
- * GPU path takes under the depth test (depth-fail and tested stencil-fail ops KEEP, or
- * agreeing depth-fail and depth-pass ops with any stencil-fail op). No primitive may take
- * the software fallback. */
+ * GPU path takes under the depth test: depth-fail and tested stencil-fail ops KEEP (one batch),
+ * agreeing depth-fail and depth-pass ops with any stencil-fail op (append_depth_blind), and
+ * a stencil-fail op that runs or a depth-fail op that differs from the depth-pass op, under
+ * every depth function with depth writes on and off (stencil_passes_needed: stencil passes and a
+ * colour batch over one snapshot, #3282). No primitive may take the software fallback. */
 #define STP_CELLS_X 24u
 #define STP_PITCH 10u
 #define STP_ORIGIN 16u
@@ -5527,9 +5529,19 @@ static uint32_t stp_matrix_list(uint32_t base, uint32_t fmt, int only) {
 
 /* Depth list: a striped depth buffer, then depth-tested cells. With `only` >= 0 the list
  * holds that cell alone, without the depth buffer. */
-#define STP_DEPTH_CELLS (8u * 6u + 5u + 8u * 5u)
+#define STP_DEPTH_CELLS (8u * 6u + 5u + 8u * 5u + 8u * 6u)
 static uint32_t stp_depth_list(uint32_t base, uint32_t fmt, int only) {
     static const uint32_t zfunc[4] = { 4u, 5u, 6u, 7u };   /* less, lequal, greater, gequal */
+    /* Stencil-fail, depth-fail and depth-pass ops one batch cannot draw under the depth test: each
+     * op in each place, the stencil-fail op alone, the depth-fail op alone, and all three. */
+    static const uint32_t passes_ops[6] = {
+        4u | (5u << 8) | (0u << 16),                       /* INCR, DECR, KEEP */
+        3u | (0u << 8) | (2u << 16),                       /* INVERT, KEEP, REPLACE */
+        0u | (4u << 8) | (1u << 16),                       /* KEEP, INCR, ZERO */
+        2u | (3u << 8) | (4u << 16),                       /* REPLACE, INVERT, INCR */
+        5u | (1u << 8) | (3u << 16),                       /* DECR, ZERO, INVERT */
+        1u | (2u << 8) | (5u << 16),                       /* ZERO, REPLACE, DECR */
+    };
     StpList l; stp_begin(&l, base, fmt, 1);
     uint32_t vaddr = 0x08060000u;
     if (only < 0) {
@@ -5561,6 +5573,17 @@ static uint32_t stp_depth_list(uint32_t base, uint32_t fmt, int only) {
         for (uint32_t op = 1; op < 6u; op++, cell++) {
             if (only >= 0 && cell != (uint32_t)only) continue;
             stp_cell_state(&l, cell, func, ((cell / 3u) % 6u) | (op << 8) | (op << 16));
+            stp_emit(&l, 0xDE, cell % 8u);         /* every depth function */
+            stp_emit(&l, 0xE7, (cell / 8u) & 1u);
+            stp_cell_sprites(&l, &vaddr, cell, 32768.0f);
+        }
+    /* Ops that run where the single batch would discard: stencil passes and a colour batch over
+     * one snapshot (stencil_passes_needed). The second sprite of a cell meets the first at its depth,
+     * so with depth writes on a LESS or GREATER test sends it to the depth-fail op there. */
+    for (uint32_t func = 0; func < 8u; func++)
+        for (uint32_t k = 0; k < 6u; k++, cell++) {
+            if (only >= 0 && cell != (uint32_t)only) continue;
+            stp_cell_state(&l, cell, func, passes_ops[k]);
             stp_emit(&l, 0xDE, cell % 8u);         /* every depth function */
             stp_emit(&l, 0xE7, (cell / 8u) & 1u);
             stp_cell_sprites(&l, &vaddr, cell, 32768.0f);
@@ -5621,9 +5644,16 @@ static int coherence_run_stencil_parity(void) {
             ge_run_list(list, 0);
             GeGpuFbDescriptor desc = { .addr = base, .format = fmt, .stride = 512u,
                                        .width = 480, .height = FB_H };
-            if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) { ok = 0; break; }
-            memcpy(gpu_out, SR_HOST(base), bytes);
             const unsigned long long fallbacks = s_replay_stats.fallback_prims - fallback0;
+            const int sync = gegpu_sync_guest_fb(&desc);
+            if (sync != GEGPU_SYNC_OK) {
+                fprintf(stderr, "gpu coherence selftest [stencil-parity]: fmt=%u %s list: the guest sync "
+                                "gave %d, %llu primitives took the software fallback\n",
+                        fmt, depth ? "depth" : "matrix", sync, fallbacks);
+                ok = 0;
+                break;
+            }
+            memcpy(gpu_out, SR_HOST(base), bytes);
             if (fmt != 3u && s_replay_stats.stencil_fixed != fixed0) {
                 fprintf(stderr, "gpu coherence selftest [stencil-parity]: fmt=%u %s list: %llu states "
                                 "took the fixed-function stencil path, which needs an 8888 target\n",
@@ -6805,6 +6835,18 @@ static int coherence_run_points(void) {
     return 1;
 }
 
+/* The stencil state the GPU path still leaves to ge.c (stencil_gpu_supported), on the current
+ * framebuffer when `on`: depth-tested ops that take more than one batch (agreeing depth-fail and
+ * depth-pass ops here) in a draw that textures from the framebuffer it draws with the alpha test
+ * on. Off clears the stencil test, the texture and the alpha test. */
+static void coherence_stencil_fallback_state(int on) {
+    s_ge->stencil_enable = on; s_ge->ztest_enable = 1; s_ge->ztest = 7u;
+    s_ge->stencil_test = 2u; s_ge->stencil_op = 0x020202u;
+    s_ge->tex_enable = on; s_ge->tex_addr = s_ge->fbp; s_ge->tex_bufw = 512u; s_ge->tex_fmt = 3u;
+    s_ge->tex_w = 256; s_ge->tex_h = 256;
+    s_ge->atest_enable = on; s_ge->atest = 4u | (0x40u << 8) | (0xFFu << 16);
+}
+
 /* The fallback classifier names the first unsupported state, in the order the support
  * check always tested them, and a supported state names none. */
 static int coherence_run_fallback_reasons(void) {
@@ -6817,16 +6859,14 @@ static int coherence_run_fallback_reasons(void) {
     };
     s_ge->stencil_enable = s_ge->color_test_enable = s_ge->logic_op_enable = 0;
     s_ge->clear = 0; s_ge->mask_rgb = 0;   /* an exact write mask */
-    s_ge->ztest_enable = 1;                /* a depth-tested stencil-fail INCR: unsupported */
-    s_ge->stencil_test = 2u; s_ge->stencil_op = 4u;
     s_ge->fbp = 0x04000000u; s_ge->fbw = 512u;
-    s_ge->tex_enable = 0;
+    coherence_stencil_fallback_state(0);
     if (gpu_state_unsupported_reason() != -1) ok = 0;
     for (unsigned i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
-        s_ge->stencil_enable = i == 0;
+        s_ge->fbp = i == 3 ? 0x08000000u : 0x04000000u;   /* main RAM, not VRAM */
+        coherence_stencil_fallback_state(i == 0);
         s_ge->color_test_enable = i == 1;
         s_ge->logic_op_enable = i == 2;
-        s_ge->fbp = i == 3 ? 0x08000000u : 0x04000000u;   /* main RAM, not VRAM */
         s_ge->fbw = i == 4 ? 1024u : 512u;
         const int got = gpu_state_unsupported_reason();
         if (got != cells[i].want) {
@@ -6836,20 +6876,27 @@ static int coherence_run_fallback_reasons(void) {
         }
     }
     s_ge->fbp = 0x04000000u; s_ge->fbw = 512u;
-    s_ge->stencil_enable = 1; s_ge->color_test_enable = 1;   /* stencil is tested first */
+    coherence_stencil_fallback_state(1);
+    s_ge->color_test_enable = 1;           /* stencil is tested first */
     if (gpu_state_unsupported_reason() != GEGPU_FALLBACK_STENCIL) ok = 0;
+    s_ge->tex_enable = 0; s_ge->atest_enable = 0;
     /* The stencil states the GPU path takes: clear mode (ge.c ignores the test there), no
-     * depth test, or KEEP for the ops the depth test can leave to run. A depth test that
-     * always passes (func 1) never runs its fail op. */
+     * depth test, KEEP for the ops the depth test can leave to run (one batch; a depth test that
+     * always passes (func 1) never runs its fail op), agreeing depth-fail and depth-pass ops (two
+     * batches), and every other op under the depth test (stencil passes, #3282): a tested
+     * stencil-fail op, a depth-fail op, or all three ops different. */
     struct { const char *what; int clear, ztest; uint32_t zfunc, test, op; int want; } st[] = {
         {"stencil clear", 1, 1, 4u, 2u, 0x000004u, -1},
         {"stencil no depth", 0, 0, 4u, 2u, 0x040404u, -1},
         {"stencil always", 0, 1, 4u, 1u, 0x020004u, -1},
         {"stencil keep", 0, 1, 4u, 2u, 0x050000u, -1},
-        {"stencil zfail op", 0, 1, 4u, 1u, 0x000100u, GEGPU_FALLBACK_STENCIL},
+        {"stencil zfail op", 0, 1, 4u, 1u, 0x000100u, -1},
         {"stencil zfail op, depth always", 0, 1, 1u, 1u, 0x010101u, -1},
         {"stencil zfail op = zpass op", 0, 1, 7u, 2u, 0x040404u, -1},
-        {"stencil zfail op != zpass op", 0, 1, 7u, 1u, 0x010201u, GEGPU_FALLBACK_STENCIL},
+        {"stencil zfail op != zpass op", 0, 1, 7u, 1u, 0x010201u, -1},
+        {"stencil tested sfail op", 0, 1, 4u, 2u, 0x000004u, -1},
+        {"stencil three different ops", 0, 1, 6u, 5u, 0x030504u, -1},
+        {"stencil never, zfail op", 0, 1, 4u, 0u, 0x000300u, -1},
     };
     s_ge->color_test_enable = 0;
     for (unsigned i = 0; i < sizeof(st) / sizeof(st[0]); i++) {
@@ -6862,21 +6909,25 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
-    /* An agreeing state that textures from the framebuffer it draws keeps the two batches unless
-     * the alpha test reads the texel: the stencil batch would test what the colour batch drew. */
-    s_ge->clear = 0; s_ge->ztest_enable = 1; s_ge->ztest = 7u;
-    s_ge->stencil_test = 2u; s_ge->stencil_op = 0x020202u;
-    s_ge->tex_enable = 1; s_ge->tex_addr = s_ge->fbp; s_ge->tex_bufw = 512u; s_ge->tex_fmt = 3u;
-    s_ge->tex_w = 256; s_ge->tex_h = 256;
-    for (int t = 0; t < 2; t++) {
-        s_ge->atest_enable = t; s_ge->atest = 4u | (0x40u << 8) | (0xFFu << 16);
-        const int got = gpu_state_unsupported_reason(), want = t ? GEGPU_FALLBACK_STENCIL : -1;
-        if (got != want) {
-            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: agreeing ops, texture = framebuffer, "
-                            "alpha test %s gave %d, want %d\n", t ? "on" : "off", got, want);
-            ok = 0;
+    /* A state of more than one batch (agreeing ops, or stencil passes) that textures from the
+     * framebuffer it draws keeps its batches unless the alpha test reads the texel: a later batch
+     * would test texels an earlier one may have drawn. */
+    s_ge->clear = 0;
+    static const struct { const char *what; uint32_t op; } multi[2] = {
+        {"agreeing ops", 0x020202u}, {"stencil passes", 0x000004u},
+    };
+    for (int m = 0; m < 2; m++)
+        for (int t = 0; t < 2; t++) {
+            coherence_stencil_fallback_state(1);
+            s_ge->stencil_op = multi[m].op;
+            s_ge->atest_enable = t;
+            const int got = gpu_state_unsupported_reason(), want = t ? GEGPU_FALLBACK_STENCIL : -1;
+            if (got != want) {
+                fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s, texture = framebuffer, "
+                                "alpha test %s gave %d, want %d\n", multi[m].what, t ? "on" : "off", got, want);
+                ok = 0;
+            }
         }
-    }
     s_ge->tex_enable = 0; s_ge->atest_enable = 0;
     /* Write masks: a channel whose native bits are all masked or all written is the colour write
      * mask's; any other falls back. Clear mode checks RGB when it writes colour (0x100) and alpha
@@ -6944,9 +6995,8 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
     gegpu_fallback_counts(&c[0]);
     s_ge->clear = 0;
     switch (r) {
-    case GEGPU_FALLBACK_STENCIL:      /* a depth-tested stencil-fail INCR */
-        s_ge->stencil_enable = 1; s_ge->ztest_enable = 1;
-        s_ge->stencil_test = 2u; s_ge->stencil_op = 4u;
+    case GEGPU_FALLBACK_STENCIL:      /* agreeing ops, textured from the framebuffer, alpha-tested */
+        coherence_stencil_fallback_state(1);
         break;
     case GEGPU_FALLBACK_COLOR_TEST:    /* a modulated texel: psp.frag's colour is inexact */
         s_ge->color_test_enable = 1; s_ge->color_test = 2u;
@@ -18755,6 +18805,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipeline-clear-prewarm-retry") == 0) return coherence_run_pipeline_clear_prewarm(0, 1);
         if (strcmp(only, "dst-read") == 0) return coherence_run_dst_read();
         if (strncmp(only, "dst-read-", 9) == 0) return coherence_run_dst_read_one(only);
+        if (strcmp(only, "stencil-parity") == 0) return coherence_run_stencil_parity();
         if (strcmp(only, "stencil-once") == 0) return coherence_run_stencil_once();
         if (strcmp(only, "stencil-order") == 0) return coherence_run_stencil_order();
         if (strcmp(only, "stencil-parity") == 0) return coherence_run_stencil_parity();
