@@ -83,11 +83,11 @@ It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds 
 Smooth motion and Widescreen. **Ace** mode is Enhanced plus a game's own 60 FPS game logic: it ships for Hot Shots
 Tennis, and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose
 it, and Authentic and Enhanced are unchanged by it. *PAC-MAN Championship Edition* plays a stage, *Super Stardust
-Portable* reaches its menus, and fifteen more games have been seen to start or run. Other games are untested, or have
-had only a first launch with no input: in the maintainer's whole-library build of 2026-10-31, before v0.0.2 and
-v0.0.3, 326 of the 692 verified retail disc images drew at least one frame that way
-([how they were counted](docs/COMPATIBILITY.md#whole-library)). When a game needs something Nakagawa doesn't support,
-it stops and names what is missing.
+Portable* plays its first planet in the development version (`main`), and fifteen more games have been seen to
+start or run. Other games are untested, or have had only a first launch with no input: in the maintainer's
+whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of the 692 verified retail disc images drew at
+least one frame that way ([how they were counted](docs/COMPATIBILITY.md#whole-library)). When a game needs
+something Nakagawa doesn't support, it stops and names what is missing.
 
 **LittleBigPlanet** is Experimental, with no tier: on disc version 2.00, a private route reaches the first tutorial
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
@@ -151,7 +151,7 @@ You need:
 | --- | --- | --- |
 | *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file ships with Nakagawa. On the reference PC, a 2026-10-27 measurement of current main ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) ran at about 29.5 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
 | PAC-MAN Championship Edition | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). The rest of the game hasn't been tried. |
-| *Super Stardust Portable* | Title screen | Goes through its menus to difficulty select, then stops by name at a VFPU instruction Nakagawa doesn't support yet ([#326](https://github.com/Jstar269/Nakagawa-Recomp/issues/326)). |
+| *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and plays its first planet, with no game-specific code. It used to stop at a VFPU instruction after difficulty select. Nothing past the first planet has been checked, and its speed hasn't been measured. |
 | Fifteen more games, *LittleBigPlanet* among them | No tier | Seen to start or run, in the project's testing or in user reports, but not checked by the maintainer. Several reach menus or gameplay, most well below full speed. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) says how far each one gets. |
 | Any other PSP game | No tier | The player imports it, builds a package and names anything that isn't supported. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
 | Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
