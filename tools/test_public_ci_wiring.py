@@ -4237,12 +4237,13 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         self.assertEqual(self.fork.count("github.event.pull_request.head.sha"), 1)
         self.assertEqual(self.fork.count("github.event.pull_request.base.sha"), 1)
         self.assertEqual(self.fork.count("github.event.pull_request.number"), 1)
-        # The merge base and the trusted tree audit read the head too.
-        self.assertEqual(self.attest.count("${{ steps.target.outputs.head_sha }}"), 5)
+        # The merge base, the test-file class rule's step and the trusted tree audit read the head too.
+        self.assertEqual(self.attest.count("${{ steps.target.outputs.head_sha }}"), 6)
         # The event's base is only checked to be on the default branch; the verdict base is the merge base.
         self.assertEqual(self.attest.count("${{ steps.target.outputs.base_sha }}"), 1)
-        # The trusted tree audit reads it too, to hold the release manifest's binary waivers to the base.
-        self.assertEqual(self.attest.count("${{ steps.base.outputs.base_sha }}"), 4)
+        # The trusted tree audit reads it too, to hold the release manifest's binary waivers to the base,
+        # and so does the test-file class rule's step.
+        self.assertEqual(self.attest.count("${{ steps.base.outputs.base_sha }}"), 5)
         self.assertEqual(self.attest.count("${{ steps.target.outputs.number }}"), 1)
         self.assertIn("--attestation-target)", self.attest)
         # A run that resolves no pull request must fail: nothing in the job tolerates a failed step.

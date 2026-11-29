@@ -79,7 +79,9 @@ the cited section has the full rule.
 The maintainer admits every new public path; you cannot add a provenance entry. For each new file, say that you
 wrote it (with which AI tool, if any), or its source project, exact upstream revision and GPL-3.0-or-later
 compatible licence (Section 4). The **Trusted provenance attestation** check stays red until admission; that is
-expected. Edits to existing files: [`contrib-refresh`](CONTRIBUTING.md#provenance-controls).
+expected. A new project test the trusted [test-file class rule](CONTRIBUTING.md#new-test-files) covers needs no
+admission: `contrib-refresh` publishes it. Edits to existing files:
+[`contrib-refresh`](CONTRIBUTING.md#provenance-controls).
 
 ## 1. Sources and live preflight
 
@@ -139,7 +141,9 @@ swaps, cables) are the person's, never simulated or assumed, and the device writ
   failure. `--provenance-self-consistency` is a tripwire, not an attestation; release readiness requires the
   external trusted ledger.
 - Only the maintainer's admission adds or removes a public path (it changes `assets/public_source_profile.json`;
-  `tools/contrib_refresh.py` refuses it). An admission binds a path to its origin claim, so later edits need none
+  `tools/contrib_refresh.py` refuses it), except a project test the trusted
+  [test-file class rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which `contrib_refresh.py`
+  publishes (and drops, once the ledger lists it under the rule). An admission binds a path to its origin claim, so later edits need none
   while that claim holds; changing a byte-identical import, or recording it as LOCAL DELTA, needs the maintainer's
   approval of the new bytes ([admission](CONTRIBUTING.md#what-admission-means-for-your-pull-request),
   [byte-identical rows](docs/PUBLICATION_READINESS.md#byte-identical-manifest-rows)).
