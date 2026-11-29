@@ -64,7 +64,8 @@
  *    refreshed per state build (pending batches submit first), so the one remaining
  *    approximation is overlapping primitives INSIDE a single batch reading the
  *    pre-batch destination — the standard shader-blend hazard, same as PPSSPP. Points
- *    avoid it: one on a pixel its batch drew opens the next batch (point_batch_place).
+ *    and lines avoid it: one on a pixel its batch drew opens the next batch
+ *    (dst_batch_place).
  *  - Stencil (the PSP keeps it in destination alpha): the fragment shader runs ge.c's
  *    stencil test and ops against the destination snapshot, with pipeline blending off.
  *    Where the depth test runs, its fail op (unless it always passes) and the stencil-fail
@@ -93,9 +94,10 @@
  *  - Write masks: a channel whose native bits are all masked or all written maps to the
  *    colour write mask; any other mask (and in clear mode an alpha mask that is not) falls
  *    back to ge.c (gpu_state_unsupported_reason).
- *  - Lines: an untextured line runs ge.c draw_line_vtx's DDA here and draws its pixels as
- *    one-pixel quads (hook_line). A point is a one-pixel quad with ge.c's values (hook_point).
- *    Textured lines, clear-mode points and textured points with mip levels fall back to ge.c.
+ *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
+ *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
+ *    one-pixel quad with ge.c's values (hook_point). Lines whose filter pick is linear,
+ *    textures with mip levels on a line or a point, and clear-mode points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
@@ -9467,28 +9469,146 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * takes the minor coordinate at the centre of each major-axis pixel, truncated
  * (PSP-GE-RASTER-001 e-line0..2); colour, depth and fog are interpolated at that centre with the
  * parameter clamped to the segment and truncated; a pixel outside the depth range is dropped.
- * psp.frag then runs the same fragment stage as for any primitive. A textured line stays on
- * ge.c: its filter and level come from the line's footprint, and nearest sampling there
- * truncates the coordinate where psp.frag first rounds it to 1/4096 of a texel. */
+ * psp.frag then runs the same fragment stage as for any primitive.
+ *
+ * A textured line (#3284) samples each pixel at the texel coordinate ge.c gives it: interpolated at
+ * the same clamped parameter and, in transform mode, divided by the interpolated rw. ge.c picks the
+ * filter from the line's footprint (the coordinate's change per major-axis pixel; above one texel
+ * squared it minifies), so the CPU makes the same pick per pixel. Where that pick is nearest, ge.c
+ * returns texel floor(u), and the quad carries the centre of that texel, constant across it:
+ * psp.frag's 1/4096 rounding keeps it, and either Vulkan filter returns that texel (a coordinate
+ * interpolated across the quad would be rounded first, and a value a few ulps below a texel edge
+ * would sample the next texel). Four kinds stay on ge.c (line_tex_forced: GEGPU_FALLBACK_LINE, or
+ * GEGPU_FALLBACK_COLOR_TEST): a line whose pick is linear on any pixel, whose weights psp.frag
+ * computes in floating point where ge.c truncates to 1/16; a texture with mip levels, whose level
+ * comes from ge.c's level of detail; a texture that overlaps the framebuffer the line draws
+ * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
+ * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
+ * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
+ * exactly (color_test_colour_inexact).
+ *
+ * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
+ * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
+ * parity with ge.c, not PSP measurements: the PSP's texture coordinate along a line is unmeasured. */
+
+/* SR_GPU_LINE_MUTANT (gpu-line-mutants in mk/selftests.mk) breaks the textured line path one way
+ * per value, each of which the lines case must catch; 0, the default, is the real code. */
+#ifndef SR_GPU_LINE_MUTANT
+#define SR_GPU_LINE_MUTANT 0
+#endif
+
+static int dst_batch_place(Batch *b, const uint32_t *px, int n);
+static void point_batch_note(const Batch *b);
+
 static float line_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
-typedef struct LinePx { int x, y, r, g, b, a; float z, fog; } LinePx;
+typedef struct LinePx { int x, y, r, g, b, a; float z, fog, u, v; } LinePx;
 
 static void line_put_run(const LinePx *p, int xmajor, int len, int dir) {
     float x0 = (float)p->x, y0 = (float)p->y, x1 = x0 + 1.0f, y1 = y0 + 1.0f;
     if (xmajor) { if (dir < 0) x0 -= (float)(len - 1); else x1 += (float)(len - 1); }
     else        { if (dir < 0) y0 -= (float)(len - 1); else y1 += (float)(len - 1); }
-    put_vert(x0, y0, p->z, 1.0f, 0.0f, 0.0f, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y0, p->z, 1.0f, 0.0f, 0.0f, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y1, p->z, 1.0f, 0.0f, 0.0f, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x0, y0, p->z, 1.0f, 0.0f, 0.0f, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y1, p->z, 1.0f, 0.0f, 0.0f, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x0, y1, p->z, 1.0f, 0.0f, 0.0f, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x1, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x0, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
 }
 
 static int line_same(const LinePx *a, const LinePx *b) {
     return a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a && a->z == b->z &&
-           a->fog == b->fog;
+           a->fog == b->fog && a->u == b->u && a->v == b->v;
+}
+
+/* ge.c draw_line_vtx's DDA for one line: the major axis, its first pixel and direction, and the
+ * pixel count. */
+typedef struct LineDda { float len, a_major, d_major, a_minor, d_minor; int steps, xmajor, p0, dir; } LineDda;
+
+static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
+    const float dx = B->x - A->x, dy = B->y - A->y;
+    d->len = fmaxf(fabsf(dx), fabsf(dy));
+    d->steps = (int)d->len;
+    if (d->steps < 1) d->steps = 1;
+    if (d->steps > 2048) d->steps = 2048;
+#if SR_GPU_LINE_MUTANT == 4
+    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : fabsf(dx) >= fabsf(dy);
+#else
+    d->xmajor = fabsf(dx) >= fabsf(dy);
+#endif
+    d->a_major = d->xmajor ? A->x : A->y; d->d_major = d->xmajor ? dx : dy;
+    d->a_minor = d->xmajor ? A->y : A->x; d->d_minor = d->xmajor ? dy : dx;
+    d->p0 = (int)floorf(d->a_major); d->dir = d->d_major < 0.0f ? -1 : 1;
+}
+
+/* The unclamped parameter of the centre of major-axis pixel `p`. */
+static float line_param(const LineDda *d, int p) {
+    return d->d_major != 0.0f ? ((float)p + 0.5f - d->a_major) / d->d_major : 0.0f;
+}
+
+/* ge.c draw_line_vtx's texel coordinate at clamped parameter `t`, and its footprint verdict
+ * (tex_footprint_rho2 above 1: minified). */
+static int line_texel(const GeVtx *A, const GeVtx *B, int persp, float t, float len, float *pu, float *pv) {
+    float du_dt = B->u - A->u;
+    float dv_dt = B->v - A->v;
+    float u = A->u + du_dt * t;
+    float v = A->v + dv_dt * t;
+    if (persp) {
+        const float rw = A->rw + (B->rw - A->rw) * t;
+        if (rw != 0.0f) {
+            const float drw_dt = B->rw - A->rw;
+            u /= rw; v /= rw;
+            du_dt = (du_dt - u * drw_dt) / rw;
+            dv_dt = (dv_dt - v * drw_dt) / rw;
+        }
+    }
+    const float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
+    const float su = du_dt * inv_len, sv = dv_dt * inv_len;
+    *pu = u; *pv = v;
+#if SR_GPU_LINE_MUTANT == 5
+    (void)su; (void)sv;
+    return 0;
+#else
+    return fmaxf(su * su + sv * sv, 0.0f) > 1.0f;
+#endif
+}
+
+/* Does the texture overlap the framebuffer the line draws? ge.c then samples guest VRAM as the
+ * primitive's earlier lines leave it, and a texel past the target's last row reads whatever VRAM
+ * holds there; the GPU path samples a snapshot of the target image (Batch.tsnap). */
+static int line_tex_reads_own_fb(void) {
+    const GeState *g = s_ge;
+    if (!is_vram(g->tex_addr) || !is_vram(g->fbp)) return 0;
+    const uint64_t fb0 = vram_off(g->fbp), t0 = vram_off(g->tex_addr);
+    const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
+    const uint64_t t1 = t0 + tex_span_size(g->tex_bufw, g->tex_w, g->tex_h);
+    return t0 < fb1 && fb0 < t1;
+}
+
+/* Why a textured line stays on ge.c, or -1 when the GPU draws it exactly: mip levels, a texture
+ * that overlaps the line's own framebuffer, a filter pick that is linear on any of its pixels, or a
+ * colour test psp.frag cannot match. Each depends on the GE state and the line alone, so the lines
+ * of one primitive in one state all take the same side and never alternate between the two. */
+static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
+    const GeState *g = s_ge;
+    if (ge_tex_mip_active(g)) return GEGPU_FALLBACK_LINE;
+#if SR_GPU_LINE_MUTANT != 8
+    if (line_tex_reads_own_fb()) return GEGPU_FALLBACK_LINE;
+#endif
+    const int min_lin = (int)(g->tex_filter & 1u), mag_lin = (int)((g->tex_filter >> 8) & 1u);
+    if (min_lin && mag_lin) return GEGPU_FALLBACK_LINE;
+    if (min_lin || mag_lin) {
+        LineDda d;
+        line_dda(A, B, &d);
+        /* Through mode: the footprint is the same at every pixel. */
+        const int n = persp ? d.steps : 1;
+        for (int i = 0; i < n; i++) {
+            float u, v;
+            const int minified = line_texel(A, B, persp, line_clamp01(line_param(&d, d.p0 + i * d.dir)), d.len, &u, &v);
+            if (minified ? min_lin : mag_lin) return GEGPU_FALLBACK_LINE;
+        }
+    }
+    return color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
 }
 
 static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
@@ -9497,60 +9617,91 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int fb = fallback_hook_result(software_fallback_begin(textured ? GEGPU_FALLBACK_LINE : -1));
+    const int fb = fallback_hook_result(software_fallback_begin(textured ? line_tex_forced(A, B, persp) : -1));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
 
     /* ge.c draw_line_vtx, expression for expression. */
-    const float dx = B->x - A->x, dy = B->y - A->y;
-    const float len = fmaxf(fabsf(dx), fabsf(dy));
-    int steps = (int)len;
-    if (steps < 1) steps = 1;
-    if (steps > 2048) steps = 2048;
+    LineDda d;
+    line_dda(A, B, &d);
+    int steps = d.steps;
+#if SR_GPU_LINE_MUTANT == 1
+    if (textured) steps++;
+#endif
     const int use_fog = persp && s_ge->fog_enable && !s_ge->clear;
-    const int xmajor = fabsf(dx) >= fabsf(dy);
-    const float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
-    const float a_minor = xmajor ? A->y : A->x, d_minor = xmajor ? dy : dx;
-    const int p0 = (int)floorf(a_major), dir = d_major < 0.0f ? -1 : 1;
     const int flat = !s_ge->shade_gouraud;
 
+    /* Every pixel first, so that a state reading the destination can place the line's batch by
+     * the pixels it draws (dst_batch_place) before any of them is queued. */
     uint64_t vertex_started = cpu_profile_now();
-    unsigned verts = 0;
-    LinePx run; int run_len = 0, run_minor = 0;
+    static LinePx s_px[2049];
+    static int s_major[2049], s_minor[2049];
+    static uint32_t s_at[2049];
+    int n = 0, nat = 0;
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
-    for (int i = 0; i <= steps; i++) {
-        LinePx px; int have = 0, minor = 0;
-        if (i < steps) {
-            const int p = p0 + i * dir;
-            float t = d_major != 0.0f ? ((float)p + 0.5f - a_major) / d_major : 0.0f;
-            const int q = (int)floorf(a_minor + d_minor * t);
-            t = line_clamp01(t);
-            px.x = xmajor ? p : q; px.y = xmajor ? q : p; minor = q;
-            px.r = (int)(A->r + (B->r - A->r) * t); px.g = (int)(A->g + (B->g - A->g) * t);
-            px.b = (int)(A->b + (B->b - A->b) * t); px.a = (int)(A->a + (B->a - A->a) * t);
-            if (flat) { px.r = B->r; px.g = B->g; px.b = B->b; px.a = B->a; }
-            const float lz = A->z + (B->z - A->z) * t;
-            /* ge.c zrange_ok: a transform-mode pixel outside [minz, maxz] is dropped. */
-            have = !persp || ((int)lz >= (int)s_ge->minz && (int)lz <= (int)s_ge->maxz);
-            /* The depth ge.c stores (clamp_z) and its fog factor, which psp.frag truncates
-             * back from the middle of the factor's 1/256 step. */
-            px.z = lz < 0.0f ? 0.0f : lz > 65535.0f ? 65535.0f : (float)(uint16_t)lz;
-            const int fog = use_fog ? (int)(line_clamp01(A->fog + (B->fog - A->fog) * t) * 256.0f) : 256;
-            px.fog = ((float)fog + 0.5f) / 256.0f;
+    for (int i = 0; i < steps; i++) {
+        LinePx *px = &s_px[n];
+        const int p = d.p0 + i * d.dir;
+        float t = line_param(&d, p);
+        const int q = (int)floorf(d.a_minor + d.d_minor * t);
+        t = line_clamp01(t);
+        px->x = d.xmajor ? p : q; px->y = d.xmajor ? q : p;
+        px->r = (int)(A->r + (B->r - A->r) * t); px->g = (int)(A->g + (B->g - A->g) * t);
+        px->b = (int)(A->b + (B->b - A->b) * t); px->a = (int)(A->a + (B->a - A->a) * t);
+        if (flat) { px->r = B->r; px->g = B->g; px->b = B->b; px->a = B->a; }
+#if SR_GPU_LINE_MUTANT == 3
+        const float lz = A->z + (B->z - A->z) * (textured ? line_clamp01(t + 0.5f / d.len) : t);
+#else
+        const float lz = A->z + (B->z - A->z) * t;
+#endif
+        /* ge.c zrange_ok: a transform-mode pixel outside [minz, maxz] is dropped. */
+        if (persp && ((int)lz < (int)s_ge->minz || (int)lz > (int)s_ge->maxz)) continue;
+        /* The depth ge.c stores (clamp_z) and its fog factor, which psp.frag truncates
+         * back from the middle of the factor's 1/256 step. */
+        px->z = lz < 0.0f ? 0.0f : lz > 65535.0f ? 65535.0f : (float)(uint16_t)lz;
+        const int fog = use_fog ? (int)(line_clamp01(A->fog + (B->fog - A->fog) * t) * 256.0f) : 256;
+        px->fog = ((float)fog + 0.5f) / 256.0f;
+        px->u = px->v = 0.0f;
+        if (textured) {
+            float u, v;
+#if SR_GPU_LINE_MUTANT == 2
+            (void)line_texel(A, B, persp, line_clamp01(((float)p - d.a_major) / (d.d_major != 0.0f ? d.d_major : 1.0f)), d.len, &u, &v);
+#else
+            (void)line_texel(A, B, persp, t, d.len, &u, &v);
+#endif
+            /* Nearest (line_tex_forced): the centre of texel floor(u). */
+#if SR_GPU_LINE_MUTANT == 6
+            px->u = u; px->v = v;
+#else
+            px->u = floorf(u) + 0.5f; px->v = floorf(v) + 0.5f;
+#endif
         }
-        if (run_len && have && minor == run_minor && line_same(&run, &px)) { run_len++; continue; }
-        if (run_len) {
-            ensure_room(6);
-            const uint32_t first = s_nverts;
-            line_put_run(&run, xmajor, run_len, dir);
-            append(&b, first, 6);
-            verts += 6u;
-            run_len = 0;
-        }
-        if (have) { run = px; run_len = 1; run_minor = minor; }
+        s_major[n] = p; s_minor[n] = q;
+        if (px->x >= 0 && px->y >= 0 && px->x < FB_W && px->y < FB_H)
+            s_at[nat++] = (uint32_t)px->y * FB_W + (uint32_t)px->x;
+        n++;
     }
+#if SR_GPU_LINE_MUTANT != 7
+    if (!s_ge->clear) dst_batch_place(&b, s_at, nat);
+#endif
+    /* A run of pixels on one row or column, adjacent along the major axis, with equal values shares
+     * one quad. A dropped pixel ends a run: the pixels after it are not adjacent to it. */
+    unsigned verts = 0;
+    for (int i = 0; i < n;) {
+        int len = 1;
+        while (i + len < n && s_minor[i + len] == s_minor[i] && s_major[i + len] == s_major[i] + len * d.dir &&
+               line_same(&s_px[i], &s_px[i + len]))
+            len++;
+        ensure_room(6);
+        const uint32_t first = s_nverts;
+        line_put_run(&s_px[i], d.xmajor, len, d.dir);
+        append(&b, first, 6);
+        verts += 6u;
+        i += len;
+    }
+    if (!s_ge->clear) point_batch_note(&b);
     cpu_profile_vertex_done(vertex_started, verts);
     movie_note_write(s_cur, 0, 1, floorf(fminf(A->x, B->x)), floorf(fminf(A->y, B->y)),   /* #2111 */
                      floorf(fmaxf(A->x, B->x)) + 1.0f, floorf(fmaxf(A->y, B->y)) + 1.0f);
@@ -9582,22 +9733,26 @@ static float point_texel_axis(float u, int linear) {
  * the copy is stale. A point's quad covers one guest pixel at every render scale. s_point_stamp
  * marks the pixels of the open batch; s_point_open says which batch that is, and any other batch
  * last in the list (another primitive, a flush) opens a new one. A widescreen wing canvas draws
- * from s_wbatch, which s_point_open does not follow: there each such point is a batch of its own. */
+ * from s_wbatch, which s_point_open does not follow: there each such point is a batch of its own.
+ * Lines outside clear mode follow the same rule by the pixels they draw (dst_batch_place): a line
+ * never draws one pixel twice, and one that lands on a pixel an earlier line of the batch drew
+ * opens the next batch. */
 static uint32_t s_point_stamp[FB_W * FB_H], s_point_stamp_now = 1u;
 static struct { uint32_t flushgen, nbatch, first, count; } s_point_open;
 static uint8_t s_point_gen = 1u;
 
-static void point_batch_place(Batch *b, float x, float y) {
-    if (!batch_reads_dst(b)) { b->point = 0; return; }
+/* The same rule for a primitive drawing the guest pixels px[0, n) (y * FB_W + x, each inside the
+ * frame, no two equal): a line's pixels (hook_line), or a point's one. Returns 1 when one of them
+ * is a pixel the open batch drew, so the primitive opened the next batch. */
+static int dst_batch_place(Batch *b, const uint32_t *px, int n) {
+    if (!batch_reads_dst(b)) { b->point = 0; return 0; }
     const Batch *last = s_nbatch ? &s_batch[s_nbatch - 1u] : NULL;
     const int open = !s_wing_dst && last && last->point == s_point_gen && s_point_open.flushgen == s_flushgen &&
                      s_point_open.nbatch == s_nbatch && s_point_open.first == last->first &&
                      s_point_open.count == last->count;
-    const int inside = x >= 0.0f && y >= 0.0f && x < (float)FB_W && y < (float)FB_H;
-    const uint32_t px = inside ? (uint32_t)y * FB_W + (uint32_t)x : 0u;
-    const int hit = open && inside && s_point_stamp[px] == s_point_stamp_now;
+    int hit = 0;
+    for (int i = 0; open && !hit && i < n; i++) hit = s_point_stamp[px[i]] == s_point_stamp_now;
     if (!open || hit) {
-        if (hit) s_cnt_point_splits++;
         /* The new value never equals the last batch's, which batch_extends would join. */
         do s_point_gen = (uint8_t)(s_point_gen == 255u ? 1u : s_point_gen + 1u);
         while (last && last->point == s_point_gen);
@@ -9607,7 +9762,14 @@ static void point_batch_place(Batch *b, float x, float y) {
         }
     }
     b->point = s_point_gen;
-    if (inside) s_point_stamp[px] = s_point_stamp_now;
+    for (int i = 0; i < n; i++) s_point_stamp[px[i]] = s_point_stamp_now;
+    return hit;
+}
+
+static void point_batch_place(Batch *b, float x, float y) {
+    const int inside = x >= 0.0f && y >= 0.0f && x < (float)FB_W && y < (float)FB_H;
+    const uint32_t px = inside ? (uint32_t)y * FB_W + (uint32_t)x : 0u;
+    if (dst_batch_place(b, &px, inside)) s_cnt_point_splits++;
 }
 
 /* After append: the batch a point that reads the destination went into is the open one. */

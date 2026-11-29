@@ -1197,6 +1197,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --scale 4 --case lines
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case lines
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case lines
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt
@@ -1324,6 +1327,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants
 	@$(MAKE) --no-print-directory gpu-stencil-once-mutants
+	@$(MAKE) --no-print-directory gpu-line-mutants
 	@$(MAKE) --no-print-directory ge-first-bad-draw-selftest GE_FBD_SKIP_STATUS=0
 	@if [ -s "$(GPU_COHERENCE_SKIPS)" ]; then \
 		echo "SKIP gpu-coherence-selftest: $$(wc -l < "$(GPU_COHERENCE_SKIPS)" | tr -d ' ') SKIP lines from legs that exited 0 without running their path (not a PASS):"; \
@@ -1570,6 +1574,38 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 		if test $$result -eq 0; then cat $$bin.log; echo "dst-read mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "dst-read mutant $$m failed for another reason" >&2; exit 1; fi; \
 		echo "gpu-dst-read-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+# gpu-line-mutants — the lines case must kill each SR_GPU_LINE_MUTANT in ge_gpu.c (#3284), each of which
+# breaks the textured line path one way: 1 draws the last endpoint's pixel, 2 samples each pixel at its
+# leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
+# major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
+# the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
+# a line that reads the destination (the snapshot route), and 8 drops the rule that keeps a line whose
+# texture overlaps its own framebuffer on ge.c. Each builds its own binary and must fail
+# with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with
+# status 77.
+gpu-line-mutants: shader-verify $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for m in 1 2 3 4 5 6 7 8; do \
+		args="--case lines"; \
+		case $$m in \
+			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
+			5) kill="lines\]: tex-mag-linear-8888 list took the software fallback for [1-9]";; \
+			7) args="--dst-read snapshot --case lines"; kill="lines\]: tex-blend-twice-5551: [1-9][0-9]* pixels differ from ge.c";; \
+			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
+			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
+		esac; \
+		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \
+		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LINE_MUTANT=$$m -ffunction-sections -fdata-sections \
+			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
+			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		$$bin $$args > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 77; then echo "line mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
+		if test $$result -eq 0; then cat $$bin.log; echo "line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "line mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "gpu-line-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # gpu-stencil-once-mutants — the stencil-once case must kill each SR_GPU_STENCIL_ONCE_MUTANT in
