@@ -42,10 +42,22 @@ from pathlib import Path
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO = Path(TOOLS_DIR).parent
+#: Streaming read size for file SHA-256 digests (1 MiB, matching tools/nk_core/package_cache.py).
+HASH_CHUNK_BYTES = 1024 * 1024
 
 
 def sha256_hex(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
+
+
+def sha256_file_hex(path: str | Path, *, chunk_bytes: int | None = None) -> str:
+    """Hash *path* in bounded chunks without reading the whole file into memory."""
+    step = HASH_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while chunk := handle.read(step):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def git_commit() -> str | None:
@@ -233,7 +245,7 @@ def export_function(elf_path: str, addr: int, base: int, outdir: Path,
     if data is None or len(data) < size:
         raise SystemExit(f"could not read {size} bytes of function at {start:#x}")
 
-    src_sha = sha256_hex(Path(elf_path).read_bytes())
+    src_sha = sha256_file_hex(elf_path)
     meta = {
         "module": "main",
         "address": f"{start:#010x}",

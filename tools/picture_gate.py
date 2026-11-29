@@ -55,6 +55,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -64,6 +65,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -86,6 +88,10 @@ _STRIPPED_ENV = re.compile(r"^(SR_FBSNAP.*|SR_FBDUMP|SR_PADSCRIPT.*|SR_FLIGHT.*|
 # The presentation upscaler a run uses when its route does not name one: off, as Authentic is.
 DEFAULT_PRESENT_UPSCALE = "off"
 _FRAME_V = re.compile(r"^frame_v(\d+)\.ppm$")
+# Same axis limit as tools/pngcmp.py; header and block caps keep PPM reads bounded.
+MAX_PPM_AXIS = 8192
+MAX_PPM_HEADER_BYTES = 64 * 1024
+_PPM_BLOCK_BYTES = 64 * 1024
 
 
 class PictureError(Exception):
@@ -120,42 +126,79 @@ def format_percent(percent: float) -> str:
 
 # ---- reading pictures -----------------------------------------------------------------------
 
-def parse_ppm(data: bytes, label: str = "frame") -> Frame:
-    """Decode the exact binary P6 the runtime's capture service publishes."""
+def read_ppm_stream(stream: BinaryIO, label: str = "frame",
+                    prefix: bytes = b"") -> tuple[Frame, bytes]:
+    """Read a binary P6 PPM from ``stream`` in bounded pieces, returning ``(Frame, header)``."""
+    buf = bytearray(prefix)
     pos = 0
+
+    def ensure_byte() -> bool:
+        if pos < len(buf):
+            return True
+        if len(buf) >= MAX_PPM_HEADER_BYTES:
+            raise PictureError(f"{label}: PPM header exceeds {MAX_PPM_HEADER_BYTES} bytes")
+        chunk = stream.read(1)
+        if not chunk:
+            return False
+        buf.extend(chunk)
+        return True
+
     tokens: list[bytes] = []
     while len(tokens) < 4:
-        while pos < len(data) and data[pos:pos + 1].isspace():
+        while ensure_byte() and buf[pos:pos + 1].isspace():
             pos += 1
-        if pos < len(data) and data[pos:pos + 1] == b"#":
-            while pos < len(data) and data[pos:pos + 1] != b"\n":
+        if ensure_byte() and buf[pos:pos + 1] == b"#":
+            while ensure_byte() and buf[pos:pos + 1] != b"\n":
                 pos += 1
             continue
         start = pos
-        while pos < len(data) and not data[pos:pos + 1].isspace():
+        while ensure_byte() and not buf[pos:pos + 1].isspace():
             pos += 1
         if start == pos:
             raise PictureError(f"{label}: truncated PPM header")
-        tokens.append(data[start:pos])
-    pos += 1  # exactly one whitespace byte separates the header from the pixels
-    if tokens[0] != b"P6":
-        raise PictureError(f"{label}: not a binary P6 PPM")
+        token = bytes(buf[start:pos])
+        if not tokens and token != b"P6":
+            raise PictureError(f"{label}: not a binary P6 PPM")
+        tokens.append(token)
+
     try:
         width, height, maxval = (int(t) for t in tokens[1:])
     except ValueError:
         raise PictureError(f"{label}: malformed PPM header") from None
     if width <= 0 or height <= 0 or maxval != 255:
         raise PictureError(f"{label}: unsupported PPM geometry {width}x{height} maxval={maxval}")
+    if width > MAX_PPM_AXIS or height > MAX_PPM_AXIS:
+        raise PictureError(f"{label}: PPM geometry {width}x{height} exceeds the {MAX_PPM_AXIS}-pixel axis limit")
+    if pos >= len(buf):
+        raise PictureError(f"{label}: truncated PPM header")
+    header_end = pos + 1  # exactly one whitespace byte separates the header from the pixels
+    header = bytes(buf[:header_end])
+    extra = buf[header_end:]
+
     need = width * height * 3
-    pixels = data[pos:pos + need]
-    if len(pixels) != need or len(data) != pos + need:
-        raise PictureError(f"{label}: PPM holds {len(data) - pos} pixel bytes, expected {need}")
-    return Frame(width, height, pixels)
+    if len(extra) > need:
+        raise PictureError(f"{label}: PPM holds more than the expected {need} pixel bytes")
+    pixels = bytearray(extra)
+    remaining = need - len(pixels)
+    while remaining > 0:
+        chunk = stream.read(min(remaining, _PPM_BLOCK_BYTES))
+        if not chunk:
+            raise PictureError(f"{label}: PPM holds {len(pixels)} pixel bytes, expected {need}")
+        pixels.extend(chunk)
+        remaining -= len(chunk)
+    if stream.read(1):
+        raise PictureError(f"{label}: PPM holds extra pixel bytes beyond expected {need}")
+    return Frame(width, height, bytes(pixels)), header
+
+
+def parse_ppm(data: bytes, label: str = "frame") -> Frame:
+    """Decode the exact binary P6 the runtime's capture service publishes."""
+    return read_ppm_stream(io.BytesIO(data), label)[0]
 
 
 def _read_picture(path: Path, *,
-                  observe_png: Callable[[bytes], object] | None = None) -> Frame | bytes:
-    """Read a checked PNG frame or the original bytes for P6 parsing."""
+                  observe_png: Callable[[bytes], object] | None = None) -> tuple[Frame, bytes | None]:
+    """Read a checked PNG or P6 PPM frame; return ``(Frame, ppm_header_or_None)``."""
     import pngcmp  # the project's RGB PNG subset
 
     path = Path(path)
@@ -163,7 +206,7 @@ def _read_picture(path: Path, *,
         with path.open("rb") as stream:
             prefix = stream.read(len(pngcmp.PNG_SIGNATURE))
             if prefix != pngcmp.PNG_SIGNATURE:
-                return prefix + stream.read()
+                return read_ppm_stream(stream, path.name, prefix)
             if observe_png is not None:
                 observe_png(prefix)
             width, height, pixels = pngcmp.decode_pixels(stream, path, observe_png)
@@ -171,12 +214,11 @@ def _read_picture(path: Path, *,
         raise PictureError(f"{path.name}: {exc.strerror or exc}") from None
     except SystemExit as exc:
         raise PictureError(str(exc)) from None
-    return Frame(width, height, pixels)
+    return Frame(width, height, pixels), None
 
 
 def load_picture(path: Path) -> Frame:
-    picture = _read_picture(path)
-    return picture if isinstance(picture, Frame) else parse_ppm(picture, Path(path).name)
+    return _read_picture(path)[0]
 
 
 # ---- the metric -----------------------------------------------------------------------------
@@ -313,16 +355,13 @@ def accept(frame: Path, reference: Path, commit: str | None = None,
            slice_us: int = DEFAULT_SLICE_US, present_upscale: str | None = None) -> dict:
     """Store ``frame`` as the reference. Only an explicit command ever replaces one."""
     target = _check_reference_destination(reference)
-    source = _read_picture(frame)
-    if isinstance(source, Frame):
-        return _store_reference(target, source, None, commit, slice_us, present_upscale)
-    got = parse_ppm(source, Path(frame).name)
-    return _store_reference(target, got, source, commit, slice_us, present_upscale)
+    got, ppm_header = _read_picture(frame)
+    return _store_reference(target, got, ppm_header, commit, slice_us, present_upscale)
 
 
-def _store_reference(reference: Path, got: Frame, original_ppm: bytes | None,
+def _store_reference(reference: Path, got: Frame, original_ppm_header: bytes | None,
                      commit: str | None, slice_us: int, present_upscale: str | None) -> dict:
-    parts = ((original_ppm,) if original_ppm is not None
+    parts = ((original_ppm_header, got.pixels) if original_ppm_header is not None
              else (b"P6\n%d %d\n255\n" % (got.width, got.height), got.pixels))
     reference.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
@@ -528,28 +567,28 @@ def run_route(route_path: Path, runs: int = 1, work_root: Path | None = None,
             frames.append(frame)
         first_hash = hashlib.sha256()
         try:
-            first = _read_picture(frames[0], observe_png=first_hash.update if len(frames) > 1 else None)
-            first_ppm = first if isinstance(first, bytes) else None
-            got = parse_ppm(first, frames[0].name) if isinstance(first, bytes) else first
+            got, first_ppm_header = _read_picture(
+                frames[0], observe_png=first_hash.update if len(frames) > 1 else None
+            )
         except PictureError as exc:
             return title, Verdict(FAIL, f"unreadable-frame ({exc})")
-        del first
         # A repeat must match the verified first capture. PNG repeats compare the SHA-256 of
         # their encoded bytes, taken during the bounded decode, so no file is read twice; each
         # decoded repeat is released before the next one is read.
         for other in frames[1:]:
             later_hash = hashlib.sha256()
             try:
-                later = _read_picture(other, observe_png=later_hash.update)
-                if isinstance(later, Frame) or first_ppm is None:
-                    if first_ppm is None and isinstance(later, Frame) and later_hash.digest() == first_hash.digest():
+                later, later_ppm_header = _read_picture(other, observe_png=later_hash.update)
+                if later_ppm_header is None or first_ppm_header is None:
+                    if (first_ppm_header is None and later_ppm_header is None
+                            and later_hash.digest() == first_hash.digest()):
                         del later
                         continue
                     return title, Verdict(FAIL, "nondeterministic encoded picture differs")
-                if later == first_ppm:
+                if later_ppm_header == first_ppm_header and later.pixels == got.pixels:
                     del later
                     continue
-                pct = judge(compare_frames(got, parse_ppm(later, other.name)), 0.0)
+                pct = judge(compare_frames(got, later), 0.0)
             except PictureError as exc:
                 return title, Verdict(FAIL, f"nondeterministic unreadable-frame ({exc})")
             return title, Verdict(FAIL, f"nondeterministic {pct.detail}", pct.percent,
@@ -557,13 +596,13 @@ def run_route(route_path: Path, runs: int = 1, work_root: Path | None = None,
         if accept_frame:
             try:
                 target = _check_reference_destination(reference)
-                meta = _store_reference(target, got, first_ppm, None,
+                meta = _store_reference(target, got, first_ppm_header, None,
                                         slice_us_of(env), present_upscale_of(env))
             except PictureError as exc:
                 return title, Verdict(NOT_RUN, f"accept-refused ({exc})")
             return title, Verdict(ACCEPTED, f"{meta['width']}x{meta['height']} "
                                             f"commit={meta['commit']} {how}")
-        del first_ppm
+        del first_ppm_header
         ref = _read_reference(reference)
         verdict = ref if isinstance(ref, Verdict) else judge(compare_frames(ref, got, threshold), max_percent)
         if verdict.status == FAIL:

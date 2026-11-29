@@ -182,6 +182,102 @@ class FileAndVerdictTests(Base):
             with self.subTest(name), self.assertRaises(pg.PictureError):
                 pg.parse_ppm(data)
 
+    def test_ppm_axis_limit_accepts_8192_and_refuses_8193_before_reading_pixels(self):
+        limit = pg.MAX_PPM_AXIS
+        self.assertEqual(limit, pngcmp.MAX_AXIS)
+        row_px = bytes((i * 7) & 0xFF for i in range(limit * 3))
+        for w, h in ((limit, 1), (1, limit)):
+            with self.subTest(accepted=f"{w}x{h}"):
+                path = self.dir / f"ok-{w}x{h}.ppm"
+                path.write_bytes(b"P6\n%d %d\n255\n" % (w, h) + row_px)
+                loaded = pg.load_picture(path)
+                self.assertEqual((loaded.width, loaded.height), (w, h))
+                self.assertEqual(loaded.pixels, row_px)
+
+        for w, h in ((limit + 1, 1), (1, limit + 1)):
+            with self.subTest(refused=f"{w}x{h}"):
+                header = b"P6\n%d %d\n255\n" % (w, h)
+                data = header + b"\xAA" * 1024
+                stream = io.BytesIO(data)
+                reads = []
+                bytes_read = 0
+
+                def tracked_read(size=-1, _stream=stream, _reads=reads):
+                    nonlocal bytes_read
+                    _reads.append(size)
+                    chunk = io.BytesIO.read(_stream, size)
+                    bytes_read += len(chunk)
+                    return chunk
+
+                with patch.object(Path, "open", return_value=stream), \
+                        patch.object(stream, "read", side_effect=tracked_read):
+                    with self.assertRaisesRegex(pg.PictureError, "axis limit"):
+                        pg.load_picture(Path("over.ppm"))
+                self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+                self.assertLessEqual(bytes_read, len(header))
+                with self.assertRaisesRegex(pg.PictureError, "axis limit"):
+                    pg.parse_ppm(data)
+
+    def test_ppm_bounded_reads_and_header_declaring_more_than_file_holds(self):
+        # Valid PPM read uses bounded positive read sizes (no unbounded stream.read()).
+        valid = b"P6\n%d %d\n255\n" % (W, H) + pixels()
+        stream = io.BytesIO(valid)
+        reads = []
+
+        def track(st, log):
+            def _read(size=-1):
+                log.append(size)
+                return io.BytesIO.read(st, size)
+            return _read
+
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=track(stream, reads)):
+            loaded = pg.load_picture(Path("valid.ppm"))
+        self.assertEqual(loaded, frame())
+        self.assertTrue(reads)
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+
+        # Header declares 8192x8192 (201,326,592 pixel bytes) while the file holds only 5 bytes.
+        huge_decl = b"P6\n8192 8192\n255\n12345"
+        stream = io.BytesIO(huge_decl)
+        reads = []
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=track(stream, reads)):
+            with self.assertRaisesRegex(pg.PictureError, "expected 201326592"):
+                pg.load_picture(Path("truncated-huge.ppm"))
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+
+        # Extra trailing bytes beyond the declared pixels are refused after one probe byte.
+        header = b"P6\n1 1\n255\n"
+        trailing = header + b"\x01\x02\x03" + b"\xFF" * (256 * 1024)
+        stream = io.BytesIO(trailing)
+        bytes_read = 0
+        reads = []
+
+        def tracked_trailing(size=-1):
+            nonlocal bytes_read
+            reads.append(size)
+            chunk = io.BytesIO.read(stream, size)
+            bytes_read += len(chunk)
+            return chunk
+
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=tracked_trailing):
+            with self.assertRaisesRegex(pg.PictureError, "extra|more than"):
+                pg.load_picture(Path("trailing.ppm"))
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+        self.assertEqual(bytes_read, len(header) + 3 + 1)
+
+        # Header comment exceeding MAX_PPM_HEADER_BYTES is refused without reading the rest.
+        long_hdr = b"P6\n#" + b"x" * (pg.MAX_PPM_HEADER_BYTES + 1024) + b"\n1 1\n255\n\x00\x00\x00"
+        stream = io.BytesIO(long_hdr)
+        reads = []
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=track(stream, reads)):
+            with self.assertRaisesRegex(pg.PictureError, "header exceeds"):
+                pg.load_picture(Path("long-header.ppm"))
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+
 
 class AcceptTests(Base):
     def test_accept_uses_one_input_open_and_hashes_the_written_ppm(self):

@@ -986,5 +986,22 @@ class Sdl3DiscoveryCostTests(unittest.TestCase):
             self.assertFalse(hasattr(nk_doctor_checks, name), name)
 
 
+class PrivateExtensionTests(unittest.TestCase):
+    """Compressed PSP UMD disc images (.zso) are refused as tracked private files (#3273)."""
+
+    def test_zso_is_a_private_extension_and_fails_repository_contract(self) -> None:
+        self.assertIn(".zso", nk_doctor_core.PRIVATE_EXTENSIONS)
+        with tempfile.TemporaryDirectory(prefix="nk_doctor_zso_") as tmp:
+            root = Path(tmp)
+            run_git(["init", "-q"], cwd=root, check=True, capture_output=True)
+            (root / "disc.zso").write_bytes(b"ZISO")
+            run_git(["add", "-f", "disc.zso"], cwd=root, check=True, capture_output=True)
+            report = nk_doctor_core.Report(root, "build")
+            nk_doctor_checks.check_repository_contract(report)
+        tracked = [r for r in report.results if r.code == "GIT_TRACKED_PRIVATE"]
+        self.assertEqual([r.status for r in tracked], ["FAIL"])
+        self.assertIn("disc.zso", tracked[0].detail or "")
+
+
 if __name__ == "__main__":
     unittest.main()

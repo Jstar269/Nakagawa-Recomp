@@ -5,10 +5,13 @@
 # Unit tests for tools/frame_capture_check.py: frame numbering, black/stale detection,
 # capture-result accounting, present-gap classification. Synthetic frames only.
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -52,6 +55,54 @@ class PpmParseTest(unittest.TestCase):
             p = Path(d) / "frame_0001.ppm"
             p.write_bytes(b"not a ppm")
             self.assertIsNone(fcc.parse_ppm(p))
+
+    def test_size_limit_exact_accepted_over_refused_and_read_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "frame_0001.ppm"
+            write_ppm(p, 4, 3, 128)
+            exact = len(p.read_bytes())
+
+            requested = []
+            real_open = Path.open
+
+            class RecordingHandle:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def read(self, size=-1):
+                    requested.append(size)
+                    return self._inner.read(size)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(path_self, mode="r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == p.resolve() and "b" in mode:
+                    return RecordingHandle(handle)
+                return handle
+
+            with mock.patch.object(fcc, "MAX_PPM_BYTES", exact), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                parsed = fcc.parse_ppm(p)
+            self.assertIsNotNone(parsed)
+            self.assertEqual((parsed[0], parsed[1]), (4, 3))
+            self.assertEqual(requested, [exact + 1])
+
+            requested.clear()
+            with mock.patch.object(fcc, "MAX_PPM_BYTES", exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                with self.assertRaisesRegex(fcc.FrameCaptureError, "exceeds the .* capture limit"):
+                    fcc.parse_ppm(p)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = fcc.main(["--dir", d])
+            self.assertEqual(rc, 1)
+            self.assertIn("verdict=hard-error", out.getvalue())
+            self.assertEqual(requested, [exact, exact])
 
 
 class BlackAndStaleTest(unittest.TestCase):
@@ -413,6 +464,52 @@ class RunCheckTest(unittest.TestCase):
             res = fcc.run_check(d, None, None)
             self.assertEqual(res["total_frames"], 2)
             self.assertEqual(res["frames"][0]["frame"], 8300)
+
+    def test_classify_log_streams_without_whole_file_read(self) -> None:
+        from typing import TextIO, cast
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "stderr.log"
+            log.write_text(
+                ("x" * 5000) + "\nFBSNAP f=40 swapchain capture -> frame_0040.ppm (result=1)\n",
+                encoding="utf-8",
+            )
+            read_called = False
+            iterated = False
+            real_open = Path.open
+
+            class RecordingHandle:
+                def __init__(self, inner: TextIO) -> None:
+                    self._inner: TextIO = inner
+
+                def read(self, size: int = -1) -> str:
+                    nonlocal read_called
+                    read_called = True
+                    return self._inner.read(size)
+
+                def __iter__(self):
+                    nonlocal iterated
+                    iterated = True
+                    return iter(self._inner)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == log.resolve():
+                    return RecordingHandle(cast(TextIO, handle))
+                return handle
+
+            with mock.patch.object(Path, "open", wrapped_open):
+                res = fcc.classify_log(str(log))
+            self.assertFalse(read_called)
+            self.assertTrue(iterated)
+            self.assertEqual(len(res["capture_results"]), 1)
 
 
 if __name__ == "__main__":

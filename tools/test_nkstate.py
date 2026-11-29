@@ -17,6 +17,8 @@ import re
 import struct
 import unittest
 from pathlib import Path
+from typing import BinaryIO, cast
+from unittest import mock
 
 from tools import nkstate
 
@@ -204,6 +206,57 @@ class WriterTest(unittest.TestCase):
                 self.assertEqual(nkstate.main(["info", str(path)]), 2)
             self.assertTrue(out.getvalue().startswith("REFUSED truncated"))
 
+    def test_info_enforces_size_limit_and_bounded_read_size(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+
+        good = _good()
+        exact = len(good)
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        with tempfile.TemporaryDirectory(prefix="nkstate_bound_") as tmp:
+            path = Path(tmp) / "x.nkstate"
+            path.write_bytes(good)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == path.resolve() and "b" in mode:
+                    return RecordingHandle(cast(BinaryIO, handle))
+                return handle
+
+            out = io.StringIO()
+            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(nkstate.main(["info", str(path)]), 0)
+            self.assertIn("segment 'SEGB' v2: 16 bytes", out.getvalue())
+            self.assertEqual(requested, [exact + 1])
+
+            requested.clear()
+            out = io.StringIO()
+            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(nkstate.main(["info", str(path)]), 2)
+            self.assertTrue(out.getvalue().startswith("REFUSED file-too-large"), out.getvalue())
+            self.assertEqual(requested, [exact])
+
 
 #: The line tests/native/nkstate_selftest.c writes for frame 42 with one digest "sched" of b"abc".
 PINNED_LINE = ("NKCKPT v=1 frame=42 n=1 "
@@ -312,6 +365,14 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(self._diff("".join(run), "".join(run[:2])), (3, "NOT_RUN ended-early a=4 b=2"))
         self.assertEqual(self._diff("", ""), (3, "NOT_RUN no-checkpoints a=0 b=0"))
         self.assertEqual(self._diff("NKCKPT v=1 frame=0 n=1\n", "")[0], 3)
+
+    def test_ckpt_diff_splits_unicode_line_separators_like_splitlines(self) -> None:
+        base_lines = [_line(f, [("sched", b"%d" % f)]).rstrip("\n") for f in range(3)]
+        clean = "\n".join(base_lines) + "\n"
+        for sep in ("\x0c", "\x0b", "\u2028"):
+            with self.subTest(sep=repr(sep)):
+                with_sep = "".join(f"{ln}{sep}noise\n" for ln in base_lines)
+                self.assertEqual(self._diff(with_sep, clean), (0, "MATCH checkpoints=3"))
 
 
 if __name__ == "__main__":

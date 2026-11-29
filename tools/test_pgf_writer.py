@@ -21,6 +21,9 @@ Layer 3 (refusals): malformed glyph sets are refused by name, never clamped.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import shutil
 import struct
@@ -29,6 +32,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import BinaryIO, cast
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -582,6 +587,111 @@ class PgfWriterReaderRoundTripTests(unittest.TestCase):
             self.assertEqual(char_line[2], "1", f"U+{code:04X} presence")
             self.assertEqual(draw_line[2:4], [str(glyph.width), str(glyph.height)])
             self.assertEqual(bytes.fromhex(draw_line[4]), _format2_raster(glyph))
+
+
+class GlyphSetInputBoundsTests(unittest.TestCase):
+    """Bounded reads for CLI glyph-set JSON inputs (issue #3273)."""
+
+    def test_exact_limit_accepted_over_refused_and_read_bounded(self) -> None:
+        payload = json.dumps(
+            {
+                "font_name": FONT_NAME,
+                "font_type": pgf_writer.DEFAULT_FONT_TYPE,
+                "glyphs": [
+                    {"code": 0x41, "width": 2, "height": 2, "samples": [1, 2, 3, 4]},
+                ],
+            }
+        ).encode("utf-8")
+        exact = len(payload)
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        with tempfile.TemporaryDirectory(prefix="pgf_writer_bound_") as tmp:
+            root = Path(tmp)
+            glyph_set = root / "glyphs.json"
+            glyph_set.write_bytes(payload)
+            out_ok = root / "ok.pgf"
+            out_over = root / "over.pgf"
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == glyph_set.resolve() and "b" in mode:
+                    return RecordingHandle(cast(BinaryIO, handle))
+                return handle
+
+            with mock.patch.object(pgf_writer, "MAX_GLYPH_SET_JSON_BYTES", exact), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = pgf_writer._main([str(out_ok), str(glyph_set)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_ok.is_file())
+            self.assertEqual(requested, [exact + 1])
+
+            requested.clear()
+            err = io.StringIO()
+            with mock.patch.object(pgf_writer, "MAX_GLYPH_SET_JSON_BYTES", exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stderr(err):
+                rc = pgf_writer._main([str(out_over), str(glyph_set)])
+            self.assertEqual(rc, 2)
+            self.assertIn("refused: glyph-set-too-large:", err.getvalue())
+            self.assertFalse(out_over.exists())
+            self.assertEqual(requested, [exact])
+
+    def test_glyph_set_json_larger_than_old_64mib_limit_is_accepted_when_image_fits(self) -> None:
+        old_limit = 4 * pgf_writer.MAX_IMAGE_SIZE
+        glyph_json = json.dumps(
+            {
+                "code": 0x41,
+                "width": 64,
+                "height": 64,
+                "samples": [15] * (64 * 64),
+            }
+        )
+        prefix = (
+            f'{{"font_name": {json.dumps(FONT_NAME)}, '
+            f'"font_type": {json.dumps(pgf_writer.DEFAULT_FONT_TYPE)}, '
+            f'"glyphs": [{glyph_json}]'
+        ).encode("utf-8")
+        pad_needed = old_limit + 1024 - len(prefix) - 1
+        with tempfile.TemporaryDirectory(prefix="pgf_writer_over_64mib_") as tmp:
+            root = Path(tmp)
+            glyph_set = root / "large_valid.json"
+            out_pgf = root / "large_valid.pgf"
+            with glyph_set.open("wb") as handle:
+                handle.write(prefix)
+                chunk = b" " * (1024 * 1024)
+                remaining = pad_needed
+                while remaining > 0:
+                    step = min(remaining, len(chunk))
+                    handle.write(chunk if step == len(chunk) else b" " * step)
+                    remaining -= step
+                handle.write(b"}")
+            self.assertGreater(glyph_set.stat().st_size, old_limit)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = pgf_writer._main([str(out_pgf), str(glyph_set)])
+            self.assertEqual(rc, 0, stderr.getvalue())
+            self.assertTrue(out_pgf.is_file())
+            image = out_pgf.read_bytes()
+            self.assertLessEqual(len(image), pgf_writer.MAX_IMAGE_SIZE)
+            validate_pgf_data(image)
 
 
 if __name__ == "__main__":

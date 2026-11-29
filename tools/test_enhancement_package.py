@@ -33,7 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any, Literal, overload
+from typing import Any, BinaryIO, Literal, cast, overload
 import unittest
 from unittest import mock
 
@@ -5858,6 +5858,75 @@ class TestPublishedPackages(_SynthTimingElfFixture):
                 validate_package(copy.deepcopy(package))
                 self.assertEqual(publish_audit.check_enhancement_packages({rel: (data, None)}), [])
 
+    #: Golden pins of the shipped version 1 packages (#3291): the package id, `compute_package_digest`
+    #: of the validated declaration (`enhancement_package_sha256` in the AOT cache key) and
+    #: `enhancement_declaration_fingerprint` of the file as read (`enhancement_declaration_sha256_v1`,
+    #: which the player recomputes in nk_title_manifest.c; test_title_manifest_parity checks that the
+    #: native value of each shipped file equals Python's). Either value changing rebuilds every
+    #: enhanced build of the title, so a change to the validator, the digest or the fingerprint must
+    #: leave a version 1 package with the values pinned here. Republishing a shipped package changes
+    #: its row in the same change.
+    _SHIPPED_PACKAGE_PINS = {
+        "ucus98701-60hz.json": (
+            "hst.timing.native_60hz",
+            "d15c09d86a73e72c656ef9c5ce332df4b40b145737a200ed90bd1196614fd2c6",
+            "6dc1044fcaba219d1ecead3153a0eed4e939c429543c0834d6821b464ff5779f",
+        ),
+        "ucus98744-60hz.json": (
+            "lbp.timing.native_60hz",
+            "d3a6622aac4c17649166d438f9d8558af52736fc70acee5f532165c4f389d2ef",
+            "d26a9b07511fb300bf936987a5afcfc8ffe94ca4c4c7f66f0a3a47094c01b428",
+        ),
+    }
+
+    def _shipped_package_path(self, name: str) -> Path:
+        path = ROOT / "assets" / "enhancements" / name
+        self.assertTrue(path.is_file(), f"pinned shipped package {name} is missing")
+        return path
+
+    def test_shipped_packages_keep_their_pinned_declaration_digest(self) -> None:
+        """`compute_package_digest` of each shipped package's validated declaration equals its pin,
+        computed directly and as the cache key records it, so a validator that adds, drops or changes a
+        field of a version 1 declaration, or reorders a list in it, fails here (the digest sorts object
+        keys, so key order alone is not a change). Shipped packages are published, so this covers the
+        published-package path of `validate_package()`."""
+        for name, (package_id, digest, _fingerprint) in self._SHIPPED_PACKAGE_PINS.items():
+            with self.subTest(package=name):
+                path = self._shipped_package_path(name)
+                validated = validate_package(load_package(path, reject_duplicate_keys=True))
+                self.assertEqual(validated["id"], package_id)
+                self.assertEqual(enhancement_package.compute_package_digest(validated), digest)
+                options = package_cache.enhancement_package_options({"ENHANCEMENT_PACKAGE": str(path)})
+                self.assertEqual(options["enhancement_package_sha256"], digest)
+
+    def test_shipped_packages_keep_their_pinned_declaration_fingerprint(self) -> None:
+        """`enhancement_declaration_fingerprint` of each shipped file as read equals its pin, computed
+        directly and as the cache key records it."""
+        for name, (_package_id, _digest, fingerprint) in self._SHIPPED_PACKAGE_PINS.items():
+            with self.subTest(package=name):
+                path = self._shipped_package_path(name)
+                declaration = load_package(path, reject_duplicate_keys=True)
+                self.assertEqual(package_cache.enhancement_declaration_fingerprint(declaration), fingerprint)
+                options = package_cache.enhancement_package_options({"ENHANCEMENT_PACKAGE": str(path)})
+                self.assertEqual(options["enhancement_declaration_sha256_v1"], fingerprint)
+
+    def test_version_1_epoch_copies_are_equal_and_pinned(self) -> None:
+        """The version 1 epoch string has two copies: enhancement_package's, which codegen writes in the
+        generated file's identity comment, and package_cache's, which the cache key records. Both are
+        the pinned string, and each shipped package's whole enhancement cache key is exactly its pins."""
+        epoch = "aot-enhancement-package-v1"
+        self.assertEqual(enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH, epoch)
+        self.assertEqual(package_cache.AOT_ENHANCEMENT_PACKAGE_EPOCH, epoch)
+        for name, (package_id, digest, fingerprint) in self._SHIPPED_PACKAGE_PINS.items():
+            with self.subTest(package=name):
+                path = self._shipped_package_path(name)
+                self.assertEqual(package_cache.enhancement_package_options({"ENHANCEMENT_PACKAGE": str(path)}), {
+                    "enhancement_package_epoch": epoch,
+                    "enhancement_package_id": package_id,
+                    "enhancement_package_sha256": digest,
+                    "enhancement_declaration_sha256_v1": fingerprint,
+                })
+
     def test_shipped_packages_are_experimental_until_released(self) -> None:
         """Section 9.10: a package the project ships declares "experimental": false only when
         its release entry under section 9.10 names it. Hot Shots Tennis was released by the
@@ -9029,6 +9098,114 @@ class TestReplayAtOddUpdateCount(_SynthTimingElfFixture):
             even = "SAB" * (self.REPLAY // 2)
             odd = even + "S"
             self.assertEqual(out, "|".join([even, odd, odd, even]) + "|")
+
+
+class TestExecutableReaderBounds(_SynthTimingElfFixture):
+    """Bounded reads for user-supplied executables in _executable_view and --publish (#3273)."""
+
+    DISC = "ULUS99999"
+    VERSION = "1.00"
+
+    def test_constant_matches_elf_bounds(self) -> None:
+        import elf_bounds
+        self.assertEqual(enhancement_package.MAX_EXECUTABLE_BYTES, elf_bounds.MAX_ELF_FILE_BYTES)
+
+    def test_executable_view_and_publish_enforce_limit_and_read_size(self) -> None:
+        from test_import_name_safety import build_synthetic_import_prx
+
+        with tempfile.TemporaryDirectory(prefix="enh_exec_bound_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            draft_elf_path = tmp / "draft.elf"
+            draft_elf_bytes, _ = build_synthetic_import_prx(b"sceDisplay", 0)
+            draft_elf_path.write_bytes(draft_elf_bytes)
+            draft_exact = len(draft_elf_bytes)
+
+            elf_path = tmp / "synth.elf"
+            elf_bytes = _write_synthetic_mips_elf(elf_path, self.words, self.entry)
+            pub_exact = len(elf_bytes)
+            private, symbols = self._make_package_and_symbols(elf_bytes)
+            priv_path = tmp / "synth-60hz.json"
+            priv_path.write_text(json.dumps(private), encoding="utf-8")
+            priv_path.with_suffix(".symbols.json").write_text(json.dumps(symbols), encoding="utf-8")
+            pub_ok = tmp / "pub_ok.json"
+            pub_over = tmp / "pub_over.json"
+            draft_over = tmp / "draft_over.json"
+
+            requested: list[int] = []
+            tracked = {draft_elf_path.resolve(), elf_path.resolve()}
+            real_open = Path.open
+
+            class RecordingHandle:
+                def __init__(self, inner: BinaryIO) -> None:
+                    self._inner: BinaryIO = inner
+
+                def read(self, size: int = -1) -> bytes:
+                    requested.append(size)
+                    return self._inner.read(size)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() in tracked and "b" in mode:
+                    return RecordingHandle(cast(BinaryIO, handle))
+                return handle
+
+            # Exact limit accepted for _executable_view and --publish.
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                _words, _imports, _starts, sha = enhancement_package._executable_view(draft_elf_path)
+                self.assertEqual(sha, hashlib.sha256(draft_elf_bytes).hexdigest())
+            self.assertEqual(requested, [draft_exact + 1])
+
+            requested.clear()
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                with mock.patch("sys.stdout", new=StringIO()):
+                    rc = enhancement_package.main([
+                        "--publish", str(priv_path), "--elf", str(elf_path), "--base", "0",
+                        "--disc-id", self.DISC, "--disc-version", self.VERSION, "--out", str(pub_ok),
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(pub_ok.is_file())
+            self.assertEqual(requested, [pub_exact + 1])
+
+            # One byte over the limit refused by _executable_view and --draft.
+            requested.clear()
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                with self.assertRaisesRegex(EnhancementPackageError, "exceeds the .* ELF input limit"):
+                    enhancement_package._executable_view(draft_elf_path)
+
+                err_draft = StringIO()
+                with mock.patch("sys.stderr", new=err_draft):
+                    rc_draft = enhancement_package.main([
+                        "--draft", str(draft_elf_path), "--title-id", "synthetic-allegrex-v1",
+                        "--out", str(draft_over),
+                    ])
+                self.assertEqual(rc_draft, 1)
+                self.assertIn("draft: FAIL:", err_draft.getvalue())
+                self.assertFalse(draft_over.exists())
+            self.assertEqual(requested, [draft_exact, draft_exact])
+
+            # One byte over the limit refused by --publish.
+            requested.clear()
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                err_pub = StringIO()
+                with mock.patch("sys.stderr", new=err_pub):
+                    rc_pub = enhancement_package.main([
+                        "--publish", str(priv_path), "--elf", str(elf_path), "--base", "0",
+                        "--disc-id", self.DISC, "--disc-version", self.VERSION, "--out", str(pub_over),
+                    ])
+                self.assertEqual(rc_pub, 1)
+                self.assertIn("publish: FAIL:", err_pub.getvalue())
+                self.assertFalse(pub_over.exists())
+            self.assertEqual(requested, [pub_exact])
 
 
 if __name__ == "__main__":
