@@ -99,6 +99,8 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   for unproven results; *no title-specific branch* and *title-specific HLE override*. Name exact commands and files
   (`python tools/import_audit_gate.py`, not "the import audit").
 - **Tracking.** Every new claim, roadmap item or milestone links its tracking issue.
+- **Closing keyword.** A pull request that finishes its issue says `Closes #N` in its body; `Tracks #N` leaves the
+  issue open after the merge, and the body then says what is left.
 - **Boundaries.** Widening an allow-list or match pattern adds refused cases that pin its edge.
 - **Indexes.** A new module under `tools/` needs an index entry: a module docstring whose first
   paragraph says what it does, or a row in `tools/README.md` (#1673; no row is needed when the docstring
@@ -133,7 +135,8 @@ brevity, but every line has to carry information. Reviewers flag:
 - **Terms.** A new word for something the docs already name; use the existing term (see Repository terms above).
 - **UI text.** Labels and messages that aren't short and plain, or that say more than the user needs to act.
 - **Pull request text.** Anything beyond what changed, the evidence for it, and what is not done or not verified.
-  No repeated summaries or decorative formatting.
+  No repeated summaries or decorative formatting. A pull request body carries no tool-generated footer or signature
+  line, such as "Generated with Claude Code"; AI assistance is disclosed by the commits' `Assisted-by:` lines.
 
 ## Review style
 
