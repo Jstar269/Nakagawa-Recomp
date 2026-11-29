@@ -5,10 +5,13 @@
 # Unit tests for tools/frame_capture_check.py: frame numbering, black/stale detection,
 # capture-result accounting, present-gap classification. Synthetic frames only.
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -52,6 +55,54 @@ class PpmParseTest(unittest.TestCase):
             p = Path(d) / "frame_0001.ppm"
             p.write_bytes(b"not a ppm")
             self.assertIsNone(fcc.parse_ppm(p))
+
+    def test_size_limit_exact_accepted_over_refused_and_read_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "frame_0001.ppm"
+            write_ppm(p, 4, 3, 128)
+            exact = len(p.read_bytes())
+
+            requested = []
+            real_open = Path.open
+
+            class RecordingHandle:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def read(self, size=-1):
+                    requested.append(size)
+                    return self._inner.read(size)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(path_self, mode="r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == p.resolve() and "b" in mode:
+                    return RecordingHandle(handle)
+                return handle
+
+            with mock.patch.object(fcc, "MAX_PPM_BYTES", exact), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                parsed = fcc.parse_ppm(p)
+            self.assertIsNotNone(parsed)
+            self.assertEqual((parsed[0], parsed[1]), (4, 3))
+            self.assertEqual(requested, [exact + 1])
+
+            requested.clear()
+            with mock.patch.object(fcc, "MAX_PPM_BYTES", exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                with self.assertRaisesRegex(fcc.FrameCaptureError, "exceeds the .* capture limit"):
+                    fcc.parse_ppm(p)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = fcc.main(["--dir", d])
+            self.assertEqual(rc, 1)
+            self.assertIn("verdict=hard-error", out.getvalue())
+            self.assertEqual(requested, [exact, exact])
 
 
 class BlackAndStaleTest(unittest.TestCase):

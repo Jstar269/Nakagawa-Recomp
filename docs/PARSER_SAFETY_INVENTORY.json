@@ -2589,6 +2589,60 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "Temporal frame-capture directory PPM and stderr log checker",
+      "id": "python-frame-capture-check",
+      "entry": "tools/frame_capture_check.py:_read_ppm_bytes; tools/frame_capture_check.py:parse_ppm; tools/frame_capture_check.py:analyze_frames; tools/frame_capture_check.py:classify_log",
+      "source_paths": [
+        "tools/frame_capture_check.py"
+      ],
+      "test_paths": [
+        "tools/test_frame_capture_check.py"
+      ],
+      "max_input": "tools/frame_capture_check.py:MAX_PPM_BYTES = 128 MiB per frame file (matching tools/pngcmp.py:MAX_FILE_BYTES, covering up to 8K 8-bit RGB captures), enforced by opening each PPM once and reading at most MAX_PPM_BYTES + 1 bytes; tools/frame_capture_check.py:classify_log streams the stderr log line by line.",
+      "tables_nesting": "Flat P6 PPM header and raster payload per frame file; line-oriented regex classification over stderr log; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/frame_capture_check.py:_read_ppm_bytes",
+          "tools/frame_capture_check.py:parse_ppm"
+        ]
+      },
+      "allocation_time": "Each PPM file is read up to MAX_PPM_BYTES + 1 bytes and hashed/averaged sequentially; stderr logs are streamed line by line.",
+      "failure_atomicity": "Oversized PPM files raise FrameCaptureError in parse_ppm, which analyze_frames records as a per-frame error so run_check sets verdict=hard-error (CLI exit 1) matching malformed frames.",
+      "harness": "tools/test_frame_capture_check.py:PpmParseTest; tools/test_frame_capture_check.py:LogClassificationTest",
+      "gap": "Per-frame PPM reads are byte-bounded and stderr logs are streamed; there is no cap on total frame file count in a directory or per-line length in stderr logs, and no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Malformed PPM headers, missing --log path rejection, exact-limit PPM acceptance, limit + 1 FrameCaptureError refusal (verdict=hard-error, exit 1), and bounded read-size verification."
+      ],
+      "resource_gaps": [
+        "No aggregate cap on the number of frame_*.ppm files scanned in a directory or per-line length in classify_log.",
+        "No seeded mutation or sanitizer campaign for this Python visual-check reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_frame_capture_check.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {
