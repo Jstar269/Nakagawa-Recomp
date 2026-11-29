@@ -271,14 +271,14 @@ _TEST_RULE_NOTICE = re.compile(
     r"|\(C\)\s"
     r"|\b(?:MIT|BSD|ISC|Apache|Mozilla|MPL|GPL|LGPL|AGPL|CC-BY|CC0|Unlicense|Zlib|WTFPL)"
     r"(?:[ -]?(?i:licen[cs]e)|-?[0-9])"
-    r"|(?i:\b(?:based" + _SEP + r"on|derived" + _SEP + r"from|taken" + _SEP + r"from|imported" + _SEP
-    + r"from|borrowed" + _SEP + r"from|courtesy" + _SEP + r"of))" + _SEP + r"[A-Z]"
+    r"|(?i:(?:\b(?:based" + _SEP + r"on|derived" + _SEP + r"from|taken" + _SEP + r"from|imported" + _SEP
+    + r"from|borrowed" + _SEP + r"from|courtesy" + _SEP + r"of)))" + _SEP + r"[A-Z]"
     # The same wording, any case, before the name of a project tests are commonly taken from.
-    r"|(?i:\b(?:based" + _SEP + r"on|from|same" + _SEP + r"(?:cases|tests|vectors|values|checks)" + _SEP
+    r"|(?i:(?:\b(?:based" + _SEP + r"on|from|same" + _SEP + r"(?:cases|tests|vectors|values|checks)" + _SEP
     + r"as|port(?:ed)?" + _SEP + r"(?:of|from)|courtesy" + _SEP + r"of)" + _SEP + r"(?:the" + _SEP + r")?"
-    r"(?:ppsspp|jpcsp|uofw|pspsdk|pspdev|ffmpeg|mame|rpcs3|dolphin|libretro|psplink)\b)"
-    r"|@author\b|\b[Ww]ritten" + _SEP + r"by" + _SEP + r"[A-Z]|(?i:\boriginal\s*:\s*https?://)"
-    r"|(?i:\(c\)\s+[a-z])"
+    r"(?:ppsspp|jpcsp|uofw|pspsdk|pspdev|ffmpeg|mame|rpcs3|dolphin|libretro|psplink)\b))"
+    r"|@author\b|\b[Ww]ritten" + _SEP + r"by" + _SEP + r"[A-Z]|(?i:(?:\boriginal\s*:\s*https?://))"
+    r"|(?i:(?:\(c\)\s+[a-z]))"
 )
 #: Encoded data the screen refuses outright: a long run of a base64 or hex alphabet, a long run
 #: of character escapes, a long list of numbers, or a long token with no whitespace in it.
