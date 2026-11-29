@@ -642,7 +642,7 @@ class PublicCiWiringTests(unittest.TestCase):
         makefile = read_makefile(ROOT)
         for target in ("gpu-coherence-pcache-mutant", "gpu-coherence-selftest-snapbar-mutants",
                        "gpu-coherence-twin-mutants", "gpu-coherence-selftest-movie-mutant",
-                       "gpu-stencil-once-mutants"):
+                       "gpu-stencil-once-mutants", "gpu-logic-op-mutants"):
             with self.subTest(target=target):
                 start = makefile.index(f"\n{target}:")
                 recipe = makefile[start:makefile.index("\n\n", start)]
