@@ -4432,6 +4432,401 @@ static void test_ge_vertex_cache_overwrite_wide(void) {
     printf("VERTEX_CACHE_OVERWRITE %s rewritten_vertex_bytes=%lu differing=%lu\n", name, rewritten, diff);
 }
 
+/* ---- List words in VRAM (#3288) ----
+ *
+ * A display list in VRAM, read through ge.c's list window and again with it off
+ * (SR_GE_LIST_WINDOW_DISABLE, the per-word load of every word). The skinned case: 160 small
+ * lit, fogged, textured, skinned and morphed PRIMs (indexed lists with shared indices and
+ * strips), with the bone matrices rewritten before every PRIM, the world matrix, the material
+ * and the vertex type between them, CALLs into a VRAM and a RAM sub-list, run once with no
+ * backend and once with a backend stand-in that says renderer bytes are pending (so every
+ * window is checked with the backend). The colour, the depth and the whole GE state must be the
+ * same with the window on and off, and with it on the list's VRAM words must cost at most one
+ * check per eight words, where the per-word load costs one each. The depth case: list words in
+ * a depth surface the list's own clear rewrites (the new bytes live in ge.c's depth buffer
+ * until a load materializes them), reached across a draw, from a window that ends past them,
+ * and by a JUMP back below an open window: each must read the depth the clear wrote. The
+ * backend cases (test_ge_list_window_backend) cover the other commands that drop the window
+ * and the window's last word. */
+
+#define LW_LIST      0x04100000u   /* the skinned case's list, in VRAM */
+#define LW_VSUB      0x04140000u   /* a VRAM sub-list it CALLs */
+#define LW_RSUB      0x08560000u   /* a RAM sub-list it CALLs */
+#define LW_INDICES   0x08561000u
+#define LW_VERTS     0x08568000u   /* through-mode sprite corners of the depth case */
+#define LW_P         0x04170000u   /* the depth case's list, in VRAM */
+#define LW_ZR        0x041D0000u   /* its first depth surface (128 wide, 16-bit) */
+#define LW_J         (LW_ZR - 16u) /* four list words just below that surface */
+#define LW_M         0x08080808u   /* JUMP 0x080808 with BASE 0x08: what the cleared words say */
+#define LW_RED1      0x08564000u
+#define LW_Q         0x04160000u
+#define LW_RED2      0x04150000u
+#define LW_ZB3       0x04060000u   /* its second depth surface; cleared to 0x0C0C (END) */
+#define LW_GREEN     0xFF00FF00u
+#define LW_RED       0xFF0000FFu
+#define VT_LW_SPRITE ((7u << 2) | (2u << 7) | (1u << 23))
+
+static unsigned s_lw_reads;
+static int lw_vram_read(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; s_lw_reads++; return 1; }
+static int lw_vram_quiet(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; return 1; }
+static int lw_vram_pending(void) { return 1; }
+
+static void lw_bones(unsigned k) {
+    float b[24];
+    for (unsigned j = 0; j < 2u; j++) {
+        float a = 0.13f * (float)k + 0.7f * (float)j, c = cosf(a), s = sinf(a);
+        float m[12] = { c, s, 0.05f * (float)j, -s, c, 0, 0, 0.1f * s, 1,
+                        0.02f * (float)(k % 7u), -0.03f * (float)(k % 5u), 0.01f * (float)j };
+        memcpy(b + 12u * j, m, sizeof m);
+    }
+    matrix(0x2A, 0x2B, b, 24);
+}
+
+/* The skinned case's list at LW_LIST, its sub-lists and indices. */
+static void lw_build_skinned(void) {
+    s_pc = LW_VSUB;
+    W(0x63, f24(-0.6f)); W(0x64, f24(0.4f)); W(0x65, f24(-1.5f));   /* light 0 position */
+    W(0x93, 0x30C060);                                             /* light 1 diffuse */
+    W(0x0B, 0);                                                    /* RET */
+    s_pc = LW_RSUB;
+    W(0x48, f24(1.5f)); W(0x4A, f24(0.125f));                      /* texture scale/offset */
+    W(0x0B, 0);
+    s_pc = LW_LIST;
+    vc_state();
+    for (unsigned k = 0; k < 160u; k++) {
+        lw_bones(k);
+        if (k % 4u == 0u) vc_matrix43(0x3A, 0x3B, 0.05f * (float)k, 0.01f * (float)(k % 9u), -0.02f);
+        if (k % 3u == 0u) W(0x55, 0x204060u + 0x030507u * k);       /* material ambient */
+        if (k % 16u == 5u) { W(0x10, 0x040000); W(0x0A, LW_VSUB & 0xFFFFFFu); }   /* CALL VRAM */
+        if (k % 16u == 9u) { W(0x10, 0x080000); W(0x0A, LW_RSUB & 0xFFFFFFu); }   /* CALL RAM */
+        W(0x10, 0x080000);                                         /* BASE for VADDR and IADDR */
+        unsigned r = (k * 5u) % 14u, c = (k * 3u) % 13u;
+        if (k % 3u == 2u) {                                        /* a plain strip, 8 vertices */
+            W(0x12, VT_VC_PLAIN);
+            prim(4u, 8u, VC_PLAIN + (r * 16u + c) * VC_PLAIN_STRIDE);
+        } else {                                                   /* skinned, indexed, 2 quads */
+            uint16_t q[12];
+            uint32_t ia = LW_INDICES + k * 32u;
+            unsigned n = vc_quads(r, 1u, c, 2u, q);
+            memcpy(SR_HOST(ia), q, n * 2u);
+            W(0x12, (k % 2u ? VT_VC_SKIN : VT_VC_PLAIN) | VT_INDEX16);
+            W(0x02, ia & 0xFFFFFFu);
+            prim(3u, n, k % 2u ? VC_SKIN : VC_PLAIN);
+        }
+    }
+    W(0x0F, 0); W(0x0C, 0);                                        /* FINISH, END */
+}
+
+static void lw_run_skinned(int window, int hooked, uint32_t *fb, uint16_t *zb, GeState *state,
+                           unsigned long *words, unsigned long *checks) {
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.vram_read = lw_vram_read;
+    hooks.vram_read_quiet = lw_vram_quiet;
+    hooks.vram_pending = lw_vram_pending;
+    env_set("SR_GE_LIST_WINDOW_DISABLE", window ? NULL : "1");
+    ge_list_window_reload_env();
+    vc_clear();
+    lw_build_skinned();   /* after the clear: its depth switch writes back the last surface */
+    if (hooked) ge_set_gpu_hooks(&hooks);
+    unsigned long w0 = g_ge_list_vram_words, c0 = g_ge_list_vram_checks;
+    expect(ge_run_list(LW_LIST, 0) == 0, "list_window[skinned]", "list did not reach END");
+    *words = g_ge_list_vram_words - w0;
+    *checks = g_ge_list_vram_checks - c0;
+    if (hooked) ge_set_gpu_hooks(NULL);
+    vc_snap(fb, zb);
+    memcpy(state, ge_state_ptr(), sizeof *state);
+}
+
+static void test_ge_list_window_skinned(void) {
+    enum { PIXELS = 128 * 128 };
+    uint32_t *fb = (uint32_t *)malloc((size_t)4u * PIXELS * 4u);
+    uint16_t *zb = (uint16_t *)malloc((size_t)4u * PIXELS * 2u);
+    GeState *state = (GeState *)malloc(4u * sizeof(GeState));
+    if (!fb || !zb || !state) {
+        expect(0, "list_window[skinned]", "no memory for the snapshots");
+        free(fb); free(zb); free(state);
+        return;
+    }
+    vc_fill();
+    unsigned long words[4], checks[4];
+    for (int leg = 0; leg < 4; leg++) {   /* (window on, off) x (no backend, backend) */
+        lw_run_skinned(!(leg & 1), leg >> 1, fb + (size_t)leg * PIXELS, zb + (size_t)leg * PIXELS,
+                       &state[leg], &words[leg], &checks[leg]);
+    }
+    env_set("SR_GE_LIST_WINDOW_DISABLE", NULL);
+    ge_list_window_reload_env();
+    for (int pair = 0; pair < 2; pair++) {
+        const char *name = pair ? "list_window[skinned-backend]" : "list_window[skinned]";
+        int on = 2 * pair, off = 2 * pair + 1;
+        unsigned long fb_diff = 0, z_diff = 0, drawn = 0;
+        for (size_t i = 0; i < PIXELS; i++) {
+            if (fb[(size_t)on * PIXELS + i] != fb[(size_t)off * PIXELS + i]) fb_diff++;
+            if (zb[(size_t)on * PIXELS + i] != zb[(size_t)off * PIXELS + i]) z_diff++;
+            if (fb[(size_t)off * PIXELS + i] != VC_CLEAR) drawn++;
+        }
+        char what[200];
+        snprintf(what, sizeof what, "window on and off differ: %lu framebuffer pixels, %lu depth values",
+                 fb_diff, z_diff);
+        expect(fb_diff == 0 && z_diff == 0, name, what);
+        expect(memcmp(&state[on], &state[off], sizeof(GeState)) == 0, name,
+               "window on and off leave different GE state");
+        snprintf(what, sizeof what, "too little drawn to compare (%lu pixels)", drawn);
+        expect(drawn > 2000u, name, what);
+        snprintf(what, sizeof what, "the per-word load did not cost one check per VRAM word "
+                 "(words=%lu checks=%lu)", words[off], checks[off]);
+        expect(words[off] > 3000u && checks[off] == words[off], name, what);
+        snprintf(what, sizeof what, "VRAM list words cost more than one check per eight words "
+                 "(words=%lu checks=%lu)", words[on], checks[on]);
+        expect(words[on] == words[off] && checks[on] * 8u <= words[on], name, what);
+        printf("LIST_WINDOW %s words=%lu checks_on=%lu checks_off=%lu drawn=%lu differing=%lu\n",
+               name, words[on], checks[on], checks[off], drawn, fb_diff + z_diff);
+    }
+    expect(s_lw_reads > 0u, "list_window[skinned-backend]", "the backend stand-in was never asked");
+    free(fb); free(zb); free(state);
+}
+
+/* A clear-mode sprite over the 128x128 target writing depth z only, at LW_VERTS + slot. */
+static uint32_t lw_clear_verts(unsigned slot, uint16_t z) {
+    uint32_t a = LW_VERTS + slot * 32u;
+    uint32_t v = depth_test_vertex(a, 0u, 0u, z, 0u);
+    (void)depth_test_vertex(v, 128u, 128u, z, 0u);
+    return a;
+}
+
+/* A 32x32 through-mode sprite at LW_VERTS + slot; slots 2, 3 and 4 do not overlap, so a
+ * failure's counts say which marker was drawn. */
+static uint32_t lw_sprite_verts(unsigned slot, uint32_t color) {
+    uint32_t a = LW_VERTS + slot * 32u;
+    uint16_t x = (uint16_t)(8u + 40u * (slot % 3u));
+    uint32_t v = depth_test_vertex(a, x, 8u, 0u, color);
+    (void)depth_test_vertex(v, (uint16_t)(x + 32u), 40u, 0u, color);
+    return a;
+}
+
+/* A marker sprite list at `at` (BASE 0x08 for its vertices), then END. */
+static void lw_marker(uint32_t at, uint32_t verts) {
+    s_pc = at;
+    W(0x10, 0x080000); W(0xD3, 0); W(0x12, VT_LW_SPRITE);
+    prim(6u, 2u, verts);
+    W(0x0C, 0);
+}
+
+static void lw_build_depth(void) {
+    uint32_t clear_a = lw_clear_verts(0u, 0x0808u), clear_b = lw_clear_verts(1u, 0x0C0Cu);
+    uint32_t green = lw_sprite_verts(2u, LW_GREEN), red1 = lw_sprite_verts(3u, LW_RED);
+    uint32_t red2 = lw_sprite_verts(4u, LW_RED);
+    lw_marker(LW_RED1, red1);
+    lw_marker(LW_RED2, red2);
+    /* The words the clears rewrite, as the guest left them: a JUMP to a red marker. */
+    s_pc = LW_ZR; W(0x08, LW_RED1 & 0xFFFFFFu);      /* BASE 0x08 there */
+    s_pc = LW_ZB3; W(0x08, LW_RED2 & 0xFFFFFFu);     /* BASE 0x04 there */
+    /* P: set up the first surface and the clear, then JUMP to J. */
+    s_pc = LW_P;
+    vc_state();
+    W(0x9E, LW_ZR & 0xFFFFFFu); W(0x9F, ((LW_ZR >> 8) & 0xFF0000u) | 128u);
+    W(0x1E, 0); W(0x1F, 0); W(0x17, 0); W(0x23, 0); W(0xE7, 0);
+    W(0x12, VT_LW_SPRITE);
+    W(0xD3, 1u | 0x400u);                            /* clear depth only */
+    W(0x10, 0x040000); W(0x08, LW_J & 0xFFFFFFu);
+    /* J: the clear (depth 0x0808 over the surface: every word there becomes JUMP LW_M). */
+    s_pc = LW_J;
+    W(0x10, 0x080000);
+    prim(6u, 2u, clear_a);
+    W(0x00, 0);                                      /* NOP; the next word is LW_ZR */
+    /* M: green marker, then on to Q. */
+    s_pc = LW_M;
+    W(0xD3, 0); W(0x12, VT_LW_SPRITE);
+    prim(6u, 2u, green);
+    W(0x10, 0x040000); W(0x08, LW_Q & 0xFFFFFFu);
+    /* Q: the second surface, cleared to 0x0C0C (END), then JUMP back below this window. */
+    s_pc = LW_Q;
+    W(0x9E, LW_ZB3 & 0xFFFFFFu); W(0x9F, ((LW_ZB3 >> 8) & 0xFF0000u) | 128u);
+    W(0x12, VT_LW_SPRITE); W(0xD3, 1u | 0x400u);
+    W(0x10, 0x080000);
+    prim(6u, 2u, clear_b);
+    W(0x10, 0x040000); W(0x00, 0); W(0x08, LW_ZB3 & 0xFFFFFFu);
+}
+
+static void test_ge_list_window_depth(void) {
+    enum { PIXELS = 128 * 128 };
+    static uint32_t fb[2][PIXELS];
+    unsigned long green[2] = { 0, 0 }, red[2] = { 0, 0 }, red1[2] = { 0, 0 }, red2[2] = { 0, 0 };
+    for (int leg = 0; leg < 2; leg++) {
+        env_set("SR_GE_LIST_WINDOW_DISABLE", leg ? "1" : NULL);
+        ge_list_window_reload_env();
+        vc_clear();
+        lw_build_depth();
+        expect(ge_run_list(LW_P, 0) == 0, "list_window[depth]", "list did not reach END");
+        memcpy(fb[leg], SR_HOST(VC_FB), sizeof fb[leg]);
+        for (size_t i = 0; i < PIXELS; i++) {
+            if (fb[leg][i] == LW_GREEN) green[leg]++;
+            if (fb[leg][i] == LW_RED) {
+                red[leg]++;
+                if (i % 128u < 48u) red1[leg]++;   /* slot 3, x 8..40: the word at LW_ZR */
+                else red2[leg]++;                  /* slot 4, x 48..80: the word at LW_ZB3 */
+            }
+        }
+    }
+    env_set("SR_GE_LIST_WINDOW_DISABLE", NULL);
+    ge_list_window_reload_env();
+    char what[240];
+    snprintf(what, sizeof what, "a list word read stale depth bytes (window on: green=%lu red1=%lu "
+             "red2=%lu; off: green=%lu red1=%lu red2=%lu)", green[0], red1[0], red2[0],
+             green[1], red1[1], red2[1]);
+    expect(green[0] > 0u && red[0] == 0u && green[1] > 0u && red[1] == 0u, "list_window[depth]", what);
+    expect(memcmp(fb[0], fb[1], sizeof fb[0]) == 0, "list_window[depth]", "window on and off differ");
+    printf("LIST_WINDOW list_window[depth] green=%lu red=%lu\n", green[0], red[0]);
+}
+
+/* The window against a backend's pending bytes. The stand-in below owns one list word
+ * (s_lwb_word): while it is pending, the guest bytes there are stale, vram_read_quiet says
+ * so for any span holding it, and vram_read of it writes the backend's word over them. Each
+ * command case runs, inside one window, a command that leaves the word pending (a sprite or
+ * triangle the backend takes, a block transfer it takes, or a read of the trigger bytes, as
+ * a Vulkan depth readback can dirty other VRAM) and then reaches the word: the window must
+ * be dropped after that command, so the word is checked again and read back. The two end
+ * cases have the word pending from the start, in the window's last word and in the word just
+ * past it. The word sets the material colour: the backend's word green, the stale one red. */
+#define LWB_LIST       0x04120000u   /* the case's list, in VRAM */
+#define LWB_TRIG       0x04128000u   /* VRAM bytes whose read leaves the word pending */
+#define LWB_TRIG_BYTES 256u
+#define LWB_XFER_SRC   0x08566000u
+#define LWB_XFER_DST   0x08566800u
+#define LWB_STALE      0x0000FFu     /* material colours: red, as the guest left it */
+#define LWB_FRESH      0x00FF00u     /* green, the backend's */
+
+static uint32_t s_lwb_word;
+static int s_lwb_pending;
+static unsigned s_lwb_arms;
+
+static int lwb_overlaps(uint32_t addr, uint32_t bytes, uint32_t lo, uint32_t n) {
+    const uint32_t a = addr & 0x001FFFFFu, b = lo & 0x001FFFFFu;
+    return a < b + n && b < a + bytes;
+}
+
+static void lwb_arm(void) {
+    s_lwb_pending = 1;
+    s_lwb_arms++;
+    sr_vram_mark_renderer_pending();
+}
+
+static int lwb_vram_read(uint32_t addr, uint32_t bytes) {
+    if (lwb_overlaps(addr, bytes, LWB_TRIG, LWB_TRIG_BYTES)) lwb_arm();
+    if (s_lwb_pending && lwb_overlaps(addr, bytes, s_lwb_word, 4u)) {
+        const uint32_t word = (0x55u << 24) | LWB_FRESH;   /* MATERIALAMBIENT green */
+        memcpy(SR_HOST(s_lwb_word), &word, 4);
+        s_lwb_pending = 0;
+    }
+    return 1;
+}
+
+static int lwb_vram_quiet(uint32_t addr, uint32_t bytes) {
+    return !lwb_overlaps(addr, bytes, LWB_TRIG, LWB_TRIG_BYTES) &&
+           !(s_lwb_pending && lwb_overlaps(addr, bytes, s_lwb_word, 4u));
+}
+
+static int lwb_vram_pending(void) { return 1; }
+static int lwb_xfer(uint32_t startdata) { (void)startdata; lwb_arm(); return 1; }
+static int lwb_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    (void)a; (void)b; (void)c; (void)persp; lwb_arm(); return 1;
+}
+static int lwb_sprite(const GeVtx *a, const GeVtx *b, int persp) {
+    (void)a; (void)b; (void)persp; lwb_arm(); return 1;
+}
+
+enum { LWB_PRIM, LWB_VAP, LWB_BEZIER, LWB_SPLINE, LWB_BBOX, LWB_XFER, LWB_CLUT,
+       LWB_END_LAST, LWB_END_PAST, LWB_CASES };
+
+/* The case's list at LWB_LIST: the command, then the word (whose address it returns), END. */
+static uint32_t lwb_build(int which) {
+    memset(SR_HOST(LWB_TRIG), 0, LWB_TRIG_BYTES);   /* zero control points and vertices */
+    s_pc = LWB_LIST;
+    W(0x10, 0x080000); W(0x55, 0x808080u); W(0x23, 0); W(0xD3, 0);
+    switch (which) {
+        case LWB_PRIM:
+            W(0x12, VT_LW_SPRITE);
+            prim(6u, 2u, lw_sprite_verts(5u, LW_GREEN));
+            break;
+        case LWB_VAP:
+            W(0x12, VT_LW_SPRITE); W(0xF6, 0x00FFFFFFu);
+            immediate_vertex(6u, 10, 10);
+            immediate_vertex(7u, 30, 30);
+            break;
+        case LWB_BEZIER: case LWB_SPLINE: case LWB_BBOX:
+            W(0x12, 3u << 7);                          /* float position, transform mode */
+            W(0x10, (LWB_TRIG >> 8) & 0xFF0000u); W(0x01, LWB_TRIG & 0xFFFFFFu);
+            if (which == LWB_BBOX) {
+                W(0x07, 4u);                           /* BOUNDINGBOX over 4 vertices */
+            } else {
+                W(0x36, (1u << 8) | 1u); W(0x37, 0);   /* PATCHDIVISION 1x1, triangles */
+                W(which == LWB_BEZIER ? 0x05 : 0x06, 0x0404u);
+            }
+            break;
+        case LWB_XFER:
+            W(0xB2, LWB_XFER_SRC & 0xFFFFFFu); W(0xB3, ((LWB_XFER_SRC >> 8) & 0xFF0000u) | 64u);
+            W(0xB4, LWB_XFER_DST & 0xFFFFFFu); W(0xB5, ((LWB_XFER_DST >> 8) & 0xFF0000u) | 64u);
+            W(0xEB, 0); W(0xEC, 0); W(0xEE, (3u << 10) | 3u);
+            W(0xEA, 0);                                /* TRANSFERSTART 16-bit, 4x4 */
+            break;
+        case LWB_CLUT:
+            W(0xB0, LWB_TRIG & 0xFFFFFFu); W(0xB1, (LWB_TRIG >> 8) & 0xFF0000u);
+            W(0xC4, 1u);                               /* LOADCLUT: one 32-byte block */
+            break;
+        default:                                       /* NOPs up to the window's end */
+            while (s_pc < LWB_LIST + 256u - (which == LWB_END_LAST ? 4u : 0u)) W(0x00, 0);
+            break;
+    }
+    const uint32_t word = s_pc;
+    W(0x55, LWB_STALE);                                /* MATERIALAMBIENT red, as left */
+    W(0x0F, 0); W(0x0C, 0);
+    return word;
+}
+
+static void test_ge_list_window_backend(void) {
+    static const char *const names[LWB_CASES] = {
+        "list_window[after-prim]", "list_window[after-vap]", "list_window[after-bezier]",
+        "list_window[after-spline]", "list_window[after-boundingbox]",
+        "list_window[after-transfer]", "list_window[after-loadclut]",
+        "list_window[end-last-word]", "list_window[end-past-window]",
+    };
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.vram_read = lwb_vram_read;
+    hooks.vram_read_quiet = lwb_vram_quiet;
+    hooks.vram_pending = lwb_vram_pending;
+    hooks.xfer = lwb_xfer;
+    hooks.tri = lwb_tri;
+    hooks.sprite = lwb_sprite;
+    for (int which = 0; which < LWB_CASES; which++) {
+        const int end_case = which >= LWB_END_LAST;
+        for (int leg = 0; leg < 2; leg++) {   /* window on, then off */
+            env_set("SR_GE_LIST_WINDOW_DISABLE", leg ? "1" : NULL);
+            ge_list_window_reload_env();
+            s_lwb_word = lwb_build(which);
+            s_lwb_pending = end_case;
+            s_lwb_arms = 0;
+            ge_set_gpu_hooks(&hooks);
+            sr_vram_mark_renderer_pending();
+            const int ended = ge_run_list(LWB_LIST, 0) == 0;
+            ge_set_gpu_hooks(NULL);
+            const uint32_t material = ge_state_ptr()->material & 0xFFFFFFu;
+            char what[200];
+            expect(ended, names[which], "list did not reach END");
+            snprintf(what, sizeof what, "the command never left the word pending (window %s)",
+                     leg ? "off" : "on");
+            expect(end_case || s_lwb_arms > 0u, names[which], what);
+            snprintf(what, sizeof what, "a list word was read past the backend's pending bytes "
+                     "(window %s: material 0x%06x, the backend's 0x%06x)", leg ? "off" : "on",
+                     (unsigned)material, (unsigned)LWB_FRESH);
+            expect(material == LWB_FRESH && !s_lwb_pending, names[which], what);
+            if (!leg) printf("LIST_WINDOW %s material=0x%06x\n", names[which], (unsigned)material);
+        }
+    }
+    env_set("SR_GE_LIST_WINDOW_DISABLE", NULL);
+    ge_list_window_reload_env();
+}
+
 static void test_ge_vertex_cache_benchmark(void) {
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = getenv("TEMP");
@@ -4664,6 +5059,9 @@ int main(int argc, char **argv) {
         test_ge_vram_capture(dir);
     }
     test_ge_motion_tap();
+    test_ge_list_window_skinned();
+    test_ge_list_window_depth();
+    test_ge_list_window_backend();
     test_ge_vertex_cache_benchmark();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
