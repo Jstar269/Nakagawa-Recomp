@@ -287,11 +287,18 @@ void     sr_perf_present_skip(void);
 /* A game frame the presenter returned not shown because the presentation engine could not take it
  * without waiting (SDL3VK_PRESENT_DISPLAY_BUSY); kept apart from the output-cap skips above. */
 void     sr_perf_present_busy(void);
-/* One guest framebuffer the window received, at VBLANK `vcount`. A buffer that differs from the
- * previous present's is a new game frame; the same buffer again is a re-present. Called on the
+#define SR_PERF_RENDER_BLOCK  512u      /* the GE's framebuffer pointer granule */
+#define SR_PERF_RENDER_BLOCKS 4096u     /* 2 MiB of VRAM */
+/* The GE drew to, transferred into, or the CPU wrote `bytes` at guest address `addr` (VRAM only;
+ * other addresses are ignored). The next present of a buffer covering it is a new game frame
+ * even at the previous present's address. */
+void     sr_perf_note_render(uint32_t addr, uint32_t bytes);
+/* One guest framebuffer of `bytes` bytes the window received, at VBLANK `vcount`. A buffer that
+ * differs from the previous present's, or was rendered to since its last present, is a new game
+ * frame; the same unchanged buffer again is a re-present. Called on the
  * scheduler thread, which runs the guest, GE lists and the presenter: the CPU time that thread
  * used from one new frame to the next is the frame's host work. */
-void     sr_perf_present_frame(uint32_t buffer, uint32_t vcount);
+void     sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount);
 void     sr_perf_aot_begin(uint32_t pc);
 void     sr_perf_aot_end(void);
 void     sr_perf_aot_instruction(uint32_t pc, uint32_t opcode);
