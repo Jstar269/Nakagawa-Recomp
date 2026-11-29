@@ -61,9 +61,13 @@ the cited section has the full rule.
 
 - It comes from a branch on the contributor's fork, with **Allow edits by maintainers** on, or from a maintainer
   agent's topic branch on `origin` (Section 8).
-- Its [template](.github/PULL_REQUEST_TEMPLATE.md) is filled in: the issue (`Tracks #123`), what was wrong and what
-  each change does, scope, uncertainty, private-input and hardware status, blockers, and the exact commands run
-  with results and the checks not run. "CI is green" is not a result; a local pass is not hosted CI.
+- Its [template](.github/PULL_REQUEST_TEMPLATE.md) is filled in: the issue, what was wrong and what each change
+  does, scope, uncertainty, private-input and hardware status, blockers, and the exact commands run with results
+  and the checks not run. "CI is green" is not a result; a local pass is not hosted CI.
+- A pull request that finishes its issue says `Closes #123` in its body. `Tracks #123` is only for an issue that
+  stays open after the pull request lands, such as an umbrella. The keyword
+  goes in the body: GitHub closes the issue when a pull request that lands alone is merged, and the integrator
+  closes it when the pull request lands in a batch, which leaves the pull request closed rather than merged.
 - Every AI-assisted commit ends with its `Assisted-by:` line (Section 4). The submitter confirms in the template
   the right to submit under GPL-3.0-or-later. A DCO sign-off is optional and only the person adds it
   ([DCO policy](docs/DCO_POLICY.md)); the agent never does.
@@ -83,7 +87,7 @@ expected. Edits to existing files: [`contrib-refresh`](CONTRIBUTING.md#provenanc
   Otherwise: live source, tests and Makefiles; live GitHub Issues; `docs/STATUS.md`; maintained `docs/` contracts;
   then README, navigation and dated evidence. When sources disagree about a rule, ask in the issue. Stale
   handoffs, chat summaries, ignored local configuration and research pages are not authority.
-- Before a change, run `git fetch origin`, record the exact `BASE_SHA`, inspect `git status`, confirm on
+- Before a change, run `git fetch origin`, note the base SHA for the final report, inspect `git status`, confirm on
   `origin/main` that the task is not done, and check open pull requests on the same issue or files. Note overlap,
   new paths and their origin, whether a game or a PSP is needed, and the smallest proof.
 - Development network use is the default: `git fetch`, `gh`, public documentation and upstream repositories, and
@@ -99,12 +103,15 @@ expected. Edits to existing files: [`contrib-refresh`](CONTRIBUTING.md#provenanc
 - Reserve open `good first issue` tasks for contributors and honor existing claims. A maintainer's agent takes an
   unclaimed starter task only when the maintainer names that specific task in the current turn. For a tracker
   with several tasks, the maintainer names the individual line.
-- Generic requests to finish, ship, publish, integrate, or do everything do not expand mission authority.
+- Generic requests to finish, ship, publish, integrate, or do everything do not expand mission authority. An
+  approval covers an action only when the maintainer names it, or says yes to a list in the message being
+  answered that named it. It covers the actions the maintainer accepted and nothing else.
 
 ## 3. Human-only hard stops
 
 A contributor's agent never does any of the following. The maintainer's agents need explicit maintainer
-authorization in the current turn, even under an autonomous integration mission:
+authorization in the current turn, even under an autonomous integration mission. A yes to a list counts only when
+the list named the exact action:
 
 - provenance attestation or legal clearance on a maintainer's behalf;
 - inventing a contributor identity, `Signed-off-by:`, DCO attestation, or source lineage;
@@ -116,8 +123,8 @@ authorization in the current turn, even under an autonomous integration mission:
 
 Agents must not create, move, push, or delete Git tags; create, edit, delete, publish, or unpublish GitHub
 Releases; upload release assets; or change a published version without explicit maintainer authorization in the
-current turn. Generic instructions such as 'finish', 'ship', 'publish', 'integrate', or 'do everything' do not
-authorize a version/tag/release operation.
+current turn; a yes to a list counts only when the list named the exact action. Generic instructions such as
+'finish', 'ship', 'publish', 'integrate', or 'do everything' do not authorize a version/tag/release operation.
 
 **PSP hardware.** A contributor's agent uses a PSP only as its user directs; physical steps (power cycles, media
 swaps, cables) are the person's, never simulated or assumed, and the device writes above stay forbidden.
@@ -248,8 +255,10 @@ evidence; report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
   provenance change always runs its row's gates; a workflow or configuration change runs its row's gates, the full
   applicable hosted matrix on its own head included. The focused local gates are the first evidence for a Python,
   native or Windows change: run them before the push.
-- Before the first push, check [Findings to pre-empt](.github/REVIEW.md#findings-to-pre-empt), and build native code
-  in a Linux shell such as WSL (hosted Linux builds it with and without SDL3).
+- Before the first push, check [Findings to pre-empt](.github/REVIEW.md#findings-to-pre-empt). A change that
+  touches native code (what hosted CI routes to the native gates) is also built in a Linux shell such as WSL first
+  (hosted Linux builds it with and without SDL3); a change hosted CI does not route there, such as one confined to
+  documentation or to Python tools outside that routing, needs no Linux build.
 
 ## 10. PR and integration authorization
 
@@ -257,10 +266,12 @@ evidence; report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
   and checks run, template filled); a finished PR never stays a Draft, and a Draft is never batched. Hosted CI runs
   the quick checks on a Draft and the full checks before a head lands
   ([Quick and full checks](docs/CI.md#quick-and-full-checks)). A contributor's agent leaves Ready to its person.
-- Ready means finished, not approved. A substantive correction after Ready, including resolving a real conflict in
-  content that is not generated, returns the PR to Draft for fresh exact-head validation. A clean merge of `main`,
-  or one whose conflicts are only generated content, by the author or the integrator, is not a substantive
-  correction.
+- Ready means finished, not approved. A correction after Ready is pushed to the same PR, which stays Ready: the new
+  head needs its hosted checks passing again for its tier and, when the correction is substantive (resolving a real
+  conflict in content that is not generated included), a fresh review of that head; a PR already handed to
+  integration is taken back until then. A clean merge
+  of `main`, or one whose conflicts are only generated content, by the author or the integrator, is not a
+  substantive correction.
 - Group related work in one PR, unrelated changes in separate PRs; never stack PRs.
 - An author merges `main` only for a real conflict in content that is not generated, or when the maintainer or the
   integrator asks; not for GitHub's `BEHIND` state, a `CI_DEFINITION_BEHIND` verdict, or a conflict confined to

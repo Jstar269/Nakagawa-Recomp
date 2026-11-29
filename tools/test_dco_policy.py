@@ -303,6 +303,15 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
             ("explicit maintainer authorization", "current turn"),
             "that the hard stops need explicit maintainer authorization in the current turn",
         )
+        # The lead-in of the hard-stop list states it itself: the tag and release paragraph's own copy of the
+        # phrase must not satisfy the check above for the list.
+        lead_in = [block for block in section_3_blocks if block.startswith("A contributor's agent never does")]
+        self.assertEqual(len(lead_in), 1, "section 3 needs one lead-in paragraph for its hard stops")
+        self.assertRuleStated(
+            lead_in,
+            ("explicit maintainer authorization in the current turn", "named the exact action"),
+            "in the hard stops' lead-in, that they need explicit authorization and a list must name the exact action",
+        )
         hard_stop_bullets = [block for block in section_3_blocks if block.startswith("- ")]
         hard_stops = {
             "attestation on a maintainer's behalf": ("provenance attestation", "legal clearance", "behalf"),
