@@ -2426,6 +2426,60 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "nksnap v1 snapshot file reader",
+      "id": "python-nksnap-reader",
+      "entry": "tools/nksnap.py:read; tools/nksnap.py:parse",
+      "source_paths": [
+        "tools/nksnap.py"
+      ],
+      "test_paths": [
+        "tools/test_snapshot_format.py"
+      ],
+      "max_input": "tools/nksnap.py:MAX_SNAPSHOT_BYTES = 72 MiB (covering all 66 MiB of modelled PSP guest regions in tools/nksnap.py:GUEST_REGIONS plus header and block-table overhead), enforced by opening the file once and reading at most MAX_SNAPSHOT_BYTES + 1 bytes.",
+      "tables_nesting": "Flat header plus non-overlapping guest memory blocks inside GUEST_REGIONS; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/nksnap.py:read",
+          "tools/nksnap.py:parse",
+          "tools/nksnap.py:validate_blocks"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_SNAPSHOT_BYTES + 1 bytes; linear validation and block-overlap sort.",
+      "failure_atomicity": "Read-only parser; malformed or oversized files raise SnapshotError / SnapshotSizeError before returning a Snapshot.",
+      "harness": "tools/test_snapshot_format.py:FormatTests",
+      "gap": "Python file reader is byte-bounded and pinned against src/rt/nksnap.c; there is no seeded mutation or sanitizer campaign for this Python reader.",
+      "malformed_input_coverage": [
+        "Every nksnap refusal reason (bad-magic, abi-version, cpustate-size, truncated at every prefix, block-size, block-overlap, block-outside-guest, trailing-bytes) plus exact-limit acceptance, limit + 1 SnapshotSizeError refusal, and read-size verification."
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign for this Python snapshot reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_snapshot_format.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {

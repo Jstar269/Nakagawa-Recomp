@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import ClassVar
+from unittest import mock
 
 from tools import nksnap
 
@@ -153,6 +154,58 @@ class FormatTests(unittest.TestCase):
         with self.assertRaises(nksnap.SnapshotError) as caught:
             nksnap.pack(_valid([nksnap.Block(DATA, bytes(8)), nksnap.Block(DATA + 4, bytes(4))]))
         self.assertEqual(caught.exception.reason, "block-overlap")
+
+    def test_read_enforces_size_limit_and_bounded_read_size(self):
+        snap = _valid()
+        blob = nksnap.pack(snap)
+        exact = len(blob)
+        with tempfile.TemporaryDirectory(prefix="nksnap_bound_") as tmp:
+            path = Path(tmp) / "sample.nksnap"
+            path.write_bytes(blob)
+
+            # Exactly at the limit is accepted and requests at most limit + 1 bytes.
+            requested: list[int] = []
+            real_open = Path.open
+
+            class RecordingHandle:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def read(self, size: int = -1) -> bytes:
+                    requested.append(size)
+                    return self._inner.read(size)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == path.resolve() and "b" in mode:
+                    return RecordingHandle(handle)
+                return handle
+
+            with mock.patch.object(nksnap, "MAX_SNAPSHOT_BYTES", exact), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                loaded = nksnap.read(path)
+            self.assertEqual(loaded, snap)
+            self.assertEqual(requested, [exact + 1])
+
+            # One byte over the limit is refused with SnapshotSizeError (a SnapshotError).
+            requested.clear()
+            with mock.patch.object(nksnap, "MAX_SNAPSHOT_BYTES", exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                with self.assertRaises(nksnap.SnapshotSizeError) as caught:
+                    nksnap.read(path)
+            self.assertIsInstance(caught.exception, nksnap.SnapshotError)
+            self.assertEqual(caught.exception.reason, "file-too-large")
+            self.assertEqual(requested, [exact])
+
+            # The shipped cap holds all modelled guest regions plus overhead.
+            guest_total = sum(length for _, length, _ in nksnap.GUEST_REGIONS)
+            self.assertGreater(nksnap.MAX_SNAPSHOT_BYTES, guest_total)
 
 
 class CLoaderParityTests(unittest.TestCase):
