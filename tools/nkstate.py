@@ -57,6 +57,8 @@ ENTRY = struct.Struct("<4sIQ32s")
 #: SR_CPUSTATE_ABI_VERSION and sizeof(CpuState) in src/rt/recomp.h (pinned by the test).
 ABI_VERSION = 3
 CPUSTATE_SIZE = 1000
+#: Maximum nkstate file size (128 MiB): 66 MiB of PSP guest memory (RAM+VRAM+scratchpad) plus CPU, subsystem and replay segments.
+MAX_STATE_BYTES = 128 * 1024 * 1024
 
 #: Refusal names, in the order the readers check them (src/rt/nkstate.c s_status_names).
 REASONS = (
@@ -168,6 +170,8 @@ def parse(data: bytes, *, self_identity: Identity | None = None,
     one of those tags must be present. Without them (``info``) only the structure and hashes
     are checked.
     """
+    if len(data) > MAX_STATE_BYTES:
+        raise StateError("file-too-large", f"{len(data)} bytes exceeds the {MAX_STATE_BYTES}-byte nkstate limit")
     if len(data) < len(MAGIC):
         if data != MAGIC[: len(data)]:
             raise StateError("bad-magic", "not an nkstate file")
@@ -245,11 +249,24 @@ def parse(data: bytes, *, self_identity: Identity | None = None,
     return StateFile(ident, abi, cpusize, segments)
 
 
+def _read_state_bytes(path: Path) -> bytes:
+    """Open *path* once and read at most ``MAX_STATE_BYTES``, refusing larger files."""
+    limit = MAX_STATE_BYTES
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise StateError("file-too-large", f"{path.name} exceeds the {limit}-byte nkstate limit")
+    return data
+
+
 def _info(path: Path) -> int:
     try:
-        state = parse(path.read_bytes())
+        state = parse(_read_state_bytes(path))
     except StateError as exc:
         print(f"REFUSED {exc.reason} {exc.detail}")
+        return 2
+    except OSError as exc:
+        print(f"REFUSED io-error {exc}")
         return 2
     ident = state.identity
     kind = {KIND_RECORDING: "recording", KIND_STATE: "state"}.get(ident.kind, f"unknown ({ident.kind})")
@@ -355,19 +372,38 @@ def run_settings(text: str) -> str | None:
     return None
 
 
+def _scan_checkpoint_log(path: Path) -> tuple[str | None, list[Checkpoint], ValueError | None]:
+    """Stream *path* line by line to extract its run settings and checkpoints."""
+    settings: str | None = None
+    checkpoints: list[Checkpoint] = []
+    malformed: ValueError | None = None
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            line = raw.rstrip("\r\n")
+            if settings is None:
+                match = _RUN_HEADER.search(line)
+                if match:
+                    settings = f"every={match.group(1)} clock={match.group(2)}"
+            if malformed is None:
+                start = line.find(CKPT_PREFIX)
+                if start >= 0:
+                    try:
+                        checkpoints.append(parse_checkpoint(line[start:]))
+                    except ValueError as exc:
+                        malformed = exc
+    return settings, checkpoints, malformed
+
+
 def _ckpt_diff(path_a: Path, path_b: Path) -> int:
-    text_a = path_a.read_text(encoding="utf-8", errors="replace")
-    text_b = path_b.read_text(encoding="utf-8", errors="replace")
-    settings_a, settings_b = run_settings(text_a), run_settings(text_b)
+    settings_a, a, err_a = _scan_checkpoint_log(path_a)
+    settings_b, b, err_b = _scan_checkpoint_log(path_b)
     if settings_a != settings_b:
         # Checkpoints taken on another cadence or clock are not comparable.
         print(f"NOT_RUN different-settings a='{settings_a}' b='{settings_b}'")
         return 3
-    try:
-        a = read_checkpoints(text_a)
-        b = read_checkpoints(text_b)
-    except ValueError as exc:
-        print(f"NOT_RUN malformed {exc}")
+    err = err_a or err_b
+    if err is not None:
+        print(f"NOT_RUN malformed {err}")
         return 3
     mismatch = diff_checkpoints(a, b)
     if mismatch:

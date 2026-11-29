@@ -2480,6 +2480,61 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "nkstate v1 state/recording reader and replay checkpoint log scanner",
+      "id": "python-nkstate-reader",
+      "entry": "tools/nkstate.py:_read_state_bytes; tools/nkstate.py:parse; tools/nkstate.py:_info; tools/nkstate.py:_scan_checkpoint_log",
+      "source_paths": [
+        "tools/nkstate.py"
+      ],
+      "test_paths": [
+        "tools/test_nkstate.py"
+      ],
+      "max_input": "tools/nkstate.py:MAX_STATE_BYTES = 128 MiB (covering 66 MiB of PSP guest memory plus CPU, subsystem and replay segments across at most MAX_SEGMENTS = 64 segments), enforced by opening the state file once and reading at most MAX_STATE_BYTES + 1 bytes; checkpoint logs in tools/nkstate.py:_scan_checkpoint_log are streamed line by line without loading the whole file.",
+      "tables_nesting": "At most MAX_SEGMENTS = 64 segments per state file and CKPT_MAX_DIGESTS = 1024 digests per checkpoint line; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/nkstate.py:_read_state_bytes",
+          "tools/nkstate.py:parse",
+          "tools/nkstate.py:parse_checkpoint"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_STATE_BYTES + 1 bytes for nkstate containers plus SHA-256 verification; line-by-line streaming for checkpoint logs.",
+      "failure_atomicity": "Read-only inspection and diff CLI; malformed or oversized state files raise StateError and print REFUSED with exit 2; malformed checkpoint logs print NOT_RUN malformed with exit 3.",
+      "harness": "tools/test_nkstate.py:ParseTest; tools/test_nkstate.py:WriterTest; tools/test_nkstate.py:CheckpointTest",
+      "gap": "Container reader is byte-bounded and pinned against src/rt/nkstate.c; checkpoint log streaming has no per-line or total-checkpoint cap, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Every nkstate header, identity, segment, truncation and hash refusal plus exact-limit acceptance, limit + 1 file-too-large refusal, read-size verification, and malformed checkpoint line rejection."
+      ],
+      "resource_gaps": [
+        "Streamed checkpoint logs in tools/nkstate.py:_scan_checkpoint_log have no per-line length or total checkpoint count cap.",
+        "No seeded mutation or sanitizer campaign for this Python reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_nkstate.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {

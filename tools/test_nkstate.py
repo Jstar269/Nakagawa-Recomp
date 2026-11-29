@@ -17,6 +17,7 @@ import re
 import struct
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools import nkstate
 
@@ -203,6 +204,57 @@ class WriterTest(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 self.assertEqual(nkstate.main(["info", str(path)]), 2)
             self.assertTrue(out.getvalue().startswith("REFUSED truncated"))
+
+    def test_info_enforces_size_limit_and_bounded_read_size(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+
+        good = _good()
+        exact = len(good)
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        with tempfile.TemporaryDirectory(prefix="nkstate_bound_") as tmp:
+            path = Path(tmp) / "x.nkstate"
+            path.write_bytes(good)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == path.resolve() and "b" in mode:
+                    return RecordingHandle(handle)
+                return handle
+
+            out = io.StringIO()
+            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(nkstate.main(["info", str(path)]), 0)
+            self.assertIn("segment 'SEGB' v2: 16 bytes", out.getvalue())
+            self.assertEqual(requested, [exact + 1])
+
+            requested.clear()
+            out = io.StringIO()
+            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(nkstate.main(["info", str(path)]), 2)
+            self.assertTrue(out.getvalue().startswith("REFUSED file-too-large"), out.getvalue())
+            self.assertEqual(requested, [exact])
 
 
 #: The line tests/native/nkstate_selftest.c writes for frame 42 with one digest "sched" of b"abc".
