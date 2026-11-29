@@ -27,8 +27,11 @@ header only a build step writes, when that step has not run, is ``NOT_RUN``.
 
 The Python gate names failing unittest cases alongside its short output excerpt.
 Each test module runs in a process of its own, under a time limit scaled to its
-measured work that counts from that module's start; a module past its limit is
-stopped with every process it started and named, with the last test it started.
+measured work that counts from that module's start.  Its output goes to files,
+every process it started is stopped when it ends, and it passes only with
+unittest's ``OK``.  A module past its limit is stopped and named, with the last
+test it started, and no further module starts; an interrupt or ``SIGTERM`` stops
+the running modules the same way.
 With ``CONTRIB_TEST_JOBS`` above 1 the modules run in that many parallel lanes
 planned from the measured weights (``plan_unit_batches``).
 The publication audit's provenance self-consistency leg compares the working
@@ -43,18 +46,20 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import lru_cache
 import math
 import os
 from pathlib import Path, PurePosixPath
+from typing import IO
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -878,10 +883,7 @@ def python_test_modules(paths: list[str]) -> list[str]:
     return sorted(modules)
 
 
-def _run(
-    label: str, command: list[str], *, timeout: int,
-    failure_notes: Callable[[str], list[str]] | None = None,
-) -> Gate:
+def _run(label: str, command: list[str], *, timeout: int) -> Gate:
     try:
         result = subprocess.run(
             command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
@@ -895,8 +897,6 @@ def _run(
     text = (result.stdout + result.stderr).strip()
     output = text.splitlines()
     detail = " | ".join(output[-6:]) or f"exit {result.returncode}"
-    if failure_notes is not None:
-        detail += "".join(f"\n    {note}" for note in failure_notes(result.stderr))
     return Gate(label, FAIL, detail, text)
 
 
@@ -948,8 +948,8 @@ UNIT_SECONDS_PER_PROCESS = 300
 #: share one checkout and the workstation's RAM lock grants one slot, and two parallel runs of the
 #: #2981 selection each failed a different test that passes alone.
 UNIT_JOBS_ENV = "CONTRIB_TEST_JOBS"
-#: Seconds a stopped test process tree gets to close its output pipes before the gate stops reading.
-UNIT_DRAIN_SECONDS = 30
+#: Seconds a stopped test process gets to exit before the gate reports it as still running.
+UNIT_STOP_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -957,11 +957,10 @@ class UnitBatch:
     """One lane of the Python step: its modules, run one process each, one after another.
 
     ``limits`` holds each module's own time limit, in the order of ``modules``; each counts from that
-    module's start.  ``planned_seconds`` is the lane's measured work.
+    module's start.
     """
 
     modules: tuple[str, ...]
-    planned_seconds: float
     limits: tuple[int, ...]
 
 
@@ -970,10 +969,7 @@ class ModuleRun:
     """The outcome of one test module's process."""
 
     module: str
-    planned_seconds: float
-    limit: int
     gate: Gate
-    elapsed: float
 
 
 def _unit_timeout(planned_seconds: float) -> int:
@@ -1009,9 +1005,7 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
     Every module runs in a process of its own, with a time limit scaled to its own measured work.
     """
     def batch(group: list[str]) -> UnitBatch:
-        planned = round(sum(_module_weight(module, data) for module in group), 3)
-        limits = tuple(_unit_timeout(_module_weight(module, data)) for module in group)
-        return UnitBatch(tuple(group), planned, limits)
+        return UnitBatch(tuple(group), tuple(_unit_timeout(_module_weight(module, data)) for module in group))
 
     exclusive_names = frozenset().union(*data.separate) if data.separate else frozenset()
     exclusive = [module for module in modules if module.rsplit(".", 1)[-1] in exclusive_names]
@@ -1031,66 +1025,213 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
     return tuple(parallel), alone
 
 
-def _stop_process_tree(process: subprocess.Popen) -> None:
-    """Stop a test process and every process it started, so none keeps the output pipes open.
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
 
-    A test module starts the player, Make, the compiler and PowerShell.  Killing only the
-    ``unittest`` process leaves those running with its pipes, and on Windows reading the pipes
-    to their end then waits for them, without a limit.  Windows ends the tree with taskkill
-    while the test process is still alive to name it; on POSIX the test process leads its own
-    session (``_bounded_process``), so its process group holds the rest.
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits), ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.CreateJobObjectW.restype = wintypes.HANDLE
+    _KERNEL32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    _KERNEL32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    _KERNEL32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    _KERNEL32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    _KERNEL32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _NTDLL = ctypes.WinDLL("ntdll")
+    _NTDLL.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+    _NTDLL.NtResumeProcess.restype = ctypes.c_long
+    _CREATE_SUSPENDED = 0x00000004
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+    def _windows_error(call: str) -> str:
+        return f"{call} failed: {ctypes.FormatError(ctypes.get_last_error()).strip()}"
+
+
+class _TestProcess:
+    """A test module's process and every process it starts, held so the gate can stop them all.
+
+    On Windows the process starts suspended inside a job object of its own, created to kill its
+    processes when the gate closes it (or exits), and only then runs, so nothing it starts is
+    outside the job.  On POSIX it leads a session of its own; a process that leaves that process
+    group (``setsid``) is out of reach.  Output goes to the two files the caller passes, never to
+    pipes, so a process left behind cannot keep the gate waiting for the end of its output.
     """
-    if os.name == "nt":
+
+    def __init__(self, command: list[str], stdout: IO[bytes], stderr: IO[bytes]) -> None:
+        self._job: int | None = None
+        if sys.platform == "win32":
+            self.process = subprocess.Popen(command, cwd=ROOT, stdout=stdout, stderr=stderr,
+                                            stdin=subprocess.DEVNULL, creationflags=_CREATE_SUSPENDED)
+            handle = int(self.process._handle)  # type: ignore[attr-defined]
+            try:
+                job = _KERNEL32.CreateJobObjectW(None, None)
+                if not job:
+                    raise OSError(_windows_error("CreateJobObjectW"))
+                self._job = job
+                limits = _ExtendedLimits()
+                limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if not _KERNEL32.SetInformationJobObject(job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                                                         ctypes.byref(limits), ctypes.sizeof(limits)):
+                    raise OSError(_windows_error("SetInformationJobObject"))
+                if not _KERNEL32.AssignProcessToJobObject(job, handle):
+                    raise OSError(_windows_error("AssignProcessToJobObject"))
+                if _NTDLL.NtResumeProcess(handle) < 0:
+                    raise OSError("NtResumeProcess failed")
+            except BaseException:
+                self.process.kill()
+                self.process.wait()
+                self.close()
+                raise
+        else:
+            self.process = subprocess.Popen(command, cwd=ROOT, stdout=stdout, stderr=stderr,
+                                            stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def stop(self) -> str | None:
+        """Stop the process and everything it started; return why that failed, or None."""
+        if sys.platform == "win32":
+            if self._job is None or not _KERNEL32.TerminateJobObject(self._job, 1):
+                return _windows_error("TerminateJobObject")
+            return None
         try:
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                           capture_output=True, check=False, timeout=UNIT_DRAIN_SECONDS)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    else:
-        try:
-            if os.getpgid(process.pid) == process.pid:
-                os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        process.kill()
-    except OSError:
-        pass
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return None  # the whole group has already exited
+        except OSError as error:
+            return f"killpg failed: {error}"
+        return None
+
+    def close(self) -> None:
+        if sys.platform == "win32" and self._job is not None:
+            _KERNEL32.CloseHandle(self._job)
+            self._job = None
+
+
+#: Set when the step is interrupted (Ctrl+C, SIGTERM, SIGBREAK): no module starts after it.
+_UNIT_INTERRUPTED = threading.Event()
+#: Set when a module reaches its time limit: no further module starts, and the rest are named.
+_UNIT_HALTED = threading.Event()
+_UNIT_LIVE: set[_TestProcess] = set()
+_UNIT_LIVE_LOCK = threading.Lock()
+
+
+class _UnitInterrupted(Exception):
+    """The step was interrupted while a module ran or before it started."""
+
+
+class _UnitTimeout(subprocess.TimeoutExpired):
+    """A module reached its limit; ``stop_failure`` says why its processes could not be stopped."""
+
+    def __init__(self, command: list[str], timeout: int, stdout: str, stderr: str,
+                 stop_failure: str | None) -> None:
+        super().__init__(command, timeout, output=stdout, stderr=stderr)
+        self.stop_failure = stop_failure
+
+
+def _stop_live_test_processes() -> None:
+    with _UNIT_LIVE_LOCK:
+        live = list(_UNIT_LIVE)
+    for test in live:
+        test.stop()
+
+
+def _read_output(handle: IO[bytes]) -> str:
+    handle.seek(0)
+    return handle.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+#: The exit status of a Windows process that a console Ctrl+C or Ctrl+Break ended.
+_STATUS_CONTROL_C_EXIT = 0xC000013A
+
+
+def _ended_by_console_interrupt(returncode: int) -> bool:
+    """True when a console interrupt ended the process.
+
+    Windows sends a console's Ctrl+C and Ctrl+Break to every process attached to it, so the test
+    process can end, and its lane start the next module, before the gate's own main thread takes
+    the interrupt.  On POSIX the test process is in a session of its own and the terminal's
+    signals reach only the gate.
+    """
+    return sys.platform == "win32" and returncode & 0xFFFFFFFF == _STATUS_CONTROL_C_EXIT
 
 
 def _bounded_process(command: list[str], *, timeout: int) -> subprocess.CompletedProcess:
-    """Run *command* from the checkout root; past *timeout* stop its whole tree and raise.
+    """Run *command* from the checkout root; past *timeout* stop it and all it started, and raise.
 
-    The raised ``subprocess.TimeoutExpired`` carries the output read so far.  Its wait is bounded
-    too: a tree that still holds the pipes ``UNIT_DRAIN_SECONDS`` after it was stopped is left
-    unread rather than waited on.
+    Whatever the outcome, the processes the command started are stopped before this returns, so
+    none outlives its module.  A ``_UnitTimeout`` carries the output written so far.
     """
-    process = subprocess.Popen(
-        command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=os.name != "nt",
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _stop_process_tree(process)
+    if _UNIT_INTERRUPTED.is_set():
+        raise _UnitInterrupted
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        test = _TestProcess(command, stdout_file, stderr_file)
+        with _UNIT_LIVE_LOCK:
+            _UNIT_LIVE.add(test)
         try:
-            stdout, stderr = process.communicate(timeout=UNIT_DRAIN_SECONDS)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
-        raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from None
-    except BaseException:
-        _stop_process_tree(process)
-        raise
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            try:
+                returncode = test.process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                stop_failure = test.stop()
+                try:
+                    test.process.wait(timeout=UNIT_STOP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    stop_failure = stop_failure or f"it was still running {UNIT_STOP_SECONDS}s after the stop"
+                raise _UnitTimeout(command, timeout, _read_output(stdout_file), _read_output(stderr_file),
+                                   stop_failure) from None
+            if _ended_by_console_interrupt(returncode):
+                _UNIT_INTERRUPTED.set()
+                _stop_live_test_processes()
+            stdout, stderr = _read_output(stdout_file), _read_output(stderr_file)
+        finally:
+            test.stop()
+            with _UNIT_LIVE_LOCK:
+                _UNIT_LIVE.discard(test)
+            test.close()
+    if _UNIT_INTERRUPTED.is_set():
+        raise _UnitInterrupted
+    return subprocess.CompletedProcess(command, returncode, stdout, stderr)
 
 
 # The ``-v`` line of a test unittest has started: ``test_name (module.Class.test_name)``.
 _UNITTEST_STARTED = re.compile(r"^(\w+) \((\w+(?:\.\w+)+)\)", re.MULTILINE)
+# unittest's summary, and the verdict line after it when every test passed.
+_UNITTEST_RAN = re.compile(r"^Ran \d+ tests? in ", re.MULTILINE)
+_UNITTEST_OK = re.compile(r"^OK(?: \(.*\))?$", re.MULTILINE)
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 def _last_started_test(stderr: str) -> str | None:
-    names = _UNITTEST_STARTED.findall(re.sub(r"\x1b\[[0-9;]*m", "", stderr))
+    names = _UNITTEST_STARTED.findall(_plain(stderr))
     return names[-1][1] if names else None
+
+
+def _exit_status(returncode: int) -> str:
+    if os.name == "nt" and not 0 <= returncode <= 255:
+        return f"{returncode} (0x{returncode & 0xFFFFFFFF:08X})"
+    return str(returncode)
 
 
 def _run_test_module(module: str, planned: float, limit: int) -> ModuleRun:
@@ -1104,30 +1245,63 @@ def _run_test_module(module: str, planned: float, limit: int) -> ModuleRun:
     except subprocess.TimeoutExpired as expired:
         stderr = expired.stderr if isinstance(expired.stderr, str) else ""
         stdout = expired.output if isinstance(expired.output, str) else ""
+        stop_failure = getattr(expired, "stop_failure", None)
         last = _last_started_test(stderr)
         detail = (f"UNITTEST_TIME_LIMIT: {module} ({planned:g}s of measured work) did not finish "
-                  f"within {limit}s of its own start; its process tree was stopped"
+                  f"within {limit}s of its own start; "
+                  + (f"stopping its processes failed ({stop_failure})" if stop_failure
+                     else "its processes were stopped")
                   + (f"; the last test it started: {last}" if last else ""))
+        _UNIT_HALTED.set()
         gate = Gate("python-unittest", FAIL, detail, (stdout + stderr).strip())
     else:
-        if result.returncode == 0:
+        plain = _plain(result.stderr)
+        summary = list(_UNITTEST_RAN.finditer(plain))
+        passed = bool(summary) and _UNITTEST_OK.search(plain, summary[-1].end()) is not None
+        if result.returncode == 0 and passed:
             gate = Gate("python-unittest", PASS)
         else:
             text = (result.stdout + result.stderr).strip()
             lines = text.splitlines()
             detail = " | ".join(lines[-6:]) or f"exit {result.returncode}"
             detail += "".join(f"\n    {note}" for note in _unittest_failure_notes(result.stderr))
+            if lines and not summary:
+                last = _last_started_test(result.stderr)
+                detail += (f"\n    exited with status {_exit_status(result.returncode)} before unittest's result"
+                           + (f"; the last test it started: {last}" if last else ""))
+            elif result.returncode == 0:
+                detail += "\n    exited with status 0 without unittest's OK line"
             gate = Gate("python-unittest", FAIL, detail, text)
-    elapsed = time.monotonic() - started
-    print(f"  unittest: {module} {gate.status} in {elapsed:.0f}s (limit {limit}s)", flush=True)
-    return ModuleRun(module, planned, limit, gate, elapsed)
+    print(f"  unittest: {module} {gate.status} in {time.monotonic() - started:.0f}s (limit {limit}s)",
+          flush=True)
+    return ModuleRun(module, gate)
 
 
 def _unit_lane(unit: UnitBatch, data: ci_test_shards.WeightData) -> list[ModuleRun]:
-    return [
-        _run_test_module(module, _module_weight(module, data), limit)
-        for module, limit in zip(unit.modules, unit.limits, strict=True)
-    ]
+    runs: list[ModuleRun] = []
+    for module, limit in zip(unit.modules, unit.limits, strict=True):
+        if _UNIT_INTERRUPTED.is_set():
+            break
+        if _UNIT_HALTED.is_set():
+            print(f"  unittest: {module} not started (a module reached its time limit)", flush=True)
+            runs.append(ModuleRun(module, Gate("python-unittest", NOT_RUN, "not started")))
+            continue
+        try:
+            runs.append(_run_test_module(module, _module_weight(module, data), limit))
+        except _UnitInterrupted:
+            break
+    return runs
+
+
+def _raise_interrupt(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+def _await_lanes(futures: list[Future[list[ModuleRun]]]) -> list[list[ModuleRun]]:
+    # Wake every half second so Ctrl+C reaches this thread on Windows too.
+    while wait(futures, timeout=0.5).not_done:
+        pass
+    return [future.result() for future in futures]
 
 
 def unit_gate(modules: list[str]) -> Gate:
@@ -1141,11 +1315,34 @@ def unit_gate(modules: list[str]) -> Gate:
     if len(parallel) > 1:
         print(f"  unittest: {len(parallel)} parallel lane(s)"
               + (f", then {len(alone[0].modules)} module(s) alone" if alone else ""))
-    with ThreadPoolExecutor(max_workers=max(1, len(parallel))) as pool:
-        lanes = list(pool.map(lambda unit: _unit_lane(unit, data), parallel))
-    lanes.extend(_unit_lane(unit, data) for unit in alone)
+    _UNIT_INTERRUPTED.clear()
+    _UNIT_HALTED.clear()
+    # SIGTERM (and SIGBREAK, Windows's Ctrl+Break) stop the step as Ctrl+C does. Only the main thread
+    # can take a signal handler.
+    handled = [sig for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGBREAK", None)) if sig]
+    previous = ({sig: signal.signal(sig, _raise_interrupt) for sig in handled}
+                if threading.current_thread() is threading.main_thread() else {})
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(parallel))) as pool:
+            try:
+                lanes = _await_lanes([pool.submit(_unit_lane, unit, data) for unit in parallel])
+                if alone:
+                    lanes += _await_lanes([pool.submit(_unit_lane, alone[0], data)])
+            except BaseException:
+                # Every lane stops starting modules, and every module still running is stopped with
+                # all it started, before the pool waits for its lanes to return.
+                _UNIT_INTERRUPTED.set()
+                _stop_live_test_processes()
+                raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if _UNIT_INTERRUPTED.is_set():
+        # A console interrupt that ended a module before it reached this thread.
+        raise KeyboardInterrupt
     runs = [run for lane in lanes for run in lane]
-    failed = [run for run in runs if run.gate.status != PASS]
+    failed = [run for run in runs if run.gate.status not in (PASS, NOT_RUN)]
+    not_started = [run.module for run in runs if run.gate.status == NOT_RUN]
     if not failed:
         return Gate("python-unittest", PASS)
     details = []
@@ -1154,6 +1351,8 @@ def unit_gate(modules: list[str]) -> Gate:
         if run.gate.status == FAIL and len(runs) > 1 and not detail.startswith("UNITTEST_TIME_LIMIT"):
             detail = f"[{run.module}] {detail}"
         details.append(detail)
+    if not_started:
+        details.append(f"not started after the time limit: {', '.join(not_started)}")
     status = FAIL if any(run.gate.status == FAIL for run in failed) else failed[0].gate.status
     output = "\n".join(run.gate.output for run in failed if run.gate.output)
     return Gate("python-unittest", status, "\n".join(details), output)
@@ -1426,7 +1625,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     set_gate_python(args.python)
 
-    gates = run(args.base)
+    try:
+        gates = run(args.base)
+    except KeyboardInterrupt:
+        print("\ncontrib-check: interrupted; the test processes it had started were stopped", flush=True)
+        return 130
     print("")
     for gate in gates:
         detail = f" -- {gate.detail}" if gate.detail else ""
