@@ -189,10 +189,18 @@ ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
 
 /* The texel coordinate the color test's exact texel is read at. ge.c floors its own coordinate
  * (nearest: the texel; linear: the tap and the 1/16 weight), so this one is floored unrounded, as
- * ge.c's is: a coordinate just below a 1/16 step stays below it. Only one within a few ulps of a
- * step (2^-21 of its size, 4 to 8 ulps of a float) moves onto it, where fp32 attribute interpolation
- * can land an exact step a few ulps low (lavapipe does at the half-scale case's first pixel);
- * that is far below any coordinate a game sets apart from a step. */
+ * ge.c's is: a coordinate just below a 1/16 step stays below it. One within max(|u|, 1) * 2^-21 of
+ * a step moves onto it, where fp32 attribute interpolation can land an exact step a few ulps low
+ * (lavapipe does at the half-scale case's first pixel). The band is relative to |u|, not to the
+ * step, the render scale or the texture size: 4.8e-7 texels at u = 1, 1.2e-4 at u = 256.
+ * Exactness is guaranteed for through-mode whole-number or simple binary-fraction coordinates,
+ * which land on a step or well clear of one. For transform mode (with or without perspective) and
+ * arbitrary coordinates it is probable, not guaranteed: within a few ulps of a step this
+ * interpolation and ge.c's float arithmetic can disagree in either direction, snap or not, and the
+ * pixel then takes the next texel or weight, which can flip its colour key. That is the trade: a
+ * rare one-pixel key flip near a filter step, on draws main sent to ge.c exactly, for keeping them
+ * on the GPU. main's nearest path, which reads at the 1/4096-rounded coordinate, already carries
+ * the same float noise. */
 vec2 ct_snap(vec2 u) {
     vec2 s = floor(u * 16.0 + vec2(0.5)) / 16.0;
     vec2 tol = max(abs(u), vec2(1.0)) * (1.0 / 2097152.0);
