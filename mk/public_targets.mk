@@ -192,6 +192,7 @@ PUBLIC_TARGETS := \
 	vram-view-identity-selftest \
 	gpu-dst-read-mutants \
 	gpu-stencil-once-mutants \
+	gpu-line-mutants \
 	gpu-snapsync-selftest \
 	gpu-ace-selftest \
 	gpu-mips-selftest \
