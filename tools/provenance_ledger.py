@@ -80,9 +80,12 @@ state -- never a hybrid.
 from __future__ import annotations
 
 import argparse
+import ast
+import functools
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -204,6 +207,702 @@ def _admission_requires_implementation(path: str) -> bool:
     if name in HARDENED_ADMISSION_NAMES:
         return True
     return PurePosixPath(path).suffix.lower() in HARDENED_ADMISSION_SUFFIXES
+
+
+# ---------------------------------------------------------------------------
+# The test-file class rule (owner decision 2026-11-28, #3231)
+# ---------------------------------------------------------------------------
+#
+# A new project Python test needs no exact record in the private detailed
+# ledger, no admission and no policy-delta entry when this rule admits it. The
+# rule is trusted code: the hosted attestation runs the default branch's copy of
+# it, so a pull request cannot change the rule it is judged by. It reads the
+# path, the candidate's bytes and the rest of the candidate tree, and every
+# condition below can only withhold the rule: no byte a candidate writes grants
+# anything. A path the rule does not admit takes the per-path route unchanged,
+# and an exact trusted record, when one exists, still decides the path's claim.
+# The attestation applies the rule at every head to every unrecorded path of
+# the rule's shape, not only when the file's own bytes change, because another
+# file can start to use it later.
+#
+# What it establishes, and only that: the file is a unittest module (its
+# module-level code is imports, assignments, definitions, the ``sys.path``
+# set-up tests use and a ``unittest.main()`` entry point), it carries the
+# project's own header and no other notice or origin wording, and no file other
+# than a test, a document or the provenance controls names its module. Its
+# screen for encoded data refuses the long-run shapes listed below and a
+# per-file budget of short ones; it is a screen for honest disclosure, not a
+# proof that no data is hidden, and the docs say what it cannot see. Native
+# tests, test data under ``tests/fixtures/``, headers, helpers and harnesses
+# keep the per-path route: a native test is linked by build files whose test
+# and product targets this rule cannot tell apart.
+
+#: The paths the rule can cover: ``tools/test_<name>.py`` (lower-case words joined by single ``_``).
+TEST_RULE_PATHS = (re.compile(r"tools/test_[a-z0-9]+(?:_[a-z0-9]+)*\.py"),)
+#: A larger test is admitted per path, where a reviewer looks at its bytes once.
+TEST_RULE_MAX_BYTES = 1 << 20
+#: The names ``tools/policy_sync.py --apply`` never adds on its own (fonts, binary formats,
+#: PGF/PGD, keys and secrets, oracle and private-input names) take the per-path route.
+TEST_RULE_HIGH_RISK_NAMES = (
+    re.compile(r"(?:^|/)font/", re.IGNORECASE),
+    re.compile(r"\.(?:pgf|ttf|otf|bin|dat|prx|elf|iso|cso|pbp|psar|sfo|gim|vag|pmf|at3)$", re.IGNORECASE),
+    re.compile(r"pg[df]", re.IGNORECASE),
+    re.compile(r"(?:key|vkey|kirk|amctrl|secret|token)", re.IGNORECASE),
+    re.compile(r"(?:oracle|memstick|original_game|place_game_here)", re.IGNORECASE),
+)
+#: The project's own header, exactly: an optional shebang, the licence line, the copyright line.
+_TEST_RULE_HEADER = re.compile(
+    r"(?:#!/usr/bin/env python3\n)?"
+    r"# SPDX-License-Identifier: GPL-3\.0-or-later\n"
+    r"# Copyright \(C\) 20[0-9][0-9](?:-20[0-9][0-9])? the Nakagawa Recomp authors\n"
+)
+#: Words between which a comment may break a phrase: whitespace and comment markers.
+_SEP = r"[\s#/*'\"]+"
+#: After the header: a second licence or copyright notice, licence wording or a licence name,
+#: an author line, or wording that says the text came from elsewhere.
+_TEST_RULE_NOTICE = re.compile(
+    r"(?i:spdx-license-identifier|copyright|©|\(c\)\s*[0-9]{4}"
+    r"|permission" + _SEP + r"is" + _SEP + r"hereby" + _SEP + r"granted"
+    r"|licen[cs]ed" + _SEP + r"under|all" + _SEP + r"rights" + _SEP + r"reserved"
+    r"|without" + _SEP + r"(?:any" + _SEP + r")?warranty|redistribution" + _SEP + r"and" + _SEP + r"use"
+    r"|\bauthor(?:s|ed)?\s*:"
+    r"|\b(?:ported|translated|adapted|copied|lifted)" + _SEP + r"(?:\w+" + _SEP + r")?from\b"
+    r"|\b(?:a" + _SEP + r")?port" + _SEP + r"of\b)"
+    r"|\(C\)\s"
+    r"|\b(?:MIT|BSD|ISC|Apache|Mozilla|MPL|GPL|LGPL|AGPL|CC-BY|CC0|Unlicense|Zlib|WTFPL)"
+    r"(?:[ -]?(?i:licen[cs]e)|-?[0-9])"
+    r"|(?i:(?:\b(?:based" + _SEP + r"on|derived" + _SEP + r"from|taken" + _SEP + r"from|imported" + _SEP
+    + r"from|borrowed" + _SEP + r"from|courtesy" + _SEP + r"of)))" + _SEP + r"[A-Z]"
+    # The same wording, any case, before the name of a project tests are commonly taken from.
+    r"|(?i:(?:\b(?:based" + _SEP + r"on|from|same" + _SEP + r"(?:cases|tests|vectors|values|checks)" + _SEP
+    + r"as|port(?:ed)?" + _SEP + r"(?:of|from)|courtesy" + _SEP + r"of)" + _SEP + r"(?:the" + _SEP + r")?"
+    r"(?:ppsspp|jpcsp|uofw|pspsdk|pspdev|ffmpeg|mame|rpcs3|dolphin|libretro|psplink)\b))"
+    r"|@author\b|\b[Ww]ritten" + _SEP + r"by" + _SEP + r"[A-Z]|(?i:(?:\boriginal\s*:\s*https?://))"
+    r"|(?i:(?:\(c\)\s+[a-z]))"
+)
+#: Encoded data the screen refuses outright: a long run of a base64 or hex alphabet, a long run
+#: of character escapes, a long list of numbers, or a long token with no whitespace in it.
+_TEST_RULE_ALPHABET_RUN = re.compile(r"[A-Za-z0-9+/=]{24,}")
+_TEST_RULE_ESCAPE_RUN = re.compile(r"(?:\\(?:x[0-9a-fA-F]{2}|[0-7]{3}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})){8,}")
+_TEST_RULE_NUMBER = re.compile(r"(?<![\w.])(?:0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*\s*,")
+_TEST_RULE_LIST_GAP = re.compile(r"\s*(?:#[^\n]*\n\s*)*")
+_TEST_RULE_LONG_TOKEN = re.compile(r"\S{400,}")
+#: One run longer than these is refused; so is a file whose runs of at least the minimum
+#: lengths above add up to more than ``TEST_RULE_DATA_BUDGET`` characters (or list items).
+TEST_RULE_ALPHABET_RUN_MAX = 200
+TEST_RULE_ESCAPE_RUN_MAX = 128
+TEST_RULE_LIST_RUN_MAX = 256
+TEST_RULE_LIST_RUN_MIN = 16
+#: A run of letters alone this long counts against the budget too (the project's tests keep
+#: under 900 characters of such runs in a file).
+TEST_RULE_LETTER_RUN_MIN = 32
+TEST_RULE_DATA_BUDGET = 8192
+#: A character a reader cannot see or that changes how text displays: controls (other than tab
+#: and newline), format characters such as bidi overrides and zero-width spaces, private-use,
+#: surrogate and unassigned code points.
+_TEST_RULE_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Cn"})
+#: Files that may name a covered test's module without making it implementation: documents
+#: (Markdown and reStructuredText anywhere, plain text only under docs/, never a build file such
+#: as CMakeLists.txt) and the provenance controls, which only describe it, and the CI shard weights.
+_TEST_RULE_NAMING_EXEMPT_SUFFIXES = (".md", ".rst")
+_TEST_RULE_NAMING_EXEMPT_TEXT_PREFIX = "docs/"
+_TEST_RULE_NAMING_EXEMPT_PATHS = frozenset({
+    "assets/public_source_profile.json",
+    "assets/public_provenance_ledger.json",
+    "PUBLIC_EXPORT.json",
+    "tools/ci_test_weights.json",
+})
+#: Module-level calls a test may make outside a definition: putting a directory on ``sys.path``.
+_TEST_RULE_MODULE_CALLS = frozenset({("sys", "path", "insert"), ("sys", "path", "append")})
+#: Calls code that runs at import time may not make: a function the module itself defines, a
+#: lambda, and builtins or library calls that print, run code, reach a name indirectly or
+#: leave the process. This is a list of known shapes, not a proof (docs, "What it cannot see").
+_TEST_RULE_IMPORT_TIME_BUILTINS = frozenset({
+    "print", "exec", "eval", "compile", "__import__", "input", "breakpoint", "exit", "quit",
+    "getattr", "setattr", "delattr", "globals", "vars", "locals",
+})
+_TEST_RULE_IMPORT_TIME_MODULES = frozenset({"subprocess", "runpy", "pty", "code"})
+_TEST_RULE_IMPORT_TIME_CALLS = frozenset({
+    ("os", "system"), ("os", "popen"), ("os", "execv"), ("os", "execvp"), ("os", "spawnv"),
+    ("sys", "exit"), ("unittest", "main"),
+})
+#: The unittest base classes a test case derives from.
+_TEST_RULE_CASE_BASES = frozenset({"TestCase", "IsolatedAsyncioTestCase"})
+#: The public evidence of a path the rule admitted (no path-specific record exists).
+TEST_RULE_EVIDENCE = {
+    "source": "test-file class rule",
+    "statement": (
+        "no path-specific record; the trusted test-file class rule admitted this file at the attested head: "
+        "a unittest module under the project's own GPL-3.0-or-later header, with no further notice or "
+        "origin wording, none of the encoded-data shapes the rule screens for, and no file other than a "
+        "test or a document naming its module"
+    ),
+}
+
+
+def is_rule_test_path(path: str) -> bool:
+    """True when ``path`` has a shape the test-file class rule can cover (its bytes still decide)."""
+    return (
+        any(pattern.fullmatch(path) for pattern in TEST_RULE_PATHS)
+        and not any(pattern.search(path) for pattern in TEST_RULE_HIGH_RISK_NAMES)
+    )
+
+
+def _dotted(node: ast.expr) -> tuple[str, ...] | None:
+    """``a.b.c`` as ``("a", "b", "c")``, or ``None`` for any other expression."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return tuple(reversed(parts))
+
+
+def _is_main_guard(test: ast.expr) -> bool:
+    """``__name__ == "__main__"``, in either operand order."""
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+        return False
+    pair = (test.left, test.comparators[0])
+    return any(
+        isinstance(name, ast.Name) and name.id == "__name__"
+        and isinstance(value, ast.Constant) and value.value == "__main__"
+        for name, value in (pair, pair[::-1])
+    )
+
+
+def _python_test_structure_refusal(text: str) -> str | None:
+    """Why a Python file is not a plain unittest module, or ``None`` when it is one.
+
+    It parses the file and runs nothing. The module's top level holds only a docstring,
+    imports, assignments to plain names, function and class definitions, ``sys.path``
+    set-up, ``try`` blocks of imports and a ``__name__ == "__main__"`` block that only calls
+    ``unittest.main()``. ``unittest`` (or ``TestCase``) is bound by its import alone and never
+    rebound, and a class derived from ``unittest.TestCase`` (directly or through classes the
+    module defines) has a ``test`` method.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return "the file does not parse as Python"
+
+    unittest_names: set[str] = set()
+    case_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname == "unittest" and alias.name != "unittest":
+                    return "the file binds the name unittest to something other than the unittest module"
+                if alias.asname is None and alias.name.split(".")[0] == "unittest" or alias.name == "unittest":
+                    unittest_names.add("unittest")
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if bound in ("unittest", *_TEST_RULE_CASE_BASES) and not (
+                    node.module == "unittest" and node.level == 0 and alias.asname is None
+                    and alias.name in _TEST_RULE_CASE_BASES
+                ):
+                    return f"the file binds {bound} to something other than unittest's own"
+                if node.module == "unittest" and node.level == 0 and alias.name in _TEST_RULE_CASE_BASES:
+                    case_names.add(bound)
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            dotted = _dotted(node)
+            if dotted and dotted[0] in ("unittest", *_TEST_RULE_CASE_BASES, "__name__"):
+                return f"the file assigns to {'.'.join(dotted)}"
+        elif isinstance(node, (ast.Global, ast.Nonlocal)) and {"unittest", "__name__"} & set(node.names):
+            return "the file rebinds unittest or __name__"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in (
+            "unittest", *_TEST_RULE_CASE_BASES,
+        ):
+            return f"the file defines its own {node.name}"
+        elif isinstance(node, ast.arg) and node.arg in ("unittest", *_TEST_RULE_CASE_BASES):
+            return f"the file binds {node.arg} as a parameter"
+
+    module_functions = {
+        node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    # A module-level name bound to one of those, a listed builtin or a lambda is an alias of it.
+    changed_aliases = True
+    while changed_aliases:
+        changed_aliases = False
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and (
+                isinstance(node.value, ast.Lambda) or (isinstance(node.value, ast.Name) and (
+                    node.value.id in module_functions or node.value.id in _TEST_RULE_IMPORT_TIME_BUILTINS
+                ))
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id not in module_functions:
+                        module_functions.add(target.id)
+                        changed_aliases = True
+
+    def import_time_call_refusal(value: ast.AST, local_functions: frozenset[str] = frozenset()) -> str | None:
+        for inner in ast.walk(value):
+            if not isinstance(inner, ast.Call):
+                continue
+            dotted = _dotted(inner.func)
+            if isinstance(inner.func, ast.Lambda) or (dotted is not None and len(dotted) == 1 and (
+                dotted[0] in module_functions or dotted[0] in local_functions
+                or dotted[0] in _TEST_RULE_IMPORT_TIME_BUILTINS
+            )) or (dotted is not None and (
+                dotted[0] in _TEST_RULE_IMPORT_TIME_MODULES or dotted[:2] in _TEST_RULE_IMPORT_TIME_CALLS
+            )):
+                return (
+                    "the module calls a function it defines, a lambda, or a call that prints, runs code or "
+                    "exits, at import time"
+                )
+        return None
+
+    def is_sys_path_guard(node: ast.If) -> bool:
+        test = node.test
+        return (
+            import_time_call_refusal(test) is None
+            and isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.NotIn)
+            and _dotted(test.comparators[0]) == ("sys", "path")
+            and all(
+                isinstance(inner, ast.Expr) and isinstance(inner.value, ast.Call)
+                and _dotted(inner.value.func) in _TEST_RULE_MODULE_CALLS
+                for inner in node.body
+            )
+        )
+
+    def applied(decorator: ast.expr) -> ast.Call:
+        # A decorator is called with what it decorates, so its own expression is a callee.
+        return ast.Call(func=decorator, args=[], keywords=[])
+
+    def definition_refusal(
+        node: ast.FunctionDef | ast.AsyncFunctionDef, local_functions: frozenset[str] = frozenset(),
+    ) -> str | None:
+        # A definition runs its decorators, default values and annotations when it is made.
+        arguments = node.args
+        evaluated: list[ast.AST] = [*map(applied, node.decorator_list), *arguments.defaults]
+        evaluated += [default for default in arguments.kw_defaults if default is not None]
+        evaluated += [
+            argument.annotation
+            for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                             arguments.vararg, arguments.kwarg)
+            if argument is not None and argument.annotation is not None
+        ]
+        if node.returns is not None:
+            evaluated.append(node.returns)
+        for part in evaluated:
+            refusal = import_time_call_refusal(part, local_functions)
+            if refusal is not None:
+                return refusal
+        return None
+
+    def class_refusal(node: ast.ClassDef) -> str | None:
+        # A class statement runs its decorators, bases, keywords and whole body when it is made.
+        # A metaclass is called with the class it makes, so it is a callee as a decorator is.
+        keywords = [applied(keyword.value) if keyword.arg == "metaclass" else keyword.value for keyword in node.keywords]
+        for part in (*map(applied, node.decorator_list), *node.bases, *keywords):
+            refusal = import_time_call_refusal(part)
+            if refusal is not None:
+                return refusal
+        local_functions = frozenset(
+            item.name for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        )
+        for position, item in enumerate(node.body):
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                refusal = definition_refusal(item, local_functions)
+            elif isinstance(item, ast.ClassDef):
+                refusal = class_refusal(item)
+            elif isinstance(item, ast.Pass) or (
+                position == 0 and isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
+                and isinstance(item.value.value, str)
+            ):
+                refusal = None
+            elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                if not all(isinstance(element, ast.Name) for target in targets
+                           for element in (target.elts if isinstance(target, ast.Tuple) else [target])):
+                    refusal = "a class body assigns to something other than a plain name"
+                elif item.value is not None:
+                    refusal = import_time_call_refusal(item.value, local_functions)
+                else:
+                    refusal = None
+            else:
+                refusal = f"a class body runs a {type(item).__name__} statement at import time"
+            if refusal is not None:
+                return refusal
+        return None
+
+    def statement_refusal(node: ast.stmt, index: int) -> str | None:
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            return "the module imports * from another module (the names it binds cannot be read)"
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return None
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return definition_refusal(node)
+        if isinstance(node, ast.ClassDef):
+            return class_refusal(node)
+        if isinstance(node, ast.Expr):
+            if index == 0 and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                return None
+            if isinstance(node.value, ast.Call) and _dotted(node.value.func) in _TEST_RULE_MODULE_CALLS:
+                return import_time_call_refusal(ast.Tuple(
+                    elts=[*node.value.args, *(keyword.value for keyword in node.value.keywords)], ctx=ast.Load(),
+                ))
+            return "the module runs a statement at import time (only definitions, imports and sys.path set-up may)"
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [element for target in targets
+                     for element in (target.elts if isinstance(target, ast.Tuple) else [target])]
+            if not all(isinstance(name, ast.Name) for name in names):
+                return "the module assigns to something other than a plain name at import time"
+            return import_time_call_refusal(node.value) if node.value is not None else None
+        if isinstance(node, ast.Try) and not getattr(node, "finalbody", None):
+            for block in (node.body, node.orelse, *(handler.body for handler in node.handlers)):
+                for inner in block:
+                    if not isinstance(inner, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Pass)):
+                        return "a module-level try block does more than import"
+                    if isinstance(inner, (ast.Assign, ast.AnnAssign)) and statement_refusal(inner, 1) is not None:
+                        return "a module-level try block does more than import"
+            return None
+        if isinstance(node, ast.If) and not node.orelse and is_sys_path_guard(node):
+            return None
+        if (
+            isinstance(node, ast.If) and not node.orelse and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+            and all(isinstance(inner, (ast.Import, ast.ImportFrom)) for inner in node.body)
+        ):
+            return None
+        if isinstance(node, ast.If) and _is_main_guard(node.test):
+            if node.orelse or not node.body:
+                return "the file's script entry point does more than run unittest.main()"
+            for inner in node.body:
+                if not (
+                    isinstance(inner, ast.Expr) and isinstance(inner.value, ast.Call)
+                    and (_dotted(inner.value.func) == ("unittest", "main") and "unittest" in unittest_names)
+                ):
+                    return "the file's script entry point does more than run unittest.main()"
+                arguments = [*inner.value.args, *(keyword.value for keyword in inner.value.keywords)]
+                if import_time_call_refusal(ast.Tuple(elts=arguments, ctx=ast.Load())) is not None:
+                    return "the file's script entry point does more than run unittest.main()"
+            return None
+        return f"the module runs a {type(node).__name__} statement at import time"
+
+    for index, node in enumerate(tree.body):
+        refusal = statement_refusal(node, index)
+        if refusal is not None:
+            return refusal
+
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    cases: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for name, node in classes.items():
+            if name in cases:
+                continue
+            for base in node.bases:
+                dotted = _dotted(base)
+                if (
+                    (dotted is not None and len(dotted) == 2 and dotted[0] in unittest_names
+                     and dotted[1] in _TEST_RULE_CASE_BASES)
+                    or (dotted is not None and len(dotted) == 1 and (dotted[0] in case_names or dotted[0] in cases))
+                ):
+                    cases.add(name)
+                    changed = True
+                    break
+
+    def has_test_method(name: str, seen: frozenset[str] = frozenset()) -> bool:
+        node = classes[name]
+        if any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")
+               for item in node.body):
+            return True
+        return any(
+            isinstance(base, ast.Name) and base.id in cases and base.id not in seen
+            and has_test_method(base.id, seen | {name})
+            for base in node.bases
+        )
+
+    if not any(has_test_method(name) for name in cases):
+        return "the file defines no unittest.TestCase subclass with a test method"
+    return None
+
+
+def _longest_runs(text: str) -> tuple[int, int, int, int]:
+    """(longest alphabet run, longest escape run, longest number list, total data budget used).
+
+    Every scan is linear in the file's length.
+    """
+    budget = 0
+    alphabet = 0
+    for match in _TEST_RULE_ALPHABET_RUN.finditer(text):
+        run = match.end() - match.start()
+        alphabet = max(alphabet, run)
+        # Words and CamelCase names count against the longest run only; a run with a digit, a
+        # "+" or a "/" in it, or a run of letters longer than a name, is encoded-looking and
+        # counts against the budget too.
+        if run >= TEST_RULE_LETTER_RUN_MIN or any(
+            character.isdigit() or character in "+/" for character in match.group(0)
+        ):
+            budget += run
+    escapes = 0
+    for match in _TEST_RULE_ESCAPE_RUN.finditer(text):
+        run = match.group(0).count("\\")
+        escapes = max(escapes, run)
+        budget += match.end() - match.start()
+    longest_list = 0
+    run = 0
+    last_end = -1
+    for match in _TEST_RULE_NUMBER.finditer(text):
+        if last_end >= 0 and _TEST_RULE_LIST_GAP.fullmatch(text, last_end, match.start()):
+            run += 1
+        else:
+            if run >= TEST_RULE_LIST_RUN_MIN:
+                budget += run
+            run = 1
+        longest_list = max(longest_list, run)
+        last_end = match.end()
+    if run >= TEST_RULE_LIST_RUN_MIN:
+        budget += run
+    return alphabet, escapes, longest_list, budget
+
+
+def _data_refusal(text: str) -> str | None:
+    """Why the file's text looks like it carries encoded data, or ``None``."""
+    alphabet, escapes, longest_list, budget = _longest_runs(text)
+    if alphabet > TEST_RULE_ALPHABET_RUN_MAX:
+        return f"the file has a base64 or hex run of {alphabet} characters"
+    if escapes > TEST_RULE_ESCAPE_RUN_MAX:
+        return f"the file has a run of {escapes} character escapes"
+    if longest_list > TEST_RULE_LIST_RUN_MAX:
+        return f"the file has a list of {longest_list} numbers"
+    if budget > TEST_RULE_DATA_BUDGET:
+        return f"the file's encoded-looking runs add up to {budget}, more than {TEST_RULE_DATA_BUDGET}"
+    if _TEST_RULE_LONG_TOKEN.search(text) is not None:
+        return "the file has a run of 400 or more characters with no whitespace"
+    return None
+
+
+#: One index for the last tree read, since the attestation asks about every covered test of a
+#: tree; it is reused only while the tree holds exactly the same objects under the same paths.
+_NAMING_INDEX: list[tuple[tuple[tuple[str, bytes], ...], dict[bytes, list[str]]]] = []
+_NAMING_TOKEN = re.compile(rb"test_[a-z0-9_]+")
+#: A backslash before a line break, as bytes (a line continuation in C, make and shell).
+_SPLICE_CRLF = bytes((0x5C, 0x0D, 0x0A))
+_SPLICE_LF = bytes((0x5C, 0x0A))
+
+
+def _naming_exempt(path: str) -> bool:
+    """True for a document or control that may name a covered test without using it."""
+    if path in _TEST_RULE_NAMING_EXEMPT_PATHS or path.endswith(_TEST_RULE_NAMING_EXEMPT_SUFFIXES):
+        return True
+    return (
+        path.startswith(_TEST_RULE_NAMING_EXEMPT_TEXT_PREFIX) and path.endswith(".txt")
+        and PurePosixPath(path).name.lower() != "cmakelists.txt"
+    )
+
+
+def _naming_index(blobs: dict[str, bytes]) -> dict[bytes, list[str]]:
+    """Each ``test_*`` word, mapped to the files outside tests, documents and controls naming it.
+
+    Backslash-newline continuations are removed first, so a name a preprocessor or a shell
+    would splice back together is still seen.
+    """
+    for cached_items, cached_index in _NAMING_INDEX:
+        if len(cached_items) == len(blobs) and all(blobs.get(key) is value for key, value in cached_items):
+            return cached_index
+    index: dict[bytes, list[str]] = {}
+    for other, data in blobs.items():
+        if _naming_exempt(other) or any(shape.fullmatch(other) for shape in TEST_RULE_PATHS):
+            continue
+        # Case is folded (a case-insensitive file system opens tools/Test_Widget.py as the
+        # covered file), and NUL bytes are dropped so UTF-16 or UTF-32 text is read as well.
+        folded = data.lower()
+        if b"\x00" in folded:
+            folded = folded.replace(b"\x00", b"")
+        if b"test_" not in folded:
+            continue
+        for token in set(_NAMING_TOKEN.findall(folded.replace(_SPLICE_CRLF, b"").replace(_SPLICE_LF, b""))):
+            index.setdefault(token, []).append(other)
+    _NAMING_INDEX[:] = [(tuple(blobs.items()), index)]
+    return index
+
+
+def _test_module_users(path: str, blobs: dict[str, bytes]) -> list[str]:
+    """Files other than tests, documents and the controls that name the test module at ``path``.
+
+    Any mention counts (an import in any form, a string naming the module or the file, a
+    build or CI line running it): a file that names it can use it, and only a test or a
+    document may. A name built at run time from pieces is not seen.
+    """
+    return sorted(_naming_index(blobs).get(PurePosixPath(path).stem.lower().encode(), []))
+
+
+@functools.lru_cache(maxsize=512)
+def _test_content_refusal(data: bytes) -> str | None:
+    """Why a covered test's own bytes fail the rule, or ``None`` (size, text, header, notices,
+    data and structure; the naming check needs the tree and is separate).
+
+    The answer depends on the bytes alone, so it is kept: a generator that classifies the same
+    tree many times parses each test once.
+    """
+    if len(data) > TEST_RULE_MAX_BYTES:
+        return f"the file is larger than {TEST_RULE_MAX_BYTES} bytes"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "the file is not UTF-8 text"
+    hidden = sorted(
+        character for character in set(text)
+        if character not in "\n\t" and (
+            unicodedata.category(character) in _TEST_RULE_HIDDEN_CATEGORIES
+            or (character != " " and unicodedata.category(character) == "Zs")
+        )
+    )
+    if hidden:
+        return f"the file holds a control, format or unassigned character, or an unusual space (U+{ord(hidden[0]):04X})"
+    header = _TEST_RULE_HEADER.match(text)
+    if header is None:
+        return "the file does not open with the project's own SPDX GPL-3.0-or-later and copyright lines"
+    notice = _TEST_RULE_NOTICE.search(text, header.end())
+    if notice is not None:
+        return f"the file carries a further notice, licence name or origin wording ({notice.group(0)!r})"
+    data_refusal = _data_refusal(text)
+    if data_refusal is not None:
+        return data_refusal
+    return _python_test_structure_refusal(text)
+
+
+def rule_refusal_for_test_file(path: str, blobs: dict[str, bytes]) -> str | None:
+    """Why the test-file class rule does not admit ``path`` as ``blobs`` carry it, or ``None`` when it does.
+
+    ``blobs`` is the whole candidate tree (path to bytes): the rule also refuses a test that
+    a file other than a test or a document names, since that file could make it
+    implementation. Every refusal leaves the path on the per-path route.
+    """
+    if not any(pattern.fullmatch(path) for pattern in TEST_RULE_PATHS):
+        return "the path is not tools/test_<name>.py"
+    if any(pattern.search(path) for pattern in TEST_RULE_HIGH_RISK_NAMES):
+        return "the name is one policy_sync.py --apply never adds on its own (font, binary, PGF/PGD, key, oracle)"
+    data = blobs.get(path)
+    if data is None:
+        return "the candidate tree does not carry the file"
+    content = _test_content_refusal(data)
+    if content is not None:
+        return content
+    users = _test_module_users(path, blobs)
+    if users:
+        return f"{users[0]} names it, and only a test or a document may"
+    return None
+
+
+def rule_admits_test_file(path: str, blobs: dict[str, bytes]) -> bool:
+    """True when the test-file class rule admits ``path`` with the bytes ``blobs`` carry."""
+    return rule_refusal_for_test_file(path, blobs) is None
+
+
+_RULE_ENTRIES: list[tuple[bytes, frozenset[str]]] = []
+
+
+def rule_entries(blobs: dict[str, bytes]) -> frozenset[str]:
+    """The paths whose committed ledger entry in ``blobs`` is the rule's (no path-specific record)."""
+    raw = blobs.get("assets/public_provenance_ledger.json")
+    if raw is None:
+        return frozenset()
+    for cached_raw, cached in _RULE_ENTRIES:
+        if cached_raw is raw:
+            return cached
+    result = _parse_rule_entries(raw)
+    _RULE_ENTRIES[:] = [(raw, result)]
+    return result
+
+
+def _parse_rule_entries(raw: bytes) -> frozenset[str]:
+    try:
+        document = json.loads(raw.decode("utf-8"))
+        return frozenset(
+            entry["path"] for entry in document.get("entries", [])
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+            and isinstance(entry.get("evidence"), dict)
+            and entry["evidence"].get("source") == TEST_RULE_EVIDENCE["source"]
+            and entry["evidence"].get("record_id") is None
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, TypeError):
+        return frozenset()
+
+
+def _ledger_is_readable(raw: bytes | None) -> bool:
+    """True when ``raw`` is a ledger document with an entry list (what ``rule_entries`` reads)."""
+    if raw is None:
+        return False
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(document, dict) and isinstance(document.get("entries"), list)
+
+
+def rule_listed_paths(blobs: dict[str, bytes], recorded) -> frozenset[str]:
+    """The paths of ``blobs`` that stand on the test-file class rule alone and are re-judged at every head.
+
+    These are the entries the committed ledger lists under the rule. When the tree carries no
+    readable ledger, nothing the candidate wrote can say which tests are the rule's, so every
+    path of the rule's shape with no record in ``recorded`` that the rule admits in ``blobs``
+    counts: deleting the ledger never takes a test out of the re-judging.
+    """
+    if _ledger_is_readable(blobs.get("assets/public_provenance_ledger.json")):
+        return rule_entries(blobs)
+    for cached_blobs, cached_recorded, cached_size, cached in _RULE_LISTED:
+        if cached_blobs is blobs and cached_recorded is recorded and cached_size == len(blobs):
+            return cached
+    result = frozenset(
+        path for path in blobs
+        if is_rule_test_path(path) and path not in recorded and rule_admits_test_file(path, blobs)
+    )
+    _RULE_LISTED[:] = [(blobs, recorded, len(blobs), result)]
+    return result
+
+
+_RULE_LISTED: list[tuple[dict[str, bytes], object, int, frozenset[str]]] = []
+
+
+def split_rule_test_files(
+    baseline_document: dict,
+    candidate_document: dict,
+    *,
+    base_blobs: dict[str, bytes],
+    candidate_blobs: dict[str, bytes],
+    base_disposition,
+    candidate_disposition,
+) -> tuple[dict, list[str], list[str]]:
+    """Take the test files the rule admits out of a profile change.
+
+    Returns ``(residual candidate profile, rule-added paths, rule-removed paths)``. A path the
+    candidate profile adds is the rule's when it is new to the base tree, the base profile does
+    not classify it, the candidate profile includes it and the rule admits its bytes. A path the
+    candidate profile drops is the rule's when the base ledger lists it under the rule (it has
+    no path-specific record), the candidate tree no longer carries it and the candidate profile
+    does not classify it; a recorded test's removal still needs an authority, which also
+    withdraws its record. The residual profile is the candidate's with those paths put back as
+    the base had them; whatever else changed is left for a policy-delta authority to approve.
+    ``base_disposition`` and ``candidate_disposition`` map a path to its
+    ``resolve(...).disposition`` under the base and the candidate policy.
+    """
+    delta = _classify_policy_delta(baseline_document, candidate_document)
+    added = [
+        path for path in delta["include_added"]
+        if path not in base_blobs
+        and base_disposition(path) == "unclassified"
+        and candidate_disposition(path) == "included"
+        and rule_admits_test_file(path, candidate_blobs)
+    ]
+    by_rule = rule_entries(base_blobs)
+    removed = [
+        path for path in delta["include_removed"]
+        if is_rule_test_path(path)
+        and path in by_rule
+        and path not in candidate_blobs
+        and candidate_disposition(path) == "unclassified"
+    ]
+    residual = dict(candidate_document)
+    includes = candidate_document.get("include_paths", [])
+    residual["include_paths"] = sorted((set(includes) - set(added)) | set(removed))
+    return residual, added, removed
 
 
 def _policy_value_equal(baseline: object, candidate: object) -> bool:
@@ -1268,7 +1967,14 @@ def _record_independent_class(path: str) -> tuple[str, dict] | None:
     return None
 
 
-def _class_for(path: str, record: dict | None) -> tuple[str, dict]:
+def _class_for(path: str, record: dict | None, blobs: dict[str, bytes] | None = None) -> tuple[str, dict]:
+    """The public class and evidence of ``path``: its exact record's, or the deterministic one.
+
+    ``blobs`` (the tree the entry describes) lets a path of the test-file class rule's shape
+    with no record carry the rule's evidence, which is given only when the rule admits those
+    bytes; without ``blobs``, or when the rule refuses them, such a path gets the census
+    evidence every unrecorded test path had before the rule. The class is the same either way.
+    """
     fixed = _record_independent_class(path)
     if fixed is not None:
         return fixed
@@ -1304,6 +2010,11 @@ def _class_for(path: str, record: dict | None) -> tuple[str, dict]:
             return "project_authored_attested", {**evidence, "authorship": public_label(classification),
                                                    "upstream_attribution": record.get("upstream")}
 
+    # A path of the test-file class rule's shape with no exact record that the rule admits:
+    # the attestation accepts it only while the rule still admits it (at every head once the
+    # ledger lists it so), so its evidence says that rule, not a path review, stands behind it.
+    if blobs is not None and is_rule_test_path(path) and rule_admits_test_file(path, blobs):
+        return "synthetic_fixture", dict(TEST_RULE_EVIDENCE)
     # The root ``fixtures/`` prefix stays while a trusted base can still carry the tree there:
     # a refresh classes the base's entries with this rule too.
     if path.startswith(("fixtures/", "tests/fixtures/")) or "/test_" in path or path.startswith("tools/test_"):
@@ -1349,7 +2060,7 @@ def build_ledger(
     for path in tracked:
         if path not in included:
             continue
-        classification, evidence = _class_for(path, records.get(path))
+        classification, evidence = _class_for(path, records.get(path), blobs)
         entry = {
             "path": path,
             "classification": classification,
@@ -2089,7 +2800,16 @@ def _refresh_document(
                 f"{path} has non-implementation provenance class {entry.get('classification')!r}",
             )
         content_changed = trusted.blobs[path] != candidate.blobs[path]
-        requires_exact_record = content_changed and _admission_requires_implementation(path)
+        # A test the test-file class rule admits, with no exact record, keeps its deterministic
+        # class across an edit while the rule still admits its new bytes.
+        rule_admitted = (
+            (detailed_records is None or path not in detailed_records)
+            and entry.get("classification") == "synthetic_fixture"
+            and rule_admits_test_file(path, candidate.blobs)
+        )
+        requires_exact_record = (
+            content_changed and _admission_requires_implementation(path) and not rule_admitted
+        )
         refreshes_implementation = entry.get("classification") in REFRESHABLE_CLASSES
         if refreshes_implementation or requires_exact_record:
             if detailed_records is None:

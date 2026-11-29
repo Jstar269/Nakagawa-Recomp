@@ -37,6 +37,7 @@ import admit_paths  # noqa: E402
 from admit_paths import AdmitError  # noqa: E402
 import provenance_attest_verify as verifier  # noqa: E402
 import provenance_ledger  # noqa: E402
+import test_provenance_ledger  # noqa: E402
 
 if TYPE_CHECKING:
     from tools.admit_paths import AdmissionResult
@@ -406,6 +407,19 @@ class AdmitPathsTest(unittest.TestCase):
         branches = git(fixture.pr, "branch", "--list", "admit/*")
         self.assertNotEqual(branches, "", "the admission branch is kept")
         self.assertIn(branches.strip(" *+"), str(caught.exception))
+
+    def test_a_test_the_class_rule_admits_needs_no_admission(self) -> None:
+        """Naming such a test would file the delta under a name the attestation does not look up.
+
+        Failing-before: the command went on to ask for the test's exact private record."""
+        fixture = _Fixture(self)
+        fixture.add("tools/test_widget_rule.py", test_provenance_ledger.RULE_GOOD_PY.decode("utf-8"))
+        before = git(fixture.authority, "rev-parse", "HEAD")
+        with self.assertRaises(AdmitError) as caught:
+            fixture.admit("tools/test_widget_rule.py")
+        self.assertEqual(caught.exception.code, "ADMISSION_NOT_NEEDED")
+        self.assertEqual(git(fixture.authority, "rev-parse", "HEAD"), before)
+        self.assertEqual(git(fixture.pr, "branch", "--list", "admit/*"), "")
 
     def test_implementation_path_needs_an_existing_record(self) -> None:
         fixture = _Fixture(self)
@@ -1650,6 +1664,27 @@ class ComposeV4Test(unittest.TestCase):
         self.assertIn("no new decision", message)
         self.assertEqual(git(fixture.authority, "status", "--porcelain"), "")
         self.assertFalse(result["pushed"])
+
+    def test_a_batch_with_a_rule_test_composes_what_the_rule_leaves(self) -> None:
+        """The attestation takes the test out first, so the composed delta is filed under the residual name.
+
+        Failing-before: the test was in no component, so composing refused it as uncovered."""
+        fixture = _Fixture(self)
+        docs = ["docs/compose-a.md", "docs/compose-b.md"]
+        test = "tools/test_compose_rule.py"
+        keys = [self._component(fixture, self._adds(path), {path: (f"# {path}\n", "claim")}) for path in docs]
+        files = {**{path: f"# {path}\n" for path in docs}, test: test_provenance_ledger.RULE_GOOD_PY.decode()}
+        worktree, _candidate = self._candidate(fixture, [self._adds(*docs, test)], files)
+        result = self._compose(fixture, worktree, keys)
+        self.assertEqual(result["delta"]["include_added"], docs)
+        head = git(worktree, "rev-parse", "HEAD")
+        self.assertEqual(result["key"], verifier.policy_delta_key_v4_residual(
+            repo=worktree, base_rev=fixture.base, candidate_rev=head))
+        # A batch whose only profile change is the rule's needs no composed delta.
+        only, _ = self._candidate(fixture, [self._adds(test)], {test: files[test]})
+        with self.assertRaises(AdmitError) as caught:
+            self._compose(fixture, only, keys)
+        self.assertEqual(caught.exception.code, "COMPOSE_V4_NOT_NEEDED")
 
     def test_two_admitted_pull_requests_compose_into_the_batch_delta(self) -> None:
         fixture = _Fixture(self)

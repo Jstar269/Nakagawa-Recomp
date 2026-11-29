@@ -173,6 +173,8 @@ try:
         admission_claim, claims_ledger, claims_ledger_bytes, derive_policy_delta_v3, is_claims_ledger,
         is_derived_policy_delta, is_policy_delta_v4, policy_delta_v3_bytes, policy_delta_v3_name,
         policy_delta_v4_key, validate_ledger, verify_derived_policy_delta,
+        _check_derived_delta_preconditions, canonical_profile_bytes, rule_admits_test_file,
+        is_rule_test_path, rule_listed_paths, rule_refusal_for_test_file, split_rule_test_files,
         PUBLIC_LABEL_SET, public_label, public_label_set_of, relabel_public_ledger,
     )
     from .publish_audit import load_release_manifest_bytes, requires_byte_binding
@@ -188,6 +190,8 @@ except ImportError:
         admission_claim, claims_ledger, claims_ledger_bytes, derive_policy_delta_v3, is_claims_ledger,
         is_derived_policy_delta, is_policy_delta_v4, policy_delta_v3_bytes, policy_delta_v3_name,
         policy_delta_v4_key, validate_ledger, verify_derived_policy_delta,
+        _check_derived_delta_preconditions, canonical_profile_bytes, rule_admits_test_file,
+        is_rule_test_path, rule_listed_paths, rule_refusal_for_test_file, split_rule_test_files,
         PUBLIC_LABEL_SET, public_label, public_label_set_of, relabel_public_ledger,
     )
     from publish_audit import load_release_manifest_bytes, requires_byte_binding  # type: ignore[no-redef]
@@ -299,11 +303,23 @@ def _exact_record_finding_for_change(
     candidate_blobs: dict[str, bytes],
     exact_records: dict[str, dict],
 ) -> str | None:
-    if path in base_blobs and base_blobs[path] == candidate_blobs.get(path):
+    record = exact_records.get(path)
+    unchanged = path in base_blobs and base_blobs[path] == candidate_blobs.get(path)
+    if record is None and is_rule_test_path(path):
+        # A test with no exact record stands on the trusted test-file class rule alone. A new or
+        # changed one needs the rule to admit these bytes; one the base ledger lists under the
+        # rule needs it at every head, whether or not its own bytes changed, because another
+        # file can start to name it (with no readable base ledger, every unrecorded test the rule
+        # admits at the base counts). An unchanged test the base lists otherwise keeps its claim.
+        if not unchanged:
+            return None if rule_admits_test_file(path, candidate_blobs) else "TRUSTED_PATH_MISSING"
+        if path in rule_listed_paths(base_blobs, exact_records):
+            return None if rule_admits_test_file(path, candidate_blobs) else "TEST_RULE_REFUSED"
+        return None
+    if unchanged:
         return None
     if not _admission_requires_implementation(path):
         return None
-    record = exact_records.get(path)
     if record is None:
         return "TRUSTED_PATH_MISSING"
     classification, _ = _class_for(path, record)
@@ -1037,10 +1053,14 @@ def _validate_public_baseline(
 
 def _safe_public_claim(
     path: str, record: dict | None, *, label_set: str = PUBLIC_LABEL_SET,
+    blobs: dict[str, bytes] | None = None,
 ) -> tuple[str, dict]:
-    """Derive a public claim without copying private record descriptions."""
+    """Derive a public claim without copying private record descriptions.
 
-    classification, evidence = _class_for(path, record)
+    ``blobs`` is the tree the entry describes, for the test-file class rule's evidence.
+    """
+
+    classification, evidence = _class_for(path, record, blobs)
     if record is None or classification not in IMPLEMENTATION_CLASSES:
         return classification, dict(evidence)
 
@@ -1103,7 +1123,9 @@ def generate_authority_baseline(
 
     entries: list[dict] = []
     for path in sorted(p for p in base_blobs if trusted_policy.resolve(p).disposition == "included"):
-        classification, evidence = _safe_public_claim(path, exact_records.get(path), label_set=label_set)
+        classification, evidence = _safe_public_claim(
+            path, exact_records.get(path), label_set=label_set, blobs=base_blobs,
+        )
         entry = {"path": path, "classification": classification, "evidence": evidence}
         if path not in CONTROL_PATHS:
             entry["sha256"] = hashlib.sha256(base_blobs[path]).hexdigest()
@@ -1158,7 +1180,7 @@ def _generate_ephemeral_ledger(
         if path in baseline_entries:
             entry = json.loads(json.dumps(baseline_entries[path], ensure_ascii=False))
         else:
-            classification, evidence = _safe_public_claim(path, exact_records.get(path))
+            classification, evidence = _safe_public_claim(path, exact_records.get(path), blobs=candidate_blobs)
             entry = {"path": path, "classification": classification, "evidence": evidence}
         if path not in CONTROL_PATHS:
             entry["sha256"] = hashlib.sha256(candidate_blobs[path]).hexdigest()
@@ -1753,6 +1775,14 @@ def _ephemeral_verdict_findings(
                 "is not implementation-grade",
                 maintainer_action=True,
             ))
+        elif record_finding == "TEST_RULE_REFUSED":
+            findings.append(Finding(
+                record_finding, path,
+                "this test was published under the test-file class rule with no exact trusted record, and "
+                f"the rule no longer admits it at this head ({rule_refusal_for_test_file(path, candidate_blobs)}); "
+                "it needs a record, or the change that made the rule refuse it must go",
+                maintainer_action=True,
+            ))
 
         # Optional exact-blob authorization is independent of the candidate
         # ledger.  It is deliberately disabled for the normal path-authorized
@@ -1881,6 +1911,67 @@ class EphemeralControls:
     committed_ledger_bytes: bytes
     generated_export: dict
     generated_export_bytes: bytes
+    #: The paths the test-file class rule took out of the profile change: added, then removed.
+    rule_test_added: tuple[str, ...] = ()
+    rule_test_removed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RuleTestSplit:
+    """A profile change with the test files the test-file class rule admits taken out."""
+
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+    #: The candidate profile with those paths as the base had them; ``None`` when that equals the base.
+    residual_policy_bytes: bytes | None
+
+
+def rule_test_split(
+    *,
+    base_policy_bytes: bytes,
+    candidate_policy_bytes: bytes,
+    base_blobs: dict[str, bytes],
+    candidate_blobs: dict[str, bytes],
+    trusted_policy,
+    candidate_policy,
+) -> RuleTestSplit:
+    """Apply the trusted test-file class rule to one profile change (``split_rule_test_files``).
+
+    A profile that is not in canonical form gets no split, so its whole change still needs an
+    authority (and the authority's own check then names the form).
+    """
+    none = RuleTestSplit((), (), candidate_policy_bytes if candidate_policy_bytes != base_policy_bytes else None)
+    try:
+        baseline_document = json.loads(base_policy_bytes.decode("utf-8"))
+        candidate_document = json.loads(candidate_policy_bytes.decode("utf-8"))
+        if not isinstance(baseline_document, dict) or not isinstance(candidate_document, dict):
+            return none
+        if canonical_profile_bytes(candidate_document) != candidate_policy_bytes:
+            return none
+        residual, added, removed = split_rule_test_files(
+            baseline_document, candidate_document,
+            base_blobs=base_blobs, candidate_blobs=candidate_blobs,
+            base_disposition=lambda path: trusted_policy.resolve(path).disposition,
+            candidate_disposition=lambda path: candidate_policy.resolve(path).disposition,
+        )
+        residual_bytes = canonical_profile_bytes(residual)
+        baseline_canonical = canonical_profile_bytes(baseline_document)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, AttributeError, TypeError):
+        return none
+    if not added and not removed:
+        return none
+    return RuleTestSplit(
+        tuple(added), tuple(removed),
+        None if residual_bytes in (base_policy_bytes, baseline_canonical) else residual_bytes,
+    )
+
+
+def _full_policy_delta(base_policy_bytes: bytes, candidate_policy_bytes: bytes) -> dict:
+    """The whole profile change in the normalized V1/V2 shape the downstream checks read."""
+    delta = _classify_policy_delta(
+        json.loads(base_policy_bytes.decode("utf-8")), json.loads(candidate_policy_bytes.decode("utf-8")),
+    )
+    return dict(sorted(delta.items()))
 
 
 def generate_ephemeral_controls(
@@ -1998,6 +2089,26 @@ def generate_ephemeral_controls(
     )
     candidate_policy_matches_trusted = candidate_policy_raw == base_policy_bytes
     policy_delta: dict | None = None
+    # The trusted test-file class rule takes the test files it admits out of the profile change
+    # before any authority is consulted; a V1/V2 authority binds the whole blessed profile, so it
+    # gets no split.
+    split = RuleTestSplit((), (), None)
+    if not candidate_policy_matches_trusted and blessed_policy_file is None:
+        split = rule_test_split(
+            base_policy_bytes=base_policy_bytes, candidate_policy_bytes=candidate_policy_raw,
+            base_blobs=base_blobs, candidate_blobs=candidate_blobs,
+            trusted_policy=trusted_policy, candidate_policy=candidate_policy,
+        )
+
+    def check_rule_added() -> None:
+        try:
+            _check_derived_delta_preconditions(
+                {"include_added": [{"path": path} for path in split.added], "exclude_removed": []},
+                base_blobs=base_blobs, candidate_blobs=candidate_blobs, candidate_policy=candidate_policy,
+            )
+        except RefreshError as error:
+            raise VerifyError(error.code, str(error)) from error
+
     if blessed_policy_file is not None:
         delta_policy_bytes = blessed_policy_file.read_bytes()
         if delta_policy_bytes == base_policy_bytes:
@@ -2063,21 +2174,45 @@ def generate_ephemeral_controls(
                 "POLICY_DELTA_EMPTY",
                 "candidate publication policy equals the trusted base policy; omit policy-delta inputs when unchanged",
             )
-        try:
-            policy_delta = verify_derived_policy_delta(
-                policy_delta_raw,
-                baseline_policy_bytes=base_policy_bytes,
-                candidate_policy_bytes=candidate_policy_raw,
-                base_blobs=base_blobs,
-                candidate_blobs=candidate_blobs,
-                candidate_policy=candidate_policy,
-                # A V4 authority binds each added path to the origin claim the trusted ledger
-                # derives for it: the same exact records the generated ledger is built from.
-                claim_of=lambda path: admission_claim(path, exact_records.get(path)),
-            )
-        except RefreshError as error:
-            raise VerifyError(error.code, str(error)) from error
+        # The authority approves what the test-file class rule leaves (an admission made with the
+        # rule), or the whole change (one made before it, which named the test files too). The
+        # document must equal one of the two derivations exactly.
+        attempts = [candidate_policy_raw]
+        if split.residual_policy_bytes is not None and (split.added or split.removed):
+            attempts.insert(0, split.residual_policy_bytes)
+        first_error: RefreshError | None = None
+        approved_residual = False
+        for approved_policy_bytes in attempts:
+            try:
+                policy_delta = verify_derived_policy_delta(
+                    policy_delta_raw,
+                    baseline_policy_bytes=base_policy_bytes,
+                    candidate_policy_bytes=approved_policy_bytes,
+                    base_blobs=base_blobs,
+                    candidate_blobs=candidate_blobs,
+                    candidate_policy=candidate_policy,
+                    # A V4 authority binds each added path to the origin claim the trusted ledger
+                    # derives for it: the same exact records the generated ledger is built from.
+                    claim_of=lambda path: admission_claim(path, exact_records.get(path)),
+                )
+            except RefreshError as error:
+                first_error = first_error or error
+                continue
+            approved_residual = approved_policy_bytes is not candidate_policy_raw
+            break
+        else:
+            assert first_error is not None
+            raise VerifyError(first_error.code, str(first_error)) from first_error
         _refuse_claim_bound_binaries(policy_delta_raw, candidate_blobs)
+        if approved_residual:
+            check_rule_added()
+            policy_delta = _full_policy_delta(base_policy_bytes, candidate_policy_raw)
+        candidate_policy_matches_trusted = True
+    elif policy_delta_raw is None and (split.added or split.removed) and split.residual_policy_bytes is None:
+        # The whole profile change is test files the trusted test-file class rule admits (or
+        # drops with their files): no authority is needed for it.
+        check_rule_added()
+        policy_delta = _full_policy_delta(base_policy_bytes, candidate_policy_raw)
         candidate_policy_matches_trusted = True
 
     baseline_bytes = baseline_file.read_bytes()
@@ -2152,6 +2287,8 @@ def generate_ephemeral_controls(
         committed_ledger_bytes=committed_ledger_bytes,
         generated_export=generated_export,
         generated_export_bytes=generated_export_bytes,
+        rule_test_added=split.added if candidate_policy_matches_trusted else (),
+        rule_test_removed=split.removed if candidate_policy_matches_trusted else (),
     )
 
 
@@ -2220,6 +2357,49 @@ def policy_delta_key_v4(*, repo: Path, base_rev: str, candidate_rev: str) -> str
         raise VerifyError("POLICY_MISSING", f"the base or the candidate has no {POLICY_PATH}")
     baseline = strict_json(baseline_raw, code="TRUSTED_POLICY_INVALID", label="trusted policy")
     candidate = strict_json(candidate_raw, code="CANDIDATE_POLICY_INVALID", label="candidate policy")
+    try:
+        return str(policy_delta_v4_key(baseline, candidate))
+    except RefreshError as error:
+        raise VerifyError(error.code, str(error)) from error
+
+
+def policy_delta_key_v4_residual(*, repo: Path, base_rev: str, candidate_rev: str) -> str:
+    """The V4 name of what the test-file class rule leaves of this profile change, or ``none``.
+
+    The rule (``provenance_ledger.rule_refusal_for_test_file``) reads each added test file's
+    bytes, so both trees are read. ``none`` means the whole change is test files the rule admits
+    (or drops with their files) and no authority is needed; otherwise this is the name an
+    admission made with the rule files its V4 delta under, which ``--policy-delta-key-v4``
+    equals when the rule took nothing out.
+    """
+    repo = repo.resolve()
+    return residual_v4_key(
+        base_blobs=read_tree(repo, _rev_tree(repo, _rev_commit(repo, base_rev))),
+        candidate_blobs=read_tree(repo, _rev_tree(repo, _rev_commit(repo, candidate_rev))),
+    )
+
+
+def residual_v4_key(*, base_blobs: dict[str, bytes], candidate_blobs: dict[str, bytes]) -> str:
+    """``policy_delta_key_v4_residual`` for two trees already read."""
+    baseline_raw = base_blobs.get(POLICY_PATH)
+    candidate_raw = candidate_blobs.get(POLICY_PATH)
+    if baseline_raw is None or candidate_raw is None:
+        raise VerifyError("POLICY_MISSING", f"the base or the candidate has no {POLICY_PATH}")
+    baseline = strict_json(baseline_raw, code="TRUSTED_POLICY_INVALID", label="trusted policy")
+    candidate = strict_json(candidate_raw, code="CANDIDATE_POLICY_INVALID", label="candidate policy")
+    with tempfile.TemporaryDirectory(prefix="nakagawa-residual-key-") as scratch:
+        split = rule_test_split(
+            base_policy_bytes=baseline_raw, candidate_policy_bytes=candidate_raw,
+            base_blobs=base_blobs, candidate_blobs=candidate_blobs,
+            trusted_policy=_load_policy_bytes(
+                baseline_raw, Path(scratch), "trusted_policy.json", code="TRUSTED_POLICY_INVALID"),
+            candidate_policy=_load_policy_bytes(
+                candidate_raw, Path(scratch), "candidate_policy.json", code="CANDIDATE_POLICY_INVALID"),
+        )
+    if split.added or split.removed:
+        if split.residual_policy_bytes is None:
+            return "none"
+        candidate = strict_json(split.residual_policy_bytes, code="CANDIDATE_POLICY_INVALID", label="residual policy")
     try:
         return str(policy_delta_v4_key(baseline, candidate))
     except RefreshError as error:
@@ -3017,6 +3197,14 @@ def verify(
                 "is not implementation-grade",
                 maintainer_action=True,
             ))
+        elif record_finding == "TEST_RULE_REFUSED":
+            findings.append(Finding(
+                record_finding, path,
+                "this test was published under the test-file class rule with no exact trusted record, and "
+                f"the rule no longer admits it at this head ({rule_refusal_for_test_file(path, candidate_blobs)}); "
+                "it needs a record, or the change that made the rule refuse it must go",
+                maintainer_action=True,
+            ))
 
         # -- optional exact-blob authorization ----------------------------
         #
@@ -3273,6 +3461,7 @@ def _print_contributor_summary(verdict: dict) -> None:
 #: Finding codes a contributor cannot clear alone.  Exposed so the reporting
 #: layer and its tests agree on one list rather than restating it per caller.
 MAINTAINER_ACTION_CODES = frozenset({
+    "TEST_RULE_REFUSED",
     "TRUSTED_PATH_MISSING",
     "TRUSTED_PATH_UNQUALIFIED",
     "TRUSTED_SCOPE_VIOLATION",
@@ -3345,6 +3534,13 @@ def main(argv: list[str] | None = None) -> int:
             "approve the profile change from --base to --candidate, and exit; reads the two profiles only"
         ),
     )
+    parser.add_argument(
+        "--policy-delta-key-v4-residual", action="store_true",
+        help=(
+            "print the V4 name of what the test-file class rule leaves of the profile change from "
+            "--base to --candidate, or 'none' when the rule leaves nothing, and exit; reads both trees"
+        ),
+    )
     parser.add_argument("--workdir", type=Path, default=None,
                         help="scratch directory for trusted inputs; must be outside --repo")
     parser.add_argument(
@@ -3386,14 +3582,21 @@ def main(argv: list[str] | None = None) -> int:
     # for --explain-verdict, which reads an existing verdict rather than
     # producing one. Enforced here so the explanation mode stays a single
     # command with no inputs a contributor does not have.
-    if args.policy_delta_key or args.policy_delta_key_v4:
-        # Selection only: reads the two profiles (and, for V3, the candidate's blobs) from Git objects.
-        flag = "--policy-delta-key-v4" if args.policy_delta_key_v4 else "--policy-delta-key"
-        if args.policy_delta_key and args.policy_delta_key_v4:
-            parser.error("pass one of --policy-delta-key and --policy-delta-key-v4")
+    key_flags = {
+        "--policy-delta-key": (args.policy_delta_key, policy_delta_key),
+        "--policy-delta-key-v4": (args.policy_delta_key_v4, policy_delta_key_v4),
+        "--policy-delta-key-v4-residual": (args.policy_delta_key_v4_residual, policy_delta_key_v4_residual),
+    }
+    chosen = [flag for flag, (given, _key_of) in key_flags.items() if given]
+    if chosen:
+        # Selection only: reads the two profiles (and, for V3 and the residual V4 name, the trees'
+        # blobs) from Git objects.
+        if len(chosen) > 1:
+            parser.error("pass one of " + ", ".join(key_flags))
+        flag = chosen[0]
         if args.base is None or args.candidate is None:
             parser.error(f"{flag} needs --base and --candidate")
-        key_of = policy_delta_key_v4 if args.policy_delta_key_v4 else policy_delta_key
+        key_of = key_flags[flag][1]
         try:
             print(key_of(repo=args.repo, base_rev=args.base, candidate_rev=args.candidate))
         except VerifyError as error:

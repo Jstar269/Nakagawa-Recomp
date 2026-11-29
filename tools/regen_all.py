@@ -340,7 +340,7 @@ def _provenance(check: bool, base: str | None) -> tuple[str, list[str], str]:
     import provenance_attest_verify as verifier
 
     try:
-        ledger_bytes, export_bytes, _ = contrib_refresh._generate(ROOT, base)
+        profile_bytes, ledger_bytes, export_bytes, _ = contrib_refresh._generate(ROOT, base)
     except contrib_refresh.RefreshRefused as error:
         where = f" ({error.path})" if error.path else ""
         if error.code in PROVENANCE_AUTHORITY_CODES:
@@ -357,7 +357,12 @@ def _provenance(check: bool, base: str | None) -> tuple[str, list[str], str]:
 
     stale = [
         path
-        for path, expected in ((contrib_refresh.LEDGER, ledger_bytes), (contrib_refresh.EXPORT, export_bytes))
+        for path, expected in (
+            # The profile changes only for a test the test-file class rule covers.
+            (contrib_refresh.POLICY, profile_bytes),
+            (contrib_refresh.LEDGER, ledger_bytes),
+            (contrib_refresh.EXPORT, export_bytes),
+        )
         if _current(path) != expected
     ]
     note = ""
@@ -377,7 +382,11 @@ def _provenance(check: bool, base: str | None) -> tuple[str, list[str], str]:
         return ("STALE" if stale else "OK"), stale, note
     # Write the bytes generated above, as contrib_refresh.py writes and stages them,
     # rather than running that tool to generate the same controls a second time.
-    controls = ((contrib_refresh.LEDGER, ledger_bytes), (contrib_refresh.EXPORT, export_bytes))
+    controls = (
+        (contrib_refresh.POLICY, profile_bytes),
+        (contrib_refresh.LEDGER, ledger_bytes),
+        (contrib_refresh.EXPORT, export_bytes),
+    )
     try:
         for path, data in controls:
             target = ROOT / path

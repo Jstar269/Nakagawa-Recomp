@@ -129,12 +129,22 @@ def policy_delta_v4_beside(
         key = provenance_ledger.policy_delta_v4_key(baseline, candidate)
     except provenance_ledger.RefreshError as error:
         raise verifier.VerifyError(error.code, str(error)) from error
-    relative = PurePosixPath(provenance_ledger.POLICY_DELTA_V4_DIR).relative_to(PurePosixPath(TRUSTED_LEDGER).parent)
-    found = trusted_ledger.parent.joinpath(*relative.parts, f"{key}.json")
-    if not found.is_file():
+    # As the hosted lookup: the name of the whole change (an admission made before the test-file
+    # class rule), then the name of what the rule leaves (one made with it). When the rule leaves
+    # nothing, no authority is needed and none is looked up.
+    residual = verifier.residual_v4_key(
+        base_blobs=verifier.read_tree(repo, verifier._rev_tree(repo, base_commit)),
+        candidate_blobs=verifier.read_tree(repo, verifier._rev_tree(repo, candidate_tree)),
+    )
+    if residual == "none":
         return None
-    external: Path = verifier._external_input(found, repo=repo, label="policy delta authority")
-    return external
+    relative = PurePosixPath(provenance_ledger.POLICY_DELTA_V4_DIR).relative_to(PurePosixPath(TRUSTED_LEDGER).parent)
+    for name in dict.fromkeys((key, residual)):
+        found = trusted_ledger.parent.joinpath(*relative.parts, f"{name}.json")
+        if found.is_file():
+            external: Path = verifier._external_input(found, repo=repo, label="policy delta authority")
+            return external
+    return None
 
 
 def _tree_with_controls(repo: Path, candidate_tree: str, controls: dict[str, bytes], index: Path) -> str:
@@ -315,7 +325,13 @@ def generate_controls(
             and policy_delta_authority is not None
             and provenance_ledger.is_derived_policy_delta(policy_delta_authority.read_bytes())
         )
-        if delta is None or not derived:
+        # A test file the trusted test-file class rule admits needs no authority (the generator
+        # took it out of the profile change before checking one).
+        added -= set(controls.rule_test_added)
+        removed -= set(controls.rule_test_removed)
+        if not added and not removed:
+            unapproved = []
+        elif delta is None or not derived:
             unapproved = sorted(added | removed)
         else:
             unapproved = sorted((added - set(delta["include_added"])) | (removed - set(delta["include_removed"])))

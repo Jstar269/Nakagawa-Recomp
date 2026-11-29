@@ -28,7 +28,8 @@ Closes #
 ## Only if it applies
 
 <!-- Delete what does not apply. Adding a file? A maintainer admits each new path; your PR may show a red
-     provenance check until then, which is expected and not your fault. See CONTRIBUTING.md. -->
+     provenance check until then, which is expected and not your fault. A new test the test-file class rule
+     covers needs no admission (CONTRIBUTING.md, "New test files"). See CONTRIBUTING.md. -->
 
 | New file | Written by, or derived from (project and revision) | License |
 | --- | --- | --- |
