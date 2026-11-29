@@ -124,6 +124,7 @@
     X("SR_GE_CPU_PROFILE", "flag-nonzero", "off", "ge.c", "Enables CPU-side GE profiling counters; SR_GPU_CPU_PROFILE also enables it.") \
     X("SR_GE_ENQUEUE_TRACE", "flag-presence", "off", "hle_route.c", "Enables tracing of GE list enqueue calls in the route code.") \
     X("SR_GE_ENQUEUE_TRACE_WINDOWS", "list", "unset: trace off", "hle_ge.c", "Comma-separated FIRST-LAST ranges of GE enqueue ordinals to trace; an invalid value disables the trace.") \
+    X("SR_GE_LIST_WINDOW_DISABLE", "flag-nonzero", "off (list window enabled)", "ge.c", "When nonzero, the GE reads every display-list word in VRAM with its own checked load instead of one check per window of words.") \
     X("SR_GE_PRIM_CALIBRATION", "flag-nonzero", "off", "ge.c", "Enables primitive-profile calibration when primitive profiling is on.") \
     X("SR_GE_PRIM_PROFILE", "flag-nonzero", "off", "ge.c", "Enables the GE primitive profile, which also reads SR_GE_PRIM_CALIBRATION.") \
     X("SR_GE_PRIM_PROFILE_STRIDE", "number", "512", "ge.c", "Sampling stride for the GE primitive CPU profile.") \

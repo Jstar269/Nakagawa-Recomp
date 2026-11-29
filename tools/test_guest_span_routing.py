@@ -220,6 +220,12 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "ge_vram_quiet_bytes": ("ge_vram_view_span", "ge_zbuf_range_overlaps",
                                         "vram_read_quiet"),
                 "ge_vram_quiet_span": ("ge_vram_quiet_bytes(addr, bytes)",),
+                # A display-list window in VRAM is opened only by one ge_vram_quiet_bytes check
+                # of its whole span (#3288); ge_list_word reads only inside that window, and
+                # its SR_HOST appears only in the mutant build (SR_GE_LIST_WINDOW_MUTANT == 2).
+                "ge_list_word_open": ("sr_vram_cpu_aperture(addr)",
+                                      "ge_vram_quiet_bytes(addr, n)"),
+                "ge_list_word": ("addr >= w->lo && addr <= w->hi - 4u",),
                 "ge_zbuf_materialize_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_zbuf_prepare_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_ram_span": ("phys < SR_RAM_BASE", "bytes > 0x0c000000u - phys"),
