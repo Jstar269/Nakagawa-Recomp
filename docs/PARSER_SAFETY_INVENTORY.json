@@ -2643,6 +2643,59 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "decomp.me bundle exporter source-ELF digest and function export",
+      "id": "python-decompme-export",
+      "entry": "tools/decompme_export.py:export_function; tools/decompme_export.py:sha256_file_hex",
+      "source_paths": [
+        "tools/decompme_export.py"
+      ],
+      "test_paths": [
+        "tools/test_decompme_export.py"
+      ],
+      "max_input": "ELF parsing delegates to tools/analyze.py:Elf under tools/elf_bounds.py:MAX_ELF_FILE_BYTES (256 MiB); source-file hashing in tools/decompme_export.py:sha256_file_hex streams the ELF in tools/decompme_export.py:HASH_CHUNK_BYTES (1 MiB) chunks without reading it whole.",
+      "tables_nesting": "Delegates ELF table validation to tools/analyze.py and tools/elf_bounds.py; CFG projection verifies schema invariants via verify_canonical_cfg_report.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/decompme_export.py:sha256_file_hex",
+          "tools/decompme_export.py:func_extent"
+        ]
+      },
+      "allocation_time": "Streaming 1 MiB chunk reads for source-ELF SHA-256; extracted function bytes and minimal ET_REL object are bounded by the selected function extent.",
+      "failure_atomicity": "Unknown function starts, invalid CFG reports, or import-table errors fail before creating or modifying the bundle output directory.",
+      "harness": "tools/test_decompme_export.py:TestFunctionCfg",
+      "gap": "Source-ELF hashing streams in bounded 1 MiB chunks and ELF envelope validation delegates to tools/analyze.py; there is no seeded mutation or sanitizer campaign specifically for the exporter wrapper.",
+      "malformed_input_coverage": [
+        "Invalid canonical CFG report refusal before output creation, chunked SHA-256 read-size verification, and stale optional-artifact cleanup on output directory reuse."
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign specifically for the tools/decompme_export.py wrapper."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_decompme_export.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python exporter route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {
