@@ -2914,6 +2914,61 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "Soak-run stderr log streamer and perf/process CSV auditor",
+      "id": "python-soak-audit-stderr-log",
+      "entry": "tools/soak_audit.py:_iter_log_lines; tools/soak_audit.py:_scan_stderr_log; tools/soak_audit.py:audit",
+      "source_paths": [
+        "tools/soak_audit.py"
+      ],
+      "test_paths": [
+        "tools/test_soak_audit.py"
+      ],
+      "max_input": "No byte cap on the run stderr log; tools/soak_audit.py:_iter_log_lines streams physical lines in bounded reads of at most tools/soak_audit.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS) and discards overlong line tails in bounded pieces.",
+      "tables_nesting": "Flat line-by-line regex extraction and CSV row scans; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/soak_audit.py:_iter_log_lines",
+          "tools/soak_audit.py:_scan_stderr_log",
+          "tools/soak_audit.py:_number"
+        ]
+      },
+      "allocation_time": "Single-pass bounded-line streaming over stderr; retained audio/compat/fatal summaries grow only with matched telemetry lines. CSV inputs (perf.csv, proc.csv) are read via csv.DictReader.",
+      "failure_atomicity": "Read-only auditor; missing inputs report SKIP (exit 77 if nothing judged) and never pass silently; invalid CSV numeric cells degrade to None without crashing.",
+      "harness": "tools/test_soak_audit.py:SoakAuditTests",
+      "gap": "Stderr logs stream with bounded per-line reads; total log size, matched telemetry list lengths, and CSV row counts are not capped, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Non-numeric CSV cells, missing artifacts (SKIP/exit 77), fatal markers with counts-only redaction, overlong streamed lines, and bounded readline size verification."
+      ],
+      "resource_gaps": [
+        "No cap on total stderr length, retained AUDIOSTAT match lists, or perf/proc CSV row counts in tools/soak_audit.py.",
+        "No seeded mutation or sanitizer campaign for this Python log auditor."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_soak_audit.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python text route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {

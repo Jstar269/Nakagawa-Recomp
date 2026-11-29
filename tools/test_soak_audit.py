@@ -492,6 +492,74 @@ class SoakAuditTests(unittest.TestCase):
         code, out = self._run("--perf", perf)
         self.assertEqual(code, 0, out)
 
+    def test_stderr_log_streams_in_bounded_line_reads(self) -> None:
+        import argparse
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT / "tools"))
+        import soak_audit
+
+        limit = 160
+        overlong_noise = "NOISE " + ("x" * (limit * 3))
+        exact_line = "ROUTE_OK: 5 steps completed by vblank 5489".ljust(limit, " ")
+        log_body = (
+            f"{overlong_noise}\n"
+            f"{exact_line}\n"
+            "COMPAT_PATCH_REPORT: fired=0 none\n"
+            "AUDIOSTAT_HOST: state=playing driver=wasapi pushed=100 underruns=0 overruns=0 "
+            "backpressure=0 peak_q=256 queued=128 lead_ms=40\n"
+        )
+        stderr_path = Path(self._write("streamed.log", log_body))
+
+        readline_sizes: list[int] = []
+        read_called = False
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> str:
+                nonlocal read_called
+                read_called = True
+                return self._inner.read(size)
+
+            def readline(self, size: int = -1) -> str:
+                readline_sizes.append(size)
+                return self._inner.readline(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == stderr_path.resolve():
+                return RecordingHandle(handle)
+            return handle
+
+        ns = argparse.Namespace(
+            perf=None, proc=None, stderr=str(stderr_path),
+            min_presenting=0.95, max_stall_s=20.0, min_hz=59.5, cadence_tail_s=30,
+            max_growth_pct=20.0, warmup_s=3, max_underruns=0, max_drift_ms=500,
+            max_drift_net_ms=250, audio=True, compat_counts_only=False, json=False,
+        )
+        with mock.patch.object(soak_audit, "MAX_LINE_CHARS", limit), \
+                mock.patch.object(Path, "open", wrapped_open):
+            report = soak_audit.audit(ns)
+
+        self.assertFalse(read_called, "stderr log must stream line by line, never via whole-file read()")
+        self.assertTrue(readline_sizes)
+        self.assertTrue(all(size == limit + 1 for size in readline_sizes), readline_sizes)
+        rendered = report.render()
+        self.assertIn("SOAK_CHECK: route PASS steps=5 by_vblank=5489", rendered)
+        self.assertIn("SOAK_CHECK: compat_patches PASS fired=0 none", rendered)
+        self.assertIn("SOAK_CHECK: audio PASS", rendered)
+        self.assertIn("SOAK_CHECK: audio_drift PASS", rendered)
+        self.assertIn("SOAK_AUDIT: verdict=PASS", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
