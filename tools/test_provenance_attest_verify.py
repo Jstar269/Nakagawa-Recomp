@@ -5199,6 +5199,29 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         # A test the base lists with its own claim (not under the rule) is not re-judged.
         self.assertNotIn("tools/test_recordless.py", {finding["path"] for finding in verdict["findings"]})
 
+    def test_a_base_with_no_committed_ledger_still_rejudges_rule_tests(self) -> None:
+        """Review of #3263 at ea77dae5f (U1): deleting the ledger never takes a test out of the re-judging.
+
+        The test lands under the rule, a head deletes the committed ledger, and a later change
+        imports the test from a tool. With no readable base ledger, every unrecorded test the rule
+        admits at the base is re-judged."""
+        head = self._change("pr-rule-noledger", self.base, {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY},
+                            include=[self.TEST_PY])
+        self._land(head, self.base, None)
+        hook, self.repo.before_commit = self.repo.before_commit, None
+        try:
+            self.repo.remove(verifier.LEDGER_PATH)
+            gone = self.repo.commit("drop the committed ledger")
+            self.repo.write("tools/legacy.py", b"from test_widget_rule import WidgetTests\nprint('legacy')\n")
+            later = self.repo.commit("a tool starts to use the test")
+        finally:
+            self.repo.before_commit = hook
+        verdict = self._attest(later, gone, None)
+        refused = [finding for finding in verdict["findings"] if finding["code"] == "TEST_RULE_REFUSED"]
+        self.assertEqual([finding["path"] for finding in refused], [self.TEST_PY], verdict["findings"])
+        self.assertTrue(refused[0]["fatal"])
+        self.assertEqual(verdict["verdict"], "fail")
+
     def test_deleting_a_recorded_test_needs_an_authority(self) -> None:
         """Review of #3263 (F3): only a test published under the rule leaves with no authority.
 

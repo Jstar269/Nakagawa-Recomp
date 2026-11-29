@@ -174,7 +174,7 @@ try:
         is_derived_policy_delta, is_policy_delta_v4, policy_delta_v3_bytes, policy_delta_v3_name,
         policy_delta_v4_key, validate_ledger, verify_derived_policy_delta,
         _check_derived_delta_preconditions, canonical_profile_bytes, rule_admits_test_file,
-        is_rule_test_path, rule_entries, rule_refusal_for_test_file, split_rule_test_files,
+        is_rule_test_path, rule_listed_paths, rule_refusal_for_test_file, split_rule_test_files,
         PUBLIC_LABEL_SET, public_label, public_label_set_of, relabel_public_ledger,
     )
     from .publish_audit import load_release_manifest_bytes, requires_byte_binding
@@ -191,7 +191,7 @@ except ImportError:
         is_derived_policy_delta, is_policy_delta_v4, policy_delta_v3_bytes, policy_delta_v3_name,
         policy_delta_v4_key, validate_ledger, verify_derived_policy_delta,
         _check_derived_delta_preconditions, canonical_profile_bytes, rule_admits_test_file,
-        is_rule_test_path, rule_entries, rule_refusal_for_test_file, split_rule_test_files,
+        is_rule_test_path, rule_listed_paths, rule_refusal_for_test_file, split_rule_test_files,
         PUBLIC_LABEL_SET, public_label, public_label_set_of, relabel_public_ledger,
     )
     from publish_audit import load_release_manifest_bytes, requires_byte_binding  # type: ignore[no-redef]
@@ -309,10 +309,11 @@ def _exact_record_finding_for_change(
         # A test with no exact record stands on the trusted test-file class rule alone. A new or
         # changed one needs the rule to admit these bytes; one the base ledger lists under the
         # rule needs it at every head, whether or not its own bytes changed, because another
-        # file can start to name it. An unchanged test the base lists otherwise keeps its claim.
+        # file can start to name it (with no readable base ledger, every unrecorded test the rule
+        # admits at the base counts). An unchanged test the base lists otherwise keeps its claim.
         if not unchanged:
             return None if rule_admits_test_file(path, candidate_blobs) else "TRUSTED_PATH_MISSING"
-        if path in rule_entries(base_blobs):
+        if path in rule_listed_paths(base_blobs, exact_records):
             return None if rule_admits_test_file(path, candidate_blobs) else "TEST_RULE_REFUSED"
         return None
     if unchanged:

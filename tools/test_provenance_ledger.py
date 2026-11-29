@@ -4141,9 +4141,35 @@ class TestFileClassRuleTests(unittest.TestCase):
             (b"import subprocess\n_ = subprocess.run(['x'])\n", "runs code or exits"),
             (b"import os\nos.environ['X'] = '1'\n", "assigns to something other than a plain name"),
             (b"try:\n    print('x')\nexcept ImportError:\n    pass\n", "try block does more than import"),
+            # Code a definition or a class statement runs when it is made (review at ea77dae5f, U2).
+            (b"class Tool:\n    print('cli')\n", "a class body runs a Expr statement"),
+            (b"class Tool:\n    if True:\n        pass\n", "a class body runs a If statement"),
+            (b"class Tool:\n    X = print('cli')\n", "a call that prints"),
+            (b"def main():\n    return 1\n\n\nclass Tool:\n    X = main()\n", "calls a function it defines"),
+            (b"@print\ndef f():\n    pass\n", "a call that prints"),
+            (b"def main():\n    return 1\n\n\n@main()\ndef f():\n    pass\n", "calls a function it defines"),
+            (b"def f(x=print('cli')):\n    pass\n", "a call that prints"),
+            (b"def f(*, x=exec('1')):\n    pass\n", "a call that prints"),
+            (b"def f(x: print('cli')):\n    pass\n", "a call that prints"),
+            (b"def main():\n    return object\n\n\nclass Tool(main()):\n    pass\n", "calls a function it defines"),
+            (b"class Tool(metaclass=print('x')):\n    pass\n", "a call that prints"),
+            (b"import builtins\nRUN = getattr(builtins, 'ex' + 'ec')\n", "a call that prints"),
+            (b"_ = setattr(unittest, 'main', print)\n", "a call that prints"),
+            (b"def main():\n    return '.'\n\n\nsys.path.insert(0, main())\n", "calls a function it defines"),
+            (b"from os.path import *\n", "imports * from another module"),
+            (b"def main(*a):\n    return type(*a)\n\n\nclass Tool(metaclass=main):\n    pass\n", "calls a function it defines"),
+            (b"def main():\n    return 1\n\n\ng = main\nX = g()\n", "calls a function it defines"),
+            (b"run = print\nX = run('cli')\n", "calls a function it defines"),
+            (b"def main():\n    return '.'\n\n\nif main() not in sys.path:\n    sys.path.insert(0, '.')\n",
+             "runs a If statement at import time"),
+            (b"class Patch:\n    globals()['unittest'] = None\n", "a class body assigns to something other than a plain name"),
         ):
             with self.subTest(body=body):
                 self.assert_refused(reason, _rule_tail(body))
+        self.assert_refused("entry point does more than run unittest.main()", RULE_GOOD_PY.replace(
+            b"    unittest.main()\n", b"    import os\n    unittest.main()\n"))
+        self.assert_refused("entry point does more than run unittest.main()", RULE_GOOD_PY.replace(
+            b"    unittest.main()\n", b"    unittest.main(argv=[print('x')])\n"))
         # unittest itself cannot be swapped for something else.
         for body, reason in (
             (b"unittest.main = print\n", "assigns to unittest.main"),
@@ -4171,11 +4197,24 @@ class TestFileClassRuleTests(unittest.TestCase):
             ".github/workflows/ci.yml": (b"      - run: python -m unittest tools.test_widget_rule\n",),
             "src/core/widget.c": (b'int f(void) { return system("python tools/test_widget_rule.py"); }\n',),
             "docs/inventory.json": (b'{"test": "test_widget_rule"}\n',),
+            # A build file that ends in .txt is not a document (review of #3263 at ea77dae5f, B1).
+            "CMakeLists.txt": (b"add_custom_target(zz ALL COMMAND python tools/test_widget_rule.py)\n",),
+            "docs/CMakeLists.txt": (b"add_custom_target(zz ALL COMMAND python tools/test_widget_rule.py)\n",),
+            "tools/requirements-zz.txt": (b"-r test_widget_rule\n",),
+            # A case-insensitive file system opens tools/Test_Widget_Rule.py as the covered file.
+            "tools/zz_case.py": (b"runpy.run_path('tools/Test_Widget_Rule.py')\n",),
+            "mk/zz.mk": (b"zz:\n\tpython tools/TEST_WIDGET_RULE.py\n",),
+            # UTF-16 text naming it.
+            "tools/zz_wide.py": ("import test_widget_rule\n".encode("utf-16"),),
         }
         for user, contents in users.items():
             for content in contents:
                 with self.subTest(user=user, content=content):
                     self.assert_refused(f"{user} names it", RULE_GOOD_PY, {user: content})
+        # Documents may name it: Markdown and reStructuredText anywhere, plain text under docs/.
+        for document in ("README.md", "docs/TESTS.rst", "docs/notes.txt"):
+            with self.subTest(document=document):
+                self.assertIsNone(self.refusal(self.PY, RULE_GOOD_PY, {document: b"see tools/test_widget_rule.py\n"}))
 
     def test_a_test_with_a_third_party_notice_or_origin_is_not_admitted(self) -> None:
         header_cases = {
@@ -4209,12 +4248,21 @@ class TestFileClassRuleTests(unittest.TestCase):
             "taken from": b"# taken from FFmpeg\n",
             "borrowed from": b"# borrowed from Mesa\n",
             "a port of": b"# A port of the upstream test\n",
+            # Review of #3263 at ea77dae5f, U3.
+            "lower-case based on a project": b"# based on ppsspp's tests\n",
+            "from a project": b"# From PPSSPP (Core/HLE/sceKernel.cpp)\n",
+            "same cases as a project's": b"# Same cases as JPCSP KirkTest.java\n",
+            "original URL": b"# Original: https://example.invalid/upstream/test.py\n",
+            "(c) without a year": b"# (c) Sony Computer Entertainment\n",
+            "written by": b"# Written by Someone Else\n",
+            "@author": b'"""Widget tests.\n\n@author someone\n"""\n',
         }
         for label, body in notice_cases.items():
             with self.subTest(case=label):
                 self.assert_refused("further notice, licence name or origin wording", _rule_py(body))
         # Ordinary English stays admitted: "based on the size", "a port number", "(c) is".
         self.assertIsNone(self.refusal(self.PY, _rule_py(b"# The limit is based on the size of a port number.\n")))
+        self.assertIsNone(self.refusal(self.PY, _rule_py(b"# The file written by the tool, read from the cache.\n")))
 
     def test_binary_large_hidden_and_encoded_content_is_not_admitted(self) -> None:
         reasons = {
@@ -4225,6 +4273,7 @@ class TestFileClassRuleTests(unittest.TestCase):
             "bidi override": (_rule_py("# ‮ hidden\n".encode("utf-8")), "U+202E"),
             "zero-width space": (_rule_py("# ​\n".encode("utf-8")), "U+200B"),
             "form feed": (_rule_py(b"# \x0c\n"), "U+000C"),
+            "no-break space": (_rule_py("# Copyright notice\n".encode("utf-8")), "U+00A0"),
             "escape": (_rule_py(b"# \x1b\n"), "U+001B"),
             "oversized": (_rule_py(b"# " + b"a b " * (provenance_ledger.TEST_RULE_MAX_BYTES // 4) + b"\n"), "larger than"),
             "base64 run": (_rule_py(b"BLOB = '" + b"QUJD" * 60 + b"'\n"), "base64 or hex run"),

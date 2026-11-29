@@ -126,19 +126,24 @@ is all of these:
   PGF/PGD, key, secret, token or oracle word in the name (the names `tools/policy_sync.py --apply` never adds on
   its own);
 - UTF-8 text, at most 1 MiB, with no CR, NUL or other control character besides tab and newline, no byte-order
-  mark, bidi override, zero-width or other invisible character;
+  mark, bidi override, zero-width, no-break or other invisible character;
 - opening with the project's own two header lines, `# SPDX-License-Identifier: GPL-3.0-or-later` and
   `# Copyright (C) <year> the Nakagawa Recomp authors` (after the `#!/usr/bin/env python3` line, if there is one);
-- carrying no other licence or copyright notice, `(C)`, licence text or licence name, no `author:` line, and no
-  wording that says the code came from elsewhere ("ported from", "adapted from", "based on", "a port of" and the
-  like);
+- carrying no other licence or copyright notice, `(C)`, licence text or licence name, no `author:`, `@author` or
+  "Written by" line, and no wording that says the code came from elsewhere ("ported from", "adapted from", "based
+  on", "a port of", "same cases as", a project name such as PPSSPP after "from", and the like);
 - not carrying encoded data: no base64 or hex run of 200 characters, no run of 128 escapes, no list of 256 numbers,
   no 400 characters without a space, and no more than 8192 characters of such runs in all;
-- a plain `unittest` module: a `unittest.TestCase` subclass with a `test` method, and at module level only
-  imports, definitions, simple assignments, `sys.path` set-up and an `if __name__ == "__main__":` block that only
-  runs `unittest.main()`;
-- used only by tests: no file other than a test or a document names its module (an import, a string, a build or
-  CI line).
+- a plain `unittest` module: a `unittest.TestCase` subclass (written `unittest.TestCase`, not through an alias
+  such as `ut`) with a `test` method, and at module level only imports, definitions, simple assignments,
+  `sys.path` set-up and an `if __name__ == "__main__":` block that only runs `unittest.main()`, with nothing run at
+  import time that calls a helper the module defines, prints, or runs other code;
+- used only by tests: no file other than a test or a document (Markdown, reStructuredText, or plain text under
+  `docs/`) names its module in any letter case (an import, a string, a build or CI line, `CMakeLists.txt`
+  included).
+
+The rule is narrow: it covers a plain new test, not most existing ones. A test a Makefile or workflow runs by
+name, one with an older header, or one that calls its own helpers at import time keeps the per-path route.
 
 The [full rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule) lists each condition exactly. For such a
 file, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`, writes its

@@ -273,6 +273,12 @@ _TEST_RULE_NOTICE = re.compile(
     r"(?:[ -]?(?i:licen[cs]e)|-?[0-9])"
     r"|(?i:\b(?:based" + _SEP + r"on|derived" + _SEP + r"from|taken" + _SEP + r"from|imported" + _SEP
     + r"from|borrowed" + _SEP + r"from|courtesy" + _SEP + r"of))" + _SEP + r"[A-Z]"
+    # The same wording, any case, before the name of a project tests are commonly taken from.
+    r"|(?i:\b(?:based" + _SEP + r"on|from|same" + _SEP + r"(?:cases|tests|vectors|values|checks)" + _SEP
+    + r"as|port(?:ed)?" + _SEP + r"(?:of|from)|courtesy" + _SEP + r"of)" + _SEP + r"(?:the" + _SEP + r")?"
+    r"(?:ppsspp|jpcsp|uofw|pspsdk|pspdev|ffmpeg|mame|rpcs3|dolphin|libretro|psplink)\b)"
+    r"|@author\b|\b[Ww]ritten" + _SEP + r"by" + _SEP + r"[A-Z]|(?i:\boriginal\s*:\s*https?://)"
+    r"|(?i:\(c\)\s+[a-z])"
 )
 #: Encoded data the screen refuses outright: a long run of a base64 or hex alphabet, a long run
 #: of character escapes, a long list of numbers, or a long token with no whitespace in it.
@@ -296,8 +302,10 @@ TEST_RULE_DATA_BUDGET = 8192
 #: surrogate and unassigned code points.
 _TEST_RULE_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Cn"})
 #: Files that may name a covered test's module without making it implementation: documents
-#: and the provenance controls, which only describe it, and the CI shard weights.
-_TEST_RULE_NAMING_EXEMPT_SUFFIXES = (".md", ".txt", ".rst")
+#: (Markdown and reStructuredText anywhere, plain text only under docs/, never a build file such
+#: as CMakeLists.txt) and the provenance controls, which only describe it, and the CI shard weights.
+_TEST_RULE_NAMING_EXEMPT_SUFFIXES = (".md", ".rst")
+_TEST_RULE_NAMING_EXEMPT_TEXT_PREFIX = "docs/"
 _TEST_RULE_NAMING_EXEMPT_PATHS = frozenset({
     "assets/public_source_profile.json",
     "assets/public_provenance_ledger.json",
@@ -306,10 +314,12 @@ _TEST_RULE_NAMING_EXEMPT_PATHS = frozenset({
 })
 #: Module-level calls a test may make outside a definition: putting a directory on ``sys.path``.
 _TEST_RULE_MODULE_CALLS = frozenset({("sys", "path", "insert"), ("sys", "path", "append")})
-#: Calls an assignment at import time may not make: a function the module itself defines, a
-#: lambda, and builtins or library calls that print, run code or leave the process.
+#: Calls code that runs at import time may not make: a function the module itself defines, a
+#: lambda, and builtins or library calls that print, run code, reach a name indirectly or
+#: leave the process. This is a list of known shapes, not a proof (docs, "What it cannot see").
 _TEST_RULE_IMPORT_TIME_BUILTINS = frozenset({
     "print", "exec", "eval", "compile", "__import__", "input", "breakpoint", "exit", "quit",
+    "getattr", "setattr", "delattr", "globals", "vars", "locals",
 })
 _TEST_RULE_IMPORT_TIME_MODULES = frozenset({"subprocess", "runpy", "pty", "code"})
 _TEST_RULE_IMPORT_TIME_CALLS = frozenset({
@@ -412,14 +422,29 @@ def _python_test_structure_refusal(text: str) -> str | None:
     module_functions = {
         node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
+    # A module-level name bound to one of those, a listed builtin or a lambda is an alias of it.
+    changed_aliases = True
+    while changed_aliases:
+        changed_aliases = False
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and (
+                isinstance(node.value, ast.Lambda) or (isinstance(node.value, ast.Name) and (
+                    node.value.id in module_functions or node.value.id in _TEST_RULE_IMPORT_TIME_BUILTINS
+                ))
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id not in module_functions:
+                        module_functions.add(target.id)
+                        changed_aliases = True
 
-    def import_time_call_refusal(value: ast.AST) -> str | None:
+    def import_time_call_refusal(value: ast.AST, local_functions: frozenset[str] = frozenset()) -> str | None:
         for inner in ast.walk(value):
             if not isinstance(inner, ast.Call):
                 continue
             dotted = _dotted(inner.func)
             if isinstance(inner.func, ast.Lambda) or (dotted is not None and len(dotted) == 1 and (
-                dotted[0] in module_functions or dotted[0] in _TEST_RULE_IMPORT_TIME_BUILTINS
+                dotted[0] in module_functions or dotted[0] in local_functions
+                or dotted[0] in _TEST_RULE_IMPORT_TIME_BUILTINS
             )) or (dotted is not None and (
                 dotted[0] in _TEST_RULE_IMPORT_TIME_MODULES or dotted[:2] in _TEST_RULE_IMPORT_TIME_CALLS
             )):
@@ -432,7 +457,8 @@ def _python_test_structure_refusal(text: str) -> str | None:
     def is_sys_path_guard(node: ast.If) -> bool:
         test = node.test
         return (
-            isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.NotIn)
+            import_time_call_refusal(test) is None
+            and isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.NotIn)
             and _dotted(test.comparators[0]) == ("sys", "path")
             and all(
                 isinstance(inner, ast.Expr) and isinstance(inner.value, ast.Call)
@@ -441,14 +467,83 @@ def _python_test_structure_refusal(text: str) -> str | None:
             )
         )
 
+    def applied(decorator: ast.expr) -> ast.Call:
+        # A decorator is called with what it decorates, so its own expression is a callee.
+        return ast.Call(func=decorator, args=[], keywords=[])
+
+    def definition_refusal(
+        node: ast.FunctionDef | ast.AsyncFunctionDef, local_functions: frozenset[str] = frozenset(),
+    ) -> str | None:
+        # A definition runs its decorators, default values and annotations when it is made.
+        arguments = node.args
+        evaluated: list[ast.AST] = [*map(applied, node.decorator_list), *arguments.defaults]
+        evaluated += [default for default in arguments.kw_defaults if default is not None]
+        evaluated += [
+            argument.annotation
+            for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                             arguments.vararg, arguments.kwarg)
+            if argument is not None and argument.annotation is not None
+        ]
+        if node.returns is not None:
+            evaluated.append(node.returns)
+        for part in evaluated:
+            refusal = import_time_call_refusal(part, local_functions)
+            if refusal is not None:
+                return refusal
+        return None
+
+    def class_refusal(node: ast.ClassDef) -> str | None:
+        # A class statement runs its decorators, bases, keywords and whole body when it is made.
+        # A metaclass is called with the class it makes, so it is a callee as a decorator is.
+        keywords = [applied(keyword.value) if keyword.arg == "metaclass" else keyword.value for keyword in node.keywords]
+        for part in (*map(applied, node.decorator_list), *node.bases, *keywords):
+            refusal = import_time_call_refusal(part)
+            if refusal is not None:
+                return refusal
+        local_functions = frozenset(
+            item.name for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        )
+        for position, item in enumerate(node.body):
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                refusal = definition_refusal(item, local_functions)
+            elif isinstance(item, ast.ClassDef):
+                refusal = class_refusal(item)
+            elif isinstance(item, ast.Pass) or (
+                position == 0 and isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
+                and isinstance(item.value.value, str)
+            ):
+                refusal = None
+            elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                if not all(isinstance(element, ast.Name) for target in targets
+                           for element in (target.elts if isinstance(target, ast.Tuple) else [target])):
+                    refusal = "a class body assigns to something other than a plain name"
+                elif item.value is not None:
+                    refusal = import_time_call_refusal(item.value, local_functions)
+                else:
+                    refusal = None
+            else:
+                refusal = f"a class body runs a {type(item).__name__} statement at import time"
+            if refusal is not None:
+                return refusal
+        return None
+
     def statement_refusal(node: ast.stmt, index: int) -> str | None:
-        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            return "the module imports * from another module (the names it binds cannot be read)"
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
             return None
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return definition_refusal(node)
+        if isinstance(node, ast.ClassDef):
+            return class_refusal(node)
         if isinstance(node, ast.Expr):
             if index == 0 and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                 return None
             if isinstance(node.value, ast.Call) and _dotted(node.value.func) in _TEST_RULE_MODULE_CALLS:
-                return None
+                return import_time_call_refusal(ast.Tuple(
+                    elts=[*node.value.args, *(keyword.value for keyword in node.value.keywords)], ctx=ast.Load(),
+                ))
             return "the module runs a statement at import time (only definitions, imports and sys.path set-up may)"
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -481,6 +576,9 @@ def _python_test_structure_refusal(text: str) -> str | None:
                     isinstance(inner, ast.Expr) and isinstance(inner.value, ast.Call)
                     and (_dotted(inner.value.func) == ("unittest", "main") and "unittest" in unittest_names)
                 ):
+                    return "the file's script entry point does more than run unittest.main()"
+                arguments = [*inner.value.args, *(keyword.value for keyword in inner.value.keywords)]
+                if import_time_call_refusal(ast.Tuple(elts=arguments, ctx=ast.Load())) is not None:
                     return "the file's script entry point does more than run unittest.main()"
             return None
         return f"the module runs a {type(node).__name__} statement at import time"
@@ -589,6 +687,16 @@ _SPLICE_CRLF = bytes((0x5C, 0x0D, 0x0A))
 _SPLICE_LF = bytes((0x5C, 0x0A))
 
 
+def _naming_exempt(path: str) -> bool:
+    """True for a document or control that may name a covered test without using it."""
+    if path in _TEST_RULE_NAMING_EXEMPT_PATHS or path.endswith(_TEST_RULE_NAMING_EXEMPT_SUFFIXES):
+        return True
+    return (
+        path.startswith(_TEST_RULE_NAMING_EXEMPT_TEXT_PREFIX) and path.endswith(".txt")
+        and PurePosixPath(path).name.lower() != "cmakelists.txt"
+    )
+
+
 def _naming_index(blobs: dict[str, bytes]) -> dict[bytes, list[str]]:
     """Each ``test_*`` word, mapped to the files outside tests, documents and controls naming it.
 
@@ -600,14 +708,16 @@ def _naming_index(blobs: dict[str, bytes]) -> dict[bytes, list[str]]:
             return cached_index
     index: dict[bytes, list[str]] = {}
     for other, data in blobs.items():
-        if (
-            other in _TEST_RULE_NAMING_EXEMPT_PATHS
-            or other.endswith(_TEST_RULE_NAMING_EXEMPT_SUFFIXES)
-            or any(shape.fullmatch(other) for shape in TEST_RULE_PATHS)
-            or b"test_" not in data
-        ):
+        if _naming_exempt(other) or any(shape.fullmatch(other) for shape in TEST_RULE_PATHS):
             continue
-        for token in set(_NAMING_TOKEN.findall(data.replace(_SPLICE_CRLF, b"").replace(_SPLICE_LF, b""))):
+        # Case is folded (a case-insensitive file system opens tools/Test_Widget.py as the
+        # covered file), and NUL bytes are dropped so UTF-16 or UTF-32 text is read as well.
+        folded = data.lower()
+        if b"\x00" in folded:
+            folded = folded.replace(b"\x00", b"")
+        if b"test_" not in folded:
+            continue
+        for token in set(_NAMING_TOKEN.findall(folded.replace(_SPLICE_CRLF, b"").replace(_SPLICE_LF, b""))):
             index.setdefault(token, []).append(other)
     _NAMING_INDEX[:] = [(tuple(blobs.items()), index)]
     return index
@@ -620,7 +730,7 @@ def _test_module_users(path: str, blobs: dict[str, bytes]) -> list[str]:
     build or CI line running it): a file that names it can use it, and only a test or a
     document may. A name built at run time from pieces is not seen.
     """
-    return sorted(_naming_index(blobs).get(PurePosixPath(path).stem.encode(), []))
+    return sorted(_naming_index(blobs).get(PurePosixPath(path).stem.lower().encode(), []))
 
 
 @functools.lru_cache(maxsize=512)
@@ -639,10 +749,13 @@ def _test_content_refusal(data: bytes) -> str | None:
         return "the file is not UTF-8 text"
     hidden = sorted(
         character for character in set(text)
-        if character not in "\n\t" and unicodedata.category(character) in _TEST_RULE_HIDDEN_CATEGORIES
+        if character not in "\n\t" and (
+            unicodedata.category(character) in _TEST_RULE_HIDDEN_CATEGORIES
+            or (character != " " and unicodedata.category(character) == "Zs")
+        )
     )
     if hidden:
-        return f"the file holds a control, format or unassigned character (U+{ord(hidden[0]):04X})"
+        return f"the file holds a control, format or unassigned character, or an unusual space (U+{ord(hidden[0]):04X})"
     header = _TEST_RULE_HEADER.match(text)
     if header is None:
         return "the file does not open with the project's own SPDX GPL-3.0-or-later and copyright lines"
@@ -711,6 +824,41 @@ def _parse_rule_entries(raw: bytes) -> frozenset[str]:
         )
     except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, TypeError):
         return frozenset()
+
+
+def _ledger_is_readable(raw: bytes | None) -> bool:
+    """True when ``raw`` is a ledger document with an entry list (what ``rule_entries`` reads)."""
+    if raw is None:
+        return False
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(document, dict) and isinstance(document.get("entries"), list)
+
+
+def rule_listed_paths(blobs: dict[str, bytes], recorded) -> frozenset[str]:
+    """The paths of ``blobs`` that stand on the test-file class rule alone and are re-judged at every head.
+
+    These are the entries the committed ledger lists under the rule. When the tree carries no
+    readable ledger, nothing the candidate wrote can say which tests are the rule's, so every
+    path of the rule's shape with no record in ``recorded`` that the rule admits in ``blobs``
+    counts: deleting the ledger never takes a test out of the re-judging.
+    """
+    if _ledger_is_readable(blobs.get("assets/public_provenance_ledger.json")):
+        return rule_entries(blobs)
+    for cached_blobs, cached_recorded, cached_size, cached in _RULE_LISTED:
+        if cached_blobs is blobs and cached_recorded is recorded and cached_size == len(blobs):
+            return cached
+    result = frozenset(
+        path for path in blobs
+        if is_rule_test_path(path) and path not in recorded and rule_admits_test_file(path, blobs)
+    )
+    _RULE_LISTED[:] = [(blobs, recorded, len(blobs), result)]
+    return result
+
+
+_RULE_LISTED: list[tuple[dict[str, bytes], object, int, frozenset[str]]] = []
 
 
 def split_rule_test_files(

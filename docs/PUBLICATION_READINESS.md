@@ -554,33 +554,52 @@ all of these hold:
   `_`, and the name matches none of the patterns `tools/policy_sync.py --apply` never adds on its own (fonts,
   binary formats, PGF/PGD, key, secret, token, oracle and private-input words);
 * the file is UTF-8, at most 1 MiB, and holds no control character other than tab and newline (so no CR or NUL),
-  no format character (a byte-order mark, a bidi override, a zero-width space), and no private-use, surrogate or
-  unassigned code point;
+  no format character (a byte-order mark, a bidi override, a zero-width space), no space other than U+0020 (such
+  as a no-break space), and no private-use, surrogate or unassigned code point;
 * it opens with the project's own header: `# SPDX-License-Identifier: GPL-3.0-or-later` and
   `# Copyright (C) <year> the Nakagawa Recomp authors` (a year `20[0-9][0-9]`, or a range of two), after an
   optional `#!/usr/bin/env python3`;
 * after that header it carries no licence identifier, copyright or `©` notice, `(C)` or `(c) <year>`, licence
   wording ("permission is hereby granted", "licensed under", "all rights reserved", "without warranty",
   "redistribution and use"), licence name (MIT, BSD, ISC, Apache, MPL, GPL, LGPL, AGPL, CC-BY, CC0, Unlicense,
-  Zlib, WTFPL followed by "licence" or a version), `author:` line, or origin wording ("ported", "translated",
-  "adapted", "copied" or "lifted from", "a port of", and "based on", "derived from", "taken from", "imported from",
-  "borrowed from" or "courtesy of" before a capitalised name), matched across comment markers and line breaks;
+  Zlib, WTFPL followed by "licence" or a version), `author:` or `@author` line, "Written by" before a capitalised
+  name, `(c)` before a name, "Original:" before a URL, or origin wording ("ported", "translated", "adapted",
+  "copied" or "lifted from", "a port of"; "based on", "derived from", "taken from", "imported from", "borrowed
+  from" or "courtesy of" before a capitalised name; and, in any case, "based on", "from", "same cases as", "port
+  of" or "courtesy of" before PPSSPP, JPCSP, uofw, PSPSDK, pspdev, FFmpeg, MAME, RPCS3, Dolphin, libretro or
+  PSPLINK), matched across comment markers and line breaks;
 * it passes the encoded-data screen: no run of 200 or more base64 or hex alphabet characters, no run of 128 or more
   `\x`, octal, `\u` or `\U` escapes, no list of 256 or more numbers (comments between them do not break the list),
   no 400 characters without whitespace, and at most 8192 characters in all the encoded-looking runs together
   (alphabet runs of 24 or more with a digit, `+` or `/`, runs of 32 or more letters, escape runs of 8 or more,
   number lists of 16 or more);
 * it is a plain `unittest` module, decided by parsing it (nothing runs). At module level it holds only a
-  docstring, imports, function and class definitions, assignments to plain names (calling no function the module
-  defines, no lambda, and nothing that prints, runs code or exits), `sys.path.insert` or `sys.path.append` (also
-  inside `if <dir> not in sys.path:`), `if TYPE_CHECKING:` imports, `try` blocks of imports, and an
-  `if __name__ == "__main__":` block (either operand order) that only calls `unittest.main()`. `unittest`,
+  docstring, imports (never `from <module> import *`), function and class definitions, assignments to plain names,
+  `sys.path.insert` or `sys.path.append` (also inside `if <dir> not in sys.path:`), `if TYPE_CHECKING:` imports,
+  `try` blocks of imports, and an `if __name__ == "__main__":` block (either operand order) that only calls
+  `unittest.main()`. A class body holds only a docstring, definitions, assignments and `pass`. The code these run
+  when the module is imported (assigned values, class bodies, decorators, default values, annotations, base
+  classes, a metaclass, the `sys.path` guard and the arguments of the `sys.path` and `unittest.main()` calls) is
+  screened against a list of known shapes: a call to a function the module or the class defines or to a name bound
+  to one, a lambda, `print`, `exec`, `eval`, `compile`,
+  `__import__`, `input`, `getattr`, `setattr`, `delattr`, `globals`, `vars`, `locals`, `exit`, anything from
+  `subprocess`, `runpy`, `pty` or `code`, `os.system`, `os.popen`, the `os` exec and spawn calls and `sys.exit`.
+  It is a list, not a proof (see below). `unittest`,
   `TestCase` and `__name__` are bound by their imports alone and never rebound, and a class derived from the real
   `unittest.TestCase` or `IsolatedAsyncioTestCase` (directly, or through classes the module defines) has a `test`
   method;
-* no file other than a covered test, a document (`.md`, `.txt`, `.rst`), the three provenance controls or
-  `tools/ci_test_weights.json` names its module: any `test_<name>` word counts (an import in any form, a string, a
-  build or CI line), with backslash-newline continuations joined first.
+* no file other than a covered test, a document (`.md` or `.rst` anywhere, `.txt` under `docs/` other than a
+  `CMakeLists.txt`), the three provenance controls or `tools/ci_test_weights.json` names its module: any
+  `test_<name>` word counts (an import in any form, a string, a build or CI line), in any letter case (a
+  case-insensitive file system opens `tools/Test_Name.py` as the covered file), with backslash-newline
+  continuations joined first and NUL bytes dropped, so UTF-16 and UTF-32 text is read too.
+
+The rule is narrow on purpose. On the tree it was written against it admits 89 of the 272 `tools/test_*.py` files.
+Of the rest, 71 are named by a Makefile, a workflow, a tool or a build file, 66 open with an older header or carry
+a further notice, 30 run code at import time in a shape the screen refuses (a module-level `if`, a call to a
+helper the module defines), 9 have a high-risk name and 7 hold an unusual character. A test that derives from
+`ut.TestCase` after `import unittest as ut` is refused too. Each of those keeps the per-path route; the rule only
+saves the per-path steps for a plain new test.
 
 Such a path takes the class `synthetic_fixture` with evidence of its own: source `test-file class rule`, no
 `record_id`, and a statement that no path-specific record exists and the rule admitted the file at the attested
@@ -598,9 +617,12 @@ owner approves. No byte the candidate writes grants anything: each condition can
 * *Exact record.* An added or changed test path with no exact record is accepted when the rule admits its bytes at
   that head (`_exact_record_finding_for_change`); otherwise it is `TRUSTED_PATH_MISSING` as before.
 * *Every head.* A test the base ledger lists under the rule is judged again at every head, even when its own bytes
-  did not change. A later change elsewhere that names it, or a rule change that refuses it, gives
-  `TEST_RULE_REFUSED`, a maintainer finding that names the rule's reason: the test then needs an exact record, or
-  the change that made the rule refuse it must go.
+  did not change. When the base tree carries no readable ledger, every test of the rule's shape with no exact
+  record that the rule admits at the base counts instead, so deleting the ledger takes nothing out of the
+  re-judging (the pull request's own publication audit also reports `PROVENANCE_LEDGER_MISSING`). A later change
+  elsewhere that names it, or a rule change that refuses it, gives `TEST_RULE_REFUSED`, a maintainer finding that
+  names the rule's reason: the test then needs an exact record, or the change that made the rule refuse it must
+  go.
 * *Profile change.* `provenance_attest_verify.rule_test_split` takes out of the profile change every added path that
   is new to the base tree, unclassified by the base profile, included by the candidate profile and admitted by the
   rule, and every dropped path the base ledger lists under the rule (it has no exact record) whose file is gone and
@@ -632,7 +654,15 @@ existing file, that a file written to look project-authored is. It does not stop
   totalling 8192 characters or fewer; base85 or another alphabet with punctuation in it; octal or other escapes in
   short runs; numbers in short lists; any lower-density encoding;
 * a module name built at run time from pieces (`importlib.import_module("tools." + "test_" + name)`), which no
-  file names whole; a test used that way is implementation the rule never admitted;
+  file names whole, or a document another tool reads and runs; a test used that way is implementation the rule
+  never admitted;
+* code a test runs when it is imported in a shape the screen does not list: a method of an object
+  (`Tool().run()`), a class the module defines, a function body a decorator or a default value reaches
+  indirectly, a library call the list does not name (`importlib.import_module`), or any other indirect call
+  (`[f() for f in (main,)]`);
+* a covered test that only another covered test names, where that other test is itself used by a tool;
+* a notice or origin written so the screen does not match it: a homoglyph (a Cyrillic letter in "Copyright"),
+  spaced-out letters, another language, or a project the list does not name;
 * data a test reads at run time from another file (that file is a public path of its own, on the per-path route).
 
 Review, hosted CI and the publication audit, which reads every byte of the candidate tree, still apply.
