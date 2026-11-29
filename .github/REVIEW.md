@@ -100,7 +100,7 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   (`python tools/import_audit_gate.py`, not "the import audit").
 - **Tracking.** Every new claim, roadmap item or milestone links its tracking issue.
 - **Closing keyword.** A pull request that finishes its issue says `Closes #N` in its body; `Tracks #N` leaves the
-  issue open after the merge, and the body then says what is left.
+  issue open after the pull request lands.
 - **Boundaries.** Widening an allow-list or match pattern adds refused cases that pin its edge.
 - **Indexes.** A new module under `tools/` needs an index entry: a module docstring whose first
   paragraph says what it does, or a row in `tools/README.md` (#1673; no row is needed when the docstring

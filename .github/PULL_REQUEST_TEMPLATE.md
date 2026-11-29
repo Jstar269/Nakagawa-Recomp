@@ -1,8 +1,7 @@
 ## Problem
 
 <!-- Link the issue and say what was wrong or missing. "Closes #123" when this pull request finishes the issue;
-     "Tracks #123" only when the issue stays open after the merge (an umbrella, or a partial fix), and then say
-     what is left. -->
+     "Tracks #123" only when the issue stays open after the pull request lands, such as an umbrella. -->
 
 Closes #
 

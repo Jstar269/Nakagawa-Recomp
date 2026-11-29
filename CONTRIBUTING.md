@@ -486,8 +486,8 @@ evidence. In every substantive pull request:
 
 - explain the problem and approach;
 - link the canonical GitHub issue(s) or concrete evidence: `Closes #123` in the body when the pull request finishes
-  the issue, `Tracks #123` only when the issue stays open after the merge (an umbrella, or a partial fix), with
-  what is left;
+  the issue, `Tracks #123` only when the issue stays open after the pull request lands, such as
+  an umbrella;
 - list exact tests/routes and results;
 - call out anything blocked or unavailable;
 - keep generated `build/` output and private/proprietary inputs out of Git;
