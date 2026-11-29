@@ -33,9 +33,17 @@
 //   * vrndi.s steps the random unit by the PSP-HLE-ISSUES-001 rule in the
 //     generated code and the interpreter alike, and the vrnd forms and prefixes
 //     without a recorded rule fail closed;
+//   * mtvc to the S/T/D prefixes and RCX0-7 stores the words a PSP reads back
+//     (pspautotests prefix_ctrl and vrnd), in both lanes;
 //   * vh2f.s/.p, vuc2i.s, vsocp.s/.p, vwbn.s and vrndf1.s/vrndf2.s return the
 //     PSP-VFPU-FORMS-001 words in both lanes, and their unmeasured widths and
 //     prefixes fail closed;
+//   * vdet.p/.t/.q, vsbn.s, vt5551.q, vt5650.q and the vc2i/vuc2i words with
+//     .q size bits return the pspautotests words recorded on a PSP, and their
+//     unrecorded widths and prefixes fail closed;
+//   * vocp, vcrs.t and vfim.s return the NaN, infinity, denormal and signed-zero
+//     words of PSP-VFPU-WIDEROPS-001, PSP-VFPU-PREFIX-001 and the pspautotests
+//     .expected files in both lanes;
 //   * every census form the generated code emits directly agrees with the
 //     interpreter at every register-overlap signature its encoding allows, on
 //     seeded states with edge-value lanes and drawn S/T/D prefixes (the alias
@@ -199,9 +207,12 @@ static int check_cop2_control_transfers(void) {
         s.r[5] = value;
         CHECK(sr_vfpu_interp(&s, cop2_transfer(7, 5, 128 + i)) == SR_VFPU_COMPUTE,
               "mtvc accepts every VFPU control register");
-        /* VFPU_CC (3) keeps only bits 0..5; see check_vfpu_cc_write_mask. */
-        CHECK(s.vfpuCtrl[i] == (i == 3 ? (value & 0x3fu) : value),
-              "mtvc writes the selected VFPU control register");
+        /* The bits each register keeps: check_vfpu_cc_write_mask (VFPU_CC) and
+         * check_mtvc_control_write_masks (prefixes, RCX0-7) hold the recorded rows. */
+        const uint32_t stored = i <= 1 ? (value & 0xfffffu) : i == 2 ? (value & 0xfffu)
+                                : i == 3 ? (value & 0x3fu) : i < 8 ? value
+                                : (value & 0xfffffu) | 0x3f800000u;
+        CHECK(s.vfpuCtrl[i] == stored, "mtvc writes the selected VFPU control register");
     }
 
     setup_state(&s);
@@ -2748,6 +2759,154 @@ static int check_vmscl_measured(void) {
     return bad;
 }
 
+enum { MEASURED_NAN_SENTINEL = 0x7a5a5a5a };
+
+/* Compare the emitted body and interpreter independently with the probe's expected destination,
+ * unchanged register words outside that destination, and the consumed prefix state. */
+static int measured_nan_word_cell(const char *name, int n, const uint32_t *sv, const uint32_t *tv,
+                                  const uint32_t *want, uint32_t dprefix) {
+    const int c = find_overlap_diff_case(name);
+    CHECK(c >= 0, "vocp/vcrs/vfim probe word is in the overlap-diff header");
+    if (c < 0) return 1;
+    const uint32_t w = overlap_diff_cases[c].w;
+    const int vfim = (w >> 26) == 0x37u;
+    uint8_t si[4], ti[4], di[4];
+    CpuState aot;
+    setup_identity_compute(&aot);
+    aot.vfpuCtrl[3] = 0x3fu;
+    for (int i = 0; i < 128; i++) aot.vi[i] = MEASURED_NAN_SENTINEL;
+    vreg_idx((int)(vfim ? (w >> 16) & 0x7fu : w & 0x7fu), n, di);
+    vreg_idx((int)((w >> 8) & 0x7fu), n, si);
+    vreg_idx((int)((w >> 16) & 0x7fu), n, ti);
+    for (int k = 0; k < n && sv; k++) aot.vi[si[k]] = sv[k];
+    for (int k = 0; k < n && tv; k++) aot.vi[ti[k]] = tv[k];
+    CpuState expected = aot;
+    for (int k = 0; k < n; k++) expected.vi[di[k]] = want[k];
+    aot.vfpuCtrl[2] = dprefix;
+    CpuState interp = aot;
+    overlap_diff_run_codegen(&aot, c);
+    const int kind = sr_vfpu_interp(&interp, w);
+    const bool registers_ok = memcmp(aot.vi, expected.vi, sizeof(aot.vi)) == 0 &&
+                              memcmp(interp.vi, expected.vi, sizeof(interp.vi)) == 0;
+    const bool controls_ok = memcmp(aot.vfpuCtrl, expected.vfpuCtrl, sizeof(aot.vfpuCtrl)) == 0 &&
+                             memcmp(interp.vfpuCtrl, expected.vfpuCtrl, sizeof(interp.vfpuCtrl)) == 0;
+    const bool ok = kind == SR_VFPU_COMPUTE && registers_ok && controls_ok;
+    g_checks++;
+    if (!ok) {
+        g_failures++;
+        fprintf(stderr, "FAIL: %s (kind=%d dprefix=%03x registers_ok=%d controls_ok=%d)",
+                name, kind, dprefix, (int)registers_ok, (int)controls_ok);
+        for (int k = 0; k < n; k++)
+            fprintf(stderr, " | src=0x%08x psp=0x%08x aot=0x%08x interp=0x%08x", sv ? sv[k] : w & 0xffffu,
+                    want[k], aot.vi[di[k]], interp.vi[di[k]]);
+        fputc('\n', stderr);
+    }
+    return !ok;
+}
+
+/* vocp and vcrs.t at identity prefixes against the words a PSP returned, from
+ * PSP-VFPU-WIDEROPS-001 (PSP-3000, 2026-11-10, issue #326; docs/HARDWARE_ORACLE.md) and
+ * pspautotests e37443a6 tests/cpu/vfpu/specials.expected, nan_gen.expected and
+ * signed_zero.expected (recorded on a PSP). pspautotests ran vocp.q C000, C100 and
+ * vcrs.t C000, C100, C200; its cells run here through the probe words, whose lane rule does not
+ * depend on the registers. vocp of any NaN is 0x7f800001; a vcrs.t lane is a vmul lane (0 * inf
+ * and a NaN operand give 0x7f800001, a denormal operand is a zero). */
+static int check_vocp_vcrs_measured(void) {
+    /* WIDEROPS-001: the 20 specials in order and 1 - x of each. */
+    static const uint32_t specials[20] = {
+        0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x3f800000u, 0xbf800000u, 0x3f000000u,
+        0xbf000000u, 0x40000000u, 0xc0000000u, 0x00800000u, 0x80800000u, 0x7f000000u, 0xff000000u,
+        0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00000u, 0x7f800001u, 0xff800001u,
+    };
+    static const uint32_t ocp[20] = {
+        0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x00000000u, 0x40000000u, 0x3f000000u,
+        0x3fc00000u, 0xbf800000u, 0x40400000u, 0x3f800000u, 0x3f800000u, 0xff000000u, 0x7f000000u,
+        0xff800000u, 0x7f800000u, 0x7f800001u, 0x7f800001u, 0x7f800001u, 0x7f800001u,
+    };
+    /* specials.expected: vocp.q of two vectors with a NaN lane. */
+    static const uint32_t ocp_q[2][2][4] = {
+        {{0x7fbfffffu, 0x3f800000u, 0xbf800000u, 0xffbfffffu}, {0x7f800001u, 0x00000000u, 0x40000000u, 0x7f800001u}},
+        {{0x40400000u, 0x7fbfffffu, 0x3f800000u, 0x40000000u}, {0xc0000000u, 0x7f800001u, 0x00000000u, 0xbf800000u}},
+    };
+    /* vcrs.t (a1 b2, a2 b0, a0 b1). WIDEROPS-001: (1e8, 1, -1e8) x (0.75, 4, -1.5), then a0
+     * replaced by 0x7fc00011, +inf and 0x00000001; nan_gen.expected: (inf, inf, inf) x 0;
+     * signed_zero.expected: seven signed-zero cases and a finite control. */
+    static const uint32_t crs[13][3][3] = {
+        {{0x4cbebc20u, 0x3f800000u, 0xccbebc20u}, {0x3f400000u, 0x40800000u, 0xbfc00000u},
+         {0xbfc00000u, 0xcc8f0d18u, 0x4dbebc20u}},
+        {{0x7fc00011u, 0x3f800000u, 0xccbebc20u}, {0x3f400000u, 0x40800000u, 0xbfc00000u},
+         {0xbfc00000u, 0xcc8f0d18u, 0x7f800001u}},
+        {{0x7f800000u, 0x3f800000u, 0xccbebc20u}, {0x3f400000u, 0x40800000u, 0xbfc00000u},
+         {0xbfc00000u, 0xcc8f0d18u, 0x7f800000u}},
+        {{0x00000001u, 0x3f800000u, 0xccbebc20u}, {0x3f400000u, 0x40800000u, 0xbfc00000u},
+         {0xbfc00000u, 0xcc8f0d18u, 0x00000000u}},
+        {{0x7f800000u, 0x7f800000u, 0x7f800000u}, {0x00000000u, 0x00000000u, 0x00000000u},
+         {0x7f800001u, 0x7f800001u, 0x7f800001u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x80000000u, 0x80000000u, 0x80000000u},
+         {0x80000000u, 0x80000000u, 0x80000000u}},
+        {{0xbf800000u, 0xbf800000u, 0xbf800000u}, {0x00000000u, 0x00000000u, 0x00000000u},
+         {0x80000000u, 0x80000000u, 0x80000000u}},
+        {{0x80000000u, 0x80000000u, 0x80000000u}, {0x80000000u, 0x80000000u, 0x80000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x00000000u, 0x80000000u, 0x80000000u},
+         {0x80000000u, 0x00000000u, 0x80000000u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x80000000u, 0x00000000u, 0x80000000u},
+         {0x80000000u, 0x80000000u, 0x00000000u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x80000000u, 0x80000000u, 0x00000000u},
+         {0x00000000u, 0x80000000u, 0x80000000u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x80000000u, 0x80000000u, 0x80000000u},
+         {0x80000000u, 0x80000000u, 0x80000000u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x3f800000u, 0xbf800000u, 0x3f800000u},
+         {0x3f800000u, 0x3f800000u, 0xbf800000u}},
+    };
+    int bad = 0;
+    for (int i = 0; i < 20; i++) bad |= measured_nan_word_cell("wo-vocp-s", 1, &specials[i], NULL, &ocp[i], 0u);
+    for (int i = 0; i < 20; i += 4) bad |= measured_nan_word_cell("wo-vocp-q", 4, &specials[i], NULL, &ocp[i], 0u);
+    for (int i = 0; i < 2; i++) bad |= measured_nan_word_cell("wo-vocp-q", 4, ocp_q[i][0], NULL, ocp_q[i][1], 0u);
+    for (int i = 0; i < 13; i++) bad |= measured_nan_word_cell("wo-vcrs-t", 3, crs[i][0], crs[i][1], crs[i][2], 0u);
+    return bad;
+}
+
+/* Pinned pspautotests e37443a6 vfim.expected words for S000 and project PSP-VFPU-PREFIX-001
+ * PSP-3000 results for S200 with and without a pending D prefix. */
+static int check_vfim_measured(void) {
+    /* The half and the word. */
+    static const uint32_t fim_s000[14][2] = {
+        {0x0000u, 0x00000000u}, {0x8000u, 0x80000000u}, {0x0001u, 0x00000000u}, {0x0090u, 0x00000000u},
+        {0x03ffu, 0x00000000u}, {0x8090u, 0x80000000u}, {0x0400u, 0x38800000u}, {0x3c00u, 0x3f800000u},
+        {0x7bffu, 0x477fe000u}, {0x7c00u, 0x7f800000u}, {0xfc00u, 0xff800000u}, {0x7c01u, 0x7f800001u},
+        {0x7e00u, 0x7f800200u}, {0xfdffu, 0xff8001ffu},
+    };
+    static const uint32_t fim_s200[8][2] = {
+        {0x0000u, 0x00000000u}, {0x3c00u, 0x3f800000u}, {0xc000u, 0xc0000000u}, {0x7c00u, 0x7f800000u},
+        {0x7c01u, 0x7f800001u}, {0x8000u, 0x80000000u}, {0x0400u, 0x38800000u}, {0x7bffu, 0x477fe000u},
+    };
+    int bad = 0;
+    for (int i = 0; i < 14; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "vfim-s000-%04x", (unsigned)fim_s000[i][0]);
+        bad |= measured_nan_word_cell(name, 1, NULL, NULL, &fim_s000[i][1], 0u);
+    }
+    for (int i = 0; i < 8; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "vfim-s200-%04x", (unsigned)fim_s200[i][0]);
+        bad |= measured_nan_word_cell(name, 1, NULL, NULL, &fim_s200[i][1], 0u);
+    }
+    static const struct { uint32_t half, dprefix, want; } d_cells[] = {
+        {0xc000u, 0x001u, 0x00000000u}, {0x8000u, 0x001u, 0x00000000u},
+        {0x7c00u, 0x001u, 0x3f800000u}, {0x7bffu, 0x001u, 0x3f800000u},
+        {0x7c01u, 0x001u, 0x7f800001u}, {0xc000u, 0x003u, 0xbf800000u},
+        {0x8000u, 0x003u, 0x80000000u}, {0x7c01u, 0x003u, 0x7f800001u},
+        {0x3c00u, 0x100u, MEASURED_NAN_SENTINEL},
+    };
+    for (size_t i = 0; i < sizeof(d_cells) / sizeof(d_cells[0]); i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "vfim-s200-%04x", (unsigned)d_cells[i].half);
+        bad |= measured_nan_word_cell(name, 1, NULL, NULL, &d_cells[i].want, d_cells[i].dprefix);
+    }
+    return bad;
+}
+
 /* PSP-VFPU-VUS2I-001 (PSP-3000, 2026-11-08, issue #326, probe case vfpu-vus2i):
  * vus2i.s/.p (half << 15) and vs2i.s/.p
  * (half << 16) over twelve source words, identity prefixes. The low half goes to the even
@@ -3029,6 +3188,150 @@ static int check_vrndi_rule_cells(void) {
     return bad;
 }
 
+/* Run the generated C body for the transfer, or the same word in the production interpreter. */
+static int run_vfpu_control_transfer(CpuState *s, int aot, const char *name, uint32_t word) {
+    if (!aot) return sr_vfpu_interp(s, word) == SR_VFPU_COMPUTE;
+    const int c = find_overlap_diff_case(name);
+    if (c < 0 || overlap_diff_cases[c].w != word) return 0;
+    overlap_diff_run_codegen(s, c);
+    return 1;
+}
+
+static int mtvc_in_lane(CpuState *s, int aot, int ctrl, uint32_t value) {
+    char name[24];
+    snprintf(name, sizeof(name), "mtvc-ctrl-%d", 128 + ctrl);
+    s->r[5] = value;
+    return run_vfpu_control_transfer(s, aot, name, cop2_transfer(7, 5, 128 + ctrl));
+}
+
+static int mfvc_in_lane(CpuState *s, int aot, int ctrl, uint32_t *value) {
+    char name[24];
+    snprintf(name, sizeof(name), "mfvc-ctrl-%d", 128 + ctrl);
+    s->r[6] = 0xa5a5a5a5u;
+    if (!run_vfpu_control_transfer(s, aot, name, cop2_transfer(3, 6, 128 + ctrl))) return 0;
+    *value = s->r[6];
+    return 1;
+}
+
+static int check_mtvc_control_write_masks(void) {
+    /* pspautotests e37443a6 tests/cpu/vfpu/prefix_ctrl.expected (recorded on a PSP), the rows
+     * after "written with mtvc": S, T and D prefixes written with mtvc and read back with mfvc.
+     * S and T keep bits 0-19 (0xffffffff reads 000fffff, 0xfff00000 reads 0) and D bits 0-11
+     * (0xffffffff reads 00000fff, 0xffffff00 reads 00000f00). */
+    static const struct { uint32_t wrote[3], reads[3]; } prefix_rows[] = {
+        {{0x000f00b1u, 0x0000f40du, 0x00000055u}, {0x000f00b1u, 0x0000f40du, 0x00000055u}},
+        {{0xffffffffu, 0xffffffffu, 0xffffffffu}, {0x000fffffu, 0x000fffffu, 0x00000fffu}},
+        {{0xfff00000u, 0xfff00000u, 0xffffff00u}, {0x00000000u, 0x00000000u, 0x00000f00u}},
+        {{0x000000e4u, 0x000000e4u, 0x00000000u}, {0x000000e4u, 0x000000e4u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u}, {0x00000000u, 0x00000000u, 0x00000000u}},
+    };
+    /* pspautotests e37443a6 tests/cpu/vfpu/vrnd.expected (recorded on a PSP), "state written
+     * directly": RCX0-7 written with mtvc, read back with mfvc, then the first vrndi.s draw
+     * and RCX0-7 after it. Each register keeps bits 0-19 and reads 0x3f8 in bits 20-31
+     * (0x00000001 reads 3f800001, 0xffffffff reads 3f8fffff, 0x12345678 reads 3f845678), and
+     * the carry nibbles in bits 16-19 feed the step. */
+    static const struct { uint32_t wrote[8], reads[8], draw, after[8]; } rcx_rows[] = {
+        {{0x00000001u, 0x00000002u, 0x00000004u, 0x00000008u, 0u, 0u, 0u, 0u},
+         {0x3f800001u, 0x3f800002u, 0x3f800004u, 0x3f800008u, 0x3f800000u, 0x3f800000u,
+          0x3f800000u, 0x3f800000u},
+         0x00094e24u,
+         {0x3f800dceu, 0x3f804042u, 0x3f800008u, 0x3f800014u, 0x3f800001u, 0x3f800008u,
+          0x3f800000u, 0x3f800000u}},
+        {{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+          0xffffffffu, 0xffffffffu},
+         {0x3f8fffffu, 0x3f8fffffu, 0x3f8fffffu, 0x3f8fffffu, 0x3f8fffffu, 0x3f8fffffu,
+          0x3f8fffffu, 0x3f8fffffu},
+         0x0002d24fu,
+         {0x3f82f234u, 0x3f80e01fu, 0x3f80ffffu, 0x3f80fffcu, 0x3f80fffeu, 0x3f800003u,
+          0x3f80ffffu, 0x3f80ffffu}},
+        {{0x3f80abcdu, 0x3f810000u, 0x3f82ffffu, 0x3f830001u, 0x3f840002u, 0x3f850003u,
+          0x3f860004u, 0x3f870005u},
+         {0x3f80abcdu, 0x3f810000u, 0x3f82ffffu, 0x3f830001u, 0x3f840002u, 0x3f850003u,
+          0x3f860004u, 0x3f870005u},
+         0xa7725e5cu,
+         {0x3f80fc2au, 0x3f803021u, 0x3f800001u, 0x3f803211u, 0x3f80d0a9u, 0x3f806065u,
+          0x3f800005u, 0x3f807663u}},
+        {{0x12345678u, 0x9abcdef0u, 0x0f0f0f0fu, 0xf0f0f0f0u, 0x00ff00ffu, 0xff00ff00u,
+          0x55aa55aau, 0xaa55aa55u},
+         {0x3f845678u, 0x3f8cdef0u, 0x3f8f0f0fu, 0x3f80f0f0u, 0x3f8f00ffu, 0x3f80ff00u,
+          0x3f8a55aau, 0x3f85aa55u},
+         0x9dc4964bu,
+         {0x3f815619u, 0x3f803f7fu, 0x3f80f0f0u, 0x3f8000b3u, 0x3f801a54u, 0x3f807f0bu,
+          0x3f80aa55u, 0x3f800465u}},
+    };
+    /* Existing behavior controls: VFPU_CC keeps its mask and $132-$135 keep the full word. */
+    static const uint32_t control_reads[] = {0x00000039u, 0x123456f9u, 0x123456f9u,
+                                             0x123456f9u, 0x123456f9u};
+    static const char *const lane_names[2] = {"interpreter", "generated code"};
+    const int vrndi = find_overlap_diff_case("vrndi-s-issues");
+    int bad = 0;
+    for (int aot = 0; aot < 2; aot++) {
+        for (size_t r = 0; r < sizeof(prefix_rows) / sizeof(prefix_rows[0]); r++) {
+            CpuState s;
+            setup_identity_compute(&s);
+            int ok = 1;
+            for (int k = 0; k < 3; k++) ok &= mtvc_in_lane(&s, aot, k, prefix_rows[r].wrote[k]);
+            uint32_t readback[3] = {0};
+            for (int k = 0; k < 3; k++)
+                ok &= mfvc_in_lane(&s, aot, k, &readback[k]) && readback[k] == prefix_rows[r].reads[k];
+            if (!ok)
+                fprintf(stderr, "mtvc/mfvc prefixes %s row %zu: wrote %08x,%08x,%08x read %08x,%08x,%08x\n",
+                        lane_names[aot], r, prefix_rows[r].wrote[0], prefix_rows[r].wrote[1],
+                        prefix_rows[r].wrote[2], readback[0], readback[1], readback[2]);
+            CHECKB(bad, ok, "mtvc to the S/T/D prefixes keeps the bits the PSP reads back");
+        }
+        for (size_t r = 0; r < sizeof(rcx_rows) / sizeof(rcx_rows[0]); r++) {
+            CpuState s;
+            setup_identity_compute(&s);
+            sr_vfpu_thread_ctrl_init(&s);
+            int ok = 1;
+            for (int k = 0; k < 8; k++) ok &= mtvc_in_lane(&s, aot, 8 + k, rcx_rows[r].wrote[k]);
+            uint32_t readback[8] = {0};
+            for (int k = 0; k < 8; k++)
+                ok &= mfvc_in_lane(&s, aot, 8 + k, &readback[k]) && readback[k] == rcx_rows[r].reads[k];
+            if (!ok)
+                fprintf(stderr, "mtvc/mfvc RCX %s row %zu: RCX0 wrote %08x read %08x\n", lane_names[aot],
+                        r, rcx_rows[r].wrote[0], readback[0]);
+            CHECKB(bad, ok, "mtvc to RCX0-7 keeps bits 0-19 and reads 0x3f8 above them");
+            if (aot) {
+                CHECKB(bad, vrndi >= 0, "vrndi.s word is in the overlap-diff header (AOT emits it)");
+                if (vrndi >= 0) overlap_diff_run_codegen(&s, vrndi);
+            } else {
+                CHECKB(bad, sr_vfpu_interp(&s, 0xd0210000u) == SR_VFPU_COMPUTE,
+                       "vrndi.s after an RCX write executes");
+            }
+            ok = s.vi[0] == rcx_rows[r].draw;
+            for (int k = 0; k < 8; k++) {
+                readback[k] = 0u;
+                ok &= mfvc_in_lane(&s, aot, 8 + k, &readback[k]) && readback[k] == rcx_rows[r].after[k];
+            }
+            if (!ok)
+                fprintf(stderr, "vrndi.s after mtvc RCX %s row %zu: drew %08x RCX0 %08x\n",
+                        lane_names[aot], r, s.vi[0], readback[0]);
+            CHECKB(bad, ok, "vrndi.s after an RCX write draws the PSP word and leaves its RCX0-7");
+        }
+
+        CpuState control;
+        setup_identity_compute(&control);
+        uint32_t readback = 0u;
+        for (int k = 3; k < 8; k++) {
+            const int wrote = mtvc_in_lane(&control, aot, k, 0x123456f9u);
+            const int read = mfvc_in_lane(&control, aot, k, &readback);
+            CHECKB(bad, wrote && read && readback == control_reads[k - 3],
+                   "mtvc/mfvc preserves existing behavior of VFPU_CC and controls $132-$135");
+        }
+        const int wrote_zero = run_vfpu_control_transfer(&control, aot, "mtvc-zero-rcx0",
+                                                          cop2_transfer(7, 0, 136));
+        const int read_rcx0 = mfvc_in_lane(&control, aot, 8, &readback);
+        CHECKB(bad, wrote_zero && read_rcx0 && readback == 0x3f800000u,
+               "mtvc from $zero installs RCX0's fixed upper bits");
+        const int read_zero = run_vfpu_control_transfer(&control, aot, "mfvc-zero-rcx0",
+                                                         cop2_transfer(3, 0, 136));
+        CHECKB(bad, read_zero && control.r[0] == 0u, "mfvc into $zero ignores the destination write");
+    }
+    return bad;
+}
+
 /* Run one PSP-VFPU-FORMS-001 word in both lanes from the probe's image (word i =
  * 0x3f800000 | i << 16, VFPU_CC 0x15, identity prefixes) with the source lanes at image
  * 0 and 1 (C000 / S000) and, when rcx is given, RCX0-7 written. Both lanes must end with
@@ -3295,6 +3598,294 @@ static int check_vfpu_forms_measured(void) {
     return bad;
 }
 
+/* Forms a PSP executes that both lanes refused until now (issue #326 boundary): vdet, vsbn.s,
+ * vt5551.q/vt5650.q and the vc2i/vuc2i words with .q size bits. The expected words are result
+ * words of the pspautotests e37443a6 tests/cpu/vfpu .expected files (recorded on a PSP). A form the
+ * generated code emits directly runs through its body (the overlap-diff header) and the
+ * interpreter; a form it routes to sr_vfpu_interp runs through the interpreter alone. */
+static int psp_autotest_cell(const char *label, const char *form, uint32_t routed_word,
+                             const CpuState *before, const CpuState *expect) {
+    const int c = form != NULL ? find_overlap_diff_case(form) : -1;
+    const uint32_t w = form == NULL ? routed_word : c >= 0 ? overlap_diff_cases[c].w : 0u;
+    CpuState interp = *before, aot = *before;
+    const int kind = (form == NULL || c >= 0) ? sr_vfpu_interp(&interp, w) : -1;
+    int ok = kind == SR_VFPU_COMPUTE && memcmp(&interp, expect, sizeof(*expect)) == 0;
+    if (form != NULL) {
+        if (c >= 0) overlap_diff_run_codegen(&aot, c);
+        ok &= c >= 0 && memcmp(&aot, expect, sizeof(*expect)) == 0;
+    }
+    g_checks++;
+    if (ok) return 0;
+    g_failures++;
+    fprintf(stderr, "FAIL: pspautotests %s word 0x%08x kind=%d\n", label, w, kind);
+    return 1;
+}
+
+/* Words outside the recorded domain refuse with no state change, prefixes not consumed. */
+static int psp_autotest_refused(const char *label, uint32_t w, uint32_t sp, uint32_t tp, uint32_t dp) {
+    CpuState s;
+    setup_identity_compute(&s);
+    for (int i = 0; i < 128; i++) s.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+    s.vfpuCtrl[0] = sp;
+    s.vfpuCtrl[1] = tp;
+    s.vfpuCtrl[2] = dp;
+    const CpuState before = s;
+    const int kind = sr_vfpu_interp(&s, w);
+    g_checks++;
+    if (kind == SR_VFPU_OTHER && memcmp(&s, &before, sizeof(s)) == 0) return 0;
+    g_failures++;
+    fprintf(stderr, "FAIL: pspautotests %s word 0x%08x was not refused (kind=%d)\n", label, w, kind);
+    return 1;
+}
+
+static uint32_t psp_autotest_float_bits(float f) {
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    return b;
+}
+
+/* vdet: s.x * t.y - s.y * t.x through the measured sum-of-products adder (sr_vfpu_dot_bits),
+ * so vector.expected's s = (1, 2), t = (-0.1, 1000) gives 1000.199951 (0x447a0ccc), not the
+ * 0x447a0ccd of a rounded product and a rounded subtract. */
+static int check_pspautotests_vdet(void) {
+    /* vector.expected vdet_p, vdet.p S000, C100, C200 over the first five test vectors: s.x,
+     * s.y, t.x, t.y and the S000 word whose %f print the file records. */
+    static const uint32_t vector_rows[25][5] = {
+        {0x3f800000u, 0x40000000u, 0x3f800000u, 0x40000000u, 0x00000000u},
+        {0x3f800000u, 0x40000000u, 0x40a00000u, 0x40c00000u, 0xc0800000u},
+        {0x3f800000u, 0x40000000u, 0xbf800000u, 0xc0000000u, 0x00000000u},
+        {0x3f800000u, 0x40000000u, 0xc0800000u, 0xc0a00000u, 0x40400000u},
+        {0x3f800000u, 0x40000000u, 0xbdcccccdu, 0x447a0000u, 0x447a0cccu},
+        {0x40a00000u, 0x40c00000u, 0x3f800000u, 0x40000000u, 0x40800000u},
+        {0x40a00000u, 0x40c00000u, 0x40a00000u, 0x40c00000u, 0x00000000u},
+        {0x40a00000u, 0x40c00000u, 0xbf800000u, 0xc0000000u, 0xc0800000u},
+        {0x40a00000u, 0x40c00000u, 0xc0800000u, 0xc0a00000u, 0xbf800000u},
+        {0x40a00000u, 0x40c00000u, 0xbdcccccdu, 0x447a0000u, 0x459c44ccu},
+        {0xbf800000u, 0xc0000000u, 0x3f800000u, 0x40000000u, 0x00000000u},
+        {0xbf800000u, 0xc0000000u, 0x40a00000u, 0x40c00000u, 0x40800000u},
+        {0xbf800000u, 0xc0000000u, 0xbf800000u, 0xc0000000u, 0x00000000u},
+        {0xbf800000u, 0xc0000000u, 0xc0800000u, 0xc0a00000u, 0xc0400000u},
+        {0xbf800000u, 0xc0000000u, 0xbdcccccdu, 0x447a0000u, 0xc47a0cccu},
+        {0xc0800000u, 0xc0a00000u, 0x3f800000u, 0x40000000u, 0xc0400000u},
+        {0xc0800000u, 0xc0a00000u, 0x40a00000u, 0x40c00000u, 0x3f800000u},
+        {0xc0800000u, 0xc0a00000u, 0xbf800000u, 0xc0000000u, 0x40400000u},
+        {0xc0800000u, 0xc0a00000u, 0xc0800000u, 0xc0a00000u, 0x00000000u},
+        {0xc0800000u, 0xc0a00000u, 0xbdcccccdu, 0x447a0000u, 0xc57a0800u},
+        {0xbdcccccdu, 0x447a0000u, 0x3f800000u, 0x40000000u, 0xc47a0cccu},
+        {0xbdcccccdu, 0x447a0000u, 0x40a00000u, 0x40c00000u, 0xc59c44ccu},
+        {0xbdcccccdu, 0x447a0000u, 0xbf800000u, 0xc0000000u, 0x447a0cccu},
+        {0xbdcccccdu, 0x447a0000u, 0xc0800000u, 0xc0a00000u, 0x457a0800u},
+        {0xbdcccccdu, 0x447a0000u, 0xbdcccccdu, 0x447a0000u, 0x00000000u},
+    };
+    /* nan_gen.expected (inf * 0, inf - inf), signed_zero.expected (every vdet.p row, ending
+     * with "1 - 1") and prefix_lanes.expected (vdet.p, no prefix), same layout. */
+    static const uint32_t special_rows[11][5] = {
+        {0x7f800000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x7f800001u},
+        {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800001u},
+        {0x3f800000u, 0x3f800000u, 0x80000000u, 0x80000000u, 0x00000000u},
+        {0xbf800000u, 0xbf800000u, 0x00000000u, 0x00000000u, 0x00000000u},
+        {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x00000000u},
+        {0x3f800000u, 0x3f800000u, 0x00000000u, 0x80000000u, 0x00000000u},
+        {0x3f800000u, 0x3f800000u, 0x80000000u, 0x00000000u, 0x00000000u},
+        {0x3f800000u, 0x3f800000u, 0x80000000u, 0x80000000u, 0x00000000u},
+        {0x3f800000u, 0x3f800000u, 0x80000000u, 0x80000000u, 0x00000000u},
+        {0x3f800000u, 0x3f800000u, 0x3f800000u, 0xbf800000u, 0xc0000000u},
+        {0x3f800000u, 0x40000000u, 0x3f800000u, 0x3f800000u, 0xbf800000u},
+    };
+    int bad = 0;
+    uint8_t si[4], ti[4], di[1];
+    CpuState before, expect;
+    vreg_idx(0x04, 2, si);
+    vreg_idx(0x08, 2, ti);
+    vreg_idx(0x00, 1, di);
+    for (int k = 0; k < 36; k++) {
+        const uint32_t *row = k < 25 ? vector_rows[k] : special_rows[k - 25];
+        setup_identity_compute(&before);
+        for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+        before.vi[si[0]] = row[0];
+        before.vi[si[1]] = row[1];
+        before.vi[ti[0]] = row[2];
+        before.vi[ti[1]] = row[3];
+        expect = before;
+        expect.vi[di[0]] = row[4];
+        bad |= psp_autotest_cell(k < 25 ? "vdet.p vector.expected" : "vdet.p special operands",
+                                 "vdet-p-recorded", 0u, &before, &expect);
+    }
+    /* overlap.expected: vdet.p S000, C000, C100 with M000 = 1..16 and M100 = 101..116 in
+     * column order writes 0xc2c80000 (-100) to S000 and leaves the rest of M000 alone. */
+    setup_identity_compute(&before);
+    for (int col = 0; col < 4; col++) {
+        uint8_t m0[4], m1[4];
+        vreg_idx(col, 4, m0);
+        vreg_idx(0x04 | col, 4, m1);
+        for (int r = 0; r < 4; r++) {
+            before.vi[m0[r]] = psp_autotest_float_bits((float)(1 + 4 * col + r));
+            before.vi[m1[r]] = psp_autotest_float_bits((float)(101 + 4 * col + r));
+        }
+    }
+    expect = before;
+    expect.vi[di[0]] = 0xc2c80000u;
+    bad |= psp_autotest_cell("vdet.p overlap.expected", "vdet-p-overlap", 0u, &before, &expect);
+    /* undefined.expected: every register S<m><c><r> holds 1000 + 100m + 10c + r and only S000
+     * changes, to 0xc2c80000 (.p), 0x49a1aec0 (.t) and 0x4a21d454 (.q). The .t and .q words
+     * are the adder over (s.x, s.y, s.z[, s.w]) and (t.y, -t.x, t.z[, t.w]). */
+    static const struct { const char *form; uint32_t want; } undefined_rows[3] = {
+        {"vdet-p-recorded", 0xc2c80000u}, {"vdet-t-recorded", 0x49a1aec0u},
+        {"vdet-q-recorded", 0x4a21d454u},
+    };
+    setup_identity_compute(&before);
+    for (int m = 0; m < 8; m++)
+        for (int c = 0; c < 4; c++)
+            for (int r = 0; r < 4; r++) {
+                uint8_t one[1];
+                vreg_idx((m << 2) | c | (r << 5), 1, one);
+                before.vi[one[0]] = psp_autotest_float_bits((float)(1000 + 100 * m + 10 * c + r));
+            }
+    for (int k = 0; k < 3; k++) {
+        expect = before;
+        expect.vi[di[0]] = undefined_rows[k].want;
+        bad |= psp_autotest_cell("vdet undefined.expected", undefined_rows[k].form, 0u, &before, &expect);
+    }
+    /* vdet.s (undefined.expected records +0 for one input, too little to fix a rule) and any
+     * pending prefix (prefix_lanes.expected records constants in the lanes past .p taking
+     * part in the sum, which no lane models) stay refused. */
+    bad |= psp_autotest_refused("vdet.s", 0x67080400u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vdet.p under an S prefix", 0x67080480u, 0xf00e4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vdet.p under a T prefix", 0x67080480u, 0xe4u, 0x1bu, 0u);
+    bad |= psp_autotest_refused("vdet.q under a D prefix", 0x67088480u, 0xe4u, 0xe4u, 0x1u);
+    return bad;
+}
+
+/* vsbn.s S010, S000, S100 (vector.expected checkVsbn): 19 source words, each against the eight
+ * integer T words 0, 8, 16, 32, -127, -128, 128 and 129. A source whose exponent field is 0 or
+ * 255 (the zeros and infinities here) is returned unchanged; otherwise its exponent field
+ * becomes (127 + t) & 0xff. */
+static int check_pspautotests_vsbn(void) {
+    static const uint32_t t_words[8] = {0u, 8u, 16u, 32u, 0xffffff81u, 0xffffff80u, 128u, 129u};
+    static const struct { uint32_t in, want[8]; } rows[19] = {
+        {0x1e3ce508u, {0x3fbce508u, 0x43bce508u, 0x47bce508u, 0x4fbce508u, 0x003ce508u, 0x7fbce508u, 0x7fbce508u, 0x003ce508u}},
+        {0x3f800000u, {0x3f800000u, 0x43800000u, 0x47800000u, 0x4f800000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x00000000u}},
+        {0x42c80000u, {0x3fc80000u, 0x43c80000u, 0x47c80000u, 0x4fc80000u, 0x00480000u, 0x7fc80000u, 0x7fc80000u, 0x00480000u}},
+        {0x4cbebc20u, {0x3fbebc20u, 0x43bebc20u, 0x47bebc20u, 0x4fbebc20u, 0x003ebc20u, 0x7fbebc20u, 0x7fbebc20u, 0x003ebc20u}},
+        {0x40000000u, {0x3f800000u, 0x43800000u, 0x47800000u, 0x4f800000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x00000000u}},
+        {0x40400000u, {0x3fc00000u, 0x43c00000u, 0x47c00000u, 0x4fc00000u, 0x00400000u, 0x7fc00000u, 0x7fc00000u, 0x00400000u}},
+        {0x40800000u, {0x3f800000u, 0x43800000u, 0x47800000u, 0x4f800000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x00000000u}},
+        {0x40a00000u, {0x3fa00000u, 0x43a00000u, 0x47a00000u, 0x4fa00000u, 0x00200000u, 0x7fa00000u, 0x7fa00000u, 0x00200000u}},
+        {0x42c80000u, {0x3fc80000u, 0x43c80000u, 0x47c80000u, 0x4fc80000u, 0x00480000u, 0x7fc80000u, 0x7fc80000u, 0x00480000u}},
+        {0x42cc0000u, {0x3fcc0000u, 0x43cc0000u, 0x47cc0000u, 0x4fcc0000u, 0x004c0000u, 0x7fcc0000u, 0x7fcc0000u, 0x004c0000u}},
+        {0x42d00000u, {0x3fd00000u, 0x43d00000u, 0x47d00000u, 0x4fd00000u, 0x00500000u, 0x7fd00000u, 0x7fd00000u, 0x00500000u}},
+        {0x42da0000u, {0x3fda0000u, 0x43da0000u, 0x47da0000u, 0x4fda0000u, 0x005a0000u, 0x7fda0000u, 0x7fda0000u, 0x005a0000u}},
+        {0xc2c80000u, {0xbfc80000u, 0xc3c80000u, 0xc7c80000u, 0xcfc80000u, 0x80480000u, 0xffc80000u, 0xffc80000u, 0x80480000u}},
+        {0xcb189680u, {0xbf989680u, 0xc3989680u, 0xc7989680u, 0xcf989680u, 0x80189680u, 0xff989680u, 0xff989680u, 0x80189680u}},
+        {0xba83126fu, {0xbf83126fu, 0xc383126fu, 0xc783126fu, 0xcf83126fu, 0x8003126fu, 0xff83126fu, 0xff83126fu, 0x8003126fu}},
+        {0xbf800000u, {0xbf800000u, 0xc3800000u, 0xc7800000u, 0xcf800000u, 0x80000000u, 0xff800000u, 0xff800000u, 0x80000000u}},
+        {0x7f800000u, {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u}},
+        {0xff800000u, {0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u}},
+        {0x80000000u, {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u}},
+    };
+    int bad = 0;
+    uint8_t si[1], ti[1], di[1];
+    vreg_idx(0x00, 1, si);
+    vreg_idx(0x04, 1, ti);
+    vreg_idx(0x01, 1, di);
+    for (int k = 0; k < 19; k++)
+        for (int j = 0; j < 8; j++) {
+            CpuState before, expect;
+            setup_identity_compute(&before);
+            for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+            before.vi[si[0]] = rows[k].in;
+            before.vi[ti[0]] = t_words[j];
+            expect = before;
+            expect.vi[di[0]] = rows[k].want[j];
+            bad |= psp_autotest_cell("vsbn.s vector.expected", "vsbn-s-recorded", 0u, &before, &expect);
+        }
+    /* No width but .s and no pending prefix was recorded. */
+    bad |= psp_autotest_refused("vsbn.p", 0x61040081u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vsbn.q", 0x61048081u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vsbn.s under an S prefix", 0x61040001u, 0xf00e4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vsbn.s under a T prefix", 0x61040001u, 0xe4u, 0xf00e4u, 0u);
+    bad |= psp_autotest_refused("vsbn.s under a D prefix", 0x61040001u, 0xe4u, 0xe4u, 0x100u);
+    return bad;
+}
+
+/* vt5551.q and vt5650.q pack four colours into a pair, the even lane in the low half, like
+ * vt4444.q. colors.expected (vt5551/vt5650.q C010.p, C000.q of FFFF00FF, 801100FF, 7F5500FF,
+ * 00AA00FF) and overlap.expected (vt5551/vt5650.q C000, C000 with C000 = 1, 2, 3, 4). The
+ * generated code routes both forms to sr_vfpu_interp. */
+static int check_pspautotests_vt5551_vt5650(void) {
+    static const uint32_t colors[4] = {0xffff00ffu, 0x801100ffu, 0x7f5500ffu, 0x00aa00ffu};
+    static const uint32_t ones[4] = {0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+    static const struct { const char *label; uint32_t w; const uint32_t *src; uint32_t want[2]; } rows[4] = {
+        {"vt5551.q colors.expected", 0xd05a8081u, colors, {0x881ffc1fu, 0x541f281fu}},
+        {"vt5650.q colors.expected", 0xd05b8081u, colors, {0x101ff81fu, 0xa81f501fu}},
+        {"vt5551.q overlap.expected", 0xd05a8080u, ones, {0x00004000u, 0x40002000u}},
+        {"vt5650.q overlap.expected", 0xd05b8080u, ones, {0x00008000u, 0x80004000u}},
+    };
+    int bad = 0;
+    for (int k = 0; k < 4; k++) {
+        uint8_t si[4], di[2];
+        CpuState before, expect;
+        setup_identity_compute(&before);
+        for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+        vreg_idx((int)((rows[k].w >> 8) & 0x7fu), 4, si);
+        vreg_idx((int)(rows[k].w & 0x7fu), 2, di);
+        for (int i = 0; i < 4; i++) before.vi[si[i]] = rows[k].src[i];
+        expect = before;
+        expect.vi[di[0]] = rows[k].want[0];
+        expect.vi[di[1]] = rows[k].want[1];
+        bad |= psp_autotest_cell(rows[k].label, NULL, rows[k].w, &before, &expect);
+    }
+    /* The other widths and every prefix are unrecorded. */
+    bad |= psp_autotest_refused("vt5551.p", 0xd05a0080u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vt5650.t", 0xd05b8000u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vt5551.q under negate-all", 0xd05a8081u, 0xf00e4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vt5650.q under a D write mask", 0xd05b8081u, 0xe4u, 0xe4u, 0x100u);
+    return bad;
+}
+
+/* convert.expected runs vc2i and vuc2i as the words 0xd0398081 and 0xd0388081, which carry the
+ * .q size bits (C010, S000): the PSP widens the one source word S000 into C010 as the .s forms
+ * do. The generated code routes vc2i to sr_vfpu_interp and emits vuc2i directly. */
+static int check_pspautotests_byte_unpack_sizes(void) {
+    static const uint32_t patterns[4] = {0x01234567u, 0xfedcba89u, 0xfccf00ffu, 0xffffffffu};
+    static const uint32_t c2i[4][4] = {
+        {0x67000000u, 0x45000000u, 0x23000000u, 0x01000000u},
+        {0x89000000u, 0xba000000u, 0xdc000000u, 0xfe000000u},
+        {0xff000000u, 0x00000000u, 0xcf000000u, 0xfc000000u},
+        {0xff000000u, 0xff000000u, 0xff000000u, 0xff000000u},
+    };
+    static const uint32_t uc2i[4][4] = {
+        {0x33b3b3b3u, 0x22a2a2a2u, 0x11919191u, 0x00808080u},
+        {0x44c4c4c4u, 0x5d5d5d5du, 0x6e6e6e6eu, 0x7f7f7f7fu},
+        {0x7fffffffu, 0x00000000u, 0x67e7e7e7u, 0x7e7e7e7eu},
+        {0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu},
+    };
+    int bad = 0;
+    uint8_t si[1], di[4];
+    vreg_idx(0x00, 1, si);
+    vreg_idx(0x01, 4, di);
+    for (int p = 0; p < 4; p++)
+        for (int f = 0; f < 2; f++) {
+            CpuState before, expect;
+            setup_identity_compute(&before);
+            for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+            before.vi[si[0]] = patterns[p];
+            expect = before;
+            for (int i = 0; i < 4; i++) expect.vi[di[i]] = f == 0 ? c2i[p][i] : uc2i[p][i];
+            bad |= psp_autotest_cell(f == 0 ? "vc2i .q size bits" : "vuc2i .q size bits",
+                                     f == 0 ? NULL : "uc2i-q-recorded", 0xd0398081u, &before, &expect);
+        }
+    /* A .q source field with the transpose or row-offset bit names another word as a quad
+     * than as a single; that, the .p and .t size bits and any prefix are unrecorded. */
+    bad |= psp_autotest_refused("vc2i .q size, source field 0x20", 0xd039a081u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vuc2i .q size, source field 0x40", 0xd038c081u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vc2i .t size", 0xd0398001u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vuc2i .t size", 0xd0388001u, 0xe4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vc2i .q size under negate-all", 0xd0398081u, 0xf00e4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vuc2i .q size under a D prefix", 0xd0388081u, 0xe4u, 0xe4u, 0x1u);
+    return bad;
+}
+
 /* Alias and edge-value sweep (issue #326): every census form the AOT emits directly, at every
  * register-overlap signature its encoding allows (tools/vfpu_overlap_diff_gen.py), runs through
  * the generated body and sr_vfpu_interp from the same seeded state. About 30% of the lanes come
@@ -3368,44 +3959,6 @@ static int sweep_diff(const CpuState *a, const CpuState *b, char *where, size_t 
             return 1;
         }
     return 0;
-}
-
-/* The NaN rule of the sr_vf_* lane helpers (src/rt/recomp.h, issue #326), which the generated
- * code and sr_vfpu_interp share: the first NaN operand quieted, else 0xFFC00000 for an invalid
- * operation. Swapping two NaN operands swaps the result, whatever the host compiler does with
- * a plain + or *. Project semantics, not PSP evidence. */
-static int check_vf_nan_rule(void) {
-    static const struct { uint32_t a, b, add, sub, mul; } cells[] = {
-        {0x7fc12345u, 0xffc00001u, 0x7fc12345u, 0x7fc12345u, 0x7fc12345u},
-        {0xffc00001u, 0x7fc12345u, 0xffc00001u, 0xffc00001u, 0xffc00001u},
-        {0x7f800001u, 0x3f800000u, 0x7fc00001u, 0x7fc00001u, 0x7fc00001u}, /* sNaN quieted */
-        {0x3f800000u, 0xff800002u, 0xffc00002u, 0xffc00002u, 0xffc00002u},
-        {0x7f800000u, 0xff800000u, 0xffc00000u, 0x7f800000u, 0xff800000u}, /* Inf, -Inf */
-        {0x00000000u, 0x7f800000u, 0x7f800000u, 0xff800000u, 0xffc00000u}, /* 0, Inf */
-        {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, /* 0 / 0 */
-        {0x3fc00000u, 0x40000000u, 0x40600000u, 0xbf000000u, 0x40400000u}, /* 1.5, 2 */
-    };
-    int bad = 0;
-    for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
-        float a, b, r[3];
-        uint32_t got[3];
-        memcpy(&a, &cells[i].a, 4);
-        memcpy(&b, &cells[i].b, 4);
-        r[0] = sr_vf_add(a, b);
-        r[1] = sr_vf_sub(a, b);
-        r[2] = sr_vf_mul(a, b);
-        memcpy(got, r, sizeof(got));
-        const uint32_t want[3] = {cells[i].add, cells[i].sub, cells[i].mul};
-        for (int k = 0; k < 3; k++) {
-            if (got[k] != want[k]) {
-                fprintf(stderr, "FAIL: sr_vf_%s(0x%08x, 0x%08x) = 0x%08x, want 0x%08x\n",
-                        (const char *[]){"add", "sub", "mul"}[k], cells[i].a, cells[i].b, got[k], want[k]);
-                bad = 1;
-            }
-        }
-    }
-    CHECK(!bad, "sr_vf_* lane helpers return the first NaN operand, quieted, or 0xFFC00000");
-    return bad;
 }
 
 /* PSP-3000 reads of the dot, cross, quaternion and matrix forms (PSP-VFPU-WIDEDOT-001,
@@ -3978,8 +4531,15 @@ int main(void) {
     bad |= check_vfpu_unary_arith_measured();
     bad |= check_vfpu_dprefix_saturation_signed_zero();
     bad |= check_vmscl_measured();
+    bad |= check_vocp_vcrs_measured();
+    bad |= check_vfim_measured();
     bad |= check_vrndi_rule_cells();
+    bad |= check_mtvc_control_write_masks();
     bad |= check_vfpu_forms_measured();
+    bad |= check_pspautotests_vdet();
+    bad |= check_pspautotests_vsbn();
+    bad |= check_pspautotests_vt5551_vt5650();
+    bad |= check_pspautotests_byte_unpack_sizes();
     bad |= check_cop2_control_transfers();
     bad |= check_vfpu_cc_write_mask();
     bad |= check_vcmp_denormal_operands();
@@ -4002,7 +4562,6 @@ int main(void) {
     bad |= check_vf2i_conversions();
     bad |= check_vf2i_measured_cells();
     bad |= check_vi2f_scales();
-    bad |= check_vf_nan_rule();
     bad |= check_vfpu_wide_dot_measured();
     bad |= check_vfpu_wide_dot_quoted_cells();
     bad |= check_log2_top_knot();

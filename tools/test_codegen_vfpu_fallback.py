@@ -277,6 +277,49 @@ int main(void) {{
                 self.assertIn("issue=326", line)
                 self.assertIn("return;", line)
 
+    def test_pspautotests_recorded_forms_translate_at_their_recorded_widths(self):
+        # pspautotests e37443a6 tests/cpu/vfpu (recorded on a PSP) holds results for
+        # vdet.p/.t/.q, vsbn.s, vuc2i.q, vc2i.q and vt5551.q/vt5650.q. Before this
+        # change each word below raised Unsupported and ran as a VFPU_UNSUPPORTED stop.
+        # The direct forms keep the identity-prefix guard; the routed ones call
+        # sr_vfpu_interp, which refuses prefixes on them.
+        direct = {
+            0x67080480: ("float _s[4]={s->v[16],s->v[17]},_t[4]={s->v[32],s->v[33]};",
+                         "sr_vfpu_det(_s,_t,2)", "s->v[0]=_dd[0];"),
+            0x67088400: ("sr_vfpu_det(_s,_t,3)",),
+            0x67088480: ("sr_vfpu_det(_s,_t,4)",),
+            0x61040001: ("s->vi[4]=sr_vfpu_sbn(s->vi[0],s->vi[16]);",),
+            0xD0388081: ("uint32_t _s=s->vi[0];", "s->vi[4]=sr_vfpu_uc2i(_s>>0);",
+                         "s->vi[7]=sr_vfpu_uc2i(_s>>24);"),
+        }
+        for word, fragments in direct.items():
+            with self.subTest(word=f"0x{word:08x}"):
+                body, saddr, ssize = codegen.vfpu_effect(0x3400, word)
+                self.assertEqual((saddr, ssize), (None, 0))
+                self.assertNotIn("sr_vfpu_interp", body)
+                for fragment in fragments:
+                    self.assertIn(fragment, body)
+                for token in ("s->vfpuCtrl[0]!=0xe4u", "s->vfpuCtrl[2]!=0u",
+                              "VFPU_UNSUPPORTED", "sr_unimplemented", "return;"):
+                    self.assertIn(token, body)
+        for word in (0xD0398081, 0xD05A8081, 0xD05B8081):
+            with self.subTest(word=f"0x{word:08x}"):
+                body, saddr, ssize = codegen.vfpu_effect(0x3400, word)
+                self.assertEqual((saddr, ssize), (None, 0))
+                self.assertIn(f"sr_vfpu_interp(s,0x{word:08x}u)", body)
+                self.assertIn("VFPU_UNSUPPORTED", body)
+        # Unrecorded widths, and .q sources whose register field transposes or offsets
+        # the column, stay unsupported and fail closed through the interpreter.
+        for word in (0x67080400, 0x61040081, 0x61048081, 0xD0388001, 0xD038C081,
+                     0xD0398001, 0xD039A081, 0xD05A0080, 0xD05B8000):
+            with self.subTest(word=f"0x{word:08x}"):
+                with self.assertRaises(codegen.Unsupported):
+                    codegen.vfpu_effect(0x3400, word)
+                line = codegen.normal_line(0x3400, word)
+                self.assertIn(f"sr_vfpu_interp(s,0x{word:08x}u)", line)
+                self.assertIn("issue=326", line)
+                self.assertIn("return;", line)
+
     def test_left_right_quad_ops_always_use_single_step_decoder(self):
         for op in (0x35,0x3d):
             word=(op<<26)|(4<<21)|(7<<16)|2
@@ -312,16 +355,24 @@ int main(void) {{
                         self.assertNotRegex(wb, r"s->r\[\d+\]\s*=[^=]")
                         self.assertIn("s->r[10] + ", wb)
 
-    def test_mtvc_to_the_condition_code_register_keeps_six_bits(self):
-        # PSP-VFPU-CCCMOV-001 (PSP-3000, 2026-11-08, issue #326, probe case vfpu-cc-cmov):
-        # mtvc then mfvc on VFPU_CC read back the
-        # written value and 0x3f in every cell. Only control register 3 is masked here.
-        mtvc = lambda reg: (0x12 << 26) | (7 << 21) | (5 << 16) | (128 + reg)
-        effect, _, _ = codegen.vfpu_effect(0x3000, mtvc(3))
-        self.assertEqual(effect, "s->vfpuCtrl[3] = s->r[5] & 0x3fu;")
-        for reg in (0, 1, 2, 8):
-            other, _, _ = codegen.vfpu_effect(0x3000, mtvc(reg))
-            self.assertEqual(other, f"s->vfpuCtrl[{reg}] = s->r[5];")
+    def test_mtvc_stores_the_bits_the_psp_keeps(self):
+        # VFPU_CC: PSP-VFPU-CCCMOV-001 (PSP-3000, 2026-11-08, issue #326, probe case
+        # vfpu-cc-cmov), mtvc then mfvc read back the written value and 0x3f in every cell.
+        # S/T/D prefixes: pspautotests e37443a6 tests/cpu/vfpu/prefix_ctrl.expected (recorded
+        # on a PSP), 0xffffffff reads back 000fffff, 000fffff, 00000fff. RCX0-7: pspautotests
+        # e37443a6 tests/cpu/vfpu/vrnd.expected (recorded on a PSP), 0xffffffff reads back
+        # 3f8fffff and 0x12345678 reads 3f845678. Controls 4-7 have no recorded row.
+        mtvc = lambda reg, rt=5: (0x12 << 26) | (7 << 21) | (rt << 16) | (128 + reg)
+        want = {0: "s->r[5] & 0xfffffu", 1: "s->r[5] & 0xfffffu", 2: "s->r[5] & 0xfffu",
+                3: "s->r[5] & 0x3fu"}
+        want.update({reg: "s->r[5]" for reg in range(4, 8)})
+        want.update({reg: "(s->r[5] & 0xfffffu) | 0x3f800000u" for reg in range(8, 16)})
+        for reg, value in want.items():
+            with self.subTest(reg=reg):
+                effect, _, _ = codegen.vfpu_effect(0x3000, mtvc(reg))
+                self.assertEqual(effect, f"s->vfpuCtrl[{reg}] = {value};")
+        zero, _, _ = codegen.vfpu_effect(0x3000, mtvc(8, rt=0))
+        self.assertEqual(zero, "s->vfpuCtrl[8] = (0u & 0xfffffu) | 0x3f800000u;")
 
     def test_vrot_overlap_recomputes_cosine_from_written_lane(self):
         # vt/op subfields select vrot; choose vd/vs in one matrix with scalar vs
@@ -481,7 +532,7 @@ int main(void) {{
         # Issue #326: C leaves the NaN a NaN-producing + - * / returns to the host, and an
         # optimiser may swap the operands of + and *. The generated code and sr_vfpu_interp
         # disagreed on NaN words at -O1/-O2 until every lane operation went through the
-        # sr_vf_* and sr_vfpu_* helpers in src/rt/recomp.h, so no form may emit a bare float operator.
+        # sr_vfpu_* helpers in src/rt/recomp.h, so no form may emit a bare float operator.
         words = {
             "vadd.q": 0x60048800 | 0x8080, "vsub.t": 0x60848800 | 0x8000, "vdiv.p": 0x63848880,
             "vmul.s": 0x64048800, "vdot.q": 0x64848880 | 0x8000, "vhdp.t": 0x66048800 | 0x8000,
@@ -495,15 +546,27 @@ int main(void) {{
             with self.subTest(form=name, word=f"0x{word:08x}"):
                 effect, _, _ = codegen.vfpu_effect(0x5500, word)
                 self.assertNotIn("sr_vfpu_interp", effect)
-                self.assertRegex(effect, r"sr_vf(pu)?_")
-                if name in ("vadd.q", "vsub.t", "vdiv.p", "vmul.s", "vscl.q", "vmscl.t", "vmscl alias"):
-                    # The PSP-3000 lane rule of the vfpu-basic-arith read (PSP-VFPU-BASICARITH-001, 2026-11-08), not the
-                    # project NaN rule the unmeasured forms still use.
-                    self.assertIn("sr_vfpu_", effect)
-                    self.assertNotIn("sr_vf_", effect)
+                self.assertIn("sr_vfpu_", effect)
+                if name in ("vadd.q", "vsub.t", "vdiv.p", "vmul.s", "vscl.q", "vcrs.t", "vmscl.t", "vmscl alias"):
+                    # The PSP-3000 lane rule of the vfpu-basic-arith read (PSP-VFPU-BASICARITH-001, 2026-11-08);
+                    # vcrs.t uses the measured vmul rule for each product.
+                    self.assertRegex(effect, r"sr_vfpu_(add|sub|mul|div)\(")
+                if name == "vcrs.t":
+                    self.assertEqual(effect.count("sr_vfpu_mul("), 3)
                 if name in ("vdot.q", "vhdp.t", "vcrsp.t", "vqmul.q", "vmmul.t", "vtfm2.t"):
                     self.assertIn("sr_vfpu_sop(", effect)
                 self.assertIsNone(bare.search(effect), effect)
+
+    def test_vocp_and_vfim_emit_the_measured_words(self):
+        # vocp of a NaN lane is 0x7f800001 (PSP-VFPU-WIDEROPS-001) and vfim.s maps its half as vh2f
+        # does (PSP-VFPU-PREFIX-001); viim.s still converts the signed integer at translation time.
+        vocp, _, _ = codegen.vfpu_effect(0x5500, 0xD0448088)
+        self.assertIn("isnan(_s[_i])?sr_vfpu_from_bits(0x7f800001u):", vocp)
+        self.assertNotIn("fabsf", vocp)
+        vfim, _, _ = codegen.vfpu_effect(0x5500, 0xDF807C01)
+        self.assertIn("uint32_t _bits=sr_vfpu_h2f(0x7c01u);", vfim)
+        viim, _, _ = codegen.vfpu_effect(0x5500, 0xDF00FFFF)
+        self.assertIn("uint32_t _bits=0xbf800000u;", viim)
 
 
 class UnverifiedVfpuFormReportTests(unittest.TestCase):

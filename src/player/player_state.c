@@ -192,7 +192,8 @@ void player_app_init(PlayerApp *app) {
     app->should_quit = false;
     snprintf(app->cover_art_cache_size_label, sizeof(app->cover_art_cache_size_label), "0 KB");
 
-    /* Initialize settings from disk or defaults */
+    /* Defaults first; player_app_load_settings then applies settings.json over
+       them when the file reads. */
     player_app_settings_init_default(&app->settings);
     player_app_load_settings(app, NULL);
     app->achievements_store_available = nk_platform_credential_store_available();
@@ -201,7 +202,6 @@ void player_app_init(PlayerApp *app) {
                  ? "Sign in to connect."
                  : "Sign-in requires Windows Credential Manager; this platform is unsupported.");
 
-    /* Initialize native library */
     nk_library_init(&app->library);
     NkResult lib_res = nk_library_load(&app->library, NULL);
     if (lib_res == NK_OK && app->library.count > 0) {
@@ -495,14 +495,13 @@ void player_app_runtime_package_cache_set_reason(PlayerApp *app, int game_index,
              sizeof(app->runtime_package_cache[game_index].reason), "%s", reason);
 }
 
-NkRuntimePackageStatus player_runtime_package_status_check(const char *user_data_root,
-                                                           const GameRecord *game,
-                                                           NkRuntimePackageInfo *info,
-                                                           char *reason, size_t reason_size) {
-    NkRuntimePackageInfo local;
-    NkRuntimePackageInfo *out = info ? info : &local;
-    memset(out, 0, sizeof(*out));
-    return nk_launch_validate_runtime_package(user_data_root, game, out, reason, reason_size);
+NkRuntimePackageStatus player_runtime_package_status_check(
+    const char *user_data_root, const GameRecord *game,
+    const NkLaunchEnhancementSources *sources, NkRuntimePackageInfo *info,
+    char *reason, size_t reason_size
+) {
+    return nk_launch_validate_runtime_package_for_launch(
+        user_data_root, game, sources, info, reason, reason_size);
 }
 
 /* The report's Runtime source line for a package's record (#2875): "" when the package
@@ -632,8 +631,10 @@ NkRuntimePackageStatus player_app_validate_runtime_package(
         }
         root = default_root;
     }
-    return nk_launch_validate_runtime_package(root, game, out_info, reason,
-                                              reason_size);
+    NkLaunchEnhancementSources sources = {0};
+    if (game && game->enhancement_package_id[0]) player_app_enhancement_sources(app, &sources);
+    return nk_launch_validate_runtime_package_for_launch(
+        root, game, &sources, out_info, reason, reason_size);
 }
 
 static bool player_runtime_cache_entry_matches(const PlayerApp *app, int index,
@@ -984,11 +985,10 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     if (replaced) player_merge_readded_game(replaced, &merged);
     game = &merged;
 
-    /* Both results used to be discarded before returning an unconditional
-       true, so a rejected insert (the 64-entry limit) or an unwritable or full
-       user-data directory still reported success. The entry then vanished on
-       the next start, having never been persisted. Report what actually
-       happened instead. */
+    /* Both the insert and the write report their result: a rejected insert
+       (the 64-entry limit) or an unwritable or full user-data directory must
+       not report success, or the entry vanishes on the next start, never
+       having been persisted. */
     /* A fresh add: the record's earlier hashes and tier go until the check below
        ends, since the file may hold other bytes now. */
     /* The add changes the library in memory before the file. When the file
@@ -1687,6 +1687,8 @@ static const char *play_mode_word(PlayerPlayMode mode) {
    off, as does a part missing from a library block that exists, so a part a later build adds
    stays off for an existing file until the player turns it on; a library default other than
    "enhanced" is Authentic; a title mode this build does not know follows the library. */
+static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles);
+
 static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhanced,
                                const NkJsonNode *titles) {
     const char *library = nk_json_get_string(nk_json_obj_get(enhanced, "default"));
@@ -1697,6 +1699,13 @@ static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhan
             p, nk_json_get_string(nk_json_obj_get(enhanced, k_enhanced_parts[p].key)));
         settings->enhanced.part[p] = value >= 0 ? value : 0;
     }
+    play_settings_read_titles(settings, titles);
+}
+
+/* Reads the "title_play" map, with or without an "enhanced" block: a file that names a title's
+   mode but not the library's keeps the library's fresh defaults and still honours the title's
+   choice (a launcher that writes only "title_play/<ID>/mode" relies on it). */
+static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles) {
     if (!titles || !nk_json_is_object(titles)) return;
     for (size_t i = 0; i < titles->u.obj.count; i++) {
         const NkJsonMember *member = &titles->u.obj.members[i];
@@ -2163,7 +2172,6 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         return NK_ERROR_GENERIC;
     }
 
-    /* Reset defaults first then apply fields */
     player_app_settings_init_default(&app->settings);
 
     NkJsonNode *scale_node = nk_json_obj_get(root, "resolution_scale");
@@ -2265,16 +2273,18 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         }
     }
 
-    /* The play modes (#2055): "enhanced" and "title_play", else the development builds'
-       "ace", "ace_titles" and "enhancement_60hz_discs". Nothing but a title's Ace turns
-       its 60 FPS game logic on: the global "experimental_60hz" switch of earlier builds is
-       not read. */
+    /* The play modes (#2055): "enhanced" and "title_play". Without "enhanced" the library
+       keeps the fresh defaults, the development builds' "ace", "ace_titles" and
+       "enhancement_60hz_discs" are mapped, and "title_play" is read after them, so its choice
+       for a title wins. Nothing but a title's Ace turns its 60 FPS game logic on: the global
+       "experimental_60hz" switch of earlier builds is not read. */
     {
         NkJsonNode *enhanced = nk_json_obj_get(root, "enhanced");
         if (enhanced && nk_json_is_object(enhanced)) {
             play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"));
         } else {
             play_settings_read_legacy(&app->settings, root);
+            play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
         }
         packs_dropped = texture_packs_read(&app->settings, nk_json_obj_get(root, "texture_packs"));
         font_notes_dropped = font_note_hidden_read(&app->settings,
@@ -3120,8 +3130,8 @@ static bool player_session_has_boot_event(const char *path) {
 }
 
 /* A running child that never writes a boot event never started: a process
- * whose first thread did not run, or one stuck before the runtime's main. The
- * player used to keep such a session as running with nothing on screen
+ * whose first thread did not run, or one stuck before the runtime's main. It is
+ * stopped and reported, not kept as a running session with nothing on screen
  * (#1290). Returns true when this tick stopped the child and raised the card. */
 static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     uint64_t elapsed_ms = now_ms >= app->launch_time_ms
@@ -3434,33 +3444,27 @@ bool player_app_shipped_enhancements_root(const PlayerApp *app, char *out, size_
            player_join_path(out, out_size, assets, "enhancements");
 }
 
+void player_app_enhancement_sources(const PlayerApp *app, NkLaunchEnhancementSources *out) {
+    memset(out, 0, sizeof(*out));
+    (void)player_app_data_root(app, out->user_root, sizeof(out->user_root));
+    (void)player_app_shipped_enhancements_root(app, out->shipped_root, sizeof(out->shipped_root));
+}
+
 /* One of a title's package files, <key>-<suffix>.json, from the user's enhancements folder,
    else the shipped one: its id into `id`, or why it cannot be used into `problem`. `noun`
    names the file in that sentence; a non-NULL `category` must be the package's own. A
    non-NULL `experimental_out` is cleared only for a usable shipped package that declares
    "experimental": false (section 9.10). */
 static bool player_read_title_package_file(const char *user_root, const char *shipped_root,
-                                           const GameRecord *game, const char *key,
-                                           const char *suffix, const char *noun,
+                                           const GameRecord *game, bool code_hook,
+                                           const char *noun,
                                            const char *category, char *id_out, size_t id_cap,
                                            bool *shipped_out, bool *experimental_out,
                                            char *problem, size_t problem_cap) {
-    bool have_user = user_root && user_root[0];
-    bool have_shipped = shipped_root && shipped_root[0];
-    char leaf[PLAYER_DISC_ID_KEY_LEN + 16];
-    snprintf(leaf, sizeof(leaf), "%s-%s.json", key, suffix);
-    char folder[MAX_PATH_LEN];
     char path[MAX_PATH_LEN];
-    bool found = have_user &&
-                 player_join_path(folder, sizeof(folder), user_root, "enhancements") &&
-                 player_join_path(path, sizeof(path), folder, leaf) &&
-                 nk_platform_file_exists(path);
-    if (!found && have_shipped && player_join_path(path, sizeof(path), shipped_root, leaf) &&
-        nk_platform_file_exists(path)) {
-        found = true;
-        *shipped_out = true;
-    }
-    if (!found) return false;
+    if (!nk_title_manifest_enhancement_declaration_path(
+            user_root, shipped_root, game->disc_id, code_hook, path, sizeof(path),
+            shipped_out)) return false;
     FILE *f = nk_fopen_utf8(path, "rb");
     if (!f) {
         snprintf(problem, problem_cap, "Its %s can't be read.", noun);
@@ -3469,9 +3473,8 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
     char *text = NULL;
     long size = -1;
     if (fseek(f, 0, SEEK_END) == 0) size = ftell(f);
-    /* tools/enhancement_package.py has no size limit of its own; a package is a
-       list of instruction sites, far below this. */
-    if (size > 0 && size <= 8L * 1024L * 1024L && fseek(f, 0, SEEK_SET) == 0) {
+    if (size > 0 && (unsigned long)size <= NK_ACE_DECLARATION_MAX_BYTES &&
+        fseek(f, 0, SEEK_SET) == 0) {
         text = (char *)malloc((size_t)size + 1u);
     }
     size_t got = text ? fread(text, 1, (size_t)size, f) : 0;
@@ -3483,7 +3486,8 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
     }
     text[got] = '\0';
     char error[128] = "";
-    NkJsonNode *package = nk_json_parse(text, got, error, sizeof(error));
+    NkJsonNode *package = nk_json_parse_number_limit(text, got, NK_ACE_DECLARATION_MAX_BYTES,
+                                                     error, sizeof(error));
     free(text);
     const char *id = package && nk_json_is_object(package)
         ? nk_json_get_string(nk_json_obj_get(package, "id")) : NULL;
@@ -3522,24 +3526,18 @@ bool player_read_title_enhancement(const char *user_root, const char *shipped_ro
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->experimental = true;
-    char key[PLAYER_DISC_ID_KEY_LEN];
-    bool have_user = user_root && user_root[0];
-    bool have_shipped = shipped_root && shipped_root[0];
-    if ((!have_user && !have_shipped) || !game || game->is_sample ||
-        game->is_showcase_package || !game->title_id[0] ||
-        !player_disc_id_key(game->disc_id, key)) {
+    if (!game || game->is_sample || game->is_showcase_package || !game->title_id[0]) {
         return false;
     }
-    for (size_t i = 0; key[i]; i++) key[i] = (char)tolower((unsigned char)key[i]);
     out->available = player_read_title_package_file(
-        user_root, shipped_root, game, key, "60hz", "enhancement package", NULL,
+        user_root, shipped_root, game, false, "enhancement package", NULL,
         out->package_id, sizeof(out->package_id), &out->shipped, &out->experimental,
         out->problem, sizeof(out->problem));
     /* The culling package (section 11.3.6) is read on its own: a title may have either. Its
        build beside the timing package is named <timing id>+<hook id>, so the two ids differ
        and the joined name fits a variant (nk_title_manifest_enhancement_variant_valid). */
     out->cull_available = player_read_title_package_file(
-        user_root, shipped_root, game, key, "cull", "culling package", "guest_memory_code_hook",
+        user_root, shipped_root, game, true, "culling package", "guest_memory_code_hook",
         out->cull_package_id, sizeof(out->cull_package_id), &out->cull_shipped, NULL,
         out->cull_problem, sizeof(out->cull_problem));
     if (out->cull_available && out->available) {
@@ -6876,6 +6874,16 @@ static void player_set_boundary_text(PlayerApp *app, const char *reason) {
 static NkResult player_resolve_input_profile(PlayerApp *app, const GameRecord *game,
                                              char *out, size_t out_size);
 
+void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
+                                   GameRecord *launch_game) {
+    *launch_game = *game;
+    if (app->headless_accept_presented_frames > 0u) {
+        /* The Authentic checkpoint needs the stock executable as well as Ace off. */
+        launch_game->enhancement_package_id[0] = '\0';
+        launch_game->enhancement_hook_only = false;
+    }
+}
+
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work) {
     if (!app || !work || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
@@ -6888,7 +6896,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     const bool without_pack = have_key && app->launch_without_pack[0] &&
                               strcmp(app->launch_without_pack, game_key) == 0;
     app->launch_without_pack[0] = '\0';
-    if (player_app_title_60hz_blocked(app, game_index)) {
+    if (app->headless_accept_presented_frames == 0u &&
+        player_app_title_60hz_blocked(app, game_index)) {
         /* 60 FPS game logic is on and its package is gone: the original game
            is not started in its place. */
         player_app_set_error(
@@ -6934,7 +6943,10 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        package preflight rejects it before launch-session preparation. */
     app->launch_session.config.gui_mode = !app->launch_headless;
     work->game_index = game_index;
-    work->game = *game;
+    player_app_select_launch_game(app, game, &work->game);
+    if (work->game.enhancement_package_id[0]) {
+        player_app_enhancement_sources(app, &work->enhancement_sources);
+    }
     if (root) {
         snprintf(work->package_root, sizeof(work->package_root), "%s", root);
         work->has_package_root = true;
@@ -6999,9 +7011,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         }
     }
     NkRuntimePackageStatus package_status = package_root
-        ? nk_launch_validate_runtime_package(package_root, game, NULL,
-                                             work->package_error,
-                                             sizeof(work->package_error))
+        ? nk_launch_validate_runtime_package_for_launch(
+            package_root, game, &work->enhancement_sources, NULL, work->package_error,
+            sizeof(work->package_error))
         : NK_RUNTIME_PACKAGE_MISSING;
     /* An enhanced build has no developer-layout stand-in: it is valid or the
        launch stops here. */
@@ -7021,7 +7033,8 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     printf("[PLAYER] Preparing launch session for %s (%s)...\n", game->disc_id, game->title_name);
 
     NkLaunchSession *session = &work->session;
-    work->result = nk_launch_prepare_session(session, game, root);
+    work->result = nk_launch_prepare_session_with_declarations(
+        session, game, root, &work->enhancement_sources);
     /* nk_launch defaults gui_mode to false for headless harnesses. */
     session->config.gui_mode = !work->launch_headless;
     snprintf(session->ui_root, sizeof(session->ui_root), "%s", work->ui_root);
@@ -7641,6 +7654,11 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
             t = "The GPU renderer did not start on this PC, so this game is drawn in software. "
                 "The Internal resolution setting has no effect, and the game may run slower. "
                 "Updating the graphics driver may help.";
+            break;
+        case NK_RENDER_FALLBACK_VULKAN_CPU:
+            h = "Drawn in software";
+            t = "Vulkan is running on the CPU, so the game may run slower. Selecting a graphics card "
+                "or updating its driver may help.";
             break;
         case NK_RENDER_FALLBACK_NONE:
         case NK_RENDER_FALLBACK_COUNT:
@@ -10003,11 +10021,6 @@ bool player_app_wizard_take_extraction_request(PlayerApp *app) {
     return true;
 }
 
-void player_app_wizard_request_cancel(PlayerApp *app) {
-    if (!app) return;
-    app->wizard.extraction_cancel_requested = true;
-}
-
 bool player_app_wizard_cancel_requested(const PlayerApp *app) {
     return app && app->wizard.extraction_cancel_requested;
 }
@@ -10401,22 +10414,32 @@ static bool player_is_usable_mips_elf32(const char *path, bool module) {
    destination is the user's and is never replaced. The result is written
    beside it, checked against the shared PSP ELF32/MIPS layout rule, and only
    then renamed into place, so a failed or interrupted run leaves nothing.
-   Firmware is refused by the boundary before any key is read. Returns the
-   named result (nk_psp_status_name, or VALIDATION_FAILURE, OUTPUT_EXISTS,
+   The boundary's firmware refusal runs before any key is read. The boundary reads the
+   file out of the image itself, by its path inside it (member_path), so it knows the
+   bytes came from the user's disc: that is what lets it open a library module the game
+   ships under PSP_GAME/USRDIR and still refuse the same bytes from anywhere else (#3235).
+   Returns the named result (nk_psp_status_name, or VALIDATION_FAILURE, OUTPUT_EXISTS,
    RESOURCE_LIMIT); "VALIDATED_DECRYPTED" means the file is in place. shared_keys, when
-   not NULL, is a keystore already holding the built-in tables, so a module check loads
-   them once rather than once per module (audit 2026-11-17); else the call loads its own. */
-static const char *player_decrypt_disc_file(const char *iso_path, uint32_t lba,
+   not NULL, is a keystore already holding the built-in tables (player_disc_keys_load), so
+   a module check loads them once rather than once per module (audit 2026-11-17); else the
+   call loads its own. */
+bool player_disc_keys_load(NkKeystore *keys, bool module, char *error, size_t error_size) {
+    if (nk_keystore_load_builtin(keys, error, error_size) != NK_PSP_OK) return false;
+    /* The disc route's library-module recipes: a guest module can need them, the
+       executable never does. */
+    return !module ||
+           nk_keystore_load_builtin_disc_libraries(keys, error, error_size) == NK_PSP_OK;
+}
+
+static const char *player_decrypt_disc_file(const char *iso_path, const char *member_path,
                                             uint32_t size, const char *directory,
                                             const char *destination, bool module,
                                             const NkKeystore *shared_keys,
                                             char *detail, size_t detail_size) {
     char staged[NK_MAX_PATH * 2 + 340];
     char key_error[160];
-    unsigned char *input;
     uint8_t *plain = NULL;
     size_t plain_size = 0;
-    NkIsoReader *reader;
     NkKeystore *keys = NULL;
     NkPspCtx ctx;
     FILE *out;
@@ -10430,30 +10453,18 @@ static const char *player_decrypt_disc_file(const char *iso_path, uint32_t lba,
     }
     int written = snprintf(staged, sizeof(staged), "%s.decrypting", destination);
     if (written < 0 || (size_t)written >= sizeof(staged)) return "IO_FAILURE";
-    input = (unsigned char *)malloc(size);
-    if (input == NULL) return "RESOURCE_LIMIT";
-    reader = nk_iso_reader_open(iso_path);
-    if (reader == NULL || nk_iso_reader_read(reader, lba, 0, input, size) != (int)size) {
-        if (reader) nk_iso_reader_close(reader);
-        free(input);
-        if (detail && detail_size) snprintf(detail, detail_size, "the disc image could not be read");
-        return "IO_FAILURE";
-    }
-    nk_iso_reader_close(reader);
     if (shared_keys == NULL) {
+        key_error[0] = '\0';
         keys = nk_keystore_create();
-        if (keys == NULL ||
-            nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) != NK_PSP_OK) {
-            nk_keystore_free(keys);
-            free(input);
+        if (keys == NULL || !player_disc_keys_load(keys, module, key_error, sizeof(key_error))) {
             if (detail && detail_size) snprintf(detail, detail_size, "%s", keys ? key_error : "out of memory");
+            nk_keystore_free(keys);
             return "INTERNAL_ERROR";
         }
     }
     nk_psp_ctx_init(&ctx, shared_keys ? shared_keys : keys);
-    rc = nk_container_decrypt(&ctx, input, size, &plain, &plain_size);
+    rc = nk_container_decrypt_disc_member_file(&ctx, iso_path, member_path, &plain, &plain_size);
     nk_keystore_free(keys);
-    free(input);
     if (rc != NK_PSP_OK) {
         if (detail && detail_size) snprintf(detail, detail_size, "%.300s", ctx.message);
         return nk_psp_status_name(rc);
@@ -10504,7 +10515,10 @@ static const char *player_decrypt_plain_reason(const char *status) {
         return "it uses an encryption Nakagawa doesn't cover yet";
     }
     if (strcmp(status, "FIRMWARE_OUT_OF_SCOPE") == 0) {
-        return "it is PSP system software, which Nakagawa never decrypts";
+        /* The library modules a game ships in its own folder on the disc are opened
+           (#3235); what stops here is system software, or a file signed as it that is
+           not one of those. */
+        return "it is PSP system software, or signed like it, which Nakagawa refuses";
     }
     if (strcmp(status, "MALFORMED_INPUT") == 0 || strcmp(status, "INTEGRITY_FAILURE") == 0 ||
         strcmp(status, "DECOMPRESS_FAILURE") == 0) {
@@ -10533,8 +10547,8 @@ static const char *player_decrypt_disc_eboot(const char *iso_path, const char *d
         if (detail && detail_size) snprintf(detail, detail_size, "EBOOT.BIN could not be found on the disc");
         return "IO_FAILURE";
     }
-    return player_decrypt_disc_file(iso_path, lba, size, directory, elf_path, false, NULL,
-                                    detail, detail_size);
+    return player_decrypt_disc_file(iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", size, directory,
+                                    elf_path, false, NULL, detail, detail_size);
 }
 
 /* ---- PSN releases of UMD games (#295 phase 2) ------------------------------
@@ -11036,7 +11050,7 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
     case NK_PSP_ERR_FIRMWARE:
         player_psn_result(code, code_size, "FIRMWARE_OUT_OF_SCOPE", message, message_size,
                           "This package is PSP system software (a firmware update). "
-                          "Nakagawa never decrypts firmware.");
+                          "Nakagawa refuses it as firmware.");
         return false;
     case NK_PSP_ERR_UNSUPPORTED:
         if (info.payload == NK_PBP_PAYLOAD_OTHER) {
@@ -11479,8 +11493,9 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
     hooks.on_progress = player_disc_bridge_progress;
     hooks.is_cancelled = player_disc_bridge_cancelled;
     hooks.user = &bridge;
-    bool imported = nk_disc_import_for_library(package->pbp_path, data_root, library->entries,
-                                               library->count, &hooks, &result, &status);
+    bool imported = nk_disc_import_expecting(package->pbp_path, data_root, library->entries,
+                                             library->count, package->expect_disc, &hooks,
+                                             &result, &status);
     free(library);
     if (!imported) {
         if (strcmp(status.code, NK_DISC_CANCELLED) != 0) {
@@ -12069,14 +12084,13 @@ static bool player_check_guest_modules(const GameRecord *game,
                 module_keys_tried = true;
                 module_keys = nk_keystore_create();
                 if (module_keys != NULL &&
-                    nk_keystore_load_builtin(module_keys, key_error, sizeof(key_error)) !=
-                        NK_PSP_OK) {
+                    !player_disc_keys_load(module_keys, true, key_error, sizeof(key_error))) {
                     nk_keystore_free(module_keys);
                     module_keys = NULL;
                 }
             }
             const char *status = player_decrypt_disc_file(
-                game->iso_path, module->lba, module->size, decrypted_dir,
+                game->iso_path, module->rel_path, module->size, decrypted_dir,
                 module_path, true, module_keys, decrypt_detail, sizeof(decrypt_detail));
             if (strcmp(status, "VALIDATED_DECRYPTED") == 0) {
                 input->encrypted_ready++;

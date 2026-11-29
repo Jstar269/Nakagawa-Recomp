@@ -1,8 +1,9 @@
 ## Problem
 
-<!-- Link the issue, for example "Tracks #123", and say what was wrong or missing. -->
+<!-- Link the issue and say what was wrong or missing. "Closes #123" when this pull request finishes the issue;
+     "Tracks #123" only when the issue stays open after the pull request lands, such as an umbrella. -->
 
-Tracks #
+Closes #
 
 ## Change
 
@@ -20,7 +21,6 @@ Tracks #
 
 <!-- One line each; write N/A where a line does not apply. Never paste private data, paths or captures. -->
 
-- Base and head SHAs: <!-- the main commit you branched from, and the head commit you checked -->
 - Scope and uncertainty: <!-- what this covers, what it does not, and what you are unsure of -->
 - Private inputs and PSP hardware: <!-- whether a game or a PSP was used or is needed, and what ran on it -->
 - Blockers: <!-- anything that stops this from landing, or none -->
@@ -28,7 +28,8 @@ Tracks #
 ## Only if it applies
 
 <!-- Delete what does not apply. Adding a file? A maintainer admits each new path; your PR may show a red
-     provenance check until then, which is expected and not your fault. See CONTRIBUTING.md. -->
+     provenance check until then, which is expected and not your fault. A new test the test-file class rule
+     covers needs no admission (CONTRIBUTING.md, "New test files"). See CONTRIBUTING.md. -->
 
 | New file | Written by, or derived from (project and revision) | License |
 | --- | --- | --- |

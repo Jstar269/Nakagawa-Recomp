@@ -124,6 +124,7 @@ from typing import TypedDict, cast
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 
+import provenance_attest_verify as verifier  # noqa: E402
 import provenance_ledger  # noqa: E402
 from provenance_ledger import RefreshError  # noqa: E402
 import public_export  # noqa: E402
@@ -138,8 +139,6 @@ TRUSTED_LEDGER = "docs/provenance/IMPLEMENTATION_PROVENANCE.json"
 ADMISSIONS = "docs/provenance/admissions"
 #: Nested and flat V1/V2 deltas from before #1673; the attestation still reads them, nothing writes them.
 POLICY_DELTAS = "docs/provenance/policy-deltas"
-#: Byte-bound V3 deltas from before V4; the attestation still reads them, ``--rekey`` replaces them.
-POLICY_DELTAS_V3 = provenance_ledger.POLICY_DELTA_V3_DIR
 POLICY_DELTAS_V4 = provenance_ledger.POLICY_DELTA_V4_DIR
 PRE_COMMIT_CONFIG = ".pre-commit-config.yaml"
 #: The pre-commit hooks that rewrite file bytes, each checked in pure Python on the committed
@@ -854,6 +853,17 @@ def _prepare_admission(
     # Before any byte is read or pinned: the hooks every later commit runs must have nothing
     # left to change, or the first commit after the admission would edit an admitted file.
     check_rewriting_hooks(pr, base, head, paths)
+    if not rekey:
+        # A test file the trusted test-file class rule admits needs no admission, and naming it
+        # here would file the delta under a name the attestation does not look up for this change.
+        head_blobs = verifier.read_tree(pr, verifier._rev_tree(pr, head))
+        covered = [path for path in paths if provenance_ledger.rule_admits_test_file(path, head_blobs)]
+        if covered:
+            raise AdmitError(
+                "ADMISSION_NOT_NEEDED",
+                f"{', '.join(covered)}: the test-file class rule admits this test with no record, admission or "
+                "policy delta; admit only the other paths",
+            )
     base_policy = _git(pr, "cat-file", "blob", f"{base}:{POLICY}")
     with tempfile.TemporaryDirectory(prefix="nakagawa-admit-base-") as policy_scratch:
         policy_path = Path(policy_scratch) / "policy.json"
@@ -1407,6 +1417,36 @@ def compose_policy_delta_v4(
         raise AdmitError("POLICY_PROFILE_NOT_CANONICAL", f"{POLICY} at HEAD is not in canonical form")
 
     documents = {key: _load_v4_component(authority_root, key) for key in keys}
+    # The attestation takes the test files the trusted test-file class rule admits out of the
+    # batch's change first, so the composed delta records what is left, under that name. A
+    # component admitted before the rule may name such a file; then the whole change is composed.
+    # A profile that does not load takes out nothing: the checks below name what is wrong with it.
+    rule_paths: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="nakagawa-compose-") as scratch:
+        try:
+            trusted_loaded = verifier._load_policy_bytes(
+                baseline_policy, Path(scratch), "base.json", code="TRUSTED_POLICY_INVALID")
+            candidate_loaded = verifier._load_policy_bytes(
+                candidate_policy, Path(scratch), "candidate.json", code="CANDIDATE_POLICY_INVALID")
+        except verifier.VerifyError:
+            split = None
+        else:
+            split = verifier.rule_test_split(
+                base_policy_bytes=baseline_policy, candidate_policy_bytes=candidate_policy,
+                base_blobs=verifier.read_tree(repo, verifier._rev_tree(repo, resolved_base)),
+                candidate_blobs=verifier.read_tree(repo, verifier._rev_tree(repo, head)),
+                trusted_policy=trusted_loaded, candidate_policy=candidate_loaded,
+            )
+            rule_paths = set(split.added) | set(split.removed)
+    named = {path for document in documents.values() for field in _V4_PATH_LISTS
+             for path in _v4_selector_of(document)[field]}
+    if split is not None and rule_paths and not rule_paths & named:
+        if split.residual_policy_bytes is None:
+            raise AdmitError(
+                "COMPOSE_V4_NOT_NEEDED",
+                "the batch's profile change is only test files the test-file class rule admits; it needs no delta",
+            )
+        candidate_document = json.loads(split.residual_policy_bytes.decode("utf-8"))
     owner: dict[str, tuple[str, str]] = {}
     with_rules = []
     for key, document in documents.items():

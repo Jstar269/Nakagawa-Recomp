@@ -67,6 +67,7 @@ PRIVATE_EXTENSIONS = {
     ".sqlite",
     ".trace",
     ".vag",
+    ".zso",
 }
 
 

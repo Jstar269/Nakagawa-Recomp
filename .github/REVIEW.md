@@ -99,6 +99,8 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   for unproven results; *no title-specific branch* and *title-specific HLE override*. Name exact commands and files
   (`python tools/import_audit_gate.py`, not "the import audit").
 - **Tracking.** Every new claim, roadmap item or milestone links its tracking issue.
+- **Closing keyword.** A pull request that finishes its issue says `Closes #N` in its body; `Tracks #N` leaves the
+  issue open after the pull request lands.
 - **Boundaries.** Widening an allow-list or match pattern adds refused cases that pin its edge.
 - **Indexes.** A new module under `tools/` needs an index entry: a module docstring whose first
   paragraph says what it does, or a row in `tools/README.md` (#1673; no row is needed when the docstring
@@ -106,8 +108,6 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   `tools/tree_lint.py`.
 - **Linux native builds.** Native code and selftests build and link on hosted Linux with and without SDL3: no
   Windows-only library, and `-lm` wherever `<math.h>` is used (`native-core-tests`, `portable-core-objects`).
-- **Native test order.** A binary added to `native-core-tests` joins `EXPECTED_RUNS` in
-  `tools/test_native_core_build.py` at the position the target runs it.
 - **Markdown tables.** A blank line before and after, and one column style in every row, such as `| a | b |` over
   `| --- | --- |` (markdownlint MD058 and MD060; `npx --yes markdownlint-cli2@0.24.1 <file>`).
 - **Local-path words.** `tools/publish_audit.py` reports `LOCAL_PATH` for user-profile and temporary-directory
@@ -118,7 +118,8 @@ Authors, human or agent, check these before requesting review; reviewers flag th
 - **CI claims.** State the platform and the routing condition; for example, hosted `python_tools` runs on Linux and
   only when a change routes Python.
 - **New public paths.** The private admission and policy delta are on the private authority repository's `main`
-  before the hosted attestation runs
+  before the hosted attestation runs, except for a test the trusted
+  [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which needs neither
   ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)).
 
 ### Professional finish
@@ -135,7 +136,8 @@ brevity, but every line has to carry information. Reviewers flag:
 - **Terms.** A new word for something the docs already name; use the existing term (see Repository terms above).
 - **UI text.** Labels and messages that aren't short and plain, or that say more than the user needs to act.
 - **Pull request text.** Anything beyond what changed, the evidence for it, and what is not done or not verified.
-  No repeated summaries or decorative formatting.
+  No repeated summaries or decorative formatting. A pull request body carries no tool-generated footer or signature
+  line, such as "Generated with Claude Code"; AI assistance is disclosed by the commits' `Assisted-by:` lines.
 
 ## Review style
 

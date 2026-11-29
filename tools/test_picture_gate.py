@@ -4,18 +4,22 @@
 """Offline tests for tools/picture_gate.py (synthetic images and a fake runtime only)."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import picture_gate as pg  # noqa: E402
+import pngcmp  # noqa: E402
 
 W, H = 6, 4
 
@@ -53,6 +57,18 @@ def pixels(fill=0, w=W, h=H):
 
 def frame(fill=0, w=W, h=H):
     return pg.Frame(w, h, pixels(fill, w, h))
+
+
+def png_bytes(fr, compression=6):
+    def chunk(tag, payload):
+        return (struct.pack(">I", len(payload)) + tag + payload
+                + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+    stride = fr.width * 3
+    raw = b"".join(b"\x00" + fr.pixels[y * stride:(y + 1) * stride] for y in range(fr.height))
+    head = struct.pack(">IIBBBBB", fr.width, fr.height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head)
+            + chunk(b"IDAT", zlib.compress(raw, compression)) + chunk(b"IEND", b""))
 
 
 class Base(unittest.TestCase):
@@ -131,17 +147,17 @@ class FileAndVerdictTests(Base):
         self.assertRegex(diff, r"^PICTURE_GATE t: FAIL \d+\.\d{4}% over=1/24 differing=1 ")
 
     def test_png_frames_are_read_too(self):
-        import struct, zlib
-
-        def chunk(tag, payload):
-            return (struct.pack(">I", len(payload)) + tag + payload
-                    + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
-        px = pixels()
-        raw = b"".join(b"\x00" + px[y * W * 3:(y + 1) * W * 3] for y in range(H))
         png = self.dir / "f.png"
-        png.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-                        + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        png.write_bytes(png_bytes(frame()))
         self.assertEqual(pg.compare_files(self.ppm("r.ppm", frame()), png).status, pg.PASS)
+        stream = io.BytesIO(png.read_bytes())
+        with patch.object(Path, "open", return_value=stream) as opened, \
+                patch.object(stream, "read", wraps=stream.read) as read:
+            self.assertEqual(pg.load_picture(png), frame())
+        opened.assert_called_once_with("rb")
+        self.assertTrue(all(call.args and 0 < call.args[0] <= 64 * 1024 for call in read.call_args_list))
+        with patch.object(pngcmp, "MAX_FILE_BYTES", png.stat().st_size - 1, create=True):
+            self.assertEqual(pg.compare_files(self.ppm("r.ppm", frame()), png).status, pg.NOT_RUN)
 
     def test_corrupt_png_is_a_verdict_not_a_traceback(self):
         import struct, zlib
@@ -166,8 +182,142 @@ class FileAndVerdictTests(Base):
             with self.subTest(name), self.assertRaises(pg.PictureError):
                 pg.parse_ppm(data)
 
+    def test_ppm_axis_limit_accepts_8192_and_refuses_8193_before_reading_pixels(self):
+        limit = pg.MAX_PPM_AXIS
+        self.assertEqual(limit, pngcmp.MAX_AXIS)
+        row_px = bytes((i * 7) & 0xFF for i in range(limit * 3))
+        for w, h in ((limit, 1), (1, limit)):
+            with self.subTest(accepted=f"{w}x{h}"):
+                path = self.dir / f"ok-{w}x{h}.ppm"
+                path.write_bytes(b"P6\n%d %d\n255\n" % (w, h) + row_px)
+                loaded = pg.load_picture(path)
+                self.assertEqual((loaded.width, loaded.height), (w, h))
+                self.assertEqual(loaded.pixels, row_px)
+
+        for w, h in ((limit + 1, 1), (1, limit + 1)):
+            with self.subTest(refused=f"{w}x{h}"):
+                header = b"P6\n%d %d\n255\n" % (w, h)
+                data = header + b"\xAA" * 1024
+                stream = io.BytesIO(data)
+                reads = []
+                bytes_read = 0
+
+                def tracked_read(size=-1, _stream=stream, _reads=reads):
+                    nonlocal bytes_read
+                    _reads.append(size)
+                    chunk = io.BytesIO.read(_stream, size)
+                    bytes_read += len(chunk)
+                    return chunk
+
+                with patch.object(Path, "open", return_value=stream), \
+                        patch.object(stream, "read", side_effect=tracked_read):
+                    with self.assertRaisesRegex(pg.PictureError, "axis limit"):
+                        pg.load_picture(Path("over.ppm"))
+                self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+                self.assertLessEqual(bytes_read, len(header))
+                with self.assertRaisesRegex(pg.PictureError, "axis limit"):
+                    pg.parse_ppm(data)
+
+    def test_ppm_bounded_reads_and_header_declaring_more_than_file_holds(self):
+        # Valid PPM read uses bounded positive read sizes (no unbounded stream.read()).
+        valid = b"P6\n%d %d\n255\n" % (W, H) + pixels()
+        stream = io.BytesIO(valid)
+        reads = []
+
+        def track(st, log):
+            def _read(size=-1):
+                log.append(size)
+                return io.BytesIO.read(st, size)
+            return _read
+
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=track(stream, reads)):
+            loaded = pg.load_picture(Path("valid.ppm"))
+        self.assertEqual(loaded, frame())
+        self.assertTrue(reads)
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+
+        # Header declares 8192x8192 (201,326,592 pixel bytes) while the file holds only 5 bytes.
+        huge_decl = b"P6\n8192 8192\n255\n12345"
+        stream = io.BytesIO(huge_decl)
+        reads = []
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=track(stream, reads)):
+            with self.assertRaisesRegex(pg.PictureError, "expected 201326592"):
+                pg.load_picture(Path("truncated-huge.ppm"))
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+
+        # Extra trailing bytes beyond the declared pixels are refused after one probe byte.
+        header = b"P6\n1 1\n255\n"
+        trailing = header + b"\x01\x02\x03" + b"\xFF" * (256 * 1024)
+        stream = io.BytesIO(trailing)
+        bytes_read = 0
+        reads = []
+
+        def tracked_trailing(size=-1):
+            nonlocal bytes_read
+            reads.append(size)
+            chunk = io.BytesIO.read(stream, size)
+            bytes_read += len(chunk)
+            return chunk
+
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=tracked_trailing):
+            with self.assertRaisesRegex(pg.PictureError, "extra|more than"):
+                pg.load_picture(Path("trailing.ppm"))
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+        self.assertEqual(bytes_read, len(header) + 3 + 1)
+
+        # Header comment exceeding MAX_PPM_HEADER_BYTES is refused without reading the rest.
+        long_hdr = b"P6\n#" + b"x" * (pg.MAX_PPM_HEADER_BYTES + 1024) + b"\n1 1\n255\n\x00\x00\x00"
+        stream = io.BytesIO(long_hdr)
+        reads = []
+        with patch.object(Path, "open", return_value=stream), \
+                patch.object(stream, "read", side_effect=track(stream, reads)):
+            with self.assertRaisesRegex(pg.PictureError, "header exceeds"):
+                pg.load_picture(Path("long-header.ppm"))
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+
 
 class AcceptTests(Base):
+    def test_accept_uses_one_input_open_and_hashes_the_written_ppm(self):
+        picture = frame()
+        canonical = b"P6\n%d %d\n255\n" % (W, H) + picture.pixels
+        commented = b"P6\n# captured by this fixture\n%d  %d\n255\n" % (W, H) + picture.pixels
+        original_open = Path.open
+
+        def check_accept(suffix, data, expected):
+            source = self.dir / f"source.{suffix}"
+            target = self.dir / f"accepted-{suffix}.ppm"
+            source.write_bytes(data)
+            reads = []
+            opens = []
+
+            class InputStream(io.BytesIO):
+                def read(self, size=-1):
+                    reads.append(size)
+                    return super().read(size)
+
+            def open_source(path, *args, **kwargs):
+                if path == source:
+                    opens.append((args, kwargs))
+                    return InputStream(data)
+                return original_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", open_source):
+                meta = pg.accept(source, target, commit="synthetic")
+            self.assertEqual(opens, [(("rb",), {})])
+            if suffix == "png":
+                self.assertTrue(reads)
+                self.assertTrue(all(0 < size <= 64 * 1024 for size in reads))
+            self.assertEqual(target.read_bytes(), expected)
+            self.assertEqual(meta["sha256"], hashlib.sha256(expected).hexdigest())
+            self.assertEqual(json.loads(pg.sidecar_path(target).read_text())["sha256"], meta["sha256"])
+
+        for suffix, data, expected in (("png", png_bytes(picture), canonical), ("ppm", commented, commented)):
+            with self.subTest(format=suffix):
+                check_accept(suffix, data, expected)
+
     def test_accept_stores_frame_and_records_commit(self):
         src = self.ppm("f.ppm", frame(7))
         ref = self.dir / "priv" / "t.ppm"
@@ -283,6 +433,72 @@ class RouteTests(Base):
     def check(self, route, runs=1):
         title, verdict = pg.run_route(route, runs, self.dir / "work")
         return verdict
+
+    def test_runtime_capture_png_repeats_preserve_encoded_identity(self):
+        route = self.route()
+        picture = frame()
+        reference = self.dir / "priv" / "ref.ppm"
+        reference.parent.mkdir()
+        reference.write_bytes(b"P6\n%d %d\n255\n" % (W, H) + picture.pixels)
+        first = self.dir / "capture1.ppm"
+        second = self.dir / "capture2.ppm"
+        encoded = png_bytes(picture)
+        first.write_bytes(encoded)
+        for repeated, status in ((encoded, pg.PASS), (png_bytes(picture, compression=0), pg.FAIL)):
+            with self.subTest(status=status):
+                second.write_bytes(repeated)
+                with patch.object(pg, "run_capture", side_effect=[(first, "synthetic"), (second, "synthetic")]), \
+                        patch.object(Path, "read_bytes", side_effect=AssertionError("unexpected whole-file read")):
+                    verdict = self.check(route, runs=2)
+                self.assertEqual(verdict.status, status)
+                if status == pg.FAIL:
+                    self.assertIn("nondeterministic encoded picture", verdict.detail)
+
+    def test_route_uses_the_verified_first_capture_after_input_replacement(self):
+        expected = frame()
+        different = frame(99)
+        canonical_header = b"P6\n%d %d\n255\n" % (W, H)
+        original_ppm_header = b"P6\n# original capture\n%d  %d\n255\n" % (W, H)
+        original_reader = pg._read_picture
+
+        def check_capture(fmt, accept_frame):
+            route = self.route(reference=f"priv/{fmt}-{accept_frame}.ppm")
+            reference = self.dir / "priv" / f"{fmt}-{accept_frame}.ppm"
+            reference.parent.mkdir(exist_ok=True)
+            expected_ppm = (canonical_header if fmt == "png" else original_ppm_header) + expected.pixels
+            if not accept_frame:
+                reference.write_bytes(expected_ppm)
+            original = png_bytes(expected) if fmt == "png" else expected_ppm
+            replacement = png_bytes(different) if fmt == "png" else canonical_header + different.pixels
+            first = self.dir / "initial.ppm"
+            second = self.dir / "replica.ppm"
+            first.write_bytes(original)
+            second.write_bytes(original)
+            first_reads = []
+
+            def read_and_replace(path, **kwargs):
+                got = original_reader(path, **kwargs)
+                if path == first:
+                    first_reads.append(path)
+                if path == second:
+                    first.write_bytes(replacement)
+                return got
+
+            with patch.object(pg, "run_capture", side_effect=[(first, "synthetic"), (second, "synthetic")]), \
+                    patch.object(pg, "_read_picture", side_effect=read_and_replace):
+                _, verdict = pg.run_route(route, 2, self.dir / "work", accept_frame=accept_frame)
+            self.assertEqual(verdict.status, pg.ACCEPTED if accept_frame else pg.PASS)
+            self.assertEqual(first_reads, [first])
+            self.assertEqual(first.read_bytes(), replacement)
+            self.assertEqual(reference.read_bytes(), expected_ppm)
+            if accept_frame:
+                sidecar = json.loads(pg.sidecar_path(reference).read_text())
+                self.assertEqual(sidecar["sha256"], hashlib.sha256(expected_ppm).hexdigest())
+
+        for fmt in ("png", "ppm"):
+            for accept_frame in (False, True):
+                with self.subTest(format=fmt, accept=accept_frame):
+                    check_capture(fmt, accept_frame)
 
     def test_no_reference_is_skip_then_accept_then_pass_then_fail(self):
         route = self.route()

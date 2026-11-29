@@ -1336,10 +1336,6 @@ void ge_zbuf_note_external_write(void) {
     ge_zbuf_note_write();
 }
 
-void ge_zbuf_invalidate_guest_range(uint32_t addr) {
-    ge_zbuf_invalidate_guest_span(addr, 1u);
-}
-
 void ge_zbuf_invalidate_guest_span(uint32_t addr, uint32_t bytes) {
     if (!s_zbuf_guest_valid ||
         !ge_zbuf_range_overlaps(SR_PHYS(addr), bytes)) return;
@@ -1678,11 +1674,6 @@ static void decode_vtype(uint32_t vt, VFmt *v) {
     v->stride = v->one_stride * v->morph_n;
 }
 
-/* Vertex attribute loads. A vertex's fields, morph targets included, all lie in
- * [addr, addr + stride). When that span is in main RAM (so outside the VRAM window) and no
- * capture is recording reads, each field is loaded straight from its host bytes: the value
- * the checked MEM_R* accessors return there, without a range and aperture test and a call
- * per field. vtx_linear_begin decides it once per vertex and vtx_linear_end turns it off. */
 /* Host bytes of a guest span wholly inside main RAM, or NULL when the span leaves RAM or a
  * capture must see each read: there MEM_R* has no side effect a plain load would skip. */
 static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
@@ -1697,42 +1688,93 @@ static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
 #endif
 }
 
-/* ge_ram_span, or else a span inside one unswizzled VRAM view (the 0x040 and 0x044 windows):
- * pending GPU writes to it are materialized once here, as sr_r32 does for each word. A span
- * holding the word at 0x04084000 stays on the scalar path, whose ge_r32 reads it from VRAM
- * as this one would, not as the CPU's GE status word. */
+/* Whether a span lies inside one unswizzled VRAM view (the 0x040 and 0x044 windows), where
+ * SR_HOST maps it to one run of host bytes, with no capture recording reads. A span holding the
+ * word at 0x04084000 stays on the scalar path, whose ge_r32 reads it from VRAM as a span would,
+ * not as the CPU's GE status word. */
+#ifndef SR_GE_VRAM_DECODER_CLI
+static int ge_vram_view_span(uint32_t addr, uint32_t bytes) {
+    const uint32_t phys = SR_PHYS(addr);
+    if (g_ge_capture_active || bytes == 0u || !sr_vram_cpu_aperture(addr) || ((phys >> 21) & 1u) ||
+        (phys & 0x001FFFFFu) + (uint64_t)bytes > 0x00200000u)
+        return 0;
+    return !(addr <= 0x04084003u && (uint64_t)addr + bytes > 0x04084000u);
+}
+#endif
+
+/* ge_ram_span, or else a span of ge_vram_view_span: pending GPU writes to it are materialized
+ * once here, as sr_r32 does for each word. */
 static const uint8_t *ge_read_span(uint32_t addr, uint32_t bytes) {
     const uint8_t *ram = ge_ram_span(addr, bytes);
     if (ram) return ram;
 #ifdef SR_GE_VRAM_DECODER_CLI
     return NULL;
 #else
-    const uint32_t phys = SR_PHYS(addr);
-    if (g_ge_capture_active || bytes == 0u || !sr_vram_cpu_aperture(addr) || ((phys >> 21) & 1u) ||
-        (phys & 0x001FFFFFu) + (uint64_t)bytes > 0x00200000u)
-        return NULL;
-    if (addr <= 0x04084003u && (uint64_t)addr + bytes > 0x04084000u) return NULL;
+    if (!ge_vram_view_span(addr, bytes)) return NULL;
     sr_guest_vram_read_prepare_bytes(addr, bytes);
     return SR_HOST(addr);
 #endif
 }
 
-static int s_vtx_linear;
+unsigned long g_ge_vertex_vram_spans;
+
+/* A span of ge_read_span's VRAM views that the scalar MEM_R* loads of any bytes inside it would
+ * read as they are: a load prepares only the bytes it reads (sr_guest_vram_read_prepare_bytes),
+ * and the span overlaps no dirty software depth and nothing the renderer would collect
+ * (vram_read_quiet), so neither does a load inside it. Those loads would still set
+ * g_sr_vram_read_pending from what is pending, and so does this. Unlike ge_read_span, nothing
+ * is collected: a span that needs it returns NULL and its loads collect what they read. */
+static const uint8_t *ge_vram_quiet_bytes(uint32_t addr, uint32_t bytes) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)addr; (void)bytes;
+    return NULL;
+#else
+    if (!ge_vram_view_span(addr, bytes)) return NULL;
+    if (g_sr_vram_read_pending) {
+        const uint32_t canonical = sr_vram_cpu_address(addr);
+        if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(canonical, bytes)) return NULL;
+        if (s_gpu && s_gpu->vram_read &&
+            !(s_gpu->vram_read_quiet && s_gpu->vram_read_quiet(canonical, bytes)))
+            return NULL;
+        g_sr_vram_read_pending = s_zbuf_guest_dirty ||
+            (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
+    }
+    return SR_HOST(addr);
+#endif
+}
+
+/* ge_vram_quiet_bytes for one vertex's span, counted in g_ge_vertex_vram_spans. */
+static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
+    const uint8_t *host = ge_vram_quiet_bytes(addr, bytes);
+    if (host) g_ge_vertex_vram_spans++;
+    return host;
+}
+
+/* Vertex attribute loads. A vertex's fields, morph targets included, all lie in
+ * [addr, addr + stride). When that span is in main RAM (so outside the VRAM window) or is a
+ * quiet VRAM span, and no capture is recording reads, each field is loaded straight from its
+ * host bytes: the value the checked MEM_R* accessors return there, without a range and aperture
+ * test, a call per field and, in VRAM, a read preparation per field. vtx_linear_begin decides it
+ * once per vertex and vtx_linear_end turns it off. */
+static const uint8_t *s_vtx_bytes;   /* the vertex's host bytes, or NULL: every load is MEM_R* */
+static uint32_t s_vtx_addr;
 
 static void vtx_linear_begin(uint32_t addr, const VFmt *v) {
-    s_vtx_linear = ge_ram_span(addr, (uint32_t)v->stride) != NULL;
+    s_vtx_addr = addr;
+    s_vtx_bytes = ge_ram_span(addr, (uint32_t)v->stride);
+    if (!s_vtx_bytes) s_vtx_bytes = ge_vram_quiet_span(addr, (uint32_t)v->stride);
 }
-static void vtx_linear_end(void) { s_vtx_linear = 0; }
+static void vtx_linear_end(void) { s_vtx_bytes = NULL; }
 
 static inline uint8_t vtx_r8(uint32_t a) {
-    return s_vtx_linear ? *SR_HOST_LINEAR(a) : MEM_R8(a);
+    return s_vtx_bytes ? s_vtx_bytes[a - s_vtx_addr] : MEM_R8(a);
 }
 static inline uint16_t vtx_r16(uint32_t a) {
-    if (s_vtx_linear) { uint16_t v; memcpy(&v, SR_HOST_LINEAR(a), sizeof v); return v; }
+    if (s_vtx_bytes) { uint16_t v; memcpy(&v, s_vtx_bytes + (a - s_vtx_addr), sizeof v); return v; }
     return MEM_R16(a);
 }
 static inline uint32_t vtx_r32(uint32_t a) {
-    if (s_vtx_linear) { uint32_t v; memcpy(&v, SR_HOST_LINEAR(a), sizeof v); return v; }
+    if (s_vtx_bytes) { uint32_t v; memcpy(&v, s_vtx_bytes + (a - s_vtx_addr), sizeof v); return v; }
     return MEM_R32(a);
 }
 
@@ -2372,10 +2414,10 @@ static void ge_transition_trace_floats(FILE *fp, const float *v, int n) {
 
 /* Non-finite values among the four EFFECTIVE matrices, so one record carries the
  * count the GE drops this draw from. It joins the two halves of a corruption
- * report that used to live in different files: the SR_NAN_TRAP line naming the
+ * report that otherwise live in different files: the SR_NAN_TRAP line naming the
  * instruction that produced the bad value (same vblank) and the trace record
- * naming the draw that could not be drawn. Counting nulls by hand was the only
- * way to get it before. */
+ * naming the draw that could not be drawn. Without it, the count is found only by
+ * counting nulls by hand. */
 static int ge_transition_trace_nonfinite(void) {
     const float *v[4] = { ge.bone, ge.world, ge.view, ge.proj };
     const int len[4] = { 96, 12, 12, 16 };
@@ -4048,8 +4090,8 @@ static void who_init(void) {
  * (clip position, projected screen position and lit colour) and drops before it gets here;
  * this gate covers what that verdict cannot see:
  *   - THROUGH mode, where load_vtx reads raw screen coordinates straight out of guest VRAM
- *     with no finiteness test at all - a game that writes a NaN float into a through vertex
- *     previously reached both rasterizers unchecked;
+ *     with no finiteness test at all - without this gate, a NaN float a game writes into a
+ *     through vertex reaches both rasterizers unchecked;
  *   - patch/spline tessellation, whose control-point evaluation writes the position
  *     straight into a Vtx;
  *   - a clip-created vertex whose interpolation overflowed.
@@ -4747,7 +4789,7 @@ static float c8f(uint32_t col, int chan) { return (float)((col >> (chan*8)) & 0x
 
 /* Lighting inputs that only depend on GE registers: the material and scene colours as
  * floats, each light's colours, and a directional light's normalized direction. They are
- * the same expressions light_vertex used to evaluate for every vertex, computed once after
+ * the expressions light_vertex would otherwise evaluate for every vertex, computed once after
  * the GE state last changed (every list command bumps s_ge_state_serial), so every value
  * is bit-identical to the per-vertex evaluation. */
 typedef struct {
@@ -6248,12 +6290,13 @@ static void cull_sweep(void) {   /* drop the entries whose words the title has s
     for (uint32_t i = 0; i < GE_CULL_SEEN; i++) {
         const GeCullSeen *e = &s_cull_seen[i];
         if (e->addr == 0u) continue;
-        /* The words are read through a direct host pointer, so the 64-byte span the entry passed
-         * when it was made is checked again here. An entry whose span is not readable guest
-         * memory decides no later call and is dropped with the overwritten ones. */
+        /* The 64-byte span the entry passed when it was made is checked again here. An entry
+         * whose span is not readable guest memory decides no later call and is dropped with the
+         * overwritten ones. The words are read as a CPU load reads them: a matrix in VRAM the GPU
+         * has drawn over since holds the GPU's words, collected first (#2302). */
         if (!sr_guest_span_readable(e->addr, 64u)) continue;
         uint32_t now[4];
-        for (uint32_t k = 0; k < 4u; k++) memcpy(&now[k], SR_HOST(e->addr + 16u * k), sizeof now[k]);
+        for (uint32_t k = 0; k < 4u; k++) (void)sr_guest_copy_in(&now[k], e->addr + 16u * k, sizeof now[k]);
         if (memcmp(now, e->row, sizeof now) == 0) keep[n++] = *e;
     }
     if (n == s_cull_live) return;   /* every entry still decides a call: nothing to drop */
@@ -6278,8 +6321,11 @@ void sr_enhancement_widen_clip_x(uint32_t base, const uint32_t *offsets, uint32_
             }
             continue;
         }
-        uint32_t row[4];   /* the x output row of a column-major matrix: elements 0, 4, 8 and 12 */
-        for (uint32_t k = 0; k < 4u; k++) memcpy(&row[k], SR_HOST(m + 16u * k), sizeof row[k]);
+        /* The x output row of a column-major matrix: elements 0, 4, 8 and 12. The words are read
+         * and stored as CPU loads and stores move them, so a matrix in VRAM the GPU has drawn over
+         * is read as the GPU left it and the renderer hears of the store (#2302). */
+        uint32_t row[4];
+        for (uint32_t k = 0; k < 4u; k++) (void)sr_guest_copy_in(&row[k], m + 16u * k, sizeof row[k]);
         uint32_t slot = cull_find(m);
         if ((slot == GE_CULL_SEEN || s_cull_seen[slot].addr == 0u) && s_cull_live >= GE_CULL_SWEEP_AT &&
             !swept) {
@@ -6304,7 +6350,7 @@ void sr_enhancement_widen_clip_x(uint32_t base, const uint32_t *offsets, uint32_
             memcpy(&v, &row[k], sizeof v);
             v *= inv;
             memcpy(&row[k], &v, sizeof v);
-            memcpy(SR_HOST(m + 16u * k), &row[k], sizeof row[k]);
+            (void)sr_guest_copy_out(m + 16u * k, &row[k], sizeof row[k]);
         }
         if (s_cull_seen[slot].addr == 0u) s_cull_live++;
         s_cull_seen[slot].addr = m;
@@ -6573,6 +6619,7 @@ static void draw_patch(uint32_t op,int spline){
     if(idxfmt)ge.iaddr+=(uint32_t)(count<<(idxfmt-1));else ge.vaddr+=(uint32_t)(count*vf.stride);
     if(nu<4||nv<4)return;
     ge_note_mip_draw();
+    if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
     ModelVtx *all=(ModelVtx*)malloc((size_t)count*sizeof(*all));
     if(!all){
         ge_patch_alloc_failed(spline,nu,nv,(int)(ge.patch_division&0x7F),(int)((ge.patch_division>>8)&0x7F),
@@ -8072,6 +8119,7 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     texdump_maybe();
     ge_note_mip_draw();
 
+    if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);   /* the picture a present of fbp shows */
     DrawPrimCtx c = { type, count, idxfmt, vf, vbase, ibase, prim_index, watch_now };
     /* ---- THROUGH-MODE (2D, screen coords) ---- */
 #ifdef SR_GE_FRONTEND_PROFILE
@@ -8147,6 +8195,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int 
     ge.dither_enable = (flags & GE_IMM_DITHER) != 0u;
     ge.shade_gouraud = (flags & GE_IMM_SHADING) != 0u;
     ge_note_mip_draw();
+    if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
 
     if (type == 0) {
         draw_point_vtx(a, 0);
@@ -8513,6 +8562,7 @@ static void ge_block_transfer(uint32_t startdata) {
                 w, h, bpp);
         return;
     }
+    if (sr_perf_enabled) sr_perf_note_render(dst.first, dst.total_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
     if (s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");
@@ -9117,6 +9167,128 @@ static void ge_list_fail(uint32_t list_addr, uint32_t pc, const char *why) {
  * by name. */
 #define GE_RUN_SLICE_COMMANDS (1ul << 20)
 
+/* List words in VRAM (#3288). MEM_R32 of a VRAM word takes the slow load, which prepares the
+ * word's own bytes (sr_guest_vram_read_prepare_bytes: pending GPU pixels or a dirty software
+ * depth surface under it are materialized first) and then reads them. A title that keeps its
+ * display lists in VRAM paid that per command. The run instead checks a window of up to
+ * GE_LIST_WINDOW_BYTES from the word once, with the vertex decoder's ge_vram_quiet_bytes:
+ * when nothing would be materialized for any byte inside it, each word's load reads the
+ * bytes as they are, so the window's host bytes are what MEM_R32 would return.
+ *
+ * Only a command that draws or moves bytes can make a quiet byte non-quiet or rewrite it
+ * from outside guest memory: PRIM, BEZIER, SPLINE and VAP (pixels and depth), BOUNDINGBOX
+ * and LOADCLUT (they read, so they materialize), TRANSFERSTART (a copy, on the CPU or the
+ * backend). The run drops the window before the next word after each of them; register
+ * writes and flow commands keep it, and a word outside [lo, hi) opens a new one. No guest
+ * code runs inside a run. A window whose check fails is remembered, so its words take the
+ * per-word load with one failed check for the whole span, not one per word. A capture
+ * recording reads (ge_vram_view_span refuses), the word at 0x04084000, a swizzled view and a
+ * list in RAM keep the per-word load. SR_GE_LIST_WINDOW_DISABLE (nonzero) turns it off.
+ *
+ * SR_GE_LIST_WINDOW_MUTANT (ge-list-window-mutants only; never in a product build) breaks it:
+ * 1 keeps the window across a draw, 2 does not check the window's lower bound, 3 checks only
+ * the first word of the span it serves, 4 serves a window without checking it, 5 never opens
+ * one (every VRAM word takes its own checked load, as before the window), 6 keeps it across
+ * VAP, 7 across BEZIER and SPLINE, 8 across BOUNDINGBOX, 9 across TRANSFERSTART and LOADCLUT,
+ * 10 serves the word at hi (one past the window) and 11 checks one word less than it opens. */
+#ifndef SR_GE_LIST_WINDOW_MUTANT
+#define SR_GE_LIST_WINDOW_MUTANT 0
+#endif
+enum { GE_LIST_WINDOW_BYTES = 256 };
+typedef struct {
+    const uint8_t *host;   /* host bytes of [lo, hi); NULL: no window, or [lo, hi) failed */
+    uint32_t lo, hi;
+} GeListWindow;
+static int s_list_window_on = -1;
+unsigned long g_ge_list_vram_words, g_ge_list_vram_checks;
+
+#ifndef SR_GE_VRAM_DECODER_CLI
+static int ge_list_window_enabled(void) {
+    if (s_list_window_on < 0) {
+        const char *disable = getenv("SR_GE_LIST_WINDOW_DISABLE");
+        s_list_window_on = !(disable && disable[0] && strcmp(disable, "0") != 0);
+    }
+    return s_list_window_on;
+}
+#endif
+
+void ge_list_window_reload_env(void) {
+    s_list_window_on = -1;
+}
+
+static void ge_list_window_drop(GeListWindow *w) {
+    w->host = NULL;
+    w->lo = w->hi = 0u;
+}
+
+/* The word at addr when no open window holds it. */
+static uint32_t ge_list_word_open(GeListWindow *w, uint32_t addr) {
+#ifndef SR_GE_VRAM_DECODER_CLI
+    if (sr_vram_cpu_aperture(addr)) {
+        g_ge_list_vram_words++;
+        const int failed_here = w->hi > w->lo && addr >= w->lo && addr <= w->hi - 4u;
+        if (!failed_here && ge_list_window_enabled() && SR_GE_LIST_WINDOW_MUTANT != 5) {
+            uint32_t n = GE_LIST_WINDOW_BYTES;
+            const uint32_t room = 0x00200000u - (SR_PHYS(addr) & 0x001FFFFFu);
+            if (n > room) n = room;
+            if (addr < 0x04084000u && (uint64_t)addr + n > 0x04084000u) n = 0x04084000u - addr;
+            n &= ~3u;
+            if (n >= 4u && (addr & 3u) == 0u) {
+                g_ge_list_vram_checks++;
+#if SR_GE_LIST_WINDOW_MUTANT == 3
+                const uint8_t *host = ge_vram_quiet_bytes(addr, 4u);
+                if (host && !ge_vram_view_span(addr, n)) host = NULL;
+#elif SR_GE_LIST_WINDOW_MUTANT == 4
+                const uint8_t *host = ge_vram_view_span(addr, n) ? SR_HOST(addr) : NULL;
+#elif SR_GE_LIST_WINDOW_MUTANT == 11
+                const uint8_t *host = ge_vram_quiet_bytes(addr, n - 4u);
+#else
+                const uint8_t *host = ge_vram_quiet_bytes(addr, n);
+#endif
+                w->host = host;
+                w->lo = addr;
+                w->hi = addr + n;
+                if (host) {
+                    uint32_t v;
+                    memcpy(&v, host, sizeof v);
+                    return v;
+                }
+            }
+        }
+        g_ge_list_vram_checks++;   /* the per-word load prepares its own bytes */
+    }
+#else
+    (void)w;
+#endif
+    return MEM_R32(addr);
+}
+
+static inline uint32_t ge_list_word(GeListWindow *w, uint32_t addr) {
+#if SR_GE_LIST_WINDOW_MUTANT == 2
+    if (w->host && addr <= w->hi - 4u && sr_vram_cpu_aperture(addr)) {
+        uint32_t v;
+        memcpy(&v, addr >= w->lo ? w->host + (addr - w->lo) : SR_HOST(addr), sizeof v);
+        g_ge_list_vram_words++;
+        return v;
+    }
+#elif SR_GE_LIST_WINDOW_MUTANT == 10
+    if (w->host && addr >= w->lo && addr <= w->hi) {
+        uint32_t v;
+        memcpy(&v, w->host + (addr - w->lo), sizeof v);
+        g_ge_list_vram_words++;
+        return v;
+    }
+#else
+    if (w->host && addr >= w->lo && addr <= w->hi - 4u) {
+        uint32_t v;
+        memcpy(&v, w->host + (addr - w->lo), sizeof v);
+        g_ge_list_vram_words++;
+        return v;
+    }
+#endif
+    return ge_list_word_open(w, addr);
+}
+
 static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
     if (!s_ge_inited) ge_state_init();
     if (!resume) {
@@ -9138,6 +9310,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
     int pending_signal=s_stalled_signal;
     uint32_t pending_signal_op=s_stalled_signal ? s_stalled_signal_op : 0u;
     s_stalled_signal=0;
+    GeListWindow lw = { NULL, 0u, 0u };
     for (unsigned long guard=0;; guard++) {
         /* Compare 28-bit addresses. The list pointer and sceGeListUpdateStallAddr value may use
          * the uncached mirror (0x4xxxxxxx), while CALL/JUMP/RET targets are masked to 28 bits,
@@ -9172,7 +9345,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                          "reaching its END or a stall, and this run cannot stop to resume");
             return addr;
         }
-        uint32_t op=MEM_R32(addr);
+        uint32_t op=ge_list_word(&lw, addr);
         /* A draw observer may stop the run before a draw command: nothing of it has run. */
         if (s_draw_observer && ge_draw_observed(op, addr, list_addr)) return addr;
         addr+=4;
@@ -9189,17 +9362,27 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             case GE_VSCX: case GE_VSCY: case GE_VSCZ:
             case GE_VTCS: case GE_VTCT: case GE_VTCQ:
             case GE_VCV: case GE_VAP: case GE_VFC: case GE_VSCV:
-                if (cmd == GE_VAP)
+                if (cmd == GE_VAP) {
                     prims += (unsigned long)ge_imm_vertex(data);
+#if SR_GE_LIST_WINDOW_MUTANT != 6
+                    ge_list_window_drop(&lw);
+#endif
+                }
                 break;
 
             case GE_PRIM:
                 prims++;
                 ge_cmd_prim(op, addr - 4, list_addr, flight_ge_enabled, prims);   /* op word address (addr already advanced) */
+#if SR_GE_LIST_WINDOW_MUTANT != 1
+                ge_list_window_drop(&lw);
+#endif
                 break;
             case GE_BEZIER: case GE_SPLINE:
                 prims++;
                 ge_cmd_patch(op, cmd);
+#if SR_GE_LIST_WINDOW_MUTANT != 7
+                ge_list_window_drop(&lw);
+#endif
                 break;
             case GE_JUMP: addr=ge_rel_addr(data&0x00FFFFFCu); break;
             /* Conditional object rendering (sceGuBeginObject/sceGuEndObject): BJUMP branches,
@@ -9207,7 +9390,12 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             case GE_BJUMP:
                 if (!s_bbox_visible) addr=ge_rel_addr(data&0x00FFFFFCu);
                 break;
-            case GE_BOUNDINGBOX: s_bbox_visible = ge_bounding_box_visible(data & 0xFFFFu); break;
+            case GE_BOUNDINGBOX:
+                s_bbox_visible = ge_bounding_box_visible(data & 0xFFFFu);
+#if SR_GE_LIST_WINDOW_MUTANT != 8
+                ge_list_window_drop(&lw);
+#endif
+                break;
             /* A CALL past the stack's depth, or a RET with nothing to return to (an empty
              * stack, or the floor a SIGNAL CALL set), has no modelled result: the list stops
              * there by name instead of running on into the words after it. */
@@ -9261,6 +9449,9 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                 return 0;
             default:
                 if (!ge_exec_state_cmd(cmd, data, addr)) ge_note_unhandled_cmd(cmd, op);
+#if SR_GE_LIST_WINDOW_MUTANT != 9
+                if (cmd == GE_TRANSFERSTART || cmd == GE_LOADCLUT) ge_list_window_drop(&lw);
+#endif
                 break;
         }
     }

@@ -1790,7 +1790,7 @@
       "test_paths": [
         "tools/test_font_provisioning.py"
       ],
-      "max_input": "No byte cap on manifest.json or PGF reads in this Python route; validate_pgf_data bounds the PGF structurally, not by file size.",
+      "max_input": "MANIFEST_MAX_BYTES caps manifest.json at 1 MiB, matching src/core/nk_font.c. A single open file is read up to the inclusive limit plus one byte before UTF-8 decoding or JSON parsing. Standalone PGF validation and initial import preflight check the file's size against PGF_MAX_BYTES (16 MiB). Reads of cached slots and the import's subsequent read of a selected file have no byte bound during the read.",
       "tables_nesting": "Standard-library json.loads with no post-parse depth or member-count ceiling.",
       "arithmetic": {
         "safe": "PARTIAL",
@@ -1799,15 +1799,16 @@
           "tools/nk_core/fonts.py:validate_pgf_data"
         ]
       },
-      "allocation_time": "Reads the whole manifest and each PGF into memory; import_fonts copies verified files into the cache.",
+      "allocation_time": "The manifest byte buffer is bounded before decoding or parsing. Each PGF is still read in full; import_fonts copies verified files into the cache.",
       "failure_atomicity": "inspect_font_cache returns a status string plus remediation rather than raising, and import_fonts stages manifest.json through a temporary file before replacing the cache manifest.",
       "harness": "tools/test_font_provisioning.py",
-      "gap": "No byte, depth, or member-count cap and no seeded mutation or sanitizer campaign; import_fonts performs the file mutations the native reader only verifies.",
+      "gap": "No independent manifest depth or member-count cap and no seeded mutation or sanitizer campaign; import_fonts performs the file mutations the native reader only verifies.",
       "malformed_input_coverage": [
-        "missing manifest, unreadable or non-object manifest, schema mismatch, absent 'files' dictionary, and absent jpn0.pgf declaration"
+        "missing or unreadable manifest, malformed JSON, duplicate keys, a schema mismatch, and a slot entry whose declared cache file is missing",
+        "acceptance at 1 MiB, over-limit refusal before JSON parsing, and recovery after atomic replacement with a valid manifest"
       ],
       "resource_gaps": [
-        "No byte/depth/member-count cap on manifest.json or PGF reads.",
+        "No independent manifest depth or member-count cap. PGF stat preflights do not bound reads of a file that grows or is replaced. Reads of cached slots and the import's subsequent selected-file reads have no size preflight.",
         "No seeded mutation or sanitizer coverage."
       ],
       "campaigns": {
@@ -2173,45 +2174,56 @@
       "status": "PARTIAL"
     },
     {
-      "boundary": "Frame-dump visual tooling: the PPM reader in tools/ppmdiff.py, the PPM-to-PNG converter in tools/ppm2png.py, and the PNG comparator in tools/pngcmp.py, which decodes PNG (the format ppm2png.py emits) and not PPM",
+      "boundary": "Frame-dump visual tooling: PPM comparison and conversion, offline PNG comparison, and the picture gate's PNG and PPM ingress.",
       "id": "python-ppm-visual-tools",
-      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode",
+      "entry": "tools/ppmdiff.py:read_ppm tools/ppmdiff.py:run_diff tools/ppm2png.py:main tools/pngcmp.py:decode tools/picture_gate.py:read_ppm_stream tools/picture_gate.py:load_picture tools/picture_gate.py:accept",
       "source_paths": [
         "tools/ppmdiff.py",
         "tools/ppm2png.py",
-        "tools/pngcmp.py"
+        "tools/pngcmp.py",
+        "tools/picture_gate.py"
       ],
       "test_paths": [
-        "tools/test_ppmdiff_coverage.py"
+        "tools/test_ppmdiff_coverage.py",
+        "tools/test_pngcmp.py",
+        "tools/test_picture_gate.py",
+        "tools/test_ppsspp_ref.py"
       ],
-      "max_input": "No byte cap and no dimension cap anywhere in the row. read_ppm reads the whole file, then requires w*h*3 payload bytes. ppm2png parses with picture_gate.parse_ppm, which requires the P6 magic, maxval 255 and exactly w*h*3 payload bytes before any slicing. pngcmp.py reads each whole PNG and zlib-decompresses every IDAT chunk into one buffer, so its accepted size is the decompressed image: an image is rejected only when it is not 8-bit RGB non-interlaced with filter 0 on every scanline, and w*h is never bounded.",
+      "max_input": "The shared PNG decoder limits the file and filtered scanlines to 128 MiB each, with at most 8192 pixels per axis. It accepts non-interlaced 8-bit RGB with filter 0, including a zlib stream split across multiple IDAT chunks. Its file budget covers the signature and framing (checked before each chunk body is read), with zlib EOF validation and one extra read byte to detect trailing data after IEND. The PPM paths (tools/picture_gate.py:read_ppm_stream, also used by tools/ppm2png.py:main, and tools/ppmdiff.py:read_ppm) cap the header at 64 KiB (MAX_PPM_HEADER_BYTES), require P6 and maxval 255, cap each axis at 8192 pixels (MAX_PPM_AXIS), read only the declared w*h*3 pixel bytes in 64 KiB blocks, and probe one extra byte to refuse trailing data.",
       "tables_nesting": "No recursive structure; directory comparison is over the two frame directories.",
       "arithmetic": {
-        "safe": "PARTIAL",
+        "safe": "SAFE",
         "evidence": [
           "tools/ppmdiff.py:read_ppm",
           "tools/ppmdiff.py:run_diff",
-          "tools/pngcmp.py:decode"
+          "tools/pngcmp.py:decode",
+          "tools/picture_gate.py:read_ppm_stream",
+          "tools/picture_gate.py:load_picture"
         ]
       },
-      "allocation_time": "A whole-frame read plus a per-frame bytes object; run_diff holds one frame from each side at a time. pngcmp.py holds both decoded images and the full decompressed scanline buffer at once, so its peak memory is roughly the frame size times three.",
-      "failure_atomicity": "read_ppm raises CoverageError on any I/O, format, or truncation problem so coverage cannot be silently lost, and run_diff reports missing frames as failures. ppm2png refuses a malformed, non-P6, non-255-maxval, truncated or over-long file by name (picture_gate.PictureError) and exits 1 before writing any PNG. pngcmp.py does fail closed, but through SystemExit, which is the manual-developer route rather than the coverage route.",
-      "harness": "tools/test_ppmdiff_coverage.py",
-      "gap": "ppmdiff fails closed and is covered; ppm2png refuses a malformed frame through picture_gate.parse_ppm, and tools/test_pngcmp.py covers that refusal. pngcmp.py is a manual developer comparator: it has no direct test and no CI job.",
+      "allocation_time": "The PNG paths read framing and data in bounded chunks on one handle per decode. IDAT inflation is limited by both the block size and the declared remaining output before each call. The reader retains the decoded RGB and an incomplete scanline plus bounded working blocks. The two-input comparator can retain both RGB images. PNG repeat checks hash encoded bytes during the bounded decode. Acceptance writes validated RGB with a PPM header. The PPM paths stream the bounded header and read only the declared w*h*3 payload in 64 KiB chunks on one handle without whole-file reads; acceptance preserves the original PPM header and pixels.",
+      "failure_atomicity": "read_ppm raises CoverageError on I/O, format or truncation errors. run_diff reports missing frames as failures. ppm2png exits 1 before writing any PNG for an invalid source PPM. The PNG comparator refuses incomplete or over-budget files before returning decoded pixels. load_picture maps the refusal to PictureError for the picture gate and PPSSPP reference routes.",
+      "harness": "tools/test_ppmdiff_coverage.py, tools/test_pngcmp.py, tools/test_picture_gate.py, tools/test_ppsspp_ref.py",
+      "gap": "The PNG and PPM byte and geometry budgets have deterministic tests. No dedicated seeded mutation or sanitizer campaign covers this boundary.",
       "malformed_input_coverage": [
         "missing, empty, non-P6, bad-dimension, non-255-maxval, and truncated frames through ppmdiff's coverage cases",
-        "truncated, over-long, non-P6 and non-255-maxval frames refused by ppm2png in tools/test_pngcmp.py"
+        "truncated, over-long, non-P6 and non-255-maxval frames refused by ppm2png in tools/test_pngcmp.py",
+        "PNG encoded and decoded bounds, incomplete zlib stream (including missing Adler-32 EOF), per-chunk file-budget refusal before reading the chunk body, post-IEND trailing data, mismatched scanline lengths, and unsupported PNG depth, mode and filter",
+        "valid split IDAT stream accepted at reduced exact limits, single-open PNG and PPM acceptance with exact output digests, and retention of the verified frame for route comparison and acceptance",
+        "the shipped PNG limits: 8192x4320 RGB decoded, 8193 pixels on either axis and one row past the 128 MiB filtered budget refused before any zlib object exists, a 16 MiB expansion stream refused with observed bounded max_length calls, and zlib data after the end of the stream",
+        "the PPM limits in tools/picture_gate.py and tools/ppmdiff.py: 8192x1 and 1x8192 accepted, 8193x1 and 1x8193 refused before reading pixels, 8192x8192 declared on a short file refused with bounded chunk reads, oversized headers above 64 KiB refused, and trailing bytes stopped after one probe byte"
       ],
       "resource_gaps": [
-        "None of the three tools caps file size or frame dimensions; pngcmp.py bounds neither the PNG byte length nor w*h.",
-        "pngcmp.py has no direct test and is not invoked by any CI job; it is a manual comparator over the PNGs ppm2png.py writes.",
         "No seeded mutation or sanitizer campaign."
       ],
       "campaigns": {
         "deterministic_regression": {
           "status": "IN_CI",
           "tests": [
-            "tools/test_ppmdiff_coverage.py"
+            "tools/test_ppmdiff_coverage.py",
+            "tools/test_pngcmp.py",
+            "tools/test_picture_gate.py",
+            "tools/test_ppsspp_ref.py"
           ],
           "runner": "Python unit-test shards in .github/workflows/ci.yml"
         },
@@ -2229,7 +2241,65 @@
         "coverage_guided_fuzzer": "NOT_CONFIGURED",
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
-      "status": "GAP"
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "App icon .ico and embedded PNG/BMP reader",
+      "id": "python-app-icon-reader",
+      "entry": "tools/make_app_icon.py:read_ico_file tools/make_app_icon.py:read_ico tools/make_app_icon.py:_decode_png tools/make_app_icon.py:_decode_bmp tools/make_app_icon.py:png_image",
+      "source_paths": [
+        "tools/make_app_icon.py"
+      ],
+      "test_paths": [
+        "tools/test_app_icon.py"
+      ],
+      "max_input": "tools/make_app_icon.py:read_ico_file reads at most MAX_ICO_BYTES + 1 bytes (4 MiB cap) from one open handle; read_ico and png_image enforce the same 4 MiB cap on byte buffers. Embedded PNGs are capped at MAX_PNG_BYTES (4 MiB), require non-interlaced 8-bit RGBA with filter 0 and square dimensions up to MAX_PNG_AXIS (1024 px), and validate every chunk span, IEND termination, and zlib EOF.",
+      "tables_nesting": "No recursive structure; flat ICO directory table followed by bounded BMP or PNG entries.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/make_app_icon.py:read_ico_file",
+          "tools/make_app_icon.py:read_ico",
+          "tools/make_app_icon.py:_decode_png",
+          "tools/make_app_icon.py:_decode_bmp"
+        ]
+      },
+      "allocation_time": "File input is capped at 4 MiB before parsing. IHDR dimensions are validated before any zlib inflater exists, and IDAT streams inflate incrementally through zlib.decompressobj with max_length bounded by min(_PNG_BLOCK_BYTES, decoded_remaining + 1) so small inputs cannot expand past the declared RGBA scanlines.",
+      "failure_atomicity": "All bounds and format violations raise IconFormatError (a ValueError subclass). --check catches IconFormatError and OSError, prints a named stderr error, and exits 1 without rewriting the icon.",
+      "harness": "tools/test_app_icon.py",
+      "gap": "Encoded size, geometry, and bounded-inflate ceilings have deterministic regression tests. No dedicated seeded mutation or sanitizer campaign covers this boundary.",
+      "malformed_input_coverage": [
+        "split-IDAT and MAX_PNG_AXIS (1024x1024) PNG accepted; 1025x1025 refused before zlib.decompressobj or zlib.decompress is called",
+        "16 MiB decompression bomb for a 1x1 RGBA PNG refused with observed bounded max_length and output bytes",
+        "oversized .ico file read capped at MAX_ICO_BYTES + 1 bytes and refused visibly by --check",
+        "non-PNG, oversized PNG, empty/non-square/non-RGBA/filtered PNG, trailing bytes after IEND, truncated zlib stream missing Adler-32, trailing zlib data, truncated chunk, missing IEND, duplicate IHDR, and truncated or out-of-range ICO directory entries"
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign for this Python icon reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_app_icon.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     },
     {
       "boundary": "Supported tooling JSON readers: title runtime config, staging manifests, sweep reports, and the publication profile",
@@ -2301,6 +2371,660 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "TrueType font input reader for the deterministic PGF converter",
+      "id": "python-ttf2pgf-font-reader",
+      "entry": "tools/ttf2pgf.py:_read_font_bytes; tools/ttf2pgf.py:_Ttf.__init__; tools/ttf2pgf.py:_main",
+      "source_paths": [
+        "tools/ttf2pgf.py"
+      ],
+      "test_paths": [
+        "tools/test_ttf2pgf.py"
+      ],
+      "max_input": "tools/ttf2pgf.py:MAX_TTF_FILE_BYTES = 64 MiB (matching src/ui/nk_ui_ttf.c:NK_UI_TTF_MAX_FONT_FILE), enforced by opening each input or fallback font once and reading at most MAX_TTF_FILE_BYTES + 1 bytes before refusing with TtfConvertError('font-too-large').",
+      "tables_nesting": "sfnt directory is capped at MAX_TABLE_COUNT = 512 tables; composite glyph expansion is capped at MAX_COMPOSITE_DEPTH = 8 and MAX_COMPOSITE_COMPONENTS = 64; quadratic curve flattening is capped at MAX_CURVE_DEPTH = 24.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/ttf2pgf.py:_read_font_bytes",
+          "tools/ttf2pgf.py:_parse_directory",
+          "tools/ttf2pgf.py:_Ttf.__init__"
+        ]
+      },
+      "allocation_time": "Each font file is opened once and read up to MAX_TTF_FILE_BYTES + 1 bytes; sfnt tables and outlines are bounds-checked before rasterization.",
+      "failure_atomicity": "Oversized or malformed fonts raise TtfConvertError (CLI exit 2) before any output PGF or manifest file is written.",
+      "harness": "tools/test_ttf2pgf.py:FontInputBoundsTests",
+      "gap": "Input font reads are byte-bounded with deterministic boundary and refusal tests; auxiliary pin, licence, codepoint-list and metric-table files remain small CLI inputs, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Malformed sfnt headers, truncated tables, unsupported outline/cmap formats, composite depth/component overflows, and font-too-large refusals at exact limit and limit + 1 with single-open read-size verification."
+      ],
+      "resource_gaps": [
+        "Auxiliary pin, licence, codepoint-list and metric-table JSON/text files in tools/ttf2pgf.py do not yet share a dedicated byte cap.",
+        "No seeded mutation or sanitizer campaign for this Python converter route."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_ttf2pgf.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "nksnap v1 snapshot file reader",
+      "id": "python-nksnap-reader",
+      "entry": "tools/nksnap.py:read; tools/nksnap.py:parse",
+      "source_paths": [
+        "tools/nksnap.py"
+      ],
+      "test_paths": [
+        "tools/test_snapshot_format.py"
+      ],
+      "max_input": "tools/nksnap.py:MAX_SNAPSHOT_BYTES = 72 MiB (covering all 66 MiB of modelled PSP guest regions in tools/nksnap.py:GUEST_REGIONS plus header and block-table overhead), enforced by opening the file once and reading at most MAX_SNAPSHOT_BYTES + 1 bytes.",
+      "tables_nesting": "Flat header plus non-overlapping guest memory blocks inside GUEST_REGIONS; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/nksnap.py:read",
+          "tools/nksnap.py:parse",
+          "tools/nksnap.py:validate_blocks"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_SNAPSHOT_BYTES + 1 bytes; linear validation and block-overlap sort.",
+      "failure_atomicity": "Read-only parser; malformed or oversized files raise SnapshotError / SnapshotSizeError before returning a Snapshot.",
+      "harness": "tools/test_snapshot_format.py:FormatTests",
+      "gap": "Python file reader is byte-bounded and pinned against src/rt/nksnap.c; there is no seeded mutation or sanitizer campaign for this Python reader.",
+      "malformed_input_coverage": [
+        "Every nksnap refusal reason (bad-magic, abi-version, cpustate-size, truncated at every prefix, block-size, block-overlap, block-outside-guest, trailing-bytes) plus exact-limit acceptance, limit + 1 SnapshotSizeError refusal, and read-size verification."
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign for this Python snapshot reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_snapshot_format.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "nkstate v1 state/recording reader and replay checkpoint log scanner",
+      "id": "python-nkstate-reader",
+      "entry": "tools/nkstate.py:_read_state_bytes; tools/nkstate.py:parse; tools/nkstate.py:_info; tools/nkstate.py:_scan_checkpoint_log",
+      "source_paths": [
+        "tools/nkstate.py"
+      ],
+      "test_paths": [
+        "tools/test_nkstate.py"
+      ],
+      "max_input": "tools/nkstate.py:MAX_STATE_BYTES = 128 MiB (covering 66 MiB of PSP guest memory plus CPU, subsystem and replay segments across at most MAX_SEGMENTS = 64 segments), enforced by opening the state file once and reading at most MAX_STATE_BYTES + 1 bytes; checkpoint logs in tools/nkstate.py:_scan_checkpoint_log are streamed line by line without loading the whole file.",
+      "tables_nesting": "At most MAX_SEGMENTS = 64 segments per state file and CKPT_MAX_DIGESTS = 1024 digests per checkpoint line; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/nkstate.py:_read_state_bytes",
+          "tools/nkstate.py:parse",
+          "tools/nkstate.py:parse_checkpoint"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_STATE_BYTES + 1 bytes for nkstate containers plus SHA-256 verification; line-by-line streaming for checkpoint logs.",
+      "failure_atomicity": "Read-only inspection and diff CLI; malformed or oversized state files raise StateError and print REFUSED with exit 2; malformed checkpoint logs print NOT_RUN malformed with exit 3.",
+      "harness": "tools/test_nkstate.py:ParseTest; tools/test_nkstate.py:WriterTest; tools/test_nkstate.py:CheckpointTest",
+      "gap": "Container reader is byte-bounded and pinned against src/rt/nkstate.c; checkpoint log streaming has no per-line or total-checkpoint cap, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Every nkstate header, identity, segment, truncation and hash refusal plus exact-limit acceptance, limit + 1 file-too-large refusal, read-size verification, and malformed checkpoint line rejection."
+      ],
+      "resource_gaps": [
+        "Streamed checkpoint logs in tools/nkstate.py:_scan_checkpoint_log have no per-line length or total checkpoint count cap.",
+        "No seeded mutation or sanitizer campaign for this Python reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_nkstate.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "Runtime code-capture (.nkcap) file reader",
+      "id": "python-code-capture-reader",
+      "entry": "tools/code_capture.py:_read_capture_bytes; tools/code_capture.py:read_captures; tools/code_capture.py:parse_capture",
+      "source_paths": [
+        "tools/code_capture.py"
+      ],
+      "test_paths": [
+        "tools/test_codegen_code_capture.py"
+      ],
+      "max_input": "tools/code_capture.py:MAX_CAPTURE_BYTES = 32 + 64 MiB (NKCODE01 header plus PSP main RAM ceiling matching src/rt/prx_loader.c:SR_PRX_MAX_IMAGE_BYTES; runtime captures from src/rt/recomp.c:code_capture_note are at most 32 + 2 * SR_CODE_CAPTURE_REACH), enforced by opening each file once and reading at most MAX_CAPTURE_BYTES + 1 bytes.",
+      "tables_nesting": "Fixed 32-byte NKCODE01 header followed by word-aligned guest code bytes; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/code_capture.py:_read_capture_bytes",
+          "tools/code_capture.py:parse_capture"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_CAPTURE_BYTES + 1 bytes per capture file; linear overlap merging in group_captures.",
+      "failure_atomicity": "Malformed or oversized capture files raise CaptureError (CLI exit 2) before translating or writing any C output.",
+      "harness": "tools/test_codegen_code_capture.py:CaptureFile",
+      "gap": "Per-file reads are byte-bounded with deterministic header, alignment, boundary and read-size tests; folder enumeration has no aggregate multi-file cap, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Truncated header, bad magic, non-zero reserved word, size mismatch, unaligned/out-of-range target, empty capture, exact-limit acceptance, limit + 1 CaptureError refusal (CLI exit 2), and read-size verification."
+      ],
+      "resource_gaps": [
+        "No aggregate byte or file-count cap across a folder of *.nkcap files.",
+        "No seeded mutation or sanitizer campaign for this Python capture reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_codegen_code_capture.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "Temporal frame-capture directory PPM and stderr log checker",
+      "id": "python-frame-capture-check",
+      "entry": "tools/frame_capture_check.py:_read_ppm_bytes; tools/frame_capture_check.py:parse_ppm; tools/frame_capture_check.py:analyze_frames; tools/frame_capture_check.py:classify_log",
+      "source_paths": [
+        "tools/frame_capture_check.py"
+      ],
+      "test_paths": [
+        "tools/test_frame_capture_check.py"
+      ],
+      "max_input": "tools/frame_capture_check.py:MAX_PPM_BYTES = 128 MiB per frame file (matching tools/pngcmp.py:MAX_FILE_BYTES, covering up to 8K 8-bit RGB captures), enforced by opening each PPM once and reading at most MAX_PPM_BYTES + 1 bytes; tools/frame_capture_check.py:classify_log streams the stderr log line by line.",
+      "tables_nesting": "Flat P6 PPM header and raster payload per frame file; line-oriented regex classification over stderr log; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/frame_capture_check.py:_read_ppm_bytes",
+          "tools/frame_capture_check.py:parse_ppm"
+        ]
+      },
+      "allocation_time": "Each PPM file is read up to MAX_PPM_BYTES + 1 bytes and hashed/averaged sequentially; stderr logs are streamed line by line.",
+      "failure_atomicity": "Oversized PPM files raise FrameCaptureError in parse_ppm, which analyze_frames records as a per-frame error so run_check sets verdict=hard-error (CLI exit 1) matching malformed frames.",
+      "harness": "tools/test_frame_capture_check.py:PpmParseTest; tools/test_frame_capture_check.py:LogClassificationTest",
+      "gap": "Per-frame PPM reads are byte-bounded and stderr logs are streamed; there is no cap on total frame file count in a directory or per-line length in stderr logs, and no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Malformed PPM headers, missing --log path rejection, exact-limit PPM acceptance, limit + 1 FrameCaptureError refusal (verdict=hard-error, exit 1), and bounded read-size verification."
+      ],
+      "resource_gaps": [
+        "No aggregate cap on the number of frame_*.ppm files scanned in a directory or per-line length in classify_log.",
+        "No seeded mutation or sanitizer campaign for this Python visual-check reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_frame_capture_check.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "decomp.me bundle exporter source-ELF digest and function export",
+      "id": "python-decompme-export",
+      "entry": "tools/decompme_export.py:export_function; tools/decompme_export.py:sha256_file_hex",
+      "source_paths": [
+        "tools/decompme_export.py"
+      ],
+      "test_paths": [
+        "tools/test_decompme_export.py"
+      ],
+      "max_input": "ELF parsing delegates to tools/analyze.py:Elf under tools/elf_bounds.py:MAX_ELF_FILE_BYTES (256 MiB); source-file hashing in tools/decompme_export.py:sha256_file_hex streams the ELF in tools/decompme_export.py:HASH_CHUNK_BYTES (1 MiB) chunks without reading it whole.",
+      "tables_nesting": "Delegates ELF table validation to tools/analyze.py and tools/elf_bounds.py; CFG projection verifies schema invariants via verify_canonical_cfg_report.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/decompme_export.py:sha256_file_hex",
+          "tools/decompme_export.py:func_extent"
+        ]
+      },
+      "allocation_time": "Streaming 1 MiB chunk reads for source-ELF SHA-256; extracted function bytes and minimal ET_REL object are bounded by the selected function extent.",
+      "failure_atomicity": "Unknown function starts, invalid CFG reports, or import-table errors fail before creating or modifying the bundle output directory.",
+      "harness": "tools/test_decompme_export.py:TestFunctionCfg",
+      "gap": "Source-ELF hashing streams in bounded 1 MiB chunks and ELF envelope validation delegates to tools/analyze.py; there is no seeded mutation or sanitizer campaign specifically for the exporter wrapper.",
+      "malformed_input_coverage": [
+        "Invalid canonical CFG report refusal before output creation, chunked SHA-256 read-size verification, and stale optional-artifact cleanup on output directory reuse."
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign specifically for the tools/decompme_export.py wrapper."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_decompme_export.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python exporter route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "Enhancement-package executable reader for --draft and --publish",
+      "id": "python-enhancement-package-executable-reader",
+      "entry": "tools/enhancement_package.py:_read_executable_bytes; tools/enhancement_package.py:_executable_view; tools/enhancement_package.py:_publish_main",
+      "source_paths": [
+        "tools/enhancement_package.py"
+      ],
+      "test_paths": [
+        "tools/test_enhancement_package.py"
+      ],
+      "max_input": "tools/enhancement_package.py:MAX_EXECUTABLE_BYTES = 256 MiB (matching tools/elf_bounds.py:MAX_ELF_FILE_BYTES and src/rt/prx_loader.c:SR_PRX_MAX_FILE_BYTES), enforced by opening each executable once and reading at most MAX_EXECUTABLE_BYTES + 1 bytes.",
+      "tables_nesting": "ELF table validation delegates to tools/analyze.py:Elf and tools/elf_bounds.py; package schema and sidecar symbol maps are validated before publication.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/enhancement_package.py:_read_executable_bytes",
+          "tools/enhancement_package.py:_executable_view",
+          "tools/enhancement_package.py:_publish_main"
+        ]
+      },
+      "allocation_time": "Single bounded executable read up to MAX_EXECUTABLE_BYTES + 1 bytes; linear code-word extraction and keyed digest computation.",
+      "failure_atomicity": "Oversized or unreadable executables raise EnhancementPackageError (CLI exit 1 for both --draft and --publish) before any output package or symbol map is written.",
+      "harness": "tools/test_enhancement_package.py:TestExecutableReaderBounds",
+      "gap": "User-supplied ELF reads for --draft and --publish are byte-bounded with exact-limit, limit + 1, and read-size tests; package JSON, symbol-map JSON, and data-file matching reads remain separate small/title-data paths, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Exact-limit acceptance, limit + 1 EnhancementPackageError refusal (CLI exit 1 for both --draft and --publish without writing output), and read-size verification in TestExecutableReaderBounds alongside schema and publication validation tests."
+      ],
+      "resource_gaps": [
+        "Package JSON, sidecar symbol maps, and --data-root title data-file matching reads in tools/enhancement_package.py do not share a dedicated byte cap yet.",
+        "No seeded mutation or sanitizer campaign for this Python enhancement-package route."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_enhancement_package.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "Android sysroot stub generator AOSP symbol-map (*.map.txt) reader",
+      "id": "python-android-stubgen-reader",
+      "entry": "tools/android_stubgen.py:_read_symbol_file; tools/android_stubgen.py:parse_symbol_file; tools/android_stubgen.py:main",
+      "source_paths": [
+        "tools/android_stubgen.py"
+      ],
+      "test_paths": [
+        "tools/test_android_stubgen.py"
+      ],
+      "max_input": "tools/android_stubgen.py:MAX_SYMBOL_FILE_BYTES = 4 MiB (matching tools/nk_core/package_cache.py:MAX_BUILD_REPORT_JSON_BYTES; AOSP libc.map.txt is ~60 KiB), enforced by opening the symbol file once and reading at most MAX_SYMBOL_FILE_BYTES + 1 bytes.",
+      "tables_nesting": "Two-level grammar at most (version block with optional single-level extern \"C++\" block); duplicate version blocks and duplicate exported symbols are refused.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/android_stubgen.py:_read_symbol_file",
+          "tools/android_stubgen.py:parse_symbol_file"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_SYMBOL_FILE_BYTES + 1 bytes; linear line scan and selection over version blocks.",
+      "failure_atomicity": "Malformed, non-UTF-8, or oversized symbol files raise SymbolFileError (CLI exit 1) before writing either the stub C file or the version script.",
+      "harness": "tools/test_android_stubgen.py:FormatErrorTests; tools/test_android_stubgen.py:CommandLineTests",
+      "gap": "CLI file input is byte-bounded with deterministic syntax, boundary, and read-size tests; there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Unclosed blocks, symbols outside global scope, named local symbols, duplicate symbols/blocks, unknown API levels/arches, exact-limit acceptance, limit + 1 SymbolFileError refusal (CLI exit 1), and read-size verification."
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign for this Python symbol-map parser."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_android_stubgen.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "Deterministic PGF writer CLI glyph-set JSON reader",
+      "id": "python-pgf-writer-json-reader",
+      "entry": "tools/pgf_writer.py:_read_glyph_set_json; tools/pgf_writer.py:_glyph_from_dict; tools/pgf_writer.py:_main",
+      "source_paths": [
+        "tools/pgf_writer.py"
+      ],
+      "test_paths": [
+        "tools/test_pgf_writer.py"
+      ],
+      "max_input": "tools/pgf_writer.py:MAX_GLYPH_SET_JSON_BYTES = 512 MiB (32 * MAX_IMAGE_SIZE, sized for RLE packing up to 8 samples per output byte at 2 to 4 JSON characters per sample for a full 16 MiB PGF container), enforced by opening the JSON file once and reading at most MAX_GLYPH_SET_JSON_BYTES + 1 bytes; emitted PGF output remains capped at tools/pgf_writer.py:MAX_IMAGE_SIZE (16 MiB).",
+      "tables_nesting": "Top-level object with a flat glyphs array of glyph objects; unknown keys, missing fields, non-integer/bool metrics, duplicate code points, and out-of-range samples are refused.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/pgf_writer.py:_read_glyph_set_json",
+          "tools/pgf_writer.py:_resolve",
+          "tools/pgf_writer.py:build_pgf"
+        ]
+      },
+      "allocation_time": "Single bounded JSON read up to MAX_GLYPH_SET_JSON_BYTES + 1 bytes; standard json.loads followed by strict per-glyph validation and RLE encoding.",
+      "failure_atomicity": "Oversized, non-UTF-8, malformed, or policy-violating glyph sets raise PgfWriteError (CLI exit 2) before writing the output PGF file.",
+      "harness": "tools/test_pgf_writer.py:GlyphSetInputBoundsTests",
+      "gap": "CLI JSON input is byte-bounded with exact-limit, limit + 1, and read-size tests; json.loads has no separate nesting or duplicate-key pre-scan, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Exact-limit acceptance, limit + 1 glyph-set-too-large refusal (CLI exit 2 without writing output), read-size verification, and deterministic refusal of invalid glyph fields, metrics, dimensions, and denied font names."
+      ],
+      "resource_gaps": [
+        "No explicit JSON nesting depth or duplicate-key pre-scan before json.loads in tools/pgf_writer.py:_read_glyph_set_json.",
+        "No seeded mutation or sanitizer campaign for this Python glyph-set JSON reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_pgf_writer.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "Open-issue matrix generator JSON inputs (issue snapshot from file/stdin, routing manifest, oracle manifest)",
+      "id": "python-psp-issue-matrix-json",
+      "entry": "tools/psp_issue_matrix.py:_read_bounded_json_file; tools/psp_issue_matrix.py:_read_bounded_json_stdin; tools/psp_issue_matrix.py:_load_issue_input; tools/psp_issue_matrix.py:_read_json",
+      "source_paths": [
+        "tools/psp_issue_matrix.py"
+      ],
+      "test_paths": [
+        "tools/test_psp_issue_matrix.py"
+      ],
+      "max_input": "tools/psp_issue_matrix.py:MAX_JSON_INPUT_BYTES = 32 MiB (matching tools/provenance_attest_verify.py:MAX_JSON_BYTES; holds up to GH_ISSUE_LIST_LIMIT = 500 GitHub issue bodies), enforced by opening each file once and reading at most MAX_JSON_INPUT_BYTES + 1 bytes (and reading at most MAX_JSON_INPUT_BYTES + 1 bytes/chars from stdin).",
+      "tables_nesting": "Issue snapshots are flat arrays of issue objects; routing and oracle manifests validate allowed keys, positive integer issue numbers, and Tarjan SCC dependency cycles.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/psp_issue_matrix.py:_read_bounded_json_file",
+          "tools/psp_issue_matrix.py:_read_bounded_json_stdin",
+          "tools/psp_issue_matrix.py:_issue_number"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_JSON_INPUT_BYTES + 1 bytes per JSON input; linear validation and dependency-cycle check.",
+      "failure_atomicity": "Oversized, non-UTF-8, or malformed JSON raises SystemExit (for issue input) or RoutingManifestError (for routing/oracle manifests) before writing the output matrix JSON.",
+      "harness": "tools/test_psp_issue_matrix.py:PspIssueMatrixTests",
+      "gap": "File and stdin JSON reads are byte-bounded with exact-limit, limit + 1, and read-size tests; json.loads has no separate nesting or duplicate-key pre-scan, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Malformed routing entries, unsupported fields, duplicate issues, dependency cycles, hardware_test_id mismatches, exact-limit acceptance, limit + 1 refusal for both file and stdin inputs, and read-size verification."
+      ],
+      "resource_gaps": [
+        "No explicit JSON nesting depth or duplicate-key pre-scan before json.loads in tools/psp_issue_matrix.py:_read_bounded_json_file or tools/psp_issue_matrix.py:_read_bounded_json_stdin.",
+        "No seeded mutation or sanitizer campaign for this Python JSON route."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_psp_issue_matrix.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "Soak-run stderr log streamer and perf/process CSV auditor",
+      "id": "python-soak-audit-stderr-log",
+      "entry": "tools/soak_audit.py:_iter_log_pieces; tools/soak_audit.py:_scan_stderr_log; tools/soak_audit.py:audit",
+      "source_paths": [
+        "tools/soak_audit.py"
+      ],
+      "test_paths": [
+        "tools/test_soak_audit.py"
+      ],
+      "max_input": "No byte cap on the run stderr log; tools/soak_audit.py:_iter_log_pieces streams physical lines in bounded reads of at most tools/soak_audit.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS) and scans continuation pieces with a bounded tools/soak_audit.py:LINE_CARRY_CHARS (256-char) overlap so unanchored markers are never missed.",
+      "tables_nesting": "Flat line-by-line regex extraction and CSV row scans; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/soak_audit.py:_iter_log_pieces",
+          "tools/soak_audit.py:_find_piece_matches",
+          "tools/soak_audit.py:_scan_stderr_log",
+          "tools/soak_audit.py:_number"
+        ]
+      },
+      "allocation_time": "Single-pass bounded-line streaming over stderr; retained audio/compat/fatal summaries grow only with matched telemetry lines. CSV inputs (perf.csv, proc.csv) are read via csv.DictReader.",
+      "failure_atomicity": "Read-only auditor; missing inputs report SKIP (exit 77 if nothing judged) and never pass silently; invalid CSV numeric cells degrade to None without crashing.",
+      "harness": "tools/test_soak_audit.py:SoakAuditTests",
+      "gap": "Stderr logs stream with bounded per-line reads; total log size, matched telemetry list lengths, and CSV row counts are not capped, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Non-numeric CSV cells, missing artifacts (SKIP/exit 77), fatal markers with counts-only redaction, overlong streamed lines, and bounded readline size verification."
+      ],
+      "resource_gaps": [
+        "No cap on total stderr length, retained AUDIOSTAT match lists, or perf/proc CSV row counts in tools/soak_audit.py.",
+        "No seeded mutation or sanitizer campaign for this Python log auditor."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_soak_audit.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python text route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
+    },
+    {
+      "boundary": "VBLANK ledger stderr log streamer and perf.csv auditor",
+      "id": "python-vblank-ledger-stderr-log",
+      "entry": "tools/vblank_ledger.py:_iter_log_lines; tools/vblank_ledger.py:_scan_stderr_ledgers; tools/vblank_ledger.py:audit",
+      "source_paths": [
+        "tools/vblank_ledger.py"
+      ],
+      "test_paths": [
+        "tools/test_vblank_ledger.py"
+      ],
+      "max_input": "No byte cap on the run stderr log; tools/vblank_ledger.py:_iter_log_lines streams physical lines in bounded reads of at most tools/vblank_ledger.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS), discarding overlong noise tails in bounded pieces, visibly refusing truncated PERF_ATTRIB vblank_owed/vblank_late rows as FAIL rather than parsing truncated digits, and retaining only the last valid rows in O(1) memory.",
+      "tables_nesting": "Flat line-by-line regex matching for PERF_ATTRIB vblank_owed and vblank_late rows plus CSV rows; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/vblank_ledger.py:_iter_log_lines",
+          "tools/vblank_ledger.py:_scan_stderr_ledgers",
+          "tools/vblank_ledger.py:measure_cadence"
+        ]
+      },
+      "allocation_time": "Constant-memory single-pass streaming over stderr (keeping only the latest owed and late tuples); perf.csv is read via csv.DictReader.",
+      "failure_atomicity": "Read-only auditor; missing or non-file paths exit 2 before auditing, missing ledgers report SKIP/NOT_RUN (exit 1), and malformed CSV numeric cells yield None.",
+      "harness": "tools/test_vblank_ledger.py:VblankLedgerTest",
+      "gap": "Stderr logs stream in O(1) memory with bounded per-line reads; perf.csv row count is not capped, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Empty perf.csv, malformed CSV numeric cells, broken ledger identity, masked-window over-credit, overlong streamed stderr lines, and bounded readline size verification."
+      ],
+      "resource_gaps": [
+        "No cap on total stderr log length or perf.csv row count in tools/vblank_ledger.py.",
+        "No seeded mutation or sanitizer campaign for this Python ledger auditor."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_vblank_ledger.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python text route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {
@@ -2312,7 +3036,7 @@
   },
   "issue_acceptance_remaining": [
     "No coverage-guided fuzzer is configured.",
-    "nk_json, nk_input_profile, nk_font, the player package-builder and settings routes, Python library/cache/font/flight/tooling JSON, and GIM still lack sanitizer-backed mutation coverage; the Python library/cache/font/flight/tooling readers also lack byte/depth/count ceilings, direct Python SFO/manifest buffers lack independent byte caps, and direct PSP container APIs lack a raw-input cap.",
+    "nk_json, nk_input_profile, nk_font, the player package-builder and settings routes, Python library/cache/font/flight/tooling JSON, and GIM still lack sanitizer-backed mutation coverage; the Python library/cache/flight/tooling readers also lack byte/depth/count ceilings, the Python font manifest lacks independent depth/count ceilings, direct Python SFO/manifest buffers lack independent byte caps, and direct PSP container APIs lack a raw-input cap.",
     "tools/ppm2png.py validates nothing: a truncated or non-P6 frame dump raises an unhandled Python exception, and the tool has no malformed-input test.",
     "The Windows Media Foundation demux seam is not exercised by the Linux sanitizer route and has no current Windows sanitizer campaign.",
     "No overflow/out-of-bounds semantic mutation-kill result is recorded.",

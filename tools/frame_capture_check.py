@@ -37,6 +37,12 @@ from pathlib import Path
 
 BLACK_MEAN_THRESHOLD = 4.0  # out of 255; menus/scene borders are far above this
 EXIT_NO_CAPTURE = 3
+# Maximum P6 PPM capture size (128 MiB), matching tools/pngcmp.py:MAX_FILE_BYTES (covers up to 8K RGB frames).
+MAX_PPM_BYTES = 128 * 1024 * 1024
+
+
+class FrameCaptureError(ValueError):
+    """Named refusal when a frame capture input violates a resource bound."""
 
 # "FBSNAP f=<vcount> swapchain capture -> <path> (result=<n>)"
 RE_RESULT = re.compile(
@@ -64,9 +70,20 @@ RE_WATCHDOG = re.compile(r"WATCHDOG: no (?:new )?frame presented for (\d+) vblan
 RE_LEGACY = re.compile(r"FBSNAP f=(\d+) -> (\S+)")
 
 
+def _read_ppm_bytes(path):
+    """Open *path* once and read at most ``MAX_PPM_BYTES``, refusing larger files."""
+    limit = MAX_PPM_BYTES
+    target = Path(path)
+    with target.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise FrameCaptureError(f"{target.name}: PPM exceeds the {limit}-byte capture limit")
+    return data
+
+
 def parse_ppm(path):
     """Return (width, height, payload_bytes) for a P6 PPM, or None on malformed input."""
-    data = Path(path).read_bytes()
+    data = _read_ppm_bytes(path)
     if data[:2] != b"P6":
         return None
     # Header: "P6" <ws> W <ws> H <ws> maxval <single whitespace> payload
@@ -120,7 +137,18 @@ def analyze_frames(directory):
         num = frame_number(p.name)
         if num is None:
             continue
-        parsed = parse_ppm(p)
+        try:
+            parsed = parse_ppm(p)
+        except FrameCaptureError as exc:
+            frames.append(
+                {
+                    "file": p.name,
+                    "frame": num[1],
+                    "style": num[0],
+                    "error": str(exc),
+                }
+            )
+            continue
         if parsed is None:
             frames.append(
                 {
@@ -173,42 +201,44 @@ def classify_log(log_path):
         raise FileNotFoundError(
             f"--log was given but does not exist: {log_path!r}; refusing to "
             f"report an empty log as a clean capture run")
-    for line in path.read_text(errors="replace").splitlines():
-        m = RE_RESULT.search(line)
-        if m:
-            report["capture_results"].append(
-                {
-                    "vcount": int(m.group(1)),
-                    "path": m.group(2),
-                    "result": int(m.group(3)),
-                }
-            )
-            continue
-        m = RE_SKIPPED.search(line)
-        if m:
-            report["skipped"].append(int(m.group(1)))
-            continue
-        m = RE_LEGACY_SKIPPED.search(line)
-        if m:
-            report["legacy_sync_failures"].append(int(m.group(1)))
-            continue
-        m = RE_PRESENT_GAP.search(line)
-        if m:
-            report["present_gaps"].append(
-                {
-                    "vcount": int(m.group(1)),
-                    "last_present": int(m.group(2)),
-                    "gap": int(m.group(3)),
-                }
-            )
-            continue
-        m = RE_WATCHDOG.search(line)
-        if m:
-            report["watchdogs"].append({"vblanks": int(m.group(1))})
-            continue
-        m = RE_LEGACY.search(line)
-        if m:
-            report["legacy"].append({"vcount": int(m.group(1)), "path": m.group(2)})
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            line = raw.rstrip("\r\n")
+            m = RE_RESULT.search(line)
+            if m:
+                report["capture_results"].append(
+                    {
+                        "vcount": int(m.group(1)),
+                        "path": m.group(2),
+                        "result": int(m.group(3)),
+                    }
+                )
+                continue
+            m = RE_SKIPPED.search(line)
+            if m:
+                report["skipped"].append(int(m.group(1)))
+                continue
+            m = RE_LEGACY_SKIPPED.search(line)
+            if m:
+                report["legacy_sync_failures"].append(int(m.group(1)))
+                continue
+            m = RE_PRESENT_GAP.search(line)
+            if m:
+                report["present_gaps"].append(
+                    {
+                        "vcount": int(m.group(1)),
+                        "last_present": int(m.group(2)),
+                        "gap": int(m.group(3)),
+                    }
+                )
+                continue
+            m = RE_WATCHDOG.search(line)
+            if m:
+                report["watchdogs"].append({"vblanks": int(m.group(1))})
+                continue
+            m = RE_LEGACY.search(line)
+            if m:
+                report["legacy"].append({"vcount": int(m.group(1)), "path": m.group(2)})
     return report
 
 

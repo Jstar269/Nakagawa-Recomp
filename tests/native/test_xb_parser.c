@@ -930,7 +930,8 @@ static void test_unpack_refuses_host_aliased_names(void) {
 }
 
 /* Two members whose names differ only in letter case land on one file on Windows, so
- * the second would silently replace the first: unpack refuses them on every host. The
+ * when their contents differ the second would silently replace the first: unpack
+ * refuses them on every host (identical contents: test_unpack_keeps_identical_case_pairs). The
  * case of an ASCII letter and of a two-byte Shift-JIS full-width Latin, Greek or
  * Cyrillic letter counts (Windows converts CP932 to UTF-16 and NTFS folds those). A
  * katakana trail byte in the ASCII letter range is not a letter, two different
@@ -999,6 +1000,268 @@ static void test_unpack_refuses_case_collisions(void) {
     assert(nk_platform_get_file_size(probe) == (int64_t)(sizeof(first) - 1u));
     assert(native_test_remove_tree(dest));
     printf("[XB_TEST] unpack refuses names that differ only in letter case PASSED\n");
+}
+
+/* Reads a whole file into `out`; returns its size, or -1. */
+static long read_small_file(const char *path, uint8_t *out, size_t capacity) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return -1;
+    size_t got = fread(out, 1, capacity, file);
+    int extra = fgetc(file);
+    fclose(file);
+    return extra == EOF ? (long)got : -1;
+}
+
+/* After an unpack that kept a case pair: on a host whose names fold, the pair is one file
+   reached by either spelling; elsewhere each name is its own file. Either way each name
+   holds `content`. */
+static void assert_unpacked_member(const char *dest, const char *member,
+                                   const uint8_t *content, size_t size) {
+    char probe[600];
+    uint8_t read_back[256];
+    snprintf(probe, sizeof(probe), "%s/%s", dest, member);
+    long got = read_small_file(probe, read_back, sizeof(read_back));
+    if (got != (long)size) fprintf(stderr, "[XB_TEST] %s holds %ld bytes\n", member, got);
+    assert(got == (long)size);
+    assert(memcmp(read_back, content, size) == 0);
+}
+
+/* The guest's open of `key` through the archive VFS (keys fold ASCII case on every host)
+   reads `content`. */
+static void assert_archive_vfs_reads(const SrArchiveVfs *vfs, const char *key,
+                                     const uint8_t *content, size_t size) {
+    SrArchiveFile file;
+    uint8_t read_back[256];
+    size_t read_size = 0;
+    assert(sr_archive_vfs_lookup(vfs, key, -2, &file));
+    assert(file.size == size);
+    assert(sr_archive_vfs_read((SrArchiveVfs *)vfs, &file, 0u, read_back, sizeof(read_back),
+                               &read_size) == NK_OK);
+    assert(read_size == size && memcmp(read_back, content, size) == 0);
+}
+
+/* #3262: Hot Shots Tennis has members whose names differ only in letter case and whose
+ * contents are identical (c02_gi_Shadow.gim and c02_gi_shadow.gim). Writing either gives
+ * the same file, so unpack keeps such a pair on every host, compared on the decoded bytes
+ * (one copy may be compressed, the other stored), and the guest reads the same bytes
+ * under either spelling. A pair, or a third name of a group, whose contents differ, even
+ * at the same size, is still refused, naming both members, before anything is written. */
+static void test_unpack_keeps_identical_case_pairs(void) {
+    static const uint8_t shadow[] = "shadow texture, the same bytes under both names";
+    static const uint8_t other[] = "shadow texture, other bytes under the second name";
+    static const uint8_t six_a[] = "first!";
+    static const uint8_t six_b[] = "second";
+    char dest[512];
+    char error[256];
+    char probe[600];
+
+    const FixtureEntry pair[] = {
+        { "data/court/c02_gi_Shadow.gim", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE },
+        { "data/other.bin", six_a, sizeof(six_a) - 1u, NK_XB_COMPRESSION_NONE },
+        { "data/court/c02_gi_shadow.gim", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_LZS }
+    };
+    NkResult result = unpack_fixture(pair, 3u, dest, sizeof(dest), error, sizeof(error));
+    if (result != NK_OK) fprintf(stderr, "[XB_TEST] identical case pair refused: %s\n", error);
+    assert(result == NK_OK);
+    assert_unpacked_member(dest, "data/court/c02_gi_Shadow.gim", shadow, sizeof(shadow) - 1u);
+    assert_unpacked_member(dest, "data/court/c02_gi_shadow.gim", shadow, sizeof(shadow) - 1u);
+    assert_unpacked_member(dest, "data/other.bin", six_a, sizeof(six_a) - 1u);
+    assert(native_test_remove_tree(dest));
+    {
+        ByteBuffer archive = make_archive(pair, 3u, false);
+        SrArchiveVfs vfs;
+        sr_archive_vfs_init(&vfs);
+        assert(sr_archive_vfs_mount_memory(&vfs, archive.data, archive.size, "court.xb",
+                                           false, -1, NULL) == NK_OK);
+        assert_archive_vfs_reads(&vfs, "data/court/c02_gi_Shadow.gim", shadow,
+                                 sizeof(shadow) - 1u);
+        assert_archive_vfs_reads(&vfs, "data/court/c02_gi_shadow.gim", shadow,
+                                 sizeof(shadow) - 1u);
+        assert_archive_vfs_reads(&vfs, "DATA/COURT/C02_GI_SHADOW.GIM", shadow,
+                                 sizeof(shadow) - 1u);
+        sr_archive_vfs_destroy(&vfs);
+        free(archive.data);
+    }
+
+    /* Different contents: refused by name, nothing written. */
+    const FixtureEntry differ[] = {
+        { "data/court/c02_gi_Shadow.gim", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE },
+        { "data/court/c02_gi_shadow.gim", other, sizeof(other) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    assert(unpack_fixture(differ, 2u, dest, sizeof(dest), error, sizeof(error)) ==
+           NK_ERROR_INVALID_XB);
+    assert(strstr(error, "letter case") != NULL);
+    assert(strstr(error, "contents differ") != NULL);
+    assert(strstr(error, "'data/court/c02_gi_Shadow.gim'") != NULL);
+    assert(strstr(error, "'data/court/c02_gi_shadow.gim'") != NULL);
+    snprintf(probe, sizeof(probe), "%s/data/court/c02_gi_Shadow.gim", dest);
+    assert(!nk_platform_file_exists(probe));
+
+    /* The same size, different bytes. */
+    const FixtureEntry same_size[] = {
+        { "x/A.bin", six_a, sizeof(six_a) - 1u, NK_XB_COMPRESSION_NONE },
+        { "x/a.bin", six_b, sizeof(six_b) - 1u, NK_XB_COMPRESSION_LZS }
+    };
+    assert(sizeof(six_a) == sizeof(six_b));
+    assert(unpack_fixture(same_size, 2u, dest, sizeof(dest), error, sizeof(error)) ==
+           NK_ERROR_INVALID_XB);
+    assert(strstr(error, "contents differ") != NULL);
+
+    /* Full-width Latin A (0x82 0x60) and a (0x82 0x81): the same content is kept, and the
+       message shows a Shift-JIS name as '?' when the contents differ. */
+    const FixtureEntry wide_same[] = {
+        { "w/\x82\x60.bin", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE },
+        { "w/\x82\x81.bin", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    assert(unpack_fixture(wide_same, 2u, dest, sizeof(dest), error, sizeof(error)) == NK_OK);
+    assert(native_test_remove_tree(dest));
+    const FixtureEntry wide_differ[] = {
+        { "w/\x82\x60.bin", six_a, sizeof(six_a) - 1u, NK_XB_COMPRESSION_NONE },
+        { "w/\x82\x81.bin", six_b, sizeof(six_b) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    assert(unpack_fixture(wide_differ, 2u, dest, sizeof(dest), error, sizeof(error)) ==
+           NK_ERROR_INVALID_XB);
+    assert(strstr(error, "letter case") != NULL);
+    assert(strstr(error, "'w/??.bin'") != NULL);
+
+    /* Three names of one group: all the same is kept; a third that differs from the
+       first is refused, naming the group's first member and itself. */
+    const FixtureEntry three_same[] = {
+        { "t/LOGO.GIM", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE },
+        { "t/logo.gim", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_LZS },
+        { "t/Logo.gim", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    assert(unpack_fixture(three_same, 3u, dest, sizeof(dest), error, sizeof(error)) == NK_OK);
+    assert_unpacked_member(dest, "t/Logo.gim", shadow, sizeof(shadow) - 1u);
+    assert(native_test_remove_tree(dest));
+    const FixtureEntry three_differ[] = {
+        { "t/LOGO.GIM", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE },
+        { "t/logo.gim", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE },
+        { "t/Logo.gim", other, sizeof(other) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    assert(unpack_fixture(three_differ, 3u, dest, sizeof(dest), error, sizeof(error)) ==
+           NK_ERROR_INVALID_XB);
+    assert(strstr(error, "'t/LOGO.GIM' and 't/Logo.gim'") != NULL);
+    snprintf(probe, sizeof(probe), "%s/t/LOGO.GIM", dest);
+    assert(!nk_platform_file_exists(probe));
+
+    /* Two CP932 spellings of one character (0xED 0x40 and 0xFA 0x5C, both U+7E8A) are one
+       file on a host whose names fold: with the same content they unpack there too, and
+       on every other host as two files. */
+    const FixtureEntry spellings[] = {
+        { "\xED\x40.bin", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE },
+        { "\xFA\x5C.bin", shadow, sizeof(shadow) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    result = unpack_fixture(spellings, 2u, dest, sizeof(dest), error, sizeof(error));
+    if (result != NK_OK) fprintf(stderr, "[XB_TEST] identical spellings refused: %s\n", error);
+    assert(result == NK_OK);
+    assert(native_test_remove_tree(dest));
+    printf("[XB_TEST] unpack keeps case pairs with identical contents PASSED\n");
+}
+
+/* A case pair whose second member cannot be decoded is not "the same content": the
+ * comparison's read error stops the unpack with the decoder's own message, before the
+ * first member of the archive is written (#3265 review). The LZS body of p/pair.bin
+ * starts with a back-reference while nothing has been produced, as in
+ * test_lzs_lookback_floor; the archive still opens, so only the comparison reads it. */
+static void test_unpack_case_pair_read_error_writes_nothing(void) {
+    static uint8_t pair_bytes[4096];
+    static const uint8_t first_bytes[] = "first member";
+    char dest[512];
+    char error[256];
+    char probe[600];
+    for (size_t i = 0; i < sizeof(pair_bytes); i++) pair_bytes[i] = (uint8_t)(i * 7u + 3u);
+    const FixtureEntry entries[] = {
+        { "aaa/first.bin", first_bytes, sizeof(first_bytes) - 1u, NK_XB_COMPRESSION_NONE },
+        { "p/Pair.bin", pair_bytes, sizeof(pair_bytes), NK_XB_COMPRESSION_NONE },
+        { "p/pair.bin", pair_bytes, sizeof(pair_bytes), NK_XB_COMPRESSION_LZS }
+    };
+    ByteBuffer bytes = make_archive(entries, 3u, false);
+    /* The third FST record's second word packs that member's payload offset in words. */
+    size_t payload = (size_t)(read_le32_test(bytes.data + 8u + 2u * 8u + 4u) & 0x0FFFFFFFu) * 4u;
+    assert(payload + 10u < bytes.size);
+    bytes.data[payload + 8u] = 1u;
+    bytes.data[payload + 9u] = 1u;
+    bytes.data[payload + 10u] = 0u;
+    const char *path = SR_SELFTEST_BUILD_ROOT "/test_xb_pair_read_error.xb";
+    snprintf(dest, sizeof(dest), "%s", SR_SELFTEST_BUILD_ROOT "/test_xb_pair_read_error.d");
+    if (nk_platform_dir_exists(dest)) assert(native_test_remove_tree(dest));
+    write_file_bytes(path, bytes.data, bytes.size);
+    free(bytes.data);
+    error[0] = '\0';
+    NkResult result = nk_xb_unpack(path, dest, NULL, NULL, error, sizeof(error));
+    remove(path);
+    if (result == NK_OK) fprintf(stderr, "[XB_TEST] undecodable case pair unpacked\n");
+    assert(result != NK_OK);
+    assert(error[0] != '\0');
+    assert(strstr(error, "contents differ") == NULL);
+    snprintf(probe, sizeof(probe), "%s/aaa/first.bin", dest);
+    assert(!nk_platform_file_exists(probe));
+    if (nk_platform_dir_exists(dest)) assert(native_test_remove_tree(dest));
+    printf("[XB_TEST] unpack stops on a case pair it cannot read, writing nothing: %s\n", error);
+}
+
+/* The refusal names both members in full at their longest (63 characters each) within
+ * a 256-byte buffer, the size staging gives it (#3265 review): for a letter-case pair on
+ * every host, and on a host whose names fold for two Shift-JIS spellings of one
+ * character, whose message is the longer one. */
+static void test_unpack_case_pair_message_names_both(void) {
+    static const uint8_t one[] = "one";
+    static const uint8_t two[] = "two";
+    char dest[512];
+    char error[256];
+    char first[64];
+    char second[64];
+    char quoted[160];
+    /* 63 characters: a 55-character folder, '/', and a 7-character file name. */
+    memset(first, 'd', 55u);
+    first[55] = '/';
+    memcpy(first + 56, "Abc.bin", 8u);
+    memcpy(second, first, sizeof(first));
+    second[56] = 'a';
+    assert(strlen(first) == 63u && strlen(second) == 63u);
+    const FixtureEntry ascii[] = {
+        { first, one, sizeof(one) - 1u, NK_XB_COMPRESSION_NONE },
+        { second, two, sizeof(two) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    assert(unpack_fixture(ascii, 2u, dest, sizeof(dest), error, sizeof(error)) ==
+           NK_ERROR_INVALID_XB);
+    snprintf(quoted, sizeof(quoted), "'%s'", first);
+    assert(strstr(error, quoted) != NULL);
+    snprintf(quoted, sizeof(quoted), "'%s'", second);
+    assert(strstr(error, quoted) != NULL);
+    assert(strstr(error, "contents differ") != NULL);
+
+    /* 0xED 0x40 and 0xFA 0x5C (both U+7E8A): a 56-character folder, '/', two bytes and
+       ".bin" make 63 bytes, shown as 63 characters. */
+    memset(first, 'k', 56u);
+    first[56] = '/';
+    memcpy(first + 57, "\xED\x40.bin", 7u);
+    memcpy(second, first, sizeof(first));
+    second[57] = '\xFA';
+    second[58] = '\x5C';
+    assert(strlen(first) == 63u && strlen(second) == 63u);
+    const FixtureEntry spellings[] = {
+        { first, one, sizeof(one) - 1u, NK_XB_COMPRESSION_NONE },
+        { second, two, sizeof(two) - 1u, NK_XB_COMPRESSION_NONE }
+    };
+    NkResult result = unpack_fixture(spellings, 2u, dest, sizeof(dest), error, sizeof(error));
+    if (nk_platform_paths_fold_case()) {
+        /* The lead bytes show as '?'; the trail bytes 0x40 and 0x5C are printable. */
+        assert(result == NK_ERROR_INVALID_XB);
+        assert(strstr(error, "one file on this host") != NULL);
+        first[57] = '?';
+        second[57] = '?';
+        snprintf(quoted, sizeof(quoted), "'%s'", first);
+        assert(strstr(error, quoted) != NULL);
+        snprintf(quoted, sizeof(quoted), "'%s'", second);
+        assert(strstr(error, quoted) != NULL);
+        assert(strstr(error, "contents differ") != NULL);
+    } else {
+        assert(result == NK_OK);
+    }
+    if (nk_platform_dir_exists(dest)) assert(native_test_remove_tree(dest));
+    printf("[XB_TEST] a case-pair refusal names both members in full PASSED\n");
 }
 
 /* Windows writes a member as its CP932 name converted to UTF-16, and some different
@@ -3142,6 +3405,9 @@ int main(void) {
     test_lazy_mount_retail_string_table_at_eof();
     test_unpack_refuses_host_aliased_names();
     test_unpack_refuses_case_collisions();
+    test_unpack_keeps_identical_case_pairs();
+    test_unpack_case_pair_read_error_writes_nothing();
+    test_unpack_case_pair_message_names_both();
     test_unpack_refuses_windows_name_aliases();
     test_unpack_sjis_trail_backslash_is_not_a_separator();
     test_deterministic_mutation_fuzz();

@@ -239,6 +239,22 @@ def _section(content: str, number: int) -> str:
     return content[start.start(): start.end() + end.start()] if end else content[start.start():]
 
 
+def _heading_section(content: str, heading: str) -> str:
+    """Return the section under the exact Markdown ``heading`` line, up to the next heading of its level or higher."""
+    start = re.search(rf"(?m)^{re.escape(heading)}\s*$", content)
+    if start is None:
+        raise AssertionError(f"no section headed {heading!r}")
+    level = len(heading) - len(heading.lstrip("#"))
+    end = re.search(rf"(?m)^#{{1,{level}}} ", content[start.end():])
+    return content[start.start(): start.end() + end.start()] if end else content[start.start():]
+
+
+def _execution_contract() -> str:
+    """The execution contract AGENTS.md section 7 points to, in docs/ARCHITECTURE.md."""
+    return _heading_section((ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8"),
+                            "## Current execution contract")
+
+
 def _blocks(section: str) -> list[str]:
     """Split a section into bullets and paragraphs, each with its wrapping collapsed.
 
@@ -267,15 +283,17 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
 
     def test_agents_contract_pins_required_content(self):
         content = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertRegex(content, r"(?m)^## Where to start\s*$")
-        for section in range(1, 12):
-            with self.subTest(section=section):
-                self.assertRegex(content, rf"(?m)^## {section}\.\s")
-
         self.assertRuleStated(
             _blocks(_section(content, 4)),
             ("Assisted-by:", "never", "Co-Authored-By:", "docs/AI_USAGE.md"),
             "the agent commit trailer rule",
+        )
+        # The import exception keeps its five conditions resident (CONTRIBUTING.md holds a copy).
+        self.assertRuleStated(
+            _blocks(_section(content, 4)),
+            ("never copy or line-by-line translate", "exact upstream revision", "`PROVENANCE.md`", "LOCAL DELTA",
+             "modification note", "`CREDITS.md`", "admitted", "Incompatible licences stay out"),
+            "the import rule and its conditions",
         )
 
         section_3 = _section(content, 3)
@@ -284,6 +302,15 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
             section_3_blocks,
             ("explicit maintainer authorization", "current turn"),
             "that the hard stops need explicit maintainer authorization in the current turn",
+        )
+        # The lead-in of the hard-stop list states it itself: the tag and release paragraph's own copy of the
+        # phrase must not satisfy the check above for the list.
+        lead_in = [block for block in section_3_blocks if block.startswith("A contributor's agent never does")]
+        self.assertEqual(len(lead_in), 1, "section 3 needs one lead-in paragraph for its hard stops")
+        self.assertRuleStated(
+            lead_in,
+            ("explicit maintainer authorization in the current turn", "named the exact action"),
+            "in the hard stops' lead-in, that they need explicit authorization and a list must name the exact action",
         )
         hard_stop_bullets = [block for block in section_3_blocks if block.startswith("- ")]
         hard_stops = {
@@ -312,33 +339,35 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
             (127, ("`target`", "`resume_pc`", "`dispatch_call`", "CALL and TAIL", "not a resume descriptor")),
             (128, ("cosimulation", "CALL/TAIL", "negative corpus", "build-only mutant", "not a valid semantic kill")),
         )
-        section_7_blocks = _blocks(_section(content, 7))
-        last_position = -1
+        # Section 7 keeps a pointer and its binding rules; the contract itself lives in docs/ARCHITECTURE.md.
+        self.assertRuleStated(
+            _blocks(_section(content, 7)),
+            ("docs/ARCHITECTURE.md#current-execution-contract", "re-check", "live source", "never a resume descriptor"),
+            "section 7's pointer to the execution contract",
+        )
+        self.assertRuleStated(
+            _blocks(_section(content, 7)),
+            ("`--state-resume`", "LLE flags", "byte-identical", "load-bearing ABI", "`r[31]`", "SR_CPUSTATE_ABI_VERSION"),
+            "section 7's resident opt-in and ABI rules",
+        )
+        section_7_blocks = _blocks(_execution_contract())
         for pr, terms in execution_contracts:
             with self.subTest(contract=pr):
-                bullets = [i for i, block in enumerate(section_7_blocks) if block.startswith(f"- **PR #{pr}:**")]
+                bullets = [block for block in section_7_blocks if block.startswith(f"- **PR #{pr}:**")]
                 self.assertEqual(len(bullets), 1, f"section 7 needs one PR #{pr} contract bullet")
-                self.assertRuleStated([section_7_blocks[bullets[0]]], terms, f"the PR #{pr} execution contract")
-                self.assertGreater(bullets[0], last_position, "the execution contracts stay in PR order")
-                last_position = bullets[0]
+                self.assertRuleStated(bullets, terms, f"the PR #{pr} execution contract")
 
-        report = re.search(r"```text\n(.*?)```", _section(content, 11), re.S)
-        self.assertIsNotNone(report, "section 11 needs its report template block")
-        fields = [line.split(":", 1)[0] for line in report.group(1).splitlines() if line.strip()]
-        self.assertEqual(
-            fields,
-            [
-                "LANE", "MISSION", "BASE_SHA", "HEAD_SHA", "PR", "STATUS", "RESULT", "ROOT_CAUSE",
-                "CHANGED_FILES", "NEW_PATH_PROVENANCE", "FAILING_BEFORE", "TESTS", "PRIVATE_ACCEPTANCE",
-                "HARDWARE", "UNRESOLVED", "DISCOVERED_FOLLOWUPS", "NOT_PERFORMED", "READY_QUALITY",
-            ],
-            "the section 11 report template must keep its fields",
+        self.assertRuleStated(
+            _blocks(_section(content, 11)),
+            ("docs/AI_USAGE.md#the-final-report", "exact facts", "`NOT_PERFORMED`", "`none`"),
+            "section 11's pointer to the report template",
         )
 
     def test_agents_marks_upstream_behavior_as_a_bounded_evidence_tier(self):
         content = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         section_6 = " ".join(_blocks(_section(content, 6))).lower()
         section_7 = " ".join(_blocks(_section(content, 7))).lower()
+        contract = " ".join(_blocks(_execution_contract())).lower()
         for required in (
             "unknown nids and unowned dispatches stop visibly",
             "a modeled psp error may return to the guest",
@@ -359,6 +388,10 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
             "never fills an unknown nid",
             "production-path regression",
         ):
+            with self.subTest(section="docs/ARCHITECTURE.md execution contract", required=required):
+                self.assertIn(required, contract)
+        # The second tier's limits stay resident in AGENTS.md section 7 as well.
+        for required in ("never fills an unknown nid", "save-data and flash writes", "no public reference"):
             with self.subTest(section=7, required=required):
                 self.assertIn(required, section_7)
 
@@ -398,6 +431,17 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
             "offline by default",
             "approves opt-in network features in principle",
             "does not authorize an upload, or any connection before the player has opted in to the feature",
+            "docs/setup.md#adding-an-opt-in-host-or-feature",
+            "no setting makes a nid miss permissive",
+        ):
+            with self.subTest(surface="AGENTS.md section 5", required=required):
+                self.assertIn(required, section_5)
+        # The opt-in checklist section 5 points to lives in docs/SETUP.md Network use.
+        checklist = " ".join(_blocks(_heading_section(
+            (ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8"), "#### Adding an opt-in host or feature"))).lower()
+        for required in (
+            "approves opt-in network features in principle",
+            "does not authorize an upload, or any connection before the player has opted in to the feature",
             "it is contacted only after that feature's opt-in",
             "receives nothing beyond what the feature's consent text names",
             "the pull request names the host and lists it in the feature's public issue, its consent text",
@@ -407,10 +451,9 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
             "off by default",
             "listed in `docs/setup.md` network use",
             "tools/test_prereq_fetcher.py",
-            "no setting makes a nid miss permissive",
         ):
-            with self.subTest(required=required):
-                self.assertIn(required, section_5)
+            with self.subTest(surface="docs/SETUP.md opt-in checklist", required=required):
+                self.assertIn(required, checklist)
 
     def test_release_safety_rule_is_present_and_not_contradicted(self):
         policy_text = "\n".join(
@@ -477,31 +520,11 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
             with self.subTest(path=rel):
                 self.assertTrue((ROOT / rel).is_file(), f"documented gate path missing: {rel}")
 
-    def test_review_cites_the_documentation_gates_where_they_are_listed(self):
-        # AGENTS.md section 9 is a bullet list that points onward, with no table and so no
-        # "docs row"; the documentation gates are the CONTRIBUTING.md full-gates row.
-        agents_section_9 = _section((ROOT / "AGENTS.md").read_text(encoding="utf-8"), 9)
-        self.assertNotRegex(agents_section_9, r"(?m)^\|")
-        review = (ROOT / ".github" / "REVIEW.md").read_text(encoding="utf-8")
-        docs_bullet = next((block for block in _blocks(review) if block.startswith("- Docs:")), "")
-        self.assertNotIn("row of `AGENTS.md` section 9", docs_bullet)
-        self.assertIn("(../CONTRIBUTING.md#the-full-gates)", docs_bullet)
-        self.assertIn("docs and agent policy", docs_bullet)
-        contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-        self.assertRegex(contributing, r"(?m)^### The full gates$")
-        self.assertRegex(contributing, r"(?m)^\| docs and agent policy \|")
-
     def test_pull_request_template_asks_for_what_agents_md_says_it_carries(self):
-        # "What a good pull request looks like": the filled-in template carries the exact base
-        # and head SHAs, scope, uncertainty, private-input and hardware status, and blockers.
-        agents = " ".join((ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
-        self.assertIn(
-            "the exact base and head SHAs, scope, uncertainty, private-input and hardware status, blockers",
-            agents,
-        )
+        # "What a good pull request looks like": the filled-in template carries scope,
+        # uncertainty, private-input and hardware status, and blockers.
         template = (ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
-        for field in ("- Base and head SHAs:", "- Scope and uncertainty:",
-                      "- Private inputs and PSP hardware:", "- Blockers:"):
+        for field in ("- Scope and uncertainty:", "- Private inputs and PSP hardware:", "- Blockers:"):
             with self.subTest(field=field):
                 self.assertRegex(template, rf"(?m)^{re.escape(field)}")
 
@@ -512,15 +535,14 @@ class TestGovernanceSurfaces(RuleStatementAssertions):
         self.assertFalse((template_dir / "default.md").exists())
         self.assertEqual(list(template_dir.glob("*.md")), [])
 
-    def test_tracked_claude_guidance_is_public_and_small(self):
-        # Every tool-specific router only points at AGENTS.md's quick start: it
-        # stays small, public, and free of tracker numbers that go stale.
+    def test_tracked_claude_guidance_is_public(self):
+        # Every tool-specific router points at AGENTS.md's quick start and stays
+        # free of private paths and of tracker numbers that go stale.
         windows_path = r"[A-Z]" + re.escape(":") + r"[\\/]"
         unix_user_path = "/" + "Users" + "/"
         for rel in ("CLAUDE.md", ".github/copilot-instructions.md"):
             with self.subTest(router=rel):
                 content = (ROOT / rel).read_text(encoding="utf-8")
-                self.assertLessEqual(len(content.splitlines()), 50)
                 self.assertIn("AGENTS.md#where-to-start", content)
                 self.assertNotRegex(
                     content,

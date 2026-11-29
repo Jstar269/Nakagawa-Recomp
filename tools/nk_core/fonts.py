@@ -33,6 +33,7 @@ CACHE_SUBDIR = "v2"
 MANIFEST_NAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 2
 MANIFEST_SOURCE_USER = "user"
+MANIFEST_MAX_BYTES = 1024 * 1024  # Inclusive, as in src/core/nk_font.c.
 READER_VERSION = 1
 PROJECT_SUBDIR = "font"
 PGF_MAX_BYTES = 16 * 1024 * 1024
@@ -392,11 +393,6 @@ def _u32(data: bytes, offset: int) -> int:
 def _i32(data: bytes, offset: int) -> int:
     returned: int = struct.unpack_from("<i", data, offset)[0]
     return returned
-
-
-def _sign7(value: int) -> int:
-    value &= 0x7F
-    return value - 128 if value & 0x40 else value
 
 
 def _packed_size(count: int, bits: int) -> int:
@@ -893,7 +889,11 @@ def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, A
     if not path.is_file():
         return "MISSING", "No imported PSP font.", {}
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        with path.open("rb") as stream:
+            data = stream.read(MANIFEST_MAX_BYTES + 1)
+        if len(data) > MANIFEST_MAX_BYTES:
+            return "INVALID", "PSP font manifest is larger than 1 MiB; run fonts import <folder>.", {}
+        manifest = json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except (OSError, ValueError):
         return "INVALID", "PSP font manifest is malformed; run fonts import <folder>.", {}
     if not isinstance(manifest, dict):

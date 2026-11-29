@@ -61,7 +61,7 @@ static uint32_t h_GetSystemParamString(CpuState *s) {
 
 /* sceImpose: the impose language and confirm-button mode. The game sets this once during boot and
  * the impose surface (plus any dialog that follows the system convention) must agree with it, so
- * this is retained state rather than the h_ok fake success it used to be.
+ * this is retained state, not an h_ok fake success.
  *
  * Contract (public reference model: PPSSPP Core/HLE/sceImpose.cpp; the NIDs below are the same
  * ones already carried by src/rt/nid_names.h):

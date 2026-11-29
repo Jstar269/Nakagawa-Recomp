@@ -53,11 +53,14 @@ import csv
 import re
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 #: The PSP display source, 60000/1001 Hz, as the runtime's rational deadline.
 SOURCE_HZ = 60000.0 / 1001.0
+#: Maximum characters retained per streamed stderr line (matching tools/perf_attribution.py:MAX_LINE_CHARS).
+MAX_LINE_CHARS = 4096
 
 LATE_ROW = re.compile(
     r"^PERF_ATTRIB vblank_late total=(\d+) lost_ms=(\d+) masked_periods=(\d+) "
@@ -210,19 +213,69 @@ def check_rate(report: Report, cadence: Cadence | None, max_ratio: float, min_ra
     report.add("rate", ok, detail)
 
 
-def check_identity(report: Report, text: str | None) -> None:
-    if text is None:
-        report.add("identity", None, "no stderr log given (--stderr)")
+def _iter_log_lines(path: Path) -> Iterator[tuple[str, bool]]:
+    """Stream physical lines from *path*, reading at most ``MAX_LINE_CHARS + 1`` chars per call.
+
+    Yields ``(head, truncated)`` where ``truncated`` is True when a physical line exceeded
+    ``MAX_LINE_CHARS`` characters before its newline or EOF.
+    """
+    limit = MAX_LINE_CHARS + 1
+    with path.open("r", encoding="utf-8", errors="ignore") as handle:
+        while True:
+            chunk = handle.readline(limit)
+            if not chunk:
+                return
+            if len(chunk) == limit and not chunk.endswith("\n"):
+                head = chunk
+                while chunk and not chunk.endswith("\n"):
+                    chunk = handle.readline(limit)
+                yield head.rstrip("\r\n"), True
+            else:
+                yield chunk.rstrip("\r\n"), False
+
+
+def _scan_stderr_ledgers(
+    path: Path,
+) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None, str | None, str | None]:
+    """Stream *path* once and retain the final vblank_owed/vblank_late rows or truncation errors."""
+    last_owed: tuple[str, ...] | None = None
+    last_late: tuple[str, ...] | None = None
+    owed_error: str | None = None
+    late_error: str | None = None
+    for line, truncated in _iter_log_lines(path):
+        if truncated:
+            if line.startswith("PERF_ATTRIB vblank_owed "):
+                owed_error = f"refused truncated PERF_ATTRIB vblank_owed row (> {MAX_LINE_CHARS} chars)"
+                last_owed = None
+            elif line.startswith("PERF_ATTRIB vblank_late "):
+                late_error = f"refused truncated PERF_ATTRIB vblank_late row (> {MAX_LINE_CHARS} chars)"
+                last_late = None
+            continue
+        owed_match = OWED_ROW.match(line)
+        if owed_match:
+            last_owed = owed_match.groups()
+            continue
+        late_match = LATE_ROW.match(line)
+        if late_match:
+            last_late = late_match.groups()
+    return last_owed, last_late, owed_error, late_error
+
+
+def _report_identity(
+    report: Report,
+    last_owed: tuple[str, ...] | None,
+    owed_error: str | None = None,
+) -> None:
+    if owed_error is not None:
+        report.add("identity", False, owed_error)
         return
-    owed = OWED_ROW.findall(text)
-    if not owed:
+    if last_owed is None:
         report.add(
             "identity", None, "no PERF_ATTRIB vblank_owed ledger in the stderr log (run with SR_PERF=1)"
         )
         return
-    # The runtime reports the cumulative ledger periodically; the last line covers the whole run.
     owed_total, coalesced, delivered, dropped, in_flight, late_owed, late_delivered = (
-        int(count) for count in owed[-1]
+        int(count) for count in last_owed
     )
     residual = owed_total + coalesced - delivered - dropped
     ok = residual == in_flight
@@ -235,19 +288,26 @@ def check_identity(report: Report, text: str | None) -> None:
     )
 
 
-def check_masked(report: Report, text: str | None) -> None:
-    if text is None:
-        report.add("masked", None, "no stderr log given (--stderr)")
+def _report_masked(
+    report: Report,
+    last_owed: tuple[str, ...] | None,
+    last_late: tuple[str, ...] | None,
+    owed_error: str | None = None,
+    late_error: str | None = None,
+) -> None:
+    if late_error is not None:
+        report.add("masked", False, late_error)
         return
-    owed = OWED_ROW.findall(text)
-    late = LATE_ROW.findall(text)
-    if not owed or not late:
+    if owed_error is not None:
+        report.add("masked", False, owed_error)
+        return
+    if last_owed is None or last_late is None:
         report.add("masked", None, "no vblank ledger in the stderr log (run with SR_PERF=1)")
         return
     _owed, coalesced, _delivered, _dropped, in_flight, _late_owed, _late_delivered = (
-        int(count) for count in owed[-1]
+        int(count) for count in last_owed
     )
-    masked_periods = int(late[-1][2])
+    masked_periods = int(last_late[2])
     credit = coalesced - masked_periods
     ok = credit <= in_flight
     report.add(
@@ -256,6 +316,24 @@ def check_masked(report: Report, text: str | None) -> None:
         f"coalesced={coalesced} masked_periods={masked_periods} credit={credit:+d} "
         f"in_flight={in_flight}",
     )
+
+
+def check_identity(report: Report, text: str | None) -> None:
+    if text is None:
+        report.add("identity", None, "no stderr log given (--stderr)")
+        return
+    owed = OWED_ROW.findall(text)
+    # The runtime reports the cumulative ledger periodically; the last line covers the whole run.
+    _report_identity(report, owed[-1] if owed else None)
+
+
+def check_masked(report: Report, text: str | None) -> None:
+    if text is None:
+        report.add("masked", None, "no stderr log given (--stderr)")
+        return
+    owed = OWED_ROW.findall(text)
+    late = LATE_ROW.findall(text)
+    _report_masked(report, owed[-1] if owed else None, late[-1] if late else None)
 
 
 def audit(args: argparse.Namespace) -> Report:
@@ -269,9 +347,13 @@ def audit(args: argparse.Namespace) -> Report:
     else:
         check_presenting(report, cadence)
     check_rate(report, cadence, args.max_ratio, args.min_ratio)
-    text = args.stderr.read_text(encoding="utf-8", errors="ignore") if args.stderr else None
-    check_identity(report, text)
-    check_masked(report, text)
+    if args.stderr is None:
+        check_identity(report, None)
+        check_masked(report, None)
+    else:
+        last_owed, last_late, owed_error, late_error = _scan_stderr_ledgers(args.stderr)
+        _report_identity(report, last_owed, owed_error)
+        _report_masked(report, last_owed, last_late, owed_error, late_error)
     return report
 
 

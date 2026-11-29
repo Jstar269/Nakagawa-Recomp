@@ -60,6 +60,8 @@ GUEST_REGIONS = (
     (0x04000000, 0x00200000, "vram"),
     (0x08000000, 0x04000000, "ram"),
 )
+#: Maximum nksnap file size (72 MiB): all three modelled PSP guest regions (66 MiB total) plus header and block-table overhead.
+MAX_SNAPSHOT_BYTES = 72 * 1024 * 1024
 
 #: Every refusal reason, in the order the loader checks them.
 REASONS = (
@@ -90,6 +92,15 @@ class SnapshotError(ValueError):
             raise AssertionError(f"unknown snapshot refusal reason {reason!r}")
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
+        self.detail = detail
+
+
+class SnapshotSizeError(SnapshotError):
+    """A snapshot file that exceeds ``MAX_SNAPSHOT_BYTES``."""
+
+    def __init__(self, detail: str = "") -> None:
+        ValueError.__init__(self, f"file-too-large: {detail}" if detail else "file-too-large")
+        self.reason = "file-too-large"
         self.detail = detail
 
 
@@ -204,6 +215,8 @@ def pack(snapshot: Snapshot) -> bytes:
 
 def parse(data: bytes) -> Snapshot:
     """Parse and validate one snapshot, raising SnapshotError with the loader's reason."""
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotSizeError(f"{len(data)} bytes exceeds the {MAX_SNAPSHOT_BYTES}-byte snapshot limit")
     if len(data) < len(MAGIC):
         raise SnapshotError("truncated", "shorter than the magic")
     if data[: len(MAGIC)] != MAGIC:
@@ -239,7 +252,13 @@ def parse(data: bytes) -> Snapshot:
 
 
 def read(path: Path) -> Snapshot:
-    return parse(Path(path).read_bytes())
+    limit = MAX_SNAPSHOT_BYTES
+    target = Path(path)
+    with target.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise SnapshotSizeError(f"{target.name} exceeds the {limit}-byte snapshot limit")
+    return parse(data)
 
 
 def write(path: Path, snapshot: Snapshot) -> None:

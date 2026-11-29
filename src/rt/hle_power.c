@@ -52,8 +52,8 @@ void sr_hle_test_power_set_external(int external) { s_power_external = external 
 /* Retained clock request in MHz. Public behaviour reference: PSPSDK
  * src/power/psppower.h (scePowerSetClockFrequency) and PPSSPP
  * Core/HLE/scePower.cpp, where the Set calls update the frequencies the Get
- * calls report. The getters below previously returned fixed 333/166; they now
- * reflect the last accepted Set request, retained verbatim. PSPAutotests
+ * calls report. The getters below reflect the last accepted Set request,
+ * retained verbatim, rather than a fixed 333/166. PSPAutotests
  * tests/power/freq.expected (2ed7c9c5, recorded on a PSP) shows the PSP stepping
  * an accepted request (19 reads back as PLL 190, CPU 18, bus 95), which is not
  * modelled here.
@@ -218,9 +218,9 @@ void sr_hle_test_power_lock_reset(void) { s_power_lock_count = 0u; s_power_tick_
 #endif
 
 /* Registration of the scePower and sceKernelPower NIDs above (issue #307). Each function holds the
- * sr_hle_register() calls that sr_hle_init() used to make directly, in the same order. sr_hle_init()
- * still calls each one where those registrations stood, so the registration order and the final NID
- * table are unchanged. hle.c keeps the call sites; this file owns the NIDs. */
+ * sr_hle_register() calls for its group. sr_hle_init() calls each one where a direct registration
+ * would stand, so the final NID table matches a direct registration in hle.c. hle.c keeps the call
+ * sites; this file owns the NIDs. */
 
 /* Power-clock retained state (TD-24 batch 2): the Int getters, the Float getters, the
  * CpuClockFrequency alias and the two SetClockFrequency variants share one definition, reached by

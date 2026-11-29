@@ -392,26 +392,36 @@ static void test_boot_events(void) {
    back as that path in the player. */
 static void test_render_path(void) {
     static const struct {
-        bool vulkan_asked, vulkan_started, gpu_ge_asked, gpu_ge_started;
+        bool vulkan_asked, vulkan_started, gpu_ge_asked, gpu_ge_started, vulkan_cpu;
         bool vulkan, gpu_ge;
         NkRenderFallback fallback;
         const char *line;
     } cases[] = {
         /* What the player launches with: Vulkan and the GPU GE renderer, both started. */
-        {true, true, true, true, true, true, NK_RENDER_FALLBACK_NONE,
+        {true, true, true, true, false, true, true, NK_RENDER_FALLBACK_NONE,
          "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none"},
         /* Vulkan did not start: the GDI window, and so the software GE. */
-        {true, false, true, false, false, false, NK_RENDER_FALLBACK_GDI_PRESENTER,
+        {true, false, true, false, false, false, false, NK_RENDER_FALLBACK_GDI_PRESENTER,
          "BOOT_EVENT phase=render_path presenter=gdi ge=software fallback=gdi_presenter"},
-        {true, false, false, false, false, false, NK_RENDER_FALLBACK_GDI_PRESENTER,
+        {true, false, false, false, false, false, false, NK_RENDER_FALLBACK_GDI_PRESENTER,
          "BOOT_EVENT phase=render_path presenter=gdi ge=software fallback=gdi_presenter"},
         /* The GPU GE renderer did not start in the Vulkan window. */
-        {true, true, true, false, true, false, NK_RENDER_FALLBACK_SOFTWARE_GE,
+        {true, true, true, false, false, true, false, NK_RENDER_FALLBACK_SOFTWARE_GE,
          "BOOT_EVENT phase=render_path presenter=vulkan ge=software fallback=software_ge"},
+        /* A running CPU Vulkan device is reported regardless of the GE path. */
+        {true, true, true, true, true, true, true, NK_RENDER_FALLBACK_VULKAN_CPU,
+         "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu"},
+        {true, true, true, false, true, true, false, NK_RENDER_FALLBACK_VULKAN_CPU,
+         "BOOT_EVENT phase=render_path presenter=vulkan ge=software fallback=vulkan_cpu"},
+        {true, true, false, false, true, true, false, NK_RENDER_FALLBACK_VULKAN_CPU,
+         "BOOT_EVENT phase=render_path presenter=vulkan ge=software fallback=vulkan_cpu"},
+        /* Device selection alone is insufficient when Vulkan failed later in startup. */
+        {true, false, true, false, true, false, false, NK_RENDER_FALLBACK_GDI_PRESENTER,
+         "BOOT_EVENT phase=render_path presenter=gdi ge=software fallback=gdi_presenter"},
         /* Not asked for, so no fallback: SR_GPU_GE unset, or SR_VIDEO=gdi. */
-        {true, true, false, false, true, false, NK_RENDER_FALLBACK_NONE,
+        {true, true, false, false, false, true, false, NK_RENDER_FALLBACK_NONE,
          "BOOT_EVENT phase=render_path presenter=vulkan ge=software fallback=none"},
-        {false, false, true, false, false, false, NK_RENDER_FALLBACK_NONE,
+        {false, false, true, false, false, false, false, NK_RENDER_FALLBACK_NONE,
          "BOOT_EVENT phase=render_path presenter=gdi ge=software fallback=none"},
     };
     static const char *const refused[] = {
@@ -426,7 +436,8 @@ static void test_render_path(void) {
         NkRenderPath path = nk_render_path_from_init(cases[i].vulkan_asked,
                                                      cases[i].vulkan_started,
                                                      cases[i].gpu_ge_asked,
-                                                     cases[i].gpu_ge_started);
+                                                     cases[i].gpu_ge_started,
+                                                     cases[i].vulkan_cpu);
         NkRenderPath read = {false, false, NK_RENDER_FALLBACK_COUNT};
         char line[128];
         char timed[160];
@@ -650,6 +661,62 @@ static void test_render_fallback_window(void) {
         crossed |= nk_render_fallback_window_step(&w, &c, NULL);
     }
     CHECK(crossed == 0u, "one cheap software primitive a present is never reported");
+}
+
+/* The hex, ASCII and little-endian helpers shared by the key store, cover art, disc expand and
+   verify, input profile, title manifest, container and ZIP readers. */
+static void test_hex_helpers(void) {
+    CHECK(nk_hex_nibble('0') == 0 && nk_hex_nibble('9') == 9, "hex digits 0 to 9");
+    CHECK(nk_hex_nibble('a') == 10 && nk_hex_nibble('f') == 15, "lowercase hex digits");
+    CHECK(nk_hex_nibble('A') == 10 && nk_hex_nibble('F') == 15, "uppercase hex digits");
+    CHECK(nk_hex_nibble('g') == -1 && nk_hex_nibble('G') == -1, "letters past f are not hex");
+    CHECK(nk_hex_nibble('/') == -1 && nk_hex_nibble(':') == -1 &&
+          nk_hex_nibble('@') == -1 && nk_hex_nibble('`') == -1,
+          "the characters next to the hex ranges are not hex");
+    CHECK(nk_hex_nibble('\0') == -1 && nk_hex_nibble(' ') == -1, "NUL and space are not hex");
+    CHECK(nk_hex_nibble((char)0xC1) == -1, "a byte above 0x7F is not hex");
+
+    static const uint8_t bytes[] = { 0x00u, 0x0Fu, 0xA5u, 0xF0u, 0xFFu };
+    char out[16];
+    memset(out, 'z', sizeof(out));
+    nk_hex_encode(bytes, sizeof(bytes), out);
+    CHECK(strcmp(out, "000fa5f0ff") == 0, "hex encoding is lowercase, high nibble first");
+    CHECK(out[11] == 'z', "hex encoding writes 2 * count digits and a NUL, nothing past");
+    memset(out, 'z', sizeof(out));
+    nk_hex_encode(bytes, 0u, out);
+    CHECK(out[0] == '\0' && out[1] == 'z', "encoding no bytes writes only the NUL");
+}
+
+static void test_ascii_helpers(void) {
+    CHECK(nk_ascii_lower('A') == 'a' && nk_ascii_lower('Z') == 'z' && nk_ascii_lower('I') == 'i',
+          "ASCII uppercase folds to lowercase");
+    CHECK(nk_ascii_lower('a') == 'a' && nk_ascii_lower('@') == '@' && nk_ascii_lower('[') == '[',
+          "lowercase and the characters next to A-Z stay");
+    CHECK(nk_ascii_lower(0xC0) == 0xC0 && nk_ascii_lower(-1) == -1,
+          "bytes above 0x7F and EOF stay (no locale folding)");
+
+    CHECK(nk_ascii_casecmp("Hello", "hELLO") == 0, "case-insensitive equal strings");
+    CHECK(nk_ascii_casecmp("", "") == 0, "two empty strings are equal");
+    CHECK(nk_ascii_casecmp(NULL, NULL) == 0, "two NULLs are equal");
+    CHECK(nk_ascii_casecmp(NULL, "") == -1 && nk_ascii_casecmp("", NULL) == 1,
+          "a NULL sorts before any string");
+    CHECK(nk_ascii_casecmp("abc", "ABD") < 0 && nk_ascii_casecmp("ABD", "abc") > 0,
+          "the first different folded character decides");
+    CHECK(nk_ascii_casecmp("ab", "ABC") == -'c' && nk_ascii_casecmp("ABC", "ab") == 'c',
+          "a prefix sorts first, by the next character's folded value");
+    CHECK(nk_ascii_casecmp("_", "A") == '_' - 'a', "letters compare as lowercase");
+    CHECK(nk_ascii_casecmp("\xC3", "a") > 0, "bytes compare as unsigned char");
+    CHECK(nk_ascii_casecmp("\xC4", "\xE4") != 0, "bytes above 0x7F do not fold");
+}
+
+static void test_little_endian_reads(void) {
+    static const uint8_t bytes[] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0xFFu, 0x80u };
+    CHECK(nk_read_le16(bytes) == 0x2211u, "16-bit little-endian load");
+    CHECK(nk_read_le16(bytes + 1) == 0x3322u, "16-bit load from an odd address");
+    CHECK(nk_read_le16(bytes + 5) == 0x80FFu, "16-bit load keeps the top bit, no sign");
+    CHECK(nk_read_le32(bytes) == 0x44332211u, "32-bit little-endian load");
+    CHECK(nk_read_le32(bytes + 1) == 0x55443322u, "32-bit load from an odd address");
+    CHECK(nk_read_le32(bytes + 3) == 0x80FF5544u, "32-bit load keeps the top bit, no sign");
 }
 
 /* The one SHA-256 the player and the runtime share (the disc, package and font identities),
@@ -1027,6 +1094,9 @@ int main(void) {
     test_render_path();
     test_render_fallback_event();
     test_render_fallback_window();
+    test_hex_helpers();
+    test_ascii_helpers();
+    test_little_endian_reads();
     test_sha256();
     if (failures != 0) {
         fprintf(stderr, "shared helper selftest: %d failure(s)\n", failures);

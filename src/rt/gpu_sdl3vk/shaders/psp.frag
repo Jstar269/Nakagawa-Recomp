@@ -40,6 +40,9 @@ layout(location = 0) out vec4 o_color;
 #endif
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
+/* The palette of a render target read as CLUT32 (ge_gpu.c pal_get, #3216): 256 x 1, the entry for
+ * each value of the index byte. Read only when cfg.y bit 28 is set on a direct bind. */
+layout(set = 3, binding = 0) uniform sampler2D u_pal;
 /* The destination snapshot (shader blend) has a set of its own, bound once per render op, so the
  * host twin (ge_gpu.c, Enhanced 32-bit colour) binds its own snapshot without a second copy of
  * every texture's set. */
@@ -100,7 +103,8 @@ layout(push_constant) uniform PC {
     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect); a render
                        target's texture size rides in texenv.a and fogcol.a (main) */
     ivec4 dith;     /* 4x4 GE dither matrix, one row per component, 4 x s8 packed per int */
-    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16, y = render scale (>= 1),
+    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28,
+                       y = render scale (>= 1),
                        z = stencil test (32768: the constant stencil), w = stencil ops |
                        alpha write mask<<24 */
     vec4  fixa;     /* rgb = GE_BLENDFIXEDA / 255 (src FIX constant) */
@@ -343,6 +347,14 @@ void main() {
                 vec4 t11 = texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c1.y), 0);
                 t = mix(mix(t00, t10, rtt_f.x), mix(t01, t11, rtt_f.x), rtt_f.y) * 255.0;
             }
+            /* A direct bind read as CLUT32 (cfg.y bit 28, nearest only): the texel's four bytes are
+             * the index, R lowest as in guest VRAM; cfg.x bits 3-7 hold CLUTFORMAT's shift, and
+             * u_pal the entry for each value of the byte the shift leaves lowest. */
+            if (rtt_box && ((pc.cfg.y >> 28) & 1) != 0) {
+                uvec4 q = uvec4(t + vec4(0.5));
+                uint raw = q.r | (q.g << 8) | (q.b << 16) | (q.a << 24);
+                t = texelFetch(u_pal, ivec2(int((raw >> uint((pc.cfg.x >> 3) & 31)) & 255u), 0), 0) * 255.0;
+            }
             int  tf    = pc.cfg.x & 7;
             bool rgba  = (flags & 2) != 0;
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
@@ -535,6 +547,37 @@ void main() {
     } else if (fbfmt == 2) {
         col = vec4(quant_chan(col.r, 4), quant_chan(col.g, 4), quant_chan(col.b, 4),
                    quant_chan(col.a, 4));
+    }
+
+    /* GE logic operation (ge.c apply_logic_op, #3285): bl.x bit 28 on, bits 24-27 the operation,
+     * never in clear mode. ge.c runs it on the 8-bit colour after the blend and the dither, against
+     * the destination's 8-bit colour, and stores the top bits; here it runs on the snapped colour
+     * against the destination as the image holds it. Each operation is bitwise and bit replication
+     * copies bits, so the result is the same lattice value. The alpha, which holds the stencil, is
+     * the source's (the stencil code below). A stencil-fail pixel stores no colour. */
+    if (((pc.bl.x >> 28) & 1) != 0 && !stencil_fail) {
+        int lop = (pc.bl.x >> 24) & 15;
+        ivec3 s = ivec3(col.rgb + 0.5);
+        ivec3 d = ivec3(0);
+        if (lop != 0 && lop != 12 && lop != 15) d = ivec3(DST_TEXEL.rgb * 255.0 + 0.5);
+        ivec3 r;
+        if      (lop == 0)  r = ivec3(0);
+        else if (lop == 1)  r = s & d;
+        else if (lop == 2)  r = s & ~d;
+        else if (lop == 3)  r = s;
+        else if (lop == 4)  r = ~s & d;
+        else if (lop == 5)  r = d;
+        else if (lop == 6)  r = s ^ d;
+        else if (lop == 7)  r = s | d;
+        else if (lop == 8)  r = ~(s | d);
+        else if (lop == 9)  r = ~(s ^ d);
+        else if (lop == 10) r = ~d;
+        else if (lop == 11) r = s | ~d;
+        else if (lop == 12) r = ~s;
+        else if (lop == 13) r = ~s | d;
+        else if (lop == 14) r = ~(s & d);
+        else                r = ivec3(255);
+        col.rgb = vec3(r & 255);
     }
 
     /* The stored stencil is the op's value on the native lattice, under the alpha write

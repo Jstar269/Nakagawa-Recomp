@@ -347,6 +347,12 @@ typedef struct GeGpuHooks {
                      const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp);
     int  (*wing_sprite)(uint32_t fb, int x0, int x1,
                         const GeVtx *p0, const GeVtx *p1, int persp);
+    /* 1 when vram_read(addr, bytes) would submit nothing and read nothing back, so neither
+     * would vram_read of any span inside it: a caller about to read many small fields of that
+     * span (ge.c's vertex decode) may then read the bytes as they are. It submits, reads back
+     * and invalidates nothing.
+     * NULL: the caller asks vram_read for every read. */
+    int  (*vram_read_quiet)(uint32_t addr, uint32_t bytes);
 } GeGpuHooks;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
@@ -752,7 +758,6 @@ int       ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
                                      uint32_t *first, uint32_t *end);
 void      ge_zbuf_invalidate_guest_span(uint32_t addr, uint32_t bytes);
 void      ge_zbuf_note_external_write(void);
-void      ge_zbuf_invalidate_guest_range(uint32_t addr);
 GeState  *ge_state_ptr(void);
 /* Changes whenever GE state may have changed (each list command, init, replay restore), so a
  * consumer can keep values derived from GeState until it moves. */
@@ -876,6 +881,16 @@ void      ge_cpu_profile_get(GeCpuProfileStats *out);
  * use an address twice (a non-indexed list, or a non-indexed strip with its rolling pair),
  * none counts. */
 extern unsigned long g_ge_vertex_cache_hits, g_ge_vertex_cache_misses, g_ge_vertex_cache_bypasses;
+/* Vertex decodes, whole run, that read a vertex in VRAM from its host bytes after one check of
+ * its span (ge_vram_quiet_span), in place of one read preparation per field. */
+extern unsigned long g_ge_vertex_vram_spans;
+/* List words, whole run, the GE read from VRAM, and the VRAM read checks they cost: one per
+ * word read by its own load (which prepares its bytes), plus one per window of words checked
+ * at once (SR_GE_LIST_WINDOW_DISABLE turns the window off; then the two are equal). */
+extern unsigned long g_ge_list_vram_words, g_ge_list_vram_checks;
+/* Re-read SR_GE_LIST_WINDOW_DISABLE at the next list word (ge.c latches it); for selftests
+ * that compare both settings in one process. */
+void      ge_list_window_reload_env(void);
 /* Re-read SR_GE_VERTEX_CACHE_DISABLE at the next draw (ge.c latches it); for selftests that
  * compare both settings in one process. */
 void      ge_vertex_cache_reload_env(void);

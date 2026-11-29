@@ -175,7 +175,7 @@ static uint32_t h_RtcGetWin32FileTime(CpuState *s) {
     /* Component lower bounds are part of the declared contract (psprtc.h
      * pspRtcCheckValidErrors: PSP_TIME_INVALID_MONTH / _DAY document the
      * ranges), but the measured corpus pins only the year bound for this
-     * path, and month 0/13 or day 0 previously reached rtc_datetime_to_tick()
+     * path, and month 0/13 or day 0 left unchecked reaches rtc_datetime_to_tick()
      * unchallenged: `day - 1` underflows to a modular garbage tick and an
      * empty or full month sum can return a fabricated success.  Fail closed
      * with this function's measured invalid-input class (convert.expected

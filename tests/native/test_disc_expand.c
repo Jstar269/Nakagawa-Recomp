@@ -97,6 +97,25 @@ void *__wrap_malloc(size_t size) {
 }
 #endif
 
+/* With NK_TEST_WRAP_LOCK_RELEASE the link also wraps nk_platform_file_lock_release
+   (-Wl,--wrap=nk_platform_file_lock_release, beside the malloc wrap) so a test can see
+   what is on disk at the moment the import lets its lock go: s_lock_watch names a lock
+   file, and each release counts whether that file was still there. */
+#if defined(NK_TEST_WRAP_LOCK_RELEASE)
+void __real_nk_platform_file_lock_release(NkFileLock *lock);
+void __wrap_nk_platform_file_lock_release(NkFileLock *lock);
+static const char *s_lock_watch = NULL;
+static int s_lock_watch_releases = 0;
+static int s_lock_watch_present = 0;
+void __wrap_nk_platform_file_lock_release(NkFileLock *lock) {
+    if (s_lock_watch && lock && lock->held) {
+        s_lock_watch_releases++;
+        if (!nk_platform_path_missing(s_lock_watch)) s_lock_watch_present++;
+    }
+    __real_nk_platform_file_lock_release(lock);
+}
+#endif
+
 #define CHECK(cond)                                                                    \
     do {                                                                               \
         g_checks++;                                                                    \
@@ -1314,6 +1333,163 @@ static void test_import_and_reuse(void) {
     }
     free(image.data);
     printf("PASS import, reuse and per-title placement\n");
+}
+
+/* An import of src into a fresh data folder root is refused with code, and leaves nothing
+   of itself: no discs folder, and (with the release wrapped) its lock file was already gone
+   when the import let the lock go. A lock file deleted after the release could be the one
+   a second import locked meanwhile, so a third would lock a new file of the same name while
+   the second still holds the old one (#3183 review). */
+static void expect_refusal_leaves_nothing(const char *src, const char *root, const char *expect,
+                                          const char *code) {
+    char discs[NATIVE_TEST_PATH_MAX + 16];
+    char identity[NK_DISC_IDENTITY_CHARS + 1];
+    char lock_path[NATIVE_TEST_PATH_MAX + 128];
+    char sep = nk_platform_path_separator();
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    snprintf(discs, sizeof(discs), "%s%cdiscs", root, sep);
+    CHECK(nk_platform_path_missing(discs));
+    CHECK(nk_disc_file_identity(src, NULL, identity, NULL, &status));
+    snprintf(lock_path, sizeof(lock_path), "%s%cexpanded%c%s.lock", discs, sep, sep, identity);
+#if defined(NK_TEST_WRAP_LOCK_RELEASE)
+    s_lock_watch = lock_path;
+    s_lock_watch_releases = 0;
+    s_lock_watch_present = 0;
+#endif
+    CHECK(!nk_disc_import_expecting(src, root, NULL, 0, expect, NULL, &result, &status));
+#if defined(NK_TEST_WRAP_LOCK_RELEASE)
+    s_lock_watch = NULL;
+    CHECK(s_lock_watch_releases == 1);
+    CHECK(s_lock_watch_present == 0);
+#endif
+    if (strcmp(status.code, code) != 0) {
+        fprintf(stderr, "refusal: expected %s, got %s: %s\n", code, status.code, status.message);
+        CHECK(false);
+    }
+    CHECK(result.iso_path[0] == '\0');
+    CHECK(nk_platform_path_missing(lock_path));
+    CHECK(nk_platform_path_missing(discs));
+}
+
+/* nk_disc_import_expecting (--prepare --expect-disc, #3183): a compressed image of another
+   disc is refused as NK_DISC_WRONG_DISC, naming the disc it is, and leaves nothing in a
+   fresh data folder: no expansion, ref, lock or discs folder. The disc asked for, written
+   as a user may write it, imports; an image recorded earlier is refused again untouched. */
+static void test_import_expecting_a_disc(void) {
+    Buf image = { NULL, 0, 0 };
+    char src[NATIVE_TEST_PATH_MAX];
+    char root[NATIVE_TEST_PATH_MAX];
+    char discs[NATIVE_TEST_PATH_MAX + 16];
+    char kept[NATIVE_TEST_PATH_MAX + 64];
+    char sep = nk_platform_path_separator();
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    path_in(root, sizeof(root), "expect-root");
+    CHECK(nk_platform_mkdir_p(root));
+    snprintf(discs, sizeof(discs), "%s%cdiscs", root, sep);
+    path_in(src, sizeof(src), "expect.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    write_bytes(src, image.data, image.len);
+
+    expect_refusal_leaves_nothing(src, root, "UCUS98701", NK_DISC_WRONG_DISC);
+    CHECK(!nk_disc_import_expecting(src, root, NULL, 0, "UCUS98701", NULL, &result, &status));
+    CHECK(strcmp(status.code, NK_DISC_WRONG_DISC) == 0);
+    CHECK(strstr(status.message, "TEST00042") != NULL &&
+          strstr(status.message, "not UCUS98701") != NULL);
+    CHECK(result.iso_path[0] == '\0');
+    CHECK(nk_platform_path_missing(discs));
+
+    /* An image that is no PSP game is refused the same way, with or without a disc asked
+       for: nothing of the import is left (#3183 review). */
+    path_in(src, sizeof(src), "expect-not-psp.cso");
+    build_ciso(&image, "CISO", 1, 0, g_other_iso, ISO_BYTES, cso_v1_kind);
+    write_bytes(src, image.data, image.len);
+    expect_refusal_leaves_nothing(src, root, NULL, NK_DISC_NOT_PSP);
+    expect_refusal_leaves_nothing(src, root, "UCUS98701", NK_DISC_NOT_PSP);
+    /* ... and so is one whose PARAM.SFO names no retail disc ID (same length, so the
+       record's size still fits): with no program to know the disc by, what it expands to
+       is no readable disc image (DISC_IMAGE_EXPANDED_INVALID, any failure's cleanup). */
+    {
+        static uint8_t no_id[ISO_BYTES];
+        static uint8_t valid_sfo[SECTOR];
+        memcpy(no_id, g_iso, ISO_BYTES);
+        CHECK(build_sfo(no_id + 20u * SECTOR, "TEST0004X") == build_sfo(valid_sfo, "TEST00042"));
+        path_in(src, sizeof(src), "expect-no-id.cso");
+        build_ciso(&image, "CISO", 1, 0, no_id, ISO_BYTES, cso_v1_kind);
+        write_bytes(src, image.data, image.len);
+        expect_refusal_leaves_nothing(src, root, NULL, "DISC_IMAGE_EXPANDED_INVALID");
+        expect_refusal_leaves_nothing(src, root, "UCUS98701", "DISC_IMAGE_EXPANDED_INVALID");
+    }
+    path_in(src, sizeof(src), "expect.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+
+    /* The disc asked for, as "test-00042": imported as nk_disc_import would. */
+    CHECK(nk_disc_import_expecting(src, root, NULL, 0, "test-00042", NULL, &result, &status));
+    CHECK(!result.reused && strcmp(result.disc_id, "TEST00042") == 0);
+    CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    snprintf(kept, sizeof(kept), "%s", result.iso_path);
+
+    /* Recorded now: another disc is still refused, and the recorded image stays. */
+    CHECK(!nk_disc_import_expecting(src, root, NULL, 0, "UCUS98701", NULL, &result, &status));
+    CHECK(strcmp(status.code, NK_DISC_WRONG_DISC) == 0);
+    CHECK(file_equals(kept, g_iso, ISO_BYTES));
+    CHECK(nk_disc_import_expecting(src, root, NULL, 0, NULL, NULL, &result, &status) &&
+          result.reused && strcmp(result.iso_path, kept) == 0);
+    free(image.data);
+#if !defined(NK_TEST_WRAP_LOCK_RELEASE)
+    printf("SKIP lock file deleted before its release (needs -Wl,--wrap)\n");
+#endif
+    printf("PASS import expecting a disc refuses another one, leaving nothing\n");
+}
+
+static void make_sampled_record(const char *root, const char *src, const NkDiscImport *import,
+                                bool unnamed, char *legacy_iso, size_t legacy_size);
+static bool line_equals(const char *path, const char *expected);
+static BlockKind stored_kind(uint32_t block);
+
+/* A record an earlier build wrote under the sampled fingerprint, for this very file, is
+   still another disc's: an import expecting a disc is refused as NK_DISC_WRONG_DISC and
+   the record is left as it was (no upgrade to the identity), while the disc it holds is
+   found again when asked for. */
+static void test_import_expecting_a_disc_over_a_sampled_record(void) {
+    Buf image = { NULL, 0, 0 };
+    char root[NATIVE_TEST_PATH_MAX];
+    char src[NATIVE_TEST_PATH_MAX];
+    char legacy_iso[NK_MAX_PATH + 64];
+    char legacy_sidecar[NK_MAX_PATH + 80];
+    char identity_ref[NATIVE_TEST_PATH_MAX + 128];
+    char sample[NK_DISC_LEGACY_FINGERPRINT_CHARS + 1];
+    char sep = nk_platform_path_separator();
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    path_in(root, sizeof(root), "expect-sampled-root");
+    CHECK(nk_platform_mkdir_p(root));
+    path_in(src, sizeof(src), "expect-sampled.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, stored_kind);
+    write_bytes(src, image.data, image.len);
+    stamp_write_time(src);
+    CHECK(nk_disc_legacy_fingerprint(src, NK_DISC_FORMAT_CSO, sample, &status));
+    CHECK(nk_disc_import(src, root, NULL, &result, &status) && !result.reused);
+    snprintf(identity_ref, sizeof(identity_ref), "%s%cdiscs%cexpanded%c%s.ref", root, sep, sep,
+             sep, result.identity);
+    make_sampled_record(root, src, &result, false, legacy_iso, sizeof(legacy_iso));
+    snprintf(legacy_sidecar, sizeof(legacy_sidecar), "%s.source", legacy_iso);
+
+    CHECK(!nk_disc_import_expecting(src, root, NULL, 0, "UCUS98701", NULL, &result, &status));
+    CHECK(strcmp(status.code, NK_DISC_WRONG_DISC) == 0);
+    CHECK(strstr(status.message, "TEST00042") != NULL &&
+          strstr(status.message, "not UCUS98701") != NULL);
+    CHECK(result.iso_path[0] == '\0');
+    CHECK(file_equals(legacy_iso, g_iso, ISO_BYTES));
+    CHECK(line_equals(legacy_sidecar, sample));
+    CHECK(nk_platform_path_missing(identity_ref));
+
+    CHECK(nk_disc_import_expecting(src, root, NULL, 0, "TEST00042", NULL, &result, &status));
+    CHECK(result.reused && strcmp(result.iso_path, legacy_iso) == 0);
+    CHECK(!nk_platform_path_missing(identity_ref));
+    free(image.data);
+    printf("PASS import expecting a disc over a sampled record refuses another one\n");
 }
 
 /* The SHA-1 a CHD header records for its data (offset 64 in a v5 header). */
@@ -2776,6 +2952,37 @@ static void test_import_busy(void) {
     printf("PASS a second import of the same file meanwhile is refused as busy\n");
 }
 
+/* A failed import deletes its lock file while it still holds the lock (#3183 review): the
+   delete works on a file that is open and locked (FILE_SHARE_DELETE on Windows, unlink on
+   POSIX), and the name then locks again as a new file, at once where the name is gone at
+   once (POSIX, and Windows' POSIX-semantics delete), or once the holder lets go where the
+   delete stays pending until the last handle closes (Windows' older semantics). */
+static void test_lock_file_deleted_while_held(void) {
+    char path[NATIVE_TEST_PATH_MAX];
+    NkFileLock first;
+    NkFileLock second;
+    bool gone_at_once;
+    path_in(path, sizeof(path), "held-then-deleted.lock");
+    CHECK(nk_platform_file_lock_acquire(&first, path, 0u));
+    CHECK(!nk_platform_file_lock_acquire(&second, path, 0u));
+    CHECK(nk_remove_utf8(path) == 0);
+    gone_at_once = nk_platform_path_missing(path);
+    if (gone_at_once) {
+        CHECK(nk_platform_file_lock_acquire(&second, path, 0u));
+        CHECK(!nk_platform_path_missing(path));
+        nk_platform_file_lock_release(&first);
+    } else {
+        CHECK(!nk_platform_file_lock_acquire(&second, path, 0u));
+        nk_platform_file_lock_release(&first);
+        CHECK(nk_platform_path_missing(path));
+        CHECK(nk_platform_file_lock_acquire(&second, path, 0u));
+    }
+    nk_platform_file_lock_release(&second);
+    CHECK(nk_remove_utf8(path) == 0);
+    printf("PASS a lock file deleted while held locks again as a new file (%s)\n",
+           gone_at_once ? "the name went at once" : "the name went at the release");
+}
+
 /* Review S2 of PR #2855: the folder a moved expansion leaves is removed by one
    call that refuses a folder holding anything, so a file another import places
    there at that moment is never removed with it. */
@@ -2871,6 +3078,8 @@ int main(void) {
     test_chd_huff_allocation_failures();
     test_cancel_removes_partial();
     test_import_and_reuse();
+    test_import_expecting_a_disc();
+    test_import_expecting_a_disc_over_a_sampled_record();
     test_chd_damaged_metadata();
     test_chd_raw_sha1();
     test_chd_header_caps();
@@ -2891,6 +3100,7 @@ int main(void) {
     test_import_damaged_records();
     test_import_name_collision();
     test_import_busy();
+    test_lock_file_deleted_while_held();
     test_remove_empty_dir();
     test_remove_empty_dir_refuses_a_link();
     if (g_link_legs_not_run > 0) {

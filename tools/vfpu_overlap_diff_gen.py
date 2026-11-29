@@ -68,6 +68,15 @@ WIDE_DOT_WORDS: tuple[tuple[str, int], ...] = (
 )
 
 
+# The vfim.s immediates whose PSP words check_vfim_measured() pins: the 14 halves of
+# pspautotests e37443a6 tests/cpu/vfpu/vfim.expected, then the 8 of PSP-VFPU-PREFIX-001.
+VFIM_HALVES: tuple[int, ...] = (
+    0x0000, 0x8000, 0x0001, 0x0090, 0x03FF, 0x8090, 0x0400, 0x3C00, 0x7BFF, 0x7C00, 0xFC00,
+    0x7C01, 0x7E00, 0xFDFF,
+)
+VFIM_PREFIX_HALVES: tuple[int, ...] = (0x0000, 0x3C00, 0xC000, 0x7C00, 0x7C01, 0x8000, 0x0400, 0x7BFF)
+
+
 def census_gap_size(word: int) -> int:
     """Vector size 1..4 from bit 7 (low) and bit 15 (high)."""
     return int(_decode_size_independent(word))
@@ -127,6 +136,13 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
     cases.append((0xD0210000, "vrndi-s-issues", 1))
     cases.append((0xD021006E, "vrndi-s-s323", 1))
 
+    # Write each VFPU control with mtvc $a1, then read it through mfvc $a2 in the selftest.
+    for ctrl in range(128, 144):
+        cases.append(((0x12 << 26) | (7 << 21) | (5 << 16) | ctrl, f"mtvc-ctrl-{ctrl}", 1))
+        cases.append(((0x12 << 26) | (3 << 21) | (6 << 16) | ctrl, f"mfvc-ctrl-{ctrl}", 1))
+    cases.append(((0x12 << 26) | (7 << 21) | 136, "mtvc-zero-rcx0", 1))
+    cases.append(((0x12 << 26) | (3 << 21) | 136, "mfvc-zero-rcx0", 1))
+
     # PSP-VFPU-FORMS-001 (issue #326): the vfpu-forms probe words (probe_hle_issues.c).
     # check_vfpu_forms_measured() finds them by name and pins both lanes to the measured
     # words: vh2f.s C200, S000; vh2f.p C200, C000 and in place; vuc2i.s C200, S000;
@@ -142,6 +158,17 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
         cases.append((0xD3000008 | (e << 16), f"wbn-s-{e:02x}", 1))
     cases.append((0xD0220000, "rndf1-s-forms", 1))
     cases.append((0xD0230000, "rndf2-s-forms", 1))
+
+    # Words pspautotests e37443a6 recorded on a PSP for forms both lanes refused before:
+    # vdet.p S000, C100, C200 and S000, C000, C100, vdet.t/.q S000, C100, C200, vsbn.s S010,
+    # S000, S100 and the vuc2i word with .q size bits (vuc2i C010, S000).
+    # check_pspautotests_vdet(), _vsbn() and _byte_unpack_sizes() find them by name.
+    cases.append((0x67080480, "vdet-p-recorded", 2))
+    cases.append((0x67040080, "vdet-p-overlap", 2))
+    cases.append((0x67088400, "vdet-t-recorded", 3))
+    cases.append((0x67088480, "vdet-q-recorded", 4))
+    cases.append((0x61040001, "vsbn-s-recorded", 1))
+    cases.append((0xD0388081, "uc2i-q-recorded", 4))
 
     # vf2in/vf2iz/vf2iu/vf2id.s at scale 0 (PSP-VFPU-CONVERT-001, probe case vfpu-convert, PSP-3000,
     # 2026-11-08): check_vf2i_measured_cells() finds them by name and runs the measured denormal and
@@ -198,6 +225,18 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
     # destination at matrix 2.
     for name, word in WIDE_DOT_WORDS:
         cases.append((word, f"wide-{name}", census_gap_size(word)))
+
+    # vocp.s S200, S000, vocp.q C200, C000 and vcrs.t C200, C000, C010 at the probe words of
+    # PSP-VFPU-WIDEROPS-001 (PSP-3000, 2026-11-10, issue #326); vfim.s S000 with each half of
+    # pspautotests e37443a6 tests/cpu/vfpu/vfim.expected and vfim.s S200 with each half of
+    # PSP-VFPU-PREFIX-001. check_vocp_vcrs_measured() and check_vfim_measured() find them by name.
+    cases.append((0xD0440008, "wo-vocp-s", 1))
+    cases.append((0xD0448088, "wo-vocp-q", 4))
+    cases.append((0x66818008, "wo-vcrs-t", 3))
+    for half in VFIM_HALVES:
+        cases.append((0xDF800000 | half, f"vfim-s000-{half:04x}", 1))
+    for half in VFIM_PREFIX_HALVES:
+        cases.append((0xDF880000 | half, f"vfim-s200-{half:04x}", 1))
 
     # Census-gap forms (issue #326): supported VFPU3 compare/min/max and VFPU6 matrix forms
     # that the synthetic fuzz corpus (minimal registers) does not reach. Each is one

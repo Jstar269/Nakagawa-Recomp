@@ -443,7 +443,7 @@ static void test_new_frames_are_distinct_buffers(void) {
     static const uint32_t vcounts[] = { 10u, 10u, 13u, 13u, 16u, 16u, 19u };
     for (unsigned i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         sr_perf_present_done(0, 1);
-        sr_perf_present_frame(buffers[i], vcounts[i]);
+        sr_perf_present_frame(buffers[i], 0x44000u, vcounts[i]);
     }
     sr_perf_test_force_report();
     double presents = 0.0, frame_ms = 0.0, vblank_hz = 0.0, game_fps = 0.0, per_frame = 0.0;
@@ -455,15 +455,134 @@ static void test_new_frames_are_distinct_buffers(void) {
     CHECK(per_frame == 3.0, "VBLANKs per new frame %.3f (expected 3.0)", per_frame);
 
     sr_perf_present_done(0, 1);
-    sr_perf_present_frame(0x04044000u, 22u);
+    sr_perf_present_frame(0x04044000u, 0x44000u, 22u);
     sr_perf_present_done(0, 1);
-    sr_perf_present_frame(0x04000000u, 24u);
+    sr_perf_present_frame(0x04000000u, 0x44000u, 24u);
     sr_perf_test_force_report();
     sr_perf_get_hud_frames(&game_fps, &per_frame);
     CHECK(game_fps == 0.5, "game frames per second %.3f in the second interval (expected 0.5)",
           game_fps);
     CHECK(per_frame == 5.0, "VBLANKs per new frame %.3f in the second interval (expected 5.0)",
           per_frame);
+}
+
+/* A title that redraws one framebuffer address and presents it again (The Sims 2 Castaway,
+ * Medal of Honor Heroes: 29-30 presents a second of an animating picture, #3289) makes a new
+ * frame per present of rendered content. Drawing to the address between presents counts a new
+ * frame each time; the same address with nothing drawn is a re-present; a flip between two
+ * buffers still counts one per flip, and drawing into the buffer about to be flipped to (the
+ * back buffer) adds nothing to the one on show. */
+static void test_new_frames_follow_rendered_content(void) {
+    /* The previous test left 0x04000000 on show, so `a` differs from it. */
+    const uint32_t a = 0x04044000u, b = 0x04000000u, bytes = 0x44000u;
+    double game_fps = 0.0, per_frame = 0.0;
+
+    sr_perf_init();
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(a, bytes, 26u);               /* first present: a new frame */
+    for (uint32_t v = 28u; v <= 34u; v += 2u) {         /* redrawn in place, shown again: 4 frames */
+        sr_perf_note_render(a, 1u);
+        sr_perf_present_done(0, 1);
+        sr_perf_present_frame(a, bytes, v);
+    }
+    sr_perf_test_force_report();
+    sr_perf_get_hud_frames(&game_fps, &per_frame);
+    CHECK(game_fps == 2.5, "redrawn in place: %.3f game frames per second (expected 2.5: 5 in 2 s)",
+          game_fps);
+    CHECK(per_frame == 2.0, "redrawn in place: %.3f VBLANKs per new frame (expected 2.0)", per_frame);
+
+    sr_perf_present_done(0, 1);
+
+    sr_perf_present_frame(a, bytes, 36u);               /* nothing drawn: a re-present */
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(a, bytes, 38u);
+    sr_perf_test_force_report();
+    sr_perf_get_hud_frames(&game_fps, &per_frame);
+    CHECK(game_fps == 0.0, "unchanged buffer: %.3f game frames per second (expected 0)", game_fps);
+
+    /* Double buffering: the GE draws the back buffer, each present flips to it. One frame per
+     * flip. */
+    sr_perf_note_render(b, 1u);
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(b, bytes, 40u);
+    sr_perf_note_render(a, 1u);
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(a, bytes, 42u);
+    sr_perf_note_render(b, 1u);
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(b, bytes, 44u);
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(b, bytes, 45u);               /* b drawn once, shown twice: one frame */
+    sr_perf_test_force_report();
+    sr_perf_get_hud_frames(&game_fps, &per_frame);
+    CHECK(game_fps == 1.5, "double buffered: %.3f game frames per second (expected 1.5: 3 in 2 s)",
+          game_fps);
+
+    /* A draw to the other buffer does not make the shown one new. */
+    sr_perf_note_render(a, 1u);
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(b, bytes, 47u);
+    sr_perf_test_force_report();
+    sr_perf_get_hud_frames(&game_fps, &per_frame);
+    CHECK(game_fps == 0.0, "draw to the other buffer: %.3f game frames per second (expected 0)",
+          game_fps);
+}
+
+/* Present `buffer` and say whether it counted as a new frame (2 s interval: fps * 2). */
+static int present_is_new(uint32_t buffer, uint32_t bytes) {
+    static uint32_t vcount = 300u;
+    double game_fps = 0.0, per_frame = 0.0;
+    vcount += 2u;
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(buffer, bytes, vcount);
+    sr_perf_test_force_report();
+    sr_perf_get_hud_frames(&game_fps, &per_frame);
+    return (int)(game_fps * 2.0 + 0.5);
+}
+
+/* Which blocks of a buffer a note reaches (#3289): a range of several blocks, one that begins
+ * before the buffer and runs into it, a write into the middle or the last block of the buffer,
+ * a buffer that starts inside a block, and marks on one buffer that a present of another must
+ * not clear. Each case shows the same address presented again, so only the note can count it. */
+static void test_new_frames_render_ranges(void) {
+    const uint32_t bytes = 0x44000u;
+    const uint32_t a = 0x04044000u, b = 0x04100000u, c = 0x04088100u;   /* c starts mid-block */
+    CHECK(present_is_new(a, bytes) == 1, "a different buffer is a new frame");
+    CHECK(present_is_new(a, bytes) == 0, "nothing drawn: a re-present");
+
+    sr_perf_note_render(a + 0x1000u, 0x2000u);          /* a transfer into the middle of the buffer */
+    CHECK(present_is_new(a, bytes) == 1, "a write into the middle of a buffer counts");
+    CHECK(present_is_new(a, bytes) == 0, "and is taken by that present");
+
+    sr_perf_note_render(a - 0x400u, 0x800u);            /* begins in the previous buffer */
+    CHECK(present_is_new(a, bytes) == 1, "a range that begins before the buffer and runs into it counts");
+
+    sr_perf_note_render(a + bytes - 1u, 1u);            /* the last byte of the buffer */
+    CHECK(present_is_new(a, bytes) == 1, "a write to the last byte of a buffer counts");
+
+    sr_perf_note_render(a + bytes, 0x100u);             /* just past it */
+    CHECK(present_is_new(a, bytes) == 0, "a write just past the buffer does not");
+
+    sr_perf_note_render(a, 3u * SR_PERF_RENDER_BLOCK);  /* several blocks, all taken at once */
+    CHECK(present_is_new(a, bytes) == 1, "a range of several blocks counts");
+    CHECK(present_is_new(a, bytes) == 0, "and all of its blocks are taken");
+
+    CHECK(present_is_new(c, bytes) == 1, "the mid-block buffer is a new frame");
+    sr_perf_note_render(c + 0x2000u, 0x10u);
+    CHECK(present_is_new(c, bytes) == 1, "a write into a buffer that starts mid-block counts");
+    sr_perf_note_render(c + bytes - 1u, 1u);
+    CHECK(present_is_new(c, bytes) == 1, "its last byte counts");
+    CHECK(present_is_new(c, bytes) == 0, "and is taken");
+
+    /* Three buffers: a mark on one that is not presented survives a present of another. */
+    CHECK(present_is_new(b, bytes) == 1, "third buffer, by address");
+    sr_perf_note_render(a, 1u);
+    sr_perf_note_render(c, 1u);
+    CHECK(present_is_new(b, bytes) == 0, "a draw to other buffers adds nothing to the one on show");
+    CHECK(present_is_new(a, bytes) == 1, "a, by address");
+    CHECK(present_is_new(a, bytes) == 0, "a's mark was taken by its present");
+    CHECK(present_is_new(c, bytes) == 1, "c, by address");
+    CHECK(present_is_new(c, bytes) == 0, "c's mark was taken by the present that showed it");
 }
 
 /* ---- frame pacing and host work per game frame (#1296) ------------------------------------
@@ -540,7 +659,7 @@ static void flip(uint32_t buffer, uint32_t vcount, double cpu_ms) {
     s_fake_cpu_ns += cpu_ns;
     s_fake_wall_ns += cpu_ns + 1000000u;         /* a thread never runs longer than the wall time */
     sr_perf_present_done(0, 1);
-    sr_perf_present_frame(buffer, vcount);
+    sr_perf_present_frame(buffer, 0x44000u, vcount);
 }
 
 /* Ten new frames (A/B alternate) and one re-present. VBLANK intervals 2, 2, 3, 0, 1 (after an
@@ -616,7 +735,7 @@ static void test_thread_clock_guard(void) {
     s_fake_cpu_ns += 32000000u;                  /* 32 ms of thread CPU in 30 ms of wall: past the slack */
     s_fake_wall_ns += 30000000u;
     sr_perf_present_done(0, 1);
-    sr_perf_present_frame(a, 104u);
+    sr_perf_present_frame(a, 0x44000u, 104u);
     flip(b, 106u, 5.0);                          /* consistent again, but the clock stays off */
     flip(a, 108u, 7.0);
     sr_perf_test_set_report_sink(NULL);
@@ -637,7 +756,7 @@ static void test_thread_clock_guard(void) {
     s_fake_cpu_ns += 30500000u;                  /* 30.5 ms in 30 ms: inside the slack */
     s_fake_wall_ns += 30000000u;
     sr_perf_present_done(0, 1);
-    sr_perf_present_frame(b, 112u);
+    sr_perf_present_frame(b, 0x44000u, 112u);
     sr_perf_test_force_report();
     CHECK(csv_last("frame_work_frames") == 1.0, "the thread clock is on again after a restart, "
           "within the slack (frame_work_frames %.0f)", csv_last("frame_work_frames"));
@@ -750,13 +869,13 @@ static void test_thread_clock(void) {
     sr_perf_test_reinit();
     spin_ns(600000000u);                         /* the Windows TSC rate needs half a second */
     sr_perf_present_done(0, 1);
-    sr_perf_present_frame(0x04000000u, 200u);
+    sr_perf_present_frame(0x04000000u, 0x44000u, 200u);
     uint64_t t0 = sr_exec_now_ns();
     spin_ns(30000000u);
     sr_perf_present_done(0, 1);
     sr_perf_test_set_report_sink(capture_report_line);
     s_report_count = 0;
-    sr_perf_present_frame(0x04044000u, 202u);
+    sr_perf_present_frame(0x04044000u, 0x44000u, 202u);
     sr_perf_test_set_report_sink(NULL);
     double wall_ms = (double)(sr_exec_now_ns() - t0) / 1000000.0;
     CHECK(s_report_count == 0, "the thread clock was turned off: %s", s_report_count ? s_report_lines[0] : "");
@@ -1253,6 +1372,8 @@ int main(void) {
     test_nested_tier_calls_read_no_clock();
     test_guest_symbol_labels();
     test_new_frames_are_distinct_buffers();
+    test_new_frames_follow_rendered_content();
+    test_new_frames_render_ranges();
     test_frame_intervals_and_work();
     test_thread_clock_guard();
     test_files_only_counters();

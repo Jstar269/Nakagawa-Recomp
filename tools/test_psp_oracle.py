@@ -14592,14 +14592,18 @@ class GeRasterProbeTests(unittest.TestCase):
         para = " ".join(para[:para.index("\n\n")].split())
         named = set(re.findall(r"`([a-z0-9-]+\*?)`", para))
         lo = {cell for cell in cells if cell.startswith("lo-")}
+        # The logic-op cells are drawn on the GPU (psp.frag, #3285), named with the cells that equal the PSP.
         self.assertIn("lo-*", named)
-        self.assertLessEqual(lo, set(software))
-        self.assertEqual((named & cells) | lo, set(divergent) | set(software))
+        self.assertEqual(len(lo), 17)
+        self.assertFalse(lo & set(software))
+        self.assertFalse(lo & set(divergent))
+        self.assertIn("`lo-*`", para[:para.index(" are drawn by the software fallback")])
+        self.assertEqual(named & cells, set(divergent) | set(software))
         # Each class's names sit in its own sentence, so a cell moved between the lists is caught.
         sw_part, div_part = para.split(" are drawn on the GPU and differ")
         sw_part = sw_part[sw_part.index(" are drawn by the software fallback"):]
         div_part = div_part[:div_part.index(" The case pins all three classes")]
-        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", sw_part)) & cells | lo, set(software))
+        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", sw_part)) & cells, set(software))
         self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", div_part)) & cells, set(divergent))
         self.assertIn(f"{len(software)} are drawn by the software fallback", para)
         self.assertIn(f"{len(divergent)} are drawn on the GPU and differ", para)

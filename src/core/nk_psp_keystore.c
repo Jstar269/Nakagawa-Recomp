@@ -35,6 +35,7 @@
 #include "nk_psp_crypto.h"
 #include "nk_psp_keystore.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 
 void nk_secure_zero(void *p, size_t len)
 {
@@ -100,14 +101,6 @@ struct NkKeystore {
     size_t tag_count;
 };
 
-static int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static int decode_hex(const char *text, uint8_t *out, size_t out_len,
                       char *err, size_t err_len)
 {
@@ -119,8 +112,8 @@ static int decode_hex(const char *text, uint8_t *out, size_t out_len,
         return -1;
     }
     for (size_t i = 0; i < out_len; i++) {
-        int hi = hex_nibble(text[i * 2]);
-        int lo = hex_nibble(text[i * 2 + 1]);
+        int hi = nk_hex_nibble(text[i * 2]);
+        int lo = nk_hex_nibble(text[i * 2 + 1]);
         if (hi < 0 || lo < 0) {
             snprintf(err, err_len, "value must be hexadecimal");
             return -1;
@@ -180,7 +173,7 @@ static int parse_tag_name(const char *name, uint32_t *tag)
     if (strlen(p) != 8) return -1;
     uint32_t tag_value = 0;
     for (; *p; p++) {
-        int nib = hex_nibble(*p);
+        int nib = nk_hex_nibble(*p);
         if (nib < 0) return -1;
         tag_value = (tag_value << 4) | (uint32_t)nib;
     }
@@ -404,30 +397,12 @@ done:
     return status;
 }
 
-/* The built-in game tables, through the same name, length and duplicate
- * rules a key file meets.  A table that breaks them is a build defect, so it
- * fails closed as an internal error rather than loading part of the set. */
-int nk_keystore_load_builtin(NkKeystore *ks, char *err, size_t err_len)
+/* Append compiled tag recipes, through the duplicate rule a key file meets. */
+static int load_builtin_recipes(NkKeystore *ks, const NkPspBuiltinTag *recipes,
+                                size_t count, char *err, size_t err_len)
 {
-    if (err_len) err[0] = '\0';
-    if (ks == NULL) return NK_PSP_ERR_INTERNAL;
-    for (size_t i = 0; i < nk_psp_builtin_value_count; i++) {
-        const NkPspBuiltinValue *value = &nk_psp_builtin_values[i];
-        int want = flat_entry_length(value->name);
-        if (want < 0 || value->bytes == NULL || (size_t)want != value->len ||
-            ks->flat_count >= NK_KEYSTORE_MAX_ENTRIES ||
-            nk_keystore_get(ks, value->name, NULL, NULL) == 0) {
-            snprintf(err, err_len, "built-in value %s is malformed or repeated",
-                     value->name ? value->name : "(unnamed)");
-            return NK_PSP_ERR_INTERNAL;
-        }
-        FlatEntry *slot = &ks->flat[ks->flat_count++];
-        snprintf(slot->name, sizeof(slot->name), "%s", value->name);
-        memcpy(slot->bytes, value->bytes, value->len);
-        slot->len = value->len;
-    }
-    for (size_t i = 0; i < nk_psp_builtin_tag_count; i++) {
-        const NkPspBuiltinTag *recipe = &nk_psp_builtin_tags[i];
+    for (size_t i = 0; i < count; i++) {
+        const NkPspBuiltinTag *recipe = &recipes[i];
         NkPrxTagEntry existing;
         if (ks->tag_count >= NK_KEYSTORE_MAX_ENTRIES || recipe->code > 127 ||
             (recipe->key == NULL && recipe->key144 == NULL) ||
@@ -463,6 +438,41 @@ int nk_keystore_load_builtin(NkKeystore *ks, char *err, size_t err_len)
         }
     }
     return NK_PSP_OK;
+}
+
+/* The built-in game tables, through the same name, length and duplicate
+ * rules a key file meets.  A table that breaks them is a build defect, so it
+ * fails closed as an internal error rather than loading part of the set. */
+int nk_keystore_load_builtin(NkKeystore *ks, char *err, size_t err_len)
+{
+    if (err_len) err[0] = '\0';
+    if (ks == NULL) return NK_PSP_ERR_INTERNAL;
+    for (size_t i = 0; i < nk_psp_builtin_value_count; i++) {
+        const NkPspBuiltinValue *value = &nk_psp_builtin_values[i];
+        int want = flat_entry_length(value->name);
+        if (want < 0 || value->bytes == NULL || (size_t)want != value->len ||
+            ks->flat_count >= NK_KEYSTORE_MAX_ENTRIES ||
+            nk_keystore_get(ks, value->name, NULL, NULL) == 0) {
+            snprintf(err, err_len, "built-in value %s is malformed or repeated",
+                     value->name ? value->name : "(unnamed)");
+            return NK_PSP_ERR_INTERNAL;
+        }
+        FlatEntry *slot = &ks->flat[ks->flat_count++];
+        snprintf(slot->name, sizeof(slot->name), "%s", value->name);
+        memcpy(slot->bytes, value->bytes, value->len);
+        slot->len = value->len;
+    }
+    return load_builtin_recipes(ks, nk_psp_builtin_tags, nk_psp_builtin_tag_count,
+                                err, err_len);
+}
+
+/* The two library-module recipes of the disc route (nk_psp_disc_library_tags). */
+int nk_keystore_load_builtin_disc_libraries(NkKeystore *ks, char *err, size_t err_len)
+{
+    if (err_len) err[0] = '\0';
+    if (ks == NULL) return NK_PSP_ERR_INTERNAL;
+    return load_builtin_recipes(ks, nk_psp_disc_library_tags,
+                                nk_psp_disc_library_tag_count, err, err_len);
 }
 
 int nk_keystore_load_file(NkKeystore *ks, const char *path,

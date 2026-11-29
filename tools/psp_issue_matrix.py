@@ -21,6 +21,8 @@ from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 GH_ISSUE_LIST_LIMIT = 500
+#: Maximum JSON input size (32 MiB): holds up to GH_ISSUE_LIST_LIMIT (500) GitHub issue bodies (up to 64 KiB each), matching tools/provenance_attest_verify.py:MAX_JSON_BYTES.
+MAX_JSON_INPUT_BYTES = 32 * 1024 * 1024
 DEFAULT_OUT = ROOT / "docs" / "PSP_ISSUE_MATRIX.json"
 DEFAULT_ROUTING = ROOT / "assets" / "issue_routing.json"
 DEFAULT_ORACLE_MANIFEST = ROOT / "tools" / "psp_oracle" / "manifest.json"
@@ -69,12 +71,37 @@ class RoutingManifestError(ValueError):
     """Raised when checked-in routing metadata cannot be trusted."""
 
 
+def _read_bounded_json_file(path: Path, label: str) -> Any:
+    """Open *path* once and read at most ``MAX_JSON_INPUT_BYTES``, refusing larger files."""
+    limit = MAX_JSON_INPUT_BYTES
+    with path.open("rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"{label} exceeds the {limit}-byte JSON input limit")
+    return json.loads(raw.decode("utf-8-sig"))
+
+
+def _read_bounded_json_stdin() -> Any:
+    """Read at most ``MAX_JSON_INPUT_BYTES`` from stdin and decode as JSON."""
+    limit = MAX_JSON_INPUT_BYTES
+    buffer = getattr(sys.stdin, "buffer", None)
+    if buffer is not None:
+        raw = buffer.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"stdin exceeds the {limit}-byte JSON input limit")
+        return json.loads(raw.decode("utf-8-sig"))
+    text = sys.stdin.read(limit + 1)
+    if len(text) > limit or len(text.encode("utf-8")) > limit:
+        raise ValueError(f"stdin exceeds the {limit}-byte JSON input limit")
+    return json.loads(text.lstrip("\ufeff"))
+
+
 def _read_json(source: Any, label: str) -> Any:
     if isinstance(source, (str, Path)):
         path = Path(source)
         try:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            return _read_bounded_json_file(path, label)
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
             raise RoutingManifestError(f"cannot read {label}: {error}") from error
     return source
 
@@ -578,13 +605,13 @@ def build_matrix(
 def _load_issue_input(path: Path | None) -> list[dict[str, Any]]:
     if path is None:
         return _run_gh()
-    if str(path) == "-":
-        payload = json.load(sys.stdin)
-    else:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            raise SystemExit(f"cannot read issue input: {error}") from error
+    try:
+        if str(path) == "-":
+            payload = _read_bounded_json_stdin()
+        else:
+            payload = _read_bounded_json_file(path, "issue input")
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
+        raise SystemExit(f"cannot read issue input: {error}") from error
     if isinstance(payload, dict):
         payload = payload.get("issues")
     if not isinstance(payload, list):

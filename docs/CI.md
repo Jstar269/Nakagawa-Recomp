@@ -25,7 +25,7 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Pull request, full run, native C/build files | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the substantive public gates |
 | Pull request, full run, recipe-only edit of phony targets in `Makefile` | classification, hygiene/security, Python tooling on the Makefile-coupled modules over four shards, native/translation, Windows, Windows installer, CI required | the Python modules that cannot observe a Makefile recipe |
 | Pull request, full run, ordinary tools Python file | classification, hygiene/security, Python tooling, CI required | native/translation, Windows |
-| Pull request, full run, installer inputs (`assets/installer/**`, the Inno lock, the installer, install-stager and runtime-DLL-stager tools and tests, `LICENSE`) | classification, hygiene/security, Windows (all four groups; the smoke group also stages the package), Windows installer, CI required; Python tooling when a Python tool changes | native/translation unless another changed path routes it |
+| Pull request, full run, installer inputs (`assets/installer/**`, the Inno lock, the installer, install-stager and runtime-DLL-stager tools and tests, `LICENSE`) | classification, hygiene/security, Windows (all six groups; the player group also stages the package), Windows installer, CI required; Python tooling when a Python tool changes | native/translation unless another changed path routes it |
 | Pull request, full run, only `tools/test_*.py` modules that no native or Windows gate runs | classification, hygiene/security, Python tooling, CI required | native/translation, Windows (see [Tests-only changes](#tests-only-changes)) |
 | Marked Ready (`ready_for_review`) | a new run on the head the Draft's run covered: the quick checks again when the head runs light, the path-applicable jobs when it runs full | as for that tier |
 | Workflow/CI configuration | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the substantive public gates |
@@ -57,9 +57,10 @@ change, a manual run, the nightly schedule, a merge group) used to need 23 jobs,
 pull request's run waited for runners while the first ran. The same checks then ran in 14
 jobs; the Android launcher build (`android_build`), added later, makes 15, a fourth Python
 shard makes 16, a fourth Windows group makes 17, the short coverage upload job
-(`coverage_upload`), which starts only after the Python shards end, makes 18, and installer and
+(`coverage_upload`), which starts only after the Python shards end, makes 18, two more `native_tools` parts (#3166) make 20, two more Windows
+groups (#3166) make 22, and installer and
 Windows-runtime changes add one path-gated Windows installer job. The nightly schedule and a manual
-run add the informational C coverage job (`c_coverage`): 20 jobs in all, with the installer job
+run add the informational C coverage job (`c_coverage`): 24 jobs in all, with the installer job
 they also run. Nothing was dropped and no
 command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
@@ -83,9 +84,9 @@ The jobs:
 | `linux_gcc16` | 1 job, 3.3 min | unchanged (not required, a container job on a hosted runner) |
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
-| `native_tools` | 3 parts, 7.9-9.2 min | unchanged |
-| `python_tools` | 6 shards, 4.2-18.2 min | 4 shards: `test_production_smoke` alone, about 16 min, and three of about 14 min |
-| `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 4 groups of parts, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7) |
+| `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
+| `python_tools` | 6 shards, 4.2-18.2 min | 4 shards: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
+| `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
 | `ci_required` | 1 job | unchanged on a full run; does not run on a quick one |
@@ -106,19 +107,22 @@ The jobs:
   artifact. Their `python3` is now the job's CPython 3.15.2 rather than the runner image's.
   Under the same condition, the job then builds the two homebrew fixtures
   (`tests/fixtures/pspdev_phase5`, `tests/fixtures/homebrew_view`) and uploads them as `homebrew-fixtures`
-  for the Windows `smoke` part (#2143). `BUILD_PROFILE_ZERO` also holds for `run_installer`:
+  for the Windows `homebrew` part (#2143). `BUILD_PROFILE_ZERO` also holds for `run_installer`:
   an installer-only change (`assets/installer/**`, say) starts the Windows job with
-  `run_python` and `run_windows` both false, and its `smoke` and `routes` parts download
+  `run_python` and `run_windows` both false, and its `homebrew` and `routes` parts download
   this job's artifacts.
   The Python, native and Windows jobs wait for this job as before; native now also waits for
   the fixture builds: about 25 seconds for the profile-zero fixture, plus a few seconds for
   the two homebrew programs (3 seconds locally in WSL).
 - **Python.** Four shards over the full suite, and four over the Makefile-coupled subset
-  (see [Python test sharding](#python-test-sharding)). `test_production_smoke` alone takes
-  about 16 minutes and has a shard to itself, so a fifth shard would not shorten the job.
-- **Windows.** The five parts keep their steps and conditions (`contains(matrix.parts, '<part>')`)
-  and run in four matrix groups: `smoke`, `routes`, `ladder-fuzz` (ladder, fuzz)
-  and `selftests`. A group runs the shared setup and the runtime-object
+  (see [Python test sharding](#python-test-sharding)). `test_production_smoke` alone is planned
+  at about 16 minutes and has a shard to itself, so on the planned weights a fifth shard would
+  not shorten the job. Measured over 50 successful full runs (2026-11-26 to 2026-11-28), its
+  shard's median was 18.5 minutes and another shard's 19.7, so the planned weights in
+  `tools/ci_test_weights.json` no longer balance the shards.
+- **Windows.** The eight parts keep their steps and conditions (`contains(matrix.parts, '<part>')`)
+  and run in six matrix groups: `smoke-ladder-fuzz` (smoke, ladder, fuzz), `player`, `homebrew`,
+  `routes`, `cosim` and `selftests`. A group runs the shared setup and the runtime-object
   compile gate once, then its parts in the workflow's step order. Parts in one group share the
   checkout and its build tree. The ladder builds under `build/platform-ladder`, the fuzzer under
   `build/windows-runtime`. The synthetic VFPU fuzzer runs once over every case and fails unless it
@@ -133,11 +137,28 @@ The jobs:
   (79 % and 62 % hits; the 20-minute run had 85 %). Neither
   uses what the other builds: `native-core-tests` and `profile-zero-e2e` build their own inputs,
   and the player targets build the libchdr archive that `native-core-tests` used to leave behind
-  (a Make prerequisite). The compiler cache is keyed on the group, so after a change to the groups
+  (a Make prerequisite). Over the 20 newest full runs before #3166 (2026-11-25 to 2026-11-26),
+  the `smoke` group had grown to a median of 25.0 minutes, the longest job of a full run, and
+  `windows_installer` waits for every group; `selftests` took 20.1. #3166 made the player steps,
+  the homebrew import routes and the cosimulation, snapshot and verify steps the parts `player`,
+  `homebrew` and `cosim`, each a group of its own, and put `smoke` in one group with the ladder
+  and the fuzzer; no step moved in the workflow and no command changed. From those runs' step
+  medians plus the shared setup, the groups are expected to take `smoke-ladder-fuzz` 13.1
+  minutes, `player` 10.1, `homebrew` 10.5, `cosim` 9.3 and `selftests` 12.4, and `routes` to
+  stay at its measured 13.6. Over 21 completed full runs (measured 2026-11-27 to 2026-11-28)
+  their medians were `smoke-ladder-fuzz` 10.9 minutes, `player` 10.0, `homebrew` 10.2, `routes`
+  13.3, `cosim` 8.9 and `selftests` 11.3. Steps that read what another step builds share its
+  part: the staged production smoke follows the production smoke (`smoke`), and the installer
+  package and the staging smoke use `build/nakagawa_player.exe` from the player build
+  (`player`). The homebrew route tests build their own player under a scratch `BUILD_ROOT`,
+  `display-smoke-run` builds its own guests, and the cosimulation, snapshot, verify and mutant
+  targets build their own inputs. The compiler cache is keyed on the group, so after a change to the groups
   a group restores only an older entry under its name, if one is left, until a run on `main` has
-  saved a current one. When `run_installer` applies, the smoke group stages the already-built
+  saved a current one; the new `smoke-ladder-fuzz`, `player`, `homebrew` and `cosim` groups have
+  none, so their first runs compile without a restored cache. When `run_installer` applies, the
+  player group stages the already-built
   player and its runtime closure into a package artifact; an installer-only change therefore
-  runs all four Windows groups, and a failed staging or upload step fails `windows_runtime`.
+  runs all six Windows groups, and a failed staging or upload step fails `windows_runtime`.
   The separate `windows_installer`
   job downloads that artifact, downloads the locked Inno Setup (up to three attempts) and checks its
   SHA-256 before a silent `/CURRENTUSER` install under the runner temp folder, and runs
@@ -157,19 +178,22 @@ only when `run_installer` is true. The Markdown lint, the main smoke and the fix
 two always-required jobs they now belong to, so `tools/ci_required.py` no longer takes a result
 or run flag of their own. Each merged job's `timeout-minutes` covers its parts: hygiene 35
 (15 + 10 + 10), public export 30 (15 + 15), each Windows group 25 per part plus the own
-limit of a step added to a part since (smoke 40 with the homebrew import routes' 15, routes
-25, ladder-fuzz 75, selftests 25), and each Python shard 60, twice the former 30 because it
+limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 40 with the homebrew import
+routes' 15, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
-fails, for example, the Windows smoke part does not learn about its routes part in the same run
+fails, for example, the Windows smoke part does not learn about its ladder part in the same run
 (the Markdown lint is the exception above). A Python shard now takes about as long as the old
 slowest shard, and the longest Windows group about 13 minutes instead of 10-12, which is still
 shorter than a Python shard, so a run on idle runners takes about as long as before, and less
-time waiting when other runs are queued.
+time waiting when other runs are queued. The smoke group later grew to the 25.0-minute median
+above; since #3166 the longest Windows groups are expected at about 13 to 14 minutes (`routes` and
+`smoke-ladder-fuzz`), and were measured at medians of 13.3 and 10.9 over the 21 runs above, for
+two more Windows runners per run.
 `tools/test_public_ci_wiring.py` (`PublicExportJobTests`, `WindowsRuntimePartitionTests`)
-pins the merged jobs: every former step with its command and condition, its order, and every
-Windows part in exactly one group.
+pins the merged jobs: every former step with its command and condition, its order, every
+Windows step in exactly one pinned part, and every Windows part in exactly one group.
 
 #### Tests-only changes
 
@@ -312,12 +336,14 @@ settings.
 
 Hosted CI has two tiers. The **quick checks** are `Classify change`, `Hygiene and security` (with its
 Markdown step), the public export audit, `Generated files and repository lints` and their aggregate,
-`CI quick checks`: about 5 runner-minutes. The **full checks** add the Python tooling gates, the native
-and translation gates, the GCC 16 canary, the Android launcher build, the Windows runtime gate, the
-Windows installer job and the profile-zero fixture build, as the changed paths route them, and their
-aggregate, `CI required`: about 144 runner-minutes for a change that routes everything. OSV-Scanner,
-Dependency Review, the provenance attestation and the Trusted CI verdict run on every push in both
-tiers.
+`CI quick checks`: about 6 runner-minutes and 4 minutes from first job start to last job end at the
+median (172 successful quick runs, 2026-11-26 to 2026-11-28). The **full checks** add the Python
+tooling gates, the native and translation gates, the GCC 16 canary, the Android launcher build, the
+Windows runtime gate, the Windows installer job and the profile-zero fixture build, as the changed
+paths route them, and their aggregate, `CI required`: about 217 runner-minutes and 27 minutes at the
+median for a change that routes everything, on the current layout (12 successful full runs,
+2026-11-27 to 2026-11-28). OSV-Scanner, Dependency Review, the provenance attestation and the
+Trusted CI verdict run on every push in both tiers.
 
 The repository variable `NK_CI_TIERS` switches the tiers. While it is not `on`, only a Draft runs the
 quick checks: every other pull request runs the full checks on each push, its head lands on its own
@@ -449,7 +475,7 @@ not a substantive gate.
 
 ### Native gates in parallel parts
 
-The `native_tools` job runs as three matrix parts, as `windows_runtime` does (#694). Run
+The `native_tools` job runs as five matrix parts, as `windows_runtime` does (#694). Run
 serially, its gates took about 14.4 minutes and set the length of every CI run, while its
 setup took about 25 seconds with warm caches. Every part repeats that setup: the apt
 packages, the pinned SDL3 and SDL3_ttf installs, PSPDEV and the build directory. Each
@@ -464,14 +490,9 @@ gate runs in exactly one part with the command it had in the serial job:
   and deterministic and reads no outside input; `native-core-tests` runs the same harness at 100
   iterations without a sanitizer.
 - `translation`: the HLE, scheduler and dispatch selftests, cosimulation and its mutation
-  corpus, the GPU selftests on lavapipe, the interpreter, VFPU, strbuf and ATRAC3+
+  corpus, the interpreter, VFPU, strbuf and ATRAC3+
   selftests, the microtest codegen gates, and the analysis IR module gate
-  (`tools/test_analysis_ir.py`'s `AnalysisIrModuleGateTests`). It reproduces the embedded
-  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
-  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
-  (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
-  the SHA-256 written in the workflow before it is unpacked, and a SKIP (any other compiler)
-  fails the step. The Python shards have no
+  (`tools/test_analysis_ir.py`'s `AnalysisIrModuleGateTests`). The Python shards have no
   PSPDEV and report that gate's showcase half as `NOT_RUN`; this part builds the showcase
   PRXs with PSPDEV and sets `NK_ANALYSIS_IR_SHOWCASE_REQUIRED=1`, so a missing PSPDEV fails
   the step instead of skipping it.
@@ -479,21 +500,45 @@ gate runs in exactly one part with the command it had in the serial job:
   the single scheduler and HLE thread runs: it reruns the three `sched_selftest_*` binaries
   and `hle_thread_selftest` they built `SELFTEST_REPEAT` times (default 20), stops at the
   first failure and prints the iteration and binary that failed (#1846). Pull requests, pushes,
-  merge groups and manual runs skip it, so their time is unchanged. The nightly schedule also
+  merge groups and manual runs skip it, so their time is unchanged.
+- `gpu`: the GPU selftests on lavapipe: the snapshot sync selftest, the lavapipe check and the
+  capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
+  and mip chain selftests and their mutants, the FSR 3 pass selftest and frame generation's
+  refusal. It reproduces the embedded
+  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
+  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
+  (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
+  the SHA-256 written in the workflow before it is unpacked, and a SKIP (any other compiler)
+  fails the step. The nightly schedule also
   runs `gpu-coherence-twin-mutants` on lavapipe: its fourteen mutants each build their own
   coherence selftest, which is too long for every run.
-- `player`: present pacing, the player UI tests and regressions, the CMake player, the
-  showcase and the two player smokes that stage its ISO.
+- `player`: present pacing, the player UI tests and regressions, the CMake player and its
+  Release build, the showcase and the two player smokes that stage its ISO.
 
-The `player` part also builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
+The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
 120 accepted presents and changing cube pixels. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
+The same part runs the profile-zero production route (`make profile-zero-e2e` with
+`NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
+so neither reads what a `player` step built.
 
 Steps that read what an earlier step built share its part. `needs.native_tools.result`
 aggregates the parts, so `CI required` fails when any part fails.
 `tools/test_public_ci_wiring.py` (`NativeToolsPartitionTests`) fails if a serial gate is
-dropped, runs in more than one part, or changes its command.
+dropped, runs in more than one part, or changes its command, and pins the steps of the `gpu`
+and `routes` parts by name.
+
+Until #3166 the job ran three parts. Over the 20 newest successful first-attempt full runs
+(2026-11-25 20:44 to 2026-11-26 18:05 UTC), `translation` was the longest `native_tools` part (median
+20.1 minutes, p90 25.8) and `player` took 16.1, so the GPU steps moved from `translation` to
+`gpu` and the `gu-cube` smoke and the profile-zero route from `player` to `routes`. No step
+moved in the workflow or changed anything but its part. Expected minutes per part, the step
+medians plus the part's setup: `core` 12.9, `translation` 8.4, `gpu` 12.4, `player` 10.7,
+`routes` 6.4. The `gpu` part now compiles `build/ge.o` itself, which the `translation` part's
+HLE steps used to build first; that compile is not in the estimate. Over 12 successful full runs of this
+layout (measured 2026-11-27 to 2026-11-28) the medians were `core` 15.1, `translation` 9.1,
+`gpu` 12.9, `player` 12.3 and `routes` 7.0, so `core` is now the longest part.
 
 The native core suite (`native-core-tests`: in `native_tools`' `core` part, in `linux_gcc16`,
 in `windows_runtime`'s `routes` group, and in the nightly and manual `c_coverage` job) includes
@@ -513,6 +558,24 @@ fail with its own message, mutant 1 must also fail all sixteen state-change pair
 differing pixels, and 3, 4 and 5 must fail by differing target bytes. The five mutant builds
 and runs took 40 to 70 seconds on a 12-core Windows desktop under load (2026-11-11), once per
 suite run.
+
+The same selftest covers the window the GE reads a display list in VRAM through (#3288). A
+list of 160 small skinned, lit, textured PRIMs in VRAM, with bone, world, material and vertex
+type changes between them and CALLs into VRAM and RAM sub-lists, is run with the window on and
+off (`SR_GE_LIST_WINDOW_DISABLE`), with no backend and with a backend stand-in that reports
+pending bytes: colour, depth and GE state must be identical, and with the window on the list's
+VRAM words must cost at most one check per eight words (`g_ge_list_vram_checks`; the per-word
+load costs one per word). A second list reads words of a depth surface its own clear rewrote,
+across a draw, past a window and by a JUMP back below one: each must read the new depth.
+Further lists use a backend stand-in that keeps one list word pending until it reads it back.
+Each runs, inside one window, a PRIM, VAP, BEZIER, SPLINE, BOUNDINGBOX, TRANSFERSTART or
+LOADCLUT that leaves the word pending, and then reaches it. Two more have the word pending in
+the window's last word and in the word just past it. Each must read the backend's word.
+`ge-list-window-mutants` compiles `src/rt/ge.c` eleven more times with
+`SR_GE_LIST_WINDOW_MUTANT` (1: window kept across a draw, 2: no lower bound, 3: only the first
+word checked, 4: no check, 5: no window, the old per-word load, 6 to 9: window kept across
+VAP, a patch, BOUNDINGBOX, or TRANSFERSTART and LOADCLUT, 10: the word past the window served,
+11: one word less checked than served) and requires each to fail with its own message.
 
 ### Ubuntu packages and mirror outages
 
@@ -641,7 +704,7 @@ counted as a kill. Both are source-owned and need no game input. See
 [`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md) for the comparison contract and the
 limits of the evidence.
 
-Both hosts run `snapshot-selftest` (#1842): the Windows job in its `selftests` part and the Linux
+Both hosts run `snapshot-selftest` (#1842): the Windows job in its `cosim` part and the Linux
 `native_tools` job in its `translation` part. It builds `src/rt/snapshot_runner.c` against a
 source-owned synthetic module (`tests/fixtures/snapshot/`), runs each case's translated function and
 the reference interpreter in `src/ref` from the same snapshot, and requires the exact verdict
@@ -691,7 +754,7 @@ texture cache, per-draw state template, filtering and blend cases against the so
 run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its log (audit
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
-The interlock dst-read and stencil-once cells would SKIP on a device that refuses the interlock, but the
+The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
 where the shader's per-fragment mip level must not change with the render scale, and so does its
@@ -721,9 +784,21 @@ the snapshot path, the known difference must stay inside each overlap, and the d
 state. `stencil-once` runs alone too, at scales 1 and 4 on the snapshot path and at scale 1 on the interlock
 path: a write-once stencil state (the first fragment to pass at a pixel stores a stencil that rejects the later
 ones) must draw overlapping primitives in one batch with no split and equal the software GE bit for bit, over a
-triangle mesh, a 7200-state matrix in each framebuffer format and three depth legs. The dst-read cells then run
-with the host twin (#2050) on, native and full colour, on both paths at scales 1 and 4, and `stencil-once` with
-the native twin on the interlock path: the image and the path taken must be those of the twin-off run, a native
+triangle mesh, a 7200-state matrix in each framebuffer format and three depth legs. `stencil-order` (#3244) runs
+alone at scales 1 and 4 on both paths and with `--depth 32` on the interlock path: stencil states that read their
+own writes and are not write-once, as many overlapping sprites (and, at scale 1, a triangle mesh) over a background
+that holds every stencil value, must equal the software GE bit for bit in colour and depth. On the interlock path,
+which orders the fragments at each pixel, each state's primitives must share one batch with no split; on the
+snapshot path, and for the shader-depth state with `--depth 32`, they must split. A list that also holds a state
+that textures from its own target must record the others in interlock ops apart from it. `logic-op` (#3285) runs
+alone at scales 1 and 4 on both paths and with the native twin on both: the sixteen logic operations, plain,
+blended, dithered with a channel masked and blended under a stencil test, as two overlapping sprites per state in
+each framebuffer format, and four clear-mode cells with XOR on, must equal the software GE bit for bit with no
+`logic_op` fallback; their primitives must split where they meet on the snapshot path and share an ordered batch
+on the interlock path. The dst-read cells then run
+with the host twin (#2050) on, native and full colour, on both paths at scales 1 and 4, `stencil-once` with
+the native twin on the interlock path, and `stencil-order` with it on the interlock path at scales 1 and 4 and on
+the snapshot path at 4: the image and the path taken must be those of the twin-off run, a native
 twin must equal its image, and a full-colour twin of the overlapping pair must hold the blends at 8 bits per
 channel, in drawing order on the interlock path. A device that refuses the
 interlock prints one SKIP line for each interlock leg, and the recipe's last line names every leg that printed a
@@ -731,7 +806,7 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
-pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Four
+pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Six
 mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
@@ -742,8 +817,17 @@ full-colour twin, 3 sends all four kills back to the early depth test and 6, 11 
 test always pass, 14 skips the copy of the shader's depth back to the depth image, and 15 keeps such an op on the
 snapshot path as before the shader owned depth, 16 copies the twin's shader depth back into the image's, and 17
 writes depth for a batch whose depth writes are off),
-and `gpu-stencil-once-mutants` breaks the write-once stencil batch three ways (`SR_GPU_STENCIL_ONCE_MUTANT`: no
-reordering, every state called write-once, no depth condition).
+`gpu-stencil-once-mutants` breaks the write-once stencil batch three ways (`SR_GPU_STENCIL_ONCE_MUTANT`: no
+reordering, every state called write-once, no depth condition), `gpu-logic-op-mutants` breaks the GPU logic
+operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op batch's primitives meet, the
+fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
+in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
+sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
+textured line path twelve ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
+line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
+batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
+texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
+gate's last pixel in transform mode, and its threshold at exactly one texel per pixel).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -791,10 +875,11 @@ player UI event and recovery flows, which are UI evidence rather than staging ev
 harness (`tests/native/test_player_ui.py`) forces SDL's dummy video and software render drivers for
 every player it spawns, so the gate is headless without any step environment. The target runs the
 suite as four parallel shards (`PLAYER_UI_SHARDS`, `NAKAGAWA_PLAYER_UI_SHARD`) that together run
-every test exactly once; each test already uses its own temporary data roots. The CMake player is configured with CMake's default, unoptimized build type, so
-the gate covers only that configuration: an optimized Release configuration fails under the global
-`-Werror` on existing truncation warnings in `src/core/nk_launch.c`, a separate defect, and this
-job does not claim that configuration builds. Consumer ISO compatibility on Linux is not supported
+every test exactly once; each test already uses its own temporary data roots. The CMake player is configured with CMake's default, unoptimized build type, and its CTest
+and smokes run from that tree. A second step builds every target in the CMake `Release`
+configuration, in its own tree: `-O3` under the top-level `-Wall -Wextra -Werror` reports warnings
+the default build type does not, and such a break went unseen until #3134. That step compiles and
+links only; it runs no test from the Release tree. Consumer ISO compatibility on Linux is not supported
 (#306); these checks do not establish PSP hardware acceptance or interactive desktop presentation.
 
 ### GCC 16 canary
@@ -1002,7 +1087,9 @@ claims only (#1673), so for a change to existing files the refresh normally
 changes nothing. Stage your own changes
 first (`git add`); with unstaged edits the refresh refuses with
 `CANDIDATE_INDEX_STALE`. It also refuses a new or removed public path and a
-changed publication profile. Those need maintainer authority, so the tool
+changed publication profile, except a project test the trusted
+[test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which it publishes (and drops,
+once the ledger lists it under the rule) with no record and no delta. The others need maintainer authority, so the tool
 reports them as `SKIP` and points at
 [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path).
 
@@ -1016,7 +1103,7 @@ Some generators are listed but not run, and `--list` says why:
 - embedded shaders (`make shaders GLSLC=...`): regenerating needs `glslc`, whose
   version the manifest records; `make shader-verify` checks the committed files
   of both glslc sets, the GPU backend's (`psp`) and the player UI's (`ui`), and
-  `native_tools`' `translation` part recompiles both with that glslc;
+  `native_tools`' `gpu` part recompiles both with that glslc;
 - profile-zero prebuilt digests: rebuilding needs the pinned PSPDEV toolchain;
   CI checks `SHA256SUMS`;
 - the import-stub census and the benchmark report: both need private inputs
@@ -1135,10 +1222,14 @@ of five landing-batch runs on 2026-11-10 (runs 42735543679, 42740278379, 4275223
 another: `test_production_smoke` took 10 to 17.5 minutes across them. Those runs used three
 shards planned from run 42270920833's weights (2026-11-06); every shard planned to 945
 seconds, but the suite had grown to about 58 minutes, and the slowest shard took 21 to 24
-minutes. The suite now runs on four shards: `test_production_smoke` alone, about 16
-minutes, and three of about 14 minutes each, for the full suite and the Makefile-coupled
-subset alike. That is the fewest shards at which the heaviest module sets the job, the rule
-`tools/test_ci_test_shards.py` holds both counts to; see [Jobs per run](#jobs-per-run).
+minutes. The suite now runs on four shards, for the full suite and the Makefile-coupled
+subset alike: `test_production_smoke` alone, planned at about 16 minutes, and three planned
+at about 14 minutes each. Four is the fewest shards at which the heaviest module sets the
+job, the rule `tools/test_ci_test_shards.py` holds both counts to on the planned weights; see
+[Jobs per run](#jobs-per-run). Over 50 successful full runs (measured 2026-11-26 to
+2026-11-28) the shards' medians were 16.4 to 19.7 minutes: another shard, at 19.7, ran longer
+than the `test_production_smoke` shard, at 18.5, so the planned weights in
+`tools/ci_test_weights.json` no longer balance the shards.
 The job limit stays at 60 minutes: on the busy self-hosted pool a step that planned to
 about 7 minutes took 17-20 minutes on 2026-11-01.
 `python tools/ci_test_shards.py --check` rejects weights for modules that no longer
@@ -2175,7 +2266,7 @@ repository guarantee.
 ## Self-hosted Linux runners
 
 GitHub's free plan runs about 20 jobs at once for this repository, and one full CI run
-needs 18 of them ([Jobs per run](#jobs-per-run)), so a second run can wait for runners. To keep landings moving, the
+needs 22 of them ([Jobs per run](#jobs-per-run)), so a second run can wait for runners. To keep landings moving, the
 maintainer runs a small pool of self-hosted Linux runners, labelled `nk-wsl`, on their
 own PC. Contributors need nothing from it: every run they can start uses GitHub's
 hosted images, exactly as before.
@@ -2355,7 +2446,7 @@ developer runs locally, without private inputs:
 - `windows_runtime` links the native player (`mingw32-make player`), runs
   `player-ui-tests`, executes headless native player UI regressions
   (`mingw32-make --no-print-directory CC=gcc VULKAN_SDK=/ucrt64 player-ui-regressions`,
-  `smoke` part only; the harness forces SDL's dummy video and software render drivers),
+  `player` part only; the harness forces SDL's dummy video and software render drivers),
   runs the complete platform ladder
   (`mingw32-make --no-print-directory platform-ladder`), and runs
   `profile-zero-e2e` for the two profile-zero manifests. That gate
@@ -2371,13 +2462,13 @@ developer runs locally, without private inputs:
   gate rebuilds the fixture itself and fails if any byte differs from `SHA256SUMS`.
   The make target runs the route case at the full test tier, and the step sets
   `NK_PROFILE_ZERO_REQUIRED=1`, so a missing Vulkan SDK or SDL3 fails it rather than
-  skipping it. The `player` part of `native_tools` runs the same gate on Linux, where
+  skipping it. The `routes` part of `native_tools` runs the same gate on Linux, where
   PSPDEV is installed and the guest is rebuilt from source. On both hosts the gate also
   runs each package on the deterministic guest clock and compares digests of its
   result file, save and first rasterized frame with the values pinned in
   `tools/test_profile_zero_e2e.py` (`CROSS_HOST_DIGESTS`), so Windows and Linux must
   produce the same bytes (#306).
-  The `smoke` part runs the homebrew import route tests (#2143,
+  The `homebrew` part runs the homebrew import route tests (#2143,
   `tools/test_player_package_route.py`), on the player the tests build, through the code the
   player's library uses when a user picks a homebrew `EBOOT.PBP`
   (`player_psn_package_inspect` and `player_psn_package_convert`) and its launch
@@ -2412,14 +2503,18 @@ developer runs locally, without private inputs:
   found no Memory Stick folder in the import and the second-folder test was not stopped; with
   the launch booting the program from its disc image, the probe wrote
   `ARGV0=disc0:/PSP_GAME/SYSDIR/EBOOT.BIN` and `DATA_BYTES=-1`, and the test failed on it.
-  **Minutes added:** not yet measured on a hosted runner. Locally the step took 419 seconds
+  **Minutes added:** a median of 510 seconds on hosted runners (below). Locally the step took 419 seconds
   (Windows 11, `-j4`, a shared host, no compiler cache), most of it the player build and the
   two package builds. No compiler-cache saving is assumed: the player and its two test
   programs are each compiled and linked by one command, which the cache does not store, and
-  the builds run under a fresh temporary folder. The step's own limit is 15 minutes and the
-  `smoke` group's limit is 40, its former 25 plus those 15. The steps run in `smoke`, measured
-  at 8.1 minutes, rather than in `routes`, measured at 13.9, so that the longest Windows group
-  stays below a Python shard. The first full run records the real figure here.
+  the builds run under a fresh temporary folder. The step's own limit is 15 minutes. The steps
+  ran in `smoke`, measured at 8.1 minutes, rather than in `routes`, measured at 13.9, so that
+  the longest Windows group stayed below a Python shard, and the `smoke` group's limit was 40,
+  its former 25 plus those 15. Since #3166 they are the `homebrew` part and group, with the
+  same limit of 40. Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
+  group after its player build, the step took a median of 510 seconds and at most 554. The first
+  full run of the `homebrew` group, which starts without a restored compiler cache, records
+  the figure for the new layout here.
   The same job builds Nakagawa Font Copy (`src/psp_companion/Makefile`), the PSP app
   behind the player's font import, through its user-mode import gate; nothing from
   that build is uploaded. Public

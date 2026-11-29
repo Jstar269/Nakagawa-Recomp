@@ -153,8 +153,8 @@ static uint32_t h_UmdWaitDriveStat(CpuState *s) {
 }
 
 /* sceUmdWaitDriveStatWithTimer(stat, timeout_us): same as the untimed wait but the
- * caller supplies the timeout in $a1. Previously this shared h_UmdWaitDriveStat and
- * silently ignored that argument. */
+ * caller supplies the timeout in $a1. It has its own handler because sharing
+ * h_UmdWaitDriveStat would silently ignore that argument. */
 static uint32_t h_UmdWaitDriveStatWithTimer(CpuState *s) {
     (void)s;
     return umd_wait_drive_stat(A0, A1);   /* 0 is an untimed wait */
