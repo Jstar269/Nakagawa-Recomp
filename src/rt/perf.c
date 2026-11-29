@@ -2114,14 +2114,16 @@ static int perf_render_take(uint32_t addr, uint32_t bytes) {
     return dirty;
 }
 
-/* A new game frame is a present whose guest framebuffer differs from the previous present's,
- * the flip of tools/perf_attribution.py, or whose buffer was rendered to since the last present
- * (a title that redraws one address and presents it again, The Sims 2 Castaway, Medal of Honor
- * Heroes); the first present is one and starts the interval clock. A title that hands one finished frame to the window more than once (Hot Shots Tennis
- * sets the same buffer immediately and for the next frame) makes one new frame and re-presents,
- * so `presents` counts what the window received and `new_frames` what the game drew. The
- * VBLANKs from one new frame to the next are the game's pacing: 2 is a 30-frame title on time.
- * A title that redraws one buffer in place shows as re-presents, as in that tool. */
+/* A new game frame is a present whose guest framebuffer differs from the previous present's
+ * (the flip of tools/perf_attribution.py), or whose buffer was rendered to since the last present
+ * (a title that redraws one address and presents it again: The Sims 2 Castaway, Medal of Honor
+ * Heroes). A clear-only draw counts as rendering: it changes the picture. The first present is
+ * a new frame and starts the interval clock. A title that hands one finished frame to the window
+ * more than once (Hot Shots Tennis sets the same buffer immediately and for the next frame)
+ * makes one new frame and re-presents, so `presents` counts what the window received and
+ * `new_frames` what the game drew. The VBLANKs from one new frame to the next are the game's
+ * pacing: 2 is a 30-frame title on time. tools/perf_attribution.py reads logs that carry no
+ * drawing information and so counts address changes alone. */
 void sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount) {
     if (!s_perf.enabled || s_perf.shutdown) return;
     const int rendered = perf_render_take(buffer, bytes);

@@ -6613,6 +6613,7 @@ static void draw_patch(uint32_t op,int spline){
     if(idxfmt)ge.iaddr+=(uint32_t)(count<<(idxfmt-1));else ge.vaddr+=(uint32_t)(count*vf.stride);
     if(nu<4||nv<4)return;
     ge_note_mip_draw();
+    if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
     ModelVtx *all=(ModelVtx*)malloc((size_t)count*sizeof(*all));
     if(!all){
         ge_patch_alloc_failed(spline,nu,nv,(int)(ge.patch_division&0x7F),(int)((ge.patch_division>>8)&0x7F),
@@ -8188,6 +8189,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int 
     ge.dither_enable = (flags & GE_IMM_DITHER) != 0u;
     ge.shade_gouraud = (flags & GE_IMM_SHADING) != 0u;
     ge_note_mip_draw();
+    if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
 
     if (type == 0) {
         draw_point_vtx(a, 0);
@@ -8554,7 +8556,7 @@ static void ge_block_transfer(uint32_t startdata) {
                 w, h, bpp);
         return;
     }
-    if (sr_perf_enabled) sr_perf_note_render(dst.first, (h - 1u) * dst.row_pitch + dst.row_bytes);
+    if (sr_perf_enabled) sr_perf_note_render(dst.first, dst.total_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
     if (s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");

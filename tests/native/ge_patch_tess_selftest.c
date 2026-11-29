@@ -282,6 +282,59 @@ static int seam_holes(int x0, int x1, int y0, int y1) {
     return holes;
 }
 
+
+/* ---- The perf counter's view of what the GE rendered (#3289) ---- */
+
+static void drop_report(const char *line, size_t len) { (void)line; (void)len; }
+
+static int present_is_new(void) {
+    static uint32_t vcount = 100u;
+    double game_fps = 0.0, per_frame = 0.0;
+    vcount += 2u;
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(FB, 512u * 4u * FB_H, vcount);
+    sr_perf_test_force_report();
+    sr_perf_get_hud_frames(&game_fps, &per_frame);
+    return (int)(game_fps * 2.0 + 0.5);
+}
+
+/* One list through ge_run_list: setup, then `route` (0 nothing, 1 PRIM triangle, 2 patch,
+ * 3 immediate-vertex triangle, 4 block transfer into the middle of the buffer). */
+static void run_route(int route, uint32_t patch_vaddr) {
+    s_pc = LIST;
+    emit_setup();
+    if (route == 1) {
+        s_vtx = VERTS + 0x8000u;
+        const uint32_t v0 = s_vtx;
+        vtx(10.0f, 10.0f, 0xFF0000FFu); vtx(100.0f, 10.0f, 0xFF0000FFu); vtx(10.0f, 100.0f, 0xFF0000FFu);
+        W(0x01, v0 & 0xFFFFFFu);
+        W(0x04, (3u << 16) | 3u);   /* PRIM triangles, 3 vertices */
+    } else if (route == 2) {
+        W(0x36, (1u << 8) | 2u);
+        W(0x37, 0);
+        W(0x01, patch_vaddr);
+        W(0x05, 0x0404u);           /* BEZIER 4x4 */
+    } else if (route == 3) {
+        for (int i = 0; i < 3; i++) {
+            const uint32_t x = 0x8000u + (i == 1 ? 100u : 10u) * 16u, y = 0x8000u + (i == 2 ? 100u : 10u) * 16u;
+            W(0xF0, x); W(0xF1, y); W(0xF2, 0); W(0xF6, 0x0000FFu);
+            W(0xF7, (i == 0 ? (3u << 8) : (7u << 8)) | 0xFFu);
+        }
+    } else if (route == 4) {
+        W(0xB2, 0x200000u);                 /* source: RAM 0x08200000 */
+        W(0xB3, 0x080000u | 512u);
+        W(0xB4, 0x044000u);                 /* destination: the framebuffer */
+        W(0xB5, 0x040000u | 512u);
+        W(0xEB, 0);                         /* source position */
+        W(0xEC, 100u << 10);                /* destination row 100: the middle of the buffer */
+        W(0xEE, (3u << 10) | 15u);          /* 16 x 4 pixels */
+        W(0xEA, 1);                         /* 32-bit */
+    }
+    W(0x0F, 0);
+    W(0x0C, 0);
+    ge_run_list(LIST, 0);
+}
+
 int main(void) {
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) {
@@ -541,6 +594,33 @@ int main(void) {
         check(ok, "alloc", what);
     }
 #endif
+
+    /* perf: every route that draws to or writes the shown buffer counts a new frame at the next
+     * present of the same address; a list that draws nothing does not. */
+    {
+        (void)putenv("SR_PERF=1");
+        sr_perf_init();
+        sr_perf_test_set_report_sink(drop_report);
+        static const char *const names[] = { "nothing drawn", "PRIM", "patch", "immediate vertices",
+                                             "block transfer" };
+        int ok = 1;
+        char detail[256] = "";
+        (void)present_is_new();
+        (void)present_is_new();
+        for (int route = 0; route <= 4; route++) {
+            run_route(route, dome);
+            const int got = present_is_new(), want = route != 0;
+            if (got != want) {
+                ok = 0;
+                snprintf(detail, sizeof detail, ": %s counted %d new frames, wanted %d", names[route], got, want);
+                break;
+            }
+        }
+        sr_perf_test_set_report_sink(NULL);
+        check(ok, "perf", "PRIM, a patch, immediate vertices and a block transfer into the shown buffer each "
+                          "make its next present a new frame; a list that draws nothing does not");
+        if (!ok) fprintf(stderr, "%s\n", detail);
+    }
 
     /* exit: the end-of-run report. The settings cell turned the feature on, which registered it;
      * sr_perf_shutdown runs the process-end reports, here into a file that is read back. */

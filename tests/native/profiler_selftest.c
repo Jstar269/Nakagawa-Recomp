@@ -528,6 +528,63 @@ static void test_new_frames_follow_rendered_content(void) {
           game_fps);
 }
 
+/* Present `buffer` and say whether it counted as a new frame (2 s interval: fps * 2). */
+static int present_is_new(uint32_t buffer, uint32_t bytes) {
+    static uint32_t vcount = 300u;
+    double game_fps = 0.0, per_frame = 0.0;
+    vcount += 2u;
+    sr_perf_present_done(0, 1);
+    sr_perf_present_frame(buffer, bytes, vcount);
+    sr_perf_test_force_report();
+    sr_perf_get_hud_frames(&game_fps, &per_frame);
+    return (int)(game_fps * 2.0 + 0.5);
+}
+
+/* Which blocks of a buffer a note reaches (#3289): a range of several blocks, one that begins
+ * before the buffer and runs into it, a write into the middle or the last block of the buffer,
+ * a buffer that starts inside a block, and marks on one buffer that a present of another must
+ * not clear. Each case shows the same address presented again, so only the note can count it. */
+static void test_new_frames_render_ranges(void) {
+    const uint32_t bytes = 0x44000u;
+    const uint32_t a = 0x04044000u, b = 0x04100000u, c = 0x04088100u;   /* c starts mid-block */
+    CHECK(present_is_new(a, bytes) == 1, "a different buffer is a new frame");
+    CHECK(present_is_new(a, bytes) == 0, "nothing drawn: a re-present");
+
+    sr_perf_note_render(a + 0x1000u, 0x2000u);          /* a transfer into the middle of the buffer */
+    CHECK(present_is_new(a, bytes) == 1, "a write into the middle of a buffer counts");
+    CHECK(present_is_new(a, bytes) == 0, "and is taken by that present");
+
+    sr_perf_note_render(a - 0x400u, 0x800u);            /* begins in the previous buffer */
+    CHECK(present_is_new(a, bytes) == 1, "a range that begins before the buffer and runs into it counts");
+
+    sr_perf_note_render(a + bytes - 1u, 1u);            /* the last byte of the buffer */
+    CHECK(present_is_new(a, bytes) == 1, "a write to the last byte of a buffer counts");
+
+    sr_perf_note_render(a + bytes, 0x100u);             /* just past it */
+    CHECK(present_is_new(a, bytes) == 0, "a write just past the buffer does not");
+
+    sr_perf_note_render(a, 3u * SR_PERF_RENDER_BLOCK);  /* several blocks, all taken at once */
+    CHECK(present_is_new(a, bytes) == 1, "a range of several blocks counts");
+    CHECK(present_is_new(a, bytes) == 0, "and all of its blocks are taken");
+
+    CHECK(present_is_new(c, bytes) == 1, "the mid-block buffer is a new frame");
+    sr_perf_note_render(c + 0x2000u, 0x10u);
+    CHECK(present_is_new(c, bytes) == 1, "a write into a buffer that starts mid-block counts");
+    sr_perf_note_render(c + bytes - 1u, 1u);
+    CHECK(present_is_new(c, bytes) == 1, "its last byte counts");
+    CHECK(present_is_new(c, bytes) == 0, "and is taken");
+
+    /* Three buffers: a mark on one that is not presented survives a present of another. */
+    CHECK(present_is_new(b, bytes) == 1, "third buffer, by address");
+    sr_perf_note_render(a, 1u);
+    sr_perf_note_render(c, 1u);
+    CHECK(present_is_new(b, bytes) == 0, "a draw to other buffers adds nothing to the one on show");
+    CHECK(present_is_new(a, bytes) == 1, "a, by address");
+    CHECK(present_is_new(a, bytes) == 0, "a's mark was taken by its present");
+    CHECK(present_is_new(c, bytes) == 1, "c, by address");
+    CHECK(present_is_new(c, bytes) == 0, "c's mark was taken by the present that showed it");
+}
+
 /* ---- frame pacing and host work per game frame (#1296) ------------------------------------
  * The CSV and JSON outputs are read back by column name, so a value written under the wrong
  * header fails as surely as a wrong count. */
@@ -1316,6 +1373,7 @@ int main(void) {
     test_guest_symbol_labels();
     test_new_frames_are_distinct_buffers();
     test_new_frames_follow_rendered_content();
+    test_new_frames_render_ranges();
     test_frame_intervals_and_work();
     test_thread_clock_guard();
     test_files_only_counters();
