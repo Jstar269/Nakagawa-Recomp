@@ -176,6 +176,51 @@ int quant_alpha(int a, int fbfmt) {
     return a;
 }
 
+/* One texel of the bound texture as ge.c sample_tex_level reads it, for the color test's exact
+ * filter: index `i` clamped or wrapped at the texture's size `sz` (ge.c tex_coord), then, for a
+ * render target bound directly, moved to its sub-rect at `off` and to the device texel at the
+ * centre of the guest texel at render scale `sc`. */
+ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
+    ivec2 w = ivec2(cm.x ? clamp(i.x, 0, sz.x - 1) : (i.x & (sz.x - 1) & 511),
+                    cm.y ? clamp(i.y, 0, sz.y - 1) : (i.y & (sz.y - 1) & 511));
+    ivec2 c = clamp((w + off) * sc + ivec2(sc / 2), ivec2(0), lim);
+    return ivec4(texelFetch(u_tex, c, 0) * 255.0 + vec4(0.5));
+}
+
+/* The texel coordinate the color test's exact texel is read at. ge.c floors its own coordinate
+ * (nearest: the texel; linear: the tap and the 1/16 weight), so this one is floored unrounded, as
+ * ge.c's is: a coordinate just below a 1/16 step stays below it. One within max(|u|, 1) * 2^-21 of
+ * a step moves onto it, where fp32 attribute interpolation can land an exact step a few ulps low
+ * (lavapipe does at the half-scale case's first pixel). The band is relative to |u|, not to the
+ * step, the render scale or the texture size: 4.8e-7 texels at u = 1, 1.2e-4 at u = 256.
+ * Exactness is guaranteed for through-mode whole-number or simple binary-fraction coordinates,
+ * which land on a step or well clear of one. For transform mode (with or without perspective) and
+ * arbitrary coordinates it is probable, not guaranteed: within a few ulps of a step this
+ * interpolation and ge.c's float arithmetic can disagree in either direction, snap or not, and the
+ * pixel then takes the next texel or weight, which can flip its colour key. That is the trade: a
+ * rare one-pixel key flip near a filter step, on draws main sent to ge.c exactly, for keeping them
+ * on the GPU. main's nearest path, which reads at the 1/4096-rounded coordinate, already carries
+ * the same float noise. */
+vec2 ct_snap(vec2 u) {
+    vec2 s = floor(u * 16.0 + vec2(0.5)) / 16.0;
+    vec2 tol = max(abs(u), vec2(1.0)) * (1.0 / 2097152.0);
+    return mix(u, s, lessThanEqual(abs(u - s), tol));
+}
+
+/* ge.c sample_level_f's bilinear filter at level 0: taps floor(u - 0.5) and the next texel, the
+ * second tap's weight frac(u - 0.5) truncated to 1/16, each channel the 16 x 16-weighted sum
+ * divided by 256, truncated. */
+ivec4 ct_bilinear(vec2 uv, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
+    ivec2 q = ivec2(floor((uv - vec2(0.5)) * 16.0));
+    ivec2 i0 = q >> 4, f = q & 15;
+    ivec4 t00 = ct_texel(i0, sz, cm, off, sc, lim);
+    ivec4 t10 = ct_texel(i0 + ivec2(1, 0), sz, cm, off, sc, lim);
+    ivec4 t01 = ct_texel(i0 + ivec2(0, 1), sz, cm, off, sc, lim);
+    ivec4 t11 = ct_texel(i0 + ivec2(1, 1), sz, cm, off, sc, lim);
+    return (t00 * ((16 - f.x) * (16 - f.y)) + t10 * (f.x * (16 - f.y)) +
+            t01 * ((16 - f.x) * f.y) + t11 * (f.x * f.y)) >> 8;
+}
+
 void main() {
     int flags = pc.cfg.x >> 8;
     int fbfmt = (flags >> 10) & 3;
@@ -220,6 +265,7 @@ void main() {
              * outer half takes the edge pixel's own coordinate instead of reaching past it. */
             if (v_uvbox.x <= v_uvbox.z) uv.x = clamp(uv.x, v_uvbox.x, v_uvbox.z);
             if (v_uvbox.y <= v_uvbox.w) uv.y = clamp(uv.y, v_uvbox.y, v_uvbox.w);
+            vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
             uv = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
             /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
              * scaling, an Ace run only), factor = bits + 1. Both rules then run on the copy's
@@ -358,7 +404,50 @@ void main() {
             bool rgba  = (flags & 2) != 0;
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
             vec3 rgb; float al;
-            if (tf == 1) {                       /* decal */
+            if ((flags & 1048576) != 0) {
+                /* Under the color test the colour it sees is ge.c's own (ge_gpu.c
+                 * color_test_colour_inexact): the texel, read at the coordinate ct_snap keeps
+                 * (nearest) or filtered there as ge.c sample_level_f filters it (TEXFILTER linear
+                 * both ways), and ge.c shade()'s texture function, in integers. A texture bound at
+                 * another size than the guest's (a replacement) and a render target read through
+                 * its palette keep the sampler's texel. */
+                ivec4 ti = ivec4(t + vec4(0.5));
+                ivec2 isz = rtt_box ? ivec2(pc.texenv.a, pc.fogcol.a) : ivec2(pc.texsize.xy);
+                bool pal = rtt_box && ((pc.cfg.y >> 28) & 1) != 0;
+                if (!pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
+                    bvec2 cm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
+                    ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
+                    int sc = rtt_box ? max(pc.bl.y, 1) : 1;
+                    ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
+                    ti = (flags & 64) != 0 ? ct_texel(ivec2(floor(uv_ct)), isz, cm, off, sc, lim)
+                                           : ct_bilinear(uv_ct, isz, cm, off, sc, lim);
+                }
+                ivec4 vi = ivec4(v + vec4(0.5));
+                bool dbl = (flags & 4) != 0;
+                int dsh = dbl ? 7 : 8;
+                ivec3 td = dbl ? ti.rgb * 2 : ti.rgb;
+                int ta_mul = ((vi.a + 1) * ti.a) >> 8;
+                ivec3 irgb; int ia;
+                if (tf == 1) {
+                    irgb = rgba ? ((vi.rgb + 1) * (255 - ti.a) + (ti.rgb + 1) * ti.a) >> dsh : td;
+                    ia = vi.a;
+                } else if (tf == 2) {
+                    ivec3 e = ivec3(pc.texenv.rgb * 255.0 + 0.5);
+                    irgb = ((255 - ti.rgb) * vi.rgb + ti.rgb * e + 255) >> dsh;
+                    ia = rgba ? ta_mul : vi.a;
+                } else if (tf == 3) {
+                    irgb = td;
+                    ia = rgba ? ti.a : vi.a;
+                } else if (tf >= 4) {
+                    irgb = dbl ? (vi.rgb + ti.rgb) * 2 : vi.rgb + ti.rgb;
+                    ia = rgba ? ta_mul : vi.a;
+                } else {
+                    irgb = ((vi.rgb + 1) * td) >> 8;
+                    ia = rgba ? ta_mul : vi.a;
+                }
+                rgb = vec3(clamp(irgb, ivec3(0), ivec3(255)));
+                al = float(clamp(ia, 0, 255));
+            } else if (tf == 1) {                /* decal */
                 if (rgba) rgb = mix(v.rgb, t.rgb, t.a * (1.0 / 255.0)) * dscl;
                 else      rgb = t.rgb * dscl;
                 al = v.a;
