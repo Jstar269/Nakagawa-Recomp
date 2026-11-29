@@ -42,8 +42,16 @@ import csv
 import json
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+
+#: Maximum characters read per bounded stderr readline call (matching tools/perf_attribution.py:MAX_LINE_CHARS).
+MAX_LINE_CHARS = 4096
+#: Carry-over characters preserved across continuation pieces of an overlong stderr line so
+#: unanchored markers (FATAL, ROUTE_OK, AUDIOSTAT_*) straddling a read boundary are still seen
+#: (>= 64 chars; 256 also spans full AUDIOSTAT_HOST / AUDIOSTAT_DRIFT tokens in O(1) memory).
+LINE_CARRY_CHARS = 256
 
 FATAL_PATTERNS = (
     "FATAL",
@@ -294,21 +302,17 @@ def lead_series(text: str, readings: list[tuple[str, str]] | None = None) -> lis
     return [int(ms) for _q, ms in readings if int(ms) >= 0]
 
 
-def check_audio(report: Report, text: str, max_underruns: int, max_drift_ms: int,
-                max_drift_net_ms: int) -> None:
-    """Judge the audio chain from the run's own counters.
-
-    Two backends print here and they do not print the same thing, so the audit reads both
-    rather than assuming one: the host audio backend emits a per-window duty line and
-    end-of-run push/callback totals, while the no-host-audio backend emits a single host
-    line carrying the underrun counters. Both publish the same drift pair behind
-    SR_AUDIOSTAT: the queue depth the blocking output paces against, and the total
-    un-consumed audio in milliseconds.
-    """
-    host = AUDIOSTAT_HOST.findall(text)
-    pushes = AUDIOSTAT_PUSH.findall(text)
-    callbacks = AUDIOSTAT_CB.findall(text)
-    windows = AUDIOSTAT_WIN.findall(text)
+def _finish_audio(
+    report: Report,
+    host: list[tuple[str, ...]],
+    pushes: list[tuple[str, ...]],
+    callbacks: list[tuple[str, ...]],
+    windows: list[tuple[str, ...]],
+    drift_readings: list[tuple[str, str]],
+    max_underruns: int,
+    max_drift_ms: int,
+    max_drift_net_ms: int,
+) -> None:
     if not (host or pushes or callbacks or windows):
         report.add("audio", None, "no audio counters in this run (run with SR_AUDIOSTAT=1)")
         return
@@ -339,22 +343,40 @@ def check_audio(report: Report, text: str, max_underruns: int, max_drift_ms: int
         parts.insert(0, "underrun_counters=n/a (not in this backend's telemetry)")
     report.add("audio", ok, " ".join(parts))
 
-    check_audio_drift(report, text, max_drift_ms, max_drift_net_ms)
+    _finish_audio_drift(report, drift_readings, max_drift_ms, max_drift_net_ms)
 
 
-def check_audio_drift(report: Report, text: str, max_drift_ms: int,
-                      max_drift_net_ms: int) -> None:
-    """Assert the audio chain is not drifting, from the run's own queue readings.
+def check_audio(report: Report, text: str, max_underruns: int, max_drift_ms: int,
+                max_drift_net_ms: int) -> None:
+    """Judge the audio chain from the run's own counters.
 
-    Two failures matter and neither is visible in a push count. A queue that reaches the
-    ring's capacity ends in a clamp, where real guest audio is dropped; a queue that only
-    ever grows is drift, which a consumer hears as lag building over minutes even while
-    nothing is dropped. So the check is bounded (never above ``--max-drift-ms``) and
-    non-accumulating (the end of the run is not meaningfully ahead of where it started), and
-    a series that rises at every single window is called out by name.
+    Two backends print here and they do not print the same thing, so the audit reads both
+    rather than assuming one: the host audio backend emits a per-window duty line and
+    end-of-run push/callback totals, while the no-host-audio backend emits a single host
+    line carrying the underrun counters. Both publish the same drift pair behind
+    SR_AUDIOSTAT: the queue depth the blocking output paces against, and the total
+    un-consumed audio in milliseconds.
     """
-    readings = AUDIOSTAT_DRIFT.findall(text)
-    series = lead_series(text, readings)
+    _finish_audio(
+        report,
+        AUDIOSTAT_HOST.findall(text),
+        AUDIOSTAT_PUSH.findall(text),
+        AUDIOSTAT_CB.findall(text),
+        AUDIOSTAT_WIN.findall(text),
+        AUDIOSTAT_DRIFT.findall(text),
+        max_underruns,
+        max_drift_ms,
+        max_drift_net_ms,
+    )
+
+
+def _finish_audio_drift(
+    report: Report,
+    readings: list[tuple[str, str]],
+    max_drift_ms: int,
+    max_drift_net_ms: int,
+) -> None:
+    series = lead_series("", readings)
     queued = [int(q) for q, _ms in readings if int(q) >= 0]
     if not series:
         report.add("audio_drift", None,
@@ -379,6 +401,20 @@ def check_audio_drift(report: Report, text: str, max_drift_ms: int,
         report.add("audio_drift", False, detail + " failed=" + "; ".join(reasons))
     else:
         report.add("audio_drift", True, detail)
+
+
+def check_audio_drift(report: Report, text: str, max_drift_ms: int,
+                      max_drift_net_ms: int) -> None:
+    """Assert the audio chain is not drifting, from the run's own queue readings.
+
+    Two failures matter and neither is visible in a push count. A queue that reaches the
+    ring's capacity ends in a clamp, where real guest audio is dropped; a queue that only
+    ever grows is drift, which a consumer hears as lag building over minutes even while
+    nothing is dropped. So the check is bounded (never above ``--max-drift-ms``) and
+    non-accumulating (the end of the run is not meaningfully ahead of where it started), and
+    a series that rises at every single window is called out by name.
+    """
+    _finish_audio_drift(report, AUDIOSTAT_DRIFT.findall(text), max_drift_ms, max_drift_net_ms)
 
 
 def check_fatal(report: Report, text: str, counts_only: bool = False) -> None:
@@ -421,6 +457,174 @@ def check_compat_patches(report: Report, text: str, counts_only: bool) -> None:
     report.add("compat_patches", None, "no COMPAT_PATCH_REPORT in the log (build predates #1274?)")
 
 
+def _iter_log_pieces(path: Path) -> Iterator[tuple[str, str, bool, bool, int, int]]:
+    """Stream physical lines from *path* as bounded pieces with carry-over.
+
+    Yields ``(piece, line_head, is_first, is_final, carry_len, carry_limit)`` while
+    requesting at most ``MAX_LINE_CHARS + 1`` characters per ``readline`` call.
+    """
+    limit = MAX_LINE_CHARS + 1
+    carry_limit = min(LINE_CARRY_CHARS, MAX_LINE_CHARS)
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        while True:
+            chunk = handle.readline(limit)
+            if not chunk:
+                return
+            if chunk.endswith("\n") or len(chunk) < limit:
+                text = chunk.rstrip("\r\n")
+                yield text, text[:120], True, True, 0, carry_limit
+                continue
+            line_head = chunk[:120]
+            nxt = handle.readline(limit)
+            if not nxt:
+                text = chunk.rstrip("\r\n")
+                yield text, text[:120], True, True, 0, carry_limit
+                return
+            yield chunk, line_head, True, False, 0, carry_limit
+            tail = chunk[-carry_limit:] if carry_limit > 0 else ""
+            while True:
+                if nxt.endswith("\n") or len(nxt) < limit:
+                    body = nxt.rstrip("\r\n")
+                    yield tail + body, line_head, False, True, len(tail), carry_limit
+                    break
+                after = handle.readline(limit)
+                if not after:
+                    body = nxt.rstrip("\r\n")
+                    yield tail + body, line_head, False, True, len(tail), carry_limit
+                    return
+                piece = tail + nxt
+                yield piece, line_head, False, False, len(tail), carry_limit
+                tail = piece[-carry_limit:] if carry_limit > 0 else ""
+                nxt = after
+
+
+def _find_piece_matches(
+    pattern: re.Pattern[str],
+    piece: str,
+    carry_len: int,
+    is_final: bool,
+    carry_limit: int,
+) -> Iterator[re.Match[str]]:
+    """Yield each match in *piece* once across overlap windows without duplicating or truncating."""
+    piece_len = len(piece)
+    for match in pattern.finditer(piece):
+        end = match.end()
+        if end < carry_len:
+            continue
+        if not is_final and end == piece_len and (end - match.start()) <= carry_limit:
+            continue
+        yield match
+
+
+def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> None:
+    """Stream a run's stderr log once instead of loading the whole file into memory."""
+    fatal_hits: set[str] = set()
+    fatal_kinds: set[str] = set()
+    route_ok: re.Match[str] | None = None
+    route_narration = False
+    compat_summary: re.Match[str] | None = None
+    compat_fired: list[tuple[str, str]] = []
+    compat_first_hits: list[str] = []
+    host: list[tuple[str, ...]] = []
+    pushes: list[tuple[str, ...]] = []
+    callbacks: list[tuple[str, ...]] = []
+    windows: list[tuple[str, ...]] = []
+    drift_readings: list[tuple[str, str]] = []
+
+    for piece, line_head, is_first, is_final, carry_len, carry_limit in _iter_log_pieces(path):
+        matched_fatal = [p for p in FATAL_PATTERNS if p in piece]
+        if matched_fatal:
+            fatal_hits.add(line_head)
+            fatal_kinds.update(matched_fatal)
+        if route_ok is None:
+            for match in _find_piece_matches(ROUTE_OK, piece, carry_len, is_final, carry_limit):
+                route_ok = match
+                break
+        if is_first:
+            if not route_narration and piece.startswith("ROUTE"):
+                route_narration = True
+            if compat_summary is None:
+                compat_summary = COMPAT_PATCH_REPORT.match(piece)
+            fired_match = COMPAT_PATCH_FIRED.match(piece)
+            if fired_match:
+                compat_fired.append((fired_match.group(1), fired_match.group(2).strip()))
+            first_hit_match = COMPAT_PATCH_FIRST_HIT.match(piece)
+            if first_hit_match:
+                compat_first_hits.append(first_hit_match.group(1).strip())
+        if args.audio:
+            host.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_HOST, piece, carry_len, is_final, carry_limit
+                )
+            )
+            pushes.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_PUSH, piece, carry_len, is_final, carry_limit
+                )
+            )
+            callbacks.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_CB, piece, carry_len, is_final, carry_limit
+                )
+            )
+            windows.extend(
+                match.groups("")
+                for match in _find_piece_matches(
+                    AUDIOSTAT_WIN, piece, carry_len, is_final, carry_limit
+                )
+            )
+            drift_readings.extend(
+                (match.group(1), match.group(2))
+                for match in _find_piece_matches(
+                    AUDIOSTAT_DRIFT, piece, carry_len, is_final, carry_limit
+                )
+            )
+
+    hits = sorted(fatal_hits)
+    if hits and args.compat_counts_only:
+        kinds = ",".join(p for p in FATAL_PATTERNS if p in fatal_kinds)
+        report.add("fatal", False, f"markers={len(hits)} kinds={kinds}")
+    elif hits:
+        report.add("fatal", False, f"markers={len(hits)} first={hits[0]!r}")
+    else:
+        report.add("fatal", True, "no fatal marker")
+
+    if route_ok:
+        report.add("route", True, f"steps={route_ok.group(1)} by_vblank={route_ok.group(2)}")
+    elif route_narration:
+        report.add("route", False, "a route program ran but never reported ROUTE_OK")
+    else:
+        report.add("route", None, "no route program in this run")
+
+    if compat_summary:
+        detail = f"fired={compat_summary.group(1)}"
+        if compat_summary.group(1) == "0":
+            detail += " none"
+        elif not args.compat_counts_only:
+            detail += ": " + "; ".join(f"{pid} hits={h}" for h, pid in compat_fired)
+        report.add("compat_patches", True, detail)
+    elif compat_first_hits:
+        detail = f"fired>={len(compat_first_hits)} (no end-of-run report)"
+        if not args.compat_counts_only:
+            detail += ": " + "; ".join(compat_first_hits)
+        report.add("compat_patches", True, detail)
+    else:
+        report.add("compat_patches", None, "no COMPAT_PATCH_REPORT in the log (build predates #1274?)")
+
+    if args.audio:
+        _finish_audio(
+            report, host, pushes, callbacks, windows, drift_readings,
+            args.max_underruns, args.max_drift_ms, args.max_drift_net_ms,
+        )
+    else:
+        for name in ("audio", "audio_drift"):
+            report.add(name, None,
+                       "not judged (pass --audio to read the run's own counters)")
+
+
 def audit(args: argparse.Namespace) -> Report:
     report = Report()
     if args.perf:
@@ -441,17 +645,7 @@ def audit(args: argparse.Namespace) -> Report:
         for name in ("memory_working_set", "memory_private", "handles"):
             report.add(name, None, "no process-metrics CSV given (--proc)")
     if args.stderr:
-        text = Path(args.stderr).read_text(encoding="utf-8", errors="replace")
-        check_fatal(report, text, args.compat_counts_only)
-        check_route(report, text)
-        check_compat_patches(report, text, args.compat_counts_only)
-        if args.audio:
-            check_audio(report, text, args.max_underruns, args.max_drift_ms,
-                        args.max_drift_net_ms)
-        else:
-            for name in ("audio", "audio_drift"):
-                report.add(name, None,
-                           "not judged (pass --audio to read the run's own counters)")
+        _scan_stderr_log(report, Path(args.stderr), args)
     else:
         for name in ("fatal", "route", "compat_patches", "audio", "audio_drift"):
             report.add(name, None, "no stderr log given")

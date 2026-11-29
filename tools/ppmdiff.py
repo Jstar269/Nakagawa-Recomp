@@ -23,6 +23,12 @@ import time
 import argparse
 
 
+# Same axis limit as tools/pngcmp.py; header and block caps keep PPM reads bounded.
+MAX_PPM_AXIS = 8192
+MAX_PPM_HEADER_BYTES = 64 * 1024
+_PPM_BLOCK_BYTES = 64 * 1024
+
+
 class CoverageError(Exception):
     """Raised when framebuffer comparison coverage is incomplete."""
 
@@ -35,74 +41,97 @@ def read_ppm(path):
     """
     try:
         with open(path, "rb") as f:
-            data = f.read()
+            header_bytes = 0
+            pending = b""
+
+            def next_byte():
+                nonlocal header_bytes, pending
+                if pending:
+                    b, pending = pending[:1], pending[1:]
+                    return b
+                if header_bytes >= MAX_PPM_HEADER_BYTES:
+                    raise CoverageError(
+                        f"PPM header exceeds {MAX_PPM_HEADER_BYTES} bytes in {path}"
+                    )
+                b = f.read(1)
+                header_bytes += len(b)
+                return b
+
+            tokens = []
+            while len(tokens) < 4:
+                b = next_byte()
+                while b and b in (b" ", b"\t", b"\r", b"\n"):
+                    b = next_byte()
+                if not b:
+                    break
+                if b == b"#":
+                    while b and b != b"\n":
+                        b = next_byte()
+                    continue
+                token = bytearray(b)
+                while True:
+                    tb = next_byte()
+                    if not tb or tb in (b" ", b"\t", b"\r", b"\n", b"#"):
+                        if tb:
+                            pending = tb
+                        break
+                    token.extend(tb)
+                token_bytes = bytes(token)
+                if not tokens and token_bytes != b"P6":
+                    raise CoverageError(f"not a P6 PPM file: {path}")
+                tokens.append(token_bytes)
+
+            if len(tokens) < 4:
+                raise CoverageError(f"malformed PPM header in {path}: too few header tokens")
+
+            try:
+                w = int(tokens[1])
+                h = int(tokens[2])
+            except (ValueError, IndexError) as exc:
+                raise CoverageError(f"bad dimensions in {path}: {exc}") from exc
+
+            if w <= 0 or h <= 0:
+                raise CoverageError(f"non-positive dimensions {w}x{h} in {path}")
+            if w > MAX_PPM_AXIS or h > MAX_PPM_AXIS:
+                raise CoverageError(
+                    f"PPM dimensions {w}x{h} exceed the {MAX_PPM_AXIS}-pixel axis limit in {path}"
+                )
+
+            maxval = tokens[3]
+            if maxval != b"255":
+                raise CoverageError(f"unsupported maxval {maxval!r} in {path}")
+
+            sep = next_byte()
+            if not sep or sep not in (b" ", b"\t", b"\r", b"\n"):
+                raise CoverageError(
+                    f"malformed PPM header in {path}: missing whitespace after maxval"
+                )
+            initial = b""
+            if sep == b"\r":
+                after_cr = f.read(1)
+                if after_cr and after_cr != b"\n":
+                    initial = after_cr
+
+            expected = w * h * 3
+            payload = bytearray(initial)
+            remaining = expected - len(payload)
+            while remaining > 0:
+                chunk = f.read(min(remaining, _PPM_BLOCK_BYTES))
+                if not chunk:
+                    raise CoverageError(
+                        f"truncated payload in {path}: expected {expected} bytes, got {len(payload)}"
+                    )
+                payload.extend(chunk)
+                remaining -= len(chunk)
+
+            if f.read(1):
+                raise CoverageError(
+                    f"extra payload bytes in {path}: expected {expected} bytes"
+                )
+
+            return bytes(payload), w, h
     except OSError as exc:
         raise CoverageError(f"cannot read {path}: {exc}") from exc
-
-    tokens = []
-    idx = 0
-    n = len(data)
-
-    while idx < n and len(tokens) < 4:
-        b = data[idx:idx + 1]
-        if b in (b" ", b"\t", b"\r", b"\n"):
-            idx += 1
-            continue
-        if b == b"#":
-            newline_pos = data.find(b"\n", idx)
-            if newline_pos == -1:
-                idx = n
-            else:
-                idx = newline_pos + 1
-            continue
-
-        token_start = idx
-        while idx < n:
-            tb = data[idx:idx + 1]
-            if tb in (b" ", b"\t", b"\r", b"\n", b"#"):
-                break
-            idx += 1
-        tokens.append(data[token_start:idx])
-
-    if len(tokens) < 4:
-        raise CoverageError(f"malformed PPM header in {path}: too few header tokens")
-
-    if tokens[0] != b"P6":
-        raise CoverageError(f"not a P6 PPM file: {path}")
-
-    try:
-        w = int(tokens[1])
-        h = int(tokens[2])
-    except (ValueError, IndexError) as exc:
-        raise CoverageError(f"bad dimensions in {path}: {exc}") from exc
-
-    if w <= 0 or h <= 0:
-        raise CoverageError(f"non-positive dimensions {w}x{h} in {path}")
-
-    maxval = tokens[3]
-    if maxval != b"255":
-        raise CoverageError(f"unsupported maxval {maxval!r} in {path}")
-
-    if idx >= n or data[idx:idx + 1] not in (b" ", b"\t", b"\r", b"\n"):
-        raise CoverageError(f"malformed PPM header in {path}: missing whitespace after maxval")
-
-    if data[idx:idx + 2] == b"\r\n":
-        idx += 2
-    else:
-        idx += 1
-
-    payload = data[idx:]
-    expected = w * h * 3
-    if len(payload) < expected:
-        raise CoverageError(
-            f"truncated payload in {path}: expected {expected} bytes, got {len(payload)}"
-        )
-    if len(payload) > expected:
-        raise CoverageError(
-            f"extra payload bytes in {path}: expected {expected} bytes, got {len(payload)}"
-        )
-
-    return payload, w, h
 
 
 def run_diff(da, db, threshold):

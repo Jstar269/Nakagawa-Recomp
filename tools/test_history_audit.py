@@ -44,6 +44,21 @@ class TestHistoryAudit(unittest.TestCase):
         # A .nkcap holds bytes of the user's own game RAM (#1933); history must flag it too.
         self.assertIn(".nkcap", history_audit.FORBIDDEN_EXTENSIONS)
 
+    def test_zso_is_a_forbidden_extension(self):
+        # A .zso is a Zstd-compressed PSP UMD disc image (like .cso/.dax); history must flag it too.
+        self.assertIn(".zso", history_audit.FORBIDDEN_EXTENSIONS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_git(["init", "-q"], cwd=root, check=True, capture_output=True)
+            (root / "disc.zso").write_bytes(b"ZISO")
+            run_git(["add", "disc.zso"], cwd=root, check=True, capture_output=True)
+            run_git(["commit", "-qm", "fixture"], cwd=root, check=True, capture_output=True)
+            findings = history_audit.audit_history_tree_paths(root)
+        self.assertTrue(
+            any(f.path == "disc.zso" and f.code == "HISTORICAL_PROHIBITED_EXTENSION" for f in findings),
+            findings,
+        )
+
     def test_redaction_and_finding_classification(self):
         token = "ghp_" + "123456789012345678901234567890123456"
         token_literal = "ghp_" + "123456789012345678901234567890123456"

@@ -53,6 +53,8 @@ HEADER = struct.Struct("<8s6I")
 SUFFIX = ".nkcap"
 _ELF_HEADER_BYTES = 52
 _PROGRAM_HEADER_BYTES = 32
+#: Maximum capture file size: 32-byte NKCODE01 header plus 64 MiB PSP main RAM (matching SR_PRX_MAX_IMAGE_BYTES in src/rt/prx_loader.c; runtime captures are at most 32 + 2 * SR_CODE_CAPTURE_REACH).
+MAX_CAPTURE_BYTES = HEADER.size + 64 * 1024 * 1024
 
 
 class CaptureError(ValueError):
@@ -101,6 +103,8 @@ def fnv1a64(data):
 
 def parse_capture(blob, source="<capture>"):
     blob = bytes(blob)
+    if len(blob) > MAX_CAPTURE_BYTES:
+        raise CaptureError(f"{source}: exceeds the {MAX_CAPTURE_BYTES}-byte code capture limit")
     if len(blob) < HEADER.size:
         raise CaptureError(f"{source}: shorter than the {HEADER.size}-byte header")
     magic, load, size, target, pc, ra, reserved = HEADER.unpack_from(blob)
@@ -147,8 +151,22 @@ def capture_paths(paths):
     return found
 
 
+def _read_capture_bytes(path):
+    """Open *path* once and read at most ``MAX_CAPTURE_BYTES``, refusing larger files."""
+    limit = MAX_CAPTURE_BYTES
+    target = Path(path)
+    try:
+        with target.open("rb") as handle:
+            blob = handle.read(limit + 1)
+    except OSError as exc:
+        raise CaptureError(f"{target.name}: cannot read capture: {exc}") from exc
+    if len(blob) > limit:
+        raise CaptureError(f"{target.name}: exceeds the {limit}-byte code capture limit")
+    return blob
+
+
 def read_captures(paths):
-    return [parse_capture(path.read_bytes(), path.name) for path in capture_paths(paths)]
+    return [parse_capture(_read_capture_bytes(path), path.name) for path in capture_paths(paths)]
 
 
 def group_captures(captures):

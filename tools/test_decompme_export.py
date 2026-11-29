@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import BinaryIO, cast
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -328,6 +329,79 @@ class TestFunctionCfg(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "DECOMP_CFG_INVALID"):
                 dx.export_function(str(self.elf_path), 0x1000, 0, output, "entry", with_cfg=True)
         self.assertFalse(output.exists())
+
+    def test_source_input_hash_streams_in_bounded_chunks(self):
+        write_elf(self.elf_path, words=[0x0C000404, 0, 0x03E00008, 0, 0x03E00008, 0])
+        expected_sha = dx.sha256_hex(self.elf_path.read_bytes())
+        chunk_size = 64
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == self.elf_path.resolve() and "b" in mode:
+                return RecordingHandle(cast(BinaryIO, handle))
+            return handle
+
+        with mock.patch.object(dx, "HASH_CHUNK_BYTES", chunk_size), \
+                mock.patch.object(Path, "open", wrapped_open):
+            self.assertEqual(dx.sha256_file_hex(self.elf_path), expected_sha)
+        self.assertGreater(len(requested), 1)
+        self.assertTrue(all(size == chunk_size for size in requested), requested)
+
+        requested.clear()
+        out = self.root / "chunked-bundle"
+        with mock.patch.object(dx, "HASH_CHUNK_BYTES", chunk_size), \
+                mock.patch.object(Path, "open", wrapped_open):
+            meta = dx.export_function(str(self.elf_path), 0x1000, 0, out, "entry")
+        self.assertEqual(meta["source_input_sha256"], expected_sha)
+        self.assertTrue(requested and all(size == chunk_size for size in requested), requested)
+
+    def test_export_hashes_source_elf_in_bounded_chunks_without_patching_limit(self) -> None:
+        write_elf(self.elf_path, words=[0x0C000404, 0, 0x03E00008, 0, 0x03E00008, 0])
+        expected_sha = dx.sha256_hex(self.elf_path.read_bytes())
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == self.elf_path.resolve() and "b" in mode:
+                return RecordingHandle(cast(BinaryIO, handle))
+            return handle
+
+        out = self.root / "unpatched-chunked-bundle"
+        with mock.patch.object(Path, "open", wrapped_open):
+            meta = dx.export_function(str(self.elf_path), 0x1000, 0, out, "entry")
+        self.assertEqual(meta["source_input_sha256"], expected_sha)
+        self.assertTrue(requested and all(0 < size <= 1024 * 1024 for size in requested), requested)
 
 
 @unittest.skipUnless(
