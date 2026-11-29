@@ -559,6 +559,24 @@ differing pixels, and 3, 4 and 5 must fail by differing target bytes. The five m
 and runs took 40 to 70 seconds on a 12-core Windows desktop under load (2026-11-11), once per
 suite run.
 
+The same selftest covers the window the GE reads a display list in VRAM through (#3288). A
+list of 160 small skinned, lit, textured PRIMs in VRAM, with bone, world, material and vertex
+type changes between them and CALLs into VRAM and RAM sub-lists, is run with the window on and
+off (`SR_GE_LIST_WINDOW_DISABLE`), with no backend and with a backend stand-in that reports
+pending bytes: colour, depth and GE state must be identical, and with the window on the list's
+VRAM words must cost at most one check per eight words (`g_ge_list_vram_checks`; the per-word
+load costs one per word). A second list reads words of a depth surface its own clear rewrote,
+across a draw, past a window and by a JUMP back below one: each must read the new depth.
+Further lists use a backend stand-in that keeps one list word pending until it reads it back.
+Each runs, inside one window, a PRIM, VAP, BEZIER, SPLINE, BOUNDINGBOX, TRANSFERSTART or
+LOADCLUT that leaves the word pending, and then reaches it. Two more have the word pending in
+the window's last word and in the word just past it. Each must read the backend's word.
+`ge-list-window-mutants` compiles `src/rt/ge.c` eleven more times with
+`SR_GE_LIST_WINDOW_MUTANT` (1: window kept across a draw, 2: no lower bound, 3: only the first
+word checked, 4: no check, 5: no window, the old per-word load, 6 to 9: window kept across
+VAP, a patch, BOUNDINGBOX, or TRANSFERSTART and LOADCLUT, 10: the word past the window served,
+11: one word less checked than served) and requires each to fail with its own message.
+
 ### Ubuntu packages and mirror outages
 
 Every step that installs Ubuntu packages (the native parts' dependencies, and
