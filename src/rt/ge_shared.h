@@ -871,17 +871,22 @@ void      ge_replay_restore(const GeState *state, const uint16_t *zbuf);
  * (an offset below 2 MiB or any 0x?4xxxxxx address) folded onto 0x04000000 | (fbp & 0x1FFFFF),
  * a main-RAM target (render-to-RAM) kept as it is, masked to 28 bits. */
 uint32_t  ge_fb_addr_of(const GeState *state);
-/* The sampler's texel read window (#3308; ge.c, "Texel read window"), whole run: texel loads of
+/* ge.c's read windows (#3308; ge.c, "Read windows"), whole run. The sampler's: texel loads of
  * a VRAM texture that took the checked load while a VRAM read was pending (perf.csv's
  * ge_tex_slow_reads; block-compressed formats are not counted), texel loads served from a
- * settled span's host bytes, spans settled once and then read as they are (ge_tex_windows), and
- * spans refused (they meet a depth surface, or were not quiet after their settle). With
- * SR_GE_TEX_WINDOW_DISABLE set only the first counts. g_ge_vram_read_prepares counts every
- * sr_ge_vram_read_prepare call, texel or not (perf.csv's ge_vram_read_prepares). */
+ * settled span's host bytes, span pieces settled once and then read as they are
+ * (ge_tex_windows), and pieces refused (not quiet after their settle, or a span a depth surface
+ * covers whole). The g_ge_dst_* counters are the same four for blend destination loads
+ * (perf.csv's ge_dst_slow_reads and ge_dst_windows). With SR_GE_TEX_WINDOW_DISABLE or
+ * SR_GE_DST_WINDOW_DISABLE set only the slow count of that window counts.
+ * g_ge_vram_read_prepares counts every sr_ge_vram_read_prepare call (perf.csv's
+ * ge_vram_read_prepares). */
 extern unsigned long g_ge_tex_slow_reads, g_ge_tex_window_reads, g_ge_tex_windows,
                      g_ge_tex_window_refusals, g_ge_vram_read_prepares;
-/* Re-read SR_GE_TEX_WINDOW_DISABLE at the next texel load (ge.c latches it); for selftests
- * that compare both settings in one process. */
+extern unsigned long g_ge_dst_slow_reads, g_ge_dst_window_reads, g_ge_dst_windows,
+                     g_ge_dst_window_refusals;
+/* Re-read SR_GE_TEX_WINDOW_DISABLE and SR_GE_DST_WINDOW_DISABLE at the next load (ge.c latches
+ * them); for selftests that compare both settings in one process. */
 void      ge_tex_window_reload_env(void);
 void      ge_cpu_profile_reset(void);
 void      ge_cpu_profile_get(GeCpuProfileStats *out);

@@ -108,13 +108,15 @@ new frame starts the clock and writes no row, and a re-present of the same buffe
 the next new frame. Join the rows with an `SR_SAMPLE_SPEC` file of the same run by VBlank to see
 which game phase the slow frames come from.
 
-Three `perf.csv` columns, after `snapshot_copies`, count how `ge.c` reads VRAM while a VRAM read is
+Five `perf.csv` columns, after `snapshot_copies`, count how `ge.c` reads VRAM while a VRAM read is
 pending (#3308): a dirty software depth surface, or pixels the renderer may hold newer than guest
 VRAM. `ge_vram_read_prepares` counts every read preparation, each a call into the renderer's
 `vram_read`. `ge_tex_slow_reads` counts the sampler's texel loads that still took the checked load
-(block-compressed textures are not counted), and `ge_tex_windows` the texture spans the sampler
-settled once for a draw and then read as they are. `SR_GE_TEX_WINDOW_DISABLE=1` turns the span
-window off for a comparison. The GEGPU stats line's `rtt_past` counts direct render-target binds
+(block-compressed textures are not counted), and `ge_tex_windows` the texture span pieces the
+sampler settled once for a draw and then read as they are. `ge_dst_slow_reads` and
+`ge_dst_windows` are the same two for the destination pixels a blend, logic op or mask reads.
+`SR_GE_TEX_WINDOW_DISABLE=1` and `SR_GE_DST_WINDOW_DISABLE=1` turn either window off for a
+comparison. The GEGPU stats line's `rtt_past` counts direct render-target binds
 whose texture rows reach past the target's 272 rows, and `rtt_own` those that sample the target
 being drawn.
 

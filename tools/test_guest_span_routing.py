@@ -217,8 +217,12 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "ge_vram_view_span": ("sr_vram_cpu_aperture", "0x00200000u"),
                 # A VRAM vertex span is read as it is only after one check of the whole span
                 # finds nothing any load inside it would collect.
-                "ge_vram_quiet_bytes": ("ge_vram_view_span", "ge_zbuf_range_overlaps",
-                                        "vram_read_quiet"),
+                "ge_vram_quiet_bytes": ("ge_vram_view_span", "ge_vram_quiet_viewed(addr, bytes)"),
+                "ge_vram_quiet_viewed": ("ge_zbuf_range_overlaps", "vram_read_quiet"),
+                # The texel and destination read windows (#3308) hold only pieces that one
+                # view check of the whole span and ge_vram_quiet_viewed over the piece proved.
+                "ge_span_pieces_open": ("sr_vram_cpu_aperture(addr)", "0x00200000u",
+                                        "ge_vram_quiet_viewed(p->lo, p->hi - p->lo)"),
                 "ge_vram_quiet_span": ("ge_vram_quiet_bytes(addr, bytes)",),
                 # A display-list window in VRAM is opened only by one ge_vram_quiet_bytes check
                 # of its whole span (#3288); ge_list_word reads only inside that window, and

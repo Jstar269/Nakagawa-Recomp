@@ -568,11 +568,24 @@ state must match word for word, every textured PRIM must open one window, no tex
 checked load, and the backend's `vram_read` may run at most once per textured PRIM for its texels
 (the per-texel load costs one call per texel). Further cases cover a stand-in that cannot prove a
 span quiet, a texture inside the depth surface the same PRIM writes, a level-1 draw and a sprite
-the stand-in takes in the middle of a PRIM. `ge-tex-window-mutants` compiles `src/rt/ge.c` six more
-times with `SR_GE_TEX_WINDOW_MUTANT` (1: no settle, 2: a span one texel short, 3: the depth surface
-checked only when dirty, 4: every level served from level 0's window, 5: never opened, 6: kept
-across a primitive the backend took); each must fail with its own message and fail no case outside
-the window's.
+the stand-in takes in the middle of a PRIM. A split case textures a framebuffer at 0x04044000
+past its rows into the depth surface, holding the word at 0x04084000: the depth surface is cut out
+of the span and the rest must be one window. `ge-tex-window-mutants` compiles `src/rt/ge.c` eight
+more times with `SR_GE_TEX_WINDOW_MUTANT` (1: no settle, 2: a span one texel short, 3: the depth
+surface checked only when dirty, 4: every level served from level 0's window, 5: never opened, 6:
+kept across a primitive the backend took, 7: a span holding the status word refused, 8: a span the
+depth surface meets refused instead of cut); each must fail with its own message and fail no case
+outside the window's.
+
+The destination read window does the same for the pixels a blend reads while a renderer is
+attached. Its cases draw with it on and off (`SR_GE_DST_WINDOW_DISABLE`): a blended, depth-tested
+scene with the stand-in holding one target pixel newer than guest VRAM must match word for word,
+open one window per PRIM, take no checked destination load and call `vram_read` at most once per
+PRIM for its destinations; further cases cover a stand-in that cannot prove a span quiet, two
+sprites of one PRIM blending onto each other, a target at the depth surface's bytes and a sprite
+the stand-in takes. `ge-dst-window-mutants` compiles `src/rt/ge.c` six more times with
+`SR_GE_DST_WINDOW_MUTANT` (1: no settle, 2: one pixel short, 3: the depth surface checked only
+when dirty, 4: never opened, 5: kept across a taken primitive, 6: a copy taken when it opened).
 
 The same selftest covers the window the GE reads a display list in VRAM through (#3288). A
 list of 160 small skinned, lit, textured PRIMs in VRAM, with bone, world, material and vertex

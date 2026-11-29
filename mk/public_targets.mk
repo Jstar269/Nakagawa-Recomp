@@ -139,6 +139,7 @@ PUBLIC_TARGETS := \
 	asset-index-selftest \
 	fp-convert-selftest \
 	ge-tex-window-mutants \
+	ge-dst-window-mutants \
 	ge-float24-selftest \
 	ge-cpu-profile-validate-selftest \
 	ge-vertex-cache-mutants \
@@ -370,7 +371,8 @@ HELP_DESCRIPTION_code-capture-selftest := capture code installed at run time, tr
 HELP_DESCRIPTION_memory-watch-selftest := run the SR_WATCH store-watch selftest
 HELP_DESCRIPTION_asset-index-selftest := run the asset-index selftest
 HELP_DESCRIPTION_fp-convert-selftest := run the FPU conversion selftest
-HELP_DESCRIPTION_ge-tex-window-mutants := prove the GE CPU-profile selftest kills six broken texel read windows (no settle, one texel short, a depth surface checked only when dirty, every level from level 0, never opened, kept across a primitive the backend took)
+HELP_DESCRIPTION_ge-tex-window-mutants := prove the GE CPU-profile selftest kills eight broken texel read windows (no settle, one texel short, a depth surface checked only when dirty, every level from level 0, never opened, kept across a primitive the backend took, the GE status word refused, a depth surface refused instead of cut)
+HELP_DESCRIPTION_ge-dst-window-mutants := prove the GE CPU-profile selftest kills six broken blend destination read windows (no settle, one pixel short, a depth surface checked only when dirty, never opened, kept across a primitive the backend took, a copy taken at opening)
 HELP_DESCRIPTION_ge-float24-selftest := run the GE float24/row-sum/reciprocal reference selftest
 HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile validator selftest on the production GE object
 HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills four broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM)

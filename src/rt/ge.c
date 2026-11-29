@@ -1730,12 +1730,10 @@ unsigned long g_ge_vertex_vram_spans;
  * (vram_read_quiet), so neither does a load inside it. Those loads would still set
  * g_sr_vram_read_pending from what is pending, and so does this. Unlike ge_read_span, nothing
  * is collected: a span that needs it returns NULL and its loads collect what they read. */
-static const uint8_t *ge_vram_quiet_bytes(uint32_t addr, uint32_t bytes) {
-#ifdef SR_GE_VRAM_DECODER_CLI
-    (void)addr; (void)bytes;
-    return NULL;
-#else
-    if (!ge_vram_view_span(addr, bytes)) return NULL;
+#ifndef SR_GE_VRAM_DECODER_CLI
+/* ge_vram_quiet_bytes after its view check: the caller has shown [addr, addr + bytes) lies in
+ * one linear VRAM view with no capture recording reads. */
+static const uint8_t *ge_vram_quiet_viewed(uint32_t addr, uint32_t bytes) {
     if (g_sr_vram_read_pending) {
         const uint32_t canonical = sr_vram_cpu_address(addr);
         if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(canonical, bytes)) return NULL;
@@ -1746,6 +1744,16 @@ static const uint8_t *ge_vram_quiet_bytes(uint32_t addr, uint32_t bytes) {
             (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
     }
     return SR_HOST(addr);
+}
+#endif
+
+static const uint8_t *ge_vram_quiet_bytes(uint32_t addr, uint32_t bytes) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)addr; (void)bytes;
+    return NULL;
+#else
+    if (!ge_vram_view_span(addr, bytes)) return NULL;
+    return ge_vram_quiet_viewed(addr, bytes);
 #endif
 }
 
@@ -2867,72 +2875,198 @@ static void tex_decode_host_begin(const TexLevel *t) {
 }
 static void tex_decode_host_end(void) { s_tex_host = NULL; }
 
-/* ---- Texel read window (#3308) ----
+/* ---- Read windows: texels and blend destinations (#3308) ----
  * With a VRAM read pending (a dirty software depth surface, or bytes the renderer may hold
- * newer than guest VRAM), every MEM_R* of a VRAM texel takes the checked load: it prepares
- * its own bytes (sr_guest_vram_read_prepare_bytes, which calls the backend's vram_read), then
- * reads them. A textured primitive drawn by ge.c paid that for every texel it read, often
- * twice. The sampler instead settles a texture level's whole span once, the first time a
- * draw shades from it: one sr_guest_vram_read_prepare_bytes over the span collects what a
- * load of any byte in it would collect, then ge_vram_quiet_bytes must find nothing left to
- * collect. The draw's later texels in that span are then read from its host bytes, which are
+ * newer than guest VRAM), every MEM_R* of a VRAM byte takes the checked load: it prepares its
+ * own bytes (sr_guest_vram_read_prepare_bytes, which calls the backend's vram_read), then reads
+ * them. A primitive ge.c draws while a renderer is attached paid that for every texel it read
+ * and for every destination pixel its blend, logic op or mask read (with a renderer attached
+ * ge_fb_host keeps those on the accessors). A read window instead settles a span once, the
+ * first time a draw reads it: one sr_guest_vram_read_prepare_bytes over the span collects what
+ * a load of any byte in it would collect, then ge_vram_quiet_viewed must find nothing left to
+ * collect. The draw's later reads in that span are then served from its host bytes, which are
  * the bytes each checked load would have returned:
  *
- * - Nothing between two texel reads of one draw can make a byte of the span need collecting
- *   again, except a primitive the backend takes (a hook that returns "handled" may draw into
- *   VRAM) and ge.c's own depth writes, which stay in s_zbuf until materialized. The window is
+ * - Nothing between two reads of one draw can make a byte of the span need collecting again,
+ *   except a primitive the backend takes (a hook that returns "handled" may draw into VRAM)
+ *   and ge.c's own depth writes, which stay in s_zbuf until materialized. Both windows are
  *   dropped after every taken primitive and at the start and end of every draw (PRIM, BEZIER,
- *   SPLINE and each immediate-mode primitive), so it never outlives the GE state it was opened
- *   for, nor a block transfer or CLUT load. A span that meets the current depth surface, or the
- *   one s_zbuf holds, is never windowed: its texels keep the per-texel load, which materializes
- *   the software depth each time it is dirty.
- * - ge.c's colour writes land in guest VRAM, the bytes the host pointer reads, so a draw that
- *   textures from its own target sees its earlier pixels exactly as the checked load would.
- * - The span is the level's exact extent (tex_level_last plus the last texel's bytes), and a
- *   read outside it takes the checked load. Each mip level has its own window.
+ *   SPLINE and each immediate-mode primitive), so they never outlive the GE state they were
+ *   opened for, nor a block transfer or CLUT load. The bytes of the current depth surface and
+ *   of the one s_zbuf holds are cut out of every span (ge_span_pieces_open): reads there keep
+ *   the checked load, which materializes the software depth each time it is dirty.
+ * - ge.c's colour stores land in guest VRAM (through the accessors' write preparation), the
+ *   bytes the host pointer reads, so a later pixel of the same draw reads an earlier pixel's
+ *   result, and a draw that textures from its own target sees its pixels, exactly as the
+ *   checked load would. A write preparation can submit the renderer's queued work, but none of
+ *   it meets a quiet span (a queued draw over it would have made it not quiet).
+ * - The word at 0x04084000 is ordinary VRAM to these reads: ge.c's MEM_R16 reads its bytes
+ *   and MEM_R32 is ge_r32, which reads it as two halfwords, never sr_r32's GE status value.
+ *   So unlike ge_vram_view_span, a window may hold it. (Dead or Alive Paradise samples the
+ *   512 x 512 texture at its second framebuffer, 0x04044000: rows 0-271 are that framebuffer,
+ *   row 256 holds that word and rows 272-511 are the depth surface at 0x04088000. The whole
+ *   span was refused for both; now rows 0-271 are one window and rows 272-511 keep the checked
+ *   load.)
  *
- * Not windowed, as before: a texture in main RAM (its loads are plain), a VRAM mirror view or a
- * span past the 2 MiB view (ge_vram_view_span), a capture recording reads, block-compressed
- * formats (sample_dxt), and a span that is not quiet after its settle: that draw's texels then
- * take the per-texel load, with one failed check for the whole draw. SR_GE_TEX_WINDOW_DISABLE
- * (nonzero) turns the window off. g_ge_tex_slow_reads counts the sampler's texel loads (all but
- * the block-compressed ones) that still take the checked load with a read pending; perf.csv
- * has it as ge_tex_slow_reads, and the windows opened as ge_tex_windows.
+ * A texture level's span is its exact extent (tex_level_last plus the last texel's bytes), one
+ * window per mip level. A destination span runs from the scissor's first pixel to its last in
+ * the target, clipped to the columns and 272 rows pixel_in_bounds allows. A read outside the
+ * window's pieces takes the checked load. Not windowed, as before: main RAM (its loads are
+ * plain), a VRAM mirror view or a span past the 2 MiB view, a capture recording reads,
+ * block-compressed texels (sample_dxt), destination reads while a store watch, store context,
+ * last-writer record or heap watch is armed, and a piece that is not quiet after its settle:
+ * its reads then take the checked load, with one failed check for the whole draw.
  *
- * SR_GE_TEX_WINDOW_MUTANT (ge-tex-window-mutants only; never in a product build) breaks it:
- * 1 opens a window without settling its span, 2 opens it one texel short, 3 refuses only a
- * span that meets a depth surface already dirty when the window opens, 4 serves every level
- * from the level-0 window, 5 never opens a window (the per-texel load every texel took before
- * it) and 6 keeps the window across a primitive the backend takes. */
+ * SR_GE_TEX_WINDOW_DISABLE and SR_GE_DST_WINDOW_DISABLE (nonzero) turn either window off.
+ * g_ge_tex_slow_reads and g_ge_dst_slow_reads count the texel and destination loads that still
+ * take the checked load with a read pending in VRAM; perf.csv has them as ge_tex_slow_reads and
+ * ge_dst_slow_reads, and the pieces opened as ge_tex_windows and ge_dst_windows.
+ *
+ * SR_GE_TEX_WINDOW_MUTANT (ge-tex-window-mutants only; never in a product build) breaks the
+ * texel window: 1 opens it without settling, 2 one texel short, 3 cuts only a depth surface
+ * already dirty when it opens, 4 serves every level from the level-0 window, 5 never opens it
+ * (the per-texel load), 6 keeps it across a primitive the backend takes, 7 refuses a span
+ * holding the word at 0x04084000 and 8 refuses a span a depth surface meets instead of cutting
+ * it (7 and 8: the rule before the split). SR_GE_DST_WINDOW_MUTANT (ge-dst-window-mutants) breaks
+ * the destination window: 1 no settle, 2 one pixel short, 3 cuts only a dirty depth surface,
+ * 4 never opened, 5 kept across a taken primitive, 6 serves a copy taken when it opened, so a
+ * pixel does not see the draw's earlier stores. */
 #ifndef SR_GE_TEX_WINDOW_MUTANT
 #define SR_GE_TEX_WINDOW_MUTANT 0
 #endif
+#ifndef SR_GE_DST_WINDOW_MUTANT
+#define SR_GE_DST_WINDOW_MUTANT 0
+#endif
+enum {
+    GE_SPAN_PIECES = 3,                 /* a span less two cut intervals */
+    GE_PIECES_NO_SETTLE = 1u,           /* mutants only, from here on */
+    GE_PIECES_DEPTH_IF_DIRTY = 2u,
+    GE_PIECES_STATUS_RULE = 4u,
+    GE_PIECES_NO_SPLIT = 8u,
+};
+typedef struct {
+    uint32_t lo, hi;                    /* guest addresses [lo, hi) */
+    const uint8_t *host;                /* NULL: not quiet, the checked load */
+} GeSpanPiece;
+typedef struct {
+    GeSpanPiece p[GE_SPAN_PIECES];
+    uint32_t n;
+} GeSpanPieces;
+
+/* Settle and check [addr, addr + bytes) less the bytes of the current depth surface and of the
+ * one s_zbuf holds, piece by piece. *opened counts the quiet pieces; *refused the pieces that
+ * are not, or 1 when nothing is left after the cuts. A span outside one linear VRAM view, or
+ * with a capture recording reads, gets no piece and counts nothing. */
+static void ge_span_pieces_open(GeSpanPieces *w, uint32_t addr, uint32_t bytes, unsigned flags,
+                                unsigned long *opened, unsigned long *refused) {
+    w->n = 0;
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)addr; (void)bytes; (void)flags; (void)opened; (void)refused;
+#else
+    const uint32_t phys = SR_PHYS(addr);
+    if (g_ge_capture_active || bytes == 0u || !sr_vram_cpu_aperture(addr) || ((phys >> 21) & 1u) ||
+        (phys & 0x001FFFFFu) + (uint64_t)bytes > 0x00200000u)
+        return;
+    if ((flags & GE_PIECES_STATUS_RULE) && !ge_vram_view_span(addr, bytes)) return;
+    const uint32_t canonical = sr_vram_cpu_address(addr);
+    const uint32_t delta = addr - canonical;
+    uint64_t cut_lo[2], cut_hi[2];
+    unsigned ncut = 0;
+    uint32_t first, end;
+    if (s_zbuf_guest_valid && (!(flags & GE_PIECES_DEPTH_IF_DIRTY) || s_zbuf_guest_dirty) &&
+        ge_zbuf_guest_span_bounds(s_zbuf_guest_base, s_zbuf_guest_stride, &first, &end)) {
+        cut_lo[ncut] = first; cut_hi[ncut] = end; ncut++;
+    }
+    if (!(flags & GE_PIECES_DEPTH_IF_DIRTY)) {
+        uint32_t base = ge.zbp ? SR_PHYS(ge.zbp) : SR_VRAM_CPU_BASE;
+        if (base < 0x00200000u) base += SR_VRAM_CPU_BASE;
+        if (!ge_zbuf_guest_span_bounds(base, zbuf_stride(), &first, &end)) {
+            (*refused)++;
+            return;
+        }
+        cut_lo[ncut] = first; cut_hi[ncut] = end; ncut++;
+    }
+    if (ncut == 2u && cut_lo[1] < cut_lo[0]) {
+        const uint64_t l = cut_lo[0], h = cut_hi[0];
+        cut_lo[0] = cut_lo[1]; cut_hi[0] = cut_hi[1];
+        cut_lo[1] = l; cut_hi[1] = h;
+    }
+    const uint64_t hi = (uint64_t)canonical + bytes;
+    uint64_t cursor = canonical;
+    for (unsigned i = 0; i < ncut; i++) {
+        if (cut_hi[i] <= cursor || cut_lo[i] >= hi) continue;
+        if (flags & GE_PIECES_NO_SPLIT) {
+            (*refused)++;
+            return;
+        }
+        if (cut_lo[i] > cursor) {
+            w->p[w->n].lo = (uint32_t)cursor;
+            w->p[w->n].hi = (uint32_t)cut_lo[i];
+            w->n++;
+        }
+        if (cut_hi[i] > cursor) cursor = cut_hi[i];
+    }
+    if (cursor < hi) {
+        w->p[w->n].lo = (uint32_t)cursor;
+        w->p[w->n].hi = (uint32_t)hi;
+        w->n++;
+    }
+    if (w->n == 0u) {
+        (*refused)++;
+        return;
+    }
+    for (uint32_t i = 0; i < w->n; i++) {
+        GeSpanPiece *p = &w->p[i];
+        p->lo += delta;
+        p->hi += delta;
+        if (!(flags & GE_PIECES_NO_SETTLE)) sr_guest_vram_read_prepare_bytes(p->lo, p->hi - p->lo);
+        p->host = ge_vram_quiet_viewed(p->lo, p->hi - p->lo);
+        if (p->host) (*opened)++;
+        else (*refused)++;
+    }
+#endif
+}
+
+/* Host bytes of [a, a + width) when one quiet piece of w holds them all, or NULL. */
+static inline const uint8_t *ge_span_pieces_at(const GeSpanPieces *w, uint32_t a, uint32_t width) {
+    for (uint32_t i = 0; i < w->n; i++) {
+        const GeSpanPiece *p = &w->p[i];
+        if (a >= p->lo && (uint64_t)a + width <= p->hi) return p->host ? p->host + (a - p->lo) : NULL;
+    }
+    return NULL;
+}
+
 enum { GE_TEX_WINDOW_LEVELS = 8 };
 typedef struct {
-    const uint8_t *host;   /* host bytes of [addr, addr + bytes); NULL: not windowed this draw */
-    uint32_t addr, bufw, bytes;
+    GeSpanPieces pc;
+    uint32_t addr, bufw;
     int w, h, open;
 } GeTexWindow;
 static GeTexWindow s_tex_win[GE_TEX_WINDOW_LEVELS];
 static int s_tex_win_open;      /* a slot of s_tex_win is open */
 static int s_tex_win_shading;   /* shade() is sampling: the window may serve its texels */
-static int s_tex_window_on = -1;
+static int s_tex_window_on = -1, s_dst_window_on = -1;
 unsigned long g_ge_tex_slow_reads, g_ge_tex_window_reads, g_ge_tex_windows, g_ge_tex_window_refusals;
+unsigned long g_ge_dst_slow_reads, g_ge_dst_window_reads, g_ge_dst_windows, g_ge_dst_window_refusals;
 static unsigned long s_tex_perf_slow, s_tex_perf_windows;   /* already reported to perf */
+static unsigned long s_dst_perf_slow, s_dst_perf_windows;
 
-static int ge_tex_window_enabled(void) {
-    if (s_tex_window_on < 0) {
-        const char *disable = getenv("SR_GE_TEX_WINDOW_DISABLE");
-        s_tex_window_on = !(disable && disable[0] && strcmp(disable, "0") != 0);
+static int ge_window_env_on(int *cached, const char *name) {
+    if (*cached < 0) {
+        const char *disable = getenv(name);
+        *cached = !(disable && disable[0] && strcmp(disable, "0") != 0);
     }
-    return s_tex_window_on;
+    return *cached;
 }
+static int ge_tex_window_enabled(void) { return ge_window_env_on(&s_tex_window_on, "SR_GE_TEX_WINDOW_DISABLE"); }
+static int ge_dst_window_enabled(void) { return ge_window_env_on(&s_dst_window_on, "SR_GE_DST_WINDOW_DISABLE"); }
 
 void ge_tex_window_reload_env(void) {
     s_tex_window_on = -1;
+    s_dst_window_on = -1;
 }
 
-/* Close every level's window, and report the draw's texel counts to perf. */
+/* Close every level's texel window, and report the draw's texel counts to perf. */
 static void ge_tex_window_drop(void) {
     if (s_tex_win_open) {
         memset(s_tex_win, 0, sizeof s_tex_win);
@@ -2949,27 +3083,38 @@ static void ge_tex_window_drop(void) {
     s_tex_perf_windows = g_ge_tex_windows;
 }
 
-/* Whether the canonical VRAM span [canonical, canonical + bytes) meets the GE's current depth
- * surface or the surface s_zbuf holds. Either may hold depth newer than guest VRAM before
- * the draw ends, so such a span keeps the per-texel load. */
-static int ge_tex_window_meets_depth(uint32_t canonical, uint32_t bytes) {
-#if SR_GE_TEX_WINDOW_MUTANT == 3
-    return s_zbuf_guest_dirty && ge_zbuf_range_overlaps(canonical, bytes);
-#else
-    if (ge_zbuf_range_overlaps(canonical, bytes)) return 1;
-    uint32_t base = ge.zbp ? SR_PHYS(ge.zbp) : SR_VRAM_CPU_BASE;
-    if (base < 0x00200000u) base += SR_VRAM_CPU_BASE;
-    uint32_t first, end;
-    if (!ge_zbuf_guest_span_bounds(base, zbuf_stride(), &first, &end)) return 1;
-    return (uint64_t)canonical < end && first < (uint64_t)canonical + bytes;
+static GeSpanPieces s_dst_win;
+static int s_dst_win_open;
+#if SR_GE_DST_WINDOW_MUTANT == 6
+static uint8_t s_dst_win_copy[0x00200000u];
 #endif
+
+/* Close the destination window, and report the draw's destination counts to perf. */
+static void ge_dst_window_drop(void) {
+    s_dst_win_open = 0;
+    s_dst_win.n = 0;
+#ifndef SR_GE_VRAM_DECODER_CLI
+    if (sr_perf_enabled && (g_ge_dst_slow_reads != s_dst_perf_slow ||
+                            g_ge_dst_windows != s_dst_perf_windows)) {
+        sr_perf_ge_event(SR_PERF_GE_DST_SLOW_READ, (uint64_t)(g_ge_dst_slow_reads - s_dst_perf_slow));
+        sr_perf_ge_event(SR_PERF_GE_DST_WINDOW, (uint64_t)(g_ge_dst_windows - s_dst_perf_windows));
+    }
+#endif
+    s_dst_perf_slow = g_ge_dst_slow_reads;
+    s_dst_perf_windows = g_ge_dst_windows;
 }
 
-/* Host bytes of level t's span for the texel reads of this draw, or NULL: the per-texel load. */
-static const uint8_t *ge_tex_window(const TexLevel *t, uint32_t *bytes_out) {
+/* Both windows, at the start and end of a draw. */
+static void ge_read_windows_drop(void) {
+    ge_tex_window_drop();
+    ge_dst_window_drop();
+}
+
+/* Level t's pieces for the texel reads of this draw, or NULL: the per-texel load. */
+static const GeSpanPieces *ge_tex_window(const TexLevel *t) {
     if (!ge_tex_window_enabled()) return NULL;
 #if SR_GE_TEX_WINDOW_MUTANT == 5
-    (void)t; (void)bytes_out;
+    (void)t;
     return NULL;
 #else
 #if SR_GE_TEX_WINDOW_MUTANT == 4
@@ -2977,64 +3122,59 @@ static const uint8_t *ge_tex_window(const TexLevel *t, uint32_t *bytes_out) {
     t = &level0;
 #endif
     GeTexWindow *w = &s_tex_win[t->level % GE_TEX_WINDOW_LEVELS];
-    if (w->open && w->addr == t->addr && w->bufw == t->bufw && w->w == t->w && w->h == t->h) {
-        *bytes_out = w->bytes;
-        return w->host;
-    }
+    if (w->open && w->addr == t->addr && w->bufw == t->bufw && w->w == t->w && w->h == t->h)
+        return &w->pc;
     memset(w, 0, sizeof *w);
     w->open = 1;
     w->addr = t->addr; w->bufw = t->bufw; w->w = t->w; w->h = t->h;
     s_tex_win_open = 1;
-#ifdef SR_GE_VRAM_DECODER_CLI
-    return NULL;
-#else
     uint32_t bits;
     uint64_t last;
-    if (!tex_level_last(t, &bits, &last)) return NULL;
+    if (!tex_level_last(t, &bits, &last)) return &w->pc;
     uint64_t end = last + (ge.tex_swizzle ? 1u : (bits < 8u ? 1u : bits / 8u));
 #if SR_GE_TEX_WINDOW_MUTANT == 2
     end -= bits < 8u ? 1u : bits / 8u;
 #endif
-    if (end > 0x00200000u || !ge_vram_view_span(t->addr, (uint32_t)end)) return NULL;
-    const uint32_t bytes = (uint32_t)end;
-    if (ge_tex_window_meets_depth(sr_vram_cpu_address(t->addr), bytes)) {
-        g_ge_tex_window_refusals++;
-        return NULL;
-    }
-#if SR_GE_TEX_WINDOW_MUTANT != 1
-    sr_guest_vram_read_prepare_bytes(t->addr, bytes);
+    if (end > 0x00200000u) return &w->pc;
+    unsigned flags = 0u;
+#if SR_GE_TEX_WINDOW_MUTANT == 1
+    flags |= GE_PIECES_NO_SETTLE;
+#elif SR_GE_TEX_WINDOW_MUTANT == 3
+    flags |= GE_PIECES_DEPTH_IF_DIRTY;
+#elif SR_GE_TEX_WINDOW_MUTANT == 7
+    flags |= GE_PIECES_STATUS_RULE;
+#elif SR_GE_TEX_WINDOW_MUTANT == 8
+    flags |= GE_PIECES_NO_SPLIT;
 #endif
-    const uint8_t *host = ge_vram_quiet_bytes(t->addr, bytes);
-    if (!host) {
-        g_ge_tex_window_refusals++;
-        return NULL;
-    }
-    g_ge_tex_windows++;
-    w->host = host;
-    w->bytes = bytes;
-    *bytes_out = bytes;
-    return host;
-#endif
+    ge_span_pieces_open(&w->pc, t->addr, (uint32_t)end, flags, &g_ge_tex_windows, &g_ge_tex_window_refusals);
+    return &w->pc;
 #endif
 }
 
 /* A primitive the backend took may have drawn into VRAM: no window survives it. */
 #if SR_GE_TEX_WINDOW_MUTANT == 6
-#define GE_TEX_WINDOW_TAKEN() ((void)0)
+#define GE_TEX_WINDOW_TAKEN_DROP() ((void)0)
 #else
-#define GE_TEX_WINDOW_TAKEN() ge_tex_window_drop()
+#define GE_TEX_WINDOW_TAKEN_DROP() ge_tex_window_drop()
 #endif
+#if SR_GE_DST_WINDOW_MUTANT == 5
+#define GE_DST_WINDOW_TAKEN_DROP() ((void)0)
+#else
+#define GE_DST_WINDOW_TAKEN_DROP() ge_dst_window_drop()
+#endif
+#define GE_READ_WINDOWS_TAKEN() (GE_TEX_WINDOW_TAKEN_DROP(), GE_DST_WINDOW_TAKEN_DROP())
 
 /* One texel load of level t by the sampler: through the decode's host pointer, the draw's
  * window, or the checked load. */
 static inline const uint8_t *ge_tex_window_at(const TexLevel *t, uint32_t a, uint32_t width) {
     if (!s_tex_win_shading || !sr_vram_cpu_aperture(a)) return NULL;
-    uint32_t bytes = 0;
-    const uint8_t *host = ge_tex_window(t, &bytes);
-    const uint32_t off = a - t->addr;
-    if (!host || bytes < width || off > bytes - width) return NULL;
-    g_ge_tex_window_reads++;
-    return host + off;
+    const GeSpanPieces *pc = ge_tex_window(t);
+#if SR_GE_TEX_WINDOW_MUTANT == 4
+    a = a - t->addr + tex_level(0u).addr;   /* the level's offset into level 0's window */
+#endif
+    const uint8_t *host = pc ? ge_span_pieces_at(pc, a, width) : NULL;
+    if (host) g_ge_tex_window_reads++;
+    return host;
 }
 static inline void ge_tex_note_slow(uint32_t a) {
     if (g_sr_vram_read_pending && sr_vram_cpu_aperture(a)) g_ge_tex_slow_reads++;
@@ -3552,12 +3692,18 @@ void ge_fb_access_counts(unsigned long long *direct, unsigned long long *accesso
     if (accessor) *accessor = s_fb_accessor_accesses;
 }
 
+static const uint8_t *ge_dst_window_at(uint32_t addr, uint32_t width);
+
+/* A destination load: in place (ge_fb_host), through the draw's destination window, or the
+ * checked load. */
 static uint32_t ge_fb_load(uint32_t addr, int is32) {
-    uint8_t *host = ge_fb_host(addr, is32 ? 4u : 2u);
+    const uint8_t *host = ge_fb_host(addr, is32 ? 4u : 2u);
+    if (!host) host = ge_dst_window_at(addr, is32 ? 4u : 2u);
     if (host) {
         if (is32) { uint32_t v; memcpy(&v, host, 4); return v; }
         uint16_t v; memcpy(&v, host, 2); return v;
     }
+    if (g_sr_vram_read_pending && sr_vram_cpu_aperture(addr)) g_ge_dst_slow_reads++;
     return is32 ? MEM_R32(addr) : MEM_R16(addr);
 }
 
@@ -3663,6 +3809,65 @@ static int pixel_in_bounds(int x, int y) {
                y >= ge.scis_y1 && y <= ge.scis_y2;
     return x >= 0 && x < raster_columns() && y >= 0 && y < 272 &&
            x >= ge.scis_x1 && x <= ge.scis_x2 && y >= ge.scis_y1 && y <= ge.scis_y2;
+}
+
+/* The destination window ("Read windows" above): host bytes of the destination [addr,
+ * addr + width) when the draw's window holds them, or NULL. ge_fb_load asks only after
+ * ge_fb_host declined, so only a renderer attached, a store watch or capture, or the live depth
+ * surface brought it here; the window serves the first alone. */
+static const uint8_t *ge_dst_window_at(uint32_t addr, uint32_t width) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)addr; (void)width;
+    return NULL;
+#else
+    if (!s_gpu || g_ge_capture_active || g_sr_mem_watch_count || g_sr_store_context_pc ||
+        g_sr_last_writer_enabled || g_sr_heap_watch || SR_WATCH_ACTIVE() || !ge_dst_window_enabled())
+        return NULL;
+#if SR_GE_DST_WINDOW_MUTANT == 4
+    (void)addr; (void)width;
+    return NULL;
+#else
+    if (!s_dst_win_open) {
+        s_dst_win_open = 1;
+        s_dst_win.n = 0;
+        const uint32_t stride = ge.fbw ? ge.fbw : 512u;
+        const uint32_t bpp = (ge.fbfmt & 3) == 3 ? 4u : 2u;
+        const int x1 = ge.scis_x1 > 0 ? (int)ge.scis_x1 : 0, y1 = ge.scis_y1 > 0 ? (int)ge.scis_y1 : 0;
+        const int x2 = (int)ge.scis_x2 < raster_columns() - 1 ? (int)ge.scis_x2 : raster_columns() - 1;
+        const int y2 = (int)ge.scis_y2 < 271 ? (int)ge.scis_y2 : 271;
+        if (x1 <= x2 && y1 <= y2) {
+            const uint64_t lo = (uint64_t)ge_fb_addr() + ((uint64_t)y1 * stride + (uint64_t)x1) * bpp;
+            uint64_t hi = (uint64_t)ge_fb_addr() + ((uint64_t)y2 * stride + (uint64_t)x2 + 1u) * bpp;
+#if SR_GE_DST_WINDOW_MUTANT == 2
+            hi -= bpp;
+#endif
+            /* A target running past its 2 MiB view: its last rows keep the checked load. */
+            const uint64_t view_end = (lo & ~UINT64_C(0x001FFFFF)) + 0x00200000u;
+            if (hi > view_end) hi = view_end;
+            unsigned flags = 0u;
+#if SR_GE_DST_WINDOW_MUTANT == 1
+            flags |= GE_PIECES_NO_SETTLE;
+#elif SR_GE_DST_WINDOW_MUTANT == 3
+            flags |= GE_PIECES_DEPTH_IF_DIRTY;
+#endif
+            if (hi > lo && hi <= UINT32_MAX)
+                ge_span_pieces_open(&s_dst_win, (uint32_t)lo, (uint32_t)(hi - lo), flags,
+                                    &g_ge_dst_windows, &g_ge_dst_window_refusals);
+#if SR_GE_DST_WINDOW_MUTANT == 6
+            for (uint32_t i = 0; i < s_dst_win.n; i++) {
+                GeSpanPiece *p = &s_dst_win.p[i];
+                if (!p->host) continue;
+                memcpy(s_dst_win_copy + (p->lo & 0x001FFFFFu), p->host, p->hi - p->lo);
+                p->host = s_dst_win_copy + (p->lo & 0x001FFFFFu);
+            }
+#endif
+        }
+    }
+    const uint8_t *host = ge_span_pieces_at(&s_dst_win, addr, width);
+    if (host) g_ge_dst_window_reads++;
+    return host;
+#endif
+#endif
 }
 
 static uint32_t read_fb_raw(int x, int y) {
@@ -4644,7 +4849,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
         int handled = s_gpu->tri(A, B, C, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
+        if (handled) { s_stat.gpuprim++; GE_READ_WINDOWS_TAKEN(); return; }
     }
 
     float area=(B->x-A->x)*(C->y-A->y)-(C->x-A->x)*(B->y-A->y);
@@ -4891,7 +5096,7 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         int handled = s_gpu->line(A, B, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
+        if (handled) { s_stat.gpuprim++; GE_READ_WINDOWS_TAKEN(); return; }
     }
     float dx=B->x-A->x, dy=B->y-A->y;
     float len=fmaxf(fabsf(dx),fabsf(dy));
@@ -4956,7 +5161,7 @@ static void draw_point_vtx(const Vtx *A, int persp) {
         int handled = s_gpu->point(A, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
+        if (handled) { s_stat.gpuprim++; GE_READ_WINDOWS_TAKEN(); return; }
     }
     if (!zrange_ok(A->z, persp)) { if (s_stat_on > 0) s_stat.zrange++; return; }
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
@@ -6167,7 +6372,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         int handled = s_gpu->sprite(p0, p1, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
+        if (handled) { s_stat.gpuprim++; GE_READ_WINDOWS_TAKEN(); return; }
     }
 
     int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
@@ -7231,7 +7436,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
     int taken = s_gpu->tnl_prim(&prim);
     ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
     if (!taken) { tnl_decline(GE_TNL_WHY_BACKEND); return 0; }
-    GE_TEX_WINDOW_TAKEN();
+    GE_READ_WINDOWS_TAKEN();
     s_tnl_taken++;
     s_tnl_window.taken++;
     s_stat.gpuprim += n / 3u;
@@ -8410,7 +8615,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int 
     ge_note_mip_draw();
     if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
 
-    ge_tex_window_drop();
+    ge_read_windows_drop();
     if (type == 0) {
         draw_point_vtx(a, 0);
     } else if (type == 1 || type == 2) {
@@ -8425,7 +8630,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int 
         }
         raster_tri_and_wings(&ta, &tb, c, 0);
     }
-    ge_tex_window_drop();
+    ge_read_windows_drop();
 
     ge.tex_enable = old_tex;
     ge.cull_enable = old_cull;
@@ -9164,9 +9369,9 @@ static void ge_cmd_prim(uint32_t op, uint32_t prim_cmd, uint32_t list_addr, int 
             sr_flight_record(SR_FLIGHT_CLASS_GE, SR_FLIGHT_KIND_GE_DRAW,
                              list_addr, prim_cmd, (op >> 16) & 7u, op & 0xffffu);
         if (s_ge_timing_model) ge_time_prim_begin(op, 0);
-        ge_tex_window_drop();
+        ge_read_windows_drop();
         draw_prim(op, prim_index, list_addr, prim_cmd);
-        ge_tex_window_drop();
+        ge_read_windows_drop();
         s_ge_prim_vtx_share = 0.0;
         if (s_cpu_profile) {
             s_cpu_profile_stats.primitive_commands++;
@@ -9185,9 +9390,9 @@ static void ge_cmd_patch(uint32_t op, uint32_t cmd) {
                 (uint64_t)(op & 0xFFu) * (uint64_t)((op >> 8) & 0xFFu);
         }
         if (s_ge_timing_model) ge_time_prim_begin(op, 1);
-        ge_tex_window_drop();
+        ge_read_windows_drop();
         draw_patch(op, cmd == GE_SPLINE);
-        ge_tex_window_drop();
+        ge_read_windows_drop();
         s_ge_prim_vtx_share = 0.0;
         if (s_cpu_profile) s_cpu_profile_stats.primitive_commands++;
         ge_cpu_profile_end(GE_CPU_PRIMITIVE, profile_started);

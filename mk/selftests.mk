@@ -479,7 +479,7 @@ ge-cpu-profile-validate-selftest: $(RT_GE_O)
 
 native-core-tests: ge-cpu-profile-validate-selftest ge-vertex-cache-mutants
 
-native-core-tests: ge-tex-window-mutants
+native-core-tests: ge-tex-window-mutants ge-dst-window-mutants
 
 # ge-tex-window-mutants — the selftest's texel window cases (#3308) must kill each
 # SR_GE_TEX_WINDOW_MUTANT in ge.c: 1 opens a window without settling its span, so the scene's
@@ -490,19 +490,24 @@ native-core-tests: ge-tex-window-mutants
 # level from the level-0 window, so the mip cell's level-1 draw shows level 0's texels; 5
 # never opens a window (the per-texel load every texel took before it), so the scene's
 # textured PRIMs open none; 6 keeps the window across a sprite the backend stand-in takes, so
-# the taken cell's third sprite reads guest VRAM past the backend's newer texel. Each builds
-# its own ge.c object and binary in its own subdirectory, must fail with its own message, and
-# must fail no case outside the texel window's.
+# the taken cell's third sprite reads guest VRAM past the backend's newer texel; 7 refuses a
+# span holding the word at 0x04084000 and 8 refuses a span a depth surface meets instead of
+# cutting the surface out (the rules before the split), so the split scene's texels, a
+# framebuffer textured past its rows into the depth surface, take the checked load. Each
+# builds its own ge.c object and binary in its own subdirectory, must fail with its own
+# message, and must fail no case outside the texel window's.
 ge-tex-window-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-tex-window-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5 6; do \
+	@for m in 1 2 3 4 5 6 7 8; do \
 		case $$m in \
 			1) kill="FAIL tex_window\[scene\]: a texture span was not quiet after its settle";; \
 			2) kill="FAIL tex_window\[scene\]: texel loads took the checked load beside the window";; \
 			3) kill="FAIL tex_window\[depth\]: a texel read stale depth \(window on\)";; \
 			4) kill="FAIL tex_window\[mip\]: level 1 read another level's texels \(window on\)";; \
 			5) kill="FAIL tex_window\[scene\]: a textured primitive opened no window";; \
+			7) kill="FAIL tex_window\[split\]: texel loads took the checked load beside the window";; \
+			8) kill="FAIL tex_window\[split\]: the target rows were not one window per PRIM";; \
 			*) kill="FAIL tex_window\[taken\]: a texel was read past a primitive the backend took \(window on\)";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-tex-window-mutants/ge_tex_window_mutant$$m.o; \
@@ -515,6 +520,41 @@ ge-tex-window-mutants: $(RT_GE_O)
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "texel window mutant $$m failed for another reason" >&2; exit 1; fi; \
 		if grep -E "^FAIL " $$bin.log | grep -Ev "^FAIL tex_window\[" >/dev/null; then cat $$bin.log; echo "texel window mutant $$m also broke a case outside the texel window" >&2; exit 1; fi; \
 		echo "ge-tex-window-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+# ge-dst-window-mutants — the selftest's destination window cases (#3308) must kill each
+# SR_GE_DST_WINDOW_MUTANT in ge.c: 1 opens the window without settling its span, so the
+# scene's target span holding the stand-in's pending pixel is refused; 2 opens it one pixel
+# short, so the scissor's last pixel takes the checked load; 3 cuts only a depth surface
+# already dirty when it opens, so the depth cell's target at the depth surface's bytes is
+# windowed; 4 never opens it (the per-pixel load), so the scene's PRIMs open none; 5 keeps it
+# across a sprite the backend stand-in takes, so the taken cell's third sprite blends onto
+# guest VRAM past the backend's newer pixel; 6 serves a copy taken when it opened, so the own
+# cell's second sprite does not blend onto the first one's stores. Each builds its own ge.c
+# object and binary, must fail with its own message, and must fail no case outside the
+# destination window's.
+ge-dst-window-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-dst-window-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5 6; do \
+		case $$m in \
+			1) kill="FAIL dst_window\[scene\]: a target span was not quiet after its settle";; \
+			2) kill="FAIL dst_window\[scene\]: destination loads took the checked load beside the window";; \
+			3) kill="FAIL dst_window\[depth\]: the target span inside the depth surface was windowed";; \
+			4) kill="FAIL dst_window\[scene\]: a blended primitive opened no destination window";; \
+			5) kill="FAIL dst_window\[taken\]: a destination was read past a primitive the backend took \(window on\)";; \
+			*) kill="FAIL dst_window\[own\]: a pixel did not blend onto the same draw's earlier store \(window on\)";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-dst-window-mutants/ge_dst_window_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-dst-window-mutants/ge_dst_window_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_DST_WINDOW_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "destination window mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "destination window mutant $$m failed for another reason" >&2; exit 1; fi; \
+		if grep -E "^FAIL " $$bin.log | grep -Ev "^FAIL dst_window\[" >/dev/null; then cat $$bin.log; echo "destination window mutant $$m also broke a case outside the destination window" >&2; exit 1; fi; \
+		echo "ge-dst-window-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # ge-vertex-cache-mutants — the selftest's vertex cache case must kill each

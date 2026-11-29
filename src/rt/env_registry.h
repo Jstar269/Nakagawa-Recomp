@@ -122,6 +122,7 @@
     X("SR_GE_CAPTURE_MIN_PRIMS", "number", "1", "ge.c", "Minimum primitive count a frame needs before the GE capture is written.") \
     X("SR_GE_CAPTURE_PATH", "path", "logs/ge_capture.ngef", "ge.c", "Output file path for the GE command capture.") \
     X("SR_GE_CPU_PROFILE", "flag-nonzero", "off", "ge.c", "Enables CPU-side GE profiling counters; SR_GPU_CPU_PROFILE also enables it.") \
+    X("SR_GE_DST_WINDOW_DISABLE", "flag-nonzero", "off (destination window enabled)", "ge.c", "When nonzero, the GE reads each destination pixel with its own checked load while a renderer is attached, instead of settling the target span once per draw.") \
     X("SR_GE_ENQUEUE_TRACE", "flag-presence", "off", "hle_route.c", "Enables tracing of GE list enqueue calls in the route code.") \
     X("SR_GE_ENQUEUE_TRACE_WINDOWS", "list", "unset: trace off", "hle_ge.c", "Comma-separated FIRST-LAST ranges of GE enqueue ordinals to trace; an invalid value disables the trace.") \
     X("SR_GE_LIST_WINDOW_DISABLE", "flag-nonzero", "off (list window enabled)", "ge.c", "When nonzero, the GE reads every display-list word in VRAM with its own checked load instead of one check per window of words.") \

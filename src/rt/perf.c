@@ -559,7 +559,7 @@ static void csv_header(FILE *csv) {
           "ge_wait_render_ms,ge_wait_snapshot_ms,ge_wait_texup_ms,ge_wait_targetup_ms,ge_wait_depthup_ms,ge_wait_depthread_ms,ge_wait_targetread_ms,ge_wait_xfer_ms,ge_wait_init_ms,ge_wait_mixed_ms,"
           "shblend_states,shblend_draws,shblend_batches,shblend_fb16,shblend_dither,shblend_absdiff,shblend_double_dst_alpha,shblend_double_src_alpha_dst,shblend_dual_fix,"
           "snapshot_requests,snapshot_cache_hits,snapshot_copies,"
-          "ge_tex_slow_reads,ge_tex_windows,ge_vram_read_prepares,"
+          "ge_tex_slow_reads,ge_tex_windows,ge_vram_read_prepares,ge_dst_slow_reads,ge_dst_windows,"
           "aot_ms,aot_calls,aot_instructions,interp_ms,interp_calls,interp_instructions,aot_to_interp,interp_to_aot,"
           "vfpu_ms,vfpu_count,vfpu_interp_count,vfpu_aot_count,vfpu_errors,vfpu_interp_ms,vfpu_aot_ms,"
           "vfpu_load_count,vfpu_store_count,vfpu_arithmetic_count,vfpu_prefix_count,vfpu_other_count,"
