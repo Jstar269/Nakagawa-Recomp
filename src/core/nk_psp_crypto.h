@@ -8,7 +8,7 @@
  * only.  Every key, seed, XOR pad and curve value arrives at run time
  * through a KeyStore: the built-in game tables (nk_psp_builtin_keys.c), or a key
  * file given to nk_decrypt for synthetic tests.  A missing entry fails closed with its exact name.
- * Firmware containers are refused by name before any key lookup.
+ * The firmware refusal (by tag, form or disc path) runs before any key lookup.
  */
 
 #ifndef NK_PSP_CRYPTO_H
@@ -39,7 +39,7 @@ enum {
     NK_PSP_ERR_UNSUPPORTED = -6, /* container form or mode not enabled */
     NK_PSP_ERR_DECOMPRESS = -7,  /* payload decompression failed */
     NK_PSP_ERR_INTERNAL = -8,
-    NK_PSP_ERR_FIRMWARE = -9,    /* firmware container: never decrypted */
+    NK_PSP_ERR_FIRMWARE = -9,    /* refused as firmware */
     NK_PSP_ERR_CONTEXT = -10,    /* needs the user's console (fuse ID, licence) */
     NK_PSP_ERR_PSONE = -11,      /* PSOne Classic package: out of scope */
     NK_PSP_ERR_CANCELLED = -12   /* the caller cancelled; nothing was kept */

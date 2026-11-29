@@ -6,6 +6,7 @@
 #include "cover_art.h"
 #include "nk_json.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,17 +32,10 @@ static bool is_unreserved_uri_byte(unsigned char c) {
            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
 }
 
-static int hex_nibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static bool normalize_sha1_lower(const char *sha1_hex, char out[41]) {
     if (!sha1_hex || strlen(sha1_hex) != 40u) return false;
     for (size_t i = 0u; i < 40u; i++) {
-        int nib = hex_nibble(sha1_hex[i]);
+        int nib = nk_hex_nibble(sha1_hex[i]);
         if (nib < 0) return false;
         out[i] = (char)(nib < 10 ? '0' + nib : 'a' + (nib - 10));
     }

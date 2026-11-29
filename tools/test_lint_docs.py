@@ -1938,10 +1938,15 @@ class RecompListingMetadataTests(unittest.TestCase):
         # README.md carries the wording the listing follows; both move together.
         self.assertIn(
             "Nakagawa decrypts your own disc locally with the public game key tables PPSSPP ships", readme)
-        self.assertIn("never decrypts firmware", readme)
+        # The firmware claim describes what the boundary does (it refuses system software by
+        # tag, form and disc path; docs/SETUP.md, Encrypted executables), not a "never" the
+        # code does not guarantee (#3235).
+        self.assertIn("it is built to refuse PSP system software", readme)
         self.assertNotIn("does not decrypt", notes)
         self.assertIn("decrypts your own disc locally", notes)
-        self.assertIn("never decrypts firmware", notes)
+        self.assertIn("it is built to refuse PSP system software", notes)
+        for text in (readme, notes):
+            self.assertNotIn("never decrypts firmware", text)
         # The key claim names the console-bound keys the project never ships, not the public
         # game key tables src/core/nk_psp_builtin_keys.c does ship.
         self.assertIn("console-bound keys", notes)

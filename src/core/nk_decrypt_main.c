@@ -6,7 +6,7 @@
  * binary.  It decrypts with the built-in game tables;
  * --key-file replaces them with a JSON key file, which the
  * synthetic tests use.  A missing entry fails closed naming the exact
- * entry required, and firmware is refused before any key lookup.
+ * entry required, and the firmware refusal runs before any key lookup.
  *
  * Subcommands:
  *   kat    --vector {aes-ecb|aes-cbc|aes-cmac|sha1}

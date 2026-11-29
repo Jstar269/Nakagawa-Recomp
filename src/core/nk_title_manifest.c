@@ -28,32 +28,6 @@
 #include <pthread.h>
 #endif
 
-/* ASCII-only case-insensitive compare.
- *
- * strcasecmp is POSIX and _stricmp is Win32, so every call site needed its own
- * #if -- and under -std=c99 on Linux strcasecmp is not declared at all, which
- * left the native build emitting an implicit-declaration warning there while
- * staying clean on Windows. Both are also locale-sensitive: in a Turkish
- * locale 'I' and 'i' do not fold onto each other, so whether two manifest
- * module names counted as duplicates depended on the host's locale. Manifest
- * identifiers are ASCII by schema, so fold them as ASCII and keep the answer
- * the same on every host. */
-static int nk_ascii_lower(int c) {
-    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
-}
-
-static int nk_ascii_casecmp(const char *a, const char *b) {
-    if (!a || !b) return a == b ? 0 : (a ? 1 : -1);
-    while (*a && *b) {
-        int ca = nk_ascii_lower((unsigned char)*a);
-        int cb = nk_ascii_lower((unsigned char)*b);
-        if (ca != cb) return ca - cb;
-        a++;
-        b++;
-    }
-    return nk_ascii_lower((unsigned char)*a) - nk_ascii_lower((unsigned char)*b);
-}
-
 /* Mirrors MAX_TITLE_MODULES in tools/title_manifest.py: the disc module-discovery cap. */
 /* The catalog limits come from the generated nk_title_catalog.h, so a manifest
  * this parser accepts always fits the catalog's registry and snapshot copies. */

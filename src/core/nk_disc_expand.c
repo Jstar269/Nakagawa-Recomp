@@ -797,15 +797,6 @@ static void put_le64(uint8_t *p, uint64_t value) {
     for (int i = 0; i < 8; i++) p[i] = (uint8_t)(value >> (8 * i));
 }
 
-static void hex_encode(const uint8_t *bytes, size_t count, char *out) {
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < count; i++) {
-        out[i * 2u] = hex[bytes[i] >> 4];
-        out[i * 2u + 1u] = hex[bytes[i] & 15u];
-    }
-    out[count * 2u] = '\0';
-}
-
 #define NK_DISC_UNREADABLE_SOURCE                                                          \
     "The file could not be read to its end, so Nakagawa could not tell whether it was "  \
     "added before. Check that the drive it is on is connected, then add it again. "      \
@@ -858,7 +849,7 @@ bool nk_disc_file_identity(const char *path, const NkDiscExpandCallbacks *callba
     source_close(&source);
     if (!ok) return false;
     nk_sha256_finish(&ctx, digest);
-    hex_encode(digest, sizeof(digest), out);
+    nk_hex_encode(digest, sizeof(digest), out);
     if (out_bytes) *out_bytes = done;
     return true;
 }
@@ -896,7 +887,7 @@ static bool disc_fingerprint(const char *path, NkDiscFormat format, uint64_t siz
     SHAUpdate(&ctx, head, (int)head_len);
     SHAFinal(digest, &ctx);
     free(head);
-    hex_encode(digest, NK_DISC_LEGACY_FINGERPRINT_CHARS / 2u, out);
+    nk_hex_encode(digest, NK_DISC_LEGACY_FINGERPRINT_CHARS / 2u, out);
     return true;
 }
 

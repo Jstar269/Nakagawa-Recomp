@@ -25,22 +25,6 @@
  * String Helpers
  * -------------------------------------------------------------------------- */
 
-static int nk_ascii_lower(int c) {
-    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
-}
-
-static int nk_ascii_casecmp(const char *a, const char *b) {
-    if (!a || !b) return a == b ? 0 : (a ? 1 : -1);
-    while (*a && *b) {
-        int ca = nk_ascii_lower((unsigned char)*a);
-        int cb = nk_ascii_lower((unsigned char)*b);
-        if (ca != cb) return ca - cb;
-        a++;
-        b++;
-    }
-    return nk_ascii_lower((unsigned char)*a) - nk_ascii_lower((unsigned char)*b);
-}
-
 static void diag_set(char *buf, size_t sz, const char *fmt, ...) {
     if (!buf || sz == 0) return;
     va_list ap;

@@ -1674,11 +1674,6 @@ static void decode_vtype(uint32_t vt, VFmt *v) {
     v->stride = v->one_stride * v->morph_n;
 }
 
-/* Vertex attribute loads. A vertex's fields, morph targets included, all lie in
- * [addr, addr + stride). When that span is in main RAM (so outside the VRAM window) and no
- * capture is recording reads, each field is loaded straight from its host bytes: the value
- * the checked MEM_R* accessors return there, without a range and aperture test and a call
- * per field. vtx_linear_begin decides it once per vertex and vtx_linear_end turns it off. */
 /* Host bytes of a guest span wholly inside main RAM, or NULL when the span leaves RAM or a
  * capture must see each read: there MEM_R* has no side effect a plain load would skip. */
 static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
@@ -1693,42 +1688,87 @@ static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
 #endif
 }
 
-/* ge_ram_span, or else a span inside one unswizzled VRAM view (the 0x040 and 0x044 windows):
- * pending GPU writes to it are materialized once here, as sr_r32 does for each word. A span
- * holding the word at 0x04084000 stays on the scalar path, whose ge_r32 reads it from VRAM
- * as this one would, not as the CPU's GE status word. */
+/* Whether a span lies inside one unswizzled VRAM view (the 0x040 and 0x044 windows), where
+ * SR_HOST maps it to one run of host bytes, with no capture recording reads. A span holding the
+ * word at 0x04084000 stays on the scalar path, whose ge_r32 reads it from VRAM as a span would,
+ * not as the CPU's GE status word. */
+#ifndef SR_GE_VRAM_DECODER_CLI
+static int ge_vram_view_span(uint32_t addr, uint32_t bytes) {
+    const uint32_t phys = SR_PHYS(addr);
+    if (g_ge_capture_active || bytes == 0u || !sr_vram_cpu_aperture(addr) || ((phys >> 21) & 1u) ||
+        (phys & 0x001FFFFFu) + (uint64_t)bytes > 0x00200000u)
+        return 0;
+    return !(addr <= 0x04084003u && (uint64_t)addr + bytes > 0x04084000u);
+}
+#endif
+
+/* ge_ram_span, or else a span of ge_vram_view_span: pending GPU writes to it are materialized
+ * once here, as sr_r32 does for each word. */
 static const uint8_t *ge_read_span(uint32_t addr, uint32_t bytes) {
     const uint8_t *ram = ge_ram_span(addr, bytes);
     if (ram) return ram;
 #ifdef SR_GE_VRAM_DECODER_CLI
     return NULL;
 #else
-    const uint32_t phys = SR_PHYS(addr);
-    if (g_ge_capture_active || bytes == 0u || !sr_vram_cpu_aperture(addr) || ((phys >> 21) & 1u) ||
-        (phys & 0x001FFFFFu) + (uint64_t)bytes > 0x00200000u)
-        return NULL;
-    if (addr <= 0x04084003u && (uint64_t)addr + bytes > 0x04084000u) return NULL;
+    if (!ge_vram_view_span(addr, bytes)) return NULL;
     sr_guest_vram_read_prepare_bytes(addr, bytes);
     return SR_HOST(addr);
 #endif
 }
 
-static int s_vtx_linear;
+unsigned long g_ge_vertex_vram_spans;
+
+/* A span of ge_read_span's VRAM views that the scalar MEM_R* loads of any bytes inside it would
+ * read as they are: a load prepares only the bytes it reads (sr_guest_vram_read_prepare_bytes),
+ * and the span overlaps no dirty software depth and nothing the renderer would collect
+ * (vram_read_quiet), so neither does a load inside it. Those loads would still set
+ * g_sr_vram_read_pending from what is pending, and so does this. Unlike ge_read_span, nothing
+ * is collected: a span that needs it returns NULL and its loads collect what they read. */
+static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)addr; (void)bytes;
+    return NULL;
+#else
+    if (!ge_vram_view_span(addr, bytes)) return NULL;
+    if (g_sr_vram_read_pending) {
+        const uint32_t canonical = sr_vram_cpu_address(addr);
+        if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(canonical, bytes)) return NULL;
+        if (s_gpu && s_gpu->vram_read &&
+            !(s_gpu->vram_read_quiet && s_gpu->vram_read_quiet(canonical, bytes)))
+            return NULL;
+        g_sr_vram_read_pending = s_zbuf_guest_dirty ||
+            (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
+    }
+    g_ge_vertex_vram_spans++;
+    return SR_HOST(addr);
+#endif
+}
+
+/* Vertex attribute loads. A vertex's fields, morph targets included, all lie in
+ * [addr, addr + stride). When that span is in main RAM (so outside the VRAM window) or is a
+ * quiet VRAM span, and no capture is recording reads, each field is loaded straight from its
+ * host bytes: the value the checked MEM_R* accessors return there, without a range and aperture
+ * test, a call per field and, in VRAM, a read preparation per field. vtx_linear_begin decides it
+ * once per vertex and vtx_linear_end turns it off. */
+static const uint8_t *s_vtx_bytes;   /* the vertex's host bytes, or NULL: every load is MEM_R* */
+static uint32_t s_vtx_addr;
 
 static void vtx_linear_begin(uint32_t addr, const VFmt *v) {
-    s_vtx_linear = ge_ram_span(addr, (uint32_t)v->stride) != NULL;
+    s_vtx_addr = addr;
+    s_vtx_bytes = ge_ram_span(addr, (uint32_t)v->stride);
+    if (!s_vtx_bytes) s_vtx_bytes = ge_vram_quiet_span(addr, (uint32_t)v->stride);
 }
-static void vtx_linear_end(void) { s_vtx_linear = 0; }
+static void vtx_linear_end(void) { s_vtx_bytes = NULL; }
 
 static inline uint8_t vtx_r8(uint32_t a) {
-    return s_vtx_linear ? *SR_HOST_LINEAR(a) : MEM_R8(a);
+    return s_vtx_bytes ? s_vtx_bytes[a - s_vtx_addr] : MEM_R8(a);
 }
 static inline uint16_t vtx_r16(uint32_t a) {
-    if (s_vtx_linear) { uint16_t v; memcpy(&v, SR_HOST_LINEAR(a), sizeof v); return v; }
+    if (s_vtx_bytes) { uint16_t v; memcpy(&v, s_vtx_bytes + (a - s_vtx_addr), sizeof v); return v; }
     return MEM_R16(a);
 }
 static inline uint32_t vtx_r32(uint32_t a) {
-    if (s_vtx_linear) { uint32_t v; memcpy(&v, SR_HOST_LINEAR(a), sizeof v); return v; }
+    if (s_vtx_bytes) { uint32_t v; memcpy(&v, s_vtx_bytes + (a - s_vtx_addr), sizeof v); return v; }
     return MEM_R32(a);
 }
 

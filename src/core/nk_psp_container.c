@@ -9,7 +9,7 @@
  * container reports MALFORMED_INPUT rather than a key diagnostic,
  * and a well-formed one reports exactly the key entry it needs.
  *
- * Firmware is never decrypted (AGENTS.md section 5): a firmware updater
+ * The firmware refusal (AGENTS.md section 5): a firmware updater
  * archive (PSAR), a raw KIRK block in the IPL form, and a module whose tag
  * is in nk_psp_firmware_tags are refused by name here, before any key
  * lookup or decryption step runs.
@@ -33,6 +33,7 @@
 #include "nk_psp_inflate.h"
 #include "nk_psp_kle.h"
 #include "nk_psp_prx.h"
+#include "nk_shared_helpers.h"
 
 #define NK_PSP_HEADER_SIZE 0x150u
 #define NK_MAX_WRAPPER_DEPTH 8
@@ -52,17 +53,6 @@ typedef enum Origin {
     ORIGIN_DISC_NOT_GAME,      /* PSP_GAME/USRDIR of an image with no game identity */
     ORIGIN_GAME_DISC_USRDIR    /* PSP_GAME/USRDIR of a PSP game disc image */
 } Origin;
-
-static uint32_t rd32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static uint16_t rd16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
 
 static int has_magic(const uint8_t *d, size_t size, const char *magic,
                      size_t magic_len)
@@ -105,7 +95,7 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
         if (origin == ORIGIN_DISC_NOT_GAME) {
             return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                                "container tag 0x%08X marks a %s; Nakagawa "
-                               "never decrypts firmware, and this disc image "
+                               "refuses it as firmware: this disc image "
                                "has no PSP_GAME/PARAM.SFO with a DISC_ID, so "
                                "it is not read as a game disc",
                                (unsigned)tag, what);
@@ -113,20 +103,20 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
         if (origin != ORIGIN_GAME_DISC_USRDIR) {
             return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                                "container tag 0x%08X marks a %s; Nakagawa "
-                               "never decrypts firmware, and opens a game's "
+                               "refuses it as firmware, and opens a game's "
                                "own copy of such a library only when it "
                                "reads it from PSP_GAME/USRDIR of the game's "
                                "disc image",
                                (unsigned)tag, what);
         }
         if (v->pbp_layers != 0 ||
-            (rd16(v->data + 0x04) & NK_PSP_ATTR_KERNEL_OR_VSH) != 0u ||
+            (nk_read_le16(v->data + 0x04) & NK_PSP_ATTR_KERNEL_OR_VSH) != 0u ||
             v->data[0x7C] != NK_PSP_DECRYPT_MODE_USER_MODULE) {
             return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                                "container tag 0x%08X marks a %s, and this "
                                "one is not a plain user-mode library module "
                                "(it is in a package, or its header declares "
-                               "kernel or VSH mode); Nakagawa never decrypts "
+                               "kernel or VSH mode); Nakagawa refuses it as "
                                "firmware",
                                (unsigned)tag, what);
         }
@@ -135,7 +125,7 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
     if (what != NULL) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "container tag 0x%08X marks a %s; Nakagawa "
-                           "never decrypts firmware",
+                           "refuses it as firmware",
                            (unsigned)tag, what);
     }
     return NK_PSP_OK;
@@ -148,17 +138,17 @@ static int refuse_firmware_form(NkPspCtx *ctx, const uint8_t *d, size_t size)
     if (has_magic(d, size, "PSAR", 4) || has_magic(d, size, "\0PSAR", 5)) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "this is a firmware updater archive (PSAR); "
-                           "Nakagawa never decrypts firmware");
+                           "Nakagawa refuses it as firmware");
     }
     if (size >= NK_KIRK_CMD1_MODE_OFFSET + 4u &&
-        rd32(d + NK_KIRK_CMD1_MODE_OFFSET) == 1u &&
+        nk_read_le32(d + NK_KIRK_CMD1_MODE_OFFSET) == 1u &&
         !has_magic(d, size, "~PSP", 4) && !has_magic(d, size, "~SCE", 4) &&
         !has_magic(d, size, "\0PBP", 4) && !has_magic(d, size, "\x7f" "ELF", 4) &&
         !has_magic(d, size, "\x1f\x8b", 2)) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "this is a bare KIRK block, the form the boot "
-                           "loader (IPL) is stored in; Nakagawa never "
-                           "decrypts firmware");
+                           "loader (IPL) is stored in; Nakagawa refuses it "
+                           "as firmware");
     }
     return NK_PSP_OK;
 }
@@ -178,7 +168,7 @@ static int validate_psp(NkPspCtx *ctx, const uint8_t *d, size_t size)
                            "not a module container",
                            (unsigned)size, (unsigned)NK_PSP_HEADER_SIZE);
     }
-    psp_size = rd32(d + 0x2C);
+    psp_size = nk_read_le32(d + 0x2C);
     if (psp_size < NK_PSP_HEADER_SIZE) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                            "container declares an impossible total size "
@@ -201,7 +191,7 @@ static int validate_psp(NkPspCtx *ctx, const uint8_t *d, size_t size)
         uint32_t total_segment_bytes = 0;
         uint8_t segment_count = d[0x27];
         for (uint8_t i = 0; i < segment_count; i++) {
-            uint32_t segment_size = rd32(d + 0x54 + i * 4u);
+            uint32_t segment_size = nk_read_le32(d + 0x54 + i * 4u);
             if (segment_size > (256u * 1024u * 1024u)) {
                 return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                                    "container segment %u declares an impossible size "
@@ -230,8 +220,8 @@ static int pbp_slice(NkPspCtx *ctx, const uint8_t *d, size_t size,
                            "PBP package header is truncated (%u bytes)",
                            (unsigned)size);
     }
-    off_psp = rd32(d + 0x20);
-    off_psar = rd32(d + 0x24);
+    off_psp = nk_read_le32(d + 0x20);
+    off_psar = nk_read_le32(d + 0x24);
     if (off_psp < 0x28u || (size_t)off_psp >= size) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                            "PBP package has an impossible DATA.PSP offset "
@@ -271,7 +261,7 @@ static int view_unwrap(NkPspCtx *ctx, View *v)
                 return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                                    "~SCE wrapper header is truncated");
             }
-            header_size = rd32(v->data + 4);
+            header_size = nk_read_le32(v->data + 4);
             if (header_size < 8u || (size_t)header_size >= v->size) {
                 return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                                    "~SCE wrapper declares an impossible "
@@ -323,8 +313,8 @@ static int probe_view(NkPspCtx *ctx, const View *view, Origin origin,
             out->kind = NK_CTR_UNKNOWN;
             return rc;
         }
-        out->tag = rd32(v.data + 0xD0);
-        out->compressed = (rd16(v.data + 0x06) & 1u) != 0u;
+        out->tag = nk_read_le32(v.data + 0xD0);
+        out->compressed = (nk_read_le16(v.data + 0x06) & 1u) != 0u;
         return refuse_firmware_tag(ctx, &v, out->tag, origin);
     case NK_CTR_PLAIN_ELF:
     case NK_CTR_GZIP:
@@ -535,8 +525,8 @@ static int decrypt_from(NkPspCtx *ctx, Origin origin, const uint8_t *data,
 
     /* Encrypted (or plain) ~PSP module: validate, then decrypt. */
     {
-        uint32_t psp_size = rd32(v.data + 0x2C);
-        uint32_t elf_size = rd32(v.data + 0x28);
+        uint32_t psp_size = nk_read_le32(v.data + 0x2C);
+        uint32_t elf_size = nk_read_le32(v.data + 0x28);
         int compressed = info.compressed;
         uint8_t *work;
         int decrypted_len;
@@ -717,8 +707,8 @@ static int disc_dir_find(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t dir_l
                                            "several extents, which a program "
                                            "file is not");
                     }
-                    *lba = rd32(r + 2);
-                    *size = rd32(r + 10);
+                    *lba = nk_read_le32(r + 2);
+                    *size = nk_read_le32(r + 10);
                     *is_dir = (r[25] & 0x02u) != 0;
                     *found = 1;
                     break;
@@ -747,8 +737,8 @@ static int disc_root(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t *lba,
         return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                            "the disc image has no ISO9660 primary volume descriptor");
     }
-    *lba = rd32(pvd + 156 + 2);
-    *size = rd32(pvd + 156 + 10);
+    *lba = nk_read_le32(pvd + 156 + 2);
+    *size = nk_read_le32(pvd + 156 + 10);
     return NK_PSP_OK;
 }
 
@@ -812,7 +802,7 @@ static int disc_path_admit(NkPspCtx *ctx, const char *member_path, DiscPath *pat
     if (part_is(path, 1, "SYSDIR") && part_is(path, 2, "UPDATE")) {
         return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
                            "PSP_GAME/SYSDIR/UPDATE holds the disc's system "
-                           "software update; Nakagawa never decrypts firmware");
+                           "software update; Nakagawa refuses it as firmware");
     }
     return NK_PSP_OK;
 }
