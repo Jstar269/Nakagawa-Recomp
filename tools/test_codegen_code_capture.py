@@ -30,6 +30,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -143,6 +144,57 @@ class CaptureFile(unittest.TestCase):
                          ["a.NKCAP", "b.nkcap"])
         with self.assertRaises(code_capture.CaptureError):
             code_capture.capture_paths([folder / "missing.nkcap"])
+
+    def test_read_captures_enforces_size_limit_and_bounded_read_size(self):
+        original = capture()
+        blob = code_capture.capture_bytes(original)
+        exact = len(blob)
+        folder = Path(tempfile.mkdtemp(prefix="code_capture_bound_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        cap_file = folder / "sample.nkcap"
+        cap_file.write_bytes(blob)
+
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == cap_file.resolve() and "b" in mode:
+                return RecordingHandle(handle)
+            return handle
+
+        with mock.patch.object(code_capture, "MAX_CAPTURE_BYTES", exact), \
+                mock.patch.object(Path, "open", wrapped_open):
+            loaded = code_capture.read_captures([cap_file])
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].data, original.data)
+        self.assertEqual(requested, [exact + 1])
+
+        requested.clear()
+        with mock.patch.object(code_capture, "MAX_CAPTURE_BYTES", exact - 1), \
+                mock.patch.object(Path, "open", wrapped_open):
+            with self.assertRaisesRegex(code_capture.CaptureError, "exceeds the .* code capture limit"):
+                code_capture.read_captures([cap_file])
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = code_capture.main(["info", str(cap_file)])
+            self.assertEqual(rc, 2)
+            self.assertIn("exceeds the", stderr.getvalue())
+        self.assertEqual(requested, [exact, exact])
 
 
 class CaptureImages(unittest.TestCase):

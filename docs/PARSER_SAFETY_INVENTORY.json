@@ -2535,6 +2535,60 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "Runtime code-capture (.nkcap) file reader",
+      "id": "python-code-capture-reader",
+      "entry": "tools/code_capture.py:_read_capture_bytes; tools/code_capture.py:read_captures; tools/code_capture.py:parse_capture",
+      "source_paths": [
+        "tools/code_capture.py"
+      ],
+      "test_paths": [
+        "tools/test_codegen_code_capture.py"
+      ],
+      "max_input": "tools/code_capture.py:MAX_CAPTURE_BYTES = 32 + 64 MiB (NKCODE01 header plus PSP main RAM ceiling matching src/rt/prx_loader.c:SR_PRX_MAX_IMAGE_BYTES; runtime captures from src/rt/recomp.c:code_capture_note are at most 32 + 2 * SR_CODE_CAPTURE_REACH), enforced by opening each file once and reading at most MAX_CAPTURE_BYTES + 1 bytes.",
+      "tables_nesting": "Fixed 32-byte NKCODE01 header followed by word-aligned guest code bytes; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/code_capture.py:_read_capture_bytes",
+          "tools/code_capture.py:parse_capture"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_CAPTURE_BYTES + 1 bytes per capture file; linear overlap merging in group_captures.",
+      "failure_atomicity": "Malformed or oversized capture files raise CaptureError (CLI exit 2) before translating or writing any C output.",
+      "harness": "tools/test_codegen_code_capture.py:CaptureFile",
+      "gap": "Per-file reads are byte-bounded with deterministic header, alignment, boundary and read-size tests; folder enumeration has no aggregate multi-file cap, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Truncated header, bad magic, non-zero reserved word, size mismatch, unaligned/out-of-range target, empty capture, exact-limit acceptance, limit + 1 CaptureError refusal (CLI exit 2), and read-size verification."
+      ],
+      "resource_gaps": [
+        "No aggregate byte or file-count cap across a folder of *.nkcap files.",
+        "No seeded mutation or sanitizer campaign for this Python capture reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_codegen_code_capture.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {
