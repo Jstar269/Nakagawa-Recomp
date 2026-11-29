@@ -8338,6 +8338,7 @@ typedef struct {
     int stencil_enable; uint32_t stencil_test, stencil_op;
     int fog_enable; uint32_t fog_color;
     uint32_t fbfmt;
+    uint32_t fbw;   /* build_state bounds the scissor by the stride (#2193) */
     int dither_enable; int8_t dith[4][4];
     int persp, sprite;
     uint32_t flushgen;
@@ -8376,6 +8377,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->stencil_test = g->stencil_test; o->stencil_op = g->stencil_op;
     o->fog_enable = g->fog_enable; o->fog_color = g->fog_color;
     o->fbfmt = g->fbfmt;
+    o->fbw = g->fbw;
     o->dither_enable = g->dither_enable;
     memcpy(o->dith, g->dith, sizeof(o->dith));
     o->persp = persp; o->sprite = sprite;
@@ -8761,8 +8763,6 @@ static int software_fallback_refused(const char *why) {
  * software_fallback_begin_counted does. */
 static int software_fallback_handover(int reason) {
     if (s_nbatch && !submit_pending()) return software_fallback_refused("the queued GPU batches did not submit");
-    s_soft_last.fbp = s_ge->fbp;
-    s_soft_last.on = 1;
 
     Target *t=is_vram(s_ge->fbp)?target_find_by_fba(vram_off(s_ge->fbp)):NULL;
     movie_note_write(t, 0, 1, 0.0f, 0.0f, 0.0f, 0.0f);   /* a GE write the GPU does not draw (#2111) */
@@ -8786,6 +8786,8 @@ static int software_fallback_handover(int reason) {
         return software_fallback_refused("ge.c's depth buffer could not take the current depth surface");
     if (d && !depth_to_cpu(d))
         return software_fallback_refused("the GPU's depth could not be read back into ge.c's depth buffer");
+    s_soft_last.fbp = s_ge->fbp;
+    s_soft_last.on = 1;
     return 1;
 }
 

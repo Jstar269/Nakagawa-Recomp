@@ -187,6 +187,18 @@ ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
     return ivec4(texelFetch(u_tex, c, 0) * 255.0 + vec4(0.5));
 }
 
+/* The texel coordinate the color test's exact texel is read at. ge.c floors its own coordinate
+ * (nearest: the texel; linear: the tap and the 1/16 weight), so this one is floored unrounded, as
+ * ge.c's is: a coordinate just below a 1/16 step stays below it. Only one within a few ulps of a
+ * step (2^-21 of its size, 4 to 8 ulps of a float) moves onto it, where fp32 attribute interpolation
+ * can land an exact step a few ulps low (lavapipe does at the half-scale case's first pixel);
+ * that is far below any coordinate a game sets apart from a step. */
+vec2 ct_snap(vec2 u) {
+    vec2 s = floor(u * 16.0 + vec2(0.5)) / 16.0;
+    vec2 tol = max(abs(u), vec2(1.0)) * (1.0 / 2097152.0);
+    return mix(u, s, lessThanEqual(abs(u - s), tol));
+}
+
 /* ge.c sample_level_f's bilinear filter at level 0: taps floor(u - 0.5) and the next texel, the
  * second tap's weight frac(u - 0.5) truncated to 1/16, each channel the 16 x 16-weighted sum
  * divided by 256, truncated. */
@@ -245,8 +257,8 @@ void main() {
              * outer half takes the edge pixel's own coordinate instead of reaching past it. */
             if (v_uvbox.x <= v_uvbox.z) uv.x = clamp(uv.x, v_uvbox.x, v_uvbox.z);
             if (v_uvbox.y <= v_uvbox.w) uv.y = clamp(uv.y, v_uvbox.y, v_uvbox.w);
+            vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
             uv = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
-            vec2 uv_ct = uv;   /* the coordinate the color test's exact filter takes (ct_bilinear) */
             /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
              * scaling, an Ace run only), factor = bits + 1. Both rules then run on the copy's
              * own texel lattice, so nearest keeps the copy's detail and linear steps in
@@ -386,19 +398,21 @@ void main() {
             vec3 rgb; float al;
             if ((flags & 1048576) != 0) {
                 /* Under the color test the colour it sees is ge.c's own (ge_gpu.c
-                 * color_test_colour_inexact): the texel, filtered as ge.c sample_level_f filters
-                 * it where TEXFILTER is linear both ways, and ge.c shade()'s texture function, in
-                 * integers. A texture bound at another size than the guest's (a replacement)
-                 * keeps the sampler's texel. */
+                 * color_test_colour_inexact): the texel, read at the coordinate ct_snap keeps
+                 * (nearest) or filtered there as ge.c sample_level_f filters it (TEXFILTER linear
+                 * both ways), and ge.c shade()'s texture function, in integers. A texture bound at
+                 * another size than the guest's (a replacement) and a render target read through
+                 * its palette keep the sampler's texel. */
                 ivec4 ti = ivec4(t + vec4(0.5));
-                if ((flags & 64) == 0) {
-                    ivec2 isz = rtt_box ? ivec2(pc.texenv.a, pc.fogcol.a) : ivec2(pc.texsize.xy);
-                    if (rtt_box || textureSize(u_tex, 0) == isz) {
-                        bvec2 cm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
-                        ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
-                        int sc = rtt_box ? max(pc.bl.y, 1) : 1;
-                        ti = ct_bilinear(uv_ct, isz, cm, off, sc, textureSize(u_tex, 0) - ivec2(1));
-                    }
+                ivec2 isz = rtt_box ? ivec2(pc.texenv.a, pc.fogcol.a) : ivec2(pc.texsize.xy);
+                bool pal = rtt_box && ((pc.cfg.y >> 28) & 1) != 0;
+                if (!pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
+                    bvec2 cm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
+                    ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
+                    int sc = rtt_box ? max(pc.bl.y, 1) : 1;
+                    ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
+                    ti = (flags & 64) != 0 ? ct_texel(ivec2(floor(uv_ct)), isz, cm, off, sc, lim)
+                                           : ct_bilinear(uv_ct, isz, cm, off, sc, lim);
                 }
                 ivec4 vi = ivec4(v + vec4(0.5));
                 bool dbl = (flags & 4) != 0;
