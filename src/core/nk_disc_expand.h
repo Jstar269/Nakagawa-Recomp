@@ -101,6 +101,7 @@ extern "C" {
 #define NK_DISC_CHD_CD_UNSUPPORTED     "DISC_IMAGE_CHD_CD_UNSUPPORTED"
 #define NK_DISC_CHD_UNSUPPORTED        "DISC_IMAGE_CHD_UNSUPPORTED"
 #define NK_DISC_IMPORT_BUSY            "DISC_IMAGE_IMPORT_BUSY"
+#define NK_DISC_WRONG_DISC             "DISC_IMAGE_WRONG_DISC"
 /* The library an import is keyed by cannot be read (the player's code for it). */
 #define NK_DISC_LIBRARY_UNREADABLE     "IO_FAILURE"
 #define NK_DISC_CANCELLED              "CANCELLED"
@@ -244,7 +245,9 @@ bool nk_disc_import_probe(const char *source, const char *data_root, NkDiscImpor
    as NK_DISC_IMPORT_BUSY instead of writing over the first one's image. A
    source that cannot be opened with writes denied, or whose size, write time
    or bytes change during the import, is refused as NK_DISC_READ_FAILED, and
-   nothing of it is kept. */
+   nothing of it is kept. An import that fails also removes the <identity>.lock
+   file it made (while it still holds it) and the discs folders it made, each
+   only when empty. */
 bool nk_disc_import(const char *source, const char *data_root,
                     const NkDiscExpandCallbacks *callbacks, NkDiscImport *out,
                     NkDiscExpandStatus *status);
@@ -264,6 +267,24 @@ bool nk_disc_import_for_library(const char *source, const char *data_root,
                                 const NkGameEntry *entries, int entry_count,
                                 const NkDiscExpandCallbacks *callbacks, NkDiscImport *out,
                                 NkDiscExpandStatus *status);
+
+/* Whether found and expect name one disc as people write disc IDs: '-', '_' and ' '
+   skipped, letters compared without case, so UCUS98701, ucus-98701 and "UCUS 98701" are
+   one disc. False when either is NULL. */
+bool nk_disc_ids_match(const char *found, const char *expect);
+
+/* nk_disc_import_for_library for one disc: an image whose disc ID is not expect_disc_id
+   (nk_disc_ids_match; NULL or empty takes any disc)
+   is refused as NK_DISC_WRONG_DISC, naming the disc it is, and nothing of the import is
+   left. No reader opens a compressed image's file system in place, so the disc is known
+   only once it is expanded: the expansion goes to the import's staging file, as any
+   import's does, and the refusal removes it, with the lock file and the discs folders
+   this import made. An expansion recorded or upgraded earlier is refused untouched. */
+bool nk_disc_import_expecting(const char *source, const char *data_root,
+                              const NkGameEntry *entries, int entry_count,
+                              const char *expect_disc_id,
+                              const NkDiscExpandCallbacks *callbacks, NkDiscImport *out,
+                              NkDiscExpandStatus *status);
 
 #ifdef __cplusplus
 }

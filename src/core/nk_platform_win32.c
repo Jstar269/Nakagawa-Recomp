@@ -1019,17 +1019,32 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
-    /* Shared opens: the other holders open the same file while this one is open. */
-    HANDLE handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return false;
+    /* Shared opens: the other holders open the same file while this one is open. A holder
+       may delete the file before it releases it (FILE_SHARE_DELETE): while that delete is
+       pending the open fails, and a lock taken on a file deleted meanwhile is dropped and
+       the name opened again, so two holders never lock two different files of one name. */
     ULONGLONG start = GetTickCount64();
+    HANDLE handle = INVALID_HANDLE_VALUE;
     for (;;) {
+        if (handle == INVALID_HANDLE_VALUE) {
+            handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (handle == INVALID_HANDLE_VALUE) return false;
+        }
         OVERLAPPED at_zero;
         memset(&at_zero, 0, sizeof(at_zero));
         if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
                        &at_zero)) {
+            FILE_STANDARD_INFO standard;
+            if (GetFileInformationByHandleEx(handle, FileStandardInfo, &standard,
+                                             sizeof(standard)) &&
+                (standard.DeletePending || standard.NumberOfLinks == 0)) {
+                UnlockFileEx(handle, 0, 1, 0, &at_zero);
+                CloseHandle(handle);
+                handle = INVALID_HANDLE_VALUE;
+                continue;
+            }
             break;
         }
         if (GetLastError() != ERROR_LOCK_VIOLATION || GetTickCount64() - start >= timeout_ms) {
