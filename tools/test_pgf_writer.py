@@ -652,6 +652,47 @@ class GlyphSetInputBoundsTests(unittest.TestCase):
             self.assertFalse(out_over.exists())
             self.assertEqual(requested, [exact])
 
+    def test_glyph_set_json_larger_than_old_64mib_limit_is_accepted_when_image_fits(self) -> None:
+        old_limit = 4 * pgf_writer.MAX_IMAGE_SIZE
+        glyph_json = json.dumps(
+            {
+                "code": 0x41,
+                "width": 64,
+                "height": 64,
+                "samples": [15] * (64 * 64),
+            }
+        )
+        prefix = (
+            f'{{"font_name": {json.dumps(FONT_NAME)}, '
+            f'"font_type": {json.dumps(pgf_writer.DEFAULT_FONT_TYPE)}, '
+            f'"glyphs": [{glyph_json}]'
+        ).encode("utf-8")
+        pad_needed = old_limit + 1024 - len(prefix) - 1
+        with tempfile.TemporaryDirectory(prefix="pgf_writer_over_64mib_") as tmp:
+            root = Path(tmp)
+            glyph_set = root / "large_valid.json"
+            out_pgf = root / "large_valid.pgf"
+            with glyph_set.open("wb") as handle:
+                handle.write(prefix)
+                chunk = b" " * (1024 * 1024)
+                remaining = pad_needed
+                while remaining > 0:
+                    step = min(remaining, len(chunk))
+                    handle.write(chunk if step == len(chunk) else b" " * step)
+                    remaining -= step
+                handle.write(b"}")
+            self.assertGreater(glyph_set.stat().st_size, old_limit)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = pgf_writer._main([str(out_pgf), str(glyph_set)])
+            self.assertEqual(rc, 0, stderr.getvalue())
+            self.assertTrue(out_pgf.is_file())
+            image = out_pgf.read_bytes()
+            self.assertLessEqual(len(image), pgf_writer.MAX_IMAGE_SIZE)
+            validate_pgf_data(image)
+
 
 if __name__ == "__main__":
     unittest.main()

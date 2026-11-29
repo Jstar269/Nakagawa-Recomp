@@ -64,8 +64,10 @@ DEFAULT_FONT_NAME = "Nakagawa Synthetic"
 DEFAULT_FONT_TYPE = "SYNTHETIC-FIXTURE"
 
 MAX_IMAGE_SIZE = 16 * 1024 * 1024
-#: Maximum glyph-set JSON input size (64 MiB = 4 * MAX_IMAGE_SIZE): holds JSON text for a full 16 MiB PGF container's 4-bit nibbles.
-MAX_GLYPH_SET_JSON_BYTES = 4 * MAX_IMAGE_SIZE
+#: Maximum glyph-set JSON input size (512 MiB = 32 * MAX_IMAGE_SIZE): PGF RLE packs up to
+#: 8 samples per output byte, and each sample takes 2 to 4 JSON characters (up to 32x expansion
+#: from a full 16 MiB PGF container).
+MAX_GLYPH_SET_JSON_BYTES = 32 * MAX_IMAGE_SIZE
 MAX_COUNT = 1 << 20
 MAX_EDGE = 127
 #: The header stores each deduplicated metric table's entry count in one byte
