@@ -2180,8 +2180,8 @@ code is `src/rt/gpu_sdl3vk/tex_mips.h` (the chain) and the `tex_hm_*` functions 
   would thin out under a high reference or fill in under a low one, and the depth and stencil it writes would
   follow; with level 0 its coverage stays the game's own. A draw that maps texels 1:1 onto guest pixels (the smart
   2D test of section 10.10), or a sprite that magnifies its texture, is never minified at any render scale, so it
-  binds level 0 too, and sharp game text (10.13) and the smart 2D filter take it as they do with the part off. A colour-tested draw with a linear filter is drawn by the software
-  renderer, as with the part off, so it never samples a chain (the colour test keys on the game's own texels). Each
+  binds level 0 too, and sharp game text (10.13) and the smart 2D filter take it as they do with the part off. A colour-tested draw with a linear filter is drawn on the GPU
+  and keeps level 0, as with the part off, so it never samples a chain (the colour test keys on the game's own texels). Each
   rule is rechecked at every bind, and the exit stamp counts the binds each rule kept at level 0.
 - **How a level is built.** After the palette lookup, from the RGBA8 texels the renderer uploads as level 0, which
   it never changes. Each texel of the next level is the mean of a 2x2 block of the level above in linear light (the
@@ -2248,8 +2248,8 @@ code is `src/rt/gpu_sdl3vk/tex_mips.h` (the chain) and the `tex_hm_*` functions 
     binds level 0 until the next, which guest flips that no host present follows still open; new contents at the
     address in three frames in a row keep level 0 at the third,
     while it streams contents the cache holds bind their chain, contents refused once build when they come back
-    and contents new again keep level 0, and the address held still builds again; a colour-keyed edge blended over black takes no key colour; through-mode and
-    alpha-unused draws keep level 0, and a colour-tested draw stays with the software renderer; the chain bytes
+    and contents new again keep level 0, and the address held still builds again; a colour-keyed edge blended over black takes no key colour; through-mode,
+    alpha-unused and colour-tested draws keep level 0, the colour-tested one drawn on the GPU; the chain bytes
     are 1365 texels an entry. It runs at render
     scales 4, 2 and 1, with 16x texture filtering, and with the part off, where the minified draw must show level
     0's aliasing and no entry may have a chain, and the key-off cell requires the draw the renderer made before

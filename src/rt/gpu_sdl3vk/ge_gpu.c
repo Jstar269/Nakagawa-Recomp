@@ -6974,15 +6974,17 @@ static int tex_alpha_used(const GeState *g) {
 /* Whether this draw binds entry `e`'s chain: a transformed draw (through-mode HUDs, menus and
  * text keep level 0, as texture filtering's rule has it) that filters linearly when minified,
  * without the color test, and whose texture alpha, if it has any, is used. A color-tested draw
- * with a linear filter is drawn by the software renderer (color_test_colour_inexact), so the
- * color test rule only keeps that true if the GPU path ever takes such a draw: the test keys on
- * the guest's own texels. Rechecked at each bind for a render target that has since met the
- * texture. */
+ * with a linear filter is drawn on the GPU (#3283) and keys on the guest's own texels, the ones
+ * ge.c reads at level 0 (psp.frag ct_bilinear): a smoothed chain's texels would pass or fail the
+ * test at other pixels, so such a draw keeps level 0 (gpu-mips-mutant 5). Rechecked at each bind
+ * for a render target that has since met the texture. */
 static int tex_hm_applies(const TexEnt *e) {
     if (e->hm_levels < 2u || (e->hm_made && !e->hm_set) || s_tex_noscale || (s_ge->vtype & (1u << 23)) ||
         !(tex_filter_variant(s_ge->tex_filter) & 2u))
         return 0;
+#if SR_GPU_MIPS_MUTANT != 5
     if (color_test_active(s_ge)) return 0;
+#endif
     /* The alpha test keeps or drops each fragment by the sampled alpha, and the chain's alpha is a
      * plain mean: a far cut-out (foliage, a fence) would thin out or fill in, and the depth and
      * stencil it writes with it. Such a draw keeps level 0, so coverage is the game's own. */
