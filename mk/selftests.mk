@@ -1581,19 +1581,26 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
 # major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
-# a line that reads the destination (the snapshot route), and 8 drops the rule that keeps a line whose
-# texture overlaps its own framebuffer on ge.c. Each builds its own binary and must fail
+# a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
+# texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
+# sees only a texture that starts inside the framebuffer, 11 skips the footprint of a transform-mode
+# line's last pixel, and 12 calls exactly one texel per pixel minified (fallback-reasons catches 9 to
+# 12). Each builds its own binary and must fail
 # with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with
 # status 77.
 gpu-line-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7 8; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12; do \
 		args="--case lines"; \
 		case $$m in \
 			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
 			5) kill="lines\]: tex-mag-linear-8888 list took the software fallback for [1-9]";; \
 			7) args="--dst-read snapshot --case lines"; kill="lines\]: tex-blend-twice-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
+			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
+			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
+			11) args="--case fallback-reasons"; kill="fallback-reasons\]: line transform, minified at its last pixel only gave -1";; \
+			12) args="--case fallback-reasons"; kill="fallback-reasons\]: line one texel per pixel, min linear gave [0-9]";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \

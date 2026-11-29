@@ -9568,6 +9568,8 @@ static int line_texel(const GeVtx *A, const GeVtx *B, int persp, float t, float 
 #if SR_GPU_LINE_MUTANT == 5
     (void)su; (void)sv;
     return 0;
+#elif SR_GPU_LINE_MUTANT == 12
+    return fmaxf(su * su + sv * sv, 0.0f) >= 1.0f;
 #else
     return fmaxf(su * su + sv * sv, 0.0f) > 1.0f;
 #endif
@@ -9580,15 +9582,27 @@ static int line_tex_reads_own_fb(void) {
     const GeState *g = s_ge;
     if (!is_vram(g->tex_addr) || !is_vram(g->fbp)) return 0;
     const uint64_t fb0 = vram_off(g->fbp), t0 = vram_off(g->tex_addr);
+#if SR_GPU_LINE_MUTANT == 9
+    const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * 2u;
+#else
     const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
+#endif
     const uint64_t t1 = t0 + tex_span_size(g->tex_bufw, g->tex_w, g->tex_h);
+#if SR_GPU_LINE_MUTANT == 10
+    (void)t1;
+    return t0 >= fb0 && t0 < fb1;
+#else
     return t0 < fb1 && fb0 < t1;
+#endif
 }
 
 /* Why a textured line stays on ge.c, or -1 when the GPU draws it exactly: mip levels, a texture
  * that overlaps the line's own framebuffer, a filter pick that is linear on any of its pixels, or a
- * colour test psp.frag cannot match. Each depends on the GE state and the line alone, so the lines
- * of one primitive in one state all take the same side and never alternate between the two. */
+ * colour test psp.frag cannot match. Each depends on the GE state and the line alone, so the same
+ * line in the same state always takes the same side. The lines of one primitive can still alternate
+ * between the GPU and ge.c under mixed filters (min linear, mag nearest or the reverse), because the
+ * footprint differs from line to line (a strip whose segments step through the texture at different
+ * rates). Each switch is correct but pays a target handover and its readback. */
 static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
     const GeState *g = s_ge;
     if (ge_tex_mip_active(g)) return GEGPU_FALLBACK_LINE;
@@ -9601,7 +9615,11 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
         LineDda d;
         line_dda(A, B, &d);
         /* Through mode: the footprint is the same at every pixel. */
+#if SR_GPU_LINE_MUTANT == 11
+        const int n = persp ? d.steps - 1 : 1;
+#else
         const int n = persp ? d.steps : 1;
+#endif
         for (int i = 0; i < n; i++) {
             float u, v;
             const int minified = line_texel(A, B, persp, line_clamp01(line_param(&d, d.p0 + i * d.dir)), d.len, &u, &v);

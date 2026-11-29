@@ -7086,6 +7086,13 @@ static int coherence_run_fallback_reasons(void) {
         {"line transform, min linear", 0x001u, 3u, 0, 0, 1, 2.0f, 0.125f, GEGPU_FALLBACK_LINE},
         {"line transform, mag linear", 0x100u, 3u, 0, 0, 1, 2.0f, 0.125f, GEGPU_FALLBACK_LINE},
         {"line transform, nearest", 0x000u, 3u, 0, 0, 1, 2.0f, 0.125f, -1},
+        /* u/rw from 0 to 5, rw from 1 to 1/2: u's rate is 2.5 / rw^2 per line length of 8 pixels, so
+         * the footprint is above one texel per pixel only at the last pixel (8.86 / 8; 7.09 / 8 at
+         * the one before it). */
+        {"line transform, minified at its last pixel only", 0x001u, 3u, 0, 0, 1, 2.5f, 0.5f, GEGPU_FALLBACK_LINE},
+        /* Exactly one texel per pixel (rho2 == 1) is magnification in ge.c (tex_footprint_rho2 > 1). */
+        {"line one texel per pixel, min linear", 0x001u, 3u, 0, 0, 0, 8.0f, 1.0f, -1},
+        {"line one texel per pixel, mag linear", 0x100u, 3u, 0, 0, 0, 8.0f, 1.0f, GEGPU_FALLBACK_LINE},
         {"line textured from its framebuffer", 0x000u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE},
     };
     s_ge->clear = 0; s_ge->clear_mode = 0; s_ge->mask_rgb = 0; s_ge->mask_alpha = 0;
@@ -7107,9 +7114,48 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
+    /* The own-framebuffer rule (line_tex_reads_own_fb) compares byte spans, half-open on both
+     * sides: the framebuffer's fbw * FB_H pixels at its format's size, and the texture's
+     * tex_span_size (a 16x16 5650 texture with a 16-texel stride: 512 bytes). Each cell is a nearest
+     * line in through mode, so only the overlap decides. `at` is the texture's offset from the
+     * framebuffer's first byte, or, with end set, from the byte past its last. */
+    const uint32_t fbase = 0x04100000u, tspan = 512u;
+    struct { const char *what; uint32_t fbw, fbfmt; int end; int64_t at; int want; } ov[] = {
+        {"line texture in the second half of an 8888 framebuffer", 512u, 3u, 0, 512 * FB_H * 3, GEGPU_FALLBACK_LINE},
+        {"line texture running into the framebuffer from below it", 512u, 3u, 0, -256, GEGPU_FALLBACK_LINE},
+        {"line texture ending at the framebuffer's first byte", 512u, 3u, 0, -512, -1},
+        {"line texture whose last byte is the framebuffer's first", 512u, 3u, 0, -511, GEGPU_FALLBACK_LINE},
+        {"line texture starting at the 8888 framebuffer's last byte", 512u, 3u, 1, -1, GEGPU_FALLBACK_LINE},
+        {"line texture starting past the 8888 framebuffer's end", 512u, 3u, 1, 0, -1},
+        {"line texture starting at a 256-wide 5650 framebuffer's last byte", 256u, 0u, 1, -1, GEGPU_FALLBACK_LINE},
+        {"line texture starting past a 256-wide 5650 framebuffer's end", 256u, 0u, 1, 0, -1},
+    };
+    s_ge->tex_filter = 0u; s_ge->tex_func = 3u; s_ge->tex_max_level = 0u; s_ge->color_test_enable = 0;
+    s_ge->tex_fmt = 0; s_ge->tex_swizzle = 0; s_ge->tex_bufw = 16u; s_ge->tex_w = s_ge->tex_h = 16;
+    s_ge->fbp = fbase;
+    const int span_ok = tex_span_size(s_ge->tex_bufw, s_ge->tex_w, s_ge->tex_h) == tspan;
+    if (!span_ok) {
+        fprintf(stderr, "gpu coherence selftest [fallback-reasons]: the 16x16 5650 texture spans %u bytes, want %u\n",
+                (unsigned)tex_span_size(s_ge->tex_bufw, s_ge->tex_w, s_ge->tex_h), tspan);
+        ok = 0;
+    }
+    for (unsigned i = 0; span_ok && i < sizeof(ov) / sizeof(ov[0]); i++) {
+        s_ge->fbw = ov[i].fbw; s_ge->fbfmt = ov[i].fbfmt;
+        const int64_t fbytes = (int64_t)ov[i].fbw * FB_H * (ov[i].fbfmt == 3u ? 4 : 2);
+        s_ge->tex_addr = (uint32_t)((int64_t)fbase + (ov[i].end ? fbytes : 0) + ov[i].at);
+        GeVtx a = { 10.0f, 10.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 200, 100, 50, 255 }, e = a;
+        e.x = 18.0f; e.u = 4.0f;
+        const int got = line_tex_forced(&a, &e, 0);
+        if (got != ov[i].want) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
+                    ov[i].what, got, ov[i].want);
+            ok = 0;
+        }
+    }
     *s_ge = saved;
-    if (ok) printf("gpu coherence selftest: PASS %-22s 16 cells, %u write-mask cells, %u textured-line cells\n",
-                   "fallback-reasons", (unsigned)(sizeof(wm) / sizeof(wm[0])), (unsigned)(sizeof(lt) / sizeof(lt[0])));
+    if (ok) printf("gpu coherence selftest: PASS %-22s 16 cells, %u write-mask cells, %u textured-line cells, "
+                   "%u own-framebuffer cells\n", "fallback-reasons", (unsigned)(sizeof(wm) / sizeof(wm[0])),
+                   (unsigned)(sizeof(lt) / sizeof(lt[0])), (unsigned)(sizeof(ov) / sizeof(ov[0])));
     return ok;
 }
 
