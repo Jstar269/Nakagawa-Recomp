@@ -5886,8 +5886,10 @@ class TestPublishedPackages(_SynthTimingElfFixture):
 
     def test_shipped_packages_keep_their_pinned_declaration_digest(self) -> None:
         """`compute_package_digest` of each shipped package's validated declaration equals its pin,
-        computed directly and as the cache key records it, so a validator that adds, drops or reorders
-        a field of a version 1 declaration fails here."""
+        computed directly and as the cache key records it, so a validator that adds, drops or changes a
+        field of a version 1 declaration, or reorders a list in it, fails here (the digest sorts object
+        keys, so key order alone is not a change). Shipped packages are published, so this covers the
+        published-package path of `validate_package()`."""
         for name, (package_id, digest, _fingerprint) in self._SHIPPED_PACKAGE_PINS.items():
             with self.subTest(package=name):
                 path = self._shipped_package_path(name)
