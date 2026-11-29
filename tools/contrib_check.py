@@ -1071,14 +1071,13 @@ def _bounded_process(command: list[str], *, timeout: int) -> subprocess.Complete
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as expired:
+    except subprocess.TimeoutExpired:
         _stop_process_tree(process)
         try:
             stdout, stderr = process.communicate(timeout=UNIT_DRAIN_SECONDS)
         except subprocess.TimeoutExpired:
             stdout, stderr = "", ""
-        expired.output, expired.stderr = stdout, stderr
-        raise
+        raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from None
     except BaseException:
         _stop_process_tree(process)
         raise

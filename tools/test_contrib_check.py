@@ -689,7 +689,9 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
 
     def _limit(self, module: str) -> int:
         weight = self._data().weights[module.rsplit(".", 1)[-1]]
-        return max(contrib_check.UNIT_MIN_TIMEOUT, math.ceil(contrib_check.UNIT_TIMEOUT_PER_MEASURED_SECOND * weight))
+        limit: int = max(contrib_check.UNIT_MIN_TIMEOUT,
+                         math.ceil(contrib_check.UNIT_TIMEOUT_PER_MEASURED_SECOND * weight))
+        return limit
 
     def _gate(self, modules: list[str], *, jobs: str = "4", outcome=None):
         calls: list[tuple[tuple[str, ...], int]] = []
