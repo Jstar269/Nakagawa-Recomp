@@ -15932,11 +15932,10 @@ static const char *const k_gr_vk_divergent[] = {
     "tf-mod-rgba-1", "tfa-mod-rgba", "tfa-bld-rgba", "tfa-add-rgba",
 };
 static const char *const k_gr_vk_software[] = {
-    /* Partial write masks (clear mode included) and logic ops. The Z-tested stencil cells
-     * (z-lt-st, z-gt-st) are drawn on the GPU as stencil passes (#3282). */
-    "msk-8888", "msk-565", "clr-ca-msk", "lo-0", "lo-1",
-    "lo-2", "lo-3", "lo-4", "lo-5", "lo-6", "lo-7", "lo-8", "lo-9", "lo-10", "lo-11", "lo-12",
-    "lo-13", "lo-14", "lo-15", "lo-565-xor",
+    /* Partial write masks (clear mode included). The Z-tested stencil cells (z-lt-st, z-gt-st)
+     * are drawn on the GPU as stencil passes (#3282), and the logic-op cells (lo-*) by psp.frag
+     * (#3285). */
+    "msk-8888", "msk-565", "clr-ca-msk",
 };
 
 static int gr_vk_named(const char *const *names, size_t n, const char *cell) {

@@ -71,8 +71,8 @@ hardware label. The current command-word case reports `NOT_RUN`.
 `ge-raster`, 16 `ge-weight` and 9 `ge-rtt` cells, each for its exact states only. The software GE
 gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`); no test yet runs the `ge-weight` or
 `ge-rtt` cells through it. On Vulkan at render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the
-`ge-raster` entry below), 146 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
-colour field of it (most differ by 1 or 2, depending on the driver), and 23 are drawn by the software fallback. Other pixel evidence measured on a
+`ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
+colour field of it (most differ by 1 or 2, depending on the driver), and 3 are drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
 and PSP-GE-RASTER-004 (their entries below). Not measured at all:
@@ -1339,12 +1339,12 @@ One console is one data point; see §11. Nothing here closes issue #70
   The Vulkan backend runs the same cells: `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` carries the block and the
   PSP digest table byte for byte (`tools/test_psp_oracle.py` pins all three copies), and
   `gpu_coherence_selftest --case psp-raster` (also in its default pass) draws every cell through `ge.c` with the
-  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-11-29 149
-  cells are drawn on the GPU and equal the PSP, the points cell among them since the GPU draws points (#3239), and
+  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-11-29 166
+  cells are drawn on the GPU and equal the PSP, the points cell among them since the GPU draws points (#3239),
   the two cells of the depth test with stencil since the GPU draws their depth-fail and stencil-fail ops as
-  stencil passes (#3282). 20 are drawn by the software fallback and equal the PSP after the readback, which proves
-  nothing about the Vulkan raster: partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`) and the logic
-  operations (`lo-*`). 20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
+  stencil passes (#3282), and the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
+  operations (#3285). 3 are drawn by the software fallback and equal the PSP after the readback, which proves
+  nothing about the Vulkan raster: partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`). 20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
   Vulkan most likely blends and combines texture and vertex colours in floating point where the PSP truncates integer
   products: `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`, `tf-mod-rgb`,
   `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`, `tf-mod-rgba-1`, `tf-dec-rgba`, `tf-dec-rgba-x2`,
