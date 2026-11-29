@@ -2634,21 +2634,44 @@ class LiveRepositoryTests(unittest.TestCase):
         self.assertEqual(len(set(blocks.values())), 1, "the two lookups must not drift apart")
 
     def test_both_attestation_workflows_apply_the_test_file_class_rule_first(self) -> None:
-        """The rule's residual name is derived before any lookup; ``none`` fetches nothing.
+        """The rule's residual name is derived before any lookup, with no credential; ``none`` fetches nothing.
 
-        The delta of what the rule leaves is fetched only after a confirmed 404 for the whole
-        change's name (an admission made before the rule), and before the V3 fallback.
-        Failing-before: neither workflow named ``--policy-delta-key-v4-residual``."""
-        blocks = {}
+        The rule parses candidate files, so it runs in its own step whose environment holds no
+        token (review of #3263, F5); the authority step only reads the name. The delta of what
+        the rule leaves is fetched only after a confirmed 404 for the whole change's name (an
+        admission made before the rule), and before the V3 fallback. Failing-before: neither
+        workflow named ``--policy-delta-key-v4-residual``, then both derived it in the step
+        holding ``PROVENANCE_AUTHORITY_TOKEN``."""
+        rule_blocks, lookups = {}, {}
         for name in ("provenance-attestation.yml", "provenance-attestation-merge-group.yml"):
             raw = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
             begin, end = "# test-file-class-rule-lookup:begin", "# test-file-class-rule-lookup:end"
             self.assertEqual((raw.count(begin), raw.count(end)), (1, 1), name)
+            self.assertEqual(raw.count("--policy-delta-key-v4-residual"), 1, name)
             rule = raw[raw.index(begin):raw.index(end)]
             self.assertIn("--policy-delta-key-v4-residual", rule)
+            # The step that runs the rule: its own id, and no secret anywhere in it.
+            step_start = raw.rindex("      - name:", 0, raw.index(begin))
+            step_end = raw.index("      - name:", raw.index(end))
+            step = raw[step_start:step_end]
+            self.assertIn("        id: rule\n", step, name)
+            for credential in ("secrets.", "GH_TOKEN", "TOKEN"):
+                self.assertNotIn(credential, step, name)
+            self.assertIn('echo "residual_name=${residual_name}" >> "${GITHUB_OUTPUT}"', step)
+            # Only a well-formed name leaves the step: the check fails the job before the output.
+            check = '[[ "${residual_name}" =~ ^([0-9a-f]{64}|none|unchanged)$ ]] || {\n'
+            self.assertEqual(step.count(check), 1, name)
+            refusal = step[step.index(check):step.index('echo "residual_name=')]
+            self.assertIn("exit 1", refusal, name)
+            self.assertNotIn("true", refusal, name)
+            # The authority step follows it and reads the name it printed.
+            authority = raw[step_end:raw.index("      - name:", step_end + 1)]
+            self.assertTrue(authority.startswith("      - name: Fetch the trusted detailed implementation ledger"))
+            self.assertIn("RULE_RESIDUAL_NAME: ${{ steps.rule.outputs.residual_name }}", authority)
+            self.assertIn('residual_name="${RULE_RESIDUAL_NAME}"', authority)
             self.assertLess(raw.index(end), raw.index("# v4-policy-delta-lookup:begin"))
             # "none" needs no authority: its branch writes no output and fetches nothing.
-            after = raw[raw.index(end):raw.index("# v4-policy-delta-lookup:begin")]
+            after = raw[raw.index('residual_name="${RULE_RESIDUAL_NAME}"'):raw.index("# v4-policy-delta-lookup:begin")]
             none_branch = after[after.index('if [ "${residual_name}" = "none" ]; then'):after.index("else")]
             self.assertNotIn("gh api", none_branch)
             self.assertNotIn("GITHUB_OUTPUT", none_branch)
@@ -2656,12 +2679,21 @@ class LiveRepositoryTests(unittest.TestCase):
             v4 = raw[raw.index("# v4-policy-delta-lookup:begin"):raw.index("# v4-policy-delta-lookup:end")]
             fallback = v4[v4.index("else"):]
             residual_fetch = fallback.index("policy-deltas-v4/${residual_name}.json")
+            # The residual fetch is the command its own condition runs, gated only on the names differing.
+            gated_fetch = (
+                'if [ "${residual_name}" != "${v4_name}" ] && gh api \\\n'
+                '                  -H "Accept: application/vnd.github.raw" \\\n'
+                '                  "repos/${TRUSTED_REPO}/contents/docs/provenance/policy-deltas-v4/${residual_name}.json'
+            )
+            self.assertEqual(fallback.count(gated_fetch), 1, name)
             self.assertLess(fallback.index('grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/v4-lookup.err"'), residual_fetch)
             self.assertLess(residual_fetch, fallback.index("# v3-policy-delta-lookup:begin"))
             self.assertIn('grep -q "HTTP 404" "${RUNNER_TEMP}/trusted/residual-lookup.err"',
                           fallback[residual_fetch:fallback.index("# v3-policy-delta-lookup:begin")])
-            blocks[name] = raw[raw.index(begin):raw.index("# v4-policy-delta-lookup:end")]
-        self.assertEqual(len(set(blocks.values())), 1, "the two lookups must not drift apart")
+            rule_blocks[name] = rule
+            lookups[name] = raw[raw.index('residual_name="${RULE_RESIDUAL_NAME}"'):raw.index("# v4-policy-delta-lookup:end")]
+        self.assertEqual(len(set(rule_blocks.values())), 1, "the two rule steps must not drift apart")
+        self.assertEqual(len(set(lookups.values())), 1, "the two lookups must not drift apart")
 
     def test_the_trusted_workflow_is_target_triggered(self) -> None:
         raw = (ROOT / TRUSTED_WORKFLOW).read_bytes()
@@ -4957,14 +4989,15 @@ class LocalRefreshHostedRuleTests(_PolicyDeltaV4Fixture):
 class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
     """The hosted attestation applies the trusted test-file class rule (owner decision 2026-11-28, #3231).
 
-    A new test the rule admits from its path and bytes needs no exact record, no admission and no
-    policy delta; everything the rule refuses keeps the per-path route and fails exactly as before.
+    A new test the rule admits needs no exact record, no admission and no policy delta;
+    everything the rule refuses keeps the per-path route and fails exactly as before.
     Failing-before: the attestation reported ``POLICY_SUBSTITUTION`` (no authority for the profile
-    change) and ``TRUSTED_PATH_MISSING`` (no exact record) for every new test.
+    change) and ``TRUSTED_PATH_MISSING`` (no exact record) for every new test; the review of
+    #3263 at 960b8b791 added the later-importer, recorded-removal and exact-refusal cases.
     """
 
     TEST_PY = "tools/test_widget_rule.py"
-    TEST_C = "tests/native/widget_rule_selftest.c"
+    RECORDED = "tools/test_recorded_rule.py"
 
     def _keys(self, base: str, head: str) -> tuple[str, str]:
         return (verifier.policy_delta_key_v4(repo=self.repo.root, base_rev=base, candidate_rev=head),
@@ -4975,7 +5008,7 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         blobs = verifier.read_tree(self.repo.root, verifier._rev_tree(self.repo.root, head))
         exact, _patterns, _ids = verifier.load_trusted_records(self.trusted_ledger.read_bytes())
         profile = self._profile(head)
-        profile["include_paths"] = [p for p in profile["include_paths"] if p not in (self.TEST_PY, self.TEST_C)]
+        profile["include_paths"] = [p for p in profile["include_paths"] if p != self.TEST_PY]
         document = provenance_ledger.derive_policy_delta_v4(
             self._profile(base), profile,
             digest_of=lambda path: _sha(blobs[path]) if path in blobs else None,
@@ -4988,15 +5021,26 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         path.write_bytes(provenance_ledger.policy_delta_v3_bytes(document))
         return path
 
+    def _adopt(self, head: str, base: str, authority: Path | None) -> str:
+        """Commit the controls the attestation generates for ``head``, whatever its verdict."""
+        self.repo.branch(f"adopted-{head[:12]}", head)
+        self._attest(head, base, authority)
+        out = self.outside / "generated"
+        hook, self.repo.before_commit = self.repo.before_commit, None
+        self.repo.write(verifier.LEDGER_PATH, (out / verifier.LEDGER_OUTPUT_NAME).read_bytes())
+        self.repo.write(verifier.EXPORT_PATH, (out / verifier.EXPORT_PATH).read_bytes())
+        adopted = self.repo.commit("adopt the generated controls")
+        self.repo.before_commit = hook
+        return adopted
+
     def _fatal(self, verdict: dict) -> set[str]:
         return {finding["code"] for finding in verdict["findings"] if finding["fatal"]}
 
     # -- must pass ------------------------------------------------------------
 
     def test_a_new_test_file_attests_with_no_record_admission_or_delta(self) -> None:
-        head = self._change("pr-rule", self.base, {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY,
-                                                   self.TEST_C: test_provenance_ledger.RULE_GOOD_C},
-                            include=[self.TEST_PY, self.TEST_C])
+        head = self._change("pr-rule", self.base, {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY},
+                            include=[self.TEST_PY])
         self.assertEqual(self._keys(self.base, head)[1], "none")
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -5005,20 +5049,17 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         self.assertEqual(stdout.getvalue(), "none\n")
         landed = self._land(head, self.base, None)
         verdict = self._attest(landed, self.base, None)
-        self.assertEqual(verdict["policy_delta"]["include_added"], sorted([self.TEST_C, self.TEST_PY]))
+        self.assertEqual(verdict["policy_delta"]["include_added"], [self.TEST_PY])
         generated = json.loads((self.outside / "generated" / verifier.LEDGER_OUTPUT_NAME).read_bytes())
-        entries = {entry["path"]: entry for entry in generated["entries"]}
-        for path in (self.TEST_PY, self.TEST_C):
-            self.assertEqual((entries[path]["classification"], entries[path]["evidence"]),
-                             ("synthetic_fixture", provenance_ledger._class_for(path, None)[1]))
-            self.assertEqual(entries[path]["evidence"]["source"], "path-reviewed fixture/test census")
+        entry = {entry["path"]: entry for entry in generated["entries"]}[self.TEST_PY]
+        self.assertEqual((entry["classification"], entry["evidence"]),
+                         ("synthetic_fixture", provenance_ledger.TEST_RULE_EVIDENCE))
 
     def test_a_mixed_change_needs_a_delta_for_the_other_paths_only(self) -> None:
         files = {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY, self.NEW_A: b"# a\n"}
         head = self._change("pr-mixed", self.base, files, include=list(files))
         full_key, residual_key = self._keys(self.base, head)
         self.assertNotEqual(residual_key, full_key)
-        self.assertEqual(self._attest(head, self.base, None)["verdict"], "fail")
         residual = self._residual_v4(self.base, head)
         landed = self._land(head, self.base, residual)
         self.assertEqual(self._attest(landed, self.base, residual)["policy_delta"]["include_added"],
@@ -5029,6 +5070,36 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         # A delta that names neither derivation exactly is refused.
         other = self._change("pr-mixed-other", self.base, {**files, self.NEW_B: b"# b\n"}, include=[*files, self.NEW_B])
         self._refused("POLICY_DELTA_UNAUTHORIZED", other, self.base, residual)
+
+    def test_a_rule_test_beside_another_profile_change_fails_only_for_that_change(self) -> None:
+        """With the controls adopted, the only finding is the unauthorized rest of the change.
+
+        Review of #3263 (F2): with no authority, a profile change the rule leaves something of
+        must fail with ``POLICY_SUBSTITUTION`` and nothing else, for an added path, a removed
+        path and a new exclusion alike."""
+        def drop_notes(policy: dict) -> None:
+            policy["include_paths"] = [path for path in policy["include_paths"] if path != "docs/notes.md"]
+
+        def exclude(policy: dict) -> None:
+            policy["exclude_paths"] = sorted({*policy.get("exclude_paths", []), "docs/never.md"})
+
+        cases = {
+            "added path": ({self.NEW_A: b"# a\n"}, [self.NEW_A], None, None),
+            "removed path": ({}, [], drop_notes, "docs/notes.md"),
+            "new exclusion": ({}, [], exclude, None),
+        }
+        for index, (label, (files, include, mutate, remove)) in enumerate(cases.items()):
+            with self.subTest(case=label):
+                self.repo.branch(f"pr-rest-{index}", self.base)
+                if remove is not None:
+                    self.repo.remove(remove)
+                head = self._change(f"pr-rest-{index}-change", self.repo.commit(f"start {label}"),
+                                    {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY, **files},
+                                    include=[self.TEST_PY, *include], mutate=mutate)
+                self.assertNotIn(self._keys(self.base, head)[1], ("none", self._keys(self.base, head)[0]))
+                adopted = self._adopt(head, self.base, None)
+                verdict = self._attest(adopted, self.base, None)
+                self.assertEqual(self._fatal(verdict), {"POLICY_SUBSTITUTION"}, verdict["findings"])
 
     def test_a_rule_test_keeps_the_rule_across_edits_and_deletion(self) -> None:
         head = self._change("pr-rule-edit", self.base, {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY},
@@ -5073,37 +5144,82 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
 
     def test_a_file_the_rule_refuses_keeps_the_per_path_route(self) -> None:
         good = test_provenance_ledger.RULE_GOOD_PY
-        tool = good[:good.index(b"import unittest")] + b"def run(path):\n    return path\n"
+        tool = good[:good.index(b"import sys")] + b"def run(path):\n    return path\n"
         cases = {
             # Implementation under a test name: no TestCase.
-            "tools/test_widget_rule.py": (tool, True),
+            "tools/test_widget_rule.py": (tool, "TRUSTED_PATH_MISSING"),
             # A test with a third-party notice, origin wording or an encoded blob.
-            "tools/test_notice_rule.py": (test_provenance_ledger._rule_py(b"# Copyright (c) 2020 Other Project\n"), True),
-            "tools/test_ported_rule.py": (test_provenance_ledger._rule_py(b"# Ported from upstream tests\n"), True),
-            "tools/test_blob_rule.py": (test_provenance_ledger._rule_py(b"B = '" + b"QUJD" * 60 + b"'\n"), True),
-            # A high-risk name, and a test-like name outside the shapes.
-            "tools/test_kirk_rule.py": (good, True),
-            "src/rt/test_rule.c": (test_provenance_ledger.RULE_GOOD_C, True),
+            "tools/test_notice_rule.py": (test_provenance_ledger._rule_py(b"# Copyright (c) 2020 Other Project\n"),
+                                          "TRUSTED_PATH_MISSING"),
+            "tools/test_ported_rule.py": (test_provenance_ledger._rule_py(b"# Ported from upstream tests\n"),
+                                          "TRUSTED_PATH_MISSING"),
+            "tools/test_blob_rule.py": (test_provenance_ledger._rule_py(b"B = '" + b"QUJD" * 60 + b"'\n"),
+                                        "TRUSTED_PATH_MISSING"),
+            # A high-risk name, a native test and a test-like name outside the shapes.
+            "tools/test_kirk_rule.py": (good, "TRUSTED_PATH_MISSING"),
+            "tests/native/test_widget_rule.c": (test_provenance_ledger.RULE_GOOD_C, "TRUSTED_PATH_MISSING"),
+            "src/rt/test_rule.c": (test_provenance_ledger.RULE_GOOD_C, "TRUSTED_PATH_MISSING"),
             # Binary data under the fixture tree: a deterministic class, but still a delta.
-            "tests/fixtures/rule/data.bin": (b"\x00\x01\x02\xff", False),
+            "tests/fixtures/rule/data.bin": (b"\x00\x01\x02\xff", None),
         }
-        for index, (path, (raw, needs_record)) in enumerate(cases.items()):
+        for index, (path, (raw, record_code)) in enumerate(cases.items()):
             with self.subTest(path=path):
                 head = self._change(f"pr-refused-{index}", self.base, {path: raw}, include=[path])
                 full_key, residual_key = self._keys(self.base, head)
                 self.assertEqual(residual_key, full_key)
                 fatal = self._fatal(self._attest(head, self.base, None))
                 self.assertIn("POLICY_SUBSTITUTION", fatal)
-                self.assertEqual("TRUSTED_PATH_MISSING" in fatal, needs_record, fatal)
+                self.assertEqual("TRUSTED_PATH_MISSING" in fatal, record_code is not None, fatal)
 
-    def test_a_test_a_tool_imports_is_implementation(self) -> None:
+    def test_a_test_a_tool_names_is_implementation(self) -> None:
         head = self._change("pr-imported", self.base, {
             self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY,
-            "tools/legacy.py": b"from test_widget_rule import WidgetTests\n",
+            "tools/legacy.py": b"from tools import test_widget_rule\n",
         }, include=[self.TEST_PY])
         self.assertNotEqual(self._keys(self.base, head)[1], "none")
         fatal = self._fatal(self._attest(head, self.base, None))
         self.assertTrue({"POLICY_SUBSTITUTION", "TRUSTED_PATH_MISSING"} <= fatal, fatal)
+
+    def test_a_later_change_that_names_a_rule_test_needs_a_record(self) -> None:
+        """Review of #3263 (F1): the rule is applied at every head, not only when the test changes.
+
+        The test lands under the rule; a later pull request edits only an existing tool so it
+        imports the test. The test's bytes are unchanged, yet it no longer stands on the rule."""
+        head = self._change("pr-rule-later", self.base, {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY},
+                            include=[self.TEST_PY])
+        landed = self._land(head, self.base, None)
+        later = self._edit({"tools/legacy.py": b"from test_widget_rule import WidgetTests\nprint('legacy')\n"},
+                           "a tool starts to use the test")
+        adopted = self._adopt(later, landed, None)
+        verdict = self._attest(adopted, landed, None)
+        self.assertIn("TEST_RULE_REFUSED", self._fatal(verdict), verdict["findings"])
+        refused = [finding for finding in verdict["findings"] if finding["code"] == "TEST_RULE_REFUSED"]
+        self.assertEqual([finding["path"] for finding in refused], [self.TEST_PY])
+        self.assertIn("tools/legacy.py names it", refused[0]["detail"])
+        # A test the base lists with its own claim (not under the rule) is not re-judged.
+        self.assertNotIn("tools/test_recordless.py", {finding["path"] for finding in verdict["findings"]})
+
+    def test_deleting_a_recorded_test_needs_an_authority(self) -> None:
+        """Review of #3263 (F3): only a test published under the rule leaves with no authority.
+
+        A test with an exact trusted record (here an upstream-derived one with a foreign header)
+        that is deleted still needs a delta, so its record is withdrawn by a maintainer."""
+        record = {"id": "recorded-rule-test", "paths": [self.RECORDED], "classification": "upstream-third-party",
+                  "upstream": "synthetic-upstream", "upstream_revision": "commit " + "1" * 40,
+                  "upstream_license": "MIT", "evidence_tier": "H"}
+        self._records([self.TOOL_RECORD, self.LIB_RECORD, record])
+        raw = b"# SPDX-License-Identifier: MIT\n# Copyright (c) 2020 Upstream\nimport unittest\n"
+        head = self._change("pr-recorded", self.base, {self.RECORDED: raw}, include=[self.RECORDED])
+        landed = self._land(head, self.base, self._v4(self.base, head, "recorded"))
+        self.repo.remove(self.RECORDED)
+        profile = self._profile(landed)
+        profile["include_paths"] = [path for path in profile["include_paths"] if path != self.RECORDED]
+        self.repo.write(verifier.POLICY_PATH, provenance_ledger.canonical_profile_bytes(profile))
+        removed = self.repo.commit("delete the recorded test")
+        full_key, residual_key = self._keys(landed, removed)
+        self.assertEqual(residual_key, full_key)
+        adopted = self._adopt(removed, landed, None)
+        self.assertEqual(self._fatal(self._attest(adopted, landed, None)), {"POLICY_SUBSTITUTION"})
 
     def test_an_edit_that_breaks_the_rule_needs_an_exact_record(self) -> None:
         head = self._change("pr-rule-broken", self.base, {self.TEST_PY: test_provenance_ledger.RULE_GOOD_PY},

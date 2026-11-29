@@ -266,6 +266,38 @@ jobs:
           echo "base_sha=${base_sha}" >> "${GITHUB_OUTPUT}"
           echo "verdict base ${base_sha} (merge base of the head with the default branch)"
 
+      # The test-file class rule parses the candidate's test files, so the name of what it leaves
+      # of a profile change is derived in this step, whose environment holds no credential; the
+      # step that reads the private authority only reads the name printed here.
+      - name: Apply the test-file class rule to the profile change
+        id: rule
+        env:
+          BASE_SHA: ${{ steps.base.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.target.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          residual_name="unchanged"
+          base_policy_sha="$(git show "${BASE_SHA}:assets/public_source_profile.json" | sha256sum | cut -d' ' -f1)"
+          candidate_policy_sha="$(git show "${HEAD_SHA}:assets/public_source_profile.json" | sha256sum | cut -d' ' -f1)"
+          if [ "${base_policy_sha}" != "${candidate_policy_sha}" ]; then
+            # test-file-class-rule-lookup:begin (the same block in both attestation workflows)
+            # The trusted checkout's verifier first takes out of the profile change every test file
+            # the trusted test-file class rule admits (docs/PUBLICATION_READINESS.md, "The test-file
+            # class rule"). It prints "none" when nothing else changed, and then no authority is
+            # needed. Otherwise it prints the V4 name of what is left: an admission made with the
+            # rule files its delta under that name, one made before it under the name of the whole
+            # change. A failed derivation fails this step.
+            residual_name="$(python tools/provenance_attest_verify.py --repo "${GITHUB_WORKSPACE}" \
+              --base "${BASE_SHA}" --candidate "${HEAD_SHA}" --policy-delta-key-v4-residual)"
+            # test-file-class-rule-lookup:end
+          fi
+          [[ "${residual_name}" =~ ^([0-9a-f]{64}|none|unchanged)$ ]] || {
+            echo "test-file class rule residual name malformed" >&2
+            exit 1
+          }
+          echo "residual_name=${residual_name}" >> "${GITHUB_OUTPUT}"
+          echo "test-file class rule residual: ${residual_name}"
+
       # The private trusted authority. It lands outside GITHUB_WORKSPACE so it
       # is structurally outside the tree under verification, and the verifier
       # refuses to run if that is ever untrue. A missing or unreadable secret
@@ -276,6 +308,7 @@ jobs:
           GH_TOKEN: ${{ secrets.PROVENANCE_AUTHORITY_TOKEN }}
           BASE_SHA: ${{ steps.base.outputs.base_sha }}
           HEAD_SHA: ${{ steps.target.outputs.head_sha }}
+          RULE_RESIDUAL_NAME: ${{ steps.rule.outputs.residual_name }}
           TRUSTED_REPO: Jstar269/nakagawa-recomp-history-private
           TRUSTED_REF: main
           TRUSTED_LEDGER_PATH: docs/provenance/IMPLEMENTATION_PROVENANCE.json
@@ -318,16 +351,8 @@ jobs:
           echo "base policy sha256 ${base_policy_sha}"
           echo "candidate policy sha256 ${candidate_policy_sha}"
           if [ "${base_policy_sha}" != "${candidate_policy_sha}" ]; then
-            # test-file-class-rule-lookup:begin (the same block in both attestation workflows)
-            # The trusted checkout's verifier first takes out of the profile change every test file
-            # the trusted test-file class rule admits from its path and its bytes alone
-            # (docs/PUBLICATION_READINESS.md, "The test-file class rule"). It prints "none" when
-            # nothing else changed, and then no authority is needed. Otherwise it prints the V4 name
-            # of what is left: an admission made with the rule files its delta under that name, one
-            # made before it under the name of the whole change. A failed derivation fails this step.
-            residual_name="$(python tools/provenance_attest_verify.py --repo "${GITHUB_WORKSPACE}" \
-              --base "${BASE_SHA}" --candidate "${HEAD_SHA}" --policy-delta-key-v4-residual)"
-            # test-file-class-rule-lookup:end
+            # The rule step above derived this name with no credential in its environment.
+            residual_name="${RULE_RESIDUAL_NAME}"
             if [ "${residual_name}" = "none" ]; then
               echo "the profile change only adds or drops test files the test-file class rule admits; no policy delta authority required"
             else

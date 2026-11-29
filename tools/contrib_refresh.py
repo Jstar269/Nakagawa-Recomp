@@ -33,10 +33,11 @@ paths that already have public entries and whose classification is not
 ``unresolved``.  It never reads, writes, or needs the private trusted ledger.
 
 It also **publishes a new test file, or drops a deleted one,** when the trusted
-test-file class rule (``provenance_ledger.rule_refusal_for_test_file``) covers it:
-``tools/test_<name>.py``, ``tests/native/test_<name>.c`` or
-``tests/native/<name>_selftest.c`` under the project's own header, with no further
-notice, origin wording or encoded blob, and nothing but tests importing it. It adds
+test-file class rule (``provenance_ledger.rule_refusal_for_test_file``) covers it: a
+``tools/test_<name>.py`` unittest module under the project's own header, with no
+further notice or origin wording, none of the encoded-data shapes the rule screens
+for, and no file but tests and documents naming its module. A deleted test is
+dropped only when the base ledger lists it under the rule. It adds
 the path to ``assets/public_source_profile.json`` (or drops it), writes its ledger
 entry with the class and evidence the rule gives it, and regenerates the export. No
 maintainer step is needed for such a file: the hosted attestation applies the same
@@ -181,7 +182,9 @@ def _rule_profile(
 
     Returns ``(profile bytes, rule-added paths, rule-removed paths)``. A new tracked file the
     staged profile does not classify is added when the rule admits it; a path the profile
-    includes whose file is gone is dropped when it has a test shape. Whatever the result, the
+    includes whose file is gone is dropped when the base ledger lists it under the rule (it has
+    no path-specific record; a recorded test's removal withdraws its record, which only a
+    maintainer can do). Whatever the result, the
     profile change from the base must be the rule's alone, or the refresh is refused.
     """
     staged = candidate_blobs[POLICY]
@@ -193,8 +196,9 @@ def _rule_profile(
         if staged_policy.resolve(path).disposition == "unclassified" and \
                 ledger_tool.rule_admits_test_file(path, candidate_blobs):
             includes.add(path)
+    by_rule = ledger_tool.rule_entries(base_blobs)
     for path in sorted(includes):
-        if path not in candidate_blobs and ledger_tool.is_rule_test_path(path):
+        if path not in candidate_blobs and path in by_rule:
             includes.discard(path)
     profile = staged
     if includes != staged_includes:
@@ -307,7 +311,7 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, bytes, list[tuple[st
         # class and evidence the gate's classifier gives it.
         entries = [entry for entry in new_ledger["entries"] if entry["path"] not in set(rule_removed)]
         for path in rule_added:
-            classification, evidence = ledger_tool._class_for(path, None)
+            classification, evidence = ledger_tool._class_for(path, None, candidate_blobs)
             entries.append({"path": path, "classification": classification, "evidence": evidence})
             kept.append((path, f"{classification}, new under the test-file class rule"))
         kept.extend((path, "dropped under the test-file class rule") for path in rule_removed)

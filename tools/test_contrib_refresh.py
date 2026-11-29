@@ -343,6 +343,30 @@ class ContribRefreshTestFileClassRuleTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("POLICY_CHANGED", output)
 
+    def test_only_a_test_published_under_the_rule_is_dropped_on_deletion(self) -> None:
+        """Review of #3263 (F3): a deleted test with a path-specific record stays a removed public path.
+
+        Its record has to be withdrawn by a maintainer, so the tool leaves the profile alone and
+        the removal is refused later as ``REMOVED_PUBLIC_PATH``. Failing-before: any deleted
+        test-shaped path was dropped."""
+        document = dict(TrustedLedgerRepository.POLICY_DOCUMENT)
+        document["include_paths"] = sorted([*document["include_paths"], self.TEST])
+        profile = _canonical(document)
+        evidence = {
+            "rule": dict(test_provenance_ledger.provenance_ledger.TEST_RULE_EVIDENCE),
+            "record": {"source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json", "record_id": "gamma-record"},
+        }
+        for label, expected in (("rule", [self.TEST]), ("record", [])):
+            with self.subTest(entry=label):
+                ledger = _canonical({"entries": [
+                    {"path": self.TEST, "classification": "synthetic_fixture", "evidence": evidence[label]},
+                ]})
+                base = {POLICY: profile, LEDGER: ledger, self.TEST: test_provenance_ledger.RULE_GOOD_PY}
+                with tempfile.TemporaryDirectory() as scratch:
+                    _, _added, removed = contrib_refresh._rule_profile(
+                        base, {POLICY: profile, LEDGER: ledger}, Path(scratch))
+                self.assertEqual(removed, expected)
+
 
 class ProvenanceRefreshApplyPolicyRollbackTests(unittest.TestCase):
     """``provenance_refresh.py --apply-policy`` leaves no half-update behind a refusal.

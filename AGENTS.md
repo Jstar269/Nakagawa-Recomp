@@ -136,7 +136,7 @@ swaps, cables) are the person's, never simulated or assumed, and the device writ
 - Only the maintainer's admission adds or removes a public path (it changes `assets/public_source_profile.json`;
   `tools/contrib_refresh.py` refuses it), except a project test the trusted
   [test-file class rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which `contrib_refresh.py`
-  publishes or drops. An admission binds a path to its origin claim, so later edits need none
+  publishes (and drops, once the ledger lists it under the rule). An admission binds a path to its origin claim, so later edits need none
   while that claim holds; changing a byte-identical import, or recording it as LOCAL DELTA, needs the maintainer's
   approval of the new bytes ([admission](CONTRIBUTING.md#what-admission-means-for-your-pull-request),
   [byte-identical rows](docs/PUBLICATION_READINESS.md#byte-identical-manifest-rows)).

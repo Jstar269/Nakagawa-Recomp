@@ -174,7 +174,7 @@ try:
         is_derived_policy_delta, is_policy_delta_v4, policy_delta_v3_bytes, policy_delta_v3_name,
         policy_delta_v4_key, validate_ledger, verify_derived_policy_delta,
         _check_derived_delta_preconditions, canonical_profile_bytes, rule_admits_test_file,
-        split_rule_test_files,
+        is_rule_test_path, rule_entries, rule_refusal_for_test_file, split_rule_test_files,
         PUBLIC_LABEL_SET, public_label, public_label_set_of, relabel_public_ledger,
     )
     from .publish_audit import load_release_manifest_bytes, requires_byte_binding
@@ -191,7 +191,7 @@ except ImportError:
         is_derived_policy_delta, is_policy_delta_v4, policy_delta_v3_bytes, policy_delta_v3_name,
         policy_delta_v4_key, validate_ledger, verify_derived_policy_delta,
         _check_derived_delta_preconditions, canonical_profile_bytes, rule_admits_test_file,
-        split_rule_test_files,
+        is_rule_test_path, rule_entries, rule_refusal_for_test_file, split_rule_test_files,
         PUBLIC_LABEL_SET, public_label, public_label_set_of, relabel_public_ledger,
     )
     from publish_audit import load_release_manifest_bytes, requires_byte_binding  # type: ignore[no-redef]
@@ -303,16 +303,23 @@ def _exact_record_finding_for_change(
     candidate_blobs: dict[str, bytes],
     exact_records: dict[str, dict],
 ) -> str | None:
-    if path in base_blobs and base_blobs[path] == candidate_blobs.get(path):
+    record = exact_records.get(path)
+    unchanged = path in base_blobs and base_blobs[path] == candidate_blobs.get(path)
+    if record is None and is_rule_test_path(path):
+        # A test with no exact record stands on the trusted test-file class rule alone. A new or
+        # changed one needs the rule to admit these bytes; one the base ledger lists under the
+        # rule needs it at every head, whether or not its own bytes changed, because another
+        # file can start to name it. An unchanged test the base lists otherwise keeps its claim.
+        if not unchanged:
+            return None if rule_admits_test_file(path, candidate_blobs) else "TRUSTED_PATH_MISSING"
+        if path in rule_entries(base_blobs):
+            return None if rule_admits_test_file(path, candidate_blobs) else "TEST_RULE_REFUSED"
+        return None
+    if unchanged:
         return None
     if not _admission_requires_implementation(path):
         return None
-    record = exact_records.get(path)
     if record is None:
-        # A test the trusted test-file class rule admits needs no exact record; the rule reads
-        # these exact candidate bytes (and the tree, for a non-test file importing it).
-        if rule_admits_test_file(path, candidate_blobs):
-            return None
         return "TRUSTED_PATH_MISSING"
     classification, _ = _class_for(path, record)
     if classification not in IMPLEMENTATION_CLASSES:
@@ -1045,10 +1052,14 @@ def _validate_public_baseline(
 
 def _safe_public_claim(
     path: str, record: dict | None, *, label_set: str = PUBLIC_LABEL_SET,
+    blobs: dict[str, bytes] | None = None,
 ) -> tuple[str, dict]:
-    """Derive a public claim without copying private record descriptions."""
+    """Derive a public claim without copying private record descriptions.
 
-    classification, evidence = _class_for(path, record)
+    ``blobs`` is the tree the entry describes, for the test-file class rule's evidence.
+    """
+
+    classification, evidence = _class_for(path, record, blobs)
     if record is None or classification not in IMPLEMENTATION_CLASSES:
         return classification, dict(evidence)
 
@@ -1111,7 +1122,9 @@ def generate_authority_baseline(
 
     entries: list[dict] = []
     for path in sorted(p for p in base_blobs if trusted_policy.resolve(p).disposition == "included"):
-        classification, evidence = _safe_public_claim(path, exact_records.get(path), label_set=label_set)
+        classification, evidence = _safe_public_claim(
+            path, exact_records.get(path), label_set=label_set, blobs=base_blobs,
+        )
         entry = {"path": path, "classification": classification, "evidence": evidence}
         if path not in CONTROL_PATHS:
             entry["sha256"] = hashlib.sha256(base_blobs[path]).hexdigest()
@@ -1166,7 +1179,7 @@ def _generate_ephemeral_ledger(
         if path in baseline_entries:
             entry = json.loads(json.dumps(baseline_entries[path], ensure_ascii=False))
         else:
-            classification, evidence = _safe_public_claim(path, exact_records.get(path))
+            classification, evidence = _safe_public_claim(path, exact_records.get(path), blobs=candidate_blobs)
             entry = {"path": path, "classification": classification, "evidence": evidence}
         if path not in CONTROL_PATHS:
             entry["sha256"] = hashlib.sha256(candidate_blobs[path]).hexdigest()
@@ -1759,6 +1772,14 @@ def _ephemeral_verdict_findings(
                 record_finding, path,
                 "the exact trusted record for this added or changed executable/security-sensitive path "
                 "is not implementation-grade",
+                maintainer_action=True,
+            ))
+        elif record_finding == "TEST_RULE_REFUSED":
+            findings.append(Finding(
+                record_finding, path,
+                "this test was published under the test-file class rule with no exact trusted record, and "
+                f"the rule no longer admits it at this head ({rule_refusal_for_test_file(path, candidate_blobs)}); "
+                "it needs a record, or the change that made the rule refuse it must go",
                 maintainer_action=True,
             ))
 
@@ -3175,6 +3196,14 @@ def verify(
                 "is not implementation-grade",
                 maintainer_action=True,
             ))
+        elif record_finding == "TEST_RULE_REFUSED":
+            findings.append(Finding(
+                record_finding, path,
+                "this test was published under the test-file class rule with no exact trusted record, and "
+                f"the rule no longer admits it at this head ({rule_refusal_for_test_file(path, candidate_blobs)}); "
+                "it needs a record, or the change that made the rule refuse it must go",
+                maintainer_action=True,
+            ))
 
         # -- optional exact-blob authorization ----------------------------
         #
@@ -3431,6 +3460,7 @@ def _print_contributor_summary(verdict: dict) -> None:
 #: Finding codes a contributor cannot clear alone.  Exposed so the reporting
 #: layer and its tests agree on one list rather than restating it per caller.
 MAINTAINER_ACTION_CODES = frozenset({
+    "TEST_RULE_REFUSED",
     "TRUSTED_PATH_MISSING",
     "TRUSTED_PATH_UNQUALIFIED",
     "TRUSTED_SCOPE_VIOLATION",

@@ -35,8 +35,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
 6. **Refresh provenance controls.** If you changed files that already have public entries, run
    `python tools/contrib_refresh.py` (or `make contrib-refresh`) and commit what it stages; usually it
    stages nothing, because an edit changes no claim. Never hand-edit `PUBLIC_EXPORT.json` or
-   `assets/public_provenance_ledger.json`. A new test file, or one you deleted, that the
-   [test-file class rule](#new-test-files) covers needs nothing more: the tool publishes it (or drops it) and
+   `assets/public_provenance_ledger.json`. A new test file the [test-file class rule](#new-test-files) covers,
+   or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
 7. **Disclose AI help.** If an AI tool helped, follow [docs/AI_USAGE.md](docs/AI_USAGE.md). Add one
@@ -122,30 +122,41 @@ your branch.
 A new test file needs no maintainer step when the trusted **test-file class rule** covers it. It covers a file that
 is all of these:
 
-- `tools/test_<name>.py`, `tests/native/test_<name>.c` or `tests/native/<name>_selftest.c` (lower-case letters,
-  digits and `_`), with no font, binary-format, PGF/PGD, key, secret, token or oracle word in the name (the names
-  `tools/policy_sync.py --apply` never adds on its own);
-- UTF-8 text with LF line endings, no NUL and no byte-order mark, at most 1 MiB;
-- opening with the project's own two header lines, `SPDX-License-Identifier: GPL-3.0-or-later` and
-  `Copyright (C) <year> the Nakagawa Recomp authors` (after the `#!/usr/bin/env python3` line, if there is one);
-- carrying no other licence or copyright notice, no licence text, no "ported from", "translated from", "adapted
-  from", "copied from" or "lifted from" wording, and no encoded blob (a base64 or hex run of 200 characters or
-  more, 128 or more `\x..` escapes, or a list of 256 or more hexadecimal or 512 or more decimal values);
-- a real test: a Python file defines a `unittest` `TestCase` with a `test` method, and its
-  `if __name__ == "__main__":` block, if any, only runs `unittest.main()`; a C file defines `int main(`;
-- used only by other tests: no other Python file imports it and no other C file includes it.
+- `tools/test_<name>.py` (lower-case letters and digits, words joined by single `_`), with no font, binary-format,
+  PGF/PGD, key, secret, token or oracle word in the name (the names `tools/policy_sync.py --apply` never adds on
+  its own);
+- UTF-8 text, at most 1 MiB, with no CR, NUL or other control character besides tab and newline, no byte-order
+  mark, bidi override, zero-width or other invisible character;
+- opening with the project's own two header lines, `# SPDX-License-Identifier: GPL-3.0-or-later` and
+  `# Copyright (C) <year> the Nakagawa Recomp authors` (after the `#!/usr/bin/env python3` line, if there is one);
+- carrying no other licence or copyright notice, `(C)`, licence text or licence name, no `author:` line, and no
+  wording that says the code came from elsewhere ("ported from", "adapted from", "based on", "a port of" and the
+  like);
+- not carrying encoded data: no base64 or hex run of 200 characters, no run of 128 escapes, no list of 256 numbers,
+  no 400 characters without a space, and no more than 8192 characters of such runs in all;
+- a plain `unittest` module: a `unittest.TestCase` subclass with a `test` method, and at module level only
+  imports, definitions, simple assignments, `sys.path` set-up and an `if __name__ == "__main__":` block that only
+  runs `unittest.main()`;
+- used only by tests: no file other than a test or a document names its module (an import, a string, a build or
+  CI line).
 
-For such a file, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`,
-writes its ledger entry (class `synthetic_fixture`) and stages both. You do not
-need a provenance record, an admission or a policy delta, and **Trusted provenance attestation** passes once the
-rest of the pull request does. Deleting such a test works the same way. Say in the pull request, as for any change,
-who wrote it.
+The [full rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule) lists each condition exactly. For such a
+file, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`, writes its
+ledger entry (class `synthetic_fixture`, evidence `test-file class rule`) and stages both. You do not need a
+provenance record, an admission or a policy delta, and **Trusted provenance attestation** passes once the rest of
+the pull request does. Deleting a test the ledger lists under the rule works the same way; deleting a test with a
+record of its own is a removed public path, which a maintainer withdraws. Say in the pull request, as for any
+change, who wrote it.
 
-Anything the rule does not cover keeps the per-path route below: a test inherited from or ported from another
-project (it keeps that project's notices, so the rule refuses it), test data under `tests/fixtures/`, headers,
-helpers and harnesses. `contrib-refresh` names the rule's reason in its `NEW_PUBLIC_PATH` refusal. The rule is part
-of the trusted attestation, which runs the default branch's copy of it, so a pull request cannot change the rule it
-is judged by ([the rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule)).
+The rule judges such a test again at every head. If a later change names it from a tool, or otherwise makes the
+rule refuse it, the attestation reports `TEST_RULE_REFUSED`: either that change goes, or the test needs a record.
+
+Anything the rule does not cover keeps the per-path route below: native C tests, a test inherited from or ported
+from another project (it keeps that project's notices, so the rule refuses it), test data under `tests/fixtures/`,
+headers, helpers and harnesses. `contrib-refresh` names the rule's reason in its `NEW_PUBLIC_PATH` refusal. The
+rule is part of the trusted attestation, which runs the default branch's copy of it, so a pull request cannot
+change the rule it is judged by. It is a screen, not a proof, and review still applies
+([what it cannot see](docs/PUBLICATION_READINESS.md#the-test-file-class-rule)).
 
 **If the tool refuses, say so in the pull request.** It exits non-zero, prints a code, and writes
 nothing. A maintainer then admits, withdraws or resolves the path; you never need to work around the
@@ -154,7 +165,7 @@ refusal.
 | Refusal | What it means | What to put in the pull request |
 | --- | --- | --- |
 | `NEW_PUBLIC_PATH` | Your change adds a path with no public entry that the [test-file class rule](#new-test-files) does not cover; the message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
-| `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry and is not a test the rule covers. | That the path is gone and why; a maintainer withdraws the record. |
+| `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry other than a test the ledger lists under the rule (one with no record of its own). | That the path is gone and why; a maintainer withdraws the record. |
 | `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests the rule covers. | That you changed the profile and why; profile edits are a maintainer decision. |
 | `UNRESOLVED_ENTRY` | A changed path's public entry still carries no resolved claim. | Which path it is; a maintainer resolves the record. |
 | `CHANGED_PATH_NOT_PUBLIC` | A changed path has no committed public entry in either direction. | Which path it is and where its content came from. |
