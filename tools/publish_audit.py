@@ -127,6 +127,7 @@ FORBIDDEN_EXTENSIONS = {
     ".sqlite",
     ".trace",
     ".vag",
+    ".zso",
 }
 REQUIRED_PATHS = (
     "LICENSE",
