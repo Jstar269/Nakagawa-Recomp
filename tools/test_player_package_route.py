@@ -1355,7 +1355,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         """A synthetic TEST00007 disc (a catalogued showcase demo, so --prepare stages it and
         goes on to the build) carrying the fixture's guest as its program."""
         demo = next(item for item in SHOWCASE_DEMOS if item["disc_id"] == "TEST00007")
-        iso_path = self.root / name
+        iso_path: Path = self.root / name
         write_iso(iso_path, "TEST00007", "Nakagawa 3D Showcase", make_icon_png(demo["palette"]),
                   align_executable((self.fixture_dir / "guest.prx").read_bytes()),
                   b"Source-owned synthetic notice\n")
