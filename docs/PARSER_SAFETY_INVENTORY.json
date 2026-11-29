@@ -2696,6 +2696,61 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "Enhancement-package executable reader for --draft and --publish",
+      "id": "python-enhancement-package-executable-reader",
+      "entry": "tools/enhancement_package.py:_read_executable_bytes; tools/enhancement_package.py:_executable_view; tools/enhancement_package.py:_publish_main",
+      "source_paths": [
+        "tools/enhancement_package.py"
+      ],
+      "test_paths": [
+        "tools/test_enhancement_package.py"
+      ],
+      "max_input": "tools/enhancement_package.py:MAX_EXECUTABLE_BYTES = 256 MiB (matching tools/elf_bounds.py:MAX_ELF_FILE_BYTES and src/rt/prx_loader.c:SR_PRX_MAX_FILE_BYTES), enforced by opening each executable once and reading at most MAX_EXECUTABLE_BYTES + 1 bytes.",
+      "tables_nesting": "ELF table validation delegates to tools/analyze.py:Elf and tools/elf_bounds.py; package schema and sidecar symbol maps are validated before publication.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/enhancement_package.py:_read_executable_bytes",
+          "tools/enhancement_package.py:_executable_view",
+          "tools/enhancement_package.py:_publish_main"
+        ]
+      },
+      "allocation_time": "Single bounded executable read up to MAX_EXECUTABLE_BYTES + 1 bytes; linear code-word extraction and keyed digest computation.",
+      "failure_atomicity": "Oversized or unreadable executables raise EnhancementPackageError (CLI exit 1 for both --draft and --publish) before any output package or symbol map is written.",
+      "harness": "tools/test_enhancement_package.py:TestExecutableReaderBounds",
+      "gap": "User-supplied ELF reads for --draft and --publish are byte-bounded with exact-limit, limit + 1, and read-size tests; package JSON, symbol-map JSON, and data-file matching reads remain separate small/title-data paths, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Exact-limit acceptance, limit + 1 EnhancementPackageError refusal (CLI exit 1 for both --draft and --publish without writing output), and read-size verification in TestExecutableReaderBounds alongside schema and publication validation tests."
+      ],
+      "resource_gaps": [
+        "Package JSON, sidecar symbol maps, and --data-root title data-file matching reads in tools/enhancement_package.py do not share a dedicated byte cap yet.",
+        "No seeded mutation or sanitizer campaign for this Python enhancement-package route."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_enhancement_package.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {

@@ -4675,13 +4675,32 @@ def draft_package_declaration(
     return package, symbols
 
 
+#: Maximum PSP executable size (256 MiB), matching tools/elf_bounds.py:MAX_ELF_FILE_BYTES and src/rt/prx_loader.c:SR_PRX_MAX_FILE_BYTES.
+MAX_EXECUTABLE_BYTES = 256 * 1024 * 1024
+
+
+def _read_executable_bytes(path: Path) -> bytes:
+    """Open *path* once and read at most ``MAX_EXECUTABLE_BYTES``, refusing larger files."""
+    limit = MAX_EXECUTABLE_BYTES
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError as exc:
+        raise EnhancementPackageError(f"cannot read executable {path.name}: {exc}") from exc
+    if len(data) > limit:
+        raise EnhancementPackageError(
+            f"executable {path.name} exceeds the {limit}-byte ELF input limit"
+        )
+    return data
+
+
 def _executable_view(path: Path) -> tuple[dict[int, int], dict[int, int], list[int], str]:
     """Code words, import NIDs, symbol entries and SHA-256 of one PSP executable."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from analyze import Elf, exec_ranges  # noqa: PLC0415 - only the draft command needs them
     from imports import parse_imports  # noqa: PLC0415
 
-    data = path.read_bytes()
+    data = _read_executable_bytes(path)
     elf = Elf(data, base=0)
     words: dict[int, int] = {}
     for lo, hi in exec_ranges(elf):
@@ -5048,7 +5067,7 @@ def _publish_main(args: argparse.Namespace) -> int:
     package = load_package(args.publish)
     sidecar = args.publish.with_suffix(".symbols.json")
     symbols = load_symbol_map(sidecar) if sidecar.is_file() else {}
-    data = args.elf.read_bytes()
+    data = _read_executable_bytes(args.elf)
     elf = Elf(data, base=int(args.base, 16) if args.base else None)
     # Names come only from the project's own symbol map (a decompilation's, or names the project
     # chose), never from the executable's symbol table: those are strings copied from the game.
@@ -5194,7 +5213,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.draft is not None:
         if not args.title_id or args.out is None:
             parser.error("--draft needs --title-id and --out")
-        return _draft_main(args)
+        try:
+            return _draft_main(args)
+        except EnhancementPackageError as exc:
+            print(f"draft: FAIL: {exc}", file=sys.stderr)
+            return 1
     if not args.packages:
         parser.error("name package files to validate, --draft an executable, or --compare-rates two runs")
 

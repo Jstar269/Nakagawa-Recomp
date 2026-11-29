@@ -9031,5 +9031,113 @@ class TestReplayAtOddUpdateCount(_SynthTimingElfFixture):
             self.assertEqual(out, "|".join([even, odd, odd, even]) + "|")
 
 
+class TestExecutableReaderBounds(_SynthTimingElfFixture):
+    """Bounded reads for user-supplied executables in _executable_view and --publish (#3273)."""
+
+    DISC = "ULUS99999"
+    VERSION = "1.00"
+
+    def test_constant_matches_elf_bounds(self) -> None:
+        import elf_bounds
+        self.assertEqual(enhancement_package.MAX_EXECUTABLE_BYTES, elf_bounds.MAX_ELF_FILE_BYTES)
+
+    def test_executable_view_and_publish_enforce_limit_and_read_size(self) -> None:
+        from test_import_name_safety import build_synthetic_import_prx
+
+        with tempfile.TemporaryDirectory(prefix="enh_exec_bound_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            draft_elf_path = tmp / "draft.elf"
+            draft_elf_bytes, _ = build_synthetic_import_prx(b"sceDisplay", 0)
+            draft_elf_path.write_bytes(draft_elf_bytes)
+            draft_exact = len(draft_elf_bytes)
+
+            elf_path = tmp / "synth.elf"
+            elf_bytes = _write_synthetic_mips_elf(elf_path, self.words, self.entry)
+            pub_exact = len(elf_bytes)
+            private, symbols = self._make_package_and_symbols(elf_bytes)
+            priv_path = tmp / "synth-60hz.json"
+            priv_path.write_text(json.dumps(private), encoding="utf-8")
+            priv_path.with_suffix(".symbols.json").write_text(json.dumps(symbols), encoding="utf-8")
+            pub_ok = tmp / "pub_ok.json"
+            pub_over = tmp / "pub_over.json"
+            draft_over = tmp / "draft_over.json"
+
+            requested: list[int] = []
+            tracked = {draft_elf_path.resolve(), elf_path.resolve()}
+            real_open = Path.open
+
+            class RecordingHandle:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def read(self, size: int = -1) -> bytes:
+                    requested.append(size)
+                    return self._inner.read(size)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() in tracked and "b" in mode:
+                    return RecordingHandle(handle)
+                return handle
+
+            # Exact limit accepted for _executable_view and --publish.
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                _words, _imports, _starts, sha = enhancement_package._executable_view(draft_elf_path)
+                self.assertEqual(sha, hashlib.sha256(draft_elf_bytes).hexdigest())
+            self.assertEqual(requested, [draft_exact + 1])
+
+            requested.clear()
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                with mock.patch("sys.stdout", new=StringIO()):
+                    rc = enhancement_package.main([
+                        "--publish", str(priv_path), "--elf", str(elf_path), "--base", "0",
+                        "--disc-id", self.DISC, "--disc-version", self.VERSION, "--out", str(pub_ok),
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(pub_ok.is_file())
+            self.assertEqual(requested, [pub_exact + 1])
+
+            # One byte over the limit refused by _executable_view and --draft.
+            requested.clear()
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                with self.assertRaisesRegex(EnhancementPackageError, "exceeds the .* ELF input limit"):
+                    enhancement_package._executable_view(draft_elf_path)
+
+                err_draft = StringIO()
+                with mock.patch("sys.stderr", new=err_draft):
+                    rc_draft = enhancement_package.main([
+                        "--draft", str(draft_elf_path), "--title-id", "synthetic-allegrex-v1",
+                        "--out", str(draft_over),
+                    ])
+                self.assertEqual(rc_draft, 1)
+                self.assertIn("draft: FAIL:", err_draft.getvalue())
+                self.assertFalse(draft_over.exists())
+            self.assertEqual(requested, [draft_exact, draft_exact])
+
+            # One byte over the limit refused by --publish.
+            requested.clear()
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open):
+                err_pub = StringIO()
+                with mock.patch("sys.stderr", new=err_pub):
+                    rc_pub = enhancement_package.main([
+                        "--publish", str(priv_path), "--elf", str(elf_path), "--base", "0",
+                        "--disc-id", self.DISC, "--disc-version", self.VERSION, "--out", str(pub_over),
+                    ])
+                self.assertEqual(rc_pub, 1)
+                self.assertIn("publish: FAIL:", err_pub.getvalue())
+                self.assertFalse(pub_over.exists())
+            self.assertEqual(requested, [pub_exact])
+
+
 if __name__ == "__main__":
     unittest.main()
