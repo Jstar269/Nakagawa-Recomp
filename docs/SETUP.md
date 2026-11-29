@@ -943,7 +943,8 @@ with no options it opens the launcher window and your usual library.
   It takes the same images as the library (`.iso`, `.cso`, `.zso`, `.chd` or a PSN `EBOOT.PBP`) and refuses any
   other disc with exit code 2, leaving the folder as it was: an `.iso` or a package names its disc before anything
   is written, and a `.cso`, `.zso` or `.chd` once it is expanded, after which the expansion is removed again
-  (`DISC_IMAGE_WRONG_DISC`). It then sets up the game's files, and builds the game for your PC with the build tools in
+  (`DISC_IMAGE_WRONG_DISC`). A compressed image that holds no PSP game, or names no disc ID, is refused as well,
+  and that also leaves the folder as it was. It then sets up the game's files, and builds the game for your PC with the build tools in
   the ZIP's `prereqs\` folder, without a window and without asking anything. It prints `progress <0 to 1> <text>`
   lines as it goes and ends with the reason when it stops. `--game` is the same as `--iso`. The authentic build is
   always made; when the settings choose Ace for the game, its Ace build follows. Run again with nothing to do, it

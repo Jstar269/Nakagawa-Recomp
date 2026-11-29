@@ -4236,19 +4236,6 @@ static void player_prepare_progress(float fraction, const char *text) {
     fflush(stdout);
 }
 
-/* Disc IDs as people write them: UCUS98701, ucus-98701 and UCUS 98701 are one disc. */
-static bool player_disc_ids_match(const char *left, const char *right) {
-    if (!left || !right) return false;
-    for (;;) {
-        while (*left == '-' || *left == '_' || *left == ' ') left++;
-        while (*right == '-' || *right == '_' || *right == ' ') right++;
-        if (!*left || !*right) return !*left && !*right;
-        if (toupper((unsigned char)*left) != toupper((unsigned char)*right)) return false;
-        left++;
-        right++;
-    }
-}
-
 static void staging_console_progress(const char *current_path, int percent,
                                      size_t files_extracted, size_t total_files,
                                      void *userdata) {
@@ -7005,7 +6992,7 @@ static int player_load_library(PlayerRun *run) {
         char message[512];
         bool ok = player_psn_package_inspect(run->initial_iso_path, &package, code, sizeof(code),
                                              message, sizeof(message));
-        if (ok && run->expect_disc && !player_disc_ids_match(package.disc_id, run->expect_disc)) {
+        if (ok && run->expect_disc && !nk_disc_ids_match(package.disc_id, run->expect_disc)) {
             /* A package names its disc before it is converted: refused before anything is
                written, as an .iso is below. */
             fprintf(stderr, "[PLAYER] This package is %s (%s), not %s. Pick your copy of %s, "
@@ -7095,7 +7082,7 @@ static int player_load_library(PlayerRun *run) {
         if (iso_inspect_file(run->initial_iso_path, &res)) {
             printf("[PLAYER] Inspected ISO %s -> Disc ID: %s, Title: %s, Supported: %d\n",
                    run->initial_iso_path, res.disc_id, res.title_name, res.is_supported ? 1 : 0);
-            if (run->expect_disc && !player_disc_ids_match(res.disc_id, run->expect_disc)) {
+            if (run->expect_disc && !nk_disc_ids_match(res.disc_id, run->expect_disc)) {
                 /* Before anything is written: the setup step was handed another game. */
                 fprintf(stderr, "[PLAYER] This disc image is %s (%s), not %s. Pick your copy of "
                         "%s, then set up again.\n", res.disc_id,
@@ -7121,10 +7108,10 @@ static int player_load_library(PlayerRun *run) {
                    profile and decrypted its program into the data folder, so say
                    what is there and where the game is added instead. */
                 fprintf(stderr, "[PLAYER] Disc %s is not in Nakagawa's title list yet, so "
-                        "--stage-only cannot set up its files. Its experimental profile is "
+                        "%s cannot set up its files. Its experimental profile is "
                         "recorded in Nakagawa's data folder and its program was checked there; "
                         "add the disc from the player's library and build it from there.\n",
-                        app->inspecting_game.disc_id);
+                        app->inspecting_game.disc_id, run->prepare ? "--prepare" : "--stage-only");
                 printf("[PLAYER] STAGING_RESULT status=FAIL disc_id=%s\n",
                        app->inspecting_game.disc_id);
                 return 3;

@@ -429,7 +429,9 @@ endif
 # the same linkers and the same SKIP on a Mac). test_disc_expand's and ge-patch-tess-selftest's failing-allocator cases wrap malloc: GNU ld,
 # lld and the MinGW linker take -Wl,--wrap, ld64 has no such option, so a Mac's own build leaves
 # the define and the flag out and each test prints a named SKIP for its case (CMakeLists.txt
-# makes the same choice for test_disc_expand, the only one of the two it builds). The
+# makes the same choice for test_disc_expand, the only one of the two it builds). The same
+# variable wraps nk_platform_file_lock_release for test_disc_expand, which checks that a failed
+# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE). The
 # shared-helpers-selftest's bounded-reader out-of-memory case wraps malloc the same way
 # (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
 ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
@@ -440,7 +442,7 @@ SHARED_HELPERS_WRAP_MALLOC :=
 NK_ZIP_WRAP_FREAD :=
 else
 LD_GC_SECTIONS := -Wl,--gc-sections
-DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
+DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release
 GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 SHARED_HELPERS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 NK_ZIP_WRAP_FREAD := -DNK_TEST_WRAP_FREAD -Wl,--wrap=fread

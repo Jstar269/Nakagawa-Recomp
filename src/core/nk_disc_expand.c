@@ -915,9 +915,7 @@ static bool disc_id_valid(const char *id) {
     return true;
 }
 
-/* Whether found names the disc expect names, as a user writes a disc ID: '-', '_' and
-   ' ' skipped, letters compared without case. */
-static bool disc_ids_match(const char *found, const char *expect) {
+bool nk_disc_ids_match(const char *found, const char *expect) {
     if (!found || !expect) return false;
     for (;;) {
         while (*found == '-' || *found == '_' || *found == ' ') found++;
@@ -932,9 +930,8 @@ static bool disc_ids_match(const char *found, const char *expect) {
 /* nk_disc_import_expecting's check: true, with NK_DISC_WRONG_DISC named, when the import
    was asked for expect and the image is found (title, when known, says which game). */
 static bool disc_is_wrong(const char *expect, const char *found, const char *title,
-                          bool *wrong, NkDiscExpandStatus *status) {
-    if (!expect || !expect[0] || disc_ids_match(found, expect)) return false;
-    *wrong = true;
+                          NkDiscExpandStatus *status) {
+    if (!expect || !expect[0] || nk_disc_ids_match(found, expect)) return false;
     if (title && title[0]) {
         disc_fail(status, NK_DISC_WRONG_DISC, "This disc image is %.15s (%.120s), not %.31s.",
                   found, title, expect);
@@ -1446,14 +1443,14 @@ static bool expansion_follows_entry_key(const char *data_root, const NkDiscImpor
 }
 
 /* Reuse, upgrade or expand while the caller holds paths->lock. With expect set, an image
-   of another disc is refused (*wrong set) before anything names it: a recorded or upgraded
+   of another disc is refused before anything names it: a recorded or upgraded
    one keeps its records untouched, and a new expansion's staging image is removed before
    it gets a per-title folder. */
 static bool disc_import_locked(const char *source, const char *data_root,
                                const NkGameEntry *entries, int entry_count,
                                const char *expect, const NkDiscImportPaths *paths,
                                const NkDiscSourceStamp *stamp, NkDiscPhase *phase,
-                               NkDiscImport *out, bool *wrong, NkDiscExpandStatus *status) {
+                               NkDiscImport *out, NkDiscExpandStatus *status) {
     NkDiscExpandCallbacks hooks;
     NkIsoMetadata meta;
     char legacy_iso[NK_MAX_PATH];
@@ -1469,7 +1466,7 @@ static bool disc_import_locked(const char *source, const char *data_root,
        import that held it a moment ago may have placed it. */
     if (read_identity_ref(paths->ref, data_root, found_id, out->iso_path, sizeof(out->iso_path)) &&
         identity_recorded(out->iso_path, out)) {
-        if (disc_is_wrong(expect, found_id, NULL, wrong, status)) {
+        if (disc_is_wrong(expect, found_id, NULL, status)) {
             out->iso_path[0] = '\0';
             return false;
         }
@@ -1490,7 +1487,7 @@ static bool disc_import_locked(const char *source, const char *data_root,
         }
         if (!differs) {
             if (!source_confirmed(source, stamp, phase, &hooks, out, status)) return false;
-            if (disc_is_wrong(expect, legacy_id, NULL, wrong, status)) return false;
+            if (disc_is_wrong(expect, legacy_id, NULL, status)) return false;
             snprintf(out->iso_path, sizeof(out->iso_path), "%s", legacy_iso);
             snprintf(out->disc_id, sizeof(out->disc_id), "%s", legacy_id);
             if (!write_identity_records(paths->ref, out)) {
@@ -1533,7 +1530,7 @@ static bool disc_import_locked(const char *source, const char *data_root,
                          "This PSP disc image does not name a valid disc ID, so Nakagawa can't "
                          "keep it apart from other games.");
     }
-    if (disc_is_wrong(expect, meta.disc_id, meta.title_name, wrong, status)) {
+    if (disc_is_wrong(expect, meta.disc_id, meta.title_name, status)) {
         (void)nk_remove_utf8(paths->staging);
         return false;
     }
@@ -1562,7 +1559,6 @@ static bool disc_import_held(const char *source, const char *data_root,
     bool discs_missing;
     bool expanded_missing;
     bool lock_missing;
-    bool wrong = false;
     NkDiscExpandCallbacks hooks;
     NkDiscPhase phase;
     NkDiscSourceStamp stamp;
@@ -1598,7 +1594,7 @@ static bool disc_import_held(const char *source, const char *data_root,
         !path_join(discs_dir, sizeof(discs_dir), data_root, "discs")) {
         return disc_fail(status, NK_DISC_WRITE_FAILED, "The path to Nakagawa's data folder is too long.");
     }
-    /* What this import makes before it knows the disc, so a wrong disc removes it again. */
+    /* What this import makes before it knows the disc, so a failure removes it again. */
     discs_missing = nk_platform_path_missing(discs_dir);
     expanded_missing = nk_platform_path_missing(paths.expanded_dir);
     lock_missing = nk_platform_path_missing(paths.lock);
@@ -1616,14 +1612,17 @@ static bool disc_import_held(const char *source, const char *data_root,
                          "tool. Wait for that to finish, then add it again.");
     }
     ok = disc_import_locked(source, data_root, entries, entry_count, expect, &paths, &stamp,
-                            &phase, out, &wrong, status);
+                            &phase, out, status);
+    /* An import that keeps nothing (a wrong disc, an image that is no PSP game or names no
+       disc ID, or any other failure; its staging image is gone already) leaves nothing it
+       made either: the lock file it made is deleted while it is still held, so no other
+       import can lock that file in between and then lose it to the delete (a later open
+       makes a new file, or fails while the delete is pending on Windows, and
+       nk_platform_file_lock_acquire never keeps a lock on a deleted file). The folders it
+       made go after the release, each only when empty. */
+    if (!ok && lock_missing) (void)nk_remove_utf8(paths.lock);
     nk_platform_file_lock_release(&lock);
-    if (wrong) {
-        /* A wrong disc leaves nothing of this import: the staging image is gone already,
-           and the lock file and folders it made go too (a folder that holds anything else
-           stays). Another import of this file that opened the lock meanwhile was refused
-           as busy, as the lock is never waited for. */
-        if (lock_missing) (void)nk_remove_utf8(paths.lock);
+    if (!ok) {
         if (expanded_missing) (void)nk_platform_remove_empty_dir(paths.expanded_dir);
         if (discs_missing) (void)nk_platform_remove_empty_dir(discs_dir);
     }
