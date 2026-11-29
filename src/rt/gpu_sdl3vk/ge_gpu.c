@@ -1328,6 +1328,19 @@ static void to_layout(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspec
 #define SR_GPU_STENCIL_ONCE_MUTANT 0
 #endif
 
+/* Selftest-only mutants of the GPU logic operation (#3285; mk/selftests.mk gpu-logic-op-mutants),
+ * each killed by the logic-op case: 1 lets the primitives of a logic-op batch share it where they
+ * meet on the snapshot path, so the second reads the destination from before the first; 2 keeps
+ * the fixed-function blend for a blended logic-op state where it maps, so the blend runs after the
+ * shader's logic op; 3 hands psp.frag the operation with its lowest bit flipped; 4 runs the logic op
+ * in clear mode, which ge.c does not; 5 leaves a logic-op state out of batch_reads_dst, so its
+ * batch reads a destination copy that does not hold what was drawn before it; 6 sends no logic-op
+ * state that takes stencil passes or a depth-blind pair to ge.c; 7 leaves the logic op out of the
+ * built-state template's key (StateSnap), so a state that differs only in it reuses the last one. */
+#ifndef SR_GPU_LOGIC_MUTANT
+#define SR_GPU_LOGIC_MUTANT 0
+#endif
+
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* What snapshot copies left behind, read by the coherence selftest's submit-batch case: image
  * barriers weaker than to_layout's (source access, destination access, stages, mip range), and
@@ -2720,8 +2733,45 @@ static SnapRect pending_box(void) {
     return s_pend_box;
 }
 
+/* The GE logic operation (#3285), which ge.c compose_px_rgba applies to the colour it stores: after
+ * the blend and the dither, on the 8-bit channels against the destination's, before the 16-bit
+ * store snap; the stencil (alpha) and clear mode take none. psp.frag runs it in the same place, so a
+ * state with one blends in the shader (build_state) and, where the operation reads the destination,
+ * reads it as a shader blend does. Every operation is bitwise, and a 5650, 5551 or 4444 channel is
+ * stored by truncation and read back by bit replication, which copies each kept bit: an operation on
+ * the snapped channels gives the snapped result of ge.c's 8-bit operation, bit for bit. COPY (3)
+ * stores the colour unchanged, so it is no operation. The op rides in bl[0] bits 24-27 under
+ * BL_LOGIC (psp.frag reads pc.bl.x >> 24). */
+#define BL_LOGIC (1u << 28)
+#define BL_LOGIC_SHIFT 24
+static int ge_logic_active(const GeState *g) {
+#if SR_GPU_LOGIC_MUTANT == 4
+    return g->logic_op_enable && (g->logic_op & 15u) != 3u;    /* clear mode too */
+#else
+    return !g->clear && g->logic_op_enable && (g->logic_op & 15u) != 3u;
+#endif
+}
+
+/* Does logic operation `op` read the destination? CLEAR (0), COPY_INVERTED (12) and SET (15)
+ * store a value of the source colour alone. */
+static int logic_op_reads_dst(uint32_t op) {
+    op &= 15u;
+    return op != 0u && op != 12u && op != 15u;
+}
+
+/* A logic-op batch (BL_LOGIC) whose operation reads the destination. */
+static int batch_logic_reads_dst(const Batch *b) {
+#if SR_GPU_LOGIC_MUTANT == 5
+    (void)b;
+    return 0;
+#else
+    const uint32_t bl = (uint32_t)b->pc.bl[0];
+    return (bl & BL_LOGIC) && logic_op_reads_dst(bl >> BL_LOGIC_SHIFT);
+#endif
+}
+
 static int batch_reads_dst(const Batch *b) {
-    return (((uint32_t)b->pc.cfg[0] >> 8) & (F_SHBLEND | F_STENCIL)) != 0;
+    return (((uint32_t)b->pc.cfg[0] >> 8) & (F_SHBLEND | F_STENCIL)) != 0 || batch_logic_reads_dst(b);
 }
 
 /* Which destination-reading batches keep their op on the snapshot path (#2109). A batch that
@@ -8019,6 +8069,9 @@ static void build_state(int persp, int sprite, Batch *b) {
      * the write mask above, F_SALPHA's value or, blended, PipeKey.azero's 0. */
     const int sfix = !clear && g->stencil_enable ? stencil_fixed_alpha(g) : SFIX_NONE;
     const int stencil = !clear && g->stencil_enable && sfix == SFIX_NONE;
+    /* The logic op (ge_logic_active) runs in psp.frag after the blend, so a blended state with one
+     * blends there too. */
+    const int logic = ge_logic_active(g);
 
     /* blending: fixed-function VK when it maps exactly, shader blend otherwise */
     int shblend = 0;
@@ -8033,6 +8086,9 @@ static void build_state(int persp, int sprite, Batch *b) {
         /* A stencil-fail pixel keeps its colour, and the stored alpha is the stencil, not a
          * blend result: with the stencil test on, the shader blends too. */
         shblend = stencil || (g->fbfmt & 3) != 3 || (g->dither_enable != 0) ||
+#if SR_GPU_LOGIC_MUTANT != 2
+                  logic ||
+#endif
                   blend_needs_shader(sfp, dfp, eq, g->blend_fixa, g->blend_fixb);
         if (shblend) {
             if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SHBLEND_STATE, 1);
@@ -8142,6 +8198,14 @@ static void build_state(int persp, int sprite, Batch *b) {
     }
     flags |= (int)(g->fbfmt & 3) << F_FMT_SHIFT;
     if (shblend) flags |= F_SHBLEND;
+    if (logic) {
+#if SR_GPU_LOGIC_MUTANT == 3
+        const uint32_t op = (g->logic_op & 15u) ^ 1u;
+#else
+        const uint32_t op = g->logic_op & 15u;
+#endif
+        b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_LOGIC | (op << BL_LOGIC_SHIFT));
+    }
     b->pc.bl[1] = (int32_t)s_scale;   /* guest-pixel dither keying at higher scales */
     if (stencil) {
         flags |= F_STENCIL;
@@ -8350,7 +8414,7 @@ static void build_state(int persp, int sprite, Batch *b) {
      * the batch reads what a copy taken here would have held. Draws batched under this one
      * state blend against that snapshot (intra-batch overlap reads the pre-batch destination,
      * the documented shader-blend hazard). */
-    if (shblend || stencil) {
+    if (shblend || stencil || (logic && logic_op_reads_dst(g->logic_op))) {
         s_replay_stats.snapshot_requests++;
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
@@ -8379,6 +8443,7 @@ typedef struct {
     int fog_enable; uint32_t fog_color;
     uint32_t fbfmt;
     int dither_enable; int8_t dith[4][4];
+    int logic_op_enable; uint32_t logic_op;   /* BL_LOGIC (#3285) */
     int persp, sprite;
     uint32_t flushgen;
 } StateSnap;
@@ -8418,6 +8483,9 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->fbfmt = g->fbfmt;
     o->dither_enable = g->dither_enable;
     memcpy(o->dith, g->dith, sizeof(o->dith));
+#if SR_GPU_LOGIC_MUTANT != 7
+    o->logic_op_enable = g->logic_op_enable; o->logic_op = g->logic_op;
+#endif
     o->persp = persp; o->sprite = sprite;
     o->flushgen = s_flushgen;
 }
@@ -8469,9 +8537,15 @@ static void state_get(int persp, int sprite, Batch *out) {
  * stores depends on the old one through the test or the op. Only the ops that can run
  * count: the stencil-fail op unless the test always passes, the depth-fail op only under
  * the depth test, and the depth-pass op unless the test never passes. Non-stencil shader
- * blending keeps its documented intra-batch hazard (header). */
+ * blending keeps its documented intra-batch hazard (header). A logic-op state that reads the
+ * destination, through its operation or its blend, reads its own writes too (#3285): its primitives
+ * split where they meet on the snapshot path, as a stencil state's do, so each one's operation sees
+ * the pixels the one before it stored, as in ge.c. */
 static int stencil_reads_own_writes(const Batch *b) {
     const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
+#if SR_GPU_LOGIC_MUTANT != 1
+    if (((uint32_t)b->pc.bl[0] & BL_LOGIC) && batch_reads_dst(b)) return 1;
+#endif
     if (!(flags & F_STENCIL)) return 0;
     if (flags & F_SHBLEND) return 1;
     const uint32_t func = (uint32_t)b->pc.bl[2] & 7u, ops = (uint32_t)b->pc.bl[3];
@@ -8777,9 +8851,10 @@ static int native_alpha_mask_exact(void) {
  * blending against a destination snapshot everywhere else (including post-blend 16-bit
  * quantization and post-blend dither, which run in the shader in hardware order — see
  * build_state). Only states the batch model cannot express at all remain on ge.c, the
- * behavioral arbiter: per-bit write masks, the stencil states below, and logic ops (all of
- * which read-modify-write destination bits per pixel). The color test reads no destination:
- * psp.frag runs it (F_CTEST). */
+ * behavioral arbiter: per-bit write masks, the stencil states below, and the logic-op states
+ * logic_op_soft names (all of which read-modify-write destination bits per pixel). The color
+ * test reads no destination: psp.frag runs it (F_CTEST). psp.frag also runs the other logic ops
+ * against the destination it reads (BL_LOGIC). */
 /* The shader runs the stencil test before the pipeline depth test, so a stencil-fail
  * pixel the depth test would also reject, or a depth-fail pixel, can only be dropped: the
  * ops for them must be KEEP while the depth test is on. A test that always passes never
@@ -8809,9 +8884,26 @@ static int stencil_gpu_supported(void) {
     return 1;
 }
 
+/* psp.frag runs every logic operation (ge_logic_active). A logic-op state that a depth-tested
+ * stencil state draws as more than one batch (append_depth_blind's pair, append_stencil_passes'
+ * set) stays on ge.c: the logic-op parity matrix does not cover those batches, so their exactness
+ * is not shown. */
+static int logic_op_soft(void) {
+#if SR_GPU_LOGIC_MUTANT == 6
+    return 0;
+#else
+    const GeState *g = s_ge;
+    if (!ge_logic_active(g) || !g->stencil_enable || !g->ztest_enable) return 0;
+    const uint32_t func = g->stencil_test & 7u;
+    const int zalways = (g->ztest & 7u) == 1u;
+    return stencil_split_needed(1, zalways, func, g->stencil_op) ||
+           stencil_passes_needed(1, zalways, func, g->stencil_op);
+#endif
+}
+
 static int gpu_state_unsupported_reason(void) {
     if (!stencil_gpu_supported()) return GEGPU_FALLBACK_STENCIL;
-    if (s_ge->logic_op_enable) return GEGPU_FALLBACK_LOGIC_OP;
+    if (logic_op_soft()) return GEGPU_FALLBACK_LOGIC_OP;
     if ((!s_ge->clear || (s_ge->clear_mode & 0x100)) && !native_rgb_mask_exact())
         return GEGPU_FALLBACK_WRITE_MASK;
     /* Only clear mode needs this: outside it, the stencil value the shader stores already

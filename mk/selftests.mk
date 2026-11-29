@@ -1297,6 +1297,12 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case stencil-parity
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-parity
 	$(GPU_COHERENCE_RUN) --depth 32 --case stencil-parity
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case logic-op
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case logic-op
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case logic-op
+	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case logic-op
+	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case logic-op
+	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
@@ -1324,6 +1330,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants
 	@$(MAKE) --no-print-directory gpu-stencil-once-mutants
+	@$(MAKE) --no-print-directory gpu-logic-op-mutants
 	@$(MAKE) --no-print-directory ge-first-bad-draw-selftest GE_FBD_SKIP_STATUS=0
 	@if [ -s "$(GPU_COHERENCE_SKIPS)" ]; then \
 		echo "SKIP gpu-coherence-selftest: $$(wc -l < "$(GPU_COHERENCE_SKIPS)" | tr -d ' ') SKIP lines from legs that exited 0 without running their path (not a PASS):"; \
@@ -1597,6 +1604,41 @@ gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 		if test $$result -eq 0; then cat $$bin.log; echo "stencil-once mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "stencil-once mutant $$m failed for another reason" >&2; exit 1; fi; \
 		echo "gpu-stencil-once-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+# gpu-logic-op-mutants — the logic-op case (#3285) must kill each SR_GPU_LOGIC_MUTANT in ge_gpu.c: 1 lets
+# a logic-op batch's primitives share it where they meet (the second reads the destination from before
+# the first), 2 keeps the fixed-function blend for a blended 8888 logic-op state (the blend then runs
+# after the logic op: the blended cells differ), 3 hands psp.frag the operation with its lowest bit
+# flipped, 4 runs the logic op in clear mode (the clear cells differ), and 5 leaves logic-op states out
+# of batch_reads_dst (their batches read a stale destination copy), all on the snapshot path; 6 sends no
+# logic-op state that takes stencil passes to ge.c (fallback-reasons); 7 leaves the logic op out of the
+# built-state template's key, so a cell reuses the state of the cell before it. Each builds its own binary and
+# must fail with its own message. Exit 77 (no Vulkan device: the snapshot path needs nothing more)
+# prints a SKIP line and fails the target with status 77.
+gpu-logic-op-mutants: shader-verify $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for m in 1 2 3 4 5 6 7; do \
+		args="--dst-read snapshot --case logic-op"; \
+		case $$m in \
+			1) kill="logic-op\]: fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
+			2) kill="logic-op\]: fmt=3 cell=[0-9]+ \(op [0-9]+, variant 1\)";; \
+			3) kill="logic-op\]: fmt=0: [1-9][0-9]* pixels differ from ge.c";; \
+			4) kill="logic-op\]: fmt=0 cell=[0-9]+ \(op [0-9]+, variant 4\)";; \
+			5) kill="logic-op\]: fmt=0: [1-9][0-9]* pixels differ from ge.c";; \
+			7) kill="logic-op\]: fmt=0 cell=1 \(op 1, variant 0\)";; \
+			*) args="--case fallback-reasons"; kill="fallback-reasons\]: logic XOR, stencil passes gave -1, want 2";; \
+		esac; \
+		bin=$(BUILD_DIR)/gpu_coherence_logic_mutant$$m.exe; \
+		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LOGIC_MUTANT=$$m -ffunction-sections -fdata-sections \
+			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
+			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		$$bin $$args > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 77; then echo "logic-op mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
+		if test $$result -eq 0; then cat $$bin.log; echo "logic-op mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "logic-op mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "gpu-logic-op-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # gpu-snapsync-selftest — production-path regression for the explicit guest-VRAM
