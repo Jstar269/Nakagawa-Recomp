@@ -8568,7 +8568,11 @@ static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
  *  - the depth-fail pass, where that op runs: the stencil test with a stencil-fail op of KEEP,
  *    the depth-fail op as its depth-pass op, and the inverted depth test (zfunc_inverse) against
  *    the same fragment depth (the same depth bias); a fragment the colour batch's depth test
- *    rejects is one this test passes, and the other way round;
+ *    rejects is one this test passes, and the other way round. With depth=32 the shared bias
+ *    (PipeKey.zbias) keeps that partition exact, but no picture depends on it: an unbiased pass
+ *    differs only where the biased colour batch passes too, and there the colour batch, drawn
+ *    after it from the same snapshot, stores the depth-pass stencil over it (host-depth's
+ *    stencil decal checks those pixels);
  *  - the colour batch, the draw's own batch with stencil-fail and depth-fail ops of KEEP.
  * The passes write alpha (the stencil) alone, under the draw's alpha write mask, with no depth
  * write and no blend; the colour batch is last, after which the depth it writes is no longer the
@@ -9263,6 +9267,16 @@ static int tnl_alloc(void) {
     return 1;
 }
 
+/* Does hook_tnl_prim decline a GPU T&L primitive of `ntri` triangles in state `b`? A depth-blind
+ * state whose stencil reads its own writes (append_depth_blind) splits primitives that meet, but a
+ * T&L primitive is one append: its colour batch would test every triangle against the stencil from
+ * before the primitive. A set of stencil passes (append_stencil_passes) splits every pair of
+ * primitives that meet, so its triangles must reach append one by one too. Declined, ge.c's T&L
+ * sends each triangle to hook_tri, which splits them. */
+static int tnl_prim_declined(const Batch *b, uint32_t ntri) {
+    return ntri > 1u && ((stencil_depth_blind(b) && stencil_reads_own_writes(b)) || stencil_passes(b));
+}
+
 /* ge.c proved the PRIM's triangles reach the rasterizer from psp_tnl.vert with the bits its
  * own T&L and hook_tri would give them; the fragment state and batching are hook_tri's. */
 static int hook_tnl_prim(const GeTnlPrim *p) {
@@ -9297,13 +9311,7 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     state_get(1, 0, &b);
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
-    /* A depth-blind state whose stencil reads its own writes (append_depth_blind) splits primitives
-     * that meet, but a T&L primitive is one append: its colour batch would test every triangle
-     * against the stencil from before the primitive. A set of stencil passes (append_stencil_passes)
-     * splits every pair of primitives that meet, so its triangles must reach append one by one too.
-     * Decline: ge.c's T&L then sends each triangle to hook_tri, which splits them. */
-    if (p->ntri > 1u && ((stencil_depth_blind(&b) && stencil_reads_own_writes(&b)) || stencil_passes(&b)))
-        return cpu_profile_hook_leave(0);
+    if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
     /* Without a target, decline: ge.c's own T&L then reaches hook_tri, which decides the
      * draw exactly as it does when GPU T&L is off. */
     if (!begin_target()) return cpu_profile_hook_leave(0);
