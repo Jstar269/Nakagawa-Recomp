@@ -290,6 +290,64 @@ class VblankLedgerTest(unittest.TestCase):
         assert cadence is not None
         self.assertEqual(cadence.delivered, 120)
 
+    def test_stderr_log_streams_in_bounded_line_reads(self) -> None:
+        from unittest import mock
+
+        limit = 160
+        noise = "NOISE " + ("x" * (limit * 3)) + "\n"
+        log_text = (
+            noise
+            + stderr_log(owed=120, coalesced=1, delivered=121, dropped=0,
+                         in_flight=0, masked=1, reports=3)
+        )
+        perf_path = self.write("perf.csv", perf_rows([60, 60]))
+        log_path = self.write("stderr_run.log", log_text)
+
+        readline_sizes: list[int] = []
+        read_called = False
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> str:
+                nonlocal read_called
+                read_called = True
+                return self._inner.read(size)
+
+            def readline(self, size: int = -1) -> str:
+                readline_sizes.append(size)
+                return self._inner.readline(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == log_path.resolve():
+                return RecordingHandle(handle)
+            return handle
+
+        out = io.StringIO()
+        import contextlib
+
+        with mock.patch.object(vblank_ledger, "MAX_LINE_CHARS", limit), \
+                mock.patch.object(Path, "open", wrapped_open), \
+                contextlib.redirect_stdout(out):
+            code = vblank_ledger.main(["--perf", str(perf_path), "--stderr", str(log_path)])
+
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertFalse(read_called, "stderr log must stream line by line, never via whole-file read()")
+        self.assertTrue(readline_sizes)
+        self.assertTrue(all(size == limit + 1 for size in readline_sizes), readline_sizes)
+        self.assertIn("VBLANK_CHECK: identity PASS", out.getvalue())
+        self.assertIn("VBLANK_CHECK: masked PASS", out.getvalue())
+        self.assertIn("VBLANK_AUDIT: verdict=PASS", out.getvalue())
+
 
 class LedgerReportShapeTest(unittest.TestCase):
     def test_every_check_line_names_a_status_and_a_number(self) -> None:

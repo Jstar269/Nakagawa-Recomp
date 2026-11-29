@@ -2969,6 +2969,61 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "VBLANK ledger stderr log streamer and perf.csv auditor",
+      "id": "python-vblank-ledger-stderr-log",
+      "entry": "tools/vblank_ledger.py:_iter_log_lines; tools/vblank_ledger.py:_scan_stderr_ledgers; tools/vblank_ledger.py:audit",
+      "source_paths": [
+        "tools/vblank_ledger.py"
+      ],
+      "test_paths": [
+        "tools/test_vblank_ledger.py"
+      ],
+      "max_input": "No byte cap on the run stderr log; tools/vblank_ledger.py:_iter_log_lines streams physical lines in bounded reads of at most tools/vblank_ledger.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS), discarding overlong tails in bounded pieces and retaining only the last vblank_owed and vblank_late rows in O(1) memory.",
+      "tables_nesting": "Flat line-by-line regex matching for PERF_ATTRIB vblank_owed and vblank_late rows plus CSV rows; no nesting.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/vblank_ledger.py:_iter_log_lines",
+          "tools/vblank_ledger.py:_scan_stderr_ledgers",
+          "tools/vblank_ledger.py:measure_cadence"
+        ]
+      },
+      "allocation_time": "Constant-memory single-pass streaming over stderr (keeping only the latest owed and late tuples); perf.csv is read via csv.DictReader.",
+      "failure_atomicity": "Read-only auditor; missing or non-file paths exit 2 before auditing, missing ledgers report SKIP/NOT_RUN (exit 1), and malformed CSV numeric cells yield None.",
+      "harness": "tools/test_vblank_ledger.py:VblankLedgerTest",
+      "gap": "Stderr logs stream in O(1) memory with bounded per-line reads; perf.csv row count is not capped, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Empty perf.csv, malformed CSV numeric cells, broken ledger identity, masked-window over-credit, overlong streamed stderr lines, and bounded readline size verification."
+      ],
+      "resource_gaps": [
+        "No cap on total stderr log length or perf.csv row count in tools/vblank_ledger.py.",
+        "No seeded mutation or sanitizer campaign for this Python ledger auditor."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_vblank_ledger.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python text route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {
