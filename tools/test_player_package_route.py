@@ -1361,6 +1361,16 @@ class TestPlayerPackageRoute(unittest.TestCase):
                   b"Source-owned synthetic notice\n")
         return iso_path
 
+    def skip_unless_build_tools_download(self) -> None:
+        """A named SKIP where the player has no build tools download (and so no consent card
+        for it): every host but Windows. Kept out of the test's own body on purpose: like
+        every test of this class, the case builds the player (skip_if_toolchain_unavailable),
+        which the hosted step running ci_test_shards.py --windows-only cannot do (it has no
+        Vulkan SDK), so it is not one of that step's platform-only tests."""
+        if os.name != "nt":
+            self.skipTest("WINDOWS_ONLY: the build tools download (and its consent card) is "
+                          "Windows-only; elsewhere a missing tool stops the build from starting")
+
     def run_prepare_build(self, iso_path: Path, path: str | None = None
                           ) -> subprocess.CompletedProcess:
         """--prepare on iso_path with this checkout's tools/ (NK_INSTALL_ROOT: the scratch
@@ -1380,10 +1390,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         it may use (none bundled, none downloaded, none on PATH), the build would need the
         tool download's consent card, so --prepare stops with code 3 and says how to get the
         tools, after staging the game and before any package is written."""
+        self.skip_unless_build_tools_download()
         self.skip_if_toolchain_unavailable()
-        if os.name != "nt":
-            self.skipTest("WINDOWS_ONLY: the build tools download (and its consent card) is "
-                          "Windows-only; elsewhere a missing tool stops the build from starting")
         tool_names = ("gcc.exe", "mingw32-make.exe", "make.exe")
         kept = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
                 if entry and not any((Path(entry) / name).is_file() for name in tool_names)]
