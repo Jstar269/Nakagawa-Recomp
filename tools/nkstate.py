@@ -379,18 +379,18 @@ def _scan_checkpoint_log(path: Path) -> tuple[str | None, list[Checkpoint], Valu
     malformed: ValueError | None = None
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for raw in handle:
-            line = raw.rstrip("\r\n")
-            if settings is None:
-                match = _RUN_HEADER.search(line)
-                if match:
-                    settings = f"every={match.group(1)} clock={match.group(2)}"
-            if malformed is None:
-                start = line.find(CKPT_PREFIX)
-                if start >= 0:
-                    try:
-                        checkpoints.append(parse_checkpoint(line[start:]))
-                    except ValueError as exc:
-                        malformed = exc
+            for line in raw.splitlines():
+                if settings is None:
+                    match = _RUN_HEADER.search(line)
+                    if match:
+                        settings = f"every={match.group(1)} clock={match.group(2)}"
+                if malformed is None:
+                    start = line.find(CKPT_PREFIX)
+                    if start >= 0:
+                        try:
+                            checkpoints.append(parse_checkpoint(line[start:]))
+                        except ValueError as exc:
+                            malformed = exc
     return settings, checkpoints, malformed
 
 

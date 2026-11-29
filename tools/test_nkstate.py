@@ -366,6 +366,14 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(self._diff("", ""), (3, "NOT_RUN no-checkpoints a=0 b=0"))
         self.assertEqual(self._diff("NKCKPT v=1 frame=0 n=1\n", "")[0], 3)
 
+    def test_ckpt_diff_splits_unicode_line_separators_like_splitlines(self) -> None:
+        base_lines = [_line(f, [("sched", b"%d" % f)]).rstrip("\n") for f in range(3)]
+        clean = "\n".join(base_lines) + "\n"
+        for sep in ("\x0c", "\x0b", "\u2028"):
+            with self.subTest(sep=repr(sep)):
+                with_sep = "".join(f"{ln}{sep}noise\n" for ln in base_lines)
+                self.assertEqual(self._diff(with_sep, clean), (0, "MATCH checkpoints=3"))
+
 
 if __name__ == "__main__":
     unittest.main()
