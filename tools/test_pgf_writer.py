@@ -32,6 +32,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import BinaryIO, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -606,8 +607,8 @@ class GlyphSetInputBoundsTests(unittest.TestCase):
         real_open = Path.open
 
         class RecordingHandle:
-            def __init__(self, inner) -> None:
-                self._inner = inner
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
 
             def read(self, size: int = -1) -> bytes:
                 requested.append(size)
@@ -629,7 +630,7 @@ class GlyphSetInputBoundsTests(unittest.TestCase):
             def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
                 handle = real_open(path_self, mode, *args, **kwargs)
                 if path_self.resolve() == glyph_set.resolve() and "b" in mode:
-                    return RecordingHandle(handle)
+                    return RecordingHandle(cast(BinaryIO, handle))
                 return handle
 
             with mock.patch.object(pgf_writer, "MAX_GLYPH_SET_JSON_BYTES", exact), \

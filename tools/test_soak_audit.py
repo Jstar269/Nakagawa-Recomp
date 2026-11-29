@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TextIO, cast
 try:
     import hle_sources
 except ModuleNotFoundError:  # Running as ``python -m unittest tools.test_soak_audit``.
@@ -516,8 +517,8 @@ class SoakAuditTests(unittest.TestCase):
         real_open = Path.open
 
         class RecordingHandle:
-            def __init__(self, inner) -> None:
-                self._inner = inner
+            def __init__(self, inner: TextIO) -> None:
+                self._inner: TextIO = inner
 
             def read(self, size: int = -1) -> str:
                 nonlocal read_called
@@ -537,7 +538,7 @@ class SoakAuditTests(unittest.TestCase):
         def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
             handle = real_open(path_self, mode, *args, **kwargs)
             if path_self.resolve() == stderr_path.resolve():
-                return RecordingHandle(handle)
+                return RecordingHandle(cast(TextIO, handle))
             return handle
 
         ns = argparse.Namespace(

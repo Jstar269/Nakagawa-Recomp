@@ -47,7 +47,7 @@ import unittest
 from fractions import Fraction
 from unittest import mock
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import BinaryIO, ClassVar, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -2926,7 +2926,7 @@ class FontInputBoundsTests(unittest.TestCase):
                     ttf2pgf._read_font_bytes(FONT)
                 self.assertEqual(caught.exception.reason, "font-too-large")
 
-                stderr = []
+                stderr: list[str] = []
                 with mock.patch("sys.stderr.write", side_effect=stderr.append):
                     rc = ttf2pgf._main([str(out_over), str(FONT), "--codes", "0x48-0x48"])
                 self.assertEqual(rc, 2)
@@ -2954,8 +2954,8 @@ class FontInputBoundsTests(unittest.TestCase):
         real_open = Path.open
 
         class RecordingHandle:
-            def __init__(self, inner) -> None:
-                self._inner = inner
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
 
             def read(self, size: int = -1) -> bytes:
                 requested_sizes.append(size)
@@ -2971,7 +2971,7 @@ class FontInputBoundsTests(unittest.TestCase):
             handle = real_open(path_self, mode, *args, **kwargs)
             if path_self.resolve() == FONT.resolve() and "b" in mode:
                 opened_targets.append(path_self)
-                return RecordingHandle(handle)
+                return RecordingHandle(cast(BinaryIO, handle))
             return handle
 
         import contextlib

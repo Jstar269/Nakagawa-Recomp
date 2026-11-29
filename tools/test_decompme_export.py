@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import BinaryIO
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -337,8 +338,8 @@ class TestFunctionCfg(unittest.TestCase):
         real_open = Path.open
 
         class RecordingHandle:
-            def __init__(self, inner) -> None:
-                self._inner = inner
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
 
             def read(self, size: int = -1) -> bytes:
                 requested.append(size)

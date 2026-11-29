@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, BinaryIO, cast
 import unittest
 from unittest.mock import patch
 
@@ -344,8 +344,8 @@ class PspIssueMatrixTests(unittest.TestCase):
         real_open = Path.open
 
         class RecordingHandle:
-            def __init__(self, inner) -> None:
-                self._inner = inner
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner: BinaryIO = inner
 
             def read(self, size: int = -1) -> bytes:
                 requested.append(size)
@@ -360,7 +360,7 @@ class PspIssueMatrixTests(unittest.TestCase):
         def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
             handle = real_open(path_self, mode, *args, **kwargs)
             if path_self.resolve() == input_path.resolve() and "b" in mode:
-                return RecordingHandle(handle)
+                return RecordingHandle(cast(BinaryIO, handle))
             return handle
 
         # File path: exact limit accepted and requests limit + 1 bytes; 1 byte over refused.

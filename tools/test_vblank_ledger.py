@@ -18,6 +18,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TextIO, cast
 
 try:
     import vblank_ledger
@@ -308,8 +309,8 @@ class VblankLedgerTest(unittest.TestCase):
         real_open = Path.open
 
         class RecordingHandle:
-            def __init__(self, inner) -> None:
-                self._inner = inner
+            def __init__(self, inner: TextIO) -> None:
+                self._inner: TextIO = inner
 
             def read(self, size: int = -1) -> str:
                 nonlocal read_called
@@ -329,7 +330,7 @@ class VblankLedgerTest(unittest.TestCase):
         def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
             handle = real_open(path_self, mode, *args, **kwargs)
             if path_self.resolve() == log_path.resolve():
-                return RecordingHandle(handle)
+                return RecordingHandle(cast(TextIO, handle))
             return handle
 
         out = io.StringIO()

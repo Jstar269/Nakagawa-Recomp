@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from typing import ClassVar
+from typing import BinaryIO, ClassVar
 from unittest import mock
 
 from tools import nksnap
@@ -168,8 +168,8 @@ class FormatTests(unittest.TestCase):
             real_open = Path.open
 
             class RecordingHandle:
-                def __init__(self, inner) -> None:
-                    self._inner = inner
+                def __init__(self, inner: BinaryIO) -> None:
+                    self._inner: BinaryIO = inner
 
                 def read(self, size: int = -1) -> bytes:
                     requested.append(size)

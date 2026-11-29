@@ -33,7 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any, Literal, overload
+from typing import Any, BinaryIO, Literal, cast, overload
 import unittest
 from unittest import mock
 
@@ -9067,8 +9067,8 @@ class TestExecutableReaderBounds(_SynthTimingElfFixture):
             real_open = Path.open
 
             class RecordingHandle:
-                def __init__(self, inner) -> None:
-                    self._inner = inner
+                def __init__(self, inner: BinaryIO) -> None:
+                    self._inner: BinaryIO = inner
 
                 def read(self, size: int = -1) -> bytes:
                     requested.append(size)
@@ -9083,7 +9083,7 @@ class TestExecutableReaderBounds(_SynthTimingElfFixture):
             def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
                 handle = real_open(path_self, mode, *args, **kwargs)
                 if path_self.resolve() in tracked and "b" in mode:
-                    return RecordingHandle(handle)
+                    return RecordingHandle(cast(BinaryIO, handle))
                 return handle
 
             # Exact limit accepted for _executable_view and --publish.
