@@ -70,12 +70,17 @@
  *    Where the depth test runs, its fail op (unless it always passes) and the stencil-fail
  *    op must be KEEP, so the pipeline depth test and a discard give ge.c's order exactly
  *    (stencil_gpu_supported), unless the depth-fail and depth-pass ops agree: that draw is
- *    a colour batch and a stencil batch (append_depth_blind);
- *    other states take the software rasterizer. A stencil state whose result depends on
- *    the stencil it overwrites (stencil_reads_own_writes) never shares a batch between
- *    primitives whose boxes meet on the snapshot path, so each reads a snapshot holding the
- *    ones before it. On the interlock path, which orders the fragments at each pixel, they
- *    share it (interlock_orders, Batch.ordered), except in a depth-blind pair.
+ *    a colour batch and a stencil batch (append_depth_blind). Any other depth-tested state
+ *    (a stencil-fail op that runs, or a depth-fail op that differs from the depth-pass op) is
+ *    stencil passes and a colour batch over one snapshot (append_stencil_passes, #3282): each
+ *    pass writes alpha alone on the pixels one op owns, picked by the inverted stencil test or
+ *    the inverted depth test. A draw of more than one batch that textures from its own
+ *    framebuffer with the alpha or colour test on takes the software rasterizer. A stencil
+ *    state whose result depends on the stencil it overwrites (stencil_reads_own_writes), and
+ *    every set of stencil passes, never shares a batch between primitives whose boxes meet on
+ *    the snapshot path, so each reads a snapshot holding the ones before it. On the interlock
+ *    path, which orders the fragments at each pixel, they share it (interlock_orders,
+ *    Batch.ordered), except in a depth-blind pair; stencil passes keep the snapshot path.
  *    The exception is a write-once state (stencil_write_once): the first fragment to pass
  *    at a pixel stores a stencil that rejects every later one, so the pixel is that fragment
  *    over the destination from before the run. Its primitives share the batch and are drawn
@@ -304,6 +309,10 @@ typedef struct {
      * values, so a point that lands on a pixel the run drew starts a batch of its own. 0 for every
      * other batch. */
     uint8_t point;
+    /* A batch of stencil_pass_set (append_stencil_passes, #3282): 1 for the first batch of a set,
+     * 2 for a later one, which reads the destination snapshot the batch before it read, so
+     * submit_list_ops copies none before it; 0 for every other batch. */
+    uint8_t mp;
 } Batch;
 
 /* Everything besides level 0 that shapes a cached mip chain and its sampler (#1373). All
@@ -2723,10 +2732,12 @@ static int batch_reads_dst(const Batch *b) {
  * makes none (a stencil test, a 16-bit target or dithering routes the blend to the shader, which
  * is what makes a batch read the destination), so that line only keeps the rule closed. A batch
  * that needs shader-owned depth (rmw_shader_depth) keeps the snapshot path while the host depth
- * buffer is D32 (depth=32, s_depth32): zrun_copy and psp.frag hold depth as packed 16-bit values. */
+ * buffer is D32 (depth=32, s_depth32): zrun_copy and psp.frag hold depth as packed 16-bit values.
+ * A batch of a set of stencil passes (Batch.mp) reads the stencil from before the set, which the
+ * interlock's live destination no longer holds once an earlier pass of the set has drawn. */
 static int rmw_shader_depth(const Batch *b);
 static int rmw_refuses(const Batch *b) {
-    if (b->key.blend_on) return 1;
+    if (b->key.blend_on || b->mp) return 1;
 #if SR_GPU_DSTREAD_MUTANT != 7
     if (b->tsnap) return 1;
 #endif
@@ -3418,7 +3429,10 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         uint32_t j = i + 1u;
         for (; j < n; j++) {
             box = batch_rect(&arr[j]);
-            if (batch_reads_dst(&arr[j])) {
+            /* A later batch of a set of stencil passes reads the snapshot the batch before it read:
+             * the set's batches draw disjoint pixels, each chosen from the stencil and depth that
+             * were there before the set (append_stencil_passes). */
+            if (batch_reads_dst(&arr[j]) && arr[j].mp != 2u) {
                 if (snapshot_stale_for(t, &box, &drawn)) break;
                 if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_CACHE_HIT, 1);
             }
@@ -7714,9 +7728,9 @@ static int blend_needs_shader(uint32_t sfp, uint32_t dfp, uint32_t eq, uint32_t 
 
 /* Stencil states that never read the destination, for an 8888 target outside clear mode. A
  * test that always passes never runs the stencil-fail op, and the depth-fail op must be KEEP
- * wherever the depth test can fail (a depth-fail op that agrees with the depth-pass op stores
- * its value on the pixels the pipeline depth test drops, so that state keeps the shader's
- * stencil and append_depth_blind's two batches), so a written pixel stores the depth-pass op's
+ * wherever the depth test can fail (any other depth-fail op stores its value on the pixels the
+ * pipeline depth test drops, so that state keeps the shader's stencil and append_depth_blind's
+ * two batches or append_stencil_passes' set), so a written pixel stores the depth-pass op's
  * value under the alpha write mask (ge.c put_px_rgba_tested):
  *  - KEEP, or a mask that keeps all eight bits: the old stencil, which the colour write mask
  *    preserves (SFIX_KEEP), as for a draw without the stencil test;
@@ -7740,9 +7754,12 @@ static int stencil_fixed_alpha(const GeState *g) {
                                        (g->blend_mode >> 8) & 7u, g->blend_fixa, g->blend_fixb)))
         return SFIX_NONE;
     const uint32_t amask = (uint32_t)g->mask_alpha & 0xFFu, zpass = (g->stencil_op >> 16) & 7u;
-    if (zpass == 0u || amask == 0xFFu) return SFIX_KEEP;
-    if (amask != 0u) return SFIX_NONE;
+    if (amask == 0xFFu) return SFIX_KEEP;
+    /* A depth-fail op that can run is not the depth-pass op's value (stencil passes) or is drawn
+     * by a stencil batch (agreeing ops): the shader's stencil either way. */
     if (g->ztest_enable && (g->ztest & 7u) != 1u && ((g->stencil_op >> 8) & 7u) != 0u) return SFIX_NONE;
+    if (zpass == 0u) return SFIX_KEEP;
+    if (amask != 0u) return SFIX_NONE;
     const int value = zpass == 1u ? 0 : zpass == 2u ? (int)((g->stencil_test >> 8) & 0xFFu) : -1;
     if (value < 0 || (blended && value != 0)) return SFIX_NONE;
     return value;
@@ -7830,6 +7847,32 @@ static int stencil_split_needed(int ztest_on, int zalways, uint32_t func, uint32
     if (!ztest_on || zfail == 0u || zfail != ((ops >> 16) & 7u)) return 0;
     return !(zalways && (sfail == 0u || (func & 7u) == 1u));
 }
+
+/* Whether a stencil state under the depth test takes append_stencil_passes' set (#3282): neither
+ * the single batch nor append_depth_blind's pair draws it, because a stencil-fail op that is not
+ * KEEP runs (the stencil test can fail), or a depth-fail op that is not KEEP runs (the stencil test
+ * can pass and the depth test fail) and differs from the depth-pass op. Arguments as for
+ * stencil_split_needed. */
+static int stencil_passes_needed(int ztest_on, int zalways, uint32_t func, uint32_t ops) {
+    const uint32_t sfail = ops & 7u, zfail = (ops >> 8) & 7u;
+    func &= 7u;
+    if (!ztest_on || stencil_split_needed(ztest_on, zalways, func, ops)) return 0;
+    return (sfail != 0u && func != 1u) || (zfail != 0u && !zalways && func != 0u);
+}
+
+/* The PSP stencil test that passes exactly where `func` (GE_STENCILTEST bits 0-2) fails:
+ * NEVER/ALWAYS, EQUAL/NOTEQUAL, LESS/GEQUAL and LEQUAL/GREATER swap (ge.c stencil_test_pass). */
+static uint32_t stencil_func_inverse(uint32_t func) {
+    static const uint8_t inv[8] = { 1u, 0u, 3u, 2u, 7u, 6u, 5u, 4u };
+    return inv[func & 7u];
+}
+
+/* The Vulkan compare op that passes exactly where `op` fails: VkCompareOp numbers NEVER 0 to
+ * ALWAYS 7 so that each op's complement is 7 - op. */
+_Static_assert(VK_COMPARE_OP_NEVER + VK_COMPARE_OP_ALWAYS == 7 && VK_COMPARE_OP_LESS + VK_COMPARE_OP_GREATER_OR_EQUAL == 7 &&
+               VK_COMPARE_OP_EQUAL + VK_COMPARE_OP_NOT_EQUAL == 7 && VK_COMPARE_OP_LESS_OR_EQUAL + VK_COMPARE_OP_GREATER == 7,
+               "VkCompareOp complements sum to 7");
+static uint8_t zfunc_inverse(uint8_t op) { return (uint8_t)(7u - (op & 7u)); }
 
 /* Find the target that holds VRAM offset `a` (gpu_valid not required). The GE has no buffer height
  * register, so a target's span below is its widest case, 272 rows: a title that stacks short
@@ -8120,7 +8163,10 @@ static void build_state(int persp, int sprite, Batch *b) {
          * write-once; its primitives split where they meet (stencil_reads_own_writes). */
         const int depth_blind = stencil_split_needed(k->ztest, k->zfunc == VK_COMPARE_OP_ALWAYS,
                                                      g->stencil_test, (uint32_t)b->pc.bl[3]);
-        b->once = (uint8_t)(depth_fixed && !depth_blind &&
+        /* Stencil passes (append_stencil_passes) split primitives that meet: not write-once. */
+        const int passes = stencil_passes_needed(k->ztest, k->zfunc == VK_COMPARE_OP_ALWAYS,
+                                                 g->stencil_test, (uint32_t)b->pc.bl[3]);
+        b->once = (uint8_t)(depth_fixed && !depth_blind && !passes &&
                             stencil_write_once(g->fbfmt & 3u, (uint32_t)b->pc.bl[2], (uint32_t)b->pc.bl[3]));
     } else if (sfix >= 0 && k->blend_on) {
         k->azero = 1;                     /* stencil_fixed_alpha: blended, the constant is 0 */
@@ -8448,10 +8494,22 @@ static SnapRect s_tail_prims;
 static int stencil_depth_blind(const Batch *b);
 static void depth_blind_pair(const Batch *b, Batch *colour, Batch *stencil);
 static int batch_extends(const Batch *last, const Batch *b, uint32_t first);
+static int stencil_passes(const Batch *b);
+static uint32_t stencil_pass_set(const Batch *b, Batch out[3]);
 
 static void append_wing(Batch *b, uint32_t first, uint32_t count) {
     if (b->sw <= 0 || count == 0) return;
     s_cnt_wing++;
+    if (stencil_passes(b)) {                       /* a set of stencil passes, never joined */
+        Batch set[3];
+        const uint32_t n = stencil_pass_set(b, set);
+        for (uint32_t i = 0; i < n; i++) {
+            set[i].first = first; set[i].count = count;
+            s_wbatch_w[s_nwbatch] = s_wing_dst;
+            s_wbatch[s_nwbatch++] = set[i];
+        }
+        return;
+    }
     if (stencil_depth_blind(b)) {                  /* the two batches of append_depth_blind */
         Batch pair[2];
         depth_blind_pair(b, &pair[0], &pair[1]);
@@ -8495,7 +8553,98 @@ static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
            last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
            !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
            !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset && last->pset == b->pset &&
-           last->point == b->point;
+           last->point == b->point && last->mp == b->mp;
+}
+
+/* A depth-tested stencil state whose stencil-fail op runs, or whose depth-fail op runs and is
+ * not the depth-pass op (stencil_passes_needed, #3282). ge.c gives each covered fragment one of
+ * three ops (put_px_rgba_tested): the stencil-fail op where the stencil test fails, the
+ * depth-fail op where it passes and the depth test fails, and the depth-pass op, with the
+ * colour and depth, where both pass. The single batch can only discard where the pipeline depth
+ * test or the shader's stencil test fails, so the draw is a set of batches over the same
+ * vertices, each of which writes the pixels of one op:
+ *  - the stencil-fail pass, where that op runs: the inverted stencil test (stencil_func_inverse)
+ *    with the stencil-fail op as its depth-pass op, the depth test always passing;
+ *  - the depth-fail pass, where that op runs: the stencil test with a stencil-fail op of KEEP,
+ *    the depth-fail op as its depth-pass op, and the inverted depth test (zfunc_inverse) against
+ *    the same fragment depth (the same depth bias); a fragment the colour batch's depth test
+ *    rejects is one this test passes, and the other way round. With depth=32 the shared bias
+ *    (PipeKey.zbias) keeps that partition exact, but no picture depends on it: an unbiased pass
+ *    differs only where the biased colour batch passes too, and there the colour batch, drawn
+ *    after it from the same snapshot, stores the depth-pass stencil over it (host-depth's
+ *    stencil decal checks those pixels);
+ *  - the colour batch, the draw's own batch with stencil-fail and depth-fail ops of KEEP.
+ * The passes write alpha (the stencil) alone, under the draw's alpha write mask, with no depth
+ * write and no blend; the colour batch is last, after which the depth it writes is no longer the
+ * one the depth-fail pass tested. Every batch of the set reads one destination snapshot, the one
+ * taken for its first batch (Batch.mp, submit_list_ops), so each tests the stencil from before
+ * the draw: the three write disjoint pixels, and the shader blend of the colour batch reads the
+ * colour from before it as the single batch would. The set keeps the snapshot path (rmw_refuses):
+ * the interlock's live destination would hold an earlier pass's stencil. Its primitives share the
+ * set only where their boxes do not meet (append_stencil_passes): where they meet, ge.c's later
+ * primitive sees the stencil and depth the earlier one left, whatever the ops. Returns how many
+ * batches `out` holds, 2 or 3. */
+static uint32_t stencil_pass_set(const Batch *b, Batch out[3]) {
+    const uint32_t test = (uint32_t)b->pc.bl[2], ops = (uint32_t)b->pc.bl[3];
+    const uint32_t func = test & 7u, sfail = ops & 7u, zfail = (ops >> 8) & 7u, amask = ops & 0xFF000000u;
+    uint32_t n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const int runs = pass == 0 ? sfail != 0u && func != 1u
+                                   : zfail != 0u && b->key.zfunc != VK_COMPARE_OP_ALWAYS && func != 0u;
+        if (!runs) continue;
+        Batch *p = &out[n++];
+        *p = *b;
+        p->key.zwrite = 0;
+        p->key.cmask = VK_COLOR_COMPONENT_A_BIT;
+        p->key.blend_on = 0;
+        p->key.srcf = p->key.dstf = p->key.eq = 0;
+        if (pass == 0) {
+            p->key.zfunc = VK_COMPARE_OP_ALWAYS;
+            p->key.zbias = 0;
+            p->pc.bl[2] = (int32_t)((test & ~7u) | stencil_func_inverse(func));
+            p->pc.bl[3] = (int32_t)(amask | (sfail << 16));
+        } else {
+            p->key.zfunc = zfunc_inverse(b->key.zfunc);
+            p->pc.bl[3] = (int32_t)(amask | (zfail << 16));
+        }
+    }
+    Batch *colour = &out[n++];
+    *colour = *b;
+    colour->pc.bl[3] = (int32_t)(ops & ~0x0707u);
+    for (uint32_t i = 0; i < n; i++) out[i].mp = i ? 2u : 1u;
+    return n;
+}
+
+static int stencil_passes(const Batch *b) {
+    const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
+    return (flags & F_STENCIL) && stencil_passes_needed(b->key.ztest, b->key.zfunc == VK_COMPARE_OP_ALWAYS,
+                                                        (uint32_t)b->pc.bl[2], (uint32_t)b->pc.bl[3]);
+}
+
+/* Queue a stencil pass set (stencil_pass_set) for the primitives [first, first + count) in box
+ * `prim`, joining the set before it when that set is the same state's and its primitives' box does
+ * not meet `prim`. */
+static void append_stencil_passes(const Batch *b, uint32_t first, uint32_t count, const SnapRect *prim) {
+    Batch set[3];
+    const uint32_t n = stencil_pass_set(b, set);
+    if (s_nbatch >= n) {
+        Batch *last = &s_batch[s_nbatch - n];
+        uint32_t i = 0;
+        while (i < n && batch_extends(&last[i], &set[i], first)) i++;
+        if (i == n) {
+            if (!snap_rect_overlap(&s_tail_prims, prim)) {
+                for (i = 0; i < n; i++) last[i].count += count;
+                snap_rect_union(&s_tail_prims, prim);
+                return;
+            }
+            s_replay_stats.stencil_splits++;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        set[i].first = first; set[i].count = count;
+        s_batch[s_nbatch++] = set[i];
+    }
+    s_tail_prims = *prim;
 }
 
 static void depth_blind_pair(const Batch *b, Batch *colour, Batch *stencil) {
@@ -8555,10 +8704,15 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
         sr_perf_ge_event(SR_PERF_GE_SHBLEND_DRAW, 1);
     /* A write-once state reads its own writes, but only to reject every fragment after the first:
      * its primitives share the batch wherever they lie. T&L batches keep the split. */
-    const int self_dep = !(b->once && !b->key.tnl) && stencil_reads_own_writes(b);
+    const int passes = stencil_passes(b);
+    const int self_dep = passes || (!(b->once && !b->key.tnl) && stencil_reads_own_writes(b));
     SnapRect prim = !self_dep ? k_snap_rect_empty
                   : b->key.tnl ? tnl_rect(b, first, count) : verts_rect(b, first, count);
     b->ordered = 0;
+    if (passes) {
+        append_stencil_passes(b, first, count, &prim);
+        return;
+    }
     if (stencil_depth_blind(b)) {
         append_depth_blind(b, first, count, self_dep, &prim);
         return;
@@ -8589,7 +8743,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
 
 static void ensure_room(uint32_t verts) {
     if (s_cpu_profile) s_cpu_profile_stats.ensure_room_calls++;
-    if (s_nverts + verts > MAX_VERTS || s_nbatch >= MAX_BATCH - 2 ||   /* room for a pair */
+    if (s_nverts + verts > MAX_VERTS || s_nbatch >= MAX_BATCH - 2 ||   /* room for three */
         s_nwbatch >= MAX_BATCH - 2) {
         if (s_cpu_profile) s_cpu_profile_stats.ensure_room_flushes++;
         submit_pending();
@@ -8630,10 +8784,11 @@ static int native_alpha_mask_exact(void) {
  * pixel the depth test would also reject, or a depth-fail pixel, can only be dropped: the
  * ops for them must be KEEP while the depth test is on. A test that always passes never
  * runs its fail op: a stencil test the stencil-fail op, a depth test the depth-fail op.
- * Agreeing depth-fail and depth-pass ops take two batches instead (append_depth_blind),
+ * Agreeing depth-fail and depth-pass ops take two batches instead (append_depth_blind), and
+ * every other state whose ops can run there a set of stencil passes (append_stencil_passes),
  * except for a draw that textures from the framebuffer it draws with the alpha or colour test
- * on: its stencil batch would test texels its colour batch has just drawn.
- * Clear mode ignores the stencil test (ge.c put_px_rgba). */
+ * on: a later batch of the draw would test texels an earlier one may have drawn, so that draw
+ * stays on ge.c. Clear mode ignores the stencil test (ge.c put_px_rgba). */
 static int tex_reads_own_fb_tested(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || !g->tex_addr || !is_vram(g->tex_addr) || !is_vram(g->fbp)) return 0;
@@ -8646,11 +8801,12 @@ static int tex_reads_own_fb_tested(void) {
 
 static int stencil_gpu_supported(void) {
     if (!s_ge->stencil_enable || s_ge->clear || !s_ge->ztest_enable) return 1;
-    const uint32_t func = s_ge->stencil_test & 7u, sfail = s_ge->stencil_op & 7u;
-    const uint32_t zfail = (s_ge->stencil_op >> 8) & 7u;
-    if (stencil_split_needed(1, (s_ge->ztest & 7u) == 1u, func, s_ge->stencil_op))
+    const uint32_t func = s_ge->stencil_test & 7u;
+    const int zalways = (s_ge->ztest & 7u) == 1u;
+    if (stencil_split_needed(1, zalways, func, s_ge->stencil_op) ||
+        stencil_passes_needed(1, zalways, func, s_ge->stencil_op))
         return !tex_reads_own_fb_tested();
-    return (sfail == 0u || func == 1u) && (zfail == 0u || (s_ge->ztest & 7u) == 1u);
+    return 1;
 }
 
 static int gpu_state_unsupported_reason(void) {
@@ -9111,6 +9267,16 @@ static int tnl_alloc(void) {
     return 1;
 }
 
+/* Does hook_tnl_prim decline a GPU T&L primitive of `ntri` triangles in state `b`? A depth-blind
+ * state whose stencil reads its own writes (append_depth_blind) splits primitives that meet, but a
+ * T&L primitive is one append: its colour batch would test every triangle against the stencil from
+ * before the primitive. A set of stencil passes (append_stencil_passes) splits every pair of
+ * primitives that meet, so its triangles must reach append one by one too. Declined, ge.c's T&L
+ * sends each triangle to hook_tri, which splits them. */
+static int tnl_prim_declined(const Batch *b, uint32_t ntri) {
+    return ntri > 1u && ((stencil_depth_blind(b) && stencil_reads_own_writes(b)) || stencil_passes(b));
+}
+
 /* ge.c proved the PRIM's triangles reach the rasterizer from psp_tnl.vert with the bits its
  * own T&L and hook_tri would give them; the fragment state and batching are hook_tri's. */
 static int hook_tnl_prim(const GeTnlPrim *p) {
@@ -9145,16 +9311,12 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     state_get(1, 0, &b);
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
-    /* A depth-blind state whose stencil reads its own writes (append_depth_blind) splits primitives
-     * that meet, but a T&L primitive is one append: its colour batch would test every triangle
-     * against the stencil from before the primitive. Decline: ge.c's T&L then sends each
-     * triangle to hook_tri, which splits them. */
-    if (p->ntri > 1u && stencil_depth_blind(&b) && stencil_reads_own_writes(&b))
-        return cpu_profile_hook_leave(0);
+    if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
     /* Without a target, decline: ge.c's own T&L then reaches hook_tri, which decides the
      * draw exactly as it does when GPU T&L is off. */
     if (!begin_target()) return cpu_profile_hook_leave(0);
-    if (s_ntnl + nv > MAX_TNL_VERTS || s_ntnlp >= MAX_TNL_PARAMS || s_nbatch >= MAX_BATCH - 1)
+    /* Room for the batches one append adds: three for a set of stencil passes. */
+    if (s_ntnl + nv > MAX_TNL_VERTS || s_ntnlp >= MAX_TNL_PARAMS || s_nbatch >= MAX_BATCH - 2)
         submit_pending();
     const uint32_t pi = s_ntnlp++;
     s_tnl_pcpu[pi] = *p->params;
@@ -9592,32 +9754,54 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     }
 }
 
+/* What a CPU read of the canonical VRAM span [addr, addr + bytes) must collect first (`off0` and
+ * `off1` are its offsets from the start of VRAM). Each is an overlap of the span with a region,
+ * so a span inside one that overlaps nothing overlaps nothing either (hook_vram_read_quiet). */
+static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, uint32_t bytes) {
+    if (!s_nbatch) return 0;
+    if (s_cur && s_cur->used && s_cur->gpu_valid) {
+        const SnapRect q = pending_box();
+        if (target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1)) return 1;
+    }
+    return s_cur && s_cur->dep && depth_span_overlaps(s_cur->dep, addr, bytes);
+}
+
+static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1) {
+    return t->used && t->gpu_valid && t->clean_gen != t->render_gen && target_drawn_hit(t, off0, off1);
+}
+
+static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
+    return d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes);
+}
+
 static int hook_vram_read(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return 1;
     uint64_t read0 = SR_PHYS(addr);
     uint64_t read1 = read0 + bytes;
     /* Offsets from the start of VRAM; a read below it wraps to where no target lies. */
     const uint64_t off0 = read0 - UINT64_C(0x04000000), off1 = read1 - UINT64_C(0x04000000);
-    if (s_nbatch) {
-        int queued_overlap = 0;
-        if (s_cur && s_cur->used && s_cur->gpu_valid) {
-            const SnapRect q = pending_box();
-            queued_overlap = target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1);
-        }
-        if (!queued_overlap && s_cur && s_cur->dep)
-            queued_overlap = depth_span_overlaps(s_cur->dep, addr, bytes);
-        if (queued_overlap && !submit_pending()) return 0;
-    }
+    if (vram_read_meets_queued(off0, off1, addr, bytes) && !submit_pending()) return 0;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
-        if (!t->used || !t->gpu_valid || t->clean_gen == t->render_gen) continue;
-        if (target_drawn_hit(t, off0, off1) && !target_readback(t)) return 0;
+        if (vram_read_meets_drawn(t, off0, off1) && !target_readback(t)) return 0;
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes) &&
-            !depth_readback_to_guest(d)) return 0;
+        if (vram_read_meets_depth(d, addr, bytes) && !depth_readback_to_guest(d)) return 0;
     }
+    return 1;
+}
+
+/* Whether hook_vram_read(addr, bytes) would return at once: it submits nothing and reads nothing
+ * back. Its tests are the same overlaps, on a state this function does not change. */
+static int hook_vram_read_quiet(uint32_t addr, uint32_t bytes) {
+    if (!s_ready || !bytes) return 1;
+    const uint64_t off0 = SR_PHYS(addr) - UINT64_C(0x04000000), off1 = off0 + bytes;
+    if (vram_read_meets_queued(off0, off1, addr, bytes)) return 0;
+    for (int i = 0; i < MAX_TGT; i++)
+        if (vram_read_meets_drawn(&s_tgts[i], off0, off1)) return 0;
+    for (int i = 0; i < MAX_DEP; i++)
+        if (vram_read_meets_depth(&s_deps[i], addr, bytes)) return 0;
     return 1;
 }
 
@@ -10187,7 +10371,7 @@ void gegpu_wide_counts(unsigned long *drawn, unsigned long *dropped) {
 static const GeGpuHooks k_hooks = {
     hook_tri, hook_sprite, hook_line, hook_point, gegpu_flush, hook_vram_dirty, hook_xfer,
     gegpu_capture_materialize, hook_vram_read, hook_vram_write_prepare, hook_vram_pending,
-    hook_tnl_prim, hook_wing_tri, hook_wing_sprite,
+    hook_tnl_prim, hook_wing_tri, hook_wing_sprite, hook_vram_read_quiet,
 };
 
 /* Supersampling's size check (ENHANCEMENT_CONTRACT.md 10.21). SSAA_EST_TARGETS is the render

@@ -663,6 +663,62 @@ static void test_render_fallback_window(void) {
     CHECK(crossed == 0u, "one cheap software primitive a present is never reported");
 }
 
+/* The hex, ASCII and little-endian helpers shared by the key store, cover art, disc expand and
+   verify, input profile, title manifest, container and ZIP readers. */
+static void test_hex_helpers(void) {
+    CHECK(nk_hex_nibble('0') == 0 && nk_hex_nibble('9') == 9, "hex digits 0 to 9");
+    CHECK(nk_hex_nibble('a') == 10 && nk_hex_nibble('f') == 15, "lowercase hex digits");
+    CHECK(nk_hex_nibble('A') == 10 && nk_hex_nibble('F') == 15, "uppercase hex digits");
+    CHECK(nk_hex_nibble('g') == -1 && nk_hex_nibble('G') == -1, "letters past f are not hex");
+    CHECK(nk_hex_nibble('/') == -1 && nk_hex_nibble(':') == -1 &&
+          nk_hex_nibble('@') == -1 && nk_hex_nibble('`') == -1,
+          "the characters next to the hex ranges are not hex");
+    CHECK(nk_hex_nibble('\0') == -1 && nk_hex_nibble(' ') == -1, "NUL and space are not hex");
+    CHECK(nk_hex_nibble((char)0xC1) == -1, "a byte above 0x7F is not hex");
+
+    static const uint8_t bytes[] = { 0x00u, 0x0Fu, 0xA5u, 0xF0u, 0xFFu };
+    char out[16];
+    memset(out, 'z', sizeof(out));
+    nk_hex_encode(bytes, sizeof(bytes), out);
+    CHECK(strcmp(out, "000fa5f0ff") == 0, "hex encoding is lowercase, high nibble first");
+    CHECK(out[11] == 'z', "hex encoding writes 2 * count digits and a NUL, nothing past");
+    memset(out, 'z', sizeof(out));
+    nk_hex_encode(bytes, 0u, out);
+    CHECK(out[0] == '\0' && out[1] == 'z', "encoding no bytes writes only the NUL");
+}
+
+static void test_ascii_helpers(void) {
+    CHECK(nk_ascii_lower('A') == 'a' && nk_ascii_lower('Z') == 'z' && nk_ascii_lower('I') == 'i',
+          "ASCII uppercase folds to lowercase");
+    CHECK(nk_ascii_lower('a') == 'a' && nk_ascii_lower('@') == '@' && nk_ascii_lower('[') == '[',
+          "lowercase and the characters next to A-Z stay");
+    CHECK(nk_ascii_lower(0xC0) == 0xC0 && nk_ascii_lower(-1) == -1,
+          "bytes above 0x7F and EOF stay (no locale folding)");
+
+    CHECK(nk_ascii_casecmp("Hello", "hELLO") == 0, "case-insensitive equal strings");
+    CHECK(nk_ascii_casecmp("", "") == 0, "two empty strings are equal");
+    CHECK(nk_ascii_casecmp(NULL, NULL) == 0, "two NULLs are equal");
+    CHECK(nk_ascii_casecmp(NULL, "") == -1 && nk_ascii_casecmp("", NULL) == 1,
+          "a NULL sorts before any string");
+    CHECK(nk_ascii_casecmp("abc", "ABD") < 0 && nk_ascii_casecmp("ABD", "abc") > 0,
+          "the first different folded character decides");
+    CHECK(nk_ascii_casecmp("ab", "ABC") == -'c' && nk_ascii_casecmp("ABC", "ab") == 'c',
+          "a prefix sorts first, by the next character's folded value");
+    CHECK(nk_ascii_casecmp("_", "A") == '_' - 'a', "letters compare as lowercase");
+    CHECK(nk_ascii_casecmp("\xC3", "a") > 0, "bytes compare as unsigned char");
+    CHECK(nk_ascii_casecmp("\xC4", "\xE4") != 0, "bytes above 0x7F do not fold");
+}
+
+static void test_little_endian_reads(void) {
+    static const uint8_t bytes[] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0xFFu, 0x80u };
+    CHECK(nk_read_le16(bytes) == 0x2211u, "16-bit little-endian load");
+    CHECK(nk_read_le16(bytes + 1) == 0x3322u, "16-bit load from an odd address");
+    CHECK(nk_read_le16(bytes + 5) == 0x80FFu, "16-bit load keeps the top bit, no sign");
+    CHECK(nk_read_le32(bytes) == 0x44332211u, "32-bit little-endian load");
+    CHECK(nk_read_le32(bytes + 1) == 0x55443322u, "32-bit load from an odd address");
+    CHECK(nk_read_le32(bytes + 3) == 0x80FF5544u, "32-bit load keeps the top bit, no sign");
+}
+
 /* The one SHA-256 the player and the runtime share (the disc, package and font identities),
    against the FIPS 180-2 examples, the last fed in uneven pieces across block boundaries. */
 static void sha256_hex(const uint8_t *data, size_t length, size_t piece, char out[65]) {
@@ -1038,6 +1094,9 @@ int main(void) {
     test_render_path();
     test_render_fallback_event();
     test_render_fallback_window();
+    test_hex_helpers();
+    test_ascii_helpers();
+    test_little_endian_reads();
     test_sha256();
     if (failures != 0) {
         fprintf(stderr, "shared helper selftest: %d failure(s)\n", failures);

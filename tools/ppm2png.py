@@ -15,16 +15,16 @@ import struct
 import sys
 import zlib
 
-from picture_gate import PictureError, parse_ppm
+from picture_gate import PictureError, read_ppm_stream
 
 
 def main():
-    with open(sys.argv[1], "rb") as f:
-        data = f.read()
-    # The shared P6 reader checks the magic, the maxval and the exact pixel count, so a truncated or
-    # foreign file stops here by name instead of becoming a PNG with missing pixels.
+    # The shared P6 reader checks the magic, maxval, axis limit and exact pixel count in bounded
+    # reads, so a truncated, over-limit or foreign file stops here by name instead of becoming a
+    # PNG with missing pixels.
     try:
-        frame = parse_ppm(data, sys.argv[1])
+        with open(sys.argv[1], "rb") as f:
+            frame, _ = read_ppm_stream(f, sys.argv[1])
     except PictureError as exc:
         print(f"ppm2png: {exc}", file=sys.stderr)
         return 1

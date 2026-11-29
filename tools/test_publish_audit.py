@@ -316,6 +316,14 @@ class TestPublishAudit(unittest.TestCase):
                     publish_audit._forbidden_path(path), "prohibited extension " + path[path.rfind("."):]
                 )
 
+    def test_zso_is_a_forbidden_extension(self):
+        # A .zso is a Zstd-compressed PSP UMD disc image (like .cso/.dax); it must never be published.
+        for path in ("game.zso", "docs/sample.zso", "tests/data/UPPER.ZSO"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    publish_audit._forbidden_path(path), "prohibited extension " + path[path.rfind("."):]
+                )
+
     def test_forbidden_local_symbol_reference(self):
         # functions.csv is a local-only symbol reference and must be rejected anywhere
         for path in (

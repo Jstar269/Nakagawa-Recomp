@@ -135,6 +135,8 @@ CMAP_PRIORITY = ((0, 3), (0, 4), (0, 2), (0, 1), (0, 0), (3, 10), (3, 1), (3, 6)
 
 MAX_TABLE_COUNT = 512
 MAX_CODE = 0xFFFF
+#: Maximum TrueType input size (64 MiB), matching NK_UI_TTF_MAX_FONT_FILE in src/ui/nk_ui_ttf.c.
+MAX_TTF_FILE_BYTES = 64 * 1024 * 1024
 
 # Composite glyf flags (OpenType specification).
 _ARG_WORDS = 0x0001
@@ -169,6 +171,19 @@ class TtfConvertError(ValueError):
 
 def _refuse(reason: str, detail: str) -> TtfConvertError:
     return TtfConvertError(reason, detail)
+
+
+def _read_font_bytes(path: Path) -> bytes:
+    """Open *path* once and read at most ``MAX_TTF_FILE_BYTES``, refusing larger files."""
+    limit = MAX_TTF_FILE_BYTES
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise _refuse(
+            "font-too-large",
+            f"{path.name} exceeds the {limit}-byte TrueType input limit",
+        )
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +441,11 @@ class _Ttf:
     """
 
     def __init__(self, data: bytes) -> None:
+        if len(data) > MAX_TTF_FILE_BYTES:
+            raise _refuse(
+                "font-too-large",
+                f"font is {len(data)} bytes; exceeds the {MAX_TTF_FILE_BYTES}-byte TrueType input limit",
+            )
         self.data = data
         self.tables = _parse_directory(data)
         for tag in VARIABLE_FONT_TABLES:
@@ -2983,6 +3003,21 @@ def _main(argv: list[str]) -> int:
         parser.error("--manifest requires --pin so the manifest can carry attribution and licence material")
 
     try:
+        data: bytes | None = None
+        fallback_data: bytes | None = None
+
+        def load_input_font() -> bytes:
+            nonlocal data
+            if data is None:
+                data = _read_font_bytes(args.input)
+            return data
+
+        def load_fallback_font() -> bytes | None:
+            nonlocal fallback_data
+            if fallback_data is None and args.fallback is not None:
+                fallback_data = _read_font_bytes(args.fallback)
+            return fallback_data
+
         if args.codepoints is not None:
             code_points = load_code_points(args.codepoints)
         elif args.jis_x_0208_japanese:
@@ -2990,9 +3025,10 @@ def _main(argv: list[str]) -> int:
         elif args.latin_1_text:
             code_points = latin_1_text_code_points()
         elif args.latin_cyrillic_text or args.japanese_text:
-            faces = [_Ttf(args.input.read_bytes())]
-            if args.fallback is not None:
-                faces.append(_Ttf(args.fallback.read_bytes()))
+            faces = [_Ttf(load_input_font())]
+            fb = load_fallback_font()
+            if fb is not None:
+                faces.append(_Ttf(fb))
 
             def draws(code: int) -> bool:
                 return any(face.glyph_id(code) is not None for face in faces)
@@ -3005,9 +3041,9 @@ def _main(argv: list[str]) -> int:
         else:
             code_points = None
         codes = None if code_points is not None else parse_code_range(args.codes or DEFAULT_CODES)
-        data = args.input.read_bytes()
+        data = load_input_font()
         pin = load_pin(args.pin, data, args.input) if args.pin is not None else None
-        fallback_data = args.fallback.read_bytes() if args.fallback is not None else None
+        fallback_data = load_fallback_font()
         fallback_pin = (
             load_pin(args.fallback_pin, fallback_data, args.fallback)
             if args.fallback_pin is not None and fallback_data is not None else None

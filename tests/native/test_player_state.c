@@ -9632,7 +9632,7 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         memset(pbp + pbp_len, 0x5A, 64u);
         write_binary_file(other_path, pbp, padded_len);
         free(pbp);
-        psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "never decrypts firmware");
+        psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "refuses it as firmware");
     }
 
     /* Modules built by the real PSPSDK (see the arrays above): the user-mode ones are taken and
@@ -10123,7 +10123,7 @@ static void test_psn_package_imports_as_its_iso(void) {
         pbp = psp_seal_pbp("MG", "MSTKUPDAT", psar, sizeof(psar), &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
         free(pbp);
-        psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "never decrypts firmware");
+        psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "refuses it as firmware");
     }
     psn_test_refused(source_iso, "PBP_PACKAGE_UNSUPPORTED", "not a PSP package");
 
@@ -17870,7 +17870,7 @@ int main(int argc, char **argv) {
             check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
             assert(check && check->status == PREFLIGHT_UNSUPPORTED);
             assert(strstr(check->message, "built-in decryption stopped: FIRMWARE_OUT_OF_SCOPE") != NULL);
-            assert(strstr(check->message, "never decrypts firmware") != NULL);
+            assert(strstr(check->message, "refuses it as firmware") != NULL);
             assert(!nk_platform_file_exists(decrypted_elf));
             assert(!nk_platform_file_exists(staged_leftover));
 
@@ -18073,7 +18073,7 @@ int main(int argc, char **argv) {
                 blocking = module_check;
                 assert(strstr(player_preflight_plain_message(blocking),
                               "it is PSP system software, or signed like it, which Nakagawa "
-                              "never decrypts") != NULL);
+                              "refuses") != NULL);
 
                 /* A kernel-mode header under the library tag. */
                 library_len = seal_with_disc_library_recipe(

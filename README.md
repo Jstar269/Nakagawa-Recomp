@@ -31,8 +31,9 @@ Windows program. It doesn't include any game.
 
 - **No game data in this repository.** There are no game files, no code generated from a game, no keys tied to a
   console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
-  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Keys that only firmware uses are left out, and Nakagawa
-  refuses firmware files by their tag, their form and where they sit on a disc ([how](docs/SETUP.md)).
+  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software: it
+  refuses those files by tag, by form and, in a disc image, by path, and carries no key for the kernel, VSH,
+  updater, Media Engine or system-menu tags on its refusal list ([how](docs/SETUP.md#encrypted-executables)).
 - **You bring your own copy.** You add a disc image of a game you own. Nakagawa decrypts and recompiles it on your
   own computer, and nothing uploads your game, its decrypted files, the program built from it or your saves, or
   shares anything built from it.
@@ -123,7 +124,7 @@ Windows 11, 64-bit. It includes the build tools, so there is nothing else to ins
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag your game's `.iso` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
-   on your PC, the way PPSSPP does. It never touches firmware.
+   on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
 3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
@@ -291,7 +292,8 @@ Nakagawa Recomp is an independent fan project. It is not affiliated with or endo
 Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are trademarks of Sony Interactive
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc
-locally with the public game key tables PPSSPP ships; it never downloads games and never decrypts firmware.
+locally with the public game key tables PPSSPP ships; it never downloads games, and it is built to refuse PSP system
+software ([how](docs/SETUP.md#encrypted-executables)).
 
 Rights holders with a concern about anything here can contact the maintainer privately through
 [GitHub private reporting](https://github.com/Jstar269/Nakagawa-Recomp/security/advisories/new) or the contact on

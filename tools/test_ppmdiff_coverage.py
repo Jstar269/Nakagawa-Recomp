@@ -18,6 +18,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 # Allow running from the repository root or via `python -m unittest discover`
 import importlib
@@ -223,6 +224,89 @@ class TestPPMDiffCoverage(unittest.TestCase):
 
             with self.assertRaises(ppmdiff.CoverageError):
                 ppmdiff.run_diff(a, b, threshold=3)
+
+    # ---- 13. Axis limit (8192 accepted, 8193 refused before payload) ----
+    def test_ppm_axis_limit_accepts_8192_and_refuses_8193_without_reading_payload(self):
+        limit = ppmdiff.MAX_PPM_AXIS
+        self.assertEqual(limit, 8192)
+        row_px = bytes((i * 11) & 0xFF for i in range(limit * 3))
+        with tempfile.TemporaryDirectory() as td:
+            for w, h in ((limit, 1), (1, limit)):
+                with self.subTest(accepted=f"{w}x{h}"):
+                    p = _write(td, f"ok_{w}x{h}.ppm", b"P6\n%d %d\n255\n" % (w, h) + row_px)
+                    payload, gw, gh = ppmdiff.read_ppm(p)
+                    self.assertEqual((gw, gh), (w, h))
+                    self.assertEqual(payload, row_px)
+
+        for w, h in ((limit + 1, 1), (1, limit + 1)):
+            with self.subTest(refused=f"{w}x{h}"):
+                header = b"P6\n%d %d\n255\n" % (w, h)
+                stream = io.BytesIO(header + b"\xAA" * 1024)
+                reads = []
+                bytes_read = 0
+
+                def tracked_read(size=-1, _stream=stream, _reads=reads):
+                    nonlocal bytes_read
+                    _reads.append(size)
+                    chunk = io.BytesIO.read(_stream, size)
+                    bytes_read += len(chunk)
+                    return chunk
+
+                with patch("builtins.open", return_value=stream), \
+                        patch.object(stream, "read", side_effect=tracked_read):
+                    with self.assertRaisesRegex(ppmdiff.CoverageError, "axis limit"):
+                        ppmdiff.read_ppm("over.ppm")
+                self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+                self.assertLessEqual(bytes_read, len(header))
+
+    # ---- 14. Header declaring more than file holds, trailing tail, and oversized header ----
+    def test_ppm_header_declaring_more_than_file_holds_and_bounded_reads(self):
+        def run_tracked(data):
+            stream = io.BytesIO(data)
+            reads = []
+            bytes_read = [0]
+
+            def tracked_read(size=-1):
+                reads.append(size)
+                chunk = io.BytesIO.read(stream, size)
+                bytes_read[0] += len(chunk)
+                return chunk
+
+            return stream, reads, bytes_read, tracked_read
+
+        # 8192x8192 declared (201,326,592 bytes) on a short file.
+        stream, reads, _, tracked = run_tracked(b"P6\n8192 8192\n255\n12345")
+        with patch("builtins.open", return_value=stream), \
+                patch.object(stream, "read", side_effect=tracked):
+            with self.assertRaisesRegex(ppmdiff.CoverageError, "truncated payload.*201326592"):
+                ppmdiff.read_ppm("short.ppm")
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+
+        # Extra trailing data beyond declared pixels stops after one probe byte.
+        header = b"P6\n1 1\n255\n"
+        stream, reads, bytes_read, tracked = run_tracked(header + b"\x01\x02\x03" + b"\xFF" * (256 * 1024))
+        with patch("builtins.open", return_value=stream), \
+                patch.object(stream, "read", side_effect=tracked):
+            with self.assertRaisesRegex(ppmdiff.CoverageError, "extra payload bytes"):
+                ppmdiff.read_ppm("trailing.ppm")
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
+        self.assertEqual(bytes_read[0], len(header) + 3 + 1)
+
+        # CRLF separator after maxval and CR followed by pixel byte stay supported.
+        with tempfile.TemporaryDirectory() as td:
+            crlf = _write(td, "crlf.ppm", b"P6\r\n1 1\r\n255\r\n\x10\x20\x30")
+            self.assertEqual(ppmdiff.read_ppm(crlf), (b"\x10\x20\x30", 1, 1))
+            cr_only = _write(td, "cr.ppm", b"P6\r1 1\r255\r\x10\x20\x30")
+            self.assertEqual(ppmdiff.read_ppm(cr_only), (b"\x10\x20\x30", 1, 1))
+
+        # Oversized header refused without reading past the header cap.
+        long_hdr = b"P6\n#" + b"x" * (ppmdiff.MAX_PPM_HEADER_BYTES + 1024) + b"\n1 1\n255\n\x00\x00\x00"
+        stream, reads, _, tracked = run_tracked(long_hdr)
+        with patch("builtins.open", return_value=stream), \
+                patch.object(stream, "read", side_effect=tracked):
+            with self.assertRaisesRegex(ppmdiff.CoverageError, "header exceeds"):
+                ppmdiff.read_ppm("long_hdr.ppm")
+        self.assertTrue(all(0 < size <= 64 * 1024 for size in reads), reads)
 
 
 class TestPPMDiffModes(unittest.TestCase):

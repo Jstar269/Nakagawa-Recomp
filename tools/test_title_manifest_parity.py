@@ -174,6 +174,21 @@ class TitleManifestParityTests(unittest.TestCase):
             native = subprocess.run(map_cmd, capture_output=True, text=True, timeout=10)
             self.assertEqual((native.returncode, native.stdout.strip()), (0, ""), native.stderr)
 
+    def test_shipped_packages_native_fingerprint_matches_python(self) -> None:
+        """The player's fingerprint of each shipped package file equals Python's, so the values
+        test_enhancement_package pins for the shipped packages (#3291) are also the player's."""
+        shipped = sorted((ROOT / "assets" / "enhancements").glob("*.json"))
+        self.assertTrue(shipped)
+        for path in shipped:
+            with self.subTest(package=path.name):
+                declaration = enhancement_package.load_package(path, reject_duplicate_keys=True)
+                expected = package_cache.enhancement_declaration_fingerprint(declaration)
+                native = subprocess.run(
+                    [str(self.native_exe), "--ace-declaration-fingerprint", str(path),
+                     declaration["id"], declaration["target_title_id"]],
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual((native.returncode, native.stdout.strip()), (0, expected), native.stderr)
+
     def _run_native(self, manifest_path: Path, allow_override: bool = False) -> tuple[bool, str]:
         cmd = [str(self.native_exe), "--check", str(manifest_path)]
         if allow_override:

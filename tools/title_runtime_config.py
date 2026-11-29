@@ -200,7 +200,7 @@ def render_header(config: dict[str, Any]) -> str:
         # the operator opt-in for title-scoped diagnostic reads, which additionally
         # require SR_HLE_DIAGNOSTICS at runtime. COMPAT_PROFILE names the gates that
         # change LIVE runtime behavior as temporary compatibility debt, so that gate is
-        # no longer labelled a diagnostic. Both carry the same value: this splits the
+        # not labelled a diagnostic. Both carry the same value: this splits the
         # label, it does not move behavior.
         f"#define SR_TITLE_CONFIG_DIAGNOSTICS_PROFILE {profile}",
         f"#define SR_TITLE_CONFIG_COMPAT_PROFILE {profile}",

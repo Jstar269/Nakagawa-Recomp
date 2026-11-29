@@ -18,6 +18,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TextIO, cast
 
 try:
     import vblank_ledger
@@ -289,6 +290,96 @@ class VblankLedgerTest(unittest.TestCase):
         cadence = vblank_ledger.measure_cadence(vblank_ledger.read_perf(self.dir / "perf.csv"))
         assert cadence is not None
         self.assertEqual(cadence.delivered, 120)
+
+    def test_stderr_log_streams_in_bounded_line_reads(self) -> None:
+        from unittest import mock
+
+        limit = 160
+        noise = "NOISE " + ("x" * (limit * 3)) + "\n"
+        log_text = (
+            noise
+            + stderr_log(owed=120, coalesced=1, delivered=121, dropped=0,
+                         in_flight=0, masked=1, reports=3)
+        )
+        perf_path = self.write("perf.csv", perf_rows([60, 60]))
+        log_path = self.write("stderr_run.log", log_text)
+
+        readline_sizes: list[int] = []
+        read_called = False
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner: TextIO) -> None:
+                self._inner: TextIO = inner
+
+            def read(self, size: int = -1) -> str:
+                nonlocal read_called
+                read_called = True
+                return self._inner.read(size)
+
+            def readline(self, size: int = -1) -> str:
+                readline_sizes.append(size)
+                return self._inner.readline(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == log_path.resolve():
+                return RecordingHandle(cast(TextIO, handle))
+            return handle
+
+        out = io.StringIO()
+        import contextlib
+
+        with mock.patch.object(vblank_ledger, "MAX_LINE_CHARS", limit), \
+                mock.patch.object(Path, "open", wrapped_open), \
+                contextlib.redirect_stdout(out):
+            code = vblank_ledger.main(["--perf", str(perf_path), "--stderr", str(log_path)])
+
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertFalse(read_called, "stderr log must stream line by line, never via whole-file read()")
+        self.assertTrue(readline_sizes)
+        self.assertTrue(all(size == limit + 1 for size in readline_sizes), readline_sizes)
+        self.assertIn("VBLANK_CHECK: identity PASS", out.getvalue())
+        self.assertIn("VBLANK_CHECK: masked PASS", out.getvalue())
+        self.assertIn("VBLANK_AUDIT: verdict=PASS", out.getvalue())
+
+    def test_overlong_truncated_ledger_row_is_refused_not_accepted(self) -> None:
+        perf = perf_rows([60, 60])
+        huge_digits = "9" * 5000
+
+        # A 5,000-digit vblank_owed row exceeds the bounded line length and must be refused visibly,
+        # never parsed on truncated digits as a passing identity check.
+        owed_overlong = (
+            "PERF_ATTRIB vblank_late total=0 lost_ms=0 masked_periods=0 collapsed_periods=0\n"
+            f"PERF_ATTRIB vblank_owed owed=120 coalesced=0 delivered=120 dropped=0 "
+            f"in_flight=0 late_owed=0 late_delivered={huge_digits}\n"
+        )
+        code, out = self.run_tool(perf, owed_overlong)
+        self.assertEqual(code, 1, out)
+        self.assertIn("VBLANK_CHECK: identity FAIL", out)
+        self.assertIn("truncated", out)
+        self.assertIn("VBLANK_AUDIT: verdict=FAIL", out)
+        self.assertNotIn("VBLANK_CHECK: identity PASS", out)
+
+        # Same for a 5,000-digit vblank_late row affecting the masked check.
+        late_overlong = (
+            f"PERF_ATTRIB vblank_late total=0 lost_ms=0 masked_periods=0 "
+            f"collapsed_periods={huge_digits}\n"
+            "PERF_ATTRIB vblank_owed owed=120 coalesced=0 delivered=120 dropped=0 "
+            "in_flight=0 late_owed=0 late_delivered=0\n"
+        )
+        code, out = self.run_tool(perf, late_overlong)
+        self.assertEqual(code, 1, out)
+        self.assertIn("VBLANK_CHECK: masked FAIL", out)
+        self.assertIn("truncated", out)
+        self.assertIn("VBLANK_AUDIT: verdict=FAIL", out)
+        self.assertNotIn("VBLANK_CHECK: masked PASS", out)
 
 
 class LedgerReportShapeTest(unittest.TestCase):

@@ -386,11 +386,11 @@ static inline int sr_cd_component_is_generic(const char *c, size_t len) {
  * NAME, to which no path parsing is applied, is a Layer C question: POSIX says
  * yes, Win32 says no.)
  *
- * Rooted, repeated-separator and trailing-separator forms were previously
- * accepted and silently normalized. They caused no escape -- the walk is
- * descriptor anchored -- but they left the contract ambiguous and would have
- * been a live hazard for any future backend that concatenates rel onto a host
- * root. They are now refused outright. */
+ * Rooted, repeated-separator and trailing-separator forms are refused outright,
+ * not accepted and silently normalized. Normalizing them causes no escape -- the
+ * walk is descriptor anchored -- but it leaves the contract ambiguous and would
+ * be a live hazard for any future backend that concatenates rel onto a host
+ * root. */
 static inline int sr_cd_rel_is_canonical(const char *rel) {
     if (!rel) return 0;
     size_t n = strlen(rel);
