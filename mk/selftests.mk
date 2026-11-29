@@ -519,6 +519,34 @@ ge-vertex-cache-mutants: $(RT_GE_O)
 		echo "ge-vertex-cache-mutants: mutant $$m killed ($$kill)"; \
 	done
 
+native-core-tests: ge-list-window-mutants
+
+# ge-list-window-mutants — the selftest's list-window cases (#3288) must kill each
+# SR_GE_LIST_WINDOW_MUTANT in ge.c: 1 keeps the window across a draw, 2 does not check its
+# lower bound, 3 checks only the first word of the span it serves and 4 serves a window
+# without checking it, so a list word in a depth surface the list's own clear rewrote is read
+# stale (the depth case draws its red marker); 5 never opens a window, the per-word load every
+# VRAM word took before it, so the skinned case's VRAM words cost one check each. Each builds
+# its own ge.c object and binary in its own subdirectory and must fail with its own message.
+ge-list-window-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-list-window-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5; do \
+		case $$m in \
+			5) kill="FAIL list_window\[skinned\]: VRAM list words cost more than one check per eight words";; \
+			*) kill="FAIL list_window\[depth\]: a list word read stale depth bytes";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-list-window-mutants/ge_list_window_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-list-window-mutants/ge_list_window_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_LIST_WINDOW_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "list window mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "list window mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "ge-list-window-mutants: mutant $$m killed ($$kill)"; \
+	done
+
 # ge-tnl-census-selftest -- why ge.c keeps its own T&L for a PRIM it could offer to the GPU T&L
 # route (#318): the production ge.o with SR_GPU_TNL's switch on and a backend stand-in, one
 # source-owned list per reason (clear, flat, texgen, matrix, viewport, texcoord, fog, specular,

@@ -1724,7 +1724,7 @@ unsigned long g_ge_vertex_vram_spans;
  * (vram_read_quiet), so neither does a load inside it. Those loads would still set
  * g_sr_vram_read_pending from what is pending, and so does this. Unlike ge_read_span, nothing
  * is collected: a span that needs it returns NULL and its loads collect what they read. */
-static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
+static const uint8_t *ge_vram_quiet_bytes(uint32_t addr, uint32_t bytes) {
 #ifdef SR_GE_VRAM_DECODER_CLI
     (void)addr; (void)bytes;
     return NULL;
@@ -1739,9 +1739,15 @@ static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
         g_sr_vram_read_pending = s_zbuf_guest_dirty ||
             (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
     }
-    g_ge_vertex_vram_spans++;
     return SR_HOST(addr);
 #endif
+}
+
+/* ge_vram_quiet_bytes for one vertex's span, counted in g_ge_vertex_vram_spans. */
+static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
+    const uint8_t *host = ge_vram_quiet_bytes(addr, bytes);
+    if (host) g_ge_vertex_vram_spans++;
+    return host;
 }
 
 /* Vertex attribute loads. A vertex's fields, morph targets included, all lie in
@@ -9157,6 +9163,117 @@ static void ge_list_fail(uint32_t list_addr, uint32_t pc, const char *why) {
  * by name. */
 #define GE_RUN_SLICE_COMMANDS (1ul << 20)
 
+/* List words in VRAM (#3288). MEM_R32 of a VRAM word takes the slow load, which prepares the
+ * word's own bytes (sr_guest_vram_read_prepare_bytes: pending GPU pixels or a dirty software
+ * depth surface under it are materialized first) and then reads them. A title that keeps its
+ * display lists in VRAM paid that per command. The run instead checks a window of up to
+ * GE_LIST_WINDOW_BYTES from the word once, with the vertex decoder's ge_vram_quiet_bytes:
+ * when nothing would be materialized for any byte inside it, each word's load reads the
+ * bytes as they are, so the window's host bytes are what MEM_R32 would return.
+ *
+ * Only a command that draws or moves bytes can make a quiet byte non-quiet or rewrite it
+ * from outside guest memory: PRIM, BEZIER, SPLINE and VAP (pixels and depth), BOUNDINGBOX
+ * and LOADCLUT (they read, so they materialize), TRANSFERSTART (a copy, on the CPU or the
+ * backend). The run drops the window before the next word after each of them; register
+ * writes and flow commands keep it, and a word outside [lo, hi) opens a new one. No guest
+ * code runs inside a run. A window whose check fails is remembered, so its words take the
+ * per-word load with one failed check for the whole span, not one per word. A capture
+ * recording reads (ge_vram_view_span refuses), the word at 0x04084000, a swizzled view and a
+ * list in RAM keep the per-word load. SR_GE_LIST_WINDOW_DISABLE (nonzero) turns it off.
+ *
+ * SR_GE_LIST_WINDOW_MUTANT (ge-list-window-mutants only; never in a product build) breaks it:
+ * 1 keeps the window across a draw, 2 does not check the window's lower bound, 3 checks only
+ * the first word of the span it serves, 4 serves a window without checking it, 5 never opens
+ * one (every VRAM word takes its own checked load, as before the window). */
+#ifndef SR_GE_LIST_WINDOW_MUTANT
+#define SR_GE_LIST_WINDOW_MUTANT 0
+#endif
+enum { GE_LIST_WINDOW_BYTES = 256 };
+typedef struct {
+    const uint8_t *host;   /* host bytes of [lo, hi); NULL: no window, or [lo, hi) failed */
+    uint32_t lo, hi;
+} GeListWindow;
+static int s_list_window_on = -1;
+unsigned long g_ge_list_vram_words, g_ge_list_vram_checks;
+
+#ifndef SR_GE_VRAM_DECODER_CLI
+static int ge_list_window_enabled(void) {
+    if (s_list_window_on < 0) {
+        const char *disable = getenv("SR_GE_LIST_WINDOW_DISABLE");
+        s_list_window_on = !(disable && disable[0] && strcmp(disable, "0") != 0);
+    }
+    return s_list_window_on;
+}
+#endif
+
+void ge_list_window_reload_env(void) {
+    s_list_window_on = -1;
+}
+
+static void ge_list_window_drop(GeListWindow *w) {
+    w->host = NULL;
+    w->lo = w->hi = 0u;
+}
+
+/* The word at addr when no open window holds it. */
+static uint32_t ge_list_word_open(GeListWindow *w, uint32_t addr) {
+#ifndef SR_GE_VRAM_DECODER_CLI
+    if (sr_vram_cpu_aperture(addr)) {
+        g_ge_list_vram_words++;
+        const int failed_here = w->hi > w->lo && addr >= w->lo && addr <= w->hi - 4u;
+        if (!failed_here && ge_list_window_enabled() && SR_GE_LIST_WINDOW_MUTANT != 5) {
+            uint32_t n = GE_LIST_WINDOW_BYTES;
+            const uint32_t room = 0x00200000u - (SR_PHYS(addr) & 0x001FFFFFu);
+            if (n > room) n = room;
+            if (addr < 0x04084000u && (uint64_t)addr + n > 0x04084000u) n = 0x04084000u - addr;
+            n &= ~3u;
+            if (n >= 4u && (addr & 3u) == 0u) {
+                g_ge_list_vram_checks++;
+#if SR_GE_LIST_WINDOW_MUTANT == 3
+                const uint8_t *host = ge_vram_quiet_bytes(addr, 4u);
+                if (host && !ge_vram_view_span(addr, n)) host = NULL;
+#elif SR_GE_LIST_WINDOW_MUTANT == 4
+                const uint8_t *host = ge_vram_view_span(addr, n) ? SR_HOST(addr) : NULL;
+#else
+                const uint8_t *host = ge_vram_quiet_bytes(addr, n);
+#endif
+                w->host = host;
+                w->lo = addr;
+                w->hi = addr + n;
+                if (host) {
+                    uint32_t v;
+                    memcpy(&v, host, sizeof v);
+                    return v;
+                }
+            }
+        }
+        g_ge_list_vram_checks++;   /* the per-word load prepares its own bytes */
+    }
+#else
+    (void)w;
+#endif
+    return MEM_R32(addr);
+}
+
+static inline uint32_t ge_list_word(GeListWindow *w, uint32_t addr) {
+#if SR_GE_LIST_WINDOW_MUTANT == 2
+    if (w->host && addr <= w->hi - 4u && sr_vram_cpu_aperture(addr)) {
+        uint32_t v;
+        memcpy(&v, addr >= w->lo ? w->host + (addr - w->lo) : SR_HOST(addr), sizeof v);
+        g_ge_list_vram_words++;
+        return v;
+    }
+#else
+    if (w->host && addr >= w->lo && addr <= w->hi - 4u) {
+        uint32_t v;
+        memcpy(&v, w->host + (addr - w->lo), sizeof v);
+        g_ge_list_vram_words++;
+        return v;
+    }
+#endif
+    return ge_list_word_open(w, addr);
+}
+
 static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
     if (!s_ge_inited) ge_state_init();
     if (!resume) {
@@ -9178,6 +9295,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
     int pending_signal=s_stalled_signal;
     uint32_t pending_signal_op=s_stalled_signal ? s_stalled_signal_op : 0u;
     s_stalled_signal=0;
+    GeListWindow lw = { NULL, 0u, 0u };
     for (unsigned long guard=0;; guard++) {
         /* Compare 28-bit addresses. The list pointer and sceGeListUpdateStallAddr value may use
          * the uncached mirror (0x4xxxxxxx), while CALL/JUMP/RET targets are masked to 28 bits,
@@ -9212,7 +9330,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                          "reaching its END or a stall, and this run cannot stop to resume");
             return addr;
         }
-        uint32_t op=MEM_R32(addr);
+        uint32_t op=ge_list_word(&lw, addr);
         /* A draw observer may stop the run before a draw command: nothing of it has run. */
         if (s_draw_observer && ge_draw_observed(op, addr, list_addr)) return addr;
         addr+=4;
@@ -9229,17 +9347,23 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             case GE_VSCX: case GE_VSCY: case GE_VSCZ:
             case GE_VTCS: case GE_VTCT: case GE_VTCQ:
             case GE_VCV: case GE_VAP: case GE_VFC: case GE_VSCV:
-                if (cmd == GE_VAP)
+                if (cmd == GE_VAP) {
                     prims += (unsigned long)ge_imm_vertex(data);
+                    ge_list_window_drop(&lw);
+                }
                 break;
 
             case GE_PRIM:
                 prims++;
                 ge_cmd_prim(op, addr - 4, list_addr, flight_ge_enabled, prims);   /* op word address (addr already advanced) */
+#if SR_GE_LIST_WINDOW_MUTANT != 1
+                ge_list_window_drop(&lw);
+#endif
                 break;
             case GE_BEZIER: case GE_SPLINE:
                 prims++;
                 ge_cmd_patch(op, cmd);
+                ge_list_window_drop(&lw);
                 break;
             case GE_JUMP: addr=ge_rel_addr(data&0x00FFFFFCu); break;
             /* Conditional object rendering (sceGuBeginObject/sceGuEndObject): BJUMP branches,
@@ -9247,7 +9371,10 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             case GE_BJUMP:
                 if (!s_bbox_visible) addr=ge_rel_addr(data&0x00FFFFFCu);
                 break;
-            case GE_BOUNDINGBOX: s_bbox_visible = ge_bounding_box_visible(data & 0xFFFFu); break;
+            case GE_BOUNDINGBOX:
+                s_bbox_visible = ge_bounding_box_visible(data & 0xFFFFu);
+                ge_list_window_drop(&lw);
+                break;
             /* A CALL past the stack's depth, or a RET with nothing to return to (an empty
              * stack, or the floor a SIGNAL CALL set), has no modelled result: the list stops
              * there by name instead of running on into the words after it. */
@@ -9301,6 +9428,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                 return 0;
             default:
                 if (!ge_exec_state_cmd(cmd, data, addr)) ge_note_unhandled_cmd(cmd, op);
+                if (cmd == GE_TRANSFERSTART || cmd == GE_LOADCLUT) ge_list_window_drop(&lw);
                 break;
         }
     }

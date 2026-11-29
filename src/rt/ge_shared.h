@@ -884,6 +884,13 @@ extern unsigned long g_ge_vertex_cache_hits, g_ge_vertex_cache_misses, g_ge_vert
 /* Vertex decodes, whole run, that read a vertex in VRAM from its host bytes after one check of
  * its span (ge_vram_quiet_span), in place of one read preparation per field. */
 extern unsigned long g_ge_vertex_vram_spans;
+/* List words, whole run, the GE read from VRAM, and the VRAM read checks they cost: one per
+ * word read by its own load (which prepares its bytes), plus one per window of words checked
+ * at once (SR_GE_LIST_WINDOW_DISABLE turns the window off; then the two are equal). */
+extern unsigned long g_ge_list_vram_words, g_ge_list_vram_checks;
+/* Re-read SR_GE_LIST_WINDOW_DISABLE at the next list word (ge.c latches it); for selftests
+ * that compare both settings in one process. */
+void      ge_list_window_reload_env(void);
 /* Re-read SR_GE_VERTEX_CACHE_DISABLE at the next draw (ge.c latches it); for selftests that
  * compare both settings in one process. */
 void      ge_vertex_cache_reload_env(void);
