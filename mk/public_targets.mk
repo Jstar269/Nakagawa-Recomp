@@ -195,6 +195,7 @@ PUBLIC_TARGETS := \
 	vram-view-identity-selftest \
 	gpu-dst-read-mutants \
 	gpu-stencil-once-mutants \
+	gpu-line-mutants \
 	gpu-snapsync-selftest \
 	gpu-ace-selftest \
 	gpu-mips-selftest \
@@ -428,6 +429,7 @@ HELP_DESCRIPTION_gpu-coherence-pcache-mutant := prove pipeline-cache-cold fails 
 HELP_DESCRIPTION_vram-view-identity-selftest := check that the sources and decode the pause menu's VRAM viewer runs name the expected surfaces and leave later frames, guest memory and the GE state unchanged (#314; needs a Vulkan device and fails without one)
 HELP_DESCRIPTION_gpu-dst-read-mutants := prove the GPU coherence dst-read cells kill nine broken destination-read variants
 HELP_DESCRIPTION_gpu-stencil-once-mutants := prove the GPU coherence stencil-once case kills three broken write-once stencil batch variants
+HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-reasons cases kill twelve broken textured-line variants
 HELP_DESCRIPTION_gpu-snapsync-selftest := run the GPU snapshot-sync selftest
 HELP_DESCRIPTION_gpu-ace-selftest := run Ace Mode's texture filtering selftest on a real Vulkan device (SKIPs without one)
 HELP_DESCRIPTION_gpu-mips-selftest := run the host-built mip chain selftest (Enhanced mips=on) on a real Vulkan device (SKIPs without one)
