@@ -526,14 +526,24 @@ native-core-tests: ge-list-window-mutants
 # lower bound, 3 checks only the first word of the span it serves and 4 serves a window
 # without checking it, so a list word in a depth surface the list's own clear rewrote is read
 # stale (the depth case draws its red marker); 5 never opens a window, the per-word load every
-# VRAM word took before it, so the skinned case's VRAM words cost one check each. Each builds
+# VRAM word took before it, so the skinned case's VRAM words cost one check each; 6 to 9 keep
+# the window across VAP, BEZIER and SPLINE, BOUNDINGBOX, and TRANSFERSTART and LOADCLUT, 10
+# serves the word just past the window and 11 checks one word less than it opens, so a list
+# word the backend stand-in holds pending is read stale (the material stays red). Each builds
 # its own ge.c object and binary in its own subdirectory and must fail with its own message.
 ge-list-window-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-list-window-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10 11; do \
+		pend="a list word was read past the backend"; \
 		case $$m in \
 			5) kill="FAIL list_window\[skinned\]: VRAM list words cost more than one check per eight words";; \
+			6) kill="FAIL list_window\[after-vap\]: $$pend";; \
+			7) kill="FAIL list_window\[after-(bezier|spline)\]: $$pend";; \
+			8) kill="FAIL list_window\[after-boundingbox\]: $$pend";; \
+			9) kill="FAIL list_window\[after-(transfer|loadclut)\]: $$pend";; \
+			10) kill="FAIL list_window\[end-past-window\]: $$pend";; \
+			11) kill="FAIL list_window\[end-last-word\]: $$pend";; \
 			*) kill="FAIL list_window\[depth\]: a list word read stale depth bytes";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-list-window-mutants/ge_list_window_mutant$$m.o; \
