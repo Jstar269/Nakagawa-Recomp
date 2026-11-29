@@ -207,6 +207,18 @@ class FormatTests(unittest.TestCase):
             guest_total = sum(length for _, length, _ in nksnap.GUEST_REGIONS)
             self.assertGreater(nksnap.MAX_SNAPSHOT_BYTES, guest_total)
 
+    def test_oversize_snapshot_over_72mib_refused_without_patching_limit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nksnap_72mib_") as tmp:
+            path = Path(tmp) / "huge.nksnap"
+            with path.open("wb") as handle:
+                chunk = b"\x00" * (1024 * 1024)
+                for _ in range(72):
+                    handle.write(chunk)
+                handle.write(b"\x00")
+            with self.assertRaises(nksnap.SnapshotError) as caught:
+                nksnap.read(path)
+            self.assertEqual(caught.exception.reason, "file-too-large")
+
 
 class CLoaderParityTests(unittest.TestCase):
     """The C loader names the same reasons and models the same regions."""

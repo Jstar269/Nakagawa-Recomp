@@ -426,6 +426,18 @@ class PspIssueMatrixTests(unittest.TestCase):
                 psp_issue_matrix._load_issue_input(Path("-"))
         self.assertEqual(text_requested, [exact])
 
+    def test_oversize_stdin_refused_without_patching_limit(self) -> None:
+        # 32 MiB + 1 byte of valid JSON ("[]") via stdin buffer; refused by size cap without patching.
+        oversize_payload = b" " * (32 * 1024 * 1024 - 1) + b"[]"
+
+        class FakeOversizeStdin:
+            def __init__(self, payload: bytes) -> None:
+                self.buffer = io.BytesIO(payload)
+
+        with patch.object(psp_issue_matrix.sys, "stdin", FakeOversizeStdin(oversize_payload)):
+            with self.assertRaisesRegex(SystemExit, "exceeds the .* JSON input limit"):
+                psp_issue_matrix._load_issue_input(Path("-"))
+
 
 if __name__ == "__main__":
     unittest.main()

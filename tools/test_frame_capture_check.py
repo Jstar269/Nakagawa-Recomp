@@ -465,6 +465,52 @@ class RunCheckTest(unittest.TestCase):
             self.assertEqual(res["total_frames"], 2)
             self.assertEqual(res["frames"][0]["frame"], 8300)
 
+    def test_classify_log_streams_without_whole_file_read(self) -> None:
+        from typing import TextIO, cast
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "stderr.log"
+            log.write_text(
+                ("x" * 5000) + "\nFBSNAP f=40 swapchain capture -> frame_0040.ppm (result=1)\n",
+                encoding="utf-8",
+            )
+            read_called = False
+            iterated = False
+            real_open = Path.open
+
+            class RecordingHandle:
+                def __init__(self, inner: TextIO) -> None:
+                    self._inner: TextIO = inner
+
+                def read(self, size: int = -1) -> str:
+                    nonlocal read_called
+                    read_called = True
+                    return self._inner.read(size)
+
+                def __iter__(self):
+                    nonlocal iterated
+                    iterated = True
+                    return iter(self._inner)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == log.resolve():
+                    return RecordingHandle(cast(TextIO, handle))
+                return handle
+
+            with mock.patch.object(Path, "open", wrapped_open):
+                res = fcc.classify_log(str(log))
+            self.assertFalse(read_called)
+            self.assertTrue(iterated)
+            self.assertEqual(len(res["capture_results"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -197,6 +197,18 @@ class CaptureFile(unittest.TestCase):
             self.assertIn("exceeds the", stderr.getvalue())
         self.assertEqual(requested, [exact, exact])
 
+    def test_oversize_capture_over_64mib_refused_without_patching_limit(self) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="code_capture_64mib_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        cap_file = folder / "huge.nkcap"
+        with cap_file.open("wb") as handle:
+            chunk = b"\x00" * (1024 * 1024)
+            for _ in range(64):
+                handle.write(chunk)
+            handle.write(b"\x00" * (code_capture.HEADER.size + 1))
+        with self.assertRaisesRegex(code_capture.CaptureError, "exceeds the .* code capture limit"):
+            code_capture.read_captures([cap_file])
+
 
 class CaptureImages(unittest.TestCase):
     def test_overlapping_captures_that_agree_make_one_image(self):

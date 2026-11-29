@@ -2986,6 +2986,23 @@ class FontInputBoundsTests(unittest.TestCase):
             self.assertEqual(len(opened_targets), 1, "input font must be opened once")
             self.assertEqual(requested_sizes, [limit + 1])
 
+    def test_oversize_font_over_64mib_refused_without_patching_limit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ttf2pgf_64mib_") as tmp:
+            root = Path(tmp)
+            huge_font = root / "huge.ttf"
+            out = root / "out.pgf"
+            with huge_font.open("wb") as handle:
+                chunk = b"\x00" * (1024 * 1024)
+                for _ in range(64):
+                    handle.write(chunk)
+                handle.write(b"\x00")
+            stderr: list[str] = []
+            with mock.patch("sys.stderr.write", side_effect=stderr.append):
+                rc = ttf2pgf._main([str(out), str(huge_font), "--codes", "0x48-0x48"])
+            self.assertEqual(rc, 2)
+            self.assertIn("refused: font-too-large:", "".join(stderr))
+            self.assertFalse(out.exists())
+
 
 class IsolatedInterpreterTests(unittest.TestCase):
     """The release bundles Python's embeddable distribution, whose ._pth file keeps the

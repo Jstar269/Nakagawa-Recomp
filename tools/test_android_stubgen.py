@@ -299,6 +299,26 @@ class CommandLineTests(unittest.TestCase):
             self.assertFalse((root / "over.c").exists())
             self.assertEqual(requested, [exact])
 
+    def test_oversize_symbol_file_refused_without_patching_limit(self) -> None:
+        # 4 MiB + 1 byte: valid symbol file padded with comment bytes; refused for size, not syntax.
+        prefix = SAMPLE.encode("utf-8") + b"\n# "
+        pad = (4 * 1024 * 1024 + 1) - len(prefix)
+        with tempfile.TemporaryDirectory(prefix="nk-stubgen-4mib-") as tmp:
+            root = Path(tmp)
+            map_path = root / "oversize.map.txt"
+            with map_path.open("wb") as handle:
+                handle.write(prefix)
+                handle.write(b"a" * pad)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = stubgen.main([
+                    str(map_path), "--api", "29", "--arch", "arm64", "--library", "libx.so",
+                    "--out-c", str(root / "over.c"), "--out-version-script", str(root / "over.map"),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("exceeds the", err.getvalue())
+            self.assertFalse((root / "over.c").exists())
+
 
 def _llvm_tool(name: str) -> str | None:
     """An LLVM tool from NK_ANDROID_LLVM_BIN (the NDK's or ours), else PATH."""
