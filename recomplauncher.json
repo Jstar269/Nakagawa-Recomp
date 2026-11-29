@@ -34,7 +34,11 @@
       "id": "main",
       "format": "json",
       "file": [{ "path": "{data}/config/settings.json" }],
-      "ensure": { "schema_version": "2" },
+      "ensure": {
+        "schema_version": "2",
+        "enhanced/text": "\"on\"",
+        "enhanced/notice": "\"on\""
+      },
       "always": { "check_updates_at_start": "false" }
     }
   ],

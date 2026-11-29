@@ -322,6 +322,41 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
             self.assertIn(f'strcmp(word, "{word}") == 0', source)
         self.assertIn('nk_json_obj_get(root, "title_play")', source)
 
+    def test_the_enhanced_block_it_makes_keeps_the_players_defaults(self) -> None:
+        """The settings write single parts of the "enhanced" block, and in a block a part it
+        does not name reads as off (docs/ENHANCEMENT_CONTRACT.md). So every part whose fresh
+        default is not off and that no setting writes is ensured with that default, or a
+        block the launcher makes would turn crisp text and the game badge off (#3183 review).
+        Nothing else of the block is ensured: a value the player saved is the user's."""
+        (config,) = self.manifest["config"]
+        ensured = {key.split("/", 1)[1]: json_literal(value)
+                   for key, value in config["ensure"].items() if key.startswith("enhanced/")}
+        source = PLAYER_STATE_C.read_text(encoding="utf-8")
+        table = source.split("k_enhanced_parts[PLAYER_PART_COUNT] = {", 1)[1].split("\n};", 1)[0]
+        rows = re.findall(r'\{"([a-z0-9]+)",[^{}]*?(\d+), (k_part_[a-z0-9_]+_values), '
+                          r'[A-Za-z0-9_]+, (k_part_[a-z0-9_]+_words), ([A-Za-z0-9_]+), '
+                          r'(?:true|false)\}', table, re.S)
+        self.assertEqual(len(rows), len(re.findall(r'^    \{"', table, re.M)))
+        arrays = {
+            name: re.findall(r'(?:"([^"]*)"|(-?\d+|[A-Z][A-Z0-9_]*))', body)
+            for name, body in re.findall(
+                r"static const (?:int|char \*const) (k_part_[a-z0-9_]+)\[\] = \{([^}]*)\};", source)
+        }
+        written = {key.split("/", 1)[1] for setting in self.manifest["settings"]
+                   for choice in setting["choices"] for key in choice["set"]
+                   if key.startswith("enhanced/")}
+        expected = {}
+        for part, _count, values_name, words_name, default in rows:
+            values = ["".join(item) for item in arrays[values_name]]
+            words = ["".join(item) for item in arrays[words_name]]
+            self.assertEqual(len(values), len(words), part)
+            self.assertIn(default, values, part)
+            word = words[values.index(default)]
+            if word not in ("off", "0") and part not in written:
+                expected[part] = word
+        self.assertEqual(expected, {"text": "on", "notice": "on"})
+        self.assertEqual(ensured, expected)
+
     def test_release_layout_puts_the_file_beside_bin(self) -> None:
         recipe = PREVIEW_RELEASE.read_text(encoding="utf-8")
         layout = recipe.split("function New-WindowsReleaseLayout", 1)[1].split("\n}\n", 1)[0]

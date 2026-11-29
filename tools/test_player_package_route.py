@@ -1344,11 +1344,80 @@ class TestPlayerPackageRoute(unittest.TestCase):
         completed = self.run_prepare(f"--expect-disc={DISC_ID.lower()}", f"--game={iso_path}")
         self.assertEqual(completed.returncode, 3, completed.stdout + completed.stderr)
         self.assertIn(f"STAGING_RESULT status=FAIL disc_id={DISC_ID}", completed.stdout)
-        self.assertIn("not in Nakagawa's title list yet", completed.stderr)
+        self.assertIn("not in Nakagawa's title list yet, so --prepare cannot set up its files",
+                      completed.stderr)
         self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
         self.assertNotIn("Building the game", completed.stdout)
         self.assert_prepare_progress(completed.stdout)
         self.assertFalse((self.user_root / "packages" / DISC_ID / "package.json").exists())
+
+    def showcase_disc(self, name: str) -> Path:
+        """A synthetic TEST00007 disc (a catalogued showcase demo, so --prepare stages it and
+        goes on to the build) carrying the fixture's guest as its program."""
+        demo = next(item for item in SHOWCASE_DEMOS if item["disc_id"] == "TEST00007")
+        iso_path = self.root / name
+        write_iso(iso_path, "TEST00007", "Nakagawa 3D Showcase", make_icon_png(demo["palette"]),
+                  align_executable((self.fixture_dir / "guest.prx").read_bytes()),
+                  b"Source-owned synthetic notice\n")
+        return iso_path
+
+    def run_prepare_build(self, iso_path: Path, path: str | None = None
+                          ) -> subprocess.CompletedProcess:
+        """--prepare on iso_path with this checkout's tools/ (NK_INSTALL_ROOT: the scratch
+        build root has none beside the player), and PATH replaced when path is given."""
+        environment = self._isolated_profile_env()
+        environment["NK_INSTALL_ROOT"] = str(ROOT)
+        if path is not None:
+            environment["PATH"] = path
+        return subprocess.run(
+            [str(self.player), "--prepare", f"--user-data-root={self.user_root}",
+             "--expect-disc=TEST00007", f"--game={iso_path}"],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=600,
+        )
+
+    def test_prepare_without_build_tools_stops_with_code_3(self):
+        """The build half of --prepare never asks anything (#3183 review): with no GCC or make
+        it may use (none bundled, none downloaded, none on PATH), the build would need the
+        tool download's consent card, so --prepare stops with code 3 and says how to get the
+        tools, after staging the game and before any package is written."""
+        self.skip_if_toolchain_unavailable()
+        if os.name != "nt":
+            self.skipTest("WINDOWS_ONLY: the build tools download (and its consent card) is "
+                          "Windows-only; elsewhere a missing tool stops the build from starting")
+        tool_names = ("gcc.exe", "mingw32-make.exe", "make.exe")
+        kept = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+                if entry and not any((Path(entry) / name).is_file() for name in tool_names)]
+        completed = self.run_prepare_build(self.showcase_disc("showcase-no-tools.iso"),
+                                           os.pathsep.join(kept))
+        output = completed.stdout + completed.stderr
+        self.assertEqual(completed.returncode, 3, output)
+        self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
+        self.assertIn("PREPARE_RESULT status=FAIL disc_id=TEST00007 stage=tools", completed.stdout)
+        self.assertIn("Building needs Python, GCC and make", completed.stderr)
+        self.assertIn("accept the build tools download", completed.stderr)
+        self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
+        self.assert_prepare_progress(completed.stdout)
+        self.assertFalse((self.user_root / "packages" / "TEST00007" / "package.json").exists())
+
+    def test_prepare_build_failure_stops_with_code_4(self):
+        """A build --prepare starts and that fails stops with code 4, naming the stage it
+        stopped at and its log, with no package and no PASS line (#3183 review)."""
+        self.skip_if_toolchain_unavailable()
+        completed = self.run_prepare_build(self.showcase_disc("showcase-build.iso"))
+        output = completed.stdout + completed.stderr
+        self.assertEqual(completed.returncode, 4, output)
+        self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
+        self.assertIn("Building the game for this PC.", completed.stdout)
+        failed = re.search(r"^\[PLAYER\] PREPARE_RESULT status=FAIL disc_id=TEST00007 "
+                           r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
+        self.assertIsNotNone(failed, output)
+        assert failed is not None
+        self.assertNotIn(failed.group(1), ("tools", "start"), output)
+        self.assertIn("[PLAYER] The build stopped", completed.stderr)
+        self.assertIn("Its log: ", completed.stderr)
+        self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
+        self.assert_prepare_progress(completed.stdout)
+        self.assertFalse((self.user_root / "packages" / "TEST00007" / "package.json").exists())
 
     def homebrew_folder(self, eboot: Path, folder: str, files: dict[str, bytes]) -> Path:
         """Put the built package in its own folder, as on a PSP's Memory Stick, beside files."""
