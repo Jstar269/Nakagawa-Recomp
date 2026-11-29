@@ -72,6 +72,8 @@ FUTURE_API = 10000
 
 #: Marks a pattern from a nested `extern "C++" { ... };` block (only platform blocks have them).
 EXTERN_CXX_TAG = "<extern-c++>"
+#: Maximum symbol-map input size (4 MiB): AOSP libc.map.txt is ~60 KiB; matches MAX_BUILD_REPORT_JSON_BYTES in tools/nk_core/package_cache.py.
+MAX_SYMBOL_FILE_BYTES = 4 * 1024 * 1024
 
 PLATFORM_TAGS = frozenset({"platform-only", "apex", "systemapi", "llndk", "future"})
 PLATFORM_BLOCK_SUFFIXES = ("_PRIVATE", "_PLATFORM")
@@ -309,6 +311,19 @@ def render_version_script(versions: list[StubVersion]) -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
+def _read_symbol_file(path: Path) -> str:
+    """Open *path* once and read at most ``MAX_SYMBOL_FILE_BYTES``, refusing larger files."""
+    limit = MAX_SYMBOL_FILE_BYTES
+    with path.open("rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise SymbolFileError(f"{path}: exceeds the {limit}-byte symbol file limit")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SymbolFileError(f"{path}: not valid UTF-8: {error}") from error
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("symbol_file", type=Path, help="an AOSP *.map.txt")
@@ -322,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         api = parse_api(args.api, "--api")
-        text = args.symbol_file.read_text(encoding="utf-8")
+        text = _read_symbol_file(args.symbol_file)
         versions = select(parse_symbol_file(text, str(args.symbol_file)), api, args.arch,
                           unversioned=args.unversioned)
     except (OSError, SymbolFileError) as error:

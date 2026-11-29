@@ -8,6 +8,8 @@ The pinned AOSP files are checked by the sysroot build itself.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import shutil
 import subprocess
@@ -15,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -238,6 +241,62 @@ class CommandLineTests(unittest.TestCase):
             )
             self.assertEqual(code, 1)
             self.assertFalse((root / "x.c").exists())
+
+    def test_main_enforces_size_limit_and_bounded_read_size(self) -> None:
+        raw = SAMPLE.encode("utf-8")
+        exact = len(raw)
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        with tempfile.TemporaryDirectory(prefix="nk-stubgen-bound-") as tmp:
+            root = Path(tmp)
+            map_path = root / "libx.map.txt"
+            map_path.write_bytes(raw)
+
+            def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                handle = real_open(path_self, mode, *args, **kwargs)
+                if path_self.resolve() == map_path.resolve() and "b" in mode:
+                    return RecordingHandle(handle)
+                return handle
+
+            with mock.patch.object(stubgen, "MAX_SYMBOL_FILE_BYTES", exact), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = stubgen.main([
+                    str(map_path), "--api", "29", "--arch", "arm64", "--library", "libx.so",
+                    "--out-c", str(root / "ok.c"), "--out-version-script", str(root / "ok.map"),
+                ])
+            self.assertEqual(code, 0)
+            self.assertTrue((root / "ok.c").is_file())
+            self.assertEqual(requested, [exact + 1])
+
+            requested.clear()
+            err = io.StringIO()
+            with mock.patch.object(stubgen, "MAX_SYMBOL_FILE_BYTES", exact - 1), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stderr(err):
+                code = stubgen.main([
+                    str(map_path), "--api", "29", "--arch", "arm64", "--library", "libx.so",
+                    "--out-c", str(root / "over.c"), "--out-version-script", str(root / "over.map"),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("exceeds the", err.getvalue())
+            self.assertFalse((root / "over.c").exists())
+            self.assertEqual(requested, [exact])
 
 
 def _llvm_tool(name: str) -> str | None:

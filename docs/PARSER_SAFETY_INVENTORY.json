@@ -2751,6 +2751,59 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "Android sysroot stub generator AOSP symbol-map (*.map.txt) reader",
+      "id": "python-android-stubgen-reader",
+      "entry": "tools/android_stubgen.py:_read_symbol_file; tools/android_stubgen.py:parse_symbol_file; tools/android_stubgen.py:main",
+      "source_paths": [
+        "tools/android_stubgen.py"
+      ],
+      "test_paths": [
+        "tools/test_android_stubgen.py"
+      ],
+      "max_input": "tools/android_stubgen.py:MAX_SYMBOL_FILE_BYTES = 4 MiB (matching tools/nk_core/package_cache.py:MAX_BUILD_REPORT_JSON_BYTES; AOSP libc.map.txt is ~60 KiB), enforced by opening the symbol file once and reading at most MAX_SYMBOL_FILE_BYTES + 1 bytes.",
+      "tables_nesting": "Two-level grammar at most (version block with optional single-level extern \"C++\" block); duplicate version blocks and duplicate exported symbols are refused.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/android_stubgen.py:_read_symbol_file",
+          "tools/android_stubgen.py:parse_symbol_file"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_SYMBOL_FILE_BYTES + 1 bytes; linear line scan and selection over version blocks.",
+      "failure_atomicity": "Malformed, non-UTF-8, or oversized symbol files raise SymbolFileError (CLI exit 1) before writing either the stub C file or the version script.",
+      "harness": "tools/test_android_stubgen.py:FormatErrorTests; tools/test_android_stubgen.py:CommandLineTests",
+      "gap": "CLI file input is byte-bounded with deterministic syntax, boundary, and read-size tests; there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Unclosed blocks, symbols outside global scope, named local symbols, duplicate symbols/blocks, unknown API levels/arches, exact-limit acceptance, limit + 1 SymbolFileError refusal (CLI exit 1), and read-size verification."
+      ],
+      "resource_gaps": [
+        "No seeded mutation or sanitizer campaign for this Python symbol-map parser."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_android_stubgen.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {
