@@ -333,6 +333,99 @@ class PspIssueMatrixTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotIn("ModuleNotFoundError", run.stderr)
 
+    def test_issue_input_file_and_stdin_enforce_limit_and_read_size(self) -> None:
+        raw = json.dumps([self.issue(501)]).encode("utf-8")
+        exact = len(raw)
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        input_path = directory / "issues.json"
+        input_path.write_bytes(raw)
+
+        requested: list[int] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == input_path.resolve() and "b" in mode:
+                return RecordingHandle(handle)
+            return handle
+
+        # File path: exact limit accepted and requests limit + 1 bytes; 1 byte over refused.
+        with patch.object(psp_issue_matrix, "MAX_JSON_INPUT_BYTES", exact), \
+                patch.object(Path, "open", wrapped_open):
+            loaded = psp_issue_matrix._load_issue_input(input_path)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(requested, [exact + 1])
+
+        requested.clear()
+        with patch.object(psp_issue_matrix, "MAX_JSON_INPUT_BYTES", exact - 1), \
+                patch.object(Path, "open", wrapped_open):
+            with self.assertRaisesRegex(SystemExit, "exceeds the .* JSON input limit"):
+                psp_issue_matrix._load_issue_input(input_path)
+        self.assertEqual(requested, [exact])
+
+        # Stdin (binary buffer): exact limit accepted and requests limit + 1; 1 byte over refused.
+        stdin_requested: list[int] = []
+
+        class RecordingBytesBuffer:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = io.BytesIO(payload)
+
+            def read(self, size: int = -1) -> bytes:
+                stdin_requested.append(size)
+                return self._buf.read(size)
+
+        class FakeStdin:
+            def __init__(self, payload: bytes) -> None:
+                self.buffer = RecordingBytesBuffer(payload)
+
+        with patch.object(psp_issue_matrix, "MAX_JSON_INPUT_BYTES", exact), \
+                patch.object(psp_issue_matrix.sys, "stdin", FakeStdin(raw)):
+            loaded = psp_issue_matrix._load_issue_input(Path("-"))
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(stdin_requested, [exact + 1])
+
+        stdin_requested.clear()
+        with patch.object(psp_issue_matrix, "MAX_JSON_INPUT_BYTES", exact - 1), \
+                patch.object(psp_issue_matrix.sys, "stdin", FakeStdin(raw)):
+            with self.assertRaisesRegex(SystemExit, "exceeds the .* JSON input limit"):
+                psp_issue_matrix._load_issue_input(Path("-"))
+        self.assertEqual(stdin_requested, [exact])
+
+        # Stdin (text-only StringIO fallback): exact limit accepted; 1 byte over refused.
+        text_requested: list[int] = []
+
+        class RecordingStringIO(io.StringIO):
+            def read(self, size: int | None = -1) -> str:
+                text_requested.append(-1 if size is None else size)
+                return super().read(size)
+
+        with patch.object(psp_issue_matrix, "MAX_JSON_INPUT_BYTES", exact), \
+                patch.object(psp_issue_matrix.sys, "stdin", RecordingStringIO(raw.decode("utf-8"))):
+            loaded = psp_issue_matrix._load_issue_input(Path("-"))
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(text_requested, [exact + 1])
+
+        text_requested.clear()
+        with patch.object(psp_issue_matrix, "MAX_JSON_INPUT_BYTES", exact - 1), \
+                patch.object(psp_issue_matrix.sys, "stdin", RecordingStringIO(raw.decode("utf-8"))):
+            with self.assertRaisesRegex(SystemExit, "exceeds the .* JSON input limit"):
+                psp_issue_matrix._load_issue_input(Path("-"))
+        self.assertEqual(text_requested, [exact])
+
 
 if __name__ == "__main__":
     unittest.main()

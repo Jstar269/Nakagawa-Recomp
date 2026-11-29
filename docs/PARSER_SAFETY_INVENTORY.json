@@ -2859,6 +2859,61 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "Open-issue matrix generator JSON inputs (issue snapshot from file/stdin, routing manifest, oracle manifest)",
+      "id": "python-psp-issue-matrix-json",
+      "entry": "tools/psp_issue_matrix.py:_read_bounded_json_file; tools/psp_issue_matrix.py:_read_bounded_json_stdin; tools/psp_issue_matrix.py:_load_issue_input; tools/psp_issue_matrix.py:_read_json",
+      "source_paths": [
+        "tools/psp_issue_matrix.py"
+      ],
+      "test_paths": [
+        "tools/test_psp_issue_matrix.py"
+      ],
+      "max_input": "tools/psp_issue_matrix.py:MAX_JSON_INPUT_BYTES = 32 MiB (matching tools/provenance_attest_verify.py:MAX_JSON_BYTES; holds up to GH_ISSUE_LIST_LIMIT = 500 GitHub issue bodies), enforced by opening each file once and reading at most MAX_JSON_INPUT_BYTES + 1 bytes (and reading at most MAX_JSON_INPUT_BYTES + 1 bytes/chars from stdin).",
+      "tables_nesting": "Issue snapshots are flat arrays of issue objects; routing and oracle manifests validate allowed keys, positive integer issue numbers, and Tarjan SCC dependency cycles.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/psp_issue_matrix.py:_read_bounded_json_file",
+          "tools/psp_issue_matrix.py:_read_bounded_json_stdin",
+          "tools/psp_issue_matrix.py:_issue_number"
+        ]
+      },
+      "allocation_time": "Single bounded read up to MAX_JSON_INPUT_BYTES + 1 bytes per JSON input; linear validation and dependency-cycle check.",
+      "failure_atomicity": "Oversized, non-UTF-8, or malformed JSON raises SystemExit (for issue input) or RoutingManifestError (for routing/oracle manifests) before writing the output matrix JSON.",
+      "harness": "tools/test_psp_issue_matrix.py:PspIssueMatrixTests",
+      "gap": "File and stdin JSON reads are byte-bounded with exact-limit, limit + 1, and read-size tests; json.loads has no separate nesting or duplicate-key pre-scan, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Malformed routing entries, unsupported fields, duplicate issues, dependency cycles, hardware_test_id mismatches, exact-limit acceptance, limit + 1 refusal for both file and stdin inputs, and read-size verification."
+      ],
+      "resource_gaps": [
+        "No explicit JSON nesting depth or duplicate-key pre-scan before json.loads in tools/psp_issue_matrix.py:_read_bounded_json_file or tools/psp_issue_matrix.py:_read_bounded_json_stdin.",
+        "No seeded mutation or sanitizer campaign for this Python JSON route."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_psp_issue_matrix.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {
