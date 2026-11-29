@@ -2371,6 +2371,61 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "TrueType font input reader for the deterministic PGF converter",
+      "id": "python-ttf2pgf-font-reader",
+      "entry": "tools/ttf2pgf.py:_read_font_bytes; tools/ttf2pgf.py:_Ttf.__init__; tools/ttf2pgf.py:_main",
+      "source_paths": [
+        "tools/ttf2pgf.py"
+      ],
+      "test_paths": [
+        "tools/test_ttf2pgf.py"
+      ],
+      "max_input": "tools/ttf2pgf.py:MAX_TTF_FILE_BYTES = 64 MiB (matching src/ui/nk_ui_ttf.c:NK_UI_TTF_MAX_FONT_FILE), enforced by opening each input or fallback font once and reading at most MAX_TTF_FILE_BYTES + 1 bytes before refusing with TtfConvertError('font-too-large').",
+      "tables_nesting": "sfnt directory is capped at MAX_TABLE_COUNT = 512 tables; composite glyph expansion is capped at MAX_COMPOSITE_DEPTH = 8 and MAX_COMPOSITE_COMPONENTS = 64; quadratic curve flattening is capped at MAX_CURVE_DEPTH = 24.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/ttf2pgf.py:_read_font_bytes",
+          "tools/ttf2pgf.py:_parse_directory",
+          "tools/ttf2pgf.py:_Ttf.__init__"
+        ]
+      },
+      "allocation_time": "Each font file is opened once and read up to MAX_TTF_FILE_BYTES + 1 bytes; sfnt tables and outlines are bounds-checked before rasterization.",
+      "failure_atomicity": "Oversized or malformed fonts raise TtfConvertError (CLI exit 2) before any output PGF or manifest file is written.",
+      "harness": "tools/test_ttf2pgf.py:FontInputBoundsTests",
+      "gap": "Input font reads are byte-bounded with deterministic boundary and refusal tests; auxiliary pin, licence, codepoint-list and metric-table files remain small CLI inputs, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Malformed sfnt headers, truncated tables, unsupported outline/cmap formats, composite depth/component overflows, and font-too-large refusals at exact limit and limit + 1 with single-open read-size verification."
+      ],
+      "resource_gaps": [
+        "Auxiliary pin, licence, codepoint-list and metric-table JSON/text files in tools/ttf2pgf.py do not yet share a dedicated byte cap.",
+        "No seeded mutation or sanitizer campaign for this Python converter route."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_ttf2pgf.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {

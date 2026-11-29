@@ -2894,6 +2894,99 @@ class VendorFontNameScanTests(unittest.TestCase):
 
 
 
+class FontInputBoundsTests(unittest.TestCase):
+    """Bounded reads for user-supplied TrueType input and fallback fonts (issue #3273)."""
+
+    def test_constant_matches_native_ttf_limit(self) -> None:
+        ttf_c = (ROOT / "src" / "ui" / "nk_ui_ttf.c").read_text(encoding="utf-8")
+        self.assertIn("#define NK_UI_TTF_MAX_FONT_FILE (64u * 1024u * 1024u)", ttf_c)
+        self.assertEqual(ttf2pgf.MAX_TTF_FILE_BYTES, 64 * 1024 * 1024)
+
+    def test_exact_limit_accepted_and_one_byte_over_refused(self) -> None:
+        import contextlib
+        import io
+        raw = FONT.read_bytes()
+        exact = len(raw)
+        with tempfile.TemporaryDirectory(prefix="ttf2pgf_bound_") as tmp:
+            out_ok = Path(tmp) / "ok.pgf"
+            out_over = Path(tmp) / "over.pgf"
+            out_fb = Path(tmp) / "fb.pgf"
+
+            with mock.patch.object(ttf2pgf, "MAX_TTF_FILE_BYTES", exact):
+                self.assertEqual(ttf2pgf._read_font_bytes(FONT), raw)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        ttf2pgf._main([str(out_ok), str(FONT), "--codes", "0x48-0x48"]),
+                        0,
+                    )
+                self.assertTrue(out_ok.is_file())
+
+            with mock.patch.object(ttf2pgf, "MAX_TTF_FILE_BYTES", exact - 1):
+                with self.assertRaises(TtfConvertError) as caught:
+                    ttf2pgf._read_font_bytes(FONT)
+                self.assertEqual(caught.exception.reason, "font-too-large")
+
+                stderr = []
+                with mock.patch("sys.stderr.write", side_effect=stderr.append):
+                    rc = ttf2pgf._main([str(out_over), str(FONT), "--codes", "0x48-0x48"])
+                self.assertEqual(rc, 2)
+                self.assertIn("refused: font-too-large:", "".join(stderr))
+                self.assertFalse(out_over.exists())
+
+                # Fallback font uses the same bounded reader.
+                stderr.clear()
+                small_input = Path(tmp) / "small.ttf"
+                small_input.write_bytes(raw[: exact - 1])
+                with mock.patch("sys.stderr.write", side_effect=stderr.append):
+                    rc = ttf2pgf._main([
+                        str(out_fb), str(small_input), "--fallback", str(FONT),
+                        "--codes", "0x48-0x48",
+                    ])
+                self.assertEqual(rc, 2)
+                self.assertIn("refused: font-too-large:", "".join(stderr))
+                self.assertFalse(out_fb.exists())
+
+    def test_read_never_requests_more_than_limit_plus_one_and_opens_once(self) -> None:
+        raw = FONT.read_bytes()
+        limit = len(raw)
+        requested_sizes: list[int] = []
+        opened_targets: list[Path] = []
+        real_open = Path.open
+
+        class RecordingHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> bytes:
+                requested_sizes.append(size)
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if path_self.resolve() == FONT.resolve() and "b" in mode:
+                opened_targets.append(path_self)
+                return RecordingHandle(handle)
+            return handle
+
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory(prefix="ttf2pgf_readcap_") as tmp:
+            out = Path(tmp) / "out.pgf"
+            with mock.patch.object(ttf2pgf, "MAX_TTF_FILE_BYTES", limit), \
+                    mock.patch.object(Path, "open", wrapped_open), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = ttf2pgf._main([str(out), str(FONT), "--latin-cyrillic-text"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(opened_targets), 1, "input font must be opened once")
+            self.assertEqual(requested_sizes, [limit + 1])
+
+
 class IsolatedInterpreterTests(unittest.TestCase):
     """The release bundles Python's embeddable distribution, whose ._pth file keeps the
     script's folder off sys.path. `-I` gives a normal interpreter the same import path, so
