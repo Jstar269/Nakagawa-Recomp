@@ -26,6 +26,7 @@
 #include "nk_psp_inflate.h"
 #include "nk_psp_sha1.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -914,6 +915,33 @@ static bool disc_id_valid(const char *id) {
     return true;
 }
 
+bool nk_disc_ids_match(const char *found, const char *expect) {
+    if (!found || !expect) return false;
+    for (;;) {
+        while (*found == '-' || *found == '_' || *found == ' ') found++;
+        while (*expect == '-' || *expect == '_' || *expect == ' ') expect++;
+        if (!*found || !*expect) return !*found && !*expect;
+        if (toupper((unsigned char)*found) != toupper((unsigned char)*expect)) return false;
+        found++;
+        expect++;
+    }
+}
+
+/* nk_disc_import_expecting's check: true, with NK_DISC_WRONG_DISC named, when the import
+   was asked for expect and the image is found (title, when known, says which game). */
+static bool disc_is_wrong(const char *expect, const char *found, const char *title,
+                          NkDiscExpandStatus *status) {
+    if (!expect || !expect[0] || nk_disc_ids_match(found, expect)) return false;
+    if (title && title[0]) {
+        disc_fail(status, NK_DISC_WRONG_DISC, "This disc image is %.15s (%.120s), not %.31s.",
+                  found, title, expect);
+    } else {
+        disc_fail(status, NK_DISC_WRONG_DISC, "This disc image is %.15s, not %.31s.", found,
+                  expect);
+    }
+    return true;
+}
+
 /* One short line, written beside its final name and renamed into place. */
 static bool write_line_file(const char *path, const char *line) {
     char tmp[NK_MAX_PATH + 8];
@@ -1414,12 +1442,15 @@ static bool expansion_follows_entry_key(const char *data_root, const NkDiscImpor
     return true;
 }
 
-/* Reuse, upgrade or expand while the caller holds paths->lock. */
+/* Reuse, upgrade or expand while the caller holds paths->lock. With expect set, an image
+   of another disc is refused before anything names it: a recorded or upgraded
+   one keeps its records untouched, and a new expansion's staging image is removed before
+   it gets a per-title folder. */
 static bool disc_import_locked(const char *source, const char *data_root,
                                const NkGameEntry *entries, int entry_count,
-                               const NkDiscImportPaths *paths, const NkDiscSourceStamp *stamp,
-                               NkDiscPhase *phase, NkDiscImport *out,
-                               NkDiscExpandStatus *status) {
+                               const char *expect, const NkDiscImportPaths *paths,
+                               const NkDiscSourceStamp *stamp, NkDiscPhase *phase,
+                               NkDiscImport *out, NkDiscExpandStatus *status) {
     NkDiscExpandCallbacks hooks;
     NkIsoMetadata meta;
     char legacy_iso[NK_MAX_PATH];
@@ -1435,6 +1466,10 @@ static bool disc_import_locked(const char *source, const char *data_root,
        import that held it a moment ago may have placed it. */
     if (read_identity_ref(paths->ref, data_root, found_id, out->iso_path, sizeof(out->iso_path)) &&
         identity_recorded(out->iso_path, out)) {
+        if (disc_is_wrong(expect, found_id, NULL, status)) {
+            out->iso_path[0] = '\0';
+            return false;
+        }
         snprintf(out->disc_id, sizeof(out->disc_id), "%s", found_id);
         out->reused = true;
         return expansion_follows_entry_key(data_root, paths, entries, entry_count, out, status);
@@ -1452,6 +1487,7 @@ static bool disc_import_locked(const char *source, const char *data_root,
         }
         if (!differs) {
             if (!source_confirmed(source, stamp, phase, &hooks, out, status)) return false;
+            if (disc_is_wrong(expect, legacy_id, NULL, status)) return false;
             snprintf(out->iso_path, sizeof(out->iso_path), "%s", legacy_iso);
             snprintf(out->disc_id, sizeof(out->disc_id), "%s", legacy_id);
             if (!write_identity_records(paths->ref, out)) {
@@ -1494,6 +1530,10 @@ static bool disc_import_locked(const char *source, const char *data_root,
                          "This PSP disc image does not name a valid disc ID, so Nakagawa can't "
                          "keep it apart from other games.");
     }
+    if (disc_is_wrong(expect, meta.disc_id, meta.title_name, status)) {
+        (void)nk_remove_utf8(paths->staging);
+        return false;
+    }
     /* The folder of the key the disc is added under: a prototype disc whose
        library entry holds its v1 key goes where that entry's folders are. */
     {
@@ -1511,10 +1551,14 @@ static bool disc_import_locked(const char *source, const char *data_root,
 /* nk_disc_import with the source held open (writes denied where the platform
    can): stamp, header, identity, then the locked lookup and import. */
 static bool disc_import_held(const char *source, const char *data_root,
-                             const NkGameEntry *entries, int entry_count,
+                             const NkGameEntry *entries, int entry_count, const char *expect,
                              const NkDiscExpandCallbacks *callbacks, NkDiscImport *out,
                              NkDiscExpandStatus *status) {
     NkDiscImportPaths paths;
+    char discs_dir[NK_MAX_PATH];
+    bool discs_missing;
+    bool expanded_missing;
+    bool lock_missing;
     NkDiscExpandCallbacks hooks;
     NkDiscPhase phase;
     NkDiscSourceStamp stamp;
@@ -1546,9 +1590,14 @@ static bool disc_import_held(const char *source, const char *data_root,
         !nk_disc_source_unchanged(source, &stamp, status)) {
         return false;
     }
-    if (!import_paths(data_root, out->identity, &paths)) {
+    if (!import_paths(data_root, out->identity, &paths) ||
+        !path_join(discs_dir, sizeof(discs_dir), data_root, "discs")) {
         return disc_fail(status, NK_DISC_WRITE_FAILED, "The path to Nakagawa's data folder is too long.");
     }
+    /* What this import makes before it knows the disc, so a failure removes it again. */
+    discs_missing = nk_platform_path_missing(discs_dir);
+    expanded_missing = nk_platform_path_missing(paths.expanded_dir);
+    lock_missing = nk_platform_path_missing(paths.lock);
     if (!nk_platform_mkdir_p_private(paths.expanded_dir)) {
         return disc_fail(status, NK_DISC_WRITE_FAILED,
                          "Nakagawa's disc folder could not be made in its data folder.");
@@ -1562,9 +1611,21 @@ static bool disc_import_held(const char *source, const char *data_root,
                          "This disc image is already being added by another Nakagawa window or "
                          "tool. Wait for that to finish, then add it again.");
     }
-    ok = disc_import_locked(source, data_root, entries, entry_count, &paths, &stamp, &phase,
-                            out, status);
+    ok = disc_import_locked(source, data_root, entries, entry_count, expect, &paths, &stamp,
+                            &phase, out, status);
+    /* An import that keeps nothing (a wrong disc, an image that is no PSP game or names no
+       disc ID, or any other failure; its staging image is gone already) leaves nothing it
+       made either: the lock file it made is deleted while it is still held, so no other
+       import can lock that file in between and then lose it to the delete (a later open
+       makes a new file, or fails while the delete is pending on Windows, and
+       nk_platform_file_lock_acquire never keeps a lock on a deleted file). The folders it
+       made go after the release, each only when empty. */
+    if (!ok && lock_missing) (void)nk_remove_utf8(paths.lock);
     nk_platform_file_lock_release(&lock);
+    if (!ok) {
+        if (expanded_missing) (void)nk_platform_remove_empty_dir(paths.expanded_dir);
+        if (discs_missing) (void)nk_platform_remove_empty_dir(discs_dir);
+    }
     if (ok && callbacks && callbacks->on_progress) {
         callbacks->on_progress(phase.total, phase.total, callbacks->user);
     }
@@ -1581,6 +1642,15 @@ bool nk_disc_import_for_library(const char *source, const char *data_root,
                                 const NkGameEntry *entries, int entry_count,
                                 const NkDiscExpandCallbacks *callbacks, NkDiscImport *out,
                                 NkDiscExpandStatus *status) {
+    return nk_disc_import_expecting(source, data_root, entries, entry_count, NULL, callbacks,
+                                    out, status);
+}
+
+bool nk_disc_import_expecting(const char *source, const char *data_root,
+                              const NkGameEntry *entries, int entry_count,
+                              const char *expect_disc_id,
+                              const NkDiscExpandCallbacks *callbacks, NkDiscImport *out,
+                              NkDiscExpandStatus *status) {
     FILE *held;
     bool shared = false;
     bool ok;
@@ -1612,7 +1682,8 @@ bool nk_disc_import_for_library(const char *source, const char *data_root,
         fprintf(stderr, "[DISC_IMPORT] The disc image is open in another program, so it is read "
                         "twice to check that it does not change while it is added.\n");
     }
-    ok = disc_import_held(source, data_root, entries, entry_count, callbacks, out, status);
+    ok = disc_import_held(source, data_root, entries, entry_count, expect_disc_id, callbacks,
+                          out, status);
     fclose(held);
     return ok;
 }

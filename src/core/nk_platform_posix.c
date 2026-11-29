@@ -600,12 +600,30 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
-    int fd = open(path, flags, 0600);
-    if (fd < 0) return false;
+    /* A holder may unlink the file before it releases it: a lock taken on a file that is no
+       longer the one the name opens is dropped and the name opened again, so two holders
+       never lock two different files of one name. */
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
+    int fd = -1;
     for (;;) {
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) break;
+        if (fd < 0) {
+            fd = open(path, flags, 0600);
+            if (fd < 0) return false;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            struct stat held;
+            struct stat named;
+            if (fstat(fd, &held) == 0 &&
+                (held.st_nlink == 0 || stat(path, &named) != 0 ||
+                 named.st_dev != held.st_dev || named.st_ino != held.st_ino)) {
+                flock(fd, LOCK_UN);
+                close(fd);
+                fd = -1;
+                continue;
+            }
+            break;
+        }
         int error = errno;
         if (error == EINTR) continue;
         struct timespec now;

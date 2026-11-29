@@ -204,6 +204,13 @@
         "player"
       ]
     },
+    "DISC_IMAGE_WRONG_DISC": {
+      "stage": "inspect",
+      "in": [
+        "disc",
+        "player"
+      ]
+    },
     "DISC_NOT_PSP": {
       "stage": "inspect",
       "in": [
