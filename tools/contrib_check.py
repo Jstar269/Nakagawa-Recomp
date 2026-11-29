@@ -26,8 +26,10 @@ A source whose SDK header is not installed is ``SKIP``; one that includes a
 header only a build step writes, when that step has not run, is ``NOT_RUN``.
 
 The Python gate names failing unittest cases alongside its short output excerpt.
-Each unittest process gets a time limit scaled to its measured work; with
-``CONTRIB_TEST_JOBS`` above 1 the modules run in that many parallel processes
+Each test module runs in a process of its own, under a time limit scaled to its
+measured work that counts from that module's start; a module past its limit is
+stopped with every process it started and named, with the last test it started.
+With ``CONTRIB_TEST_JOBS`` above 1 the modules run in that many parallel lanes
 planned from the measured weights (``plan_unit_batches``).
 The publication audit's provenance self-consistency leg compares the working
 tree against the checked-in ledger, which only a maintainer holding the private
@@ -50,6 +52,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -931,28 +934,46 @@ def _unittest_failure_notes(stderr: str) -> list[str]:
     return [f"{'/'.join(sorted(statuses))}: {name}" for name, statuses in failures.items()]
 
 
-#: The time limit of one unittest process never falls below this.
+#: The time limit of one test module's process never falls below this.  It counts from that module's
+#: own start, never from the start of the step, so the modules before it do not spend it.
 UNIT_MIN_TIMEOUT = 1800
 #: Local seconds allowed per measured hosted second (``tools/ci_test_weights.json``).  Those weights
 #: were taken under coverage on hosted runners.  A Windows workstation ran 31 selected modules in one
 #: process in 2.7 times their weight; in four parallel processes, on a machine other sessions were
 #: also loading, one process took 5.0 times its own, so the limit allows six.
 UNIT_TIMEOUT_PER_MEASURED_SECOND = 6
-#: Measured seconds of work that justify one more parallel unittest process.
+#: Measured seconds of work that justify one more parallel lane of test processes.
 UNIT_SECONDS_PER_PROCESS = 300
-#: Environment variable that sets the parallel unittest processes.  The default is one: the modules
+#: Environment variable that sets the parallel lanes.  The default is one: the modules
 #: share one checkout and the workstation's RAM lock grants one slot, and two parallel runs of the
 #: #2981 selection each failed a different test that passes alone.
 UNIT_JOBS_ENV = "CONTRIB_TEST_JOBS"
+#: Seconds a stopped test process tree gets to close its output pipes before the gate stops reading.
+UNIT_DRAIN_SECONDS = 30
 
 
 @dataclass(frozen=True)
 class UnitBatch:
-    """One unittest process: its modules, their measured seconds and its time limit."""
+    """One lane of the Python step: its modules, run one process each, one after another.
+
+    ``limits`` holds each module's own time limit, in the order of ``modules``; each counts from that
+    module's start.  ``planned_seconds`` is the lane's measured work.
+    """
 
     modules: tuple[str, ...]
     planned_seconds: float
-    timeout: int
+    limits: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class ModuleRun:
+    """The outcome of one test module's process."""
+
+    module: str
+    planned_seconds: float
+    limit: int
+    gate: Gate
+    elapsed: float
 
 
 def _unit_timeout(planned_seconds: float) -> int:
@@ -972,30 +993,32 @@ def _unit_jobs() -> int:
     return 1
 
 
+def _module_weight(module: str, data: ci_test_shards.WeightData) -> float:
+    return data.weights.get(module.rsplit(".", 1)[-1], data.default_seconds)
+
+
 def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs: int) -> tuple[
     tuple[UnitBatch, ...], tuple[UnitBatch, ...],
 ]:
-    """Split *modules* into parallel unittest processes and the processes that must run alone.
+    """Split *modules* into parallel lanes and the lane that must run alone.
 
-    The parallel processes are packed by the hosted shard planner over the measured weights, one
+    The parallel lanes are packed by the hosted shard planner over the measured weights, one
     per ``UNIT_SECONDS_PER_PROCESS`` of work and at most *jobs*.  A module in a ``separate`` group
     mutates tracked repository state, which hosted runners keep apart on separate checkouts; here
-    the checkout is shared, so those modules run in one process of their own after the others.
-    Each process's time limit scales with its measured work.
+    the checkout is shared, so those modules run in a lane of their own after the others.
+    Every module runs in a process of its own, with a time limit scaled to its own measured work.
     """
-    def weight(module: str) -> float:
-        return data.weights.get(module.rsplit(".", 1)[-1], data.default_seconds)
-
     def batch(group: list[str]) -> UnitBatch:
-        planned = round(sum(weight(module) for module in group), 3)
-        return UnitBatch(tuple(group), planned, _unit_timeout(planned))
+        planned = round(sum(_module_weight(module, data) for module in group), 3)
+        limits = tuple(_unit_timeout(_module_weight(module, data)) for module in group)
+        return UnitBatch(tuple(group), planned, limits)
 
     exclusive_names = frozenset().union(*data.separate) if data.separate else frozenset()
     exclusive = [module for module in modules if module.rsplit(".", 1)[-1] in exclusive_names]
     shared = [module for module in modules if module not in exclusive]
     parallel: list[UnitBatch] = []
     if shared:
-        total = sum(weight(module) for module in shared)
+        total = sum(_module_weight(module, data) for module in shared)
         count = max(1, min(jobs, len(shared), math.ceil(total / UNIT_SECONDS_PER_PROCESS)))
         if count == 1:
             parallel.append(batch(shared))
@@ -1008,18 +1031,104 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
     return tuple(parallel), alone
 
 
-def _unit_batch_gate(unit: UnitBatch) -> tuple[Gate, float]:
-    started = time.monotonic()
-    gate = _run(
-        "python-unittest", [GATE_PYTHON, "-m", "unittest", *unit.modules], timeout=unit.timeout,
-        failure_notes=_unittest_failure_notes,
+def _stop_process_tree(process: subprocess.Popen) -> None:
+    """Stop a test process and every process it started, so none keeps the output pipes open.
+
+    A test module starts the player, Make, the compiler and PowerShell.  Killing only the
+    ``unittest`` process leaves those running with its pipes, and on Windows reading the pipes
+    to their end then waits for them, without a limit.  Windows ends the tree with taskkill
+    while the test process is still alive to name it; on POSIX the test process leads its own
+    session (``_bounded_process``), so its process group holds the rest.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           capture_output=True, check=False, timeout=UNIT_DRAIN_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            if os.getpgid(process.pid) == process.pid:
+                os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _bounded_process(command: list[str], *, timeout: int) -> subprocess.CompletedProcess:
+    """Run *command* from the checkout root; past *timeout* stop its whole tree and raise.
+
+    The raised ``subprocess.TimeoutExpired`` carries the output read so far.  Its wait is bounded
+    too: a tree that still holds the pipes ``UNIT_DRAIN_SECONDS`` after it was stopped is left
+    unread rather than waited on.
+    """
+    process = subprocess.Popen(
+        command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=os.name != "nt",
     )
-    return gate, time.monotonic() - started
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as expired:
+        _stop_process_tree(process)
+        try:
+            stdout, stderr = process.communicate(timeout=UNIT_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        expired.output, expired.stderr = stdout, stderr
+        raise
+    except BaseException:
+        _stop_process_tree(process)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def _timeout_detail(unit: UnitBatch) -> str:
-    return (f"UNITTEST_TIME_LIMIT: {len(unit.modules)} module(s) with {unit.planned_seconds:g}s of measured "
-            f"work did not finish within {unit.timeout}s: {', '.join(unit.modules)}")
+# The ``-v`` line of a test unittest has started: ``test_name (module.Class.test_name)``.
+_UNITTEST_STARTED = re.compile(r"^(\w+) \((\w+(?:\.\w+)+)\)", re.MULTILINE)
+
+
+def _last_started_test(stderr: str) -> str | None:
+    names = _UNITTEST_STARTED.findall(re.sub(r"\x1b\[[0-9;]*m", "", stderr))
+    return names[-1][1] if names else None
+
+
+def _run_test_module(module: str, planned: float, limit: int) -> ModuleRun:
+    """One test module in a process of its own, under a limit that starts with it."""
+    command = [GATE_PYTHON, "-m", "unittest", "-v", module]
+    started = time.monotonic()
+    try:
+        result = _bounded_process(command, timeout=limit)
+    except FileNotFoundError:
+        gate = Gate("python-unittest", SKIP, f"{GATE_PYTHON} is not installed")
+    except subprocess.TimeoutExpired as expired:
+        stderr = expired.stderr if isinstance(expired.stderr, str) else ""
+        stdout = expired.output if isinstance(expired.output, str) else ""
+        last = _last_started_test(stderr)
+        detail = (f"UNITTEST_TIME_LIMIT: {module} ({planned:g}s of measured work) did not finish "
+                  f"within {limit}s of its own start; its process tree was stopped"
+                  + (f"; the last test it started: {last}" if last else ""))
+        gate = Gate("python-unittest", FAIL, detail, (stdout + stderr).strip())
+    else:
+        if result.returncode == 0:
+            gate = Gate("python-unittest", PASS)
+        else:
+            text = (result.stdout + result.stderr).strip()
+            lines = text.splitlines()
+            detail = " | ".join(lines[-6:]) or f"exit {result.returncode}"
+            detail += "".join(f"\n    {note}" for note in _unittest_failure_notes(result.stderr))
+            gate = Gate("python-unittest", FAIL, detail, text)
+    elapsed = time.monotonic() - started
+    print(f"  unittest: {module} {gate.status} in {elapsed:.0f}s (limit {limit}s)", flush=True)
+    return ModuleRun(module, planned, limit, gate, elapsed)
+
+
+def _unit_lane(unit: UnitBatch, data: ci_test_shards.WeightData) -> list[ModuleRun]:
+    return [
+        _run_test_module(module, _module_weight(module, data), limit)
+        for module, limit in zip(unit.modules, unit.limits, strict=True)
+    ]
 
 
 def unit_gate(modules: list[str]) -> Gate:
@@ -1030,29 +1139,24 @@ def unit_gate(modules: list[str]) -> Gate:
         parallel, alone = plan_unit_batches(modules, data, _unit_jobs())
     except (ci_test_shards.ShardDataError, ValueError) as exc:
         return Gate("python-unittest", FAIL, f"cannot plan the unittest processes: {exc}")
-    batches = parallel + alone
     if len(parallel) > 1:
-        print(f"  unittest: {len(parallel)} parallel process(es)"
+        print(f"  unittest: {len(parallel)} parallel lane(s)"
               + (f", then {len(alone[0].modules)} module(s) alone" if alone else ""))
     with ThreadPoolExecutor(max_workers=max(1, len(parallel))) as pool:
-        timed = list(pool.map(_unit_batch_gate, parallel))
-    timed.extend(_unit_batch_gate(unit) for unit in alone)
-    results = [gate for gate, _elapsed in timed]
-    if len(batches) > 1:
-        for unit, (gate, elapsed) in zip(batches, timed, strict=True):
-            print(f"  unittest process: {len(unit.modules)} module(s), {unit.planned_seconds:g}s measured, "
-                  f"limit {unit.timeout}s, took {elapsed:.0f}s, {gate.status}")
-    failed = [(unit, gate) for unit, gate in zip(batches, results, strict=True) if gate.status != PASS]
+        lanes = list(pool.map(lambda unit: _unit_lane(unit, data), parallel))
+    lanes.extend(_unit_lane(unit, data) for unit in alone)
+    runs = [run for lane in lanes for run in lane]
+    failed = [run for run in runs if run.gate.status != PASS]
     if not failed:
         return Gate("python-unittest", PASS)
     details = []
-    for unit, gate in failed:
-        detail = _timeout_detail(unit) if gate.detail.startswith("timed out after ") else gate.detail
-        if gate.status == FAIL and len(batches) > 1 and not detail.startswith("UNITTEST_TIME_LIMIT"):
-            detail = f"[{', '.join(unit.modules)}] {detail}"
+    for run in failed:
+        detail = run.gate.detail
+        if run.gate.status == FAIL and len(runs) > 1 and not detail.startswith("UNITTEST_TIME_LIMIT"):
+            detail = f"[{run.module}] {detail}"
         details.append(detail)
-    status = FAIL if any(gate.status == FAIL for _unit, gate in failed) else failed[0][1].status
-    output = "\n".join(gate.output for _unit, gate in failed if gate.output)
+    status = FAIL if any(run.gate.status == FAIL for run in failed) else failed[0].gate.status
+    output = "\n".join(run.gate.output for run in failed if run.gate.output)
     return Gate("python-unittest", status, "\n".join(details), output)
 
 
