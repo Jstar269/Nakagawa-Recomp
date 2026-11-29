@@ -217,8 +217,9 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "ge_vram_view_span": ("sr_vram_cpu_aperture", "0x00200000u"),
                 # A VRAM vertex span is read as it is only after one check of the whole span
                 # finds nothing any load inside it would collect.
-                "ge_vram_quiet_span": ("ge_vram_view_span", "ge_zbuf_range_overlaps",
-                                       "vram_read_quiet"),
+                "ge_vram_quiet_bytes": ("ge_vram_view_span", "ge_zbuf_range_overlaps",
+                                        "vram_read_quiet"),
+                "ge_vram_quiet_span": ("ge_vram_quiet_bytes(addr, bytes)",),
                 "ge_zbuf_materialize_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_zbuf_prepare_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_ram_span": ("phys < SR_RAM_BASE", "bytes > 0x0c000000u - phys"),

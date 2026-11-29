@@ -479,6 +479,44 @@ ge-cpu-profile-validate-selftest: $(RT_GE_O)
 
 native-core-tests: ge-cpu-profile-validate-selftest ge-vertex-cache-mutants
 
+native-core-tests: ge-tex-window-mutants
+
+# ge-tex-window-mutants — the selftest's texel window cases (#3308) must kill each
+# SR_GE_TEX_WINDOW_MUTANT in ge.c: 1 opens a window without settling its span, so the scene's
+# span holding the stand-in's pending word is refused and its texels take the checked load; 2
+# opens it one texel short, so the clamped last texel takes the checked load; 3 refuses only a
+# span that meets a depth surface already dirty when it opens, so the depth cell's second
+# sprite reads the depth bytes VRAM held before the first sprite wrote them; 4 serves every
+# level from the level-0 window, so the mip cell's level-1 draw shows level 0's texels; 5
+# never opens a window (the per-texel load every texel took before it), so the scene's
+# textured PRIMs open none; 6 keeps the window across a sprite the backend stand-in takes, so
+# the taken cell's third sprite reads guest VRAM past the backend's newer texel. Each builds
+# its own ge.c object and binary in its own subdirectory, must fail with its own message, and
+# must fail no case outside the texel window's.
+ge-tex-window-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-tex-window-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5 6; do \
+		case $$m in \
+			1) kill="FAIL tex_window\[scene\]: a texture span was not quiet after its settle";; \
+			2) kill="FAIL tex_window\[scene\]: texel loads took the checked load beside the window";; \
+			3) kill="FAIL tex_window\[depth\]: a texel read stale depth \(window on\)";; \
+			4) kill="FAIL tex_window\[mip\]: level 1 read another level's texels \(window on\)";; \
+			5) kill="FAIL tex_window\[scene\]: a textured primitive opened no window";; \
+			*) kill="FAIL tex_window\[taken\]: a texel was read past a primitive the backend took \(window on\)";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-tex-window-mutants/ge_tex_window_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-tex-window-mutants/ge_tex_window_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_TEX_WINDOW_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "texel window mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "texel window mutant $$m failed for another reason" >&2; exit 1; fi; \
+		if grep -E "^FAIL " $$bin.log | grep -Ev "^FAIL tex_window\[" >/dev/null; then cat $$bin.log; echo "texel window mutant $$m also broke a case outside the texel window" >&2; exit 1; fi; \
+		echo "ge-tex-window-mutants: mutant $$m killed ($$kill)"; \
+	done
+
 # ge-vertex-cache-mutants — the selftest's vertex cache case must kill each
 # SR_GE_VERTEX_CACHE_MUTANT in ge.c: 1 never starts a new epoch, so a draw reuses vertices an
 # earlier draw transformed at the same address under another world matrix; 2 does not check

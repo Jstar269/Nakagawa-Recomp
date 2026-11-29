@@ -559,6 +559,21 @@ differing pixels, and 3, 4 and 5 must fail by differing target bytes. The five m
 and runs took 40 to 70 seconds on a 12-core Windows desktop under load (2026-11-11), once per
 suite run.
 
+The same selftest holds the sampler's texel read window (#3308): with a VRAM read pending, `ge.c`
+settles a texture level's span once per draw and reads its texels from their bytes. Its cases draw
+with the window on and off (`SR_GE_TEX_WINDOW_DISABLE`) and require the same result. The scene case
+is textured lines, triangles and sprites into a 5551 target that textures from its own address,
+with depth dirty and a backend stand-in holding one texel newer than guest VRAM: VRAM and the GE
+state must match word for word, every textured PRIM must open one window, no texel may take the
+checked load, and the backend's `vram_read` may run at most once per textured PRIM for its texels
+(the per-texel load costs one call per texel). Further cases cover a stand-in that cannot prove a
+span quiet, a texture inside the depth surface the same PRIM writes, a level-1 draw and a sprite
+the stand-in takes in the middle of a PRIM. `ge-tex-window-mutants` compiles `src/rt/ge.c` six more
+times with `SR_GE_TEX_WINDOW_MUTANT` (1: no settle, 2: a span one texel short, 3: the depth surface
+checked only when dirty, 4: every level served from level 0's window, 5: never opened, 6: kept
+across a primitive the backend took); each must fail with its own message and fail no case outside
+the window's.
+
 ### Ubuntu packages and mirror outages
 
 Every step that installs Ubuntu packages (the native parts' dependencies, and

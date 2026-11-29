@@ -1349,7 +1349,13 @@ static void ge_vram_coherence_failure(const char *code, const char *sentence) {
     exit(EXIT_FAILURE);
 }
 
+unsigned long g_ge_vram_read_prepares;
+
 void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width) {
+    g_ge_vram_read_prepares++;
+#ifndef SR_GE_VRAM_DECODER_CLI
+    if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_VRAM_READ_PREPARE, 1u);
+#endif
     if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(physical_addr, width) &&
         !ge_zbuf_materialize_current())
         ge_vram_coherence_failure("VRAM_DEPTH_WRITEBACK_FAILED",
@@ -1724,7 +1730,7 @@ unsigned long g_ge_vertex_vram_spans;
  * (vram_read_quiet), so neither does a load inside it. Those loads would still set
  * g_sr_vram_read_pending from what is pending, and so does this. Unlike ge_read_span, nothing
  * is collected: a span that needs it returns NULL and its loads collect what they read. */
-static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
+static const uint8_t *ge_vram_quiet_bytes(uint32_t addr, uint32_t bytes) {
 #ifdef SR_GE_VRAM_DECODER_CLI
     (void)addr; (void)bytes;
     return NULL;
@@ -1739,9 +1745,15 @@ static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
         g_sr_vram_read_pending = s_zbuf_guest_dirty ||
             (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
     }
-    g_ge_vertex_vram_spans++;
     return SR_HOST(addr);
 #endif
+}
+
+/* ge_vram_quiet_bytes for one vertex's span, counted in g_ge_vertex_vram_spans. */
+static const uint8_t *ge_vram_quiet_span(uint32_t addr, uint32_t bytes) {
+    const uint8_t *host = ge_vram_quiet_bytes(addr, bytes);
+    if (host) g_ge_vertex_vram_spans++;
+    return host;
 }
 
 /* Vertex attribute loads. A vertex's fields, morph targets included, all lie in
@@ -2823,27 +2835,231 @@ static inline uint32_t tex_r32(uint32_t a) {
 /* Read a whole decoded level through one host pointer when every byte texel_offset can
  * address for it lies in one span ge_read_span accepts. Block-compressed formats keep the
  * scalar path. */
-static void tex_decode_host_begin(const TexLevel *t) {
+/* The offset from t->addr of the last texel texel_offset can address for the level: of its
+ * first byte when the level is linear, of the last byte of its word when it is swizzled.
+ * `bits` is the texel's size. Returns 0 for a block-compressed format or an empty level. */
+static int tex_level_last(const TexLevel *t, uint32_t *bits_out, uint64_t *last_out) {
     static const uint8_t bits_of[8] = {16, 16, 16, 32, 4, 8, 16, 32};
-    s_tex_host = NULL;
-    if (ge.tex_fmt > 7u || t->w <= 0 || t->h <= 0) return;
+    if (ge.tex_fmt > 7u || t->w <= 0 || t->h <= 0) return 0;
     const uint32_t bits = bits_of[ge.tex_fmt];
     const uint32_t pitch = t->bufw ? t->bufw : (uint32_t)t->w;
     const uint32_t u = (uint32_t)t->w - 1u, v = (uint32_t)t->h - 1u;
-    uint64_t last;
     if (!ge.tex_swizzle) {
-        last = (uint64_t)v * ge_tex_row_bytes(pitch, bits) + ((u * bits) >> 3);
+        *last_out = (uint64_t)v * ge_tex_row_bytes(pitch, bits) + ((u * bits) >> 3);
     } else {
         /* texel_offset's tile index grows with each of its terms; take each at its maximum. */
         const uint32_t tile_u = u / (32u / bits);
-        last = 4ull * (7u * 4u + (uint64_t)(v / 8u) * ((pitch * bits / 32u) * 8u) + (tile_u % 4u) +
-                       (uint64_t)(tile_u / 4u) * 32u) + 3u;
+        *last_out = 4ull * (7u * 4u + (uint64_t)(v / 8u) * ((pitch * bits / 32u) * 8u) + (tile_u % 4u) +
+                            (uint64_t)(tile_u / 4u) * 32u) + 3u;
     }
+    *bits_out = bits;
+    return 1;
+}
+
+static void tex_decode_host_begin(const TexLevel *t) {
+    s_tex_host = NULL;
+    uint32_t bits;
+    uint64_t last;
+    if (!tex_level_last(t, &bits, &last)) return;
     if (last + 4u > 0x00200000u) return;
     const uint8_t *host = ge_read_span(t->addr, (uint32_t)last + 4u);
     if (host) { s_tex_host = host; s_tex_host_addr = t->addr; }
 }
 static void tex_decode_host_end(void) { s_tex_host = NULL; }
+
+/* ---- Texel read window (#3308) ----
+ * With a VRAM read pending (a dirty software depth surface, or bytes the renderer may hold
+ * newer than guest VRAM), every MEM_R* of a VRAM texel takes the checked load: it prepares
+ * its own bytes (sr_guest_vram_read_prepare_bytes, which calls the backend's vram_read), then
+ * reads them. A textured primitive drawn by ge.c paid that for every texel it read, often
+ * twice. The sampler instead settles a texture level's whole span once, the first time a
+ * draw shades from it: one sr_guest_vram_read_prepare_bytes over the span collects what a
+ * load of any byte in it would collect, then ge_vram_quiet_bytes must find nothing left to
+ * collect. The draw's later texels in that span are then read from its host bytes, which are
+ * the bytes each checked load would have returned:
+ *
+ * - Nothing between two texel reads of one draw can make a byte of the span need collecting
+ *   again, except a primitive the backend takes (a hook that returns "handled" may draw into
+ *   VRAM) and ge.c's own depth writes, which stay in s_zbuf until materialized. The window is
+ *   dropped after every taken primitive and at the start and end of every draw (PRIM, BEZIER,
+ *   SPLINE and each immediate-mode primitive), so it never outlives the GE state it was opened
+ *   for, nor a block transfer or CLUT load. A span that meets the current depth surface, or the
+ *   one s_zbuf holds, is never windowed: its texels keep the per-texel load, which materializes
+ *   the software depth each time it is dirty.
+ * - ge.c's colour writes land in guest VRAM, the bytes the host pointer reads, so a draw that
+ *   textures from its own target sees its earlier pixels exactly as the checked load would.
+ * - The span is the level's exact extent (tex_level_last plus the last texel's bytes), and a
+ *   read outside it takes the checked load. Each mip level has its own window.
+ *
+ * Not windowed, as before: a texture in main RAM (its loads are plain), a VRAM mirror view or a
+ * span past the 2 MiB view (ge_vram_view_span), a capture recording reads, block-compressed
+ * formats (sample_dxt), and a span that is not quiet after its settle: that draw's texels then
+ * take the per-texel load, with one failed check for the whole draw. SR_GE_TEX_WINDOW_DISABLE
+ * (nonzero) turns the window off. g_ge_tex_slow_reads counts the sampler's texel loads (all but
+ * the block-compressed ones) that still take the checked load with a read pending; perf.csv
+ * has it as ge_tex_slow_reads, and the windows opened as ge_tex_windows.
+ *
+ * SR_GE_TEX_WINDOW_MUTANT (ge-tex-window-mutants only; never in a product build) breaks it:
+ * 1 opens a window without settling its span, 2 opens it one texel short, 3 refuses only a
+ * span that meets a depth surface already dirty when the window opens, 4 serves every level
+ * from the level-0 window, 5 never opens a window (the per-texel load every texel took before
+ * it) and 6 keeps the window across a primitive the backend takes. */
+#ifndef SR_GE_TEX_WINDOW_MUTANT
+#define SR_GE_TEX_WINDOW_MUTANT 0
+#endif
+enum { GE_TEX_WINDOW_LEVELS = 8 };
+typedef struct {
+    const uint8_t *host;   /* host bytes of [addr, addr + bytes); NULL: not windowed this draw */
+    uint32_t addr, bufw, bytes;
+    int w, h, open;
+} GeTexWindow;
+static GeTexWindow s_tex_win[GE_TEX_WINDOW_LEVELS];
+static int s_tex_win_open;      /* a slot of s_tex_win is open */
+static int s_tex_win_shading;   /* shade() is sampling: the window may serve its texels */
+static int s_tex_window_on = -1;
+unsigned long g_ge_tex_slow_reads, g_ge_tex_window_reads, g_ge_tex_windows, g_ge_tex_window_refusals;
+static unsigned long s_tex_perf_slow, s_tex_perf_windows;   /* already reported to perf */
+
+static int ge_tex_window_enabled(void) {
+    if (s_tex_window_on < 0) {
+        const char *disable = getenv("SR_GE_TEX_WINDOW_DISABLE");
+        s_tex_window_on = !(disable && disable[0] && strcmp(disable, "0") != 0);
+    }
+    return s_tex_window_on;
+}
+
+void ge_tex_window_reload_env(void) {
+    s_tex_window_on = -1;
+}
+
+/* Close every level's window, and report the draw's texel counts to perf. */
+static void ge_tex_window_drop(void) {
+    if (s_tex_win_open) {
+        memset(s_tex_win, 0, sizeof s_tex_win);
+        s_tex_win_open = 0;
+    }
+#ifndef SR_GE_VRAM_DECODER_CLI
+    if (sr_perf_enabled && (g_ge_tex_slow_reads != s_tex_perf_slow ||
+                            g_ge_tex_windows != s_tex_perf_windows)) {
+        sr_perf_ge_event(SR_PERF_GE_TEX_SLOW_READ, (uint64_t)(g_ge_tex_slow_reads - s_tex_perf_slow));
+        sr_perf_ge_event(SR_PERF_GE_TEX_WINDOW, (uint64_t)(g_ge_tex_windows - s_tex_perf_windows));
+    }
+#endif
+    s_tex_perf_slow = g_ge_tex_slow_reads;
+    s_tex_perf_windows = g_ge_tex_windows;
+}
+
+/* Whether the canonical VRAM span [canonical, canonical + bytes) meets the GE's current depth
+ * surface or the surface s_zbuf holds. Either may hold depth newer than guest VRAM before
+ * the draw ends, so such a span keeps the per-texel load. */
+static int ge_tex_window_meets_depth(uint32_t canonical, uint32_t bytes) {
+#if SR_GE_TEX_WINDOW_MUTANT == 3
+    return s_zbuf_guest_dirty && ge_zbuf_range_overlaps(canonical, bytes);
+#else
+    if (ge_zbuf_range_overlaps(canonical, bytes)) return 1;
+    uint32_t base = ge.zbp ? SR_PHYS(ge.zbp) : SR_VRAM_CPU_BASE;
+    if (base < 0x00200000u) base += SR_VRAM_CPU_BASE;
+    uint32_t first, end;
+    if (!ge_zbuf_guest_span_bounds(base, zbuf_stride(), &first, &end)) return 1;
+    return (uint64_t)canonical < end && first < (uint64_t)canonical + bytes;
+#endif
+}
+
+/* Host bytes of level t's span for the texel reads of this draw, or NULL: the per-texel load. */
+static const uint8_t *ge_tex_window(const TexLevel *t, uint32_t *bytes_out) {
+    if (!ge_tex_window_enabled()) return NULL;
+#if SR_GE_TEX_WINDOW_MUTANT == 5
+    (void)t; (void)bytes_out;
+    return NULL;
+#else
+#if SR_GE_TEX_WINDOW_MUTANT == 4
+    const TexLevel level0 = tex_level(0u);
+    t = &level0;
+#endif
+    GeTexWindow *w = &s_tex_win[t->level % GE_TEX_WINDOW_LEVELS];
+    if (w->open && w->addr == t->addr && w->bufw == t->bufw && w->w == t->w && w->h == t->h) {
+        *bytes_out = w->bytes;
+        return w->host;
+    }
+    memset(w, 0, sizeof *w);
+    w->open = 1;
+    w->addr = t->addr; w->bufw = t->bufw; w->w = t->w; w->h = t->h;
+    s_tex_win_open = 1;
+#ifdef SR_GE_VRAM_DECODER_CLI
+    return NULL;
+#else
+    uint32_t bits;
+    uint64_t last;
+    if (!tex_level_last(t, &bits, &last)) return NULL;
+    uint64_t end = last + (ge.tex_swizzle ? 1u : (bits < 8u ? 1u : bits / 8u));
+#if SR_GE_TEX_WINDOW_MUTANT == 2
+    end -= bits < 8u ? 1u : bits / 8u;
+#endif
+    if (end > 0x00200000u || !ge_vram_view_span(t->addr, (uint32_t)end)) return NULL;
+    const uint32_t bytes = (uint32_t)end;
+    if (ge_tex_window_meets_depth(sr_vram_cpu_address(t->addr), bytes)) {
+        g_ge_tex_window_refusals++;
+        return NULL;
+    }
+#if SR_GE_TEX_WINDOW_MUTANT != 1
+    sr_guest_vram_read_prepare_bytes(t->addr, bytes);
+#endif
+    const uint8_t *host = ge_vram_quiet_bytes(t->addr, bytes);
+    if (!host) {
+        g_ge_tex_window_refusals++;
+        return NULL;
+    }
+    g_ge_tex_windows++;
+    w->host = host;
+    w->bytes = bytes;
+    *bytes_out = bytes;
+    return host;
+#endif
+#endif
+}
+
+/* A primitive the backend took may have drawn into VRAM: no window survives it. */
+#if SR_GE_TEX_WINDOW_MUTANT == 6
+#define GE_TEX_WINDOW_TAKEN() ((void)0)
+#else
+#define GE_TEX_WINDOW_TAKEN() ge_tex_window_drop()
+#endif
+
+/* One texel load of level t by the sampler: through the decode's host pointer, the draw's
+ * window, or the checked load. */
+static inline const uint8_t *ge_tex_window_at(const TexLevel *t, uint32_t a, uint32_t width) {
+    if (!s_tex_win_shading || !sr_vram_cpu_aperture(a)) return NULL;
+    uint32_t bytes = 0;
+    const uint8_t *host = ge_tex_window(t, &bytes);
+    const uint32_t off = a - t->addr;
+    if (!host || bytes < width || off > bytes - width) return NULL;
+    g_ge_tex_window_reads++;
+    return host + off;
+}
+static inline void ge_tex_note_slow(uint32_t a) {
+    if (g_sr_vram_read_pending && sr_vram_cpu_aperture(a)) g_ge_tex_slow_reads++;
+}
+static inline uint32_t tex_level_r8(const TexLevel *t, uint32_t a) {
+    if (s_tex_host) return tex_r8(a);
+    const uint8_t *p = ge_tex_window_at(t, a, 1u);
+    if (p) return p[0];
+    ge_tex_note_slow(a);
+    return MEM_R8(a);
+}
+static inline uint32_t tex_level_r16(const TexLevel *t, uint32_t a) {
+    if (s_tex_host) return tex_r16(a);
+    const uint8_t *p = ge_tex_window_at(t, a, 2u);
+    if (p) { uint16_t v; memcpy(&v, p, sizeof v); return v; }
+    ge_tex_note_slow(a);
+    return MEM_R16(a);
+}
+static inline uint32_t tex_level_r32(const TexLevel *t, uint32_t a) {
+    if (s_tex_host) return tex_r32(a);
+    const uint8_t *p = ge_tex_window_at(t, a, 4u);
+    if (p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
+    ge_tex_note_slow(a);
+    return MEM_R32(a);
+}
 
 /* A CLUT4/CLUT8 level read through the host pointer: each palette entry is expanded once
  * by clut_lookup, then every texel is its entry, at the address texel_offset gives the
@@ -2891,20 +3107,20 @@ static void sample_tex_level(const TexLevel *t, int tu, int tv, int *r, int *g, 
     uint32_t u = (uint32_t)tu, v = (uint32_t)tv;
     switch (ge.tex_fmt) {
         case 0: case 1: case 2:
-            unpack_color(tex_r16(t->addr + texel_offset(stride, u, v, 16)), ge.tex_fmt, r, g, b, a); break;
+            unpack_color(tex_level_r16(t, t->addr + texel_offset(stride, u, v, 16)), ge.tex_fmt, r, g, b, a); break;
         case 3:
-            unpack_color(tex_r32(t->addr + texel_offset(stride, u, v, 32)), 3, r, g, b, a); break;
+            unpack_color(tex_level_r32(t, t->addr + texel_offset(stride, u, v, 32)), 3, r, g, b, a); break;
         case 4: {
             uint32_t off = texel_offset(stride, u, v, 4);
-            uint8_t byte = (uint8_t)tex_r8(t->addr + off);
+            uint8_t byte = (uint8_t)tex_level_r8(t, t->addr + off);
             int ni = (u & 1) ? (byte >> 4) : (byte & 0xF);
             clut_lookup((uint32_t)ni, t->level, r, g, b, a); break;
         }
-        case 5: clut_lookup(tex_r8(t->addr + texel_offset(stride, u, v, 8)), t->level, r, g, b, a); break;
+        case 5: clut_lookup(tex_level_r8(t, t->addr + texel_offset(stride, u, v, 8)), t->level, r, g, b, a); break;
         case 6:  /* CLUT16: 16-bit index through the same shift/mask/start transform */
-            clut_lookup(tex_r16(t->addr + texel_offset(stride, u, v, 16)), t->level, r, g, b, a); break;
+            clut_lookup(tex_level_r16(t, t->addr + texel_offset(stride, u, v, 16)), t->level, r, g, b, a); break;
         case 7:  /* CLUT32 */
-            clut_lookup(tex_r32(t->addr + texel_offset(stride, u, v, 32)), t->level, r, g, b, a); break;
+            clut_lookup(tex_level_r32(t, t->addr + texel_offset(stride, u, v, 32)), t->level, r, g, b, a); break;
         case 8: case 9: case 10:
             sample_dxt(t->addr, stride, u, v, r, g, b, a); break;
         default: *r=*g=*b=*a=255; break;
@@ -3972,7 +4188,9 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
             ge_tex_level_pick(detail16, ge.tex_filter, ge.tex_max_level, &level, &frac);
             minifying = detail16 > 0;
         }
+        s_tex_win_shading = 1;
         sample_tex_f(u, fv, minifying, level, frac, &tr, &tg, &tb, &ta);
+        s_tex_win_shading = 0;
         dbg_ta = ta;
         switch (ge.tex_func & 7) {
             case 1: /* decal */
@@ -4426,7 +4644,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
         int handled = s_gpu->tri(A, B, C, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; return; }
+        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
     }
 
     float area=(B->x-A->x)*(C->y-A->y)-(C->x-A->x)*(B->y-A->y);
@@ -4673,7 +4891,7 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         int handled = s_gpu->line(A, B, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; return; }
+        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
     }
     float dx=B->x-A->x, dy=B->y-A->y;
     float len=fmaxf(fabsf(dx),fabsf(dy));
@@ -4738,7 +4956,7 @@ static void draw_point_vtx(const Vtx *A, int persp) {
         int handled = s_gpu->point(A, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; return; }
+        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
     }
     if (!zrange_ok(A->z, persp)) { if (s_stat_on > 0) s_stat.zrange++; return; }
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
@@ -5949,7 +6167,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         int handled = s_gpu->sprite(p0, p1, persp);
         ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
         /* gpuprim, not the counters below: a taken primitive returns before them. */
-        if (handled) { s_stat.gpuprim++; return; }
+        if (handled) { s_stat.gpuprim++; GE_TEX_WINDOW_TAKEN(); return; }
     }
 
     int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
@@ -7013,6 +7231,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
     int taken = s_gpu->tnl_prim(&prim);
     ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
     if (!taken) { tnl_decline(GE_TNL_WHY_BACKEND); return 0; }
+    GE_TEX_WINDOW_TAKEN();
     s_tnl_taken++;
     s_tnl_window.taken++;
     s_stat.gpuprim += n / 3u;
@@ -8191,6 +8410,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int 
     ge_note_mip_draw();
     if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
 
+    ge_tex_window_drop();
     if (type == 0) {
         draw_point_vtx(a, 0);
     } else if (type == 1 || type == 2) {
@@ -8205,6 +8425,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int 
         }
         raster_tri_and_wings(&ta, &tb, c, 0);
     }
+    ge_tex_window_drop();
 
     ge.tex_enable = old_tex;
     ge.cull_enable = old_cull;
@@ -8943,7 +9164,9 @@ static void ge_cmd_prim(uint32_t op, uint32_t prim_cmd, uint32_t list_addr, int 
             sr_flight_record(SR_FLIGHT_CLASS_GE, SR_FLIGHT_KIND_GE_DRAW,
                              list_addr, prim_cmd, (op >> 16) & 7u, op & 0xffffu);
         if (s_ge_timing_model) ge_time_prim_begin(op, 0);
+        ge_tex_window_drop();
         draw_prim(op, prim_index, list_addr, prim_cmd);
+        ge_tex_window_drop();
         s_ge_prim_vtx_share = 0.0;
         if (s_cpu_profile) {
             s_cpu_profile_stats.primitive_commands++;
@@ -8962,7 +9185,9 @@ static void ge_cmd_patch(uint32_t op, uint32_t cmd) {
                 (uint64_t)(op & 0xFFu) * (uint64_t)((op >> 8) & 0xFFu);
         }
         if (s_ge_timing_model) ge_time_prim_begin(op, 1);
+        ge_tex_window_drop();
         draw_patch(op, cmd == GE_SPLINE);
+        ge_tex_window_drop();
         s_ge_prim_vtx_share = 0.0;
         if (s_cpu_profile) s_cpu_profile_stats.primitive_commands++;
         ge_cpu_profile_end(GE_CPU_PRIMITIVE, profile_started);

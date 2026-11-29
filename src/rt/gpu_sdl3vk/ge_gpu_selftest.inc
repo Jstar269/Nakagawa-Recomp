@@ -14556,6 +14556,96 @@ static int coherence_run_rtt_edge(void) {
     return ok;
 }
 
+/* rtt-counts (#3308): the direct-bind counters the frame-rate sweep reads in the GEGPU stats
+ * line. O (8888, stride 512) is drawn red, then four sprites bind it directly: on M, a 64 x 512
+ * texture at O's row 0 (rows past O's 272: rtt_past), a 64 x 256 one at row 0 (inside), a 64 x 128
+ * one at row 200 (past through its offset); then on O itself a 16 x 16 one at row 100 (rtt_own,
+ * the snapshot path). Each must be a direct bind, rtt_past must rise by exactly 2 and rtt_own by
+ * exactly 1. */
+static int coherence_run_rtt_counts(void) {
+    const char *name = "rtt-counts";
+    enum { RTC_SPRITES = 4 };
+    /* each sprite's target (0: M, 1: O), texture row in O, width and height log2 */
+    static const uint32_t spr[RTC_SPRITES][4] = { { 0, 0, 6, 9 }, { 0, 0, 6, 8 }, { 0, 200, 6, 7 }, { 1, 100, 4, 4 } };
+    const uint32_t oa = 0x04000000u | RTE_O, ma = 0x04000000u | RTE_M, stride = 512u;
+    const uint32_t bytes = stride * FB_H * 4u;
+    RttCVtx *cv = (RttCVtx *)SR_HOST(COH_SAMPLE_VERTS);
+    RawSpriteVtx *sv = (RawSpriteVtx *)(cv + 2);
+    const uint32_t cv_addr = COH_SAMPLE_VERTS, sv_addr = COH_SAMPLE_VERTS + 2u * (uint32_t)sizeof(RttCVtx);
+    cv[0] = (RttCVtx){ RTE_RED, 0.0f, 0.0f, 0.0f };
+    cv[1] = (RttCVtx){ RTE_RED, 512.0f, 272.0f, 0.0f };
+    for (uint32_t k = 0; k < RTC_SPRITES; k++) {
+        const float x0 = (float)(300u + 20u * k);
+        sv[2u * k] = (RawSpriteVtx){ 0.0f, 0.0f, x0, 10.0f, 0.0f };
+        sv[2u * k + 1u] = (RawSpriteVtx){ 16.0f, 16.0f, x0 + 16.0f, 26.0f, 0.0f };
+    }
+    uint32_t *dl = (uint32_t *)SR_HOST(COH_SAMPLE_LIST);
+    int p = 0;
+    #define DL_EMIT(cmd, val) dl[p++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(val) & 0x00FFFFFFu)
+    DL_EMIT(0x10, 0);
+    DL_EMIT(0x9C, RTE_O);                                  /* O: 8888, stride 512 */
+    DL_EMIT(0x9D, stride | (0x04u << 16));
+    DL_EMIT(0xD2, 3);
+    DL_EMIT(0x9E, 0x000000u);
+    DL_EMIT(0x9F, 512u | (0x04u << 16));
+    DL_EMIT(0xD3, 0);
+    DL_EMIT(0x1D, 0); DL_EMIT(0x1E, 0); DL_EMIT(0x1F, 0);
+    DL_EMIT(0x22, 0); DL_EMIT(0x23, 0); DL_EMIT(0x24, 0);
+    DL_EMIT(0x25, 0); DL_EMIT(0x27, 0); DL_EMIT(0x28, 0);
+    DL_EMIT(0xE7, 1); DL_EMIT(0xE8, 0); DL_EMIT(0xE9, 0);
+    DL_EMIT(0x4C, 0); DL_EMIT(0x4D, 0); DL_EMIT(0xD6, 0); DL_EMIT(0xD7, 0xFFFFu);
+    DL_EMIT(0x15, 0); DL_EMIT(0x16, ((FB_H - 1) << 10) | (FB_W - 1));
+    DL_EMIT(0xD4, 0); DL_EMIT(0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    DL_EMIT(0x50, 1);
+    DL_EMIT(0x20, 0);
+    DL_EMIT(0x21, 0);
+    DL_EMIT(0x12, (7u << 2) | (3u << 7) | (1u << 23));     /* 8888 colour, float pos, through */
+    DL_EMIT(0x01, cv_addr);
+    DL_EMIT(0x04, (6u << 16) | 2u);                        /* O red */
+    DL_EMIT(0x1E, 1);
+    DL_EMIT(0xC0, 0); DL_EMIT(0xC8, 0);
+    DL_EMIT(0xC2, 0); DL_EMIT(0xC3, 3);
+    DL_EMIT(0xC6, 0); DL_EMIT(0xC7, 0x101u);
+    DL_EMIT(0xC9, 3u | 0x100u);                            /* replace, RGBA */
+    DL_EMIT(0xCB, 0);
+    DL_EMIT(0x12, 3u | (3u << 7) | (1u << 23));            /* float UV and position, through */
+    for (uint32_t k = 0; k < RTC_SPRITES; k++) {
+        DL_EMIT(0x9C, spr[k][0] ? RTE_O : RTE_M);
+        DL_EMIT(0x9D, stride | (0x04u << 16));
+        DL_EMIT(0xA0, RTE_O + spr[k][1] * stride * 4u);
+        DL_EMIT(0xA8, stride | (0x04u << 16));
+        DL_EMIT(0xB8, spr[k][2] | (spr[k][3] << 8));
+        DL_EMIT(0x01, sv_addr + 2u * k * (uint32_t)sizeof(RawSpriteVtx));
+        DL_EMIT(0x04, (6u << 16) | 2u);
+    }
+    DL_EMIT(0x0F, 0);
+    DL_EMIT(0x0C, 0);
+    #undef DL_EMIT
+
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(oa), 0, bytes);
+    memset(SR_HOST(ma), 0, bytes);
+    sr_gpu_vram_dirty(oa, bytes);
+    sr_gpu_vram_dirty(ma, bytes);
+    ge_set_gpu_hooks(&k_hooks);
+    const unsigned long direct0 = s_cnt_rtt_direct, past0 = s_cnt_rtt_past, own0 = s_cnt_rtt_own;
+    int ok = ge_run_list(COH_SAMPLE_LIST, 0) == 0 && (!s_nbatch || submit_pending());
+    const unsigned long direct = s_cnt_rtt_direct - direct0, past = s_cnt_rtt_past - past0, own = s_cnt_rtt_own - own0;
+    if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: the list failed\n", name);
+    if (ok && (direct != RTC_SPRITES || past != 2ul || own != 1ul)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL direct binds %lu (want %d), rtt_past %lu (want 2), "
+                "rtt_own %lu (want 1)\n", name, direct, RTC_SPRITES, past, own);
+        ok = 0;
+    }
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s direct=%lu rtt_past=%lu rtt_own=%lu: a bind reaching past the "
+               "target's rows and one of the target being drawn are each counted\n", name, direct, past, own);
+    return ok;
+}
+
 /* rtt-palette (#3216): an 8888 render target read as a CLUT32 texture. O (8888, stride 512) is
  * drawn in four 16 x 16 quadrants at (200, 40) whose four bytes all differ, and four sprites on M
  * read that 32 x 32 texture one texel to a pixel with nearest filtering through a 256-entry 8888
@@ -18907,6 +18997,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-scale") == 0) return coherence_run_rtt_scale_at(0);
         if (strcmp(only, "rtt-scale-offset") == 0) return coherence_run_rtt_scale_at(1);
         if (strcmp(only, "rtt-edge") == 0) return coherence_run_rtt_edge();
+        if (strcmp(only, "rtt-counts") == 0) return coherence_run_rtt_counts();
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
@@ -19051,6 +19142,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_scale_at(0)) ok = 0;
     if (!coherence_run_rtt_scale_at(1)) ok = 0;
     if (!coherence_run_rtt_edge()) ok = 0;
+    if (!coherence_run_rtt_counts()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;

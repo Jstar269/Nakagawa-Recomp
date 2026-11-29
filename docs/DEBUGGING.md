@@ -108,6 +108,16 @@ new frame starts the clock and writes no row, and a re-present of the same buffe
 the next new frame. Join the rows with an `SR_SAMPLE_SPEC` file of the same run by VBlank to see
 which game phase the slow frames come from.
 
+Three `perf.csv` columns, after `snapshot_copies`, count how `ge.c` reads VRAM while a VRAM read is
+pending (#3308): a dirty software depth surface, or pixels the renderer may hold newer than guest
+VRAM. `ge_vram_read_prepares` counts every read preparation, each a call into the renderer's
+`vram_read`. `ge_tex_slow_reads` counts the sampler's texel loads that still took the checked load
+(block-compressed textures are not counted), and `ge_tex_windows` the texture spans the sampler
+settled once for a draw and then read as they are. `SR_GE_TEX_WINDOW_DISABLE=1` turns the span
+window off for a comparison. The GEGPU stats line's `rtt_past` counts direct render-target binds
+whose texture rows reach past the target's 272 rows, and `rtt_own` those that sample the target
+being drawn.
+
 For sparse GE front-end attribution, build with `GE_FRONTEND_PROFILE=1` (the default is `0`) and
 run with `SR_PERF=1` and `SR_GE_CPU_PROFILE=1`; `command_dispatch` is exported with those two, and
 the per-primitive stages (`draw_setup` through `assembly`, `triangle_total`, `empty_control`) also

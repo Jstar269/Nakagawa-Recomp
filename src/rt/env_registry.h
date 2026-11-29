@@ -129,6 +129,7 @@
     X("SR_GE_PRIM_PROFILE_STRIDE", "number", "512", "ge.c", "Sampling stride for the GE primitive CPU profile.") \
     X("SR_GE_REPLAY_WALL_PROFILE", "flag-nonzero", "off", "ge_replay.c", "Enables wall-clock phase profiling of GE replay; SR_GPU_CPU_PROFILE also enables it.") \
     X("SR_GE_STRIP_CACHE_DISABLE", "flag-nonzero", "off (strip cache enabled)", "ge.c", "When nonzero, disables the GE strip cache.") \
+    X("SR_GE_TEX_WINDOW_DISABLE", "flag-nonzero", "off (texel window enabled)", "ge.c", "When nonzero, the GE reads every VRAM texel with its own checked load instead of settling each texture level's span once per draw.") \
     X("SR_GE_TIMING", "string", "off (enabled only when exactly \"1\")", "hle.c", "Set to 1 to turn on the measured GE time model and print a GE_TIMING banner.") \
     X("SR_GE_TRANSITION_TRACE", "path", "off", "ge.c", "Writes a GE transition trace to this file; 1 uses a default log path and 0 or empty disables it.") \
     X("SR_GE_VERTEX_CACHE_DISABLE", "flag-nonzero", "off (vertex cache enabled)", "ge.c", "When nonzero, disables the GE per-draw transformed-vertex cache.") \

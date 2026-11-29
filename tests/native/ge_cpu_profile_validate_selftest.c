@@ -3556,6 +3556,433 @@ done:
     free(again);
 }
 
+/* ---- Texel read window (#3308, SR_GE_TEX_WINDOW_DISABLE) ----
+ *
+ * ge.c settles a texture level's span once per draw and then reads its texels from their host
+ * bytes (ge.c, "Texel read window"). Every case runs with the window on and off (the per-texel
+ * checked load every texel took before it) and needs the same result both ways.
+ *
+ * - scene: textured lines, triangles and sprites in three PRIMs, drawn by ge.c into a 5551
+ *   target that textures from its own address, as Dead or Alive Paradise does: a 512 x 512 5551
+ *   texture whose rows 0-271 are the target (the draws read pixels they drew) and whose rows
+ *   272-511 lie past it. A depth clear and depth-tested draws keep the software depth dirty, so a
+ *   VRAM read stays pending all through. A backend stand-in declines every primitive (ge.c draws
+ *   them after each hook call, as in a software fallback) and holds one word in rows 272-511
+ *   newer than guest VRAM until vram_read collects it. VRAM to 0x04100000 (target, texture and
+ *   depth) and the GE state must match word for word. With the window, every textured PRIM must
+ *   open one window, no texel may take the checked load, and the backend's vram_read may run at
+ *   most once per textured PRIM; the per-texel load fails that bound, which the case checks.
+ * - unquiet: the same scene with a stand-in that has no vram_read_quiet, so no span can be shown
+ *   quiet: each PRIM's window is refused and its texels take the checked load, as without it.
+ * - depth: a sprite whose texture is the depth surface's own bytes, read after an earlier sprite
+ *   of the same PRIM wrote the depth there. The span meets the depth surface, so it keeps the
+ *   per-texel load, which materializes the software depth: the second sprite shows the depth
+ *   the first wrote, not the bytes VRAM held when the PRIM began.
+ * - mip: a constant level-1 draw of a VRAM texture whose levels differ: level 1's texels.
+ * - taken: three sprites in one PRIM; the stand-in takes the second and leaves a texel newer than
+ *   guest VRAM; the third must read the backend's texel, so the window does not outlive the
+ *   taken sprite.
+ *
+ * ge-tex-window-mutants requires these cases to kill each SR_GE_TEX_WINDOW_MUTANT. */
+#define TW_LIST       0x08600000u
+#define TW_LIST2      0x08604000u
+#define TW_VERTS      0x08610000u
+#define TW_FB         0x04000000u   /* 5551, stride 512; also the 512 x 512 texture */
+#define TW_ZBP        0x088000u     /* depth 0x04088000, stride 512: clear of the texture */
+#define TW_VRAM_BYTES 0x00100000u   /* compared: 0x04000000 to 0x04100000 */
+#define TW_PEND       (TW_FB + (300u * 512u + 100u) * 2u)   /* stand-in word, texture row 300 */
+#define TW_CELL_FB    0x041C0000u   /* 8888, stride 512: the depth, mip and taken cells */
+#define TW_MIP_TEX    0x041A8000u
+#define TW_TAKE_TEX   0x041E0000u
+#define TW_LINES      240u
+#define TW_TRIS       30u
+#define TW_PRIMS      3u            /* textured PRIMs of the scene */
+/* Through mode: u16 UV, 8888 colour, s16 x and y, u16 z: 4 + 4 + 6, padded to 16 bytes. */
+#define TW_VT         (2u | (7u << 2) | (2u << 7) | (1u << 23))
+#define TW_VSTRIDE    16u
+
+static uint32_t s_tw_v, s_tw_rng;
+static uint32_t tw_vtx(int u, int v, uint32_t color, int x, int y, uint16_t z) {
+    const uint32_t a = s_tw_v;
+    const uint16_t uv[2] = { (uint16_t)u, (uint16_t)v };
+    const int16_t pos[2] = { (int16_t)x, (int16_t)y };
+    memcpy(SR_HOST(a), uv, sizeof uv);
+    memcpy(SR_HOST(a + 4u), &color, sizeof color);
+    memcpy(SR_HOST(a + 8u), pos, sizeof pos);
+    memcpy(SR_HOST(a + 12u), &z, sizeof z);
+    memset(SR_HOST(a + 14u), 0, 2u);
+    s_tw_v += TW_VSTRIDE;
+    return a;
+}
+static int tw_rand(int lo, int hi) {
+    s_tw_rng = s_tw_rng * 1664525u + 1013904223u;
+    return lo + (int)((s_tw_rng >> 8) % (uint32_t)(hi - lo + 1));
+}
+
+/* The backend stand-in: s_tw_word's s_tw_n bytes are newer in the "renderer" than in guest
+ * VRAM while s_tw_pending; vram_read of any span holding them writes them over guest VRAM.
+ * Every primitive is declined, except a sprite with red 1 while s_tw_take is set: that one is
+ * taken, and leaves s_tw_take_word pending with s_tw_take_value. */
+static uint32_t s_tw_word, s_tw_value, s_tw_n, s_tw_take_word, s_tw_take_value;
+static int s_tw_pending, s_tw_take;
+static unsigned s_tw_reads, s_tw_hooks, s_tw_taken;
+static int tw_overlaps(uint32_t addr, uint32_t bytes) {
+    return (uint64_t)addr < (uint64_t)s_tw_word + s_tw_n && s_tw_word < (uint64_t)addr + bytes;
+}
+static int tw_vram_read(uint32_t addr, uint32_t bytes) {
+    s_tw_reads++;
+    if (s_tw_pending && tw_overlaps(addr, bytes)) {
+        memcpy(SR_HOST(s_tw_word), &s_tw_value, s_tw_n);
+        s_tw_pending = 0;
+    }
+    return 1;
+}
+static int tw_vram_quiet(uint32_t addr, uint32_t bytes) { return !(s_tw_pending && tw_overlaps(addr, bytes)); }
+static int tw_vram_pending(void) { return 1; }
+static int tw_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    (void)a; (void)b; (void)c; (void)persp;
+    s_tw_hooks++;
+    return 0;
+}
+static int tw_line(const GeVtx *a, const GeVtx *b, int persp) {
+    (void)a; (void)b; (void)persp;
+    s_tw_hooks++;
+    return 0;
+}
+static int tw_point(const GeVtx *a, int persp) { (void)a; (void)persp; s_tw_hooks++; return 0; }
+static int tw_sprite(const GeVtx *a, const GeVtx *b, int persp) {
+    (void)a; (void)persp;
+    s_tw_hooks++;
+    if (s_tw_take && b->r == 1) {
+        s_tw_taken++;
+        s_tw_word = s_tw_take_word;
+        s_tw_value = s_tw_take_value;
+        s_tw_n = 4u;
+        s_tw_pending = 1;
+        sr_vram_mark_renderer_pending();
+        return 1;
+    }
+    return 0;
+}
+static void tw_flush(const char *reason) { (void)reason; }
+static void tw_vram_dirty(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; }
+
+static GeGpuHooks tw_hooks(int quiet) {
+    GeGpuHooks h;
+    memset(&h, 0, sizeof h);
+    h.tri = tw_tri; h.sprite = tw_sprite; h.line = tw_line; h.point = tw_point;
+    h.flush = tw_flush; h.vram_dirty = tw_vram_dirty;
+    h.vram_read = tw_vram_read; h.vram_pending = tw_vram_pending;
+    h.vram_read_quiet = quiet ? tw_vram_quiet : NULL;
+    return h;
+}
+
+static void tw_state(uint32_t fbp, uint32_t fbfmt) {
+    W(0x10, 0x080000u);                     /* BASE */
+    W(0x13, 0u);
+    W(0x9C, fbp & 0xFFFFFFu); W(0x9D, ((fbp >> 8) & 0xFF0000u) | 512u);
+    W(0xD2, fbfmt);
+    W(0x9E, TW_ZBP); W(0x9F, 512u);
+    W(0xD4, 0u); W(0xD5, (271u << 10) | 479u);
+    W(0xD6, 0u); W(0xD7, 0xFFFFu);
+    W(0x1D, 0u);                            /* no culling */
+    for (uint32_t c = 0x20; c <= 0x28; c++) W(c, 0u);
+    W(0x23, 1u); W(0xDE, 1u); W(0xE7, 0u);  /* depth test always, depth writes on */
+    W(0xD3, 0u);
+    W(0x50, 1u);                            /* Gouraud */
+    W(0x12, TW_VT);
+}
+
+static void tw_texture(uint32_t addr, uint32_t bufw, uint32_t wlog2, uint32_t hlog2,
+                       uint32_t fmt, uint32_t func) {
+    W(0xA0, addr & 0xFFFFFFu); W(0xA8, ((addr >> 8) & 0xFF0000u) | bufw);
+    W(0xB8, (hlog2 << 8) | wlog2);
+    W(0xC2, 0u); W(0xC3, fmt);
+    W(0xC6, 0u); W(0xC7, 0x101u);           /* nearest, clamp both ways */
+    W(0xC8, 0u); W(0xC9, func); W(0xCB, 0u);
+    W(0x1E, 1u);
+}
+
+static void tw_build_scene(void) {
+    s_tw_v = TW_VERTS;
+    s_tw_rng = 0x3308u;
+    const uint32_t clear = tw_vtx(0, 0, 0xFF000000u, 0, 0, 0x1000u);
+    (void)tw_vtx(0, 0, 0xFF000000u, 480, 272, 0x1000u);
+    const uint32_t lines = s_tw_v;
+    for (unsigned i = 0; i < TW_LINES; i++) {
+        const int x = tw_rand(0, 479), y = tw_rand(0, 271);
+        const uint32_t c = 0x80000000u | (uint32_t)tw_rand(0, 0xFFFFFF);
+        (void)tw_vtx(tw_rand(0, 560), tw_rand(0, 560), c, x, y, (uint16_t)tw_rand(0, 0xFFFF));
+        (void)tw_vtx(tw_rand(0, 560), tw_rand(0, 560), c ^ 0x00FFFFFFu,
+                     x + tw_rand(-12, 12), y + tw_rand(-12, 12), (uint16_t)tw_rand(0, 0xFFFF));
+    }
+    const uint32_t tris = s_tw_v;
+    for (unsigned i = 0; i < TW_TRIS; i++) {
+        const int x = tw_rand(0, 440), y = tw_rand(0, 232);
+        for (unsigned k = 0; k < 3u; k++)
+            (void)tw_vtx(tw_rand(0, 540), tw_rand(0, 540), 0x80000000u | (uint32_t)tw_rand(0, 0xFFFFFF),
+                         x + tw_rand(0, 40), y + tw_rand(0, 40), (uint16_t)tw_rand(0, 0xFFFF));
+    }
+    /* The stand-in's word (texel 100, 300), the clamped last texel (511, 511), and target rows
+     * the lines and triangles drew. */
+    const uint32_t sprites = s_tw_v;
+    (void)tw_vtx(64, 280, 0x80FFFFFFu, 200, 100, 0x2000u);
+    (void)tw_vtx(192, 344, 0x80FFFFFFu, 328, 164, 0x2000u);
+    (void)tw_vtx(500, 500, 0x80FFFFFFu, 20, 200, 0x2000u);
+    (void)tw_vtx(520, 520, 0x80FFFFFFu, 40, 220, 0x2000u);
+    (void)tw_vtx(0, 0, 0x80FFFFFFu, 400, 10, 0x2000u);
+    (void)tw_vtx(64, 64, 0x80FFFFFFu, 464, 74, 0x2000u);
+
+    s_pc = TW_LIST;
+    tw_state(TW_FB, 1u);                    /* 5551 */
+    W(0xD3, 1u | 0x400u);                   /* clear mode: depth only */
+    prim(6u, 2u, clear);
+    W(0xD3, 0u);
+    W(0x21, 1u); W(0xDF, 0x000032u);        /* blend: src alpha, one minus src alpha, add */
+    tw_texture(TW_FB, 512u, 9u, 9u, 1u, 3u);   /* 5551, replace RGB */
+    prim(1u, 2u * TW_LINES, lines);
+    prim(3u, 3u * TW_TRIS, tris);
+    prim(6u, 6u, sprites);
+    W(0x0F, 0u);
+    W(0x0C, 0u);
+}
+
+static void tw_fill_scene_vram(void) {
+    for (uint32_t i = 0; i < 512u * 512u; i++) {
+        const uint16_t p = (uint16_t)(((i * 2654435761u) >> 17) | 0x8000u);
+        memcpy(SR_HOST(TW_FB + i * 2u), &p, sizeof p);
+    }
+}
+
+typedef struct {
+    unsigned reads, hooks;
+    unsigned long slow, window_reads, windows, refusals;
+} TwCounts;
+
+/* One run of `list` from the state `prepare` sets, with the window on or off; VRAM to
+ * 0x04100000 (depth materialized) and the GE state afterwards go to `vram` and `state`. */
+static int tw_run(uint32_t list, const GeGpuHooks *hooks, int window, uint8_t *vram,
+                  GeState *state, TwCounts *c) {
+    env_set("SR_GE_TEX_WINDOW_DISABLE", window ? NULL : "1");
+    ge_tex_window_reload_env();
+    const unsigned long slow0 = g_ge_tex_slow_reads, wr0 = g_ge_tex_window_reads;
+    const unsigned long win0 = g_ge_tex_windows, ref0 = g_ge_tex_window_refusals;
+    s_tw_reads = s_tw_hooks = 0u;
+    if (hooks) ge_set_gpu_hooks(hooks);
+    sr_vram_mark_renderer_pending();
+    const int ok = ge_run_list(list, 0) == 0;
+    if (hooks) ge_set_gpu_hooks(NULL);
+    c->reads = s_tw_reads;
+    c->hooks = s_tw_hooks;
+    c->slow = g_ge_tex_slow_reads - slow0;
+    c->window_reads = g_ge_tex_window_reads - wr0;
+    c->windows = g_ge_tex_windows - win0;
+    c->refusals = g_ge_tex_window_refusals - ref0;
+    const int materialized = ge_zbuf_materialize_current();
+    if (vram) memcpy(vram, SR_HOST(0x04000000u), TW_VRAM_BYTES);
+    if (state) memcpy(state, ge_state_ptr(), sizeof *state);
+    return ok && materialized;
+}
+
+static size_t tw_differing(const uint8_t *a, const uint8_t *b) {
+    size_t n = 0;
+    for (size_t i = 0; i < TW_VRAM_BYTES; i += 4u)
+        if (memcmp(a + i, b + i, 4u) != 0) n++;
+    return n;
+}
+
+static void tw_scene(const char *name, int quiet, uint8_t *vram[2]) {
+    GeGpuHooks hooks = tw_hooks(quiet);
+    static GeState state[2];
+    TwCounts c[2];
+    int pending_left[2], ok[2];
+    tw_build_scene();
+    for (int leg = 0; leg < 2; leg++) {   /* leg 0: window on; leg 1: off */
+        tw_fill_scene_vram();
+        s_tw_word = TW_PEND; s_tw_value = 0x801F801Fu; s_tw_n = 4u; s_tw_pending = 1;
+        s_tw_take = 0;
+        ok[leg] = tw_run(TW_LIST, &hooks, leg == 0, vram[leg], &state[leg], &c[leg]);
+        pending_left[leg] = s_tw_pending;
+    }
+    char what[200];
+    const size_t differing = tw_differing(vram[0], vram[1]);
+    snprintf(what, sizeof what, "the list failed (window %d, per-texel %d)", ok[0], ok[1]);
+    expect(ok[0] && ok[1], name, what);
+    snprintf(what, sizeof what, "the window changed VRAM: %zu differing words", differing);
+    expect(differing == 0u, name, what);
+    expect(memcmp(&state[0], &state[1], sizeof state[0]) == 0, name, "the window changed the GE state");
+    expect(!pending_left[0] && !pending_left[1], name, "the stand-in's word was never read");
+    expect(c[0].hooks > TW_LINES && c[0].hooks == c[1].hooks, name,
+           "the stand-in did not see every primitive declined");
+    snprintf(what, sizeof what, "too few texels on the per-texel leg: %lu checked loads", c[1].slow);
+    expect(c[1].slow > 10000ul && c[1].windows == 0ul && c[1].window_reads == 0ul, name, what);
+    /* The backend's vram_read calls the texels cost. ge.c's colour loads (the blend reads its
+     * destination) take the checked load in both legs; on the per-texel leg each texel load
+     * adds one call. So the window leg's texel calls are its calls less the other leg's
+     * non-texel calls. */
+    const long texel_reads[2] = { (long)c[0].reads - ((long)c[1].reads - (long)c[1].slow), (long)c[1].slow };
+    if (quiet) {
+        snprintf(what, sizeof what, "a texture span was not quiet after its settle: %lu refused", c[0].refusals);
+        expect(c[0].refusals == 0ul, name, what);
+        snprintf(what, sizeof what, "a textured primitive opened no window: %lu windows for %u PRIMs",
+                 c[0].windows, TW_PRIMS);
+        expect(c[0].windows == TW_PRIMS, name, what);
+        snprintf(what, sizeof what, "texel loads took the checked load beside the window: %lu", c[0].slow);
+        expect(c[0].slow == 0ul && c[0].window_reads == c[1].slow, name, what);
+        snprintf(what, sizeof what, "more than one backend vram_read per textured primitive for its texels: "
+                 "%ld for %u", texel_reads[0], TW_PRIMS);
+        expect(texel_reads[0] >= 0 && texel_reads[0] <= (long)TW_PRIMS, name, what);
+        /* The bound is one the per-texel load cannot meet. */
+        expect(texel_reads[1] > 100l * (long)TW_PRIMS, name, "the per-texel leg met the window's bound");
+    } else {
+        snprintf(what, sizeof what, "an unquiet span was windowed: %lu windows, %lu refused, %lu checked "
+                 "loads (per-texel %lu)", c[0].windows, c[0].refusals, c[0].slow, c[1].slow);
+        expect(c[0].windows == 0ul && c[0].refusals == TW_PRIMS && c[0].slow == c[1].slow, name, what);
+    }
+    printf("TEX_WINDOW %s differing=%zu texels=%lu window[windows=%lu refused=%lu slow=%lu vram_reads=%u "
+           "texel_vram_reads=%ld] per_texel[slow=%lu vram_reads=%u texel_vram_reads=%ld]\n", name, differing,
+           c[1].slow, c[0].windows, c[0].refusals, c[0].slow, c[0].reads, texel_reads[0], c[1].slow, c[1].reads,
+           texel_reads[1]);
+}
+
+/* depth: texel (u, v) of the 16 x 8 5650 texture at the depth surface's base is the depth
+ * word of pixel (u + 32, v + 8) (the surface's XOR of bits 6 and 13). Sprite 1 writes depth
+ * TW_Z1 there, sampling the same texture; sprite 2, in the same PRIM, must show TW_Z1. */
+#define TW_Z1 0x5A5Au
+static uint32_t tw_expand565(uint16_t c) {
+    const uint32_t r = c & 31u, g = (c >> 5) & 63u, b = (c >> 11) & 31u;
+    return ((r << 3) | (r >> 2)) | (((g << 2) | (g >> 4)) << 8) | (((b << 3) | (b >> 2)) << 16);
+}
+static void tw_depth_cell(void) {
+    s_tw_v = TW_VERTS;
+    const uint32_t clear = tw_vtx(0, 0, 0xFF000000u, 0, 0, 0u);
+    (void)tw_vtx(0, 0, 0xFF000000u, 480, 272, 0u);
+    const uint32_t sprites = s_tw_v;
+    (void)tw_vtx(0, 0, 0xFFFFFFFFu, 32, 8, (uint16_t)TW_Z1);
+    (void)tw_vtx(16, 8, 0xFFFFFFFFu, 48, 16, (uint16_t)TW_Z1);
+    (void)tw_vtx(0, 0, 0xFFFFFFFFu, 200, 200, 0x1111u);
+    (void)tw_vtx(16, 8, 0xFFFFFFFFu, 216, 208, 0x1111u);
+    s_pc = TW_LIST;
+    tw_state(TW_CELL_FB, 3u);
+    W(0xD3, 1u | 0x400u);
+    prim(6u, 2u, clear);
+    W(0x0C, 0u);
+    s_pc = TW_LIST2;
+    tw_state(TW_CELL_FB, 3u);
+    tw_texture(0x04000000u | TW_ZBP, 512u, 4u, 3u, 0u, 0x103u);   /* 5650, replace RGBA */
+    prim(6u, 4u, sprites);
+    W(0x0C, 0u);
+    for (int leg = 0; leg < 2; leg++) {
+        TwCounts c;
+        int ok = tw_run(TW_LIST, NULL, leg == 0, NULL, NULL, &c);   /* depth clean afterwards */
+        ok = ok && tw_run(TW_LIST2, NULL, leg == 0, NULL, NULL, &c);
+        const uint32_t want = tw_expand565((uint16_t)TW_Z1);
+        unsigned good = 0;
+        for (unsigned y = 200; y < 208u; y++)
+            for (unsigned x = 200; x < 216u; x++)
+                good += (MEM_R32(TW_CELL_FB + (y * 512u + x) * 4u) & 0x00FFFFFFu) == want;
+        char what[160];
+        snprintf(what, sizeof what, "a texel read stale depth (window %s): %u of 128 pixels show the "
+                 "depth the PRIM wrote", leg == 0 ? "on" : "off", good);
+        expect(ok && good == 128u, "tex_window[depth]", what);
+        if (leg == 0) {
+            snprintf(what, sizeof what, "the span inside the depth surface was not refused: %lu windows, "
+                     "%lu refused", c.windows, c.refusals);
+            expect(c.windows == 0ul && c.refusals == 1ul, "tex_window[depth]", what);
+        }
+    }
+}
+
+static void tw_mip_cell(void) {
+    for (unsigned v = 0; v < 8u; v++)
+        for (unsigned u = 0; u < 8u; u++)
+            MEM_W32(TW_MIP_TEX + (v * 8u + u) * 4u, 0xFF0000FFu);             /* level 0 red */
+    for (unsigned v = 0; v < 4u; v++)
+        for (unsigned u = 0; u < 4u; u++)
+            MEM_W32(TW_MIP_TEX + 0x1000u + (v * 4u + u) * 4u, 0xFF00FF00u);   /* level 1 green */
+    s_tw_v = TW_VERTS;
+    const uint32_t sprite = tw_vtx(0, 0, 0xFFFFFFFFu, 16, 16, 0u);
+    (void)tw_vtx(8, 8, 0xFFFFFFFFu, 24, 24, 0u);
+    s_pc = TW_LIST;
+    tw_state(TW_CELL_FB, 3u);
+    W(0x23, 0u);
+    tw_texture(TW_MIP_TEX, 8u, 3u, 3u, 3u, 0x103u);
+    W(0xA1, (TW_MIP_TEX + 0x1000u) & 0xFFFFFFu);
+    W(0xA9, (((TW_MIP_TEX + 0x1000u) >> 8) & 0xFF0000u) | 4u);
+    W(0xB9, (2u << 8) | 2u);
+    W(0xC2, 1u << 16);                      /* highest level 1 */
+    W(0xC6, 4u);                            /* nearest within a level, mip levels on */
+    W(0xC8, 1u | (16u << 16));              /* constant level 1 */
+    prim(6u, 2u, sprite);
+    W(0x0C, 0u);
+    for (int leg = 0; leg < 2; leg++) {
+        TwCounts c;
+        const int ok = tw_run(TW_LIST, NULL, leg == 0, NULL, NULL, &c);
+        unsigned green = 0;
+        for (unsigned y = 16; y < 24u; y++)
+            for (unsigned x = 16; x < 24u; x++)
+                green += (MEM_R32(TW_CELL_FB + (y * 512u + x) * 4u) & 0x00FFFFFFu) == 0x0000FF00u;
+        char what[160];
+        snprintf(what, sizeof what, "level 1 read another level's texels (window %s): %u of 64 pixels green",
+                 leg == 0 ? "on" : "off", green);
+        expect(ok && green == 64u, "tex_window[mip]", what);
+        if (leg == 0) expect(c.windows == 1ul, "tex_window[mip]", "level 1 opened no window");
+    }
+}
+
+static void tw_taken_cell(void) {
+    GeGpuHooks hooks = tw_hooks(1);
+    s_tw_v = TW_VERTS;
+    const uint32_t sprites = s_tw_v;
+    (void)tw_vtx(0, 0, 0xFFFFFFFFu, 0, 0, 0u);
+    (void)tw_vtx(16, 16, 0xFFFFFFFFu, 16, 16, 0u);
+    (void)tw_vtx(0, 0, 0xFF000001u, 16, 0, 0u);            /* red 1: the stand-in takes it */
+    (void)tw_vtx(16, 16, 0xFF000001u, 32, 16, 0u);
+    (void)tw_vtx(0, 0, 0xFFFFFFFFu, 32, 0, 0u);
+    (void)tw_vtx(16, 16, 0xFFFFFFFFu, 48, 16, 0u);
+    s_pc = TW_LIST;
+    tw_state(TW_CELL_FB, 3u);
+    tw_texture(TW_TAKE_TEX, 16u, 4u, 4u, 3u, 0x103u);
+    prim(6u, 6u, sprites);
+    W(0x0C, 0u);
+    for (int leg = 0; leg < 2; leg++) {
+        for (unsigned i = 0; i < 256u; i++) MEM_W32(TW_TAKE_TEX + i * 4u, 0xFFFF0000u);   /* blue */
+        s_tw_pending = 0;
+        s_tw_take = 1;
+        s_tw_take_word = TW_TAKE_TEX + (5u * 16u + 5u) * 4u;
+        s_tw_take_value = 0xFF0000FFu;                                                 /* red */
+        s_tw_taken = 0u;
+        TwCounts c;
+        const int ok = tw_run(TW_LIST, &hooks, leg == 0, NULL, NULL, &c);
+        s_tw_take = 0;
+        const uint32_t before = MEM_R32(TW_CELL_FB + (5u * 512u + 5u) * 4u) & 0x00FFFFFFu;
+        const uint32_t after = MEM_R32(TW_CELL_FB + (5u * 512u + 37u) * 4u) & 0x00FFFFFFu;
+        char what[200];
+        snprintf(what, sizeof what, "a texel was read past a primitive the backend took (window %s): "
+                 "before 0x%06" PRIx32 ", after 0x%06" PRIx32 ", taken %u, left pending %d",
+                 leg == 0 ? "on" : "off", before, after, s_tw_taken, s_tw_pending);
+        expect(ok && s_tw_taken == 1u && before == 0x00FF0000u && after == 0x000000FFu && !s_tw_pending,
+               "tex_window[taken]", what);
+    }
+}
+
+static void test_ge_tex_window(void) {
+    uint8_t *vram[2] = { (uint8_t *)malloc(TW_VRAM_BYTES), (uint8_t *)malloc(TW_VRAM_BYTES) };
+    if (!vram[0] || !vram[1]) {
+        expect(0, "tex_window", "out of memory");
+    } else {
+        tw_scene("tex_window[scene]", 1, vram);
+        tw_scene("tex_window[unquiet]", 0, vram);
+        tw_depth_cell();
+        tw_mip_cell();
+        tw_taken_cell();
+    }
+    free(vram[0]);
+    free(vram[1]);
+    env_set("SR_GE_TEX_WINDOW_DISABLE", NULL);
+    ge_tex_window_reload_env();
+}
+
 /* ---- --bench: disarmed flight recorder cost on the GE paths (#320) ---- */
 
 #define LIST_BENCH       0x08120000u
@@ -4664,6 +5091,7 @@ int main(int argc, char **argv) {
         test_ge_vram_capture(dir);
     }
     test_ge_motion_tap();
+    test_ge_tex_window();
     test_ge_vertex_cache_benchmark();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "

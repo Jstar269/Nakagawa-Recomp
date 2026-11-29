@@ -48,6 +48,12 @@ typedef enum SrPerfGeEvent {
     SR_PERF_GE_SNAPSHOT_REQUEST,
     SR_PERF_GE_SNAPSHOT_CACHE_HIT,
     SR_PERF_GE_SNAPSHOT_COPIED,
+    /* ge.c's texel reads (#3308): loads of a VRAM texel that took the checked load while a
+     * VRAM read was pending, texture spans settled once and then read as they are, and every
+     * sr_ge_vram_read_prepare call (texel or not). */
+    SR_PERF_GE_TEX_SLOW_READ,
+    SR_PERF_GE_TEX_WINDOW,
+    SR_PERF_GE_VRAM_READ_PREPARE,
     SR_PERF_GE_EVENT_COUNT,
 } SrPerfGeEvent;
 

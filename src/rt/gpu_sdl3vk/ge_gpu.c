@@ -1037,6 +1037,10 @@ unsigned long s_cnt_present_gpu = 0;
  * Unused by the recomp/runtime; kept available for downstream tools/diffing. */
 unsigned long sr_submit_count(void) { return s_cnt_submit; }
 static unsigned long s_cnt_present_cpu = 0, s_cnt_rtt = 0, s_cnt_rtt_direct = 0;
+/* Direct render-target binds (#3308) whose texture rows reach past the target's FB_H rows (the
+ * image clamps those texels to its last row, where ge.c reads guest VRAM), and those that
+ * sample the target being drawn (the snapshot path). Printed as rtt_past and rtt_own. */
+static unsigned long s_cnt_rtt_past = 0, s_cnt_rtt_own = 0;
 /* One count over every target image change and depth write, so a texture read whose address lies
  * in both a colour target and a depth buffer can tell which was written last (depth_containing). */
 static uint64_t s_write_seq = 0;
@@ -3515,13 +3519,13 @@ static void stats_emit(int final) {
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
             "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
-            "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d "
+            "rtt_past=%lu rtt_own=%lu present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
             "movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
             s_cnt_submit ? (double)s_cnt_batches / (double)s_cnt_submit : 0.0,
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
-            s_cnt_rtt, s_cnt_snap,
+            s_cnt_rtt, s_cnt_snap, s_cnt_rtt_past, s_cnt_rtt_own,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
             s_cnt_dirty, s_cnt_xferblit, s_pipe_n, s_tex_n,
             (unsigned long long)s_cnt_tex_invalidations,
@@ -8258,6 +8262,8 @@ static void build_state(int persp, int sprite, Batch *b) {
                 b->pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1) |
                                            ((g->tex_filter & 1u) << 2) | (((g->tex_filter >> 8) & 1u) << 3)) << 24);
                 s_cnt_rtt_direct++;
+                if (pix / src->stride + g->tex_h > FB_H) s_cnt_rtt_past++;
+                if (src == s_cur) s_cnt_rtt_own++;
                 if (pset) {
                     b->pset = pset;
                     b->pc.cfg[1] |= (int32_t)(1u << 28);
