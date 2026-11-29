@@ -2804,6 +2804,61 @@
         "overflow_oob_mutation_kill": "NOT_RUN"
       },
       "status": "PARTIAL"
+    },
+    {
+      "boundary": "Deterministic PGF writer CLI glyph-set JSON reader",
+      "id": "python-pgf-writer-json-reader",
+      "entry": "tools/pgf_writer.py:_read_glyph_set_json; tools/pgf_writer.py:_glyph_from_dict; tools/pgf_writer.py:_main",
+      "source_paths": [
+        "tools/pgf_writer.py"
+      ],
+      "test_paths": [
+        "tools/test_pgf_writer.py"
+      ],
+      "max_input": "tools/pgf_writer.py:MAX_GLYPH_SET_JSON_BYTES = 64 MiB (4 * MAX_IMAGE_SIZE, sized for the JSON text of a full 16 MiB PGF container's 4-bit nibbles), enforced by opening the JSON file once and reading at most MAX_GLYPH_SET_JSON_BYTES + 1 bytes; emitted PGF output remains capped at tools/pgf_writer.py:MAX_IMAGE_SIZE (16 MiB).",
+      "tables_nesting": "Top-level object with a flat glyphs array of glyph objects; unknown keys, missing fields, non-integer/bool metrics, duplicate code points, and out-of-range samples are refused.",
+      "arithmetic": {
+        "safe": "SAFE",
+        "evidence": [
+          "tools/pgf_writer.py:_read_glyph_set_json",
+          "tools/pgf_writer.py:_resolve",
+          "tools/pgf_writer.py:build_pgf"
+        ]
+      },
+      "allocation_time": "Single bounded JSON read up to MAX_GLYPH_SET_JSON_BYTES + 1 bytes; standard json.loads followed by strict per-glyph validation and RLE encoding.",
+      "failure_atomicity": "Oversized, non-UTF-8, malformed, or policy-violating glyph sets raise PgfWriteError (CLI exit 2) before writing the output PGF file.",
+      "harness": "tools/test_pgf_writer.py:GlyphSetInputBoundsTests",
+      "gap": "CLI JSON input is byte-bounded with exact-limit, limit + 1, and read-size tests; json.loads has no separate nesting or duplicate-key pre-scan, and there is no seeded mutation or sanitizer campaign.",
+      "malformed_input_coverage": [
+        "Exact-limit acceptance, limit + 1 glyph-set-too-large refusal (CLI exit 2 without writing output), read-size verification, and deterministic refusal of invalid glyph fields, metrics, dimensions, and denied font names."
+      ],
+      "resource_gaps": [
+        "No explicit JSON nesting depth or duplicate-key pre-scan before json.loads in tools/pgf_writer.py:_read_glyph_set_json.",
+        "No seeded mutation or sanitizer campaign for this Python glyph-set JSON reader."
+      ],
+      "campaigns": {
+        "deterministic_regression": {
+          "status": "IN_CI",
+          "tests": [
+            "tools/test_pgf_writer.py"
+          ],
+          "runner": "Python unit-test shards in .github/workflows/ci.yml"
+        },
+        "seeded_mutations": {
+          "status": "NOT_AVAILABLE",
+          "tests": [],
+          "campaign": "No dedicated seeded byte-mutation campaign located."
+        },
+        "sanitizer": {
+          "status": "NOT_COVERED",
+          "target": null,
+          "instrumentation": "No sanitizer campaign for this Python parser route.",
+          "ci": false
+        },
+        "coverage_guided_fuzzer": "NOT_CONFIGURED",
+        "overflow_oob_mutation_kill": "NOT_RUN"
+      },
+      "status": "PARTIAL"
     }
   ],
   "campaign_facts": {

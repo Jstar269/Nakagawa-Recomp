@@ -64,6 +64,8 @@ DEFAULT_FONT_NAME = "Nakagawa Synthetic"
 DEFAULT_FONT_TYPE = "SYNTHETIC-FIXTURE"
 
 MAX_IMAGE_SIZE = 16 * 1024 * 1024
+#: Maximum glyph-set JSON input size (64 MiB = 4 * MAX_IMAGE_SIZE): holds JSON text for a full 16 MiB PGF container's 4-bit nibbles.
+MAX_GLYPH_SET_JSON_BYTES = 4 * MAX_IMAGE_SIZE
 MAX_COUNT = 1 << 20
 MAX_EDGE = 127
 #: The header stores each deduplicated metric table's entry count in one byte
@@ -647,13 +649,30 @@ def _font_option(document: dict[str, object], key: str, default: str) -> str:
     return value
 
 
+def _read_glyph_set_json(path: Path) -> object:
+    """Open *path* once and read at most ``MAX_GLYPH_SET_JSON_BYTES``, refusing larger files."""
+    limit = MAX_GLYPH_SET_JSON_BYTES
+    with path.open("rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise _refuse(
+            "glyph-set-too-large",
+            f"{path.name} exceeds the {limit}-byte glyph-set JSON input limit",
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _refuse("unsupported-input", f"{path.name} is not valid UTF-8: {exc}") from exc
+    return json.loads(text)
+
+
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Write a deterministic PGF from a JSON glyph set.")
     parser.add_argument("output", type=Path, help="destination .pgf path")
     parser.add_argument("glyph_set", type=Path, help="JSON object with a 'glyphs' array")
     args = parser.parse_args(argv)
     try:
-        document = json.loads(args.glyph_set.read_text(encoding="utf-8"))
+        document = _read_glyph_set_json(args.glyph_set)
         if not isinstance(document, dict) or not isinstance(document.get("glyphs"), list):
             raise _refuse("unsupported-input", "glyph set must be a JSON object with a 'glyphs' array")
         image = build_pgf(
