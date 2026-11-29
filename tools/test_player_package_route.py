@@ -1712,12 +1712,19 @@ class TestPlayerPackageRoute(unittest.TestCase):
         No game data and no key outside the built-in table: the guest is generated from
         the committed tests/fixtures/display_smoke recipe, and the seal reads the table at run
         time.
+
+        The guest is the recipe's double-buffered layout: it draws each frame into the buffer
+        it does not show, so every present shows one whole frame. The single-buffered layout
+        draws over the frame on screen, and a VBLANK that comes while it draws presents that
+        picture part drawn (#2997), which counts as a present: on a busy host this route then
+        failed at a different pixel each run, or stopped at FRAMES presents before the
+        guest's last frame (#3159).
         """
         self.skip_if_toolchain_unavailable()
         before = tracked_status()
 
         elf_bytes = fixed_address_exec_elf(
-            align_executable((self.fixture_dir / "guest.prx").read_bytes()),
+            align_executable(display_smoke_generator.build_prx(FRAMES, double_buffer=True)),
             LOW_FIXED_ADDRESS_BASE,
         )
         sealed = seal_with_builtin_table(elf_bytes)
