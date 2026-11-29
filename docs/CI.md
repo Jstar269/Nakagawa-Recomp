@@ -801,10 +801,14 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
-pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Four
+pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Five
 mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
-(`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
+(`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-handover-run-mutants` breaks the one software-fallback
+handover per run of software primitives (#3308) seven ways (`SR_GPU_HANDOVER_MUTANT`, the handover-run case,
+which also runs alone at scale 4 and on both destination-read paths: a run that ended still serves, and the run
+not ended at GPU work, at an `fbp` change, at a readback or a present, at a list end or at a `zbp` change, or
+never used), `gpu-coherence-pcache-mutant` makes pipelines bypass the
 pipeline cache (pipeline-cache-cold), and `gpu-dst-read-mutants` breaks the destination-read paths sixteen ways
 (`SR_GPU_DSTREAD_MUTANT`; mutants 1 to 3 and 5 to 17 run on the interlock path and are a SKIP on a device without it,
 which fails the hosted step, whose lavapipe device has it; 8 and 9 break the host twin's use of the interlock, 10 runs mutant 9 with the

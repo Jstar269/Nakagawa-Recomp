@@ -6835,6 +6835,368 @@ static int coherence_run_points(void) {
     return 1;
 }
 
+/* One software-fallback handover per run of software primitives (#3308 stage 2, s_handover_run).
+ * Each cell is one production list (ge_run_list into the hooks) of textured lines, which stay on
+ * ge.c (GEGPU_FALLBACK_LINE: they texture from their own framebuffer, or with linear filtering),
+ * among GPU primitives (flat unblended sprites and clear-mode depth fills, which the GPU draws).
+ * The lines are blended (5551, source alpha), Gouraud-shaded and depth-tested (GEQUAL, writes
+ * on), so a handover that is skipped where it is needed changes their colour, their texels or
+ * their depth test. Every cell runs three ways from the same guest VRAM: with one handover per
+ * run, with one per primitive (the run off, SR_GPU_HANDOVER_RUN_DISABLE's path), and through ge.c
+ * alone. Both colour targets and both depth surfaces must be byte-identical on all three, and the
+ * run must make exactly the cell's number of handovers, where the per-primitive path makes one per
+ * line, and the same target readbacks and uploads as that path (a handover the run skips has nothing
+ * to copy). Each list fills every depth surface it tests before its first depth-tested draw. Cells:
+ *  - run: a GPU sprite and depth fill, then one PRIM of HOR_RUN_LINES lines: 1 handover;
+ *  - mixed: line PRIMs with GPU sprites between them over the same pixels: one per line PRIM (3);
+ *  - targets: lines on target A, then lines on target B, which the GPU drew, after an fbp change
+ *    and no GPU work between: 2. The lines on B are opaque and sample target A, so no destination
+ *    or texel read of B writes B back on its own: without the handover, ge.c's first line on B
+ *    would be patched into B's image where B is written back first;
+ *  - depths: lines on depth surface Z1, then on Z2, which the GPU filled with a depth the second
+ *    lines fail, after a zbp change and no GPU work between: 2;
+ *  - readback: one PRIM of lines that sample target B, which the GPU drew: the first line's
+ *    texel reads write B back to guest VRAM, which ends the run: 2;
+ *  - present: a list that stalls between two line PRIMs, and target B presented at the stall: 2;
+ *  - lists: two lists of lines, the first one's end between them: 2.
+ * Last, SR_GPU_HANDOVER_RUN_DISABLE=1 must turn the run off and an unset switch leave it on. */
+#define HOR_FB_A 0x140000u                 /* 5551 colour targets, stride 512 (VRAM offsets) */
+#define HOR_FB_B 0x088000u
+#define HOR_Z1 0x000000u                   /* depth surfaces, stride 512 */
+#define HOR_Z2 0x1B0000u
+#define HOR_SPAN (512u * FB_H * 2u)        /* one target's or depth surface's bytes */
+#define HOR_RUN_LINES 2000u
+enum { HOR_RUN, HOR_MIXED, HOR_TARGETS, HOR_DEPTHS, HOR_READBACK, HOR_PRESENT, HOR_LISTS, HOR_CELLS };
+
+static int pcache_set_env(const char *name, const char *value);
+
+static void hor_fb(StpList *l, uint32_t off) {
+    stp_emit(l, 0x9C, (0x04000000u | off) & 0x00FFFFFFu);
+    stp_emit(l, 0x9D, 512u | 0x040000u);
+}
+
+static void hor_zb(StpList *l, uint32_t off) {
+    stp_emit(l, 0x9E, off & 0x00FFFFFFu);
+    stp_emit(l, 0x9F, 512u | 0x040000u);
+}
+
+/* The texture: the 512 x 256 texels of the target at `off`, 5551, clamped, REPLACE of RGB (the
+ * line's alpha blends it), nearest or linear. */
+static void hor_texture(StpList *l, uint32_t off, int linear) {
+    stp_emit(l, 0xA0, (0x04000000u | off) & 0x00FFFFFFu);
+    stp_emit(l, 0xA8, 512u | 0x040000u);
+    stp_emit(l, 0xB8, 9u | (8u << 8));
+    stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, 1);
+    stp_emit(l, 0xC6, linear ? (1u | (1u << 8)) : 0u);
+    stp_emit(l, 0xC7, 1u | (1u << 8));
+    stp_emit(l, 0xC8, 0);
+    stp_emit(l, 0xC9, 3u);
+    stp_emit(l, 0xCB, 0);
+}
+
+static void hor_begin(StpList *l, uint32_t at) {
+    l->dl = (uint32_t *)SR_HOST(at);
+    l->p = 0;
+    stp_emit(l, 0x10, 0x080000u);                          /* BASE: vertices in main RAM */
+    hor_fb(l, HOR_FB_A);
+    hor_zb(l, HOR_Z1);
+    stp_emit(l, 0xD2, 1u);                                 /* 5551 */
+    stp_emit(l, 0xD3, 0);
+    stp_emit(l, 0x1D, 0); stp_emit(l, 0x1E, 0); stp_emit(l, 0x1F, 0);
+    stp_emit(l, 0x20, 0); stp_emit(l, 0x21, 0); stp_emit(l, 0x22, 0);
+    stp_emit(l, 0x23, 1);                                  /* depth test GEQUAL, writes on */
+    stp_emit(l, 0xDE, 7u);
+    stp_emit(l, 0xE7, 0);
+    stp_emit(l, 0x24, 0);
+    stp_emit(l, 0x27, 0);
+    stp_emit(l, 0xE8, 0); stp_emit(l, 0xE9, 0);
+    stp_emit(l, 0x15, 0);
+    stp_emit(l, 0x16, ((FB_H - 1) << 10) | (FB_W - 1));
+    stp_emit(l, 0xD4, 0);
+    stp_emit(l, 0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    stp_emit(l, 0xDF, 2u | (3u << 4));                     /* source alpha, 1 - source alpha */
+    stp_emit(l, 0x50, 1);                                  /* Gouraud */
+}
+
+/* A GPU primitive: a flat unblended sprite at depth z, or (clear) a clear-mode fill of depth only. */
+static void hor_gpu_sprite(StpList *l, uint32_t *vaddr, int clear, uint32_t rgba, float x0, float y0,
+                           float x1, float y1, float z) {
+    stp_emit(l, 0x1E, 0);
+    stp_emit(l, 0x21, 0);
+    if (clear) stp_emit(l, 0xD3, 1u | 0x400u);
+    stp_emit(l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+    stp_sprite(l, vaddr, rgba, x0, y0, x1, y1, z);
+    if (clear) stp_emit(l, 0xD3, 0);
+}
+
+/* A PRIM of `n` textured lines (ge.c's), hashed by `salt`, at depths from `z0` up 20000,
+ * texturing from the target at `tex` (nearest; linear when `linear`), blended unless `opaque`. */
+static void hor_lines_as(StpList *l, uint32_t *vaddr, uint32_t n, uint32_t salt, float z0, uint32_t tex,
+                         int linear, int opaque) {
+    hor_texture(l, tex, linear);
+    stp_emit(l, 0x1E, 1);
+    stp_emit(l, 0x21, opaque ? 0u : 1u);
+    CtpTexVtx *v = (CtpTexVtx *)SR_HOST(*vaddr);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t h0 = wrap_hash(salt + i * 4u), h1 = wrap_hash(salt + i * 4u + 1u);
+        const uint32_t h2 = wrap_hash(salt + i * 4u + 2u), h3 = wrap_hash(salt + i * 4u + 3u);
+        const float x = 20.0f + (float)(h0 % 4400u) / 10.0f, y = 20.0f + (float)(h1 % 2300u) / 10.0f;
+        float dx = (float)((int)(h2 % 25u) - 12), dy = (float)((int)((h2 >> 8) % 25u) - 12);
+        if (dx == 0.0f && dy == 0.0f) dx = 1.0f;
+        const float u = (float)(h3 % 480u), tv = (float)((h3 >> 9) % 240u);
+        const float za = z0 + (float)((h0 >> 16) % 20000u), zb = z0 + (float)((h1 >> 16) % 20000u);
+        v[2u * i] = (CtpTexVtx){ u, tv, wrap_hash(salt + 0x7000u + i * 2u), x, y, za };
+        v[2u * i + 1u] = (CtpTexVtx){ u + dx * 0.75f + 3.0f, tv + dy * 0.5f + 2.0f,
+                                      wrap_hash(salt + 0x7001u + i * 2u), x + dx, y + dy, zb };
+    }
+    stp_emit(l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+    stp_emit(l, 0x01, *vaddr & 0x00FFFFFFu);
+    stp_emit(l, 0x04, (1u << 16) | (2u * n));
+    *vaddr += 2u * n * (uint32_t)sizeof(CtpTexVtx);
+}
+
+static void hor_lines(StpList *l, uint32_t *vaddr, uint32_t n, uint32_t salt, float z0, uint32_t tex,
+                      int linear) {
+    hor_lines_as(l, vaddr, n, salt, z0, tex, linear, 0);
+}
+
+/* The cell's list(s) at 0x08040000 (and 0x08050000 for `lists`). *stall: the word the present cell
+ * stalls on; *soft: the software primitives; *want: the handovers one run per run of them makes. */
+static void hor_list(int cell, uint32_t *stall, unsigned *soft, unsigned *want) {
+    StpList l;
+    uint32_t vaddr = 0x08060000u;
+    hor_begin(&l, 0x08040000u);
+    *stall = 0; *want = 2; *soft = 600;
+    switch (cell) {
+    case HOR_RUN:
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_gpu_sprite(&l, &vaddr, 0, 0xFF2080C0u, 100.0f, 50.0f, 300.0f, 200.0f, 30000.0f);
+        hor_lines(&l, &vaddr, HOR_RUN_LINES, 0x1000u, 20000.0f, HOR_FB_A, 0);
+        *want = 1; *soft = HOR_RUN_LINES;
+        break;
+    case HOR_MIXED:
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        for (uint32_t k = 0; k < 3u; k++) {
+            if (k) hor_gpu_sprite(&l, &vaddr, 0, 0xFF000000u | wrap_hash(0x2100u + k), 40.0f + 60.0f * (float)k,
+                                  30.0f, 260.0f + 60.0f * (float)k, 240.0f, 31000.0f + 4000.0f * (float)k);
+            hor_lines(&l, &vaddr, 400u, 0x2000u + 0x100u * k, 22000.0f + 2000.0f * (float)k, HOR_FB_A, 0);
+        }
+        *want = 3; *soft = 1200;
+        break;
+    case HOR_TARGETS:
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_fb(&l, HOR_FB_B);
+        hor_gpu_sprite(&l, &vaddr, 0, 0xFF40C020u, 30.0f, 30.0f, 450.0f, 240.0f, 20000.0f);
+        hor_fb(&l, HOR_FB_A);
+        hor_lines(&l, &vaddr, 300u, 0x3000u, 24000.0f, HOR_FB_A, 0);
+        hor_fb(&l, HOR_FB_B);
+        /* Opaque, from target A: nothing the lines read on B would write B back by itself. */
+        hor_lines_as(&l, &vaddr, 300u, 0x3100u, 24000.0f, HOR_FB_A, 1, 1);
+        break;
+    case HOR_DEPTHS:
+        hor_zb(&l, HOR_Z2);
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 60000.0f);
+        hor_zb(&l, HOR_Z1);
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_lines(&l, &vaddr, 300u, 0x4000u, 24000.0f, HOR_FB_A, 0);
+        hor_zb(&l, HOR_Z2);
+        hor_lines(&l, &vaddr, 300u, 0x4100u, 24000.0f, HOR_FB_A, 0);
+        break;
+    case HOR_READBACK:
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_fb(&l, HOR_FB_B);
+        hor_gpu_sprite(&l, &vaddr, 0, 0xFFC04010u, 0.0f, 0.0f, 480.0f, (float)FB_H, 20000.0f);
+        hor_fb(&l, HOR_FB_A);
+        hor_lines(&l, &vaddr, 300u, 0x5000u, 24000.0f, HOR_FB_B, 1);
+        *soft = 300;
+        break;
+    case HOR_PRESENT:
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_fb(&l, HOR_FB_B);
+        hor_gpu_sprite(&l, &vaddr, 0, 0xFF1060A0u, 0.0f, 0.0f, 480.0f, (float)FB_H, 20000.0f);
+        hor_fb(&l, HOR_FB_A);
+        hor_lines(&l, &vaddr, 300u, 0x6000u, 24000.0f, HOR_FB_A, 0);
+        *stall = 0x08040000u + 4u * (uint32_t)l.p;
+        hor_lines(&l, &vaddr, 300u, 0x6100u, 24000.0f, HOR_FB_A, 0);
+        break;
+    default: {                                             /* HOR_LISTS */
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_lines(&l, &vaddr, 300u, 0x7000u, 24000.0f, HOR_FB_A, 0);
+        stp_end(&l);
+        hor_begin(&l, 0x08050000u);
+        hor_lines(&l, &vaddr, 300u, 0x7100u, 24000.0f, HOR_FB_A, 0);
+        break;
+    }
+    }
+    stp_emit(&l, 0x1E, 0);
+    stp_emit(&l, 0x21, 0);
+    stp_emit(&l, 0x50, 0);
+    stp_end(&l);
+}
+
+/* Run `cell` from a fresh guest VRAM: `path` 0 through ge.c alone, 1 with one handover per
+ * primitive, 2 with one per run. `out` gets targets A and B and depth surfaces Z1 and Z2, as guest
+ * VRAM holds them after every GPU and ge.c copy is written back. */
+typedef struct HorCounts { unsigned long long made, skipped, fallback_readbacks; unsigned long readbacks, uploads; } HorCounts;
+
+static void hor_run(int cell, int path, uint8_t *out, HorCounts *c) {
+    static const uint32_t spans[4] = { HOR_FB_A, HOR_FB_B, HOR_Z1, HOR_Z2 };
+    uint32_t stall; unsigned soft, want;
+    ge_set_gpu_hooks(&k_hooks);
+    coherence_reset_targets();
+    stp_fill_background(0x04000000u | HOR_FB_A, 1u);
+    stp_fill_background(0x04000000u | HOR_FB_B, 1u);
+    memset(SR_HOST(0x04000000u | HOR_Z1), 0, HOR_SPAN);
+    memset(SR_HOST(0x04000000u | HOR_Z2), 0, HOR_SPAN);
+    sr_gpu_vram_dirty(0x04000000u | HOR_Z1, HOR_SPAN);
+    sr_gpu_vram_dirty(0x04000000u | HOR_Z2, HOR_SPAN);
+    hor_list(cell, &stall, &soft, &want);
+    s_handover_run.on = 0;                                 /* each path starts without a run */
+    const int saved_mode = s_handover_run_mode;
+    s_handover_run_mode = path == 2;
+    const unsigned long long made0 = s_cnt_handovers, skipped0 = s_cnt_handover_skips;
+    const unsigned long readbacks0 = s_cnt_readback, uploads0 = s_cnt_upload;
+    unsigned long long fallback0 = 0;
+    for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) fallback0 += s_replay_stats.fallback_readbacks[r];
+    ge_set_gpu_hooks(path ? &k_hooks : NULL);
+    if (cell == HOR_PRESENT) {
+        g_ge_stall_addr = stall;
+        const uint32_t next = ge_run_list(0x08040000u, 0);
+        g_ge_stall_addr = 0;
+        if (path) (void)gegpu_present(0x04000000u | HOR_FB_B, 1, 512u);
+        (void)ge_run_list(next, 1);
+    } else {
+        (void)ge_run_list(0x08040000u, 0);
+        if (cell == HOR_LISTS) (void)ge_run_list(0x08050000u, 0);
+    }
+    ge_set_gpu_hooks(&k_hooks);
+    c->made = s_cnt_handovers - made0;
+    c->skipped = s_cnt_handover_skips - skipped0;
+    c->readbacks = s_cnt_readback - readbacks0;
+    c->uploads = s_cnt_upload - uploads0;
+    c->fallback_readbacks = 0;
+    for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) c->fallback_readbacks += s_replay_stats.fallback_readbacks[r];
+    c->fallback_readbacks -= fallback0;
+    s_handover_run_mode = saved_mode;
+    /* ge.c's depth first, then the GPU's: a GPU surface newer than ge.c's copy is written over it. */
+    (void)ge_zbuf_materialize_current();
+    if (path) (void)gegpu_capture_materialize();
+    for (int i = 0; i < 4; i++) memcpy(out + (size_t)i * HOR_SPAN, SR_HOST(0x04000000u | spans[i]), HOR_SPAN);
+}
+
+/* The first byte where `a` and `b` differ, named by region and pixel; 0 when they are equal. */
+static unsigned hor_diff(const char *cell, const char *what, const uint8_t *a, const uint8_t *b) {
+    static const char *const regions[4] = { "colour of target A", "colour of target B",
+                                            "depth of surface Z1", "depth of surface Z2" };
+    unsigned bad = 0;
+    for (int r = 0; r < 4; r++) {
+        unsigned n = 0, first = 0;
+        for (uint32_t i = 0; i < 512u * FB_H; i++) {
+            const size_t o = (size_t)r * HOR_SPAN + (size_t)i * 2u;
+            if (a[o] == b[o] && a[o + 1u] == b[o + 1u]) continue;
+            if (!n++) first = i;
+        }
+        if (n) {
+            const size_t o = (size_t)r * HOR_SPAN + (size_t)first * 2u;
+            fprintf(stderr, "gpu coherence selftest [handover-run]: %s: %s differs from %s in %u pixels "
+                            "(first x=%u y=%u: %04x, want %04x)\n", cell, regions[r], what, n, first % 512u,
+                    first / 512u, (unsigned)(a[o] | (a[o + 1u] << 8)), (unsigned)(b[o] | (b[o + 1u] << 8)));
+            bad += n;
+        }
+    }
+    return bad;
+}
+
+static int coherence_run_handover_run(void) {
+    static const char *const names[HOR_CELLS] = { "run", "mixed", "targets", "depths", "readback",
+                                                  "present", "lists" };
+    const size_t bytes = 4u * (size_t)HOR_SPAN;
+    uint8_t *run_out = (uint8_t *)malloc(bytes), *item_out = (uint8_t *)malloc(bytes);
+    uint8_t *ge_out = (uint8_t *)malloc(bytes);
+    if (!run_out || !item_out || !ge_out) { free(run_out); free(item_out); free(ge_out); return 0; }
+    GeState saved = *s_ge;
+    int ok = 1;
+    unsigned min_drawn = UINT32_MAX;
+    unsigned long long run_made = 0, item_made = 0;
+    for (int cell = 0; cell < HOR_CELLS; cell++) {
+        const char *name = names[cell];
+        uint32_t stall; unsigned soft, want;
+        hor_list(cell, &stall, &soft, &want);
+        HorCounts run, item, alone;
+        const GeGpuReplayStats before = s_replay_stats;
+        hor_run(cell, 2, run_out, &run);
+        const unsigned long long fell = s_replay_stats.fallback_prims - before.fallback_prims;
+        hor_run(cell, 1, item_out, &item);
+        hor_run(cell, 0, ge_out, &alone);
+        const unsigned long long made = run.made, skipped = run.skipped;
+        const unsigned long long made_item = item.made, skipped_item = item.skipped;
+        if (fell != soft) {
+            fprintf(stderr, "gpu coherence selftest [handover-run]: %s: %llu primitives took the software "
+                            "fallback, want the %u lines\n", name, fell, soft);
+            ok = 0;
+        }
+        if (made != want || skipped != soft - want) {
+            fprintf(stderr, "gpu coherence selftest [handover-run]: %s: %llu handovers and %llu skipped for "
+                            "%u software primitives, want %u and %u (one per run)\n", name, made, skipped, soft,
+                    want, soft - want);
+            ok = 0;
+        }
+        if (made_item != soft || skipped_item != 0u) {
+            fprintf(stderr, "gpu coherence selftest [handover-run]: %s: the run off made %llu handovers and "
+                            "skipped %llu, want %u and 0 (one per primitive)\n", name, made_item, skipped_item,
+                    soft);
+            ok = 0;
+        }
+        /* The handovers a run skips have nothing to copy: the same readbacks and uploads happen. The
+         * present cell's present may copy for reasons of its own (the host twin's), so there only
+         * the handovers' own readbacks are compared. */
+        if ((cell != HOR_PRESENT && (run.readbacks != item.readbacks || run.uploads != item.uploads)) ||
+            run.fallback_readbacks != item.fallback_readbacks) {
+            fprintf(stderr, "gpu coherence selftest [handover-run]: %s: the run made %lu readbacks (%llu at a "
+                            "handover) and %lu uploads, the per-primitive path %lu (%llu) and %lu\n", name,
+                    run.readbacks, run.fallback_readbacks, run.uploads, item.readbacks, item.fallback_readbacks,
+                    item.uploads);
+            ok = 0;
+        }
+        if (hor_diff(name, "the per-primitive path", run_out, item_out)) ok = 0;
+        if (hor_diff(name, "ge.c alone", run_out, ge_out)) ok = 0;
+        unsigned drawn = 0;
+        for (uint32_t i = 0; i < 512u * FB_H; i++)
+            if ((uint16_t)(ge_out[i * 2u] | (ge_out[i * 2u + 1u] << 8)) !=
+                (uint16_t)wrap_hash(0x3C1u + i * 40503u)) drawn++;
+        if (drawn < 2000u) {
+            fprintf(stderr, "gpu coherence selftest [handover-run]: %s drew only %u pixels of target A\n",
+                    name, drawn);
+            ok = 0;
+        }
+        if (drawn < min_drawn) min_drawn = drawn;
+        run_made += made;
+        item_made += made_item;
+        coherence_reset_targets();
+    }
+    /* The switch: nonzero turns the run off, unset leaves it on. */
+    const int saved_mode = s_handover_run_mode;
+    s_handover_run_mode = -1;
+    const int env_ok = pcache_set_env("SR_GPU_HANDOVER_RUN_DISABLE", "1");
+    const int off = handover_run_enabled();
+    s_handover_run_mode = -1;
+    (void)pcache_set_env("SR_GPU_HANDOVER_RUN_DISABLE", NULL);
+    const int on = handover_run_enabled();
+    s_handover_run_mode = saved_mode;
+    if (!env_ok || off != 0 || on != 1) {
+        fprintf(stderr, "gpu coherence selftest [handover-run]: SR_GPU_HANDOVER_RUN_DISABLE=1 left the run %s "
+                        "and unset %s, want off and on\n", off ? "on" : "off", on ? "on" : "off");
+        ok = 0;
+    }
+    free(run_out); free(item_out); free(ge_out);
+    *s_ge = saved;
+    if (!ok) return 0;
+    printf("gpu coherence selftest: PASS %-22s cells=%d: %llu handovers where one per primitive makes %llu, "
+           "colour and depth of both targets and surfaces identical to the per-primitive path and to ge.c; "
+           "min drawn=%u\n", "handover-run", HOR_CELLS, run_made, item_made, min_drawn);
+    return 1;
+}
+
 /* The stencil state the GPU path still leaves to ge.c (stencil_gpu_supported), on the current
  * framebuffer when `on`: depth-tested ops that take more than one batch (agreeing depth-fail and
  * depth-pass ops here) in a draw that textures from the framebuffer it draws with the alpha test
@@ -18913,6 +19275,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "points") == 0) return coherence_run_points();
+        if (strcmp(only, "handover-run") == 0) return coherence_run_handover_run();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
@@ -19028,6 +19391,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_color_test()) ok = 0;
     if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_points()) ok = 0;
+    if (!coherence_run_handover_run()) ok = 0;
     if (!coherence_run_dst_read()) ok = 0;
     if (!coherence_run_stencil_once()) ok = 0;
     if (!coherence_run_stencil_order()) ok = 0;

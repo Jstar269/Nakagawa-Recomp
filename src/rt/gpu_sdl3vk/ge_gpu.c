@@ -1047,6 +1047,65 @@ static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
 static unsigned long s_cnt_target_failed = 0;      /* primitives handed to ge.c because begin_target failed */
+
+/* One software-fallback handover per run of software primitives (#3308 stage 2). The handover
+ * (software_fallback_handover) gives ge.c the colour target the GE state names (its GPU pixels
+ * written back to guest VRAM) and the depth surface it names (read into ge.c's depth buffer), so
+ * its result depends only on that state and on what the GPU side has done to those images since.
+ * After one handover the next software primitive needs none while the run holds: the GE still
+ * names the same colour target (fbp, fbw, format) and depth surface (zbp, zbw), and the movie clock
+ * and tracking switch have not changed (the handover's movie note is the only write it records for
+ * a software draw).
+ * The run ends, and the next software primitive hands over in full, at:
+ *  - GPU work: a batch appended, a target begun, a target upload or CPU-write patch, a depth
+ *    upload, a block transfer on the GPU, a replay reset (HANDOVER_END_GPU);
+ *  - a readback: a target or depth copy from the GPU to guest memory (HANDOVER_END_READBACK);
+ *  - a present (HANDOVER_END_PRESENT);
+ *  - a flush, which ge.c sends at a list end and before a block transfer reads (HANDOVER_END_LIST).
+ * The state check still runs for every primitive (software_fallback_begin_counted's reason), so
+ * only the handover itself is skipped, and the result is byte-identical to a handover per
+ * primitive. SR_GPU_HANDOVER_RUN_DISABLE (nonzero) restores one handover per primitive.
+ * s_cnt_handovers counts the handovers made, s_cnt_handover_skips those a run made unneeded.
+ *
+ * SR_GPU_HANDOVER_MUTANT (gpu-handover-run-mutants only; never in a product build) breaks it: 1 skips
+ * the handover at the start of a run (a run that ended still serves), 2 does not end the run at
+ * GPU work, 3 does not end it when the colour target (fbp) changes, 4 does not end it at a
+ * readback or a present, 5 never uses the run (one handover per primitive), 6 does not end it at a
+ * flush, 7 does not end it when the depth surface (zbp, zbw) changes. */
+#ifndef SR_GPU_HANDOVER_MUTANT
+#define SR_GPU_HANDOVER_MUTANT 0
+#endif
+enum { HANDOVER_END_GPU = 1, HANDOVER_END_READBACK, HANDOVER_END_PRESENT, HANDOVER_END_LIST };
+static struct {
+    int on;
+    uint32_t fbp, fbw, fbfmt, zbp, zbw;
+    uint64_t movie_clock;
+    int movie_tracking;
+    const void *target;   /* the colour target the handover found (NULL: none), for s_cur */
+} s_handover_run;
+static int s_handover_run_mode = -1;   /* 1 on, 0 off (SR_GPU_HANDOVER_RUN_DISABLE); -1 unread */
+static unsigned long long s_cnt_handovers, s_cnt_handover_skips;
+
+static int handover_run_enabled(void) {
+    if (s_handover_run_mode < 0) {
+        const char *off = getenv("SR_GPU_HANDOVER_RUN_DISABLE");
+        s_handover_run_mode = !(off && off[0] && strcmp(off, "0") != 0);
+    }
+    return s_handover_run_mode;
+}
+
+static void handover_run_end(int why) {
+#if SR_GPU_HANDOVER_MUTANT == 2
+    if (why == HANDOVER_END_GPU) return;
+#elif SR_GPU_HANDOVER_MUTANT == 4
+    if (why == HANDOVER_END_READBACK || why == HANDOVER_END_PRESENT) return;
+#elif SR_GPU_HANDOVER_MUTANT == 6
+    if (why == HANDOVER_END_LIST) return;
+#endif
+    (void)why;
+    s_handover_run.on = 0;
+}
+
 /* Movie pictures (#2111): texture uploads that were one, and presents handed to the movie
  * upscaler because a drawn (tex) or decoded-into (target) picture covered the frame. */
 static unsigned long s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target;
@@ -3357,6 +3416,7 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     if (ntverts) s_cmd_slot->pused = param_base + (p1 - p0);
     int ok = cmd_batch_record(SR_PERF_GE_RENDER_BATCH);
     t->gpu_valid = 1;
+    handover_run_end(HANDOVER_END_GPU);
     t->render_gen++; t->cseq = ++s_write_seq;
     /* Only a batch that writes depth (a depth test with writes on, or a clear that fills depth)
      * makes the depth surface newer than guest VRAM. A title that writes no depth may leave zbp on
@@ -3517,7 +3577,7 @@ static void stats_emit(int final) {
             "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
             "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
-            "movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
+            "handover[made=%llu skipped=%llu] movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
             s_cnt_submit ? (double)s_cnt_batches / (double)s_cnt_submit : 0.0,
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
@@ -3528,7 +3588,7 @@ static void stats_emit(int final) {
             (unsigned long long)s_cnt_shadow_checks, (unsigned long long)s_cnt_shadow_hits,
             (unsigned long long)s_cnt_shadow_misses, (unsigned long long)s_cnt_shadow_bytes,
             (unsigned long long)s_cnt_shadow_avoided, (unsigned long long)s_cnt_shadow_required,
-            s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_present_ge,
+            s_cnt_handovers, s_cnt_handover_skips, s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_present_ge,
             (unsigned long long)sr_movie_dropped(), final);
 }
 
@@ -3577,6 +3637,7 @@ static int target_readback(Target *t) {
             if (t->clean_gen == t->render_gen) return 1;
         }
     }
+    handover_run_end(HANDOVER_END_READBACK);
     if (!cmd_begin()) return 0;
     to_layout(s_cmd, t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -3753,6 +3814,7 @@ static int target_upload(Target *t) {
 #endif
     if (!upload_finish(&upload, SR_PERF_GE_TARGET_UPLOAD)) return 0;
     t->gpu_valid = 1;
+    handover_run_end(HANDOVER_END_GPU);
     t->cpu_n = 0;                          /* the whole image now holds guest VRAM */
     t->render_gen++; t->cseq = ++s_write_seq;                       /* image content changed (snapshot reuse check) */
     target_note_clean(t);                  /* VRAM is the source: in sync by definition */
@@ -3942,6 +4004,7 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     if (!upload_finish(&upload, SR_PERF_GE_TARGET_UPLOAD)) return 0;
 
     t->gpu_valid = 1;
+    handover_run_end(HANDOVER_END_GPU);
     t->render_gen++; t->cseq = ++s_write_seq;
     if (was_clean || (overlap0 == target0 && overlap1 == target1))
         target_note_clean(t);
@@ -4418,12 +4481,14 @@ static int depth_from_cpu(DepthEnt *d) {
 #endif
     if (!upload_finish(&upload, SR_PERF_GE_DEPTH_UPLOAD)) return 0;
     d->cpu_dirty = 0;
+    handover_run_end(HANDOVER_END_GPU);
     d->guest_dirty = 0;
     return 1;
 }
 
 static int depth_to_cpu(DepthEnt *d) {
     if (!d || d->cpu_dirty) return 1;
+    handover_run_end(HANDOVER_END_READBACK);
     if (!cmd_begin()) return 0;
     to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -4466,6 +4531,7 @@ static int depth_readback_to_guest(DepthEnt *d) {
         depth_first < 0x04000000u || depth_end > 0x04200000u)
         return 0;
     if (s_nbatch && !submit_pending()) return 0;
+    handover_run_end(HANDOVER_END_READBACK);
     if (!cmd_begin()) return 0;
     to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -4670,6 +4736,7 @@ static Target *target_acquire(void) {
 
 /* Ensure s_cur points at the GE's current target, submitting pending work on a switch. */
 static int begin_target(void) {
+    handover_run_end(HANDOVER_END_GPU);
     if (s_cpu_profile) s_cpu_profile_stats.target_calls++;
     if (!is_vram(s_ge->fbp)) return 0;       /* render-to-RAM: software path owns it */
     uint32_t fba = vram_off(s_ge->fbp);
@@ -8498,6 +8565,7 @@ static int stencil_passes(const Batch *b);
 static uint32_t stencil_pass_set(const Batch *b, Batch out[3]);
 
 static void append_wing(Batch *b, uint32_t first, uint32_t count) {
+    handover_run_end(HANDOVER_END_GPU);
     if (b->sw <= 0 || count == 0) return;
     s_cnt_wing++;
     if (stencil_passes(b)) {                       /* a set of stencil passes, never joined */
@@ -8695,6 +8763,7 @@ static int interlock_orders(const Batch *b) {
 }
 
 static void append(Batch *b, uint32_t first, uint32_t count) {
+    handover_run_end(HANDOVER_END_GPU);
     if (__builtin_expect(s_wing_dst != NULL, 0)) { append_wing(b, first, count); return; }
     if (s_cpu_profile) s_cpu_profile_stats.append_calls++;
     if (b->sw <= 0 || count == 0) return;
@@ -8914,12 +8983,47 @@ static int software_fallback_handover(int reason) {
     return 1;
 }
 
+/* software_fallback_handover, once per run of software primitives (s_handover_run). Inside a run
+ * nothing is left to hand over: the colour target holds no GPU pixels, the depth surface is ge.c's,
+ * and the target is not the current one. */
+static int handover_run_holds(void) {
+    if (!handover_run_enabled() || SR_GPU_HANDOVER_MUTANT == 5) return 0;
+    const GeState *g = s_ge;
+    return (s_handover_run.on || SR_GPU_HANDOVER_MUTANT == 1) &&
+           (s_handover_run.fbp == g->fbp || SR_GPU_HANDOVER_MUTANT == 3) &&
+           s_handover_run.fbw == g->fbw && s_handover_run.fbfmt == g->fbfmt &&
+           ((s_handover_run.zbp == g->zbp && s_handover_run.zbw == g->zbw) || SR_GPU_HANDOVER_MUTANT == 7) &&
+           s_handover_run.movie_clock == sr_movie_clock() && s_handover_run.movie_tracking == sr_movie_tracking();
+}
+
+static int software_fallback_handover_once(int reason) {
+    if (handover_run_holds()) {
+        /* What the handover would still do: s_cur is never the run's target again until GPU work
+         * (begin_target) ends the run, and the state template is dropped as it drops it. */
+        if (s_cur && (const void *)s_cur == s_handover_run.target) s_cur = NULL;
+        s_tmpl_ok = 0;
+        s_cnt_handover_skips++;
+        return 1;
+    }
+    s_handover_run.on = 0;
+    const int handed = software_fallback_handover(reason);
+    if (handed <= 0) return handed;
+    s_cnt_handovers++;
+    s_handover_run.fbp = s_ge->fbp; s_handover_run.fbw = s_ge->fbw; s_handover_run.fbfmt = s_ge->fbfmt;
+    s_handover_run.zbp = s_ge->zbp; s_handover_run.zbw = s_ge->zbw;
+    s_handover_run.movie_clock = sr_movie_clock();
+    s_handover_run.movie_tracking = sr_movie_tracking();
+    s_handover_run.target = is_vram(s_ge->fbp) ? target_find_by_fba(vram_off(s_ge->fbp)) : NULL;
+    s_handover_run.on = 1;
+    return handed;
+}
+
 static int software_fallback_begin_counted(int forced, int counted) {
     const int reason = forced >= 0 ? forced : gpu_state_unsupported_reason();
     if (reason < 0) return 0;
     s_replay_stats.fallback_prims++;
     if (counted) s_fallback_sw_prims[reason]++;
-    return software_fallback_handover(reason);
+    return software_fallback_handover_once(reason);
 }
 
 /* A primitive the GPU would draw but has no target for: begin_target failed (a colour target or
@@ -8930,7 +9034,7 @@ static int target_failed_fallback(void) {
     if (!s_cnt_target_failed++)
         fprintf(stderr, "gegpu: a primitive has no GPU target (its colour target or depth surface could "
                 "not be made); ge.c draws it (later ones are counted)\n");
-    return software_fallback_handover(-1) > 0 ? 0 : 1;
+    return software_fallback_handover_once(-1) > 0 ? 0 : 1;
 }
 
 /* A primitive hook's result for software_fallback_begin's: 0 hands the primitive to ge.c, 1 drops
@@ -9914,6 +10018,7 @@ static int hook_xfer(uint32_t startdata) {
     sr_vram_mark_renderer_pending();
     dst->lru = s_lru++;
     s_cnt_xferblit++;
+    handover_run_end(HANDOVER_END_GPU);
     return 1;
 }
 
@@ -9942,6 +10047,7 @@ int gegpu_replay_reset(void) {
     }
     for (int i = 0; i < MAX_DEP; i++) s_deps[i].cpu_dirty = 1;
     for (int i = 0; i < s_tex_n; i++) s_tex[i].content_valid = 0;
+    handover_run_end(HANDOVER_END_GPU);
     s_cur = NULL;
     s_snap_src = NULL;
     s_snap_srcgen = 0;
@@ -10002,6 +10108,7 @@ void gegpu_cpu_profile_stats_get(GeGpuCpuProfileStats *out) {
 
 void gegpu_flush(const char *reason) {
     if (!s_ready) return;
+    handover_run_end(HANDOVER_END_LIST);
     readback_poll();
     if (reason && strcmp(reason, "listend") == 0) { stats_tick(); return; }
     if (reason && strcmp(reason, "xfersrc") == 0) {
@@ -10205,6 +10312,7 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             (unsigned long long)s_cnt_present_gpu + s_cnt_present_cpu, fbaddr, fmt, stride, s_ready);
     }
     if (!s_ready) return GEGPU_PRESENT_NOT_RESIDENT;
+    handover_run_end(HANDOVER_END_PRESENT);
     readback_poll();
     tex_dump_collect();   /* the texture dump's finished files, counted (no wait; nothing when none is out) */
     tex_xs_retire_collect();   /* retired scaled copies the GPU is done with (no wait; nothing when none) */
@@ -11117,6 +11225,8 @@ static void gegpu_release(void) {
     s_cnt_wide_present = s_cnt_wide_black = 0;
     /* gegpu_shutdown printed their exit line: a later gegpu_init says each first failure again. */
     s_cnt_tex_evict_failed = s_cnt_target_kept = s_cnt_fallback_refused = s_cnt_target_failed = 0;
+    memset(&s_handover_run, 0, sizeof s_handover_run);   /* a later gegpu_init starts without a run */
+    s_handover_run_mode = -1;                            /* and reads SR_GPU_HANDOVER_RUN_DISABLE again */
     wide_image_free(0);
     for (int i = 0; i < MAX_TGT; i++) target_destroy(&s_tgts[i]);
     depth_slots_release();

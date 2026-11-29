@@ -1241,6 +1241,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --depth 32 --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt
 	$(GPU_COHERENCE_RUN) --depth 32
 	$(GPU_COHERENCE_RUN) --twin native --depth 32 --case host-depth
+	$(GPU_COHERENCE_RUN) --scale 4 --case handover-run
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case handover-run
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case handover-run
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow off --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow on --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow undeclared --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
@@ -1359,6 +1362,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --case submit-fail
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
 	@$(MAKE) --no-print-directory gpu-coherence-selftest-snapbar-mutants
+	@$(MAKE) --no-print-directory gpu-handover-run-mutants
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants
 	@$(MAKE) --no-print-directory gpu-stencil-once-mutants
@@ -1386,6 +1390,38 @@ gpu-coherence-pcache-mutant: shader-verify $(RT_GE_O)
 	if test $$result -eq 0; then cat $$bin.log; echo "pcache mutant unexpectedly passed" >&2; exit 1; fi; \
 	if ! grep -Fq "$$kill" $$bin.log; then cat $$bin.log; echo "pcache mutant failed for another reason" >&2; exit 1; fi; \
 	echo "gpu-coherence-pcache-mutant: mutant killed ($$kill)"
+
+# gpu-handover-run-mutants — the handover-run case must kill each SR_GPU_HANDOVER_MUTANT in ge_gpu.c
+# (#3308 stage 2), each of which breaks the one software-fallback handover per run of software
+# primitives: 1 skips the handover at the start of a run (a run that ended still serves), 2 does not
+# end the run at GPU work, 3 does not end it when the colour target (fbp) changes, 4 does not end it
+# at a readback or a present, 5 never uses the run (one handover per primitive), 6 does not end it at a
+# flush (a list end), and 7 does not end it when the depth surface (zbp, zbw) changes. Each builds its
+# own binary and must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and
+# fails the target with status 77.
+gpu-handover-run-mutants: shader-verify $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for m in 1 2 3 4 5 6 7; do \
+		case $$m in \
+			1) kill="handover-run\]: mixed: colour of target A differs from the per-primitive path in [1-9]";; \
+			2) kill="handover-run\]: mixed: colour of target A differs from the per-primitive path in [1-9]";; \
+			3) kill="handover-run\]: targets: the run made [0-9]+ readbacks \([0-9]+ at a handover\) and [0-9]+ uploads, the per-primitive path";; \
+			4) kill="handover-run\]: readback: 1 handovers .* want 2 .*handover-run\]: present: 1 handovers .* want 2";; \
+			5) kill="handover-run\]: run: 2000 handovers and 0 skipped for 2000 software primitives, want 1 and 1999";; \
+			6) kill="handover-run\]: lists: 1 handovers and 599 skipped for 600 software primitives, want 2 and 598";; \
+			*) kill="handover-run\]: depths: colour of target A differs from the per-primitive path in [1-9]";; \
+		esac; \
+		bin=$(BUILD_DIR)/gpu_coherence_handover_mutant$$m.exe; \
+		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_HANDOVER_MUTANT=$$m -ffunction-sections -fdata-sections \
+			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
+			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		$$bin --case handover-run > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 77; then echo "handover-run mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
+		if test $$result -eq 0; then cat $$bin.log; echo "handover-run mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! tr '\n' ' ' < $$bin.log | grep -Eq "$$kill"; then cat $$bin.log; echo "handover-run mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "gpu-handover-run-mutants: mutant $$m killed ($$kill)"; \
+	done
 
 # gpu-coherence-selftest-snapbar-mutants — the submit-batch case must kill each
 # SR_GPU_SNAPBAR_MUTANT in ge_gpu.c: 1 records one barrier command per image (the stream before
