@@ -9300,10 +9300,14 @@ class NativePlayerUiTests(unittest.TestCase):
         writes its title and text to stderr and takes Cancel, its Escape default, so the
         running game is not closed and the close is not taken as a failed confirmation.
         Failing before: the player asked SDL for the box whatever SR_WINDOW_HIDDEN said
-        (the dummy driver here has none, so it failed instead of opening one)."""
+        (the dummy driver here has none, so it failed instead of opening one).
+
+        The faked game then ends (GAME_EXIT, which passes only while it still runs), so the
+        route's closing quit needs no confirmation: a run whose every close answers Cancel
+        would never end."""
         run = self.run_player(
             "library",
-            ("CLOSE",),
+            ("WAIT_MS=1000", "CLOSE", "WAIT_MS=200", "GAME_EXIT=0", "WAIT_MS=300"),
             env_extra={"NK_UI_TEST_GAME_RUNNING": "1", "SR_WINDOW_HIDDEN": "1"},
         )
         stderr = str(run["stderr"])
@@ -9315,9 +9319,8 @@ class NativePlayerUiTests(unittest.TestCase):
             stderr)
         self.assertNotIn("Close confirmation failed", stderr)
         self.assertEqual(len(self.quit_dialogs(str(run["stdout"]))), 1, run["stdout"])
-        frames = run["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["game_running"], "1")
+        # Cancel left the game running until it ended on its own.
+        self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
 
 def library_disc_ids(scratch: Path) -> list[str]:
     """Disc IDs in every library.json this run wrote below its isolated LOCALAPPDATA."""
