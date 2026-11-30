@@ -1891,8 +1891,13 @@ void gui_init(const char *title) {
             }
         }
     }
+    /* SR_WINDOW_HIDDEN=1, as for the SDL3/Vulkan presenter (sdl3vk.c): the same window, frame
+     * copy and input, created without WS_VISIBLE and never shown, so a headless route opens no
+     * window on the desktop (#3347). Not visible, it is not raised for the launcher either. */
+    const char *hidden_env = getenv("SR_WINDOW_HIDDEN");
+    const bool window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
     s_hwnd = CreateWindowA("psp_recomp", title ? title : SR_APP_TITLE,
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE, win_x, win_y,
+        WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE), win_x, win_y,
         r.right - r.left, r.bottom - r.top, 0, 0, GetModuleHandleA(0), 0);
     if (!s_hwnd) {
         /* No window, so none is claimed: the refusal is reported and s_on stays 0, as on a

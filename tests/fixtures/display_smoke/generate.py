@@ -720,18 +720,28 @@ def _write_display_smoke_iso(path: Path) -> None:
     path.write_bytes(image)
 
 
-def _request_player_window_close(process: subprocess.Popen, what: str = "native player") -> None:
-    """Close a process's window the way a person does: WM_CLOSE to its first window."""
+#: Window classes of the presenters' own windows: SDL3's (the SDL3/Vulkan presenter and the native
+#: player) and the GDI fallback's (gui.c).
+_PRESENTER_WINDOW_CLASSES = ("SDL_app", "psp_recomp")
+
+
+def _request_player_window_close(process: subprocess.Popen, what: str = "native player") -> bool | None:
+    """Close a process's window the way a person does: WM_CLOSE to its first window.
+
+    The window is the first visible one, else, for a run whose window is hidden (SR_WINDOW_HIDDEN,
+    #3347), the first one of a presenter's class. Returns whether the closed window was visible,
+    or None when there was nothing to close or no Win32 window to ask.
+    """
     if process.poll() is not None:
-        return
+        return None
     if os.name != "nt":
         process.terminate()
-        return
+        return None
 
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    windows = []
+    windows: list[tuple[int, int, object, bool]] = []   # (rank, order, window handle, visible)
     callback_type = ctypes.WINFUNCTYPE(
         wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
     )
@@ -739,6 +749,8 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
         wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
     ]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
 
     @callback_type
     def collect_process_window(hwnd, _lparam):
@@ -746,11 +758,13 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
         if window_pid.value == process.pid:
             # The window a person closes is a visible one: a graphics driver can own a hidden
-            # helper window in the same process, which ignores WM_CLOSE.
-            if user32.IsWindowVisible(hwnd):
-                windows.insert(0, hwnd)
-            else:
-                windows.append(hwnd)
+            # helper window in the same process, which ignores WM_CLOSE. A hidden run's own
+            # window is told from such helpers by its class.
+            name = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, name, len(name))
+            visible = bool(user32.IsWindowVisible(hwnd))
+            rank = 0 if visible else 1 if name.value in _PRESENTER_WINDOW_CLASSES else 2
+            windows.append((rank, len(windows), hwnd, visible))
         return True
 
     user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
@@ -759,12 +773,14 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
         raise OSError(ctypes.get_last_error(), "EnumWindows failed")
     if not windows:
         raise RuntimeError(f"{what} window was not found for cleanup")
+    _, _, window, visible = min(windows)
     user32.PostMessageW.argtypes = [
         wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
     ]
     user32.PostMessageW.restype = wintypes.BOOL
-    if not user32.PostMessageW(windows[0], 0x0010, 0, 0):  # WM_CLOSE
+    if not user32.PostMessageW(window, 0x0010, 0, 0):  # WM_CLOSE
         raise OSError(ctypes.get_last_error(), "PostMessage(WM_CLOSE) failed")
+    return visible
 
 
 def manifest_bytes(prx: bytes, psp_header: bytes, frames: int, double_buffer: bool = False) -> bytes:
@@ -1162,6 +1178,13 @@ def cheats_base0(build_dir: Path) -> int:
     return 0
 
 
+def _window_hidden() -> str:
+    """SR_WINDOW_HIDDEN for a windowed route (#3347): "1", so the presenter's window is made but
+    never shown on the desktop of the machine running the gate, unless the caller asked to watch
+    the run with SR_WINDOW_HIDDEN=0."""
+    return "0" if os.environ.get("SR_WINDOW_HIDDEN") == "0" else "1"
+
+
 def _cheats_route_run(executable: Path, image_path: Path, base: int, cheat_file: Path,
                       expectations: list[tuple[int, int]], video: dict[str, str],
                       log_stem: Path, ui_root: Path | None = None) -> tuple[int, str]:
@@ -1183,6 +1206,7 @@ def _cheats_route_run(executable: Path, image_path: Path, base: int, cheat_file:
         "SDL_AUDIODRIVER": "dummy",
         "SR_CHEATS": "1",
         "SR_CHEATS_FILE": str(cheat_file),
+        "SR_WINDOW_HIDDEN": _window_hidden(),
         **video,
     })
     if ui_root is not None:
@@ -1306,7 +1330,7 @@ def cheats_windowed(build_dir: Path, win32: bool | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="display-smoke-no-ui-", dir=build_dir) as empty_ui:
         returncode, output = _cheats_route_run(
-            executable, image_path, 0, cheat_file, expectations, {"SR_WINDOW_HIDDEN": "1"},
+            executable, image_path, 0, cheat_file, expectations, {},
             build_dir / f"{BASE0_ARTIFACT_STEM}.cheats-vulkan-no-ui", ui_root=Path(empty_ui))
     # Without a Vulkan window the run is some other presenter's (the GDI fallback, or none),
     # whose own result is not this variant's evidence.
@@ -1360,6 +1384,8 @@ def run_quit(build_dir: Path) -> int:
         events_path = sandbox / "boot.events"
         env = os.environ.copy()
         env["SR_BOOT_EVENT_FILE"] = str(events_path)
+        # Closing a window needs no window on screen (#3347): WM_CLOSE reaches a hidden one too.
+        env["SR_WINDOW_HIDDEN"] = _window_hidden()
         # Scripted routes end or pause the run themselves; none may decide this one.
         for key in ("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_EXIT_AT_VBLANK", "SR_PADSCRIPT",
                     "SR_PAUSE_SCRIPT", "SR_GE_CAPTURE_FRAME"):
@@ -1384,7 +1410,12 @@ def run_quit(build_dir: Path) -> int:
                 if "BOOT_EVENT phase=first_frame" not in events:
                     raise RuntimeError("the runtime presented no first frame within 60 s")
                 closed_at = time.monotonic()
-                _request_player_window_close(process, "runtime")
+                shown = _request_player_window_close(process, "runtime")
+                if shown is not None and shown != (env["SR_WINDOW_HIDDEN"] == "0"):
+                    raise RuntimeError(
+                        f"the runtime's window was {'shown' if shown else 'hidden'}, but "
+                        f"SR_WINDOW_HIDDEN={env['SR_WINDOW_HIDDEN']} asked for it "
+                        f"{'shown' if env['SR_WINDOW_HIDDEN'] == '0' else 'hidden'}")
                 try:
                     process.wait(timeout=30)
                 except subprocess.TimeoutExpired as error:
@@ -2065,7 +2096,10 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
     if in_place:
         capture_env.update(SR_FBSNAP_WINDOWS="0-4096", SR_FBDUMP=None, SR_FBSNAP=None, SR_FBSNAP_AFTER=None)
     if mapped:
-        extra_env.update(SR_PRESENT_TRACE="1", SR_WINDOW_HIDDEN=None, SR_VIDEO=None, SR_PRESENT_UPSCALE=None)
+        # The default windowed presenter, made hidden unless the caller asks to watch (#3347): the
+        # control needs its present path and capture, which a hidden window keeps, not a window on screen.
+        extra_env.update(SR_PRESENT_TRACE="1", SR_WINDOW_HIDDEN=_window_hidden(), SR_VIDEO=None,
+                         SR_PRESENT_UPSCALE=None)
         capture_env["SR_VIDEOREC_SIZE"] = f"{DISPLAY_WIDTH}x{DISPLAY_HEIGHT}"
     with tempfile.TemporaryDirectory(prefix="display-smoke-videorec-") as temp_dir:
         temp = Path(temp_dir)

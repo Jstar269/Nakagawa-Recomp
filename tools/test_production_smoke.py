@@ -2281,7 +2281,9 @@ class TestPresenterContract(unittest.TestCase):
              "Vulkan-window-without-UI cheats evidence omits"),
             (gdi_ok, vk_ok + gdi_refusal, True, 1, "Vulkan-window-without-UI cheats evidence contains"),
         )
-        with tempfile.TemporaryDirectory(prefix="display-smoke-windowed-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="display-smoke-windowed-") as temp_dir, \
+                mock.patch.dict(os.environ):
+            os.environ.pop("SR_WINDOW_HIDDEN", None)
             build_dir = Path(temp_dir)
             self._cheats_route_build_dir(build_dir, gen.BASE0_ARTIFACT_STEM)
             for gdi, vulkan, win32, want, said in cases:
@@ -2307,12 +2309,77 @@ class TestPresenterContract(unittest.TestCase):
                 self.assertEqual([env.get("SR_VIDEO") for env in envs],
                                  (["gdi"] if win32 else []) + ([] if gdi_failed else [None]))
                 self.assertTrue(all(env["SR_CHEATS"] == "1" for env in envs))
+                # Neither window is shown on the desktop of the machine running the gate (#3347).
+                self.assertEqual([env.get("SR_WINDOW_HIDDEN") for env in envs], ["1"] * len(envs))
                 if not gdi_failed:
                     vk_env = envs[-1]
                     self.assertEqual(vk_env["SR_WINDOW_HIDDEN"], "1")
                     self.assertNotIn("SDL_VIDEO_DRIVER", vk_env)
                     # The empty UI folder is the run's own and is gone after it.
                     self.assertFalse(Path(vk_env["SR_UI_ROOT"]).exists())
+
+    #: The caller's SR_WINDOW_HIDDEN (None: unset) and the value a windowed display-smoke run gets.
+    WINDOW_HIDDEN_CASES = ((None, "1"), ("1", "1"), ("yes", "1"), ("0", "0"))
+
+    def test_windowed_cheats_runs_hide_their_window_unless_asked(self):
+        """#3347: the GDI and Vulkan cheats runs make their window hidden; SR_WINDOW_HIDDEN=0 from
+        the caller, and only that, shows it."""
+        gen = display_generator
+        kept = self._expect_lines(gen.cheats_base0_expectations(1, False))
+        refusal = "CHEATS: refused: the window cannot show the cheats marker ("
+        counts = "CHEATS: cheats-windowed.ini: 1 on, 2 refused, 0 off, 0 for other discs\n"
+        gdi_out = ("BOOT_EVENT phase=window_ready backend=gdi\n" + counts + refusal
+                   + "the GDI window has no in-game UI), and cheats are not applied without it\n" + kept)
+        vk_out = ("BOOT_EVENT phase=window_ready backend=vulkan\n" + counts + refusal
+                  + "no font), and cheats are not applied without it\n" + kept)
+        for caller, want in self.WINDOW_HIDDEN_CASES:
+            with self.subTest(caller=caller), mock.patch.dict(os.environ), \
+                    tempfile.TemporaryDirectory(prefix="display-smoke-hidden-") as temp_dir:
+                os.environ.pop("SR_WINDOW_HIDDEN", None)
+                if caller is not None:
+                    os.environ["SR_WINDOW_HIDDEN"] = caller
+                build_dir = Path(temp_dir)
+                self._cheats_route_build_dir(build_dir, gen.BASE0_ARTIFACT_STEM)
+                envs = []
+
+                def fake_run(command, envs=envs, **kwargs):
+                    env = dict(kwargs["env"])
+                    envs.append(env)
+                    out = gdi_out if env.get("SR_VIDEO") == "gdi" else vk_out
+                    return subprocess.CompletedProcess(command, 0, "", out)
+
+                with mock.patch.object(gen.subprocess, "run", side_effect=fake_run), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(gen.cheats_windowed(build_dir, win32=True), 0)
+                self.assertEqual([(env.get("SR_VIDEO"), env.get("SR_WINDOW_HIDDEN")) for env in envs],
+                                 [("gdi", want), (None, want)])
+
+    def test_mapped_recorder_control_hides_its_window_unless_asked(self):
+        """#3347: the mapped recorder control (videorec --in-place --mapped) runs the default
+        windowed presenter with its window hidden; SR_WINDOW_HIDDEN=0 from the caller shows it."""
+        gen = display_generator
+        for caller, want in self.WINDOW_HIDDEN_CASES:
+            with self.subTest(caller=caller), mock.patch.dict(os.environ), \
+                    tempfile.TemporaryDirectory(prefix="display-smoke-mapped-") as temp_dir:
+                os.environ.pop("SR_WINDOW_HIDDEN", None)
+                if caller is not None:
+                    os.environ["SR_WINDOW_HIDDEN"] = caller
+                build_dir = Path(temp_dir)
+                (build_dir / "fixture").mkdir()
+                (build_dir / "fixture" / "manifest.json").write_text('{"frames": 2}\n', encoding="ascii")
+                fake_ffmpeg = build_dir / "videorec_fake_ffmpeg.exe"
+                fake_ffmpeg.write_bytes(b"encoder")
+                seen = []
+
+                def stop_at_first_run(*args, seen=seen, **kwargs):
+                    seen.append(dict(kwargs["extra_env"]))
+                    raise RuntimeError("stop after the first run")
+
+                with mock.patch.object(gen, "run", side_effect=stop_at_first_run), \
+                        self.assertRaisesRegex(RuntimeError, "stop after the first run"):
+                    gen.videorec_smoke(build_dir, fake_ffmpeg, in_place=True, mapped=True)
+                self.assertEqual(seen[0].get("SR_WINDOW_HIDDEN"), want)
+                self.assertIsNone(seen[0]["SR_VIDEO"])
 
     def test_display_smoke_run_ends_with_the_base_zero_cheats_route(self):
         makefile = read_makefile(ROOT)
