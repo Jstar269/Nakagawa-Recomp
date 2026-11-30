@@ -2438,6 +2438,51 @@ static void test_iso_stage_refuses_device_names(const char *test_dir) {
     printf("[HOSTILE_TEST] ISO staging refuses Windows device member names.\n");
 }
 
+/* Issue #3273: "." and ".." name a folder itself and its parent. Win32 drops a name's trailing
+ * dots and spaces, so there a member made only of dots and spaces (". ", ".. ", " ") names one
+ * of those two, or nothing. Such a member is refused on every host while the disc is counted,
+ * before anything is written, as nk_zip.c and sr_vfs_is_safe_component refuse it. */
+static void test_iso_stage_refuses_dot_space_names(const char *test_dir) {
+    static const struct {
+        const char *member;
+        bool is_dir;
+    } refused[] = {
+        { ". ", true },        /* the folder itself on Win32 */
+        { ".. ", true },       /* its parent on Win32 */
+        { " ", true },         /* nothing on Win32 */
+        { ". ;1", false },     /* a file, ;version removed */
+        { ". .;1", false },    /* one separator dot dropped: ". " */
+        { "...", true },
+    };
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA" };
+    char host_root[700], probe[800], tag[32];
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(tag, sizeof(tag), "dot_space_%u", (unsigned)i);
+        stage_one(test_dir, tag, refused[i].member, refused[i].is_dir, NULL, NULL, roots,
+                  NK_ERROR_INVALID_ISO, host_root, sizeof(host_root));
+        /* Refused while counting: the staging root was never created. */
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* Controls: names that begin with dots or hold a space but keep other characters stage
+     * normally, file and directory alike. */
+    static const char *const allowed[] = { "..X.BIN;1", ".A;1", "A B.BIN;1" };
+    static const char *const allowed_host[] = { "..X.BIN", ".A", "A B.BIN" };
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        snprintf(tag, sizeof(tag), "dot_space_ok_%u", (unsigned)i);
+        stage_one(test_dir, tag, allowed[i], false, NULL, NULL, roots, NK_OK, host_root,
+                  sizeof(host_root));
+        snprintf(probe, sizeof(probe), "%s%cDATA%c%s", host_root, sep, sep, allowed_host[i]);
+        assert(nk_platform_get_file_size(probe) == 7);
+    }
+    stage_one(test_dir, "dot_space_ok_dir", ".D", true, NULL, NULL, roots, NK_OK, host_root,
+              sizeof(host_root));
+    snprintf(probe, sizeof(probe), "%s%cDATA%c.D%cX.BIN", host_root, sep, sep, sep);
+    assert(nk_platform_get_file_size(probe) == 7);
+    printf("[HOSTILE_TEST] ISO staging refuses member names made only of dots and spaces.\n");
+}
+
 /* One file of the USRDIR/DATA directory of a staging ISO. Every file has its own extent. */
 typedef struct {
     const char *name;   /* ISO identifier, for example "A;1.BIN" */
@@ -3454,6 +3499,7 @@ int main(void) {
     test_iso_inspect_root_extent_matches_reader(hostile_dir);
     test_iso_inspect_uses_reader_name_rules(hostile_dir);
     test_iso_stage_refuses_device_names(hostile_dir);
+    test_iso_stage_refuses_dot_space_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
     test_iso_stage_write_failures_are_named(hostile_dir);
