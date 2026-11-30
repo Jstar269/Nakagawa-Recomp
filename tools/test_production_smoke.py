@@ -2319,7 +2319,8 @@ class TestPresenterContract(unittest.TestCase):
                     self.assertFalse(Path(vk_env["SR_UI_ROOT"]).exists())
 
     #: The caller's SR_WINDOW_HIDDEN (None: unset) and the value a windowed display-smoke run gets.
-    WINDOW_HIDDEN_CASES = ((None, "1"), ("1", "1"), ("yes", "1"), ("0", "0"))
+    #: An empty value is a shown window, as sdl3vk.c, gui.c and the make default read it.
+    WINDOW_HIDDEN_CASES = ((None, "1"), ("1", "1"), ("yes", "1"), ("0", "0"), ("", "0"))
 
     def test_windowed_cheats_runs_hide_their_window_unless_asked(self):
         """#3347: the GDI and Vulkan cheats runs make their window hidden; SR_WINDOW_HIDDEN=0 from
@@ -2380,6 +2381,83 @@ class TestPresenterContract(unittest.TestCase):
                     gen.videorec_smoke(build_dir, fake_ffmpeg, in_place=True, mapped=True)
                 self.assertEqual(seen[0].get("SR_WINDOW_HIDDEN"), want)
                 self.assertIsNone(seen[0]["SR_VIDEO"])
+
+    def test_quit_route_closes_the_programs_own_window(self):
+        """#3347: the window the quit route closes, from (class, visible) in enumeration order.
+        A visible one wins; among hidden ones a presenter's class (SDL_app, psp_recomp) wins over
+        a driver's helper listed before it; without either the first window is closed."""
+        choose = display_generator._window_to_close
+        hidden_vulkan = [("temp_d3d_window_7", False), ("SDL_app", False), ("IME", False), ("IME", False)]
+        self.assertEqual(choose(hidden_vulkan), 1, "a hidden Vulkan run's own window")
+        self.assertEqual(choose([("psp_recomp", False), ("IME", False)]), 0, "a hidden GDI run's own window")
+        self.assertEqual(choose([("IME", False), ("psp_recomp", False)]), 1)
+        self.assertEqual(choose([("temp_d3d_window_7", False), ("SDL_app", False), ("Player", True)]), 2,
+                         "a visible window wins over a hidden presenter window")
+        self.assertEqual(choose([("SDL_app", True), ("Other", True)]), 0, "the first visible window")
+        self.assertEqual(choose([("temp_d3d_window_7", False), ("IME", False)]), 0,
+                         "without a presenter's class, the first window")
+        with self.assertRaises(ValueError):
+            choose([])
+
+    def test_quit_route_hides_its_window_and_checks_it(self):
+        """#3347: run_quit gives the runtime SR_WINDOW_HIDDEN as the other windowed routes do, and
+        fails when the window it closed was shown although hidden was asked, or the other way."""
+        gen = display_generator
+        for caller, want in self.WINDOW_HIDDEN_CASES:
+            for shown in (False, True):
+                with self.subTest(caller=caller, shown=shown), mock.patch.dict(os.environ), \
+                        tempfile.TemporaryDirectory(prefix="display-smoke-quit-") as temp_dir:
+                    os.environ.pop("SR_WINDOW_HIDDEN", None)
+                    if caller is not None:
+                        os.environ["SR_WINDOW_HIDDEN"] = caller
+                    build_dir = Path(temp_dir)
+                    (build_dir / "fixture").mkdir()
+                    (build_dir / "fixture" / "manifest.json").write_text('{"frames": 1800}\n', encoding="ascii")
+                    envs: list[dict[str, str]] = []
+
+                    class FakeRuntime:
+                        pid = 4242
+                        started = envs   # the child environment of each start
+
+                        def __init__(self, command, *, env, stdout, stderr, **kwargs):
+                            self.started.append(dict(env))
+                            Path(env["SR_BOOT_EVENT_FILE"]).write_text(
+                                "BOOT_EVENT phase=window_ready backend=vulkan\n"
+                                "BOOT_EVENT phase=first_frame\nBOOT_EVENT phase=quit_requested\n",
+                                encoding="utf-8")
+                            stderr.write("SR_QUIT: the run stops at the scheduler's next boundary\n")
+                            stdout.write("done (hit_hle=0)\n")
+                            self.returncode = None
+
+                        def poll(self):
+                            return self.returncode
+
+                        def wait(self, timeout=None):
+                            self.returncode = 0
+                            return 0
+
+                        def kill(self):
+                            self.returncode = -9
+
+                    failure: str | None = None
+                    result: int | None = None
+                    with mock.patch.object(gen.subprocess, "Popen", FakeRuntime), \
+                            mock.patch.object(gen, "_request_player_window_close", return_value=shown), \
+                            contextlib.redirect_stdout(io.StringIO()) as out, \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        try:
+                            result = gen.run_quit(build_dir, win32=True)
+                        except Exception as error:   # the environment is checked first, below
+                            failure = f"{type(error).__name__}: {error}"
+                    self.assertEqual([env.get("SR_WINDOW_HIDDEN") for env in envs], [want])
+                    if shown == (want == "0"):
+                        self.assertIsNone(failure)
+                        self.assertEqual(result, 0)
+                        self.assertIn("DISPLAY_SMOKE_QUIT status=PASS exit=0", out.getvalue())
+                    else:
+                        self.assertIsNotNone(failure, "a window in the wrong state was accepted")
+                        self.assertIn(f"RuntimeError: the runtime's window was {'shown' if shown else 'hidden'}",
+                                      str(failure))
 
     def test_display_smoke_run_ends_with_the_base_zero_cheats_route(self):
         makefile = read_makefile(ROOT)

@@ -173,7 +173,8 @@ videorec-selftest:
 # osk-text-entry-selftest - the on-screen keyboard's text entry (src/rt/osk_text_entry.c)
 # with a fake native input box: a poll never waits for the person, the box runs off the
 # polling thread, answers are handed over once, an abandoned box is closed whether or not it
-# exists yet, and the offscreen presenter opens no box. Windows uses a real, never-shown
+# exists yet, and neither the offscreen presenter nor a hidden window that draws no keyboard
+# (SR_WINDOW_HIDDEN, #3347) opens a box. Windows uses a real, never-shown
 # window for the abandon cases; other hosts check the no-box path. No game data.
 native-core-tests: osk-text-entry-selftest
 osk-text-entry-selftest:

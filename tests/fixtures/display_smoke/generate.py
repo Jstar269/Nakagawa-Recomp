@@ -725,12 +725,23 @@ def _write_display_smoke_iso(path: Path) -> None:
 _PRESENTER_WINDOW_CLASSES = ("SDL_app", "psp_recomp")
 
 
-def _request_player_window_close(process: subprocess.Popen, what: str = "native player") -> bool | None:
-    """Close a process's window the way a person does: WM_CLOSE to its first window.
+def _window_to_close(windows: list[tuple[str, bool]]) -> int:
+    """Which of a process's top-level windows, as (class, visible) in enumeration order, a person
+    closes: the first visible one. A graphics driver can own a hidden helper window in the same
+    process, which ignores WM_CLOSE: a hidden NVIDIA Vulkan run owns temp_d3d_window_<n>, SDL_app
+    and two IME windows, in that order. So with none visible (SR_WINDOW_HIDDEN, #3347) it is the
+    first of a presenter's class, and without one of those the first window."""
+    if not windows:
+        raise ValueError("no window to close")
+    ranks = [0 if visible else 1 if name in _PRESENTER_WINDOW_CLASSES else 2 for name, visible in windows]
+    return ranks.index(min(ranks))
 
-    The window is the first visible one, else, for a run whose window is hidden (SR_WINDOW_HIDDEN,
-    #3347), the first one of a presenter's class. Returns whether the closed window was visible,
-    or None when there was nothing to close or no Win32 window to ask.
+
+def _request_player_window_close(process: subprocess.Popen, what: str = "native player") -> bool | None:
+    """Close a process's window the way a person does: WM_CLOSE to the window _window_to_close picks.
+
+    Returns whether the closed window was visible, or None when there was nothing to close or no
+    Win32 window to ask.
     """
     if process.poll() is not None:
         return None
@@ -741,7 +752,8 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    windows: list[tuple[int, int, object, bool]] = []   # (rank, order, window handle, visible)
+    windows: list[tuple[str, bool]] = []   # (class, visible), in enumeration order
+    handles: list[object] = []
     callback_type = ctypes.WINFUNCTYPE(
         wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
     )
@@ -757,14 +769,10 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
         window_pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
         if window_pid.value == process.pid:
-            # The window a person closes is a visible one: a graphics driver can own a hidden
-            # helper window in the same process, which ignores WM_CLOSE. A hidden run's own
-            # window is told from such helpers by its class.
             name = ctypes.create_unicode_buffer(64)
             user32.GetClassNameW(hwnd, name, len(name))
-            visible = bool(user32.IsWindowVisible(hwnd))
-            rank = 0 if visible else 1 if name.value in _PRESENTER_WINDOW_CLASSES else 2
-            windows.append((rank, len(windows), hwnd, visible))
+            windows.append((name.value, bool(user32.IsWindowVisible(hwnd))))
+            handles.append(hwnd)
         return True
 
     user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
@@ -773,7 +781,8 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
         raise OSError(ctypes.get_last_error(), "EnumWindows failed")
     if not windows:
         raise RuntimeError(f"{what} window was not found for cleanup")
-    _, _, window, visible = min(windows)
+    chosen = _window_to_close(windows)
+    window, visible = handles[chosen], windows[chosen][1]
     user32.PostMessageW.argtypes = [
         wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
     ]
@@ -1181,8 +1190,9 @@ def cheats_base0(build_dir: Path) -> int:
 def _window_hidden() -> str:
     """SR_WINDOW_HIDDEN for a windowed route (#3347): "1", so the presenter's window is made but
     never shown on the desktop of the machine running the gate, unless the caller asked to watch
-    the run with SR_WINDOW_HIDDEN=0."""
-    return "0" if os.environ.get("SR_WINDOW_HIDDEN") == "0" else "1"
+    the run: SR_WINDOW_HIDDEN=0 or an empty value, which sdl3vk.c, gui.c and the make default
+    (`?=` keeps an empty value) also read as a shown window."""
+    return "0" if os.environ.get("SR_WINDOW_HIDDEN") in ("", "0") else "1"
 
 
 def _cheats_route_run(executable: Path, image_path: Path, base: int, cheat_file: Path,
@@ -1352,7 +1362,7 @@ def cheats_windowed(build_dir: Path, win32: bool | None = None) -> int:
     return 0
 
 
-def run_quit(build_dir: Path) -> int:
+def run_quit(build_dir: Path, win32: bool | None = None) -> int:
     """Close the runtime's window while the fixture guest is still running (#1377).
 
     A quit stops the scheduler at its next boundary and the run ends through the driver's
@@ -1362,8 +1372,9 @@ def run_quit(build_dir: Path) -> int:
     registers no exit callback, so the stop is due at once (hle-thread-selftest covers the
     callback window). Windows only: the close is a WM_CLOSE to the window, which the default
     SDL3/Vulkan presenter and the GDI fallback both receive; ``SR_VIDEO`` picks between them.
+    ``win32`` overrides the host check, for tests.
     """
-    if os.name != "nt":
+    if not (os.name == "nt" if win32 is None else win32):
         print("DISPLAY_SMOKE_QUIT status=SKIP reason=no_win32_window")
         return 0
     build_dir = build_dir.resolve()
