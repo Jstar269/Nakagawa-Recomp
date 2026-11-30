@@ -30,6 +30,7 @@ from tools.lint_docs import (
     lint_docs_index_completeness,
     lint_hle_census_counts,
     lint_pages_url_case,
+    lint_public_overclaims,
     lint_readme,
     lint_titles_readme,
     lint_toolchain_baseline_marker,
@@ -52,6 +53,52 @@ class TestDocFreshnessLinter(unittest.TestCase):
             readme.write_text("Project status as of 2026-07-25 is green.\n", encoding="utf-8")
             errors = lint_readme(readme)
         self.assertTrue(any("volatile dated status claim" in error for error in errors))
+
+    def test_retired_public_overclaims_are_rejected(self) -> None:
+        cases = {
+            "README.md": [
+                "Nakagawa translates code. It isn't an emulator.\n",
+                "When a game needs something missing, it stops and\nnames what is missing.\n",
+                "a small interpreter runs any code\nthat wasn't translated.\n",
+            ],
+            "docs/index.html": [
+                "<h1>Play your PSP games as native\n          PC programs.</h1>\n",
+                "<p>It is not an emulator.</p>\n",
+                "<p>An interpreter runs any code that wasn&#39;t translated.</p>\n",
+                "<p>It isn’t an emulator.</p>\n",
+            ],
+        }
+        for rel, texts in cases.items():
+            for text in texts:
+                with self.subTest(rel=rel, text=text), tempfile.TemporaryDirectory() as temp_dir:
+                    root = pathlib.Path(temp_dir)
+                    path = root / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("Intro line.\n" + text, encoding="utf-8")
+                    errors = lint_public_overclaims(root)
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertTrue(errors[0].startswith(f"{rel}:2: retired overclaim"), errors)
+
+    def test_corrected_public_wording_passes_the_overclaim_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            (root / "docs").mkdir()
+            (root / "README.md").write_text(
+                "Like an emulator, its runtime re-creates the PSP. A small interpreter runs valid\n"
+                "code that wasn't translated, inside code the analyzer found. It builds native\n"
+                "Windows programs.\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "index.html").write_text(
+                "<h1>Play your PSP games as native Windows programs.</h1>\n", encoding="utf-8"
+            )
+            self.assertEqual(lint_public_overclaims(root), [])
+
+    def test_the_overclaim_guard_runs_in_the_full_lint(self) -> None:
+        with patch.object(lint_docs, "lint_public_overclaims", return_value=["sentinel"]) as guard:
+            errors = run_all_doc_lints(ROOT)
+        guard.assert_called_once()
+        self.assertIn("sentinel", errors)
 
     def test_obsolete_public_topology_wording_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
