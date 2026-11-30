@@ -553,7 +553,8 @@ class SubcharmapLookupTests(unittest.TestCase):
         def counting_u16(data: bytes, offset: int) -> int:
             nonlocal reads
             reads += 1
-            return real_u16(data, offset)
+            value: int = real_u16(data, offset)
+            return value
 
         with mock.patch.object(fonts, "_u16", counting_u16):
             verdict = fonts.pgf_verdict(image)
