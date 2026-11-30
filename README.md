@@ -60,6 +60,34 @@ Windows program. It doesn't include any game.
   `Assisted-by:` or `Co-Authored-By:` line, or not at all. The project's rules require a person to understand and
   verify that work ([AI use](docs/AI_USAGE.md)).
 
+## Why Nakagawa, when PPSSPP exists?
+
+Nakagawa began with its maintainer's childhood favorite, *Hot Shots Tennis: Get a Grip*. It never had a successor, and
+with the PS Vita store closing in July 2027
+([PlayStation Blog](https://blog.playstation.com/2026/07/01/an-update-on-playstation-store-for-ps3-and-ps-vita/)), the
+maintainer didn't want it lost. Nakagawa is about preserving games like it and keeping them improving.
+
+[PPSSPP](https://github.com/hrydgard/ppsspp) is a great emulator, and Nakagawa owes it a lot: parts of Nakagawa are
+adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a different route:
+
+- **A native Windows program per game.** The game's code is translated once, before you play, so a package can
+  change the game's own code when it is built.
+- **60 FPS game logic.** Ace, an opt-in mode, adds one such package: the game's own logic updates 60 times a second
+  instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It ships for Hot Shots
+  Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes are unchanged
+  ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
+- **Ultrawide for any game.** On a screen wider than 16:9, the Widescreen option shows more of the 3D scene; objects
+  a game skips off screen can pop in at the edges.
+- **Open PSP research.** Project-written test programs measure a real PSP, and the
+  [measured results](docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize) are public,
+  for emulator developers too.
+
+Like PPSSPP, Nakagawa is free software (GPL-3.0-or-later). It works offline by default, with no telemetry
+([network use](docs/SETUP.md#network-use)).
+
+**When PPSSPP is the better choice:** to play most of the PSP library today, on PCs, phones and handhelds, with save
+states. Nakagawa is an experimental pre-release with one playable game.
+
 ## Start here
 
 **Try it without a game:** [download v0.0.3](#download) for Windows 11, extract the ZIP and start
@@ -129,9 +157,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
 | Emulator such as PPSSPP | The game's code is translated or interpreted while it runs. | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. |
 
-If you only want to play PSP games today, an emulator such as [PPSSPP](https://github.com/hrydgard/ppsspp) runs far
-more of them, and Nakagawa adapts some of its code ([credits](CREDITS.md)). Nakagawa is for running a game you own as
-a native program.
+[Why Nakagawa, when PPSSPP exists?](#why-nakagawa-when-ppsspp-exists) says when each one is the better choice.
 
 ## Built with Nakagawa
 

@@ -117,7 +117,7 @@ Say your pull request adds `tools/my_tool.py` and `docs/MY_TOOL.md`.
 
    For code from another project, use `--classification derived-translated` (or
    `upstream-third-party` for a byte-identical import) with `--upstream`, `--upstream-revision` and
-   `--upstream-license`, and follow the import rules in [`AGENTS.md`](../AGENTS.md#4-provenance-and-publication):
+   `--upstream-license`, and follow the import conditions in [Importing compatible source](../CONTRIBUTING.md#importing-compatible-source):
    a GPL-3.0-or-later compatible licence, a `PROVENANCE.md` row, notices kept, a `CREDITS.md` entry.
 2. **Admit the paths** from the pull request's worktree, with the same tool the upstream uses:
 
