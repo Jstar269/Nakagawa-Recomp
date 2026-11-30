@@ -162,7 +162,10 @@ class TestRouting(unittest.TestCase):
         for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card.png"):
             with self.subTest(path=path):
                 self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
-        self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules(["docs/SETUP.md"]))
+        # The match has edges: other READMEs, other docs and a sibling directory do not select it.
+        for path in ("docs/SETUP.md", "tools/README.md", "docs/README.md", "docs/images-old/x.png"):
+            with self.subTest(refused=path):
+                self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
 
     def test_synthetic_root_selects_the_readers_of_a_tools_data_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

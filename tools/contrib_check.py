@@ -872,7 +872,8 @@ def python_test_modules(paths: list[str]) -> list[str]:
     """Map changed ``tools/``, ``src/``, and ``tests/native/`` paths onto covering test modules.
 
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
-    that name it, as hosted CI runs the Python job for it."""
+    that name it, as hosted CI runs the Python job for it.  ``README.md`` and ``docs/images/``
+    route as documentation, so ``DOC_TESTS`` selects their test module (#3351)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
