@@ -655,9 +655,11 @@ def import_stub_text(addr, lib, nid, lle_import_seam=None, *, options=None):
     symbol = ADDRESS_SPACE.symbol(addr)
     stub_pc = G(addr)
     slot_pc = G(addr + 4)
+    stub_word = code_word_read(32, stub_pc, options)
+    slot_word = code_word_read(32, slot_pc, options)
     trace_head = (
-        f"    sr_begin(s, {stub_pc}, MEM_R32({stub_pc})); sr_end(s, 0u, 0);\n"
-        f"    sr_begin(s, {slot_pc}, MEM_R32({slot_pc}));\n"
+        f"    sr_begin(s, {stub_pc}, {stub_word}); sr_end(s, 0u, 0);\n"
+        f"    sr_begin(s, {slot_pc}, {slot_word});\n"
     )
     if lle_import_seam:
         return (f"void {symbol}(CpuState *s) {{  /* import: {lib} nid 0x{nid:08x} */\n"

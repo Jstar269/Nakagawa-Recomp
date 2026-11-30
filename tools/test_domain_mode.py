@@ -5,12 +5,13 @@ Failing-before evidence (spec section 11, PR 3): on the base tree generated
 imports call sr_syscall directly, there is no per-domain LLE selection, no
 domain_mode.h/.c, no --lle-import-seam flag, no import_stub_text helper, and
 the Makefile has no domain-mode-selftest target. Every LLE test below fails
-there and passes here; the HLE-default tests pin the behavior that must not
-move (default generated stubs stay byte-identical so the production-smoke,
-hle-thread, sched, dispatch, and cosim gates pass unchanged).
+there and passes here; the HLE-default tests pin the default direct-syscall
+stub path (no import seam) so the production-smoke, hle-thread, sched,
+dispatch, and cosim gates pass unchanged.
 """
 
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,9 +33,9 @@ MAKEFILE = read_makefile(ROOT)
 
 
 class DefaultStubsUnchangedTests(unittest.TestCase):
-    """Default-profile codegen still emits the historical sr_syscall stub."""
+    """Default-profile codegen emits the direct sr_syscall stub (no import seam)."""
 
-    LEGACY_STUB = (
+    DEFAULT_STUB = (
         "void f_00001000(CpuState *s) {  /* import: ThreadManForUser nid 0x27a6b7cd */\n"
         "    sr_begin(s, 0x00001000u, MEM_R32(0x00001000u)); sr_end(s, 0u, 0);\n"
         "    sr_begin(s, 0x00001004u, MEM_R32(0x00001004u));\n"
@@ -42,10 +43,10 @@ class DefaultStubsUnchangedTests(unittest.TestCase):
         "    sr_end(s, 0u, 0);\n}"
     )
 
-    def test_helper_default_is_byte_identical_to_legacy_stub(self):
+    def test_helper_default_emits_direct_syscall_stub(self):
         self.assertEqual(
             codegen.import_stub_text(0x1000, "ThreadManForUser", 0x27A6B7CD),
-            self.LEGACY_STUB,
+            self.DEFAULT_STUB,
         )
 
     def test_seam_is_off_by_default(self):
@@ -322,7 +323,18 @@ class ImportStubTraceTests(unittest.TestCase):
             text,
         )
 
+    def test_null_page_guard_reads_stub_words_with_sr_r32(self):
+        options = codegen.CodegenOptions(null_page_guard=True)
+        text = codegen.import_stub_text(
+            0x1000, "ThreadManForUser", 0x27A6B7CD, options=options)
+        self.assertIn("sr_begin(s, 0x00001000u, sr_r32(0x00001000u)); sr_end(s, 0u, 0);", text)
+        self.assertIn("sr_begin(s, 0x00001004u, sr_r32(0x00001004u));", text)
+        self.assertNotIn("MEM_R32", text)
+
     def test_trace_attributes_import_syscall_to_stub_pc_and_traces_delay_slot_once(self):
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            self.skipTest("gcc not on PATH")
         stub_pc = 0x08802000
         stub_c = codegen.import_stub_text(stub_pc, "ThreadManForUser", 0x27A6B7CD)
         harness = f"""
@@ -382,7 +394,7 @@ int main(void) {{
             exe = Path(tmp) / "trace_test"
             src.write_text(harness, encoding="ascii")
             comp = subprocess.run(
-                ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
+                [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(comp.returncode, 0, comp.stderr)
