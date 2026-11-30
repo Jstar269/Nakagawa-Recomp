@@ -21,9 +21,7 @@ Detects deterministic classes of staleness that should not require network acces
 - a missing non-CURRENT status marker on the dated toolchain baseline;
 - a capability-disposition row with no valid status, a PASS/PARTIAL row that
   names no repository test path that exists, or an UNBUILT/DROPPED row that
-  names no tracking issue;
-- a retired overclaim about what Nakagawa is or does in the README or on the
-  website (``PUBLIC_OVERCLAIM_PATTERNS``).
+  names no tracking issue.
 
 Live GitHub object existence/state is intentionally handled by ``audit_public_issue_links.py``.
 """
@@ -59,26 +57,6 @@ README_DATED_STATUS_PATTERNS = [
         r"\bas of (?:january|february|march|april|may|june|july|august|september|october|november|december|\d{4}-\d{2}-\d{2})\b",
         re.IGNORECASE,
     ),
-]
-
-# Sentences the README and the website once said that the record does not back
-# (PR #3410): Nakagawa is emulator-like at run time, not every missing piece
-# stops by name, its programs are Windows programs, and the interpreter runs only
-# valid code inside code the analyzer found. Matched across line breaks and
-# markup-free whitespace, case-insensitively.
-PUBLIC_OVERCLAIM_FILES = ("README.md", "docs/index.html")
-# An apostrophe as typed, as a typographic one, or as an HTML entity.
-_APOS = r"(?:'|’|&#39;|&#x27;|&rsquo;|&apos;)"
-PUBLIC_OVERCLAIM_PATTERNS = [
-    (re.compile(rf"\bis(?:n{_APOS}t| not) an emulator\b", re.IGNORECASE),
-     "Nakagawa's runtime re-creates the PSP like an emulator does"),
-    (re.compile(r"\bit stops and names what is missing\b", re.IGNORECASE),
-     "some games end without naming a cause (docs/COMPATIBILITY.md)"),
-    (re.compile(r"\bnative PC programs?\b", re.IGNORECASE),
-     "the player builds Windows programs only"),
-    (re.compile(rf"\bruns any code that wasn{_APOS}t translated\b", re.IGNORECASE),
-     "the interpreter runs only valid code inside code the analyzer found "
-     "(docs/ARCHITECTURE.md)"),
 ]
 
 OBSOLETE_TOPOLOGY_PATTERNS = [
@@ -444,42 +422,6 @@ def lint_readme(readme_path: pathlib.Path) -> list[str]:
                 errors.append(
                     f"README.md:{idx}: contains volatile dated status claim ('{line.strip()}'); "
                     "move it to the current project status summary or a dated private record"
-                )
-    return errors
-
-
-def lint_public_overclaims(repo_root: pathlib.Path = ROOT) -> list[str]:
-    """Reject a retired overclaim in the README or on the website."""
-    errors: list[str] = []
-    for rel in PUBLIC_OVERCLAIM_FILES:
-        path = repo_root / rel
-        if not path.is_file():
-            continue
-        text = path.read_text(encoding="utf-8")
-        # One space for every run of whitespace, so a phrase wrapped across lines
-        # still matches; offsets map back to the original line numbers.
-        flat_chars: list[str] = []
-        flat_lines: list[int] = []
-        line = 1
-        in_space = False
-        for ch in text:
-            if ch.isspace():
-                if not in_space:
-                    flat_chars.append(" ")
-                    flat_lines.append(line)
-                in_space = True
-                if ch == "\n":
-                    line += 1
-            else:
-                flat_chars.append(ch)
-                flat_lines.append(line)
-                in_space = False
-        flat = "".join(flat_chars)
-        for pattern, reason in PUBLIC_OVERCLAIM_PATTERNS:
-            for match in pattern.finditer(flat):
-                errors.append(
-                    f"{rel}:{flat_lines[match.start()]}: retired overclaim "
-                    f"'{match.group(0)}'; {reason}"
                 )
     return errors
 
@@ -1088,7 +1030,6 @@ def _note_skip(skips: list[str] | None, note: str) -> None:
 def run_all_doc_lints(repo_root: pathlib.Path = ROOT, skips: list[str] | None = None) -> list[str]:
     """Return every documentation lint error; checks that cannot run here are appended to *skips*."""
     errors = lint_readme(repo_root / "README.md")
-    errors.extend(lint_public_overclaims(repo_root))
     md_files = get_tracked_markdown_files(repo_root)
     hst_tracked = _is_hst_manifest_tracked(repo_root)
     if hst_tracked is None:

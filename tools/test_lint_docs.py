@@ -30,12 +30,53 @@ from tools.lint_docs import (
     lint_docs_index_completeness,
     lint_hle_census_counts,
     lint_pages_url_case,
-    lint_public_overclaims,
     lint_readme,
     lint_titles_readme,
     lint_toolchain_baseline_marker,
     run_all_doc_lints,
 )
+
+
+# Sentences the README and the website once said that the record does not back
+# (PR #3410): Nakagawa's runtime re-creates the PSP like an emulator, not every
+# missing piece stops by name (docs/COMPATIBILITY.md), it builds Windows programs,
+# and the interpreter runs only valid code inside code the analyzer found
+# (docs/ARCHITECTURE.md). Matched across line breaks, case-insensitively.
+PUBLIC_OVERCLAIM_FILES = ("README.md", "docs/index.html")
+# An apostrophe as typed, as a typographic one, or as an HTML entity.
+_APOS = r"(?:'|’|&#39;|&#x27;|&rsquo;|&apos;)"
+PUBLIC_OVERCLAIM_PATTERNS = (
+    re.compile(rf"\bis(?:n{_APOS}t| not) an emulator\b", re.IGNORECASE),
+    re.compile(r"\bit stops and names what is missing\b", re.IGNORECASE),
+    re.compile(r"\bnative PC programs?\b", re.IGNORECASE),
+    re.compile(rf"\bruns any code that wasn{_APOS}t translated\b", re.IGNORECASE),
+)
+
+
+def public_overclaims(repo_root: pathlib.Path) -> list[str]:
+    """Each retired overclaim in the README or on the website, as 'file:line: phrase'."""
+    found: list[str] = []
+    for rel in PUBLIC_OVERCLAIM_FILES:
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        flat = re.sub(r"\s+", " ", text)
+        # Map each offset of the flattened text back to its line in the file.
+        lines: list[int] = []
+        line = 1
+        for chunk in re.split(r"(\s+)", text):
+            if not chunk:
+                continue
+            if chunk.isspace():
+                lines.append(line)
+                line += chunk.count("\n")
+            else:
+                lines.extend([line] * len(chunk))
+        for pattern in PUBLIC_OVERCLAIM_PATTERNS:
+            for match in pattern.finditer(flat):
+                found.append(f"{rel}:{lines[match.start()]}: {match.group(0)}")
+    return found
 
 
 class TestDocFreshnessLinter(unittest.TestCase):
@@ -53,6 +94,10 @@ class TestDocFreshnessLinter(unittest.TestCase):
             readme.write_text("Project status as of 2026-07-25 is green.\n", encoding="utf-8")
             errors = lint_readme(readme)
         self.assertTrue(any("volatile dated status claim" in error for error in errors))
+
+    def test_readme_and_site_carry_no_retired_overclaim(self) -> None:
+        found = public_overclaims(ROOT)
+        self.assertEqual(found, [], "a corrected overclaim came back:\n" + "\n".join(found))
 
     def test_retired_public_overclaims_are_rejected(self) -> None:
         cases = {
@@ -75,9 +120,9 @@ class TestDocFreshnessLinter(unittest.TestCase):
                     path = root / rel
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text("Intro line.\n" + text, encoding="utf-8")
-                    errors = lint_public_overclaims(root)
-                    self.assertEqual(len(errors), 1, errors)
-                    self.assertTrue(errors[0].startswith(f"{rel}:2: retired overclaim"), errors)
+                    found = public_overclaims(root)
+                    self.assertEqual(len(found), 1, found)
+                    self.assertTrue(found[0].startswith(f"{rel}:2: "), found)
 
     def test_corrected_public_wording_passes_the_overclaim_guard(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -92,13 +137,7 @@ class TestDocFreshnessLinter(unittest.TestCase):
             (root / "docs" / "index.html").write_text(
                 "<h1>Play your PSP games as native Windows programs.</h1>\n", encoding="utf-8"
             )
-            self.assertEqual(lint_public_overclaims(root), [])
-
-    def test_the_overclaim_guard_runs_in_the_full_lint(self) -> None:
-        with patch.object(lint_docs, "lint_public_overclaims", return_value=["sentinel"]) as guard:
-            errors = run_all_doc_lints(ROOT)
-        guard.assert_called_once()
-        self.assertIn("sentinel", errors)
+            self.assertEqual(public_overclaims(root), [])
 
     def test_obsolete_public_topology_wording_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
