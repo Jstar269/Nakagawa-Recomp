@@ -22,8 +22,6 @@ Experimental pre-release: one game is playable so far. [See what works](docs/COM
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2F6FD0.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/platform-Windows%2011%20x64-2F6FD0.svg)](docs/SETUP.md)
 
-[<img src="https://img.youtube.com/vi/mddOVOH1U6g/maxresdefault.jpg" width="720" alt="Watch the Nakagawa Recomp showcase on YouTube: PSP games rebuilt to run on PC, sharper and at up to 60 FPS">](https://youtu.be/mddOVOH1U6g)
-
 **[Watch the showcase video](https://youtu.be/mddOVOH1U6g)** (2:53, YouTube): the launcher, Enhanced and Ace modes, and
 games still in development.
 
