@@ -3357,14 +3357,14 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["issues"], [])
 
-    def _clean_teardown(self, **exprint: str) -> dict[str, object]:
+    def _clean_teardown(self, **exprint: str) -> dict[str, Any]:
         before, after_probe, after_unload, module_main = self.clean_triplet()
-        return evaluate_teardown_snapshots(
+        return cast(dict[str, Any], evaluate_teardown_snapshots(
             before, after_probe, after_unload, "0x00000008", {module_main},
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True, host0_roundtrip=True,
             **exprint,
-        )
+        ))
 
     def test_exprint_clean_report_passes_the_teardown(self) -> None:
         report = self._clean_teardown(**CLEAN_EXPRINT)
@@ -16062,6 +16062,9 @@ class XmbVramRefusalTests(unittest.TestCase):
     ge-raster, ge-through-z, ge-rtt and ge-depth-round refuse without a new record, so their
     measured streams keep their shape, and a refused launch is every record SKIP with the
     scanned-out address (or the failed call's result) as its result."""
+
+    ge: ClassVar[str]
+    dmac: ClassVar[str]
 
     XMB = 0x04088000          # the scanout PSP-GE-RASTER-004's boot 230 run read in the XMB
     FAILED = 0x80000107       # a failed sceDisplayGetFrameBuf result (any negative value)
