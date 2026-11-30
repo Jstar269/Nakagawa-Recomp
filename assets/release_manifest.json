@@ -785,7 +785,7 @@
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "2a69bba14707825cf417d1b7fa72c9a4e34b2cbf320fac83abc43934586c6355"
+        "sha256": "11b2a12b5a4196cf278439e48696fa5be8f02a1cfccb68ea51c2cabb6363f89a"
       },
       "comment": "Project-authored link preview: the N1 mark, a short MIPS listing written for the card, and text in Chakra Petch, Geist and Geist Mono (OFL-1.1). No game imagery or game code."
     },
