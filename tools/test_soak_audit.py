@@ -676,7 +676,8 @@ class SoakAuditTests(unittest.TestCase):
         )
         with mock.patch.object(soak_audit, "MAX_LINE_CHARS", max_line_chars, create=True), \
                 mock.patch.object(soak_audit, "LINE_CARRY_CHARS", carry_chars, create=True):
-            return soak_audit.audit(ns).render()
+            rendered: str = soak_audit.audit(ns).render()
+        return rendered
 
     # A drift reading whose row is longer than the carried text: a tail-less HOST row, then text,
     # then the queued=... lead_ms=... tail that the lazy AUDIOSTAT_DRIFT reaches from it.
@@ -812,14 +813,16 @@ class SoakAuditTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tools"))
         import soak_audit
 
-        return soak_audit.AUDIOSTAT_WIN.pattern
+        pattern: str = soak_audit.AUDIOSTAT_WIN.pattern
+        return pattern
 
     @staticmethod
     def _drift_pattern() -> str:
         sys.path.insert(0, str(ROOT / "tools"))
         import soak_audit
 
-        return soak_audit.AUDIOSTAT_DRIFT.pattern
+        pattern: str = soak_audit.AUDIOSTAT_DRIFT.pattern
+        return pattern
 
 
 if __name__ == "__main__":
