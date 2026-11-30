@@ -9,11 +9,11 @@ Status: CURRENT. The maintained release candidate specification. The current rel
 player version read `0.0.3`. `v0.0.3` is published as the portable ZIP only: the Windows installer this guide
 describes is not built or attached for it, and is planned for v0.1.0.
 `main` now builds `0.1.0-dev`, and the next release, v0.1.0, follows the same procedure.
-Each release follows the procedure below. An older proposal for a `0.1.0-preview.1` version is withdrawn.
+Each release follows the procedure below and updates the supported-versions table in
+[`SECURITY.md`](../SECURITY.md#supported-versions). An older proposal for a `0.1.0-preview.1` version is withdrawn.
 
-Agents never create, move, push or delete Git tags, edit GitHub Releases, upload release assets or change a
-published version without the maintainer's explicit authorization in the current turn (`AGENTS.md` § 3). This
-document is the maintainer's candidate specification and reproduction procedure.
+Tags, releases, release assets and published versions follow `AGENTS.md` section 3. This document is the
+maintainer's candidate specification and reproduction procedure.
 
 ## What this release contains
 

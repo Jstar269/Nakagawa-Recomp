@@ -275,53 +275,23 @@ refused by `prepare`.
 If an empty upload is ever refused, `gh workflow run codeql.yml -f pull_request_number=N
 -f force_scan=true` analyses that pull request in full.
 
-#### Why the verdict waited about nine minutes
+#### Verdict timing
 
-`Compute trusted CI verdict` averages 16 s of run time but 531 s of queue time in the usage
-export. Nothing in `ci-trust-verdict.yml` explains that. Its concurrency group is per head
-SHA with `cancel-in-progress: false`, so runs for one head queue behind each other, but a
-run waiting on its group has no job yet, so that wait is not part of the job's queue time.
-It runs on `ubuntu-26.04` with no `needs` on any other workflow (`workflow_run` starts it
-after each producer finishes; it does not wait for them). Sampling the 87 verdict jobs of
-2026-11-01 to 2026-11-02 through the API gave a mean queue of 18 s, a median of 2 s, a
-90th percentile of 62 s and a maximum of 267 s; the four longest waits (169 to 267 s) all
-fell within seven minutes of 2026-11-02, when many other jobs were also waiting. The
-historical 531 s average is therefore the runner limit (about 20 concurrent jobs) and not
-a property of the workflow: the verdict job is created when a producer finishes, which is
-when the repository's own matrix has most jobs queued, and it waits in the same queue as
-the Windows and Python legs. The way to shorten it is to start fewer jobs per push, which
-is what the path gates above do. The verdict does not run on `ready_for_review` itself: that
-event starts a full CI run, whose completion re-judges the head, and a verdict run on the
-transition could only judge the previous CI run. Every
-label event still re-judges, whatever the label. A newer run for a head replaces that head's
-pending run, so a run that judged nothing could leave a verdict standing that a withdrawn
-approval should have changed.
+The verdict's wait for a runner follows the CI queue. The verdict job is created when a producer finishes, which is
+when the repository's own matrix has most jobs queued, so it waits in the same queue as the Windows and Python legs
+under the account's concurrent-job limit. Starting fewer jobs per push, as the path gates above do, shortens it.
 
-#### Why the verdict waited over an hour (2026-11-05)
+The verdict does not run on `ready_for_review` itself: that event starts a full CI run, whose completion re-judges
+the head, and a verdict run on the transition could only judge the previous CI run. Every label event still
+re-judges, whatever the label. A newer run for a head replaces that head's pending run, so a run that judged nothing
+could leave a verdict standing that a withdrawn approval should have changed.
 
-On 2026-11-05 the account ran at its ceiling of 20 hosted jobs for 196 of the 320 minutes
-from 14:30 to 19:50 UTC, on every label at once (`ubuntu-24.04`, `ubuntu-26.04`,
-`windows-2022`). CI used about 7,600 of the 8,350 runner-minutes and the verdict jobs 74,
-yet 206 verdict jobs waited a median of 43 minutes for a runner (90th percentile 91). The
-verdict is a victim of that queue, not its cause, but it added to it in two ways:
-
-- **Pending-only runs.** CI finished last on all 181 heads whose three `pull_request`
-  producers passed on 2026-11-04 and 2026-11-05. A run started when `OSV-Scanner` or
-  `Dependency Review` finished could only re-post `pending`, which the `pull_request_target`
-  run had already posted, and it held the head's concurrency group, so the run CI's
-  completion started waited for it to get a runner first. Of 31 `workflow_run` verdicts
-  queued at 19:35 UTC, 14 were of that kind.
-- **Superseded heads.** `CI` cancels a pull request's run when a newer head arrives. The
-  cancelled run's completion started a verdict for a head no pull request still had, which
-  the verifier answers by posting nothing. Seven of the 31 were of that kind.
-
-The workflow therefore re-triggers on `CI` alone, and its verdict job skips (no runner) when
-the triggering run is a cancelled first attempt. Both are fail-closed: a skipped run leaves
-the head at `pending`, never `success`. If the current head's CI is cancelled, a re-run
-(attempt 2 or later) is judged as usual; if `OSV-Scanner`, `Dependency Review` or the
-provenance attestation finishes after `CI`, dispatch the verdict (see "Re-running" under
-[Trusted CI verdict](#trusted-ci-verdict)). Together they would have removed 21 of those 31 queued runs.
-They do not change the ceiling: verdict latency still follows the CI queue.
+The workflow re-triggers on `CI` alone. A run started when `OSV-Scanner` or `Dependency Review` finished could only
+re-post `pending`, and it held the head's concurrency group. Its verdict job skips (no runner) when the triggering
+run is a cancelled first attempt, whose head no pull request still has. Both are fail-closed: a skipped run leaves
+the head at `pending`, never `success`. If the current head's CI is cancelled, a re-run (attempt 2 or later) is
+judged as usual; if `OSV-Scanner`, `Dependency Review` or the provenance attestation finishes after `CI`, dispatch
+the verdict (see "Re-running" under [Trusted CI verdict](#trusted-ci-verdict)).
 
 ### OpenSSF Scorecard
 
@@ -336,13 +306,11 @@ settings.
 
 Hosted CI has two tiers. The **quick checks** are `Classify change`, `Hygiene and security` (with its
 Markdown step), the public export audit, `Generated files and repository lints` and their aggregate,
-`CI quick checks`: about 6 runner-minutes and 4 minutes from first job start to last job end at the
-median (172 successful quick runs, 2026-11-26 to 2026-11-28). The **full checks** add the Python
+`CI quick checks`, which take a few minutes. The **full checks** add the Python
 tooling gates, the native and translation gates, the GCC 16 canary, the Android launcher build, the
 Windows runtime gate, the Windows installer job and the profile-zero fixture build, as the changed
-paths route them, and their aggregate, `CI required`: about 217 runner-minutes and 27 minutes at the
-median for a change that routes everything, on the current layout (12 successful full runs,
-2026-11-27 to 2026-11-28). OSV-Scanner, Dependency Review, the provenance attestation and the
+paths route them, and their aggregate, `CI required`, which take about half an hour for a change that routes
+everything. OSV-Scanner, Dependency Review, the provenance attestation and the
 Trusted CI verdict run on every push in both tiers.
 
 The repository variable `NK_CI_TIERS` switches the tiers. While it is not `on`, only a Draft runs the
@@ -369,9 +337,7 @@ would otherwise leave to the landing batch, each of which the full tier runs ins
 of a documentation-only change still checks it):
 `python -m unittest tools.test_lint_docs`, `python tools/format_portability_check.py`,
 `python tools/regen_all.py --check`, and the tools mypy baseline (`tools/mypy_baseline.py --scope
-issue-1391`, then without `--scope`, with the Python tooling job's pinned install). Five lane runs of
-2026-11-09 failed only in a heavy job; the first three checks would have turned every one of them red
-on a quick run, and the mypy baseline was the most frequent lane failure of that week.
+issue-1391`, then without `--scope`, with the Python tooling job's pinned install).
 
 A quick run is never green for landing. `CI required` does not run on it, and `tools/ci_required.py`
 fails any pull-request run whose substantive gates were suppressed, so the
@@ -1146,9 +1112,9 @@ authority; this section says how to *produce* bytes that satisfy them.
 Git normalises on commit, so the index is clean by construction — a scan of all
 tracked files finds no CRLF, no BOM and no UTF-16. The damage happens
 elsewhere: in working trees and in generated artifacts. A checkout polluted with
-CRLF makes every touched file's content hash disagree with the provenance
-ledger, and the resulting wall of `PROVENANCE_CONTENT_MISMATCH` names the
-symptom rather than the cause. That is why `publish_audit` now reports
+CRLF makes the same text hash differently on different hosts, and the attestation
+regenerates every hash from the bytes, so the resulting wall of
+`PROVENANCE_CONTENT_MISMATCH` names the symptom rather than the cause. That is why `publish_audit` now reports
 `TEXT_LINE_ENDING_CRLF`, `TEXT_ENCODING_BOM`, `TEXT_ENCODING_UTF16` and
 `TEXT_FINAL_NEWLINE` directly, skipping anything binary.
 
@@ -1597,7 +1563,7 @@ statistics, including which saved entry was restored, and fails if no compile
 went through the cache.
 
 Hosted GitHub Actions execution is active. The `main` ruleset requires `Trusted CI verdict`
-and `CodeQL` on exact pull-request heads (since 2026-10-29, #373). Path-gated workflows also run the applicable
+and `CodeQL` on exact pull-request heads (#373). Path-gated workflows also run the applicable
 classifier, Markdown and main-smoke steps (in hygiene), native/translation, Python, and
 Windows gates. A green public-safe run proves only the paths it executes; it is
 not a complete private-title gameplay route, and local verification remains
@@ -1659,6 +1625,9 @@ dispatch run with `--ref` naming the branch.
 
 ## Merge-queue groups
 
+**Prepared, not enabled.** The `main` ruleset has no merge-queue rule; landings go through the landing desk's
+`batch/` branches. The workflows carry the merge-group wiring this section describes, ready for a queue.
+
 A merge queue lands each reviewed pull request on a *group commit*: the trunk, every
 queued pull request ahead of it, and this one. Each group is a ref in this repository
 (`refs/heads/gh-readonly-queue/main/pr-<n>-<sha>`), and the ruleset's required contexts must pass
@@ -1689,7 +1658,7 @@ group's wake run, but not the trusted definition, the commit analysed, or the ev
 The other merge-group checks (`ci.yml`, `dependency-review.yml`, `osv-scanner.yml`) run
 their definitions from the group commit, so a queued change to `.github/workflows/` is
 still reviewed for that change and enqueued alone. Whether GitHub reads those
-definitions from the group commit is an assumption to confirm in the trial.
+definitions from the group commit is an assumption to confirm if a queue is enabled.
 
 **CodeQL on a group.** The wake's `merge_group` run starts the trusted workflow. Its
 prepare job accepts the wake only when the head repository is this repository, the head
@@ -2194,8 +2163,7 @@ that changes a protected file also changes the digest; re-review it.
 **Re-running.** Every run reads GitHub's state afresh. Only `CI` is a `workflow_run`
 trigger. The provenance workflow cannot be one, because its verifier refuses any other
 workflow that names its context, and `OSV-Scanner` and `Dependency Review` are not, because
-they finish before `CI` (see
-[Why the verdict waited over an hour](#why-the-verdict-waited-over-an-hour-2026-11-05)).
+they finish before `CI` (see [Verdict timing](#verdict-timing)).
 When one of them finishes after `CI` (for example a re-run, or the provenance attestation
 after an admission), the verdict stays `pending`; run:
 
@@ -2273,8 +2241,8 @@ repository guarantee.
 
 ## Self-hosted Linux runners
 
-GitHub's free plan runs about 20 jobs at once for this repository, and one full CI run
-needs 22 of them ([Jobs per run](#jobs-per-run)), so a second run can wait for runners. To keep landings moving, the
+GitHub's free plan limits how many jobs run at once for this repository, and one full CI run
+needs more than that ([Jobs per run](#jobs-per-run)), so a second run can wait for runners. To keep landings moving, the
 maintainer runs a small pool of self-hosted Linux runners, labelled `nk-wsl`, on their
 own PC. Contributors need nothing from it: every run they can start uses GitHub's
 hosted images, exactly as before.

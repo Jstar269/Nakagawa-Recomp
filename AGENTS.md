@@ -126,9 +126,9 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
   one, read [Importing compatible source](CONTRIBUTING.md#importing-compatible-source). Incompatible licences stay out.
 - Emulator-derived units are `derived-translated`, never "independent". Emulator-derived behavior is not PSP
   measurement or independent evidence.
-- Do not rewrite working inherited code only to make it original. Never call work "clean-room". Say "independent" only
-  when its trusted record supports it ([independence model](docs/provenance/INDEPENDENCE_MODEL.md)). Prefer
-  "project-authored".
+- Do not rewrite working inherited code only to make it original. Never call project code "clean-room" or
+  "independent"; call it "project-authored". The ledger's class names are labels, not claims
+  ([independence model](docs/provenance/INDEPENDENCE_MODEL.md)).
 
 ### New files: what to put in the pull request
 

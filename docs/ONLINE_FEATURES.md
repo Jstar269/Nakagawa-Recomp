@@ -76,7 +76,7 @@ Hosts, the exact request and the failure cards are in [`SETUP.md`](SETUP.md#netw
 
 ## Discord status
 
-Built for v0.0.3 (#2259; maintainer decision 2026-11-08): Discord Rich Presence, as PPSSPP offers it,
+Built for v0.0.3 (#2259): Discord Rich Presence, as PPSSPP offers it,
 opt-in and off by default.
 
 - **Settings > Online and developer** has a **Discord status** switch, off by default
@@ -332,11 +332,11 @@ default 10000).
   `relay-sa.arenaanywhere.site` (South Africa) and `relay-asia.arenaanywhere.site` (Singapore), the hosts the
   maintainer chose in issue #1139. The server picker also offers the relay servers on PPSSPP's public list, which it
   downloads over HTTPS only while Online play is on (`docs/SETUP.md` "Network use" has the rules); that list may
-  name any host (a maintainer decision of 2026-11-20), and no entry ever connects by itself: each is reached only
+  name any host, and no entry ever connects by itself: each is reached only
   after the user selects **TURN ON** on the card that names it. The picker also lets the user
   type their own address (`host[:lobby_port[,data_port]]`) with the on-screen keyboard. A user-entered server stays
-  only in the local `settings.json`. Another shipped server needs its own maintainer decision first (`AGENTS.md`
-  section 5).
+  only in the local `settings.json`. Another shipped server needs its own maintainer decision first (`docs/SETUP.md`
+  "Adding an opt-in host or feature").
 - **Consent per server.** The Online play card is the only way to turn Online play on. It names the exact server
   and what is sent, and offers **TURN ON**, **NOT NOW** and **CHANGE SERVER**. Picking a different server opens the
   card again for that server; until the user selects **TURN ON** for it, nothing connects. Turning Online play off
@@ -414,7 +414,7 @@ default 10000).
   schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature,
   fetches the news feed and joins the relay. It is never part of the default suite; without network it reports
   `NOT_RUN`, not a failure.
-- When the first online feature ships, the `AGENTS.md` section 5 sentence "Tests never touch the internet" becomes:
+- If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
   "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
   only against the project's own host."
 
