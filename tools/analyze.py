@@ -237,15 +237,16 @@ CODE_OVERLAY_HEADER_BYTES = 0x40
 
 
 class CodeOverlayLayout:
-    __slots__ = ("load", "text_size", "data_size", "bss_size", "init_lo", "init_hi")
+    __slots__ = ("load", "text_size", "data_size", "bss_size", "init_lo", "init_hi", "ctor_lo")
 
-    def __init__(self, load, text_size, data_size, bss_size, init_lo, init_hi):
+    def __init__(self, load, text_size, data_size, bss_size, init_lo, init_hi, ctor_lo=None):
         self.load = load
         self.text_size = text_size
         self.data_size = data_size
         self.bss_size = bss_size
         self.init_lo = init_lo
         self.init_hi = init_hi
+        self.ctor_lo = ctor_lo
 
     @property
     def text_lo(self):
@@ -349,6 +350,21 @@ def code_overlay_layout(data):
         raise ValueError("MWo3 image exceeds the 32-bit address space")
     if init_lo & 3 or init_hi & 3 or not layout.data_lo <= init_lo <= init_hi <= layout.file_end:
         raise ValueError("MWo3 init array lies outside the data")
+    if init_hi > init_lo:
+        init_off = init_lo - load
+        init_count = (init_hi - init_lo) // 4
+        post_data = []
+        for target in struct.unpack_from(f"<{init_count}I", data, init_off):
+            if target == 0:
+                continue
+            if target & 3 or not layout.text_lo <= target < init_lo:
+                raise ValueError(
+                    f"MWo3 init array entry 0x{target:08x} lies outside the overlay's code"
+                )
+            if target >= layout.data_lo:
+                post_data.append(target)
+        if post_data:
+            layout.ctor_lo = min(post_data)
     return layout
 
 
@@ -373,12 +389,27 @@ def code_overlay_elf(data):
         return _fixed_address_elf(load, segment, memsz, sections)
     layout = code_overlay_layout(data)
     sections = [(b".text", 1, 0x6, layout.text_lo, CODE_OVERLAY_HEADER_BYTES, layout.text_size)]
-    if layout.data_size:
-        sections.append((b".data", 1, 0x3, layout.data_lo, layout.data_lo - layout.load,
-                         layout.data_size))
-    if layout.init_hi > layout.init_lo:
+    if layout.ctor_lo is not None:
+        # Some overlays place their constructors after .data, right before the init array
+        # (reported by pataport). Expose [ctor_lo, init_lo) as a second .text section and
+        # keep the surrounding bytes in .data so neither overlaps the other.
+        if layout.ctor_lo > layout.data_lo:
+            sections.append((b".data", 1, 0x3, layout.data_lo, layout.data_lo - layout.load,
+                             layout.ctor_lo - layout.data_lo))
+        sections.append((b".text", 1, 0x6, layout.ctor_lo, layout.ctor_lo - layout.load,
+                         layout.init_lo - layout.ctor_lo))
         sections.append((b".init_array", 14, 0x3, layout.init_lo, layout.init_lo - layout.load,
                          layout.init_hi - layout.init_lo))
+        if layout.init_hi < layout.file_end:
+            sections.append((b".data", 1, 0x3, layout.init_hi, layout.init_hi - layout.load,
+                             layout.file_end - layout.init_hi))
+    else:
+        if layout.data_size:
+            sections.append((b".data", 1, 0x3, layout.data_lo, layout.data_lo - layout.load,
+                             layout.data_size))
+        if layout.init_hi > layout.init_lo:
+            sections.append((b".init_array", 14, 0x3, layout.init_lo, layout.init_lo - layout.load,
+                             layout.init_hi - layout.init_lo))
     if layout.bss_size:
         sections.append((b".bss", 8, 0x3, layout.file_end, None, layout.bss_size))
     return _fixed_address_elf(layout.load, data, len(data) + layout.bss_size, sections)
