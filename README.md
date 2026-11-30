@@ -76,8 +76,8 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
   instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It ships for Hot Shots
   Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes are unchanged
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
-- **Ultrawide for any game.** On a screen wider than 16:9, the Widescreen option shows more of the 3D scene; objects
-  a game skips off screen can pop in at the edges.
+- **Ultrawide for 3D scenes.** On a screen wider than 16:9, the Widescreen option shows more of a game's 3D scene;
+  objects a game skips off screen can pop in at the edges, and it can't be combined with Smooth motion.
 - **Open PSP research.** Project-written test programs measure a real PSP, and the
   [measured results](docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize) are public,
   for emulator developers too.
@@ -86,7 +86,7 @@ Like PPSSPP, Nakagawa is free software (GPL-3.0-or-later). It works offline by d
 ([network use](docs/SETUP.md#network-use)).
 
 **When PPSSPP is the better choice:** to play most of the PSP library today, on PCs, phones and handhelds, with save
-states. Nakagawa is an experimental pre-release with one playable game.
+states. Nakagawa is an experimental pre-release with one playable retail game.
 
 ## Start here
 
