@@ -81,7 +81,10 @@ int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index
 
 /* Visit files recursively below PSP_GAME/SYSDIR and PSP_GAME/USRDIR. The
  * walk skips KMODULE subtrees, bounds depth and directory count, and reports
- * each member's complete ISO path. A callback returning false stops the walk. */
+ * each member's complete ISO path. It reads each directory it visits once. A
+ * directory whose extent is the one being walked, or that of a directory above
+ * it, is a cycle and NK_ISO_MODULE_WALK_INVALID_TREE. A callback returning
+ * false stops the walk. */
 NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
     NkIsoReader *reader, NkIsoModuleWalkCallback callback, void *userdata);
 
@@ -90,6 +93,10 @@ const char *nk_iso_reader_volume_id(const NkIsoReader *reader);
 
 /* Return total file size in bytes */
 uint64_t nk_iso_reader_file_size(const NkIsoReader *reader);
+
+/* The bytes of directory extents this reader has read since it was opened, for
+ * tests: what a lookup, a listing or a walk cost. */
+uint64_t nk_iso_reader_directory_bytes_read(const NkIsoReader *reader);
 
 /* Read exactly `bytes` bytes at `offset` from the start of one image (a file or
  * an ISO extent). Returns false when the range is not fully readable. */

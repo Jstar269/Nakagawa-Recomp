@@ -1532,9 +1532,11 @@ static size_t walk_dot_records(uint8_t *dir, uint32_t self_lba, uint32_t parent_
                                   parent_lba, WALK_SECTOR_SIZE, true);
 }
 
-/* Writes the image to its own file, opens it, and runs the module walk. */
-static NkIsoModuleWalkStatus walk_image(const char *test_dir, const char *name,
-                                        const uint8_t *image, TestWalkCtx *ctx) {
+/* Writes the image to its own file, opens it, and runs the module walk. The directory bytes
+ * the walk read come back through directory_bytes when it is not NULL. */
+static NkIsoModuleWalkStatus walk_image_counted(const char *test_dir, const char *name,
+                                                const uint8_t *image, TestWalkCtx *ctx,
+                                                uint64_t *directory_bytes) {
     char path[600];
     snprintf(path, sizeof(path), "%s%c%s", test_dir,
              nk_platform_path_separator(), name);
@@ -1543,8 +1545,25 @@ static NkIsoModuleWalkStatus walk_image(const char *test_dir, const char *name,
     assert(reader != NULL);
     NkIsoModuleWalkStatus status =
         nk_iso_reader_walk_module_tree(reader, test_module_walk_cb, ctx);
+    if (directory_bytes) *directory_bytes = nk_iso_reader_directory_bytes_read(reader);
     nk_iso_reader_close(reader);
     return status;
+}
+
+static NkIsoModuleWalkStatus walk_image(const char *test_dir, const char *name,
+                                        const uint8_t *image, TestWalkCtx *ctx) {
+    return walk_image_counted(test_dir, name, image, ctx, NULL);
+}
+
+/* The root and PSP_GAME of a walk fixture whose USRDIR is the directory of usrdir_size bytes
+ * at LBA 19. */
+static void walk_usrdir_parents(uint8_t *image, uint32_t usrdir_size) {
+    size_t off = walk_dot_records(WALK_SECTOR(image, 17), 17, 17);
+    append_iso_record_test(WALK_SECTOR(image, 17), off, (const uint8_t *)"PSP_GAME", 8,
+                           18, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 18), 18, 17);
+    append_iso_record_test(WALK_SECTOR(image, 18), off, (const uint8_t *)"USRDIR", 6,
+                           19, usrdir_size, true);
 }
 
 static void test_iso_walk_module_tree(const char *test_dir) {
@@ -1888,6 +1907,111 @@ static void test_iso_walk_module_tree(const char *test_dir) {
     status = walk_image(test_dir, "walk_invalid_tree.iso", image, &ctx);
     assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
     free(image);
+
+    /* 13. Two directory records of one name. A path names the first record of its name, so
+     * the walk lists that directory for each of the two records, as a lookup of the member
+     * paths it reports resolves them. */
+    printf("[HOSTILE_TEST] Walk subtest 13: two directories of one name\n"); fflush(stdout);
+    image = walk_image_new();
+    walk_usrdir_parents(image, WALK_SECTOR_SIZE);
+    off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+    off = append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"DUP", 3,
+                                 20, WALK_SECTOR_SIZE, true);
+    append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"DUP", 3,
+                           21, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 20), 20, 19);
+    append_iso_record_test(WALK_SECTOR(image, 20), off, (const uint8_t *)"FIRST.PRX;1", 11,
+                           22, 4, false);
+    off = walk_dot_records(WALK_SECTOR(image, 21), 21, 19);
+    append_iso_record_test(WALK_SECTOR(image, 21), off, (const uint8_t *)"SECOND.PRX;1", 12,
+                           23, 4, false);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_same_name.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_OK);
+    assert(ctx.count == 2);
+    assert(strcmp(ctx.paths[0], "PSP_GAME/USRDIR/DUP/FIRST.PRX") == 0);
+    assert(strcmp(ctx.paths[1], "PSP_GAME/USRDIR/DUP/FIRST.PRX") == 0);
+    free(image);
+
+    /* 14. Issue #3416: a directory record that names its own directory. The walk listed a
+     * directory by index, reading it again for every record, and followed the record to the
+     * depth limit: 104 files were reported five times over and the cost grew with the square
+     * of the record count. Now USRDIR's two sectors are read once, its files are reported
+     * once, and the record that closes the cycle refuses the tree. The directory reads are
+     * the root for the PSP_GAME check and again for each of the two lookups, PSP_GAME for the
+     * root check and for the USRDIR lookup, and USRDIR itself. */
+    printf("[HOSTILE_TEST] Walk subtest 14: a directory that names itself\n"); fflush(stdout);
+    {
+        uint64_t directory_bytes = 0;
+        size_t files = 0;
+        image = walk_image_new();
+        walk_usrdir_parents(image, 2u * WALK_SECTOR_SIZE);
+        for (uint32_t sector = 0; sector < 2u; sector++) {
+            uint8_t *records = WALK_SECTOR(image, 19u + sector);
+            off = sector == 0 ? walk_dot_records(records, 19, 18) : 0;
+            for (uint32_t i = 0; i < 52u; i++, files++) {
+                char name[8];
+                snprintf(name, sizeof(name), "F%03u", (unsigned)files);
+                off = append_iso_record_test(records, off, (const uint8_t *)name, 4, 21, 0,
+                                             false);
+            }
+            if (sector == 1u) {
+                append_iso_record_test(records, off, (const uint8_t *)"LOOP", 4, 19,
+                                       2u * WALK_SECTOR_SIZE, true);
+            }
+        }
+        memset(&ctx, 0, sizeof(ctx));
+        status = walk_image_counted(test_dir, "walk_self_cycle.iso", image, &ctx,
+                                    &directory_bytes);
+        assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+        assert(ctx.count == files);
+        assert(directory_bytes == 5u * WALK_SECTOR_SIZE + 2u * WALK_SECTOR_SIZE);
+        free(image);
+    }
+
+    /* 15. A cycle through a directory further up: USRDIR/SUB holds a record for USRDIR. */
+    printf("[HOSTILE_TEST] Walk subtest 15: a directory that names one above it\n");
+    fflush(stdout);
+    image = walk_image_new();
+    walk_usrdir_parents(image, WALK_SECTOR_SIZE);
+    off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+    append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"SUB", 3,
+                           20, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 20), 20, 19);
+    off = append_iso_record_test(WALK_SECTOR(image, 20), off, (const uint8_t *)"IN.PRX;1", 8,
+                                 22, 4, false);
+    append_iso_record_test(WALK_SECTOR(image, 20), off, (const uint8_t *)"UP", 2,
+                           19, WALK_SECTOR_SIZE, true);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_cycle_above.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+    assert(ctx.count == 1);
+    assert(strcmp(ctx.paths[0], "PSP_GAME/USRDIR/SUB/IN.PRX") == 0);
+    free(image);
+
+    /* 16. A member whose name holds a path separator or a NUL would be reported under a path
+     * that names something else, so the tree is refused when the walk reaches it; the member
+     * before it has been reported by then. */
+    printf("[HOSTILE_TEST] Walk subtest 16: member names that are not one path component\n");
+    fflush(stdout);
+    {
+        static const char *const bad_names[] = { "A/B.PRX", "A\\B.PRX", "A\0B.PRX" };
+        for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
+            image = walk_image_new();
+            walk_usrdir_parents(image, WALK_SECTOR_SIZE);
+            off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+            off = append_iso_record_test(WALK_SECTOR(image, 19), off,
+                                         (const uint8_t *)"GOOD.PRX;1", 10, 22, 4, false);
+            append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)bad_names[i],
+                                   7, 23, 4, false);
+            memset(&ctx, 0, sizeof(ctx));
+            status = walk_image(test_dir, "walk_bad_member_name.iso", image, &ctx);
+            assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+            assert(ctx.count == 1);
+            assert(strcmp(ctx.paths[0], "PSP_GAME/USRDIR/GOOD.PRX") == 0);
+            free(image);
+        }
+    }
 
     printf("[HOSTILE_TEST] nk_iso_reader_walk_module_tree tests PASSED!\n");
     fflush(stdout);
