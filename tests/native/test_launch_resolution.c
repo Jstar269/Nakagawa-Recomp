@@ -5573,6 +5573,12 @@ static NkResult prepare_with_memstick(NkLaunchSession *session, const NkGameEntr
 }
 
 #if defined(_WIN32) || defined(_WIN64)
+/* Writes `prefix` then `path` into out and asserts that the result fits. */
+static void prefix_path(char *out, size_t out_size, const char *prefix, const char *path) {
+    int written = snprintf(out, out_size, "%s%s", prefix, path);
+    assert(written > 0 && (size_t)written < out_size);
+}
+
 static void test_launch_refuses_device_paths(const char *root1, const char *good_iso) {
     printf("[LAUNCH_TEST] Launch path refuses Windows device paths\n");
     fflush(stdout);
@@ -5617,17 +5623,17 @@ static void test_launch_refuses_device_paths(const char *root1, const char *good
     char absolute_iso[NK_MAX_PATH];
     assert(nk_platform_absolute_path(good_iso, absolute_iso, sizeof(absolute_iso)));
     char forward_iso[NK_MAX_PATH];
-    snprintf(forward_iso, sizeof(forward_iso), "%s", absolute_iso);
+    copy_field(forward_iso, sizeof(forward_iso), absolute_iso);
     for (char *p = forward_iso; *p; p++) if (*p == '\\') *p = '/';
     char extended_iso[NK_MAX_PATH];
-    assert((size_t)snprintf(extended_iso, sizeof(extended_iso), "\\\\?\\%s", absolute_iso) <
-           sizeof(extended_iso));
-    char console_iso[NK_MAX_PATH + 16];
+    prefix_path(extended_iso, sizeof(extended_iso), "\\\\?\\", absolute_iso);
+    char console_iso[NK_MAX_PATH];
     char iso_dir[NK_MAX_PATH];
-    snprintf(iso_dir, sizeof(iso_dir), "%s", absolute_iso);
-    *strrchr(iso_dir, '\\') = '\0';
-    snprintf(console_iso, sizeof(console_iso), "%s\\CONSOLE.iso", iso_dir);
-    assert(strlen(console_iso) < NK_MAX_PATH);
+    copy_field(iso_dir, sizeof(iso_dir), absolute_iso);
+    char *last_separator = strrchr(iso_dir, '\\');
+    assert(last_separator != NULL);
+    *last_separator = '\0';
+    launch_join_path(console_iso, sizeof(console_iso), iso_dir, '\\', "CONSOLE.iso");
     write_file(console_iso, "NOT-A-REAL-ISO");
     const char *const allowed_isos[] = { absolute_iso, forward_iso, extended_iso, console_iso };
     for (size_t i = 0; i < sizeof(allowed_isos) / sizeof(allowed_isos[0]); i++) {
@@ -5669,10 +5675,11 @@ static void test_launch_refuses_device_paths(const char *root1, const char *good
     char absolute_root[NK_MAX_PATH];
     assert(nk_platform_absolute_path(root1, absolute_root, sizeof(absolute_root)));
     char device_sticks[4][NK_MAX_PATH + 32];
-    snprintf(device_sticks[0], sizeof(device_sticks[0]), "\\\\.\\NUL");
-    snprintf(device_sticks[1], sizeof(device_sticks[1]), "%s\\NUL", absolute_root);
-    snprintf(device_sticks[2], sizeof(device_sticks[2]), "%s\\COM1.saves", absolute_root);
-    snprintf(device_sticks[3], sizeof(device_sticks[3]), "\\\\?\\GLOBALROOT\\Device\\Null");
+    copy_field(device_sticks[0], sizeof(device_sticks[0]), "\\\\.\\NUL");
+    launch_join_path(device_sticks[1], sizeof(device_sticks[1]), absolute_root, '\\', "NUL");
+    launch_join_path(device_sticks[2], sizeof(device_sticks[2]), absolute_root, '\\',
+                     "COM1.saves");
+    copy_field(device_sticks[3], sizeof(device_sticks[3]), "\\\\?\\GLOBALROOT\\Device\\Null");
     for (size_t i = 0; i < 4u; i++) {
         assert(prepare_with_memstick(&session, &game, root1, device_sticks[i]) == NK_ERROR_IO);
         assert(strstr(session.last_error, "SR_MEMSTICK names a Windows device") != NULL);
@@ -5681,11 +5688,15 @@ static void test_launch_refuses_device_paths(const char *root1, const char *good
 
     /* Ordinary, forward-slash and extended-length folders stay usable as SR_MEMSTICK. */
     char allowed_sticks[3][NK_MAX_PATH + 32];
-    snprintf(allowed_sticks[0], sizeof(allowed_sticks[0]), "%s\\CONSOLE_saves", absolute_root);
-    snprintf(allowed_sticks[1], sizeof(allowed_sticks[1]), "%s/forward_saves", absolute_root);
+    char extended_root[NK_MAX_PATH + 8];
+    launch_join_path(allowed_sticks[0], sizeof(allowed_sticks[0]), absolute_root, '\\',
+                     "CONSOLE_saves");
+    launch_join_path(allowed_sticks[1], sizeof(allowed_sticks[1]), absolute_root, '/',
+                     "forward_saves");
     for (char *p = allowed_sticks[1]; *p; p++) if (*p == '\\') *p = '/';
-    snprintf(allowed_sticks[2], sizeof(allowed_sticks[2]), "\\\\?\\%s\\extended_saves",
-             absolute_root);
+    prefix_path(extended_root, sizeof(extended_root), "\\\\?\\", absolute_root);
+    launch_join_path(allowed_sticks[2], sizeof(allowed_sticks[2]), extended_root, '\\',
+                     "extended_saves");
     for (size_t i = 0; i < 3u; i++) {
         assert(prepare_with_memstick(&session, &game, root1, allowed_sticks[i]) == NK_OK);
         assert(session.memstick_root[0] != '\0');
@@ -5700,13 +5711,15 @@ static void test_launch_allows_windows_device_names_on_posix(const char *root1,
     printf("[LAUNCH_TEST] Launch path allows Windows device names on POSIX\n");
     fflush(stdout);
     char iso_dir[NK_MAX_PATH];
-    snprintf(iso_dir, sizeof(iso_dir), "%s", good_iso);
-    *strrchr(iso_dir, '/') = '\0';
-    char nul_iso[NK_MAX_PATH + 16];
-    char con_iso[NK_MAX_PATH + 16];
-    snprintf(nul_iso, sizeof(nul_iso), "%s/NUL", iso_dir);
-    snprintf(con_iso, sizeof(con_iso), "%s/CON.iso", iso_dir);
-    assert(strlen(con_iso) < NK_MAX_PATH);
+    copy_field(iso_dir, sizeof(iso_dir), good_iso);
+    char *last_separator = strrchr(iso_dir, '/');
+    assert(last_separator != NULL);
+    *last_separator = '\0';
+    /* NK_MAX_PATH: each one must fit the library entry's iso_path field. */
+    char nul_iso[NK_MAX_PATH];
+    char con_iso[NK_MAX_PATH];
+    launch_join_path(nul_iso, sizeof(nul_iso), iso_dir, '/', "NUL");
+    launch_join_path(con_iso, sizeof(con_iso), iso_dir, '/', "CON.iso");
     write_file(nul_iso, "NOT-A-REAL-ISO");
     write_file(con_iso, "NOT-A-REAL-ISO");
     NkGameEntry game;
@@ -5719,7 +5732,7 @@ static void test_launch_allows_windows_device_names_on_posix(const char *root1,
         assert(strcmp(session.iso_path, isos[i]) == 0);
     }
     char stick[NK_MAX_PATH + 16];
-    snprintf(stick, sizeof(stick), "%s/NUL", root1);
+    launch_join_path(stick, sizeof(stick), root1, '/', "NUL");
     make_game(&game, good_iso);
     assert(prepare_with_memstick(&session, &game, root1, stick) == NK_OK);
     assert(nk_platform_dir_exists(session.memstick_root));
