@@ -513,6 +513,54 @@ class TestProjectFontAssetCopy(unittest.TestCase):
             self.assertEqual((build / "libstdc++-6.dll").read_bytes(), current.read_bytes())
             self.assertEqual((build / "libgcc_s_seh-1.dll").read_bytes(), libgcc.read_bytes())
 
+    @unittest.skipUnless(os.name == "nt" and POWERSHELL and Path(POWERSHELL).stem.lower() == "powershell",
+                         "the build runs the copy with Windows PowerShell only on Windows")
+    def test_a_powershell_7_module_path_does_not_stop_the_runtime_dll_refresh(self):
+        # A build started from PowerShell 7 hands its PSModulePath to the Windows PowerShell 5.1 that
+        # runs the copy. 5.1 then loads PowerShell 7's Microsoft.PowerShell.Utility manifest in place
+        # of its own. That manifest names only the compiled cmdlet assembly, which 5.1 resolves to its
+        # own copy, so compiled cmdlets such as Select-String keep working while the script functions
+        # of 5.1's module, Get-FileHash among them, are never defined (#3409). The stand-in manifest
+        # has the same shape.
+        with tempfile.TemporaryDirectory(prefix="project-font-ps7-modules-") as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            self._generated_fonts(build)
+            (build / "game.exe").write_bytes(synthetic_pe("synthetic game executable"))
+            # Same length as the current DLL, so only the bytes tell the two apart.
+            (build / "libstdc++-6.dll").write_bytes(synthetic_pe("runtime from toolchain A"))
+            gcc_bin = self._toolchain(root, {"game.exe": "libstdc++-6.dll",
+                                             "libstdc++-6.dll": "libgcc_s_seh-1.dll"})
+            current = gcc_bin / "libstdc++-6.dll"
+            current.write_bytes(synthetic_pe("runtime from toolchain B"))
+            libgcc = gcc_bin / "libgcc_s_seh-1.dll"
+            libgcc.write_bytes(synthetic_pe("synthetic libgcc runtime"))
+            staged_libgcc = build / "libgcc_s_seh-1.dll"
+            staged_libgcc.write_bytes(libgcc.read_bytes())
+            os.utime(staged_libgcc, (1_000_000_000, 1_000_000_000))
+            utility = root / "powershell-7" / "Modules" / "Microsoft.PowerShell.Utility"
+            utility.mkdir(parents=True)
+            (utility / "Microsoft.PowerShell.Utility.psd1").write_text(
+                "@{\n"
+                "ModuleVersion = '7.0.0.0'\n"
+                "CompatiblePSEditions = @('Core')\n"
+                "NestedModules = @('Microsoft.PowerShell.Commands.Utility.dll')\n"
+                "CmdletsToExport = @('Select-String', 'Get-FileHash')\n"
+                "FunctionsToExport = @()\n"
+                "}\n",
+                encoding="ascii",
+            )
+            env = self._path_only_environment(root, gcc_bin)
+            inherited = [env.pop(name) for name in list(env) if name.upper() == "PSMODULEPATH"]
+            env["PSModulePath"] = os.pathsep.join([str(utility.parent), *inherited])
+
+            result = self._run_copy(build, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((build / "libstdc++-6.dll").read_bytes(), current.read_bytes())
+            # A staged DLL that already matches the toolchain's is left alone, not copied again.
+            self.assertEqual(staged_libgcc.read_bytes(), libgcc.read_bytes())
+            self.assertEqual(staged_libgcc.stat().st_mtime, 1_000_000_000)
+
     @staticmethod
     def _compiler_cache_shim(root: Path) -> Path:
         """A directory holding only a ``gcc``, as a compiler cache's masquerade directory does."""
