@@ -501,17 +501,20 @@ def _iter_log_pieces(path: Path) -> Iterator[tuple[str, str, bool, bool, int, in
 def _find_piece_matches(
     pattern: re.Pattern[str],
     piece: str,
-    carry_len: int,
     is_final: bool,
     carry_limit: int,
 ) -> Iterator[re.Match[str]]:
-    """Yield each match in *piece* once across overlap windows without duplicating or truncating."""
-    piece_len = len(piece)
+    """Yield each match in *piece* once across the pieces of one line.
+
+    The last ``carry_limit`` characters of a piece that is not the line's final piece begin the
+    next piece. A match that starts there is left to the next piece, where the rest of its row
+    follows it: judged here it could end early (an optional ``queued=... lead_ms=...`` tail cut by
+    the piece boundary) and then match again, whole, in the carried text. Every match that starts
+    in a piece's carried text was left there by the piece before, so it is judged here.
+    """
+    defer_from = len(piece) - carry_limit if not is_final and carry_limit > 0 else len(piece) + 1
     for match in pattern.finditer(piece):
-        end = match.end()
-        if end < carry_len:
-            continue
-        if not is_final and end == piece_len and (end - match.start()) <= carry_limit:
+        if match.start() >= defer_from:
             continue
         yield match
 
@@ -531,13 +534,13 @@ def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> No
     windows: list[tuple[str, ...]] = []
     drift_readings: list[tuple[str, str]] = []
 
-    for piece, line_head, is_first, is_final, carry_len, carry_limit in _iter_log_pieces(path):
+    for piece, line_head, is_first, is_final, _carry_len, carry_limit in _iter_log_pieces(path):
         matched_fatal = [p for p in FATAL_PATTERNS if p in piece]
         if matched_fatal:
             fatal_hits.add(line_head)
             fatal_kinds.update(matched_fatal)
         if route_ok is None:
-            for match in _find_piece_matches(ROUTE_OK, piece, carry_len, is_final, carry_limit):
+            for match in _find_piece_matches(ROUTE_OK, piece, is_final, carry_limit):
                 route_ok = match
                 break
         if is_first:
@@ -555,31 +558,31 @@ def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> No
             host.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_HOST, piece, carry_len, is_final, carry_limit
+                    AUDIOSTAT_HOST, piece, is_final, carry_limit
                 )
             )
             pushes.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_PUSH, piece, carry_len, is_final, carry_limit
+                    AUDIOSTAT_PUSH, piece, is_final, carry_limit
                 )
             )
             callbacks.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_CB, piece, carry_len, is_final, carry_limit
+                    AUDIOSTAT_CB, piece, is_final, carry_limit
                 )
             )
             windows.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_WIN, piece, carry_len, is_final, carry_limit
+                    AUDIOSTAT_WIN, piece, is_final, carry_limit
                 )
             )
             drift_readings.extend(
                 (match.group(1), match.group(2))
                 for match in _find_piece_matches(
-                    AUDIOSTAT_DRIFT, piece, carry_len, is_final, carry_limit
+                    AUDIOSTAT_DRIFT, piece, is_final, carry_limit
                 )
             )
 

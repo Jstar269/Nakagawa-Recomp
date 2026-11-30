@@ -547,7 +547,8 @@ class SoakAuditTests(unittest.TestCase):
             max_growth_pct=20.0, warmup_s=3, max_underruns=0, max_drift_ms=500,
             max_drift_net_ms=250, audio=True, compat_counts_only=False, json=False,
         )
-        with mock.patch.object(soak_audit, "MAX_LINE_CHARS", limit), \
+        # create=True: a reader without the limit fails on its unbounded read below, not on this patch.
+        with mock.patch.object(soak_audit, "MAX_LINE_CHARS", limit, create=True), \
                 mock.patch.object(Path, "open", wrapped_open):
             report = soak_audit.audit(ns)
 
@@ -600,6 +601,49 @@ class SoakAuditTests(unittest.TestCase):
         code, out = self._run("--stderr", anchored_only)
         self.assertEqual(code, 0, out)
         self.assertIn("SOAK_CHECK: route SKIP no route program in this run", out)
+
+    # The stderr scanner reads an overlong line in pieces of MAX_LINE_CHARS + 1 characters and
+    # starts each later piece with the last LINE_CARRY_CHARS characters of the one before.
+    _PIECE = 4097
+    _CARRY = 256
+    _WIN_BASE = "AUDIOSTAT_WIN: vbl=600 frames=100 nonzero=100 duty=50% pushed_total=5000"
+    _WIN_TAIL = " queued=128 lead_ms=40"
+
+    def test_overlong_line_audiostat_win_tail_straddling_piece_boundary_counts_once(self) -> None:
+        """FAILING-BEFORE PROOF (#3281): the row's base matched in the first piece and the whole
+        row matched again in the carried text, so the detail said windows=2."""
+        cut = len(" queued=12")
+        lead = "x" * (self._PIECE - len(self._WIN_BASE) - cut)
+        log = self._write("win_tail_split.log", lead + self._WIN_BASE + self._WIN_TAIL + "\n")
+        code, out = self._run("--stderr", log, "--audio")
+        self.assertEqual(code, 0, out)
+        self.assertIn("windows=1 duty_mean=50.0%", out)
+        self.assertIn("SOAK_CHECK: audio_drift PASS", out)
+
+    def test_overlong_line_row_wholly_in_carried_text_counts_once(self) -> None:
+        """A row that ends inside the carried text is judged with the next piece, once."""
+        row = self._WIN_BASE + self._WIN_TAIL
+        lead = "x" * (self._PIECE - self._CARRY + 20)
+        log = self._write("win_in_carry.log", lead + row + ("y" * 200) + "\n")
+        code, out = self._run("--stderr", log, "--audio")
+        self.assertEqual(code, 0, out)
+        self.assertIn("windows=1 duty_mean=50.0%", out)
+
+    def test_overlong_line_anchored_markers_look_only_at_the_first_piece(self) -> None:
+        """A marker that starts exactly where the carried text begins opens the next piece, but it
+        is not at the start of its line, so the anchored checks must not see it."""
+        lead = "x" * (self._PIECE - self._CARRY)
+        filler = "z" * 400
+        log = self._write(
+            "anchored_in_carry.log",
+            lead + "ROUTE: mid-line" + filler + "\n"
+            + lead + "COMPAT_PATCH_REPORT: fired=7" + filler + "\n"
+            + lead + "COMPAT_PATCH_FIRST_HIT: order=1 id=mid-line" + filler + "\n",
+        )
+        code, out = self._run("--stderr", log)
+        self.assertEqual(code, 0, out)
+        self.assertIn("SOAK_CHECK: route SKIP no route program in this run", out)
+        self.assertIn("SOAK_CHECK: compat_patches SKIP", out)
 
 
 if __name__ == "__main__":
