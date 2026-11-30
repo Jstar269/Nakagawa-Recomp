@@ -322,6 +322,9 @@ typedef uint32_t (*SrWatchThreadSource)(void);
 void sr_watch_set_thread_source(SrWatchThreadSource source);
 
 void sr_flight_init(void);
+/* The runtime build identity this binary was compiled with (SR_BUILD_ID, the source commit),
+ * or "" for a build that forwarded none. A save state binds itself to it (replay_checkpoint.h). */
+const char *sr_flight_build_id(void);
 /* Marks the run as enhanced (Ace Mode, ace.h): the bundle's runtime block then carries
  * "enhancements": {"ace": "<line>"}, and tools/flight_diff.py refuses to compare it. NULL or ""
  * clears it; an authentic run never calls this, so its bundle is unchanged. */
@@ -425,6 +428,7 @@ typedef uint32_t (*SrWatchThreadSource)(void);
 static inline void sr_watch_set_thread_source(SrWatchThreadSource source) { (void)source; }
 
 static inline void sr_flight_init(void) {}
+static inline const char *sr_flight_build_id(void) { return ""; }
 static inline void sr_flight_set_enhancements(const char *ace_line) { (void)ace_line; }
 static inline void sr_flight_set_present_upscale(const char *mode) { (void)mode; }
 static inline int sr_flight_class_enabled(uint32_t event_class) {

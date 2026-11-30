@@ -23,6 +23,11 @@
  * the recorded state without asking the person, and every way it can go wrong (a changed
  * word, an extra poll, an early stop, an edited or truncated file, the host clock) must end
  * in its own named verdict.
+ *
+ * Save states (#2146 stage 1, SR_SAVESTATE_DIR / SR_LOADSTATE) run in the same children: a
+ * run saves at frame 12 and goes on to frame 24; a fresh process loads the state, is checked
+ * at frame 12 and plays on to frame 24; both end in the uninterrupted run's state with the same
+ * checkpoint stream, and every way a load can be refused or fail is named.
  */
 
 #include "recomp.c"   /* arena, dispatch table, dispatch_call_try */
@@ -1003,7 +1008,9 @@ static void test_checkpoint_stream(void) {
  * After each VBLANK it takes a pad sample whose buttons and stick follow pad=<seed> (default
  * 1); pause=<frame> skips that frame's sample, as sr_ctrl_sample does when a pause is
  * requested.
- * Each answer is folded into guest memory, so it decides the rest of the run. Test-only
+ * Each answer is folded into guest memory, so it decides the rest of the run. person=<n> starts
+ * the fake person at request n, as a person who answered the earlier requests before a state was
+ * saved would be. Test-only
  * options: perturb=<frame> writes one guest word after that frame; hostclock reports the host
  * clock; hardexit=<frame> stops with _Exit after that frame's VBLANK; crowd=<frame> makes the
  * scheduler report 300 more threads after that frame, more than a checkpoint holds.
@@ -1048,6 +1055,7 @@ static int parse_child_options(const char *arg) {
         else if (strncmp(opt, "pad=", 4) == 0) g_child.pad_seed = (unsigned)atoi(opt + 4);
         else if (strncmp(opt, "pause=", 6) == 0) g_child.pause = atoi(opt + 6);
         else if (strcmp(opt, "hostclock") == 0) g_child_host_clock = 1;
+        else if (strncmp(opt, "person=", 7) == 0) g_live_request = (unsigned)atoi(opt + 7);
         else if (strncmp(opt, "text=", 5) == 0 && strlen(opt + 5) < sizeof g_child.text) strcpy(g_child.text, opt + 5);
         else return 0;
     }
@@ -1271,6 +1279,9 @@ static void rr_env(const char *record, const char *replay) {
     set_env("SR_FLIGHT", "");
     set_env("SR_FLIGHT_TRIGGER", "");
     set_env("SR_FLIGHT_OUTPUT", "");
+    set_env("SR_SAVESTATE_DIR", "");
+    set_env("SR_SAVESTATE_AT", "");
+    set_env("SR_LOADSTATE", "");
     g_child_args[0] = '\0';
 }
 
@@ -1730,6 +1741,335 @@ static void test_record_unavailable_keyboard(void) {
     rr_env("", "");
 }
 
+/* ---- save states in fresh processes (#2146 stage 1: SR_SAVESTATE_DIR / SR_LOADSTATE) ------ */
+
+#define SS_DIR       SR_SELFTEST_BUILD_ROOT
+#define SS_FILE      SR_SELFTEST_BUILD_ROOT "/NODISC.nkstate"
+#define SS_STATE12   SR_SELFTEST_BUILD_ROOT "/nkstate_ss_frame12.nkstate"
+#define SS_STATE20   SR_SELFTEST_BUILD_ROOT "/nkstate_ss_frame20.nkstate"
+#define SS_EDIT      SR_SELFTEST_BUILD_ROOT "/nkstate_ss_edited.nkstate"
+#define SS_STREAM_A  SR_SELFTEST_BUILD_ROOT "/nkstate_ss_stream_uninterrupted.txt"
+#define SS_STREAM_B  SR_SELFTEST_BUILD_ROOT "/nkstate_ss_stream_saved.txt"
+#define SS_STREAM_C  SR_SELFTEST_BUILD_ROOT "/nkstate_ss_stream_loaded.txt"
+#define SS_MISSING_DIR SR_SELFTEST_BUILD_ROOT "/nkstate_ss_no_such_folder"
+
+/* Where an NKSTATE1 file keeps its fields (nkstate.h): the offsets the edits below change. */
+#define SS_OFF_ABI      16u
+#define SS_OFF_EXE      24u
+#define SS_OFF_RUNTIME  56u
+#define SS_OFF_TABLE    NKSTATE_HEADER_SIZE
+#define SS_OFF_PAYLOAD  (NKSTATE_HEADER_SIZE + NKSTATE_TABLE_ENTRY_SIZE)
+
+/* A state file's one RPLY payload (a copy, NUL-terminated; caller frees), or NULL when the file is
+ * not a one-segment state whose segment is RPLY. */
+static char *ss_payload(const char *path) {
+    size_t len = 0;
+    char *file = slurp(path, &len);
+    char *out = NULL;
+    if (file && len > SS_OFF_PAYLOAD + 32u && memcmp(file, NKSTATE_MAGIC, NKSTATE_MAGIC_LEN) == 0 &&
+        (uint8_t)file[NKSTATE_HEADER_SIZE - 4u] == 1u && memcmp(file + SS_OFF_TABLE, "RPLY", 4u) == 0) {
+        uint64_t n = 0;
+        for (unsigned i = 0; i < 8u; i++) n |= (uint64_t)(uint8_t)file[SS_OFF_TABLE + 8u + i] << (8u * i);
+        if (n == len - SS_OFF_PAYLOAD - 32u && (out = (char *)malloc((size_t)n + 1u)) != NULL) {
+            memcpy(out, file + SS_OFF_PAYLOAD, (size_t)n);
+            out[n] = '\0';
+        }
+    }
+    free(file);
+    return out;
+}
+
+/* Copy src to dst with the byte at `offset` changed (offset past the end: the last byte). */
+static int ss_flip(const char *src, const char *dst, size_t offset) {
+    size_t len = 0;
+    char *file = slurp(src, &len);
+    if (!file || len == 0u) {
+        free(file);
+        return 0;
+    }
+    if (offset >= len) offset = len - 1u;
+    file[offset] ^= 0x01;
+    const int ok = spit(dst, file, len);
+    free(file);
+    return ok;
+}
+
+/* The live-call counts of a child's CHILD_FINAL line (" live_polls=.. live_abandons=.."). */
+static void ss_live_part(const char *log, char *out, size_t cap) {
+    char line[200];
+    const char *live = strstr(final_line(log, line, sizeof line), " live_polls=");
+    out[0] = '\0';
+    if (!live) return;
+    snprintf(out, cap, "%s", live);
+    char *pid = strstr(out, " pid=");
+    if (pid) *pid = '\0';
+}
+
+static unsigned ss_count(const char *text, const char *needle) {
+    unsigned n = 0;
+    for (const char *p = text; (p = strstr(p, needle)) != NULL; p++) n++;
+    return n;
+}
+
+static void test_save_load(void) {
+    int st;
+    char *log, *payload, *stream_a, *stream;
+    char want[160], got[160], line[200], want_live[96], got_live[96];
+
+    /* The uninterrupted run, with its checkpoint stream every 4 frames. */
+    remove(SS_STREAM_A);
+    rr_env("", "");
+    set_env("SR_REPLAY_CHECKPOINTS", SS_STREAM_A);
+    log = rr_run(&st);
+    final_state(log, want, sizeof want);
+    ss_live_part(log, want_live, sizeof want_live);
+    CHECK(st == 0 && want[0] && want_live[0], "uninterrupted child exit %d: %.300s", st, log);
+    free(log);
+    stream_a = slurp_text(SS_STREAM_A);
+    CHECK(ss_count(stream_a, "NKCKPT v=1 frame=") == 6u, "the uninterrupted stream holds %u checkpoints, want 6",
+          ss_count(stream_a, "NKCKPT v=1 frame="));
+
+    /* Run N = 12 frames, save, run M = 12 more. Saving changes nothing the guest sees: the same
+     * end state and the same checkpoint stream as the uninterrupted run. */
+    remove(SS_FILE);
+    remove(SS_STREAM_B);
+    rr_env("", "");
+    set_env("SR_REPLAY_CHECKPOINTS", SS_STREAM_B);
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "12");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_SAVED frame=12 bytes=") != NULL &&
+              strstr(log, "SAVESTATE_REFUSED") == NULL,
+          "save child exit %d: %.400s", st, log);
+    CHECK(strcmp(got, want) == 0, "saving changed the run:\n  uninterrupted %s\n  saved         %s", want, got);
+    ss_live_part(log, got_live, sizeof got_live);
+    CHECK(strcmp(got_live, want_live) == 0, "the saving run asked the person otherwise:%s, uninterrupted%s",
+          got_live, want_live);
+    free(log);
+    stream = slurp_text(SS_STREAM_B);
+    CHECK(strcmp(stream, stream_a) == 0, "saving changed the checkpoint stream");
+    free(stream);
+
+    /* The file: one RPLY segment holding the recording since boot, this build's header, the two
+     * answers before frame 12, the pad samples 0-11, the frame-12 checkpoint and the end line. */
+    (void)remove(SS_STATE12);
+    CHECK(rename(SS_FILE, SS_STATE12) == 0, "no state at %s", SS_FILE);
+    payload = ss_payload(SS_STATE12);
+    CHECK(payload != NULL, "%s is not a one-segment RPLY state", SS_STATE12);
+    if (!payload) payload = (char *)calloc(1, 1);
+    CHECK(strncmp(payload, "NKREC v=1 every=4 clock=deterministic exe=", 42) == 0, "state header: %.120s", payload);
+    CHECK(ss_count(payload, "\nNKANSW v=1 ") == 2u && strstr(payload, "request=1 pending=1 result=cancel") != NULL,
+          "the state does not hold exactly the answers before frame 12");
+    CHECK(strstr(payload, "\nNKPAD v=1 first=0 count=3 value=00000000.128.101.0\n") != NULL &&
+              strstr(payload, "\nNKPAD v=1 first=12 ") == NULL,
+          "the state's pad samples are not 0-11");
+    CHECK(ss_count(payload, "\nNKCKPT v=1 frame=") == 1u && strstr(payload, "\nNKCKPT v=1 frame=12 ") != NULL,
+          "the state holds no frame-12 checkpoint, or more checkpoints than it");
+    {
+        const size_t n = strlen(payload);
+        CHECK(n > 20u && strcmp(payload + n - 20u, "\nNKREC_END frame=12\n") == 0, "the state does not end at frame 12");
+    }
+    free(payload);
+
+    /* Load in a fresh process and run M = 12 frames: checked at frame 12, then live; the same end
+     * state and the same checkpoint stream, frames 0-8 replayed and 12-20 played. The person and
+     * the pad say something else before frame 12; the state's input is what counts there. */
+    remove(SS_STREAM_C);
+    rr_env("", "");
+    set_env("SR_REPLAY_CHECKPOINTS", SS_STREAM_C);
+    set_env("SR_LOADSTATE", SS_STATE12);
+    rr_opt("person=2");
+    rr_opt("text=WORLD");
+    rr_opt("pause=5");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "LOADSTATE: replaying to frame 12 (1 checkpoint to check)\n") != NULL &&
+              strstr(log, "LOADSTATE_COMPLETE frame=12 checkpoints=1 answers=2\n") != NULL,
+          "load child exit %d: %.400s", st, log);
+    CHECK(strstr(log, "LOADSTATE_NOT_RUN") == NULL && strstr(log, "LOADSTATE_MISMATCH") == NULL &&
+              strstr(log, "REPLAY_") == NULL,
+          "load verdicts: %.400s", log);
+    CHECK(strcmp(got, want) == 0, "the loaded run ended elsewhere:\n  uninterrupted %s\n  loaded        %s", want, got);
+    CHECK(strstr(final_line(log, line, sizeof line), " live_polls=3 live_abandons=1") != NULL,
+          "after the load only request 2 should reach the person: %s", line);
+    free(log);
+    stream = slurp_text(SS_STREAM_C);
+    CHECK(strcmp(stream, stream_a) == 0, "the loaded run's checkpoint stream differs from the uninterrupted run's");
+    free(stream);
+
+    /* Control: the same process without the state ends elsewhere, so the state's input made it. */
+    rr_env("", "");
+    rr_opt("person=2");
+    rr_opt("text=WORLD");
+    rr_opt("pause=5");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && got[0] && strcmp(got, want) != 0, "control run (no state) matched the uninterrupted run: %s", got);
+    free(log);
+
+    /* Load, play on, save again at frame 20 (a save at frame 8, while the load replays, is
+     * refused): the second state holds the whole run from boot and both checkpoints, and loading
+     * it checks both. */
+    remove(SS_FILE);
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "8,20");
+    rr_opt("person=2");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=not-quiet frame=8 detail=a state is still loading") != NULL &&
+              strstr(log, "LOADSTATE_COMPLETE frame=12 ") != NULL && strstr(log, "SAVESTATE_SAVED frame=20 bytes=") != NULL,
+          "load-and-save child exit %d: %.400s", st, log);
+    CHECK(strcmp(got, want) == 0, "the load-and-save run ended elsewhere: %s", got);
+    free(log);
+    (void)remove(SS_STATE20);
+    CHECK(rename(SS_FILE, SS_STATE20) == 0, "no second state at %s", SS_FILE);
+    payload = ss_payload(SS_STATE20);
+    CHECK(payload && ss_count(payload, "\nNKANSW v=1 ") == 3u && ss_count(payload, "\nNKCKPT v=1 frame=") == 2u &&
+              strstr(payload, "request=2 pending=3 result=abandoned") != NULL,
+          "the second state does not hold the three answers and both checkpoints");
+    free(payload);
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE20);
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "LOADSTATE_COMPLETE frame=20 checkpoints=2 answers=3\n") != NULL,
+          "second load exit %d: %.400s", st, log);
+    CHECK(strcmp(got, want) == 0, "the second load ended elsewhere: %s", got);
+    CHECK(strstr(final_line(log, line, sizeof line), " live_polls=0 live_abandons=0") != NULL,
+          "the second load asked the person: %s", line);
+    free(log);
+
+    /* A save while the on-screen keyboard is open is refused, and the run goes on unchanged. */
+    remove(SS_FILE);
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "15");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=not-quiet frame=15 detail=the on-screen keyboard is open\n") != NULL &&
+              strstr(log, "SAVESTATE_SAVED") == NULL && strcmp(got, want) == 0,
+          "save with the keyboard open: exit %d: %.400s", st, log);
+    free(log);
+    {
+        FILE *left = fopen(SS_FILE, "rb");
+        CHECK(left == NULL, "a refused save wrote %s", SS_FILE);
+        if (left) fclose(left);
+    }
+
+    /* A folder that is not there: io-error, named, and the run goes on. */
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_MISSING_DIR);
+    set_env("SR_SAVESTATE_AT", "12");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=io-error frame=12 ") != NULL && strcmp(got, want) == 0,
+          "save into a missing folder: exit %d: %.400s", st, log);
+    free(log);
+
+    /* Loads that are refused before anything is replayed, each with its field's name. */
+    {
+        static const struct {
+            const char *what;
+            size_t offset;
+            const char *want;
+        } edits[] = {
+            {"another CpuState ABI", SS_OFF_ABI, "LOADSTATE_REFUSED reason=abi-version "},
+            {"another executable", SS_OFF_EXE, "LOADSTATE_REFUSED reason=executable-identity "},
+            {"another runtime build", SS_OFF_RUNTIME, "LOADSTATE_REFUSED reason=runtime-identity "},
+            {"another segment version", SS_OFF_TABLE + 4u, "LOADSTATE_REFUSED reason=segment-version "},
+            {"a changed recording", SS_OFF_PAYLOAD + 40u, "LOADSTATE_REFUSED reason=segment-hash "},
+            {"a changed file hash", (size_t)-1, "LOADSTATE_REFUSED reason=file-hash "},
+        };
+        for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) {
+            CHECK(ss_flip(SS_STATE12, SS_EDIT, edits[i].offset), "write %s", SS_EDIT);
+            rr_env("", "");
+            set_env("SR_LOADSTATE", SS_EDIT);
+            log = rr_run(&st);
+            CHECK(st == 1 && strstr(log, edits[i].want) != NULL && strstr(log, "LOADSTATE: replaying") == NULL &&
+                      strstr(log, "CHILD_FINAL") == NULL,
+                  "%s: exit %d: %.300s", edits[i].what, st, log);
+            free(log);
+        }
+    }
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    set_env("SR_DISC_ID", "ULUS10000");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "LOADSTATE_REFUSED reason=disc-id ") != NULL && strstr(log, "CHILD_FINAL") == NULL,
+          "load under another disc: exit %d: %.300s", st, log);
+    free(log);
+    rr_env("", "");
+    set_env("SR_LOADSTATE", RR_REC);
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "LOADSTATE_REFUSED reason=bad-magic ") != NULL, "a recording is not a state: exit %d: %.300s",
+          st, log);
+    free(log);
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    rr_opt("hostclock");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "LOADSTATE_REFUSED reason=clock-not-deterministic ") != NULL &&
+              strstr(log, "CHILD_FINAL") == NULL,
+          "load on the host clock: exit %d: %.300s", st, log);
+    free(log);
+
+    /* A load that does not reach the saved state stops by name and never runs live; one that
+     * stops before the save frame is not a pass. */
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    rr_opt("perturb=6");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "LOADSTATE_MISMATCH frame=12 index=0 kind=digest digest=ram.08900000\n") != NULL &&
+              strstr(log, "LOADSTATE_COMPLETE") == NULL && strstr(log, "CHILD_FINAL") == NULL,
+          "perturbed load: exit %d: %.300s", st, log);
+    free(log);
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    rr_opt("frames=10");
+    log = rr_run(&st);
+    CHECK(strstr(log, "LOADSTATE_NOT_RUN reached=9 end=12 checkpoints=0/1\n") != NULL &&
+              strstr(log, "LOADSTATE_COMPLETE") == NULL,
+          "short load: exit %d: %.300s", st, log);
+    free(log);
+
+    /* What save-state mode refuses at the start. */
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    rr_opt("hostclock");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SAVESTATE_REFUSED reason=clock-not-deterministic frame=start ") != NULL &&
+              strstr(log, "CHILD_FINAL") == NULL,
+          "save-state mode on the host clock: exit %d: %.300s", st, log);
+    free(log);
+    rr_env(RR_EDIT, "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_RECORD and SR_REPLAY cannot be combined with them") != NULL,
+          "save-state mode with SR_RECORD: exit %d: %.300s", st, log);
+    free(log);
+    rr_env("", "");
+    set_env("SR_SAVESTATE_AT", "12");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_SAVESTATE_AT needs SR_SAVESTATE_DIR") != NULL, "SR_SAVESTATE_AT alone: exit %d: %.300s",
+          st, log);
+    free(log);
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "12,9");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_SAVESTATE_AT: invalid value '12,9'") != NULL, "a descending SR_SAVESTATE_AT: exit %d: %.300s",
+          st, log);
+    free(log);
+
+    free(stream_a);
+    (void)remove(SS_EDIT);
+    (void)remove(SS_FILE);
+    rr_env("", "");
+}
+
 int main(int argc, char **argv) {
     sr_mem_init();
     sr_exec_span_reset();
@@ -1761,6 +2101,7 @@ int main(int argc, char **argv) {
     test_checkpoint_stream();
     test_record_replay();
     test_record_unavailable_keyboard();
+    test_save_load();
     if (g_failed) {
         fprintf(stderr, "NKSTATE SELFTEST FAILED\n");
         return 1;

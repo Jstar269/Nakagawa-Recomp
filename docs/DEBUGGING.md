@@ -1658,12 +1658,69 @@ committed, uploaded or attached to a report.
 
 What a state cannot capture: a guest thread parked inside native code. Every guest thread runs on
 its own host coroutine, and a thread waiting in an import or at a loop back-edge is in the middle of
-native frames that its `CpuState` does not describe. So save states (#2146) start as a verified
-deterministic replay: the run is replayed from boot under `SR_DETERMINISTIC_CLOCK=1`, and its
-checkpoints are compared on the way. The container, its refusals, the checkpoints and
-`SR_RECORD`/`SR_REPLAY`, pad input included, exist; the player has no save or load keys.
+native frames that its `CpuState` does not describe. So save states start as a verified
+deterministic replay (stage 1, below): a state is the run's own input from boot, and loading it
+replays the run under `SR_DETERMINISTIC_CLOCK=1` and checks the guest state before going live.
 Direct states and fast rewind need the runtime to resume a thread at a guest PC with no host
-frames, which is tracked in #2172.
+frames, which is tracked in #2172; the stages are in
+[the design on #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146#issuecomment-7285067811).
+
+##### Saving and loading (stage 1, opt-in)
+
+Start the run in save-state mode, then press `F2` in the game window to save:
+
+```powershell
+$env:SR_DETERMINISTIC_CLOCK = "1"
+$env:SR_SAVESTATE_DIR = "<your private states folder>"   # F2 writes <disc ID>.nkstate there
+# later, a new run of the same executable:
+$env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
+```
+
+- **Saving.** The run keeps its recording in memory from boot (the `NKPAD` and `NKANSW` lines
+  `SR_RECORD` writes, without its periodic checkpoints, so nothing is hashed while you play). `F2`,
+  or `SR_SAVESTATE_AT=<vblank>[,<vblank>...]` (up to 8, ascending) for a script, saves at the next
+  VBLANK, before that VBLANK's pad sample: the recording, the checkpoint of that VBLANK (every
+  thread's `CpuState`, the scheduler digest, all of RAM and VRAM) and an end line, in one `RPLY`
+  segment of a state file, written whole or not at all. stderr says
+  `SAVESTATE_SAVED frame=<f> bytes=<n> path=<file>`, or `SAVESTATE_REFUSED reason=<name> frame=<f>
+  detail=<why>` and the game goes on with nothing written: `not-quiet` (a state is still loading,
+  or the on-screen keyboard is open), `too-many-threads`, `out-of-memory`, `io-error`. One file per
+  disc (`NODISC` without `SR_DISC_ID`); a new save replaces it.
+- **Loading.** `SR_LOADSTATE=<file>` starts a fresh run from the state. The file's header and hashes
+  are checked first: another executable, runtime build, `CpuState` ABI, disc or clock, or any
+  changed byte, is `LOADSTATE_REFUSED reason=<name>` and exit 1, with nothing replayed. Then the run
+  replays the recording as fast as the host can, with no window pacing, and checks the guest state
+  at each checkpoint the state holds: `LOADSTATE_COMPLETE frame=<f> checkpoints=<n> answers=<k>`
+  means every byte matched and the game is live from there. A difference is
+  `LOADSTATE_MISMATCH frame=<f> index=<i> kind=<k> digest=<name>` and exit 1: nothing runs live
+  from a state that did not match. `LOADSTATE_MISSING_ANSWER` and `LOADSTATE_NOT_RUN` mean what
+  their `REPLAY_` twins mean.
+- **Saving after a load.** With `SR_SAVESTATE_DIR` also set, the loaded run goes on recording, so a
+  later save holds the whole run from boot and the checkpoints of the states before it, and its
+  load checks each of them.
+- **Playing.** On the deterministic clock the game would run as fast as the host can, so in this
+  mode each VBLANK waits until the host has spent a PSP display period on it (`src/rt/sched.c`).
+  That wait is the host's only: no value the guest reads comes from the host clock. A load's replay
+  does not wait. Cheats are refused in this mode, as for `SR_RECORD`.
+- `SR_SAVESTATE_DIR` refuses to start without `SR_DETERMINISTIC_CLOCK=1`, in a build with no
+  `SR_BUILD_ID` (`no-runtime-identity`), or with `SR_RECORD` or `SR_REPLAY`.
+
+What stage 1 does not do, by design or not yet:
+
+- A state needs the run to have started in this mode: there is nothing to save from a run on the
+  paced clock.
+- Loading takes as long as replaying the session unpaced.
+- The Memory Stick is not in the state. A load replays against the stick as it is now, so if the
+  game's save data changed since the saved run started, the replay stops with `LOADSTATE_MISMATCH`
+  at the first checkpoint after the game read it.
+- One slot per disc, no in-game load key, no launcher switch and no rewind. The key is in the
+  SDL3/Vulkan window only.
+
+`tests/native/nkstate_selftest.c` (`mingw32-make nkstate-selftest`) saves its synthetic decoder at
+frame 12, plays on to frame 24, loads the state in a fresh process and plays on again: both end in
+the uninterrupted run's state with the same checkpoint stream, a load and a second save chain, and
+each refusal above is named. `display-smoke-run` does the same on the display-smoke guest in the
+full runtime (`generate.py savestate`).
 
 #### Running on a disposable Memory Stick
 

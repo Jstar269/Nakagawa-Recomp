@@ -2259,6 +2259,43 @@ static int sched_cbsnap_on(void) {
     return sched_env_switch(&enabled, "SR_CBSNAP");
 }
 
+/* Save states (#2146 stage 1, replay_checkpoint.h): a run that keeps a save-state recording plays
+ * on the deterministic clock, which runs as fast as the host can. While it is live, each delivered
+ * VBLANK waits until the host has spent a PSP display period (60000/1001 Hz) on every VBLANK the
+ * count advanced by, so the game plays at its own speed; the replay that loads a state does not
+ * wait. It is a host wait and nothing else: under SR_DETERMINISTIC_CLOCK=1 no value the guest reads
+ * comes from the host clock. A host more than four periods behind (a pause, a slow stretch) starts
+ * the grid again from now rather than hurrying to catch up. */
+static uint64_t s_det_pace_next_ns;
+static uint32_t s_det_pace_rem;
+static uint32_t s_det_pace_vcount;
+
+static void det_host_pace(void) {
+    const uint32_t vcount = sr_display_vcount();
+    uint32_t periods = vcount - s_det_pace_vcount;
+    const uint64_t now = host_now_ns();
+    s_det_pace_vcount = vcount;
+    if (!s_det_pace_next_ns || periods > 4u || now > s_det_pace_next_ns + 4u * 16683333u) {
+        s_det_pace_next_ns = now;
+        s_det_pace_rem = 0u;
+        periods = 1u;
+    } else if (s_det_pace_next_ns > now) {
+        const uint64_t wait_started = sr_perf_now_ns();
+        sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
+        SDL_DelayPrecise(s_det_pace_next_ns - now);
+        sr_perf_guest_idle_wait(wait_started);
+        sr_rt_phase = SR_RT_PHASE_SCHED;
+    }
+    for (; periods; periods--) {
+        s_det_pace_next_ns += 16683333u;
+        s_det_pace_rem += 20000u;
+        if (s_det_pace_rem >= 60000u) {
+            s_det_pace_next_ns++;
+            s_det_pace_rem -= 60000u;
+        }
+    }
+}
+
 static void deliver_vblank(void) {
     sched_pause_assert_no_guest("deliver_vblank");
     /* Reset the host-clock quantum so the OOB source check in sr_yield won't double-fire. */
@@ -2383,6 +2420,7 @@ static void deliver_vblank(void) {
      * pad sample. Check the pause script after that work so a same-VBLANK press
      * can be deferred until the guest reads it and queues its audio stimulus. */
     sr_vblank_tick();
+    if (s_det_clock && sr_savestate_host_paced()) det_host_pace();
     if (s_vblank_host) s_vblank_host();
     sched_pause_script_maybe_request();
 }
