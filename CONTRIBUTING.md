@@ -35,8 +35,10 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
 6. **Refresh provenance controls.** If you changed files that already have public entries, run
    `python tools/contrib_refresh.py` (or `make contrib-refresh`) and commit what it stages; usually it
    stages nothing, because an edit changes no claim. Never hand-edit `PUBLIC_EXPORT.json` or
-   `assets/public_provenance_ledger.json`. Adding or removing a file is a new public path: the tool refuses
-   it, so say so in the pull request and a maintainer admits it. The table below lists each refusal.
+   `assets/public_provenance_ledger.json`. A new test file the [test-file class rule](#new-test-files) covers,
+   or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
+   stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
+   so say so in the pull request and a maintainer admits it. The table below lists each refusal.
 7. **Disclose AI help.** If an AI tool helped, follow [docs/AI_USAGE.md](docs/AI_USAGE.md). Add one
    `Assisted-by: <tool> (<model>)` trailer per tool to each commit it helped produce (not `Co-Authored-By:`),
    and say so in the pull request. If you work with an AI agent, point it at [AGENTS.md](AGENTS.md): its
@@ -115,15 +117,61 @@ authority at landing, and that re-derivation — not this target — is what adm
 reports a provenance mismatch the refresh did not resolve, a maintainer refreshes those files on
 your branch.
 
+### New test files
+
+A new test file needs no maintainer step when the trusted **test-file class rule** covers it. It covers a file that
+is all of these:
+
+- `tools/test_<name>.py` (lower-case letters and digits, words joined by single `_`), with no font, binary-format,
+  PGF/PGD, key, secret, token or oracle word in the name (the names `tools/policy_sync.py --apply` never adds on
+  its own);
+- UTF-8 text, at most 1 MiB, with no CR, NUL or other control character besides tab and newline, no byte-order
+  mark, bidi override, zero-width, no-break or other invisible character;
+- opening with the project's own two header lines, `# SPDX-License-Identifier: GPL-3.0-or-later` and
+  `# Copyright (C) <year> the Nakagawa Recomp authors` (after the `#!/usr/bin/env python3` line, if there is one);
+- carrying no other licence or copyright notice, `(C)`, licence text or licence name, no `author:`, `@author` or
+  "Written by" line, and no wording that says the code came from elsewhere ("ported from", "adapted from", "based
+  on", "a port of", "same cases as", a project name such as PPSSPP after "from", and the like);
+- not carrying encoded data: no base64 or hex run of 200 characters, no run of 128 escapes, no list of 256 numbers,
+  no 400 characters without a space, and no more than 8192 characters of such runs in all;
+- a plain `unittest` module: a `unittest.TestCase` subclass (written `unittest.TestCase`, not through an alias
+  such as `ut`) with a `test` method, and at module level only imports, definitions, simple assignments,
+  `sys.path` set-up and an `if __name__ == "__main__":` block that only runs `unittest.main()`, with nothing run at
+  import time that calls a helper the module defines, prints, or runs other code;
+- used only by tests: no file other than a test or a document (Markdown, reStructuredText, or plain text under
+  `docs/`) names its module in any letter case (an import, a string, a build or CI line, `CMakeLists.txt`
+  included).
+
+The rule is narrow: it covers a plain new test, not most existing ones. A test a Makefile or workflow runs by
+name, one with an older header, or one that calls its own helpers at import time keeps the per-path route.
+
+The [full rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule) lists each condition exactly. For such a
+file, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`, writes its
+ledger entry (class `synthetic_fixture`, evidence `test-file class rule`) and stages both. You do not need a
+provenance record, an admission or a policy delta, and **Trusted provenance attestation** passes once the rest of
+the pull request does. Deleting a test the ledger lists under the rule works the same way; deleting a test with a
+record of its own is a removed public path, which a maintainer withdraws. Say in the pull request, as for any
+change, who wrote it.
+
+The rule judges such a test again at every head. If a later change names it from a tool, or otherwise makes the
+rule refuse it, the attestation reports `TEST_RULE_REFUSED`: either that change goes, or the test needs a record.
+
+Anything the rule does not cover keeps the per-path route below: native C tests, a test inherited from or ported
+from another project (it keeps that project's notices, so the rule refuses it), test data under `tests/fixtures/`,
+headers, helpers and harnesses. `contrib-refresh` names the rule's reason in its `NEW_PUBLIC_PATH` refusal. The
+rule is part of the trusted attestation, which runs the default branch's copy of it, so a pull request cannot
+change the rule it is judged by. It is a screen, not a proof, and review still applies
+([what it cannot see](docs/PUBLICATION_READINESS.md#the-test-file-class-rule)).
+
 **If the tool refuses, say so in the pull request.** It exits non-zero, prints a code, and writes
 nothing. A maintainer then admits, withdraws or resolves the path; you never need to work around the
 refusal.
 
 | Refusal | What it means | What to put in the pull request |
 | --- | --- | --- |
-| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
-| `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry. | That the path is gone and why; a maintainer withdraws the record. |
-| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`). | That you changed the profile and why; profile edits are a maintainer decision. |
+| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry that the [test-file class rule](#new-test-files) does not cover; the message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
+| `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry other than a test the ledger lists under the rule (one with no record of its own). | That the path is gone and why; a maintainer withdraws the record. |
+| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests the rule covers. | That you changed the profile and why; profile edits are a maintainer decision. |
 | `UNRESOLVED_ENTRY` | A changed path's public entry still carries no resolved claim. | Which path it is; a maintainer resolves the record. |
 | `CHANGED_PATH_NOT_PUBLIC` | A changed path has no committed public entry in either direction. | Which path it is and where its content came from. |
 
@@ -136,8 +184,9 @@ validator, which is a bug in the tool rather than in your change, so report it. 
 refreshed (or `--check` reported), 1 refused, 2 the verifier rejected an input, 3 the refreshed
 files could not be staged.
 
-**Expect Trusted provenance attestation to go red on a pull request that adds a file.** That is
-normal, not something you broke: it stays red until a maintainer admits the new path.
+**Expect Trusted provenance attestation to go red on a pull request that adds a file** other than a test the
+[test-file class rule](#new-test-files) covers. That is normal, not something you broke: it stays red until a
+maintainer admits the new path.
 
 **What a provenance failure means for you.** When the only findings are
 `TRUSTED_PATH_MISSING`, `TRUSTED_PATH_UNQUALIFIED`, or a new path the publication scope has not
@@ -304,14 +353,23 @@ line. It finishes in minutes, and a documentation
 change usually takes seconds. It is a *subset*: `make check` and `make readiness` remain the
 authoritative gates, and CI still runs the hosted matrix.
 
-The Python test modules run in one `unittest` process, whose time limit is six times their
-measured seconds in `tools/ci_test_weights.json`, and never less than 30 minutes. A process that
-takes longer is stopped and reported as a `FAIL` naming `UNITTEST_TIME_LIMIT` and its modules. Set
-`CONTRIB_TEST_JOBS` to a larger number to run up to that many processes in parallel, packed by
-those measured seconds as the hosted shards are (one process per 300 measured seconds at most).
-The modules that change tracked files (that file's `separate` groups) then run afterwards in a
-process of their own. Each process gets its own scaled limit. Parallel processes share your
-checkout and memory, so use them only when nothing else is running.
+Each Python test module runs in a `unittest` process of its own, one after another. Its time limit
+is six times its measured seconds in `tools/ci_test_weights.json`, never less than 30 minutes, and
+counts from that module's own start, so slow modules before it, or a machine busy with other
+builds, do not spend it. A module's output goes to temporary files, so a process it leaves behind
+cannot hold the step, and every process it started (the player, Make, the compiler) is stopped when
+it ends. A module that passes needs `unittest`'s closing `OK`; one whose process ends without it is
+a `FAIL` with its exit status and the last test it started. A module that takes longer than its
+limit is stopped and reported as a `FAIL` naming `UNITTEST_TIME_LIMIT`, the module and the last test
+it started; no further module starts after it, and those left are listed as not started, so a hang
+costs one limit, not one per module. Ctrl+C, or `SIGTERM` (Ctrl+Break on Windows), stops the
+running modules and starts no more. On Linux and macOS a module's processes are its process group,
+so a process that leaves it (`setsid`) is not stopped; on Windows they are its job object. Each
+module's result and time is printed as it finishes. Set `CONTRIB_TEST_JOBS` to a larger number to
+run up to that many lanes of modules in parallel, packed by those measured seconds as the hosted
+shards are (one lane per 300 measured seconds at most). The modules that change tracked files (that
+file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
+memory, so use them only when nothing else is running.
 
 It is a local pre-push helper with its own smaller gate set — not a representation of the hosted
 matrix, and not evidence that a pull request is ready to merge. A green `contrib-check` does **not**
@@ -426,7 +484,7 @@ a pass.
 ### What admission means for your pull request
 
 A new file is a new public path, and only the maintainer can admit one: the provenance record that covers it is
-private. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
+private. The exception is a test the [test-file class rule](#new-test-files) covers, which needs no admission. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
 another project, the project, exact revision and licence. List the new files in the pull request; do not edit `PUBLIC_EXPORT.json` or the ledger to make the check pass. The maintainer admits each new
 file's origin: its class and, for imported code, the upstream project, revision and licence. Your later edits to
 a file you wrote need no new admission, as long as that claim still holds. The exception is a file imported

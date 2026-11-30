@@ -519,6 +519,44 @@ ge-vertex-cache-mutants: $(RT_GE_O)
 		echo "ge-vertex-cache-mutants: mutant $$m killed ($$kill)"; \
 	done
 
+native-core-tests: ge-list-window-mutants
+
+# ge-list-window-mutants — the selftest's list-window cases (#3288) must kill each
+# SR_GE_LIST_WINDOW_MUTANT in ge.c: 1 keeps the window across a draw, 2 does not check its
+# lower bound, 3 checks only the first word of the span it serves and 4 serves a window
+# without checking it, so a list word in a depth surface the list's own clear rewrote is read
+# stale (the depth case draws its red marker); 5 never opens a window, the per-word load every
+# VRAM word took before it, so the skinned case's VRAM words cost one check each; 6 to 9 keep
+# the window across VAP, BEZIER and SPLINE, BOUNDINGBOX, and TRANSFERSTART and LOADCLUT, 10
+# serves the word just past the window and 11 checks one word less than it opens, so a list
+# word the backend stand-in holds pending is read stale (the material stays red). Each builds
+# its own ge.c object and binary in its own subdirectory and must fail with its own message.
+ge-list-window-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-list-window-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5 6 7 8 9 10 11; do \
+		pend="a list word was read past the backend"; \
+		case $$m in \
+			5) kill="FAIL list_window\[skinned\]: VRAM list words cost more than one check per eight words";; \
+			6) kill="FAIL list_window\[after-vap\]: $$pend";; \
+			7) kill="FAIL list_window\[after-(bezier|spline)\]: $$pend";; \
+			8) kill="FAIL list_window\[after-boundingbox\]: $$pend";; \
+			9) kill="FAIL list_window\[after-(transfer|loadclut)\]: $$pend";; \
+			10) kill="FAIL list_window\[end-past-window\]: $$pend";; \
+			11) kill="FAIL list_window\[end-last-word\]: $$pend";; \
+			*) kill="FAIL list_window\[depth\]: a list word read stale depth bytes";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-list-window-mutants/ge_list_window_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-list-window-mutants/ge_list_window_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_LIST_WINDOW_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "list window mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "list window mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "ge-list-window-mutants: mutant $$m killed ($$kill)"; \
+	done
+
 # ge-tnl-census-selftest -- why ge.c keeps its own T&L for a PRIM it could offer to the GPU T&L
 # route (#318): the production ge.o with SR_GPU_TNL's switch on and a backend stand-in, one
 # source-owned list per reason (clear, flat, texgen, matrix, viewport, texcoord, fog, specular,
@@ -549,7 +587,7 @@ native-core-tests: ge-tnl-census-selftest
 GE_PATCH_TESS_SELFTEST := $(BUILD_DIR)/ge_patch_tess_selftest$(EXE_EXT)
 
 ge-patch-tess-selftest: $(RT_GE_O)
-	$(CC) $(CFLAGS) -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) -o $(GE_PATCH_TESS_SELFTEST) \
+	$(CC) $(CFLAGS) -Werror -DSR_PROFILER_SELFTEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) -o $(GE_PATCH_TESS_SELFTEST) \
 		tests/native/ge_patch_tess_selftest.c $(RT_GE_O) src/rt/ge_capture.c \
 		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c -lm $(GE_PATCH_TESS_WRAP_MALLOC)
 	$(GE_PATCH_TESS_SELFTEST)
@@ -1101,7 +1139,10 @@ native-core-tests: asset-index-selftest
 # drawn last to first, and at scale 1 on the interlock path), and so does stencil-order (#3244:
 # stencil states that read their own writes, split on the snapshot path and one batch in interlock
 # order on the interlock path, at scales 1 and 4 on each, and with depth=32 on the interlock path,
-# where the shader-depth list keeps the snapshot path and splits). The dst-read cells run once more on
+# where the shader-depth list keeps the snapshot path and splits), and so does stencil-parity (#3282:
+# every stencil state against ge.c, with the depth-tested states drawn as stencil passes over one
+# snapshot, on the snapshot path at scales 1 and 4, on the interlock path, which those passes refuse,
+# and with depth=32). The dst-read cells run once more on
 # the interlock path with depth=32 (`--depth 32`): the depth-writing kill cells must keep the
 # snapshot path there, since the shader's depth copy is 16-bit. The dst-read cells then run with the
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
@@ -1194,6 +1235,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --scale 4 --case lines
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case lines
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case lines
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt
@@ -1290,6 +1334,16 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-order
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --depth 32 --dst-read interlock --case stencil-order
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-parity
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case stencil-parity
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-parity
+	$(GPU_COHERENCE_RUN) --depth 32 --case stencil-parity
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case logic-op
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case logic-op
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case logic-op
+	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case logic-op
+	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case logic-op
+	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
@@ -1317,6 +1371,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants
 	@$(MAKE) --no-print-directory gpu-stencil-once-mutants
+	@$(MAKE) --no-print-directory gpu-logic-op-mutants
+	@$(MAKE) --no-print-directory gpu-line-mutants
 	@$(MAKE) --no-print-directory ge-first-bad-draw-selftest GE_FBD_SKIP_STATUS=0
 	@if [ -s "$(GPU_COHERENCE_SKIPS)" ]; then \
 		echo "SKIP gpu-coherence-selftest: $$(wc -l < "$(GPU_COHERENCE_SKIPS)" | tr -d ' ') SKIP lines from legs that exited 0 without running their path (not a PASS):"; \
@@ -1565,6 +1621,45 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 		echo "gpu-dst-read-mutants: mutant $$m killed ($$kill)"; \
 	done
 
+# gpu-line-mutants — the lines case must kill each SR_GPU_LINE_MUTANT in ge_gpu.c (#3284), each of which
+# breaks the textured line path one way: 1 draws the last endpoint's pixel, 2 samples each pixel at its
+# leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
+# major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
+# the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
+# a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
+# texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
+# sees only a texture that starts inside the framebuffer, 11 skips the footprint of a transform-mode
+# line's last pixel, and 12 calls exactly one texel per pixel minified (fallback-reasons catches 9 to
+# 12). Each builds its own binary and must fail
+# with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with
+# status 77.
+gpu-line-mutants: shader-verify $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12; do \
+		args="--case lines"; \
+		case $$m in \
+			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
+			5) kill="lines\]: tex-mag-linear-8888 list took the software fallback for [1-9]";; \
+			7) args="--dst-read snapshot --case lines"; kill="lines\]: tex-blend-twice-5551: [1-9][0-9]* pixels differ from ge.c";; \
+			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
+			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
+			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
+			11) args="--case fallback-reasons"; kill="fallback-reasons\]: line transform, minified at its last pixel only gave -1";; \
+			12) args="--case fallback-reasons"; kill="fallback-reasons\]: line one texel per pixel, min linear gave [0-9]";; \
+			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
+		esac; \
+		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \
+		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LINE_MUTANT=$$m -ffunction-sections -fdata-sections \
+			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
+			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		$$bin $$args > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 77; then echo "line mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
+		if test $$result -eq 0; then cat $$bin.log; echo "line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "line mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "gpu-line-mutants: mutant $$m killed ($$kill)"; \
+	done
+
 # gpu-stencil-once-mutants — the stencil-once case must kill each SR_GPU_STENCIL_ONCE_MUTANT in
 # ge_gpu.c: 1 draws a write-once stencil batch first to last (the mesh keeps the later triangle
 # where two overlap), 2 calls every stencil state with a KEEP stencil-fail op write-once (the
@@ -1590,6 +1685,41 @@ gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 		if test $$result -eq 0; then cat $$bin.log; echo "stencil-once mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "stencil-once mutant $$m failed for another reason" >&2; exit 1; fi; \
 		echo "gpu-stencil-once-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+# gpu-logic-op-mutants — the logic-op case (#3285) must kill each SR_GPU_LOGIC_MUTANT in ge_gpu.c: 1 lets
+# a logic-op batch's primitives share it where they meet (the second reads the destination from before
+# the first), 2 keeps the fixed-function blend for a blended 8888 logic-op state (the blend then runs
+# after the logic op: the blended cells differ), 3 hands psp.frag the operation with its lowest bit
+# flipped, 4 runs the logic op in clear mode (the clear cells differ), and 5 leaves logic-op states out
+# of batch_reads_dst (their batches read a stale destination copy), all on the snapshot path; 6 sends no
+# logic-op state that takes stencil passes to ge.c (fallback-reasons); 7 leaves the logic op out of the
+# built-state template's key, so a cell reuses the state of the cell before it. Each builds its own binary and
+# must fail with its own message. Exit 77 (no Vulkan device: the snapshot path needs nothing more)
+# prints a SKIP line and fails the target with status 77.
+gpu-logic-op-mutants: shader-verify $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for m in 1 2 3 4 5 6 7; do \
+		args="--dst-read snapshot --case logic-op"; \
+		case $$m in \
+			1) kill="logic-op\]: fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
+			2) kill="logic-op\]: fmt=3 cell=[0-9]+ \(op [0-9]+, variant 1\)";; \
+			3) kill="logic-op\]: fmt=0: [1-9][0-9]* pixels differ from ge.c";; \
+			4) kill="logic-op\]: fmt=0 cell=[0-9]+ \(op [0-9]+, variant 4\)";; \
+			5) kill="logic-op\]: fmt=0: [1-9][0-9]* pixels differ from ge.c";; \
+			7) kill="logic-op\]: fmt=0 cell=1 \(op 1, variant 0\)";; \
+			*) args="--case fallback-reasons"; kill="fallback-reasons\]: logic XOR, stencil passes gave -1, want 2";; \
+		esac; \
+		bin=$(BUILD_DIR)/gpu_coherence_logic_mutant$$m.exe; \
+		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LOGIC_MUTANT=$$m -ffunction-sections -fdata-sections \
+			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
+			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		$$bin $$args > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 77; then echo "logic-op mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
+		if test $$result -eq 0; then cat $$bin.log; echo "logic-op mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "logic-op mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "gpu-logic-op-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # gpu-snapsync-selftest — production-path regression for the explicit guest-VRAM

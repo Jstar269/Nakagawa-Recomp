@@ -71,7 +71,13 @@ from test_iso_parity import (  # noqa: E402
     create_test_iso_with_modules,
 )
 from nk_core.iso_inspect import decrypted_module_dir  # noqa: E402
-from test_psp_decrypt import seal_with_builtin_table  # noqa: E402
+from test_psp_decrypt import (  # noqa: E402
+    build_npumdimg,
+    npumdimg_entries,
+    npumdimg_pbp,
+    seal_with_builtin_table,
+)
+from test_disc_expand import BUILDERS as COMPRESSED_BUILDERS  # noqa: E402
 
 SHOWCASE_FIXTURE_DIR = ROOT / "tests" / "fixtures" / "showcase"
 if str(SHOWCASE_FIXTURE_DIR) not in sys.path:
@@ -1245,6 +1251,182 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("add the disc from the player's library", completed.stderr)
         self.assertTrue((self.user_root / "experimental" / DISC_ID / "profile.json").is_file())
 
+    def run_prepare(self, *args: str) -> subprocess.CompletedProcess:
+        """The player's --prepare (RecompLauncher's headless setup step) in self.user_root."""
+        return subprocess.run(
+            [str(self.player), "--prepare", f"--user-data-root={self.user_root}", *args],
+            cwd=ROOT, env=self._isolated_profile_env(), capture_output=True, text=True,
+            timeout=120,
+        )
+
+    def assert_prepare_progress(self, stdout: str) -> list[float]:
+        """Every `progress <0..1> <text>` line is well formed and the bar never goes back."""
+        lines = re.findall(r"^progress (\S+) (.*)$", stdout, re.M)
+        self.assertTrue(lines, stdout)
+        fractions = []
+        for fraction, text in lines:
+            self.assertRegex(fraction, r"^[01]\.\d{3}$")
+            self.assertTrue(text.strip(), stdout)
+            fractions.append(float(fraction))
+        self.assertEqual(fractions, sorted(fractions), stdout)
+        self.assertLessEqual(fractions[-1], 1.0)
+        return fractions
+
+    def test_prepare_refuses_another_disc_before_writing_anything(self):
+        """--expect-disc names the one game the setup step may set up: another disc is refused
+        with code 2, naming both, before a profile, a staged file or a library entry is written.
+        """
+        self.skip_if_toolchain_unavailable()
+        iso_path = self.root / "another game.iso"
+        create_test_iso_with_executables(
+            iso_path, build_plain_mips_elf() + bytes(i % 251 for i in range(70000)),
+            disc_id=DISC_ID, title="Synthetic Experimental Disc",
+        )
+        for leftover in ("library.json", "experimental"):
+            path = self.user_root / leftover
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
+        completed = self.run_prepare("--expect-disc=UCUS-98701", f"--game={iso_path}")
+        self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+        self.assertIn(f"This disc image is {DISC_ID}", completed.stderr)
+        self.assertIn("not UCUS-98701", completed.stderr)
+        self.assert_prepare_progress(completed.stdout)
+        self.assertFalse((self.user_root / "experimental" / DISC_ID).exists())
+        self.assertFalse((self.user_root / "library.json").exists())
+        self.assertFalse((self.user_root / "packages").exists())
+
+    def test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing(self):
+        """The same refusal for every form --game accepts besides .iso (#3183 review): a PSN
+        package names its disc before it is converted; a CSO, ZSO or CHD image is known only
+        once expanded, and the refusal removes the expansion with the lock file and folders the
+        import made. No file is added or changed in the data folder: no disc image, ref or lock,
+        and no discs folder (the empty per-user folders every run makes at start-up, such as
+        config, are not the disc's)."""
+        self.skip_if_toolchain_unavailable()
+        iso_path = self.root / "another game.iso"
+        create_test_iso_with_executables(
+            iso_path, build_plain_mips_elf() + bytes(i % 251 for i in range(70000)),
+            disc_id=DISC_ID, title="Synthetic Experimental Disc",
+        )
+        data = iso_path.read_bytes()
+        forms = {ext: build(data) for ext, build in COMPRESSED_BUILDERS.items()}
+        forms["PBP"] = npumdimg_pbp(DISC_ID, build_npumdimg(data, npumdimg_entries()))
+
+        def tree() -> list[tuple[str, int, int]]:
+            return sorted((str(path.relative_to(self.user_root)), path.stat().st_size,
+                           path.stat().st_mtime_ns)
+                          for path in self.user_root.rglob("*") if path.is_file())
+
+        for extension, image_bytes in forms.items():
+            with self.subTest(form=extension):
+                image = self.root / f"another game.{extension}"
+                image.write_bytes(image_bytes)
+                before = tree()
+                completed = self.run_prepare("--expect-disc=UCUS-98701", f"--game={image}")
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                self.assertRegex(completed.stderr,
+                                 rf"This (disc image|package) is {DISC_ID} \(.+\), not UCUS-98701\. "
+                                 r"Pick your copy of UCUS-98701, then set up again\.")
+                self.assertEqual(tree(), before)
+                self.assertFalse((self.user_root / "discs").exists())
+
+    def test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list(self):
+        """--prepare takes the --stage-only route first: a disc outside the title list stops
+        there with code 3 and no build, after progress lines a launcher can show."""
+        self.skip_if_toolchain_unavailable()
+        iso_path = self.root / "uncatalogued-prepare.iso"
+        create_test_iso_with_executables(
+            iso_path, build_plain_mips_elf() + bytes(i % 251 for i in range(70000)),
+            disc_id=DISC_ID, title="Synthetic Experimental Disc",
+        )
+        completed = self.run_prepare(f"--expect-disc={DISC_ID.lower()}", f"--game={iso_path}")
+        self.assertEqual(completed.returncode, 3, completed.stdout + completed.stderr)
+        self.assertIn(f"STAGING_RESULT status=FAIL disc_id={DISC_ID}", completed.stdout)
+        self.assertIn("not in Nakagawa's title list yet, so --prepare cannot set up its files",
+                      completed.stderr)
+        self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
+        self.assertNotIn("Building the game", completed.stdout)
+        self.assert_prepare_progress(completed.stdout)
+        self.assertFalse((self.user_root / "packages" / DISC_ID / "package.json").exists())
+
+    def showcase_disc(self, name: str) -> Path:
+        """A synthetic TEST00007 disc (a catalogued showcase demo, so --prepare stages it and
+        goes on to the build) carrying the fixture's guest as its program."""
+        demo = next(item for item in SHOWCASE_DEMOS if item["disc_id"] == "TEST00007")
+        iso_path: Path = self.root / name
+        write_iso(iso_path, "TEST00007", "Nakagawa 3D Showcase", make_icon_png(demo["palette"]),
+                  align_executable((self.fixture_dir / "guest.prx").read_bytes()),
+                  b"Source-owned synthetic notice\n")
+        return iso_path
+
+    def skip_unless_build_tools_download(self) -> None:
+        """A named SKIP where the player has no build tools download (and so no consent card
+        for it): every host but Windows. Kept out of the test's own body on purpose: like
+        every test of this class, the case builds the player (skip_if_toolchain_unavailable),
+        which the hosted step running ci_test_shards.py --windows-only cannot do (it has no
+        Vulkan SDK), so it is not one of that step's platform-only tests."""
+        if os.name != "nt":
+            self.skipTest("WINDOWS_ONLY: the build tools download (and its consent card) is "
+                          "Windows-only; elsewhere a missing tool stops the build from starting")
+
+    def run_prepare_build(self, iso_path: Path, path: str | None = None
+                          ) -> subprocess.CompletedProcess:
+        """--prepare on iso_path with this checkout's tools/ (NK_INSTALL_ROOT: the scratch
+        build root has none beside the player), and PATH replaced when path is given."""
+        environment = self._isolated_profile_env()
+        environment["NK_INSTALL_ROOT"] = str(ROOT)
+        if path is not None:
+            environment["PATH"] = path
+        return subprocess.run(
+            [str(self.player), "--prepare", f"--user-data-root={self.user_root}",
+             "--expect-disc=TEST00007", f"--game={iso_path}"],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=600,
+        )
+
+    def test_prepare_without_build_tools_stops_with_code_3(self):
+        """The build half of --prepare never asks anything (#3183 review): with no GCC or make
+        it may use (none bundled, none downloaded, none on PATH), the build would need the
+        tool download's consent card, so --prepare stops with code 3 and says how to get the
+        tools, after staging the game and before any package is written."""
+        self.skip_unless_build_tools_download()
+        self.skip_if_toolchain_unavailable()
+        tool_names = ("gcc.exe", "mingw32-make.exe", "make.exe")
+        kept = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+                if entry and not any((Path(entry) / name).is_file() for name in tool_names)]
+        completed = self.run_prepare_build(self.showcase_disc("showcase-no-tools.iso"),
+                                           os.pathsep.join(kept))
+        output = completed.stdout + completed.stderr
+        self.assertEqual(completed.returncode, 3, output)
+        self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
+        self.assertIn("PREPARE_RESULT status=FAIL disc_id=TEST00007 stage=tools", completed.stdout)
+        self.assertIn("Building needs Python, GCC and make", completed.stderr)
+        self.assertIn("accept the build tools download", completed.stderr)
+        self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
+        self.assert_prepare_progress(completed.stdout)
+        self.assertFalse((self.user_root / "packages" / "TEST00007" / "package.json").exists())
+
+    def test_prepare_build_failure_stops_with_code_4(self):
+        """A build --prepare starts and that fails stops with code 4, naming the stage it
+        stopped at and its log, with no package and no PASS line (#3183 review)."""
+        self.skip_if_toolchain_unavailable()
+        completed = self.run_prepare_build(self.showcase_disc("showcase-build.iso"))
+        output = completed.stdout + completed.stderr
+        self.assertEqual(completed.returncode, 4, output)
+        self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
+        self.assertIn("Building the game for this PC.", completed.stdout)
+        failed = re.search(r"^\[PLAYER\] PREPARE_RESULT status=FAIL disc_id=TEST00007 "
+                           r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
+        self.assertIsNotNone(failed, output)
+        assert failed is not None
+        self.assertNotIn(failed.group(1), ("tools", "start"), output)
+        self.assertIn("[PLAYER] The build stopped", completed.stderr)
+        self.assertIn("Its log: ", completed.stderr)
+        self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
+        self.assert_prepare_progress(completed.stdout)
+        self.assertFalse((self.user_root / "packages" / "TEST00007" / "package.json").exists())
+
     def homebrew_folder(self, eboot: Path, folder: str, files: dict[str, bytes]) -> Path:
         """Put the built package in its own folder, as on a PSP's Memory Stick, beside files."""
         game: Path = self.root / "stick" / "PSP" / "GAME" / folder
@@ -1530,12 +1712,19 @@ class TestPlayerPackageRoute(unittest.TestCase):
         No game data and no key outside the built-in table: the guest is generated from
         the committed tests/fixtures/display_smoke recipe, and the seal reads the table at run
         time.
+
+        The guest is the recipe's double-buffered layout: it draws each frame into the buffer
+        it does not show, so every present shows one whole frame. The single-buffered layout
+        draws over the frame on screen, and a VBLANK that comes while it draws presents that
+        picture part drawn (#2997), which counts as a present: on a busy host this route then
+        failed at a different pixel each run, or stopped at FRAMES presents before the
+        guest's last frame (#3159).
         """
         self.skip_if_toolchain_unavailable()
         before = tracked_status()
 
         elf_bytes = fixed_address_exec_elf(
-            align_executable((self.fixture_dir / "guest.prx").read_bytes()),
+            align_executable(display_smoke_generator.build_prx(FRAMES, double_buffer=True)),
             LOW_FIXED_ADDRESS_BASE,
         )
         sealed = seal_with_builtin_table(elf_bytes)

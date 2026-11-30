@@ -13,15 +13,20 @@ the controls from the private trusted ledger.
 from __future__ import annotations
 
 import ast
-from contextlib import redirect_stdout
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stdout
 import io
+import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 from textwrap import dedent
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -41,6 +46,41 @@ class _Completed:
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
+
+
+#: The end of a passing ``unittest -v`` run's stderr: the gate passes a module only with it.
+_PASSED = "test_a (tools.test_a.A.test_a) ... ok\n\n" + "-" * 70 + "\nRan 1 test in 0.001s\n\nOK\n"
+
+#: A child that writes "<pid> <count>" to the file it is given four times a second for a minute.
+_HEARTBEAT_CHILD = (
+    "import os, pathlib, sys, time\n"
+    "beat = pathlib.Path(sys.argv[1])\n"
+    "for count in range(240):\n"
+    "    beat.write_text(f'{os.getpid()} {count}')\n"
+    "    time.sleep(0.25)\n"
+)
+
+
+def _heartbeat_stopped(path: Path) -> bool:
+    """True when the heartbeat file has not changed for two seconds (eight beats)."""
+    beat = path.read_text()
+    time.sleep(2)
+    return path.read_text() == beat
+
+
+def _kill_heartbeat(path: Path) -> None:
+    """Stop a heartbeat child the gate could not reach (cleanup only)."""
+    try:
+        pid = int(path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=False)
+    else:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
 
 
 class TestRouting(unittest.TestCase):
@@ -496,7 +536,8 @@ class TestGateStatusVocabulary(unittest.TestCase):
 
 class TestUnittestFailureReporting(unittest.TestCase):
     def invoke(self, modules: dict[str, str]) -> tuple[int, str]:
-        with tempfile.TemporaryDirectory() as directory:
+        # A process the gate failed to stop must fail an assertion, not the directory's removal.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             (root / "tools").mkdir()
             (root / "tools" / "__init__.py").touch()
@@ -546,8 +587,14 @@ class TestUnittestFailureReporting(unittest.TestCase):
                 """,
             })
         self.assertEqual(status, 1, output)
-        self.assertIn("Ran 3 tests", output)
-        self.assertIn("failures=3, errors=1", re.sub(r"\x1b\[[0-9;]*m", "", output))
+        # Each module runs in its own process, so each reports its own summary.
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", output)
+        self.assertIn("[tools.test_reporting_early] ", plain)
+        self.assertIn("Ran 2 tests", plain)
+        self.assertIn("FAILED (failures=3)", plain)
+        self.assertIn("[tools.test_reporting_late] ", plain)
+        self.assertIn("Ran 1 test ", plain)
+        self.assertIn("FAILED (errors=1)", plain)
         self.assertIn("contrib-check: FAIL (python-unittest)", output)
         for line in (
             "    ERROR: tools.test_reporting_late.Late.test_error",
@@ -566,13 +613,17 @@ class TestUnittestFailureReporting(unittest.TestCase):
             "fake detail the six-line excerpt omits",
             "line one", "line two", "line three", "line four", "line five", "line six",
         ))
-        with mock.patch.object(contrib_check.subprocess, "run", return_value=_Completed(1, "", stderr)):
+        with (
+            mock.patch.object(contrib_check, "_bounded_process", return_value=_Completed(1, "", stderr)),
+            redirect_stdout(io.StringIO()),
+        ):
             gate = contrib_check.unit_gate(["tools.test_reporting_fixture"])
         self.assertEqual(gate.status, contrib_check.FAIL)
         self.assertEqual(
             gate.detail.splitlines(),
             ["line one | line two | line three | line four | line five | line six",
-             "    ERROR: tools.test_reporting_fixture.Container"],
+             "    ERROR: tools.test_reporting_fixture.Container",
+             "    exited with status 1 before unittest's result"],
         )
 
     def test_early_exit_without_result_keeps_exit_detail(self) -> None:
@@ -600,11 +651,277 @@ class TestUnittestFailureReporting(unittest.TestCase):
         )
         self.assertIn("contrib-check: OK", output)
 
+    @staticmethod
+    @contextmanager
+    def _timed_unit_gate() -> Iterator[list[float]]:
+        """Time the Python step alone: path classification before it is slow on a WSL /mnt mount."""
+        elapsed: list[float] = []
+        unit_gate = contrib_check.unit_gate
+
+        def timed(modules: list[str]) -> contrib_check.Gate:
+            started = time.monotonic()
+            try:
+                return unit_gate(modules)
+            finally:
+                elapsed.append(time.monotonic() - started)
+
+        with mock.patch.object(contrib_check, "unit_gate", side_effect=timed):
+            yield elapsed
+
+    def test_a_hung_module_is_stopped_with_everything_it_started_and_named(self) -> None:
+        """#3159: a hung test fails the gate by module and test, within its limit, tree and all.
+
+        The module starts a child that keeps the test process's stdout and stderr and writes a
+        heartbeat, as the player or Make does under ``tools.test_player_package_route``, then
+        hangs.  Failing before: on Windows the gate killed only the ``unittest`` process and then
+        read its pipes to their end, which waited for the child (about a minute here, without
+        a limit in general); on POSIX it returned, but left the child running.
+        """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            heartbeat = Path(directory) / "heartbeat"
+            self.addCleanup(_kill_heartbeat, heartbeat)
+            with (
+                mock.patch.object(contrib_check, "UNIT_MIN_TIMEOUT", 8),
+                mock.patch.object(contrib_check, "UNIT_STOP_SECONDS", 10, create=True),
+                self._timed_unit_gate() as elapsed,
+            ):
+                status, output = self.invoke({
+                    "test_reporting_hang": f"""
+                        import subprocess
+                        import sys
+                        import time
+                        import unittest
+
+                        HEARTBEAT = {str(heartbeat)!r}
+                        CHILD = {_HEARTBEAT_CHILD!r}
+
+
+                        class Hang(unittest.TestCase):
+                            def test_finishes(self):
+                                pass
+
+                            def test_hangs(self):
+                                # The child keeps this process's stdout and stderr, as a player does.
+                                subprocess.Popen([sys.executable, "-c", CHILD, HEARTBEAT],
+                                                 stdout=sys.__stdout__, stderr=sys.__stderr__)
+                                time.sleep(600)
+                    """,
+                })
+            self.assertEqual(status, 1, output)
+            self.assertLess(elapsed[0], 45, output)
+            self.assertTrue(heartbeat.is_file(), "the child never started")
+            self.assertTrue(_heartbeat_stopped(heartbeat), "the hung module's child is still running")
+            self.assertIn("UNITTEST_TIME_LIMIT: tools.test_reporting_hang", output)
+            self.assertIn("did not finish within 8s of its own start; its processes were stopped", output)
+            self.assertIn("the last test it started: tools.test_reporting_hang.Hang.test_hangs", output)
+            self.assertIn("contrib-check: FAIL (python-unittest)", output)
+
+    def test_a_passing_module_does_not_wait_for_a_process_holding_its_output(self) -> None:
+        """#3159 review: a process a passing module leaves behind does not hold the gate.
+
+        The test starts a child that keeps its stdout and stderr for a minute and, on POSIX,
+        leaves the test's process group, so stopping the group cannot reach it.  Failing before:
+        the gate read the module's output through pipes until every holder let go, so it waited
+        out the child (and, past the limit, waited without one).  The output now goes to files.
+        On Windows the child is inside the module's job object and is stopped with it.
+        """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            heartbeat = Path(directory) / "heartbeat"
+            self.addCleanup(_kill_heartbeat, heartbeat)
+            with self._timed_unit_gate() as elapsed:
+                status, output = self.invoke({
+                    "test_reporting_holder": f"""
+                        import subprocess
+                        import sys
+                        import time
+                        import unittest
+
+                        HEARTBEAT = {str(heartbeat)!r}
+                        CHILD = {_HEARTBEAT_CHILD!r}
+
+
+                        class Leaves(unittest.TestCase):
+                            def test_leaves_a_holder(self):
+                                escape = {{}} if sys.platform == "win32" else {{"start_new_session": True}}
+                                subprocess.Popen([sys.executable, "-c", CHILD, HEARTBEAT],
+                                                 stdout=sys.__stdout__, stderr=sys.__stderr__, **escape)
+                                deadline = time.monotonic() + 30
+                                while not __import__("pathlib").Path(HEARTBEAT).is_file():
+                                    self.assertLess(time.monotonic(), deadline, "the child never started")
+                                    time.sleep(0.05)
+                    """,
+                })
+            self.assertEqual(status, 0, output)
+            self.assertLess(elapsed[0], 30, output)
+            self.assertIn("  PASS           python-unittest", output)
+            if sys.platform == "win32":
+                self.assertTrue(_heartbeat_stopped(heartbeat), "the module's leftover child is still running")
+
+    def test_a_process_that_dies_in_a_test_is_named_with_its_exit_status(self) -> None:
+        """#3159 review: a test process that ends without unittest's result says how it ended.
+
+        Failing before: a process that exited 0 in the middle of a test passed the gate, and one
+        that exited 3 showed only its last output line.
+        """
+        for code in (0, 3):
+            with self.subTest(code=code):
+                status, output = self.invoke({
+                    "test_reporting_dies": f"""
+                        import os
+                        import unittest
+
+
+                        class Dies(unittest.TestCase):
+                            def test_dies(self):
+                                os._exit({code})
+                    """,
+                })
+                self.assertEqual(status, 1, output)
+                self.assertIn("contrib-check: FAIL (python-unittest)", output)
+                self.assertIn(f"    exited with status {code} before unittest's result; the last test it "
+                              "started: tools.test_reporting_dies.Dies.test_dies", output)
+
+
+class TestInterruptStopsTheStep(unittest.TestCase):
+    """#3159 review: an interrupted step starts no further module and stops every module running.
+
+    A real gate process runs two modules: the first starts a heartbeat child and waits, the
+    second only records that it started.  The step is interrupted while the first runs.  Failing
+    before: Ctrl+C reached the gate's main thread while it waited for its pool, which waited for
+    the running module, and then the lane started the next one; SIGTERM ended the gate and left
+    the module and its child running.
+    """
+
+    DRIVER = """
+        import _thread
+        import pathlib
+        import sys
+        import threading
+        import time
+
+        sys.path.insert(0, sys.argv[1])
+        import contrib_check
+
+        root = pathlib.Path(sys.argv[2])
+        contrib_check.ROOT = root
+        contrib_check.GATE_PYTHON = sys.executable
+        if sys.argv[3] == "main":
+            # What Ctrl+C does to the gate: KeyboardInterrupt in its main thread, here once the
+            # first module's child is running.
+            def interrupt():
+                while not (root / "heartbeat").is_file():
+                    time.sleep(0.05)
+                _thread.interrupt_main()
+            threading.Thread(target=interrupt, daemon=True).start()
+        # Record every test process the gate creates, by module, before it starts.
+        create = contrib_check._TestProcess.__init__
+        def record(self, command, *args, **kwargs):
+            with open(root / "started", "a", encoding="utf-8") as started:
+                started.write(command[-1] + "\\n")
+            create(self, command, *args, **kwargs)
+        contrib_check._TestProcess.__init__ = record
+        gate = contrib_check.unit_gate(["tools.test_hold_a", "tools.test_hold_b"])
+        raise SystemExit(0 if gate.status == contrib_check.PASS else 1)
+    """
+    HOLD_A = """
+        import pathlib
+        import subprocess
+        import sys
+        import time
+        import unittest
+
+        ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+        class HoldA(unittest.TestCase):
+            def test_holds(self):
+                subprocess.Popen([sys.executable, "-c", {child!r}, str(ROOT / "heartbeat")],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(600)
+    """
+    HOLD_B = """
+        import pathlib
+        import unittest
+
+
+        class HoldB(unittest.TestCase):
+            def test_starts(self):
+                (pathlib.Path(__file__).resolve().parent.parent / "b-started").write_text("b")
+    """
+
+    def interrupt(self, mode: str) -> None:
+        directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "tools").mkdir()
+        (root / "tools" / "__init__.py").touch()
+        (root / "tools" / "test_hold_a.py").write_text(
+            dedent(self.HOLD_A).format(child=_HEARTBEAT_CHILD), encoding="utf-8")
+        (root / "tools" / "test_hold_b.py").write_text(dedent(self.HOLD_B), encoding="utf-8")
+        (root / "driver.py").write_text(dedent(self.DRIVER), encoding="utf-8")
+        heartbeat = root / "heartbeat"
+        self.addCleanup(_kill_heartbeat, heartbeat)
+        # The gate leads a console process group (Windows) or a session (POSIX) of its own, as
+        # it does when started from a terminal, so the event or signal reaches it and its modules.
+        command = [sys.executable, str(root / "driver.py"), str(ROOT / "tools"), str(root), mode]
+        if sys.platform == "win32":
+            gate = subprocess.Popen(command, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        else:
+            gate = subprocess.Popen(command, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+        self.addCleanup(self._stop, gate)
+        deadline = time.monotonic() + 60
+        while not heartbeat.is_file():
+            self.assertIsNone(gate.poll(), "the gate ended before its first module ran")
+            self.assertLess(time.monotonic(), deadline, "the first module's child never started")
+            time.sleep(0.05)
+        if mode != "main":
+            if sys.platform == "win32":
+                os.kill(gate.pid, signal.CTRL_BREAK_EVENT)
+            else:
+                os.killpg(gate.pid, getattr(signal, mode))
+        try:
+            gate.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail("the gate was still running 30 s after the interrupt")
+        self.assertNotEqual(gate.returncode, 0)
+        self.assertTrue(_heartbeat_stopped(heartbeat), "the running module's child is still running")
+        self.assertEqual((root / "started").read_text(encoding="utf-8").split(), ["tools.test_hold_a"],
+                         "the gate started a module after the interrupt")
+        self.assertFalse((root / "b-started").exists(), "the second module ran")
+
+    @staticmethod
+    def _stop(gate: subprocess.Popen) -> None:
+        if gate.poll() is None:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/PID", str(gate.pid), "/T", "/F"], capture_output=True, check=False)
+            else:
+                os.killpg(gate.pid, signal.SIGKILL)
+            gate.wait()
+
+    def test_ctrl_c_in_the_gate(self) -> None:
+        self.interrupt("main")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX terminal signals")
+    def test_sigint_to_the_terminals_process_group(self) -> None:
+        self.interrupt("SIGINT")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signal")
+    def test_sigterm_to_the_gates_process_group(self) -> None:
+        self.interrupt("SIGTERM")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows console control event")
+    def test_ctrl_break_to_the_gates_console_group(self) -> None:
+        self.interrupt("SIGBREAK")
+
 
 class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
     """The Python step used to run every selected module in one process under a fixed 1800 s limit.
     A change selecting 31 modules (2121 tests, about 1000 measured hosted seconds, 2728 s on a Windows
-    workstation) always hit it, although the same modules passed when run directly."""
+    workstation) always hit it, although the same modules passed when run directly.  Each module now
+    runs in a process of its own, under a limit scaled to its own measured work that starts with it
+    (#3159)."""
 
     HEAVY = {"test_heavy_a": 385.0, "test_heavy_b": 308.0, "test_mid": 128.0, "test_light_a": 45.0,
              "test_light_b": 30.0, "test_light_c": 30.0}
@@ -618,18 +935,27 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
     def _modules(self, *names: str) -> list[str]:
         return [f"tools.{name}" for name in (names or (*self.HEAVY, "test_mutates_a", "test_mutates_b"))]
 
+    def _limit(self, module: str) -> int:
+        weight = self._data().weights[module.rsplit(".", 1)[-1]]
+        limit: int = max(contrib_check.UNIT_MIN_TIMEOUT,
+                         math.ceil(contrib_check.UNIT_TIMEOUT_PER_MEASURED_SECOND * weight))
+        return limit
+
     def _gate(self, modules: list[str], *, jobs: str = "4", outcome=None):
         calls: list[tuple[tuple[str, ...], int]] = []
 
         def fake_run(command, **kwargs):
-            selected = tuple(command[command.index("unittest") + 1:])
+            selected = tuple(arg for arg in command[command.index("unittest") + 1:] if arg != "-v")
             calls.append((selected, kwargs["timeout"]))
             if outcome is not None:
                 return outcome(selected, kwargs["timeout"])
-            return _Completed(0)
+            return _Completed(0, "", _PASSED)
 
+        # The gate's process runner, and subprocess.run, which the one-process gate before #3159
+        # called, so the failing-before tests below run against that gate unchanged.
         with (
             mock.patch.object(contrib_check.ci_test_shards, "load_weight_data", return_value=self._data()),
+            mock.patch.object(contrib_check, "_bounded_process", side_effect=fake_run, create=True),
             mock.patch.object(contrib_check.subprocess, "run", side_effect=fake_run),
             mock.patch.dict(os.environ, {contrib_check.UNIT_JOBS_ENV: jobs}),
             redirect_stdout(io.StringIO()),
@@ -637,59 +963,106 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
             gate = contrib_check.unit_gate(modules)
         return gate, calls
 
-    def test_heavy_selection_runs_in_parallel_processes_each_within_its_scaled_limit(self) -> None:
+    def test_heavy_selection_runs_every_module_once_within_its_own_scaled_limit(self) -> None:
         gate, calls = self._gate(self._modules())
         self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
-        self.assertGreater(len(calls), 2, calls)
-        scheduled = [module for selected, _timeout in calls for module in selected]
-        self.assertCountEqual(scheduled, self._modules())
-        weights = self._data().weights
-        for selected, timeout in calls:
-            planned = sum(weights[module.rsplit(".", 1)[-1]] for module in selected)
-            self.assertGreaterEqual(timeout, contrib_check.UNIT_MIN_TIMEOUT)
-            self.assertGreaterEqual(timeout, contrib_check.UNIT_TIMEOUT_PER_MEASURED_SECOND * planned)
+        self.assertCountEqual([selected for selected, _timeout in calls],
+                              [(module,) for module in self._modules()])
+        for (module,), timeout in calls:
+            self.assertEqual(timeout, self._limit(module), module)
+
+    def test_heavy_selection_is_planned_into_parallel_lanes(self) -> None:
+        parallel, alone = contrib_check.plan_unit_batches(self._modules(), self._data(), 4)
+        self.assertGreater(len(parallel), 1, parallel)
+        self.assertEqual(alone[0].modules, ("tools.test_mutates_a", "tools.test_mutates_b"))
+        for lane in (*parallel, *alone):
+            self.assertEqual(lane.limits, tuple(self._limit(module) for module in lane.modules))
 
     def test_modules_that_mutate_the_checkout_run_alone_after_the_others(self) -> None:
         _gate, calls = self._gate(self._modules())
-        self.assertEqual(calls[-1][0], ("tools.test_mutates_a", "tools.test_mutates_b"))
-        for selected, _timeout in calls[:-1]:
+        self.assertEqual([selected for selected, _timeout in calls[-2:]],
+                         [("tools.test_mutates_a",), ("tools.test_mutates_b",)])
+        for selected, _timeout in calls[:-2]:
             self.assertFalse({"tools.test_mutates_a", "tools.test_mutates_b"} & set(selected), calls)
 
-    def test_serial_run_scales_its_one_limit_with_the_measured_work(self) -> None:
+    def test_serial_run_gives_each_module_its_own_scaled_limit(self) -> None:
         heavy = self._modules(*self.HEAVY)
         _gate, calls = self._gate(heavy, jobs="1")
-        self.assertEqual(len(calls), 1, calls)
-        self.assertCountEqual(calls[0][0], heavy)
-        self.assertEqual(calls[0][1], 6 * sum(self.HEAVY.values()))
+        self.assertEqual(calls, [((module,), self._limit(module)) for module in heavy])
+
+    def test_each_module_gets_its_whole_limit_after_earlier_modules_used_time(self) -> None:
+        """#3159: a module's limit starts with it, so the modules before it do not spend it.
+
+        A fake clock advances by each module's run time: 5 s and then 3 s, under a 7 s floor.
+        Failing before: one process ran both under one 7 s limit (8 s, so it stopped).  A limit
+        counted from the lane's start would leave the second module 2 s and stop it.
+        """
+        clock = [1000.0]
+        durations = {"tools.test_unmeasured_a": 5.0, "tools.test_unmeasured_b": 3.0}
+
+        def outcome(selected, timeout):
+            spent = sum(durations[module] for module in selected)
+            if spent > timeout:
+                clock[0] += timeout
+                raise subprocess.TimeoutExpired(cmd="unittest", timeout=timeout)
+            clock[0] += spent
+            return _Completed(0, "", _PASSED)
+
+        with (
+            mock.patch.object(contrib_check, "UNIT_MIN_TIMEOUT", 7),
+            mock.patch.object(contrib_check, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+        ):
+            gate, calls = self._gate(self._modules("test_unmeasured_a", "test_unmeasured_b"), jobs="1",
+                                     outcome=outcome)
+        self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+        self.assertEqual(calls, [(("tools.test_unmeasured_a",), 7), (("tools.test_unmeasured_b",), 7)])
+        self.assertEqual(clock[0], 1008.0)
+
+    def test_a_module_past_its_limit_stops_the_step_starting_more(self) -> None:
+        """#3159 review: after one module reaches its limit no further module starts.
+
+        Failing before: every later module still ran under its own limit, so 31 hung modules
+        took 31 limits.  The modules not started are named.
+        """
+        def outcome(selected, _timeout):
+            if selected == ("tools.test_light_a",):
+                raise subprocess.TimeoutExpired(cmd="unittest", timeout=1800)
+            return _Completed(0, "", _PASSED)
+
+        gate, calls = self._gate(self._modules("test_light_a", "test_light_b", "test_light_c"),
+                                 jobs="1", outcome=outcome)
+        self.assertEqual(gate.status, contrib_check.FAIL)
+        self.assertEqual([selected for selected, _timeout in calls], [("tools.test_light_a",)])
+        self.assertEqual(gate.detail.splitlines()[-1],
+                         "not started after the time limit: tools.test_light_b, tools.test_light_c")
 
     def test_default_is_one_process_for_the_shared_checkout(self) -> None:
         with mock.patch.dict(os.environ):
             os.environ.pop(contrib_check.UNIT_JOBS_ENV, None)
             self.assertEqual(contrib_check._unit_jobs(), 1)
 
-    def test_small_selection_keeps_one_process_and_the_minimum_limit(self) -> None:
+    def test_small_selection_keeps_the_minimum_limit_for_each_module(self) -> None:
         _gate, calls = self._gate(self._modules("test_unmeasured_a", "test_unmeasured_b"))
-        self.assertEqual(calls, [(("tools.test_unmeasured_a", "tools.test_unmeasured_b"), 1800)])
+        self.assertEqual(calls, [(("tools.test_unmeasured_a",), 1800), (("tools.test_unmeasured_b",), 1800)])
 
-    def test_an_exceeded_limit_is_a_named_failure_listing_its_modules(self) -> None:
+    def test_an_exceeded_limit_is_a_named_failure_naming_its_module(self) -> None:
         def outcome(selected, timeout):
             if "tools.test_heavy_a" in selected:
                 raise subprocess.TimeoutExpired(cmd="unittest", timeout=timeout)
             return _Completed(0)
 
-        gate, calls = self._gate(self._modules(), outcome=outcome)
+        gate, calls = self._gate(self._modules(), jobs="1", outcome=outcome)
         self.assertEqual(gate.status, contrib_check.FAIL)
-        self.assertIn("UNITTEST_TIME_LIMIT", gate.detail)
-        self.assertIn("tools.test_heavy_a", gate.detail)
-        self.assertIn("did not finish within", gate.detail)
-        self.assertEqual(len([line for line in gate.detail.splitlines() if line]), 1, gate.detail)
-        self.assertGreater(len(calls), 2)
+        first = gate.detail.splitlines()[0]
+        self.assertTrue(first.startswith("UNITTEST_TIME_LIMIT: tools.test_heavy_a (385s of measured work) "
+                                         "did not finish within 2310s of its own start"), first)
+        self.assertEqual(calls, [(("tools.test_heavy_a",), 2310)])
 
     def test_a_failing_process_is_named_by_its_modules(self) -> None:
         def outcome(selected, _timeout):
             if "tools.test_heavy_b" in selected:
                 return _Completed(1, "", "FAILED (failures=1)")
-            return _Completed(0)
+            return _Completed(0, "", _PASSED)
 
         gate, _calls = self._gate(self._modules(), outcome=outcome)
         self.assertEqual(gate.status, contrib_check.FAIL)
@@ -716,11 +1089,12 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         calls: list[tuple[tuple[str, ...], int]] = []
 
         def fake_run(command, **kwargs):
-            calls.append((tuple(command[command.index("unittest") + 1:]), kwargs["timeout"]))
-            return _Completed(0)
+            calls.append((tuple(arg for arg in command[command.index("unittest") + 1:] if arg != "-v"),
+                          kwargs["timeout"]))
+            return _Completed(0, "", _PASSED)
 
         with (
-            mock.patch.object(contrib_check.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(contrib_check, "_bounded_process", side_effect=fake_run),
             redirect_stdout(io.StringIO()),
         ):
             gate = contrib_check.unit_gate([f"tools.{name}" for name in names])

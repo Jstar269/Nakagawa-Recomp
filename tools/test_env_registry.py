@@ -99,7 +99,7 @@ ENV_CLASSES = {
 # Host inputs for launcher setup or its shell tooling, outside the runtime registry.
 SETUP_HOST_ONLY = {"APPDATA", "LOCALAPPDATA", "MSYS_NO_PATHCONV"}
 SETUP_TOOL_ONLY = {"CODEGEN_ORACLE", "LOCAL_COSIM_TRACE", "MICROTEST_MODULE", "MICROTEST_ORACLE",
-                   "PSP_HARDWARE_TRACE"}
+                   "NK_RECOMPLAUNCHER_SCHEMA", "PSP_HARDWARE_TRACE"}
 # SETUP names this compile-time limit next to the manifest overlay directory.
 SETUP_CODE_SYMBOLS = {"NK_MANIFEST_MAX_OVERLAYS"}
 DUAL_USE_OVERRIDES = {"SR_CHEATS", "SR_CHEATS_FILE", "SR_USER_DATA_ROOT"}

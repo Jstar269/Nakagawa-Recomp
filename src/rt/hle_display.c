@@ -245,6 +245,11 @@ static int display_static_scanout_changed(void) {
     return 0;
 }
 
+/* Bytes of the visible picture, 272 rows of the stride. */
+static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
+    return (uint32_t)fb->stride * (fb->fmt == 3 ? 4u : 2u) * SCANOUT_HEIGHT;
+}
+
 static void display_present_frame(void) {
     if (!display_scanout_matches()) {
         if (s_shown_scanout.gpu) ge_watch_cpu_scanout(0, 0, 0, 0);
@@ -257,12 +262,17 @@ static void display_present_frame(void) {
                 s_display_active.addr, s_display_active.stride, s_display_active.fmt);
         return;
     }
+    /* The same buffer shown again is a new game frame when the CPU wrote it since the last present
+     * (the GE's own drawing is noted at the draw): the shown-scanout baseline is read before it
+     * is replaced below. */
+    if (sr_perf_enabled && display_static_scanout_changed()) sr_perf_note_render(s_display_active.addr, 1u);
     s_present_used_gpu = 0;
     int presented = gui_present(s_display_active.addr, s_display_active.fmt,
                                 (uint32_t)s_display_active.stride);
     if (presented) {
         display_remember_scanout();
-        if (sr_perf_enabled) sr_perf_present_frame(s_display_active.addr, s_vcount);
+        if (sr_perf_enabled) sr_perf_present_frame(s_display_active.addr, display_scanout_bytes(&s_display_active),
+                                                   s_vcount);
         SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PRESENT_FRAME,
                                s_display_active.addr, (uint32_t)s_display_active.fmt,
                                (uint32_t)s_display_active.stride, s_vcount);

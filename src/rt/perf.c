@@ -102,7 +102,7 @@ typedef struct SrPerfMetrics {
     uint64_t present_wait_ns;
     uint64_t vblanks;
     uint64_t presents;
-    uint64_t new_frames;            /* presents of a buffer other than the previous present's */
+    uint64_t new_frames;            /* presents of a buffer other than the previous present's, or of one rendered to since */
     uint64_t new_frame_intervals;   /* new frames with a previous new frame to measure from */
     uint64_t new_frame_vblanks;     /* VBLANKs summed over those intervals */
     uint64_t new_frame_iv[SR_PERF_FRAME_IV_COUNT];   /* those intervals by VBLANK count */
@@ -233,6 +233,7 @@ typedef struct SrPerfState {
     SrPerfTransitionEntry transitions[2][SR_PERF_TOP_N];
     int frame_seen;                 /* a present happened, so last_frame_buffer is valid */
     uint32_t last_frame_buffer;     /* guest framebuffer of the previous present */
+    uint64_t render_dirty[SR_PERF_RENDER_BLOCKS / 64];   /* VRAM blocks drawn or written since their last present */
     uint32_t last_new_frame_vcount; /* VBLANK of the previous new frame */
     int late_since_frame;           /* a late VBLANK latch since the previous new frame */
     int frame_cpu_valid;            /* last_frame_cpu_ns holds a reading */
@@ -2078,16 +2079,55 @@ static void frames_row(uint32_t vcount, uint32_t vblanks, int work_valid, uint64
 #undef D
 }
 
-/* A new game frame is a present whose guest framebuffer differs from the previous present's,
- * the flip of tools/perf_attribution.py; the first present is one and starts the interval
- * clock. A title that hands one finished frame to the window more than once (Hot Shots Tennis
- * sets the same buffer immediately and for the next frame) makes one new frame and re-presents,
- * so `presents` counts what the window received and `new_frames` what the game drew. The
- * VBLANKs from one new frame to the next are the game's pacing: 2 is a 30-frame title on time.
- * A title that redraws one buffer in place shows as re-presents, as in that tool. */
-void sr_perf_present_frame(uint32_t buffer, uint32_t vcount) {
+static int perf_render_blocks(uint32_t addr, uint32_t bytes, uint32_t *first, uint32_t *last) {
+    const uint32_t phys = addr & 0x1FFFFFFFu;
+    if (phys < 0x04000000u || phys >= 0x08000000u) return 0;
+    uint32_t off = phys & (SR_PERF_RENDER_BLOCKS * SR_PERF_RENDER_BLOCK - 1u);
+    if (bytes == 0u) bytes = 1u;
+    uint32_t end = off + bytes - 1u;
+    if (end < off || end >= SR_PERF_RENDER_BLOCKS * SR_PERF_RENDER_BLOCK)
+        end = SR_PERF_RENDER_BLOCKS * SR_PERF_RENDER_BLOCK - 1u;
+    *first = off / SR_PERF_RENDER_BLOCK;
+    *last = end / SR_PERF_RENDER_BLOCK;
+    return 1;
+}
+
+/* VRAM is tracked in SR_PERF_RENDER_BLOCK-byte blocks. A block is dirty from the moment the GE
+ * draws to or transfers into it, or the CPU writes the shown picture, until a present of a buffer
+ * covering it. Only VRAM is tracked: a buffer elsewhere has the address rule alone. */
+void sr_perf_note_render(uint32_t addr, uint32_t bytes) {
+    uint32_t first, last;
+    if (!s_perf.enabled || s_perf.shutdown || !perf_render_blocks(addr, bytes, &first, &last)) return;
+    for (uint32_t b = first; b <= last; b++) s_perf.render_dirty[b / 64u] |= 1ull << (b % 64u);
+}
+
+/* Whether any block of the buffer is dirty; clears them (the present shows what was drawn). */
+static int perf_render_take(uint32_t addr, uint32_t bytes) {
+    uint32_t first, last;
+    int dirty = 0;
+    if (!perf_render_blocks(addr, bytes, &first, &last)) return 0;
+    for (uint32_t b = first; b <= last; b++) {
+        const uint64_t bit = 1ull << (b % 64u);
+        if (s_perf.render_dirty[b / 64u] & bit) dirty = 1;
+        s_perf.render_dirty[b / 64u] &= ~bit;
+    }
+    return dirty;
+}
+
+/* A new game frame is a present whose guest framebuffer differs from the previous present's
+ * (the flip of tools/perf_attribution.py), or whose buffer was rendered to since the last present
+ * (a title that redraws one address and presents it again: The Sims 2 Castaway, Medal of Honor
+ * Heroes). A clear-only draw counts as rendering: it changes the picture. The first present is
+ * a new frame and starts the interval clock. A title that hands one finished frame to the window
+ * more than once (Hot Shots Tennis sets the same buffer immediately and for the next frame)
+ * makes one new frame and re-presents, so `presents` counts what the window received and
+ * `new_frames` what the game drew. The VBLANKs from one new frame to the next are the game's
+ * pacing: 2 is a 30-frame title on time. tools/perf_attribution.py reads logs that carry no
+ * drawing information and so counts address changes alone. */
+void sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount) {
     if (!s_perf.enabled || s_perf.shutdown) return;
-    if (s_perf.frame_seen && buffer == s_perf.last_frame_buffer) return;
+    const int rendered = perf_render_take(buffer, bytes);
+    if (s_perf.frame_seen && buffer == s_perf.last_frame_buffer && !rendered) return;
     uint64_t cpu_ns = 0;
     int cpu_valid = thread_cpu_now(&cpu_ns);
     const uint64_t wall_ns = raw_now_ns();

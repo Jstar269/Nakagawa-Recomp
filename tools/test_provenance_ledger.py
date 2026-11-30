@@ -3997,3 +3997,447 @@ class EditorConfigImportByteTests(unittest.TestCase):
             with self.subTest(path=manifest):
                 self.assertTrue((ROOT / manifest).is_file(), f"{manifest} is not a tracked manifest")
                 self._assert_normal_rules(manifest)
+
+
+#: A project test the test-file class rule admits: the project's header, a TestCase, the runner.
+RULE_GOOD_PY = (
+    b"#!/usr/bin/env python3\n"
+    b"# SPDX-License-Identifier: GPL-3.0-or-later\n"
+    b"# Copyright (C) 2026 the Nakagawa Recomp authors\n"
+    b"\n"
+    b'"""A synthetic project test."""\n'
+    b"\n"
+    b"import sys\n"
+    b"import unittest\n"
+    b"from pathlib import Path\n"
+    b"\n"
+    b"ROOT = Path(__file__).resolve().parents[1]\n"
+    b"if str(ROOT) not in sys.path:\n"
+    b"    sys.path.insert(0, str(ROOT))\n"
+    b"\n"
+    b"\n"
+    b"class WidgetTests(unittest.TestCase):\n"
+    b"    def test_one(self) -> None:\n"
+    b"        self.assertEqual(1, 1)\n"
+    b"\n"
+    b"\n"
+    b'if __name__ == "__main__":\n'
+    b"    unittest.main()\n"
+)
+#: A native test: the rule does not cover C (its build files decide what links it).
+RULE_GOOD_C = (
+    b"/* SPDX-License-Identifier: GPL-3.0-or-later */\n"
+    b"/* Copyright (C) 2026 the Nakagawa Recomp authors */\n"
+    b"\n"
+    b"#include <stdio.h>\n"
+    b"\n"
+    b"int main(void)\n"
+    b"{\n"
+    b'    puts("ok");\n'
+    b"    return 0;\n"
+    b"}\n"
+)
+
+
+def _rule_py(body: bytes = b"", *, header: bytes | None = None) -> bytes:
+    """``RULE_GOOD_PY`` with another header, or with ``body`` after the docstring."""
+    good = RULE_GOOD_PY
+    if header is not None:
+        good = header + good[good.index(b"\n\n") + 1:]
+    split = good.index(b"import sys\n")
+    return good[:split] + body + good[split:]
+
+
+def _rule_tail(body: bytes) -> bytes:
+    """``RULE_GOOD_PY`` with module-level ``body`` before the entry point."""
+    split = RULE_GOOD_PY.index(b'if __name__ == "__main__":')
+    return RULE_GOOD_PY[:split] + body + RULE_GOOD_PY[split:]
+
+
+class TestFileClassRuleTests(unittest.TestCase):
+    """The trusted test-file class rule (owner decision 2026-11-28, #3231).
+
+    A new project Python test needs no exact record, admission or policy delta when the rule
+    admits it from its path, its bytes and the tree around it. Every case here that the rule
+    refuses stays on the per-path route, and each refusal is pinned to its own reason, so
+    removing one condition fails its case. Failing-before: ``rule_refusal_for_test_file`` did
+    not exist, so every new test needed the three private records; the review of #3263 found
+    the cases in ``test_review_bypass_rows_are_refused`` accepted by its first version.
+    """
+
+    PY = "tools/test_widget_rule.py"
+
+    def refusal(self, path: str, raw: bytes, others: dict[str, bytes] | None = None) -> str | None:
+        reason: str | None = provenance_ledger.rule_refusal_for_test_file(path, {path: raw, **(others or {})})
+        return reason
+
+    def assert_refused(self, reason: str, raw: bytes, others: dict[str, bytes] | None = None,
+                       path: str | None = None) -> None:
+        self.assertIn(reason, self.refusal(path or self.PY, raw, others) or "<admitted>")
+
+    def test_a_project_test_is_admitted(self) -> None:
+        self.assertIsNone(self.refusal(self.PY, RULE_GOOD_PY))
+        self.assertIsNone(self.refusal("tools/test_other_rule.py", RULE_GOOD_PY.replace(b"#!/usr/bin/env python3\n", b"")))
+        # Another test, a document, the controls and the shard weights may name it.
+        self.assertIsNone(self.refusal(self.PY, RULE_GOOD_PY, {
+            "tools/test_user.py": b"from test_widget_rule import WidgetTests\n",
+            "docs/TESTING.md": b"Run `python -m unittest tools.test_widget_rule`.\n",
+            "tools/ci_test_weights.json": b'{"tools/test_widget_rule.py": 1}\n',
+            "assets/public_source_profile.json": b'{"include_paths": ["tools/test_widget_rule.py"]}\n',
+        }))
+        # The common module-level shapes of a test: unittest names, a TYPE_CHECKING import, a
+        # try block of imports, an IsolatedAsyncioTestCase through a base class the module defines.
+        self.assertIsNone(self.refusal(self.PY, _rule_tail(
+            b"from typing import TYPE_CHECKING\n"
+            b"if TYPE_CHECKING:\n    import json\n"
+            b"try:\n    import tomllib\nexcept ImportError:\n    tomllib = None\n"
+            b"from unittest import IsolatedAsyncioTestCase\n"
+            b"class _Base(IsolatedAsyncioTestCase):\n    pass\n"
+            b"class Derived(_Base):\n    async def test_two(self) -> None:\n        pass\n\n\n"
+        ).replace(b"class WidgetTests(unittest.TestCase):\n    def test_one(self) -> None:\n        self.assertEqual(1, 1)\n",
+                  b"class WidgetHelpers:\n    pass\n")))
+
+    def test_a_file_named_like_a_test_outside_the_shapes_is_not_admitted(self) -> None:
+        for path in ("src/test_widget.c", "tools/sub/test_widget.py", "tools/test_widget.sh",
+                     "tools/test_widget.ps1", "tests/native/widget_selftest.h", "tests/native/widget_helper.c",
+                     "tests/native/test_widget.c", "tests/native/widget_selftest.c",
+                     "tests/native/test_widget.py", "tests/fixtures/widget/test_data.py",
+                     "tools/Test_widget.py", "tools/test_widget.py.bak", "tools/test___init__.py",
+                     "tools/test_.py", "tools/test_widget__x.py", "tools/test_widgé.py"):
+            with self.subTest(path=path):
+                self.assertIn("the path is not tools/test_<name>.py", self.refusal(path, RULE_GOOD_PY) or "")
+                self.assertFalse(provenance_ledger.is_rule_test_path(path))
+
+    def test_implementation_under_a_test_name_is_not_admitted(self) -> None:
+        tool = (b"#!/usr/bin/env python3\n# SPDX-License-Identifier: GPL-3.0-or-later\n"
+                b"# Copyright (C) 2026 the Nakagawa Recomp authors\n\n"
+                b"def run(path):\n    return open(path).read()\n")
+        self.assert_refused("no unittest.TestCase subclass with a test method", tool)
+        self.assert_refused("no unittest.TestCase subclass with a test method", tool + (
+            b"class NotATestCase:\n    pass\n\n\nclass T(NotATestCase):\n    def test(self):\n        pass\n"))
+        self.assert_refused("no unittest.TestCase subclass with a test method", RULE_GOOD_PY.replace(
+            b"    def test_one(self)", b"    def check_one(self)"))
+        # A TestCase from another module is not unittest's, whatever its name.
+        self.assert_refused("no unittest.TestCase subclass with a test method", RULE_GOOD_PY.replace(
+            b"import unittest\n", b"import unittest\nimport helpers\n").replace(
+            b"class WidgetTests(unittest.TestCase):", b"class WidgetTests(helpers.TestCase):"))
+        # The script entry point runs the tests and nothing else, whichever way the guard is written.
+        for entry in (b"    import shutil\n    shutil.rmtree('build')\n", b"    main()\n",
+                      b"    unittest.main()\nelse:\n    pass\n"):
+            with self.subTest(entry=entry):
+                self.assert_refused("entry point does more than run unittest.main()",
+                                    RULE_GOOD_PY.replace(b"    unittest.main()\n", entry))
+        self.assert_refused("entry point does more than run unittest.main()", RULE_GOOD_PY.replace(
+            b'if __name__ == "__main__":\n    unittest.main()\n', b'if "__main__" == __name__:\n    print("cli")\n'))
+        # Module-level code other than definitions, imports and sys.path set-up.
+        for body, reason in (
+            (b"print('tool running')\n", "runs a statement at import time"),
+            (b"if True:\n    print('cli')\n", "runs a If statement at import time"),
+            (b"for _ in range(1):\n    pass\n", "runs a For statement at import time"),
+            (b"with open('x') as handle:\n    pass\n", "runs a With statement at import time"),
+            (b"def main():\n    print('cli')\n\n\n_ = main()\n", "calls a function it defines"),
+            (b"_ = print('cli')\n", "calls a function it defines, a lambda, or a call that prints"),
+            (b"_ = (lambda: 1)()\n", "calls a function it defines, a lambda"),
+            (b"import subprocess\n_ = subprocess.run(['x'])\n", "runs code or exits"),
+            (b"import os\nos.environ['X'] = '1'\n", "assigns to something other than a plain name"),
+            (b"try:\n    print('x')\nexcept ImportError:\n    pass\n", "try block does more than import"),
+            # Code a definition or a class statement runs when it is made (review at ea77dae5f, U2).
+            (b"class Tool:\n    print('cli')\n", "a class body runs a Expr statement"),
+            (b"class Tool:\n    if True:\n        pass\n", "a class body runs a If statement"),
+            (b"class Tool:\n    X = print('cli')\n", "a call that prints"),
+            (b"def main():\n    return 1\n\n\nclass Tool:\n    X = main()\n", "calls a function it defines"),
+            (b"@print\ndef f():\n    pass\n", "a call that prints"),
+            (b"def main():\n    return 1\n\n\n@main()\ndef f():\n    pass\n", "calls a function it defines"),
+            (b"def f(x=print('cli')):\n    pass\n", "a call that prints"),
+            (b"def f(*, x=exec('1')):\n    pass\n", "a call that prints"),
+            (b"def f(x: print('cli')):\n    pass\n", "a call that prints"),
+            (b"def main():\n    return object\n\n\nclass Tool(main()):\n    pass\n", "calls a function it defines"),
+            (b"class Tool(metaclass=print('x')):\n    pass\n", "a call that prints"),
+            (b"import builtins\nRUN = getattr(builtins, 'ex' + 'ec')\n", "a call that prints"),
+            (b"_ = setattr(unittest, 'main', print)\n", "a call that prints"),
+            (b"def main():\n    return '.'\n\n\nsys.path.insert(0, main())\n", "calls a function it defines"),
+            (b"from os.path import *\n", "imports * from another module"),
+            (b"def main(*a):\n    return type(*a)\n\n\nclass Tool(metaclass=main):\n    pass\n", "calls a function it defines"),
+            (b"def main():\n    return 1\n\n\ng = main\nX = g()\n", "calls a function it defines"),
+            (b"run = print\nX = run('cli')\n", "calls a function it defines"),
+            (b"def main():\n    return '.'\n\n\nif main() not in sys.path:\n    sys.path.insert(0, '.')\n",
+             "runs a If statement at import time"),
+            (b"class Patch:\n    globals()['unittest'] = None\n", "a class body assigns to something other than a plain name"),
+        ):
+            with self.subTest(body=body):
+                self.assert_refused(reason, _rule_tail(body))
+        self.assert_refused("entry point does more than run unittest.main()", RULE_GOOD_PY.replace(
+            b"    unittest.main()\n", b"    import os\n    unittest.main()\n"))
+        self.assert_refused("entry point does more than run unittest.main()", RULE_GOOD_PY.replace(
+            b"    unittest.main()\n", b"    unittest.main(argv=[print('x')])\n"))
+        # unittest itself cannot be swapped for something else.
+        for body, reason in (
+            (b"unittest.main = print\n", "assigns to unittest.main"),
+            (b"import json as unittest\n", "binds the name unittest"),
+            (b"from tools import TestCase\n", "binds TestCase"),
+            (b"def unittest():\n    pass\n", "defines its own unittest"),
+            (b"def f(unittest):\n    return unittest\n", "binds unittest as a parameter"),
+        ):
+            with self.subTest(body=body):
+                self.assert_refused(reason, _rule_tail(body))
+        self.assert_refused("does not parse", RULE_GOOD_PY + b"def (:\n")
+
+    def test_a_test_another_file_names_is_not_admitted(self) -> None:
+        """Any mention outside tests, documents and the controls: an import in any form, a string, a run."""
+        users = {
+            "tools/build_helper.py": (
+                b"from test_widget_rule import WidgetTests\n", b"import tools.test_widget_rule\n",
+                b"from tools import test_widget_rule\n", b"from .test_widget_rule import WidgetTests\n",
+                b"from . import test_widget_rule\n", b"import os, test_widget_rule\n",
+                b"mod = __import__('test_widget_rule')\n", b"mod = importlib.import_module('tools.test_widget_rule')\n",
+                b"runpy.run_path('tools/test_widget_rule.py')\n",
+                b"NAME = 'test_widget_\\\nrule'\n",
+            ),
+            "Makefile": (b"widget:\n\tpython tools/test_widget_rule.py\n",),
+            ".github/workflows/ci.yml": (b"      - run: python -m unittest tools.test_widget_rule\n",),
+            "src/core/widget.c": (b'int f(void) { return system("python tools/test_widget_rule.py"); }\n',),
+            "docs/inventory.json": (b'{"test": "test_widget_rule"}\n',),
+            # A build file that ends in .txt is not a document (review of #3263 at ea77dae5f, B1).
+            "CMakeLists.txt": (b"add_custom_target(zz ALL COMMAND python tools/test_widget_rule.py)\n",),
+            "docs/CMakeLists.txt": (b"add_custom_target(zz ALL COMMAND python tools/test_widget_rule.py)\n",),
+            "tools/requirements-zz.txt": (b"-r test_widget_rule\n",),
+            # A case-insensitive file system opens tools/Test_Widget_Rule.py as the covered file.
+            "tools/zz_case.py": (b"runpy.run_path('tools/Test_Widget_Rule.py')\n",),
+            "mk/zz.mk": (b"zz:\n\tpython tools/TEST_WIDGET_RULE.py\n",),
+            # UTF-16 text naming it.
+            "tools/zz_wide.py": ("import test_widget_rule\n".encode("utf-16"),),
+        }
+        for user, contents in users.items():
+            for content in contents:
+                with self.subTest(user=user, content=content):
+                    self.assert_refused(f"{user} names it", RULE_GOOD_PY, {user: content})
+        # Documents may name it: Markdown and reStructuredText anywhere, plain text under docs/.
+        for document in ("README.md", "docs/TESTS.rst", "docs/notes.txt"):
+            with self.subTest(document=document):
+                self.assertIsNone(self.refusal(self.PY, RULE_GOOD_PY, {document: b"see tools/test_widget_rule.py\n"}))
+
+    def test_a_test_with_a_third_party_notice_or_origin_is_not_admitted(self) -> None:
+        header_cases = {
+            "MIT header": _rule_py(header=b"# SPDX-License-Identifier: MIT\n# Copyright (C) 2026 the Nakagawa Recomp authors\n"),
+            "GPL-2.0 header": _rule_py(header=b"# SPDX-License-Identifier: GPL-2.0-or-later\n"
+                                              b"# Copyright (C) 2026 the Nakagawa Recomp authors\n"),
+            "inherited copyright": _rule_py(header=b"# SPDX-License-Identifier: GPL-3.0-or-later\n"
+                                                   b"# Copyright (C) 2025-2026 the psp-recomp authors\n"),
+            "no header": RULE_GOOD_PY[RULE_GOOD_PY.index(b"\n\n") + 2:],
+            "year in other digits": RULE_GOOD_PY.replace(b"2026", "20٢٦".encode("utf-8")),
+        }
+        for label, raw in header_cases.items():
+            with self.subTest(case=label):
+                self.assert_refused("does not open with the project's own", raw)
+        notice_cases = {
+            "second copyright": b"# Copyright (c) 2019 Some Other Project\n",
+            "second licence": b"# SPDX-License-Identifier: BSD-2-Clause\n",
+            "licence text": b"# Permission is hereby granted, free of charge, to any person\n",
+            "licence text over lines": b"# Permission is hereby\n# granted, free of charge\n",
+            "licensed under": b"# Licensed under the Apache License, Version 2.0\n",
+            "licence names": b"# MIT License.\n",
+            "licence identifier": b"# Apache-2.0\n",
+            "BSD clause": b"# BSD-3-Clause\n",
+            "(C) owner": b"# (C) Sony Computer Entertainment\n",
+            "author line": b"# Author: Someone Else\n",
+            "ported": b"# Ported from the upstream emulator's test suite.\n",
+            "ported over two lines": b"# This file was ported\n# from PPSSPP.\n",
+            "translated": b"# Translated directly from upstream/tests/cpu.cpp\n",
+            "based on": b"# Based on PPSSPP's unittest/TestKirk.cpp\n",
+            "derived from": b"# Derived from JPCSP\n",
+            "taken from": b"# taken from FFmpeg\n",
+            "borrowed from": b"# borrowed from Mesa\n",
+            "a port of": b"# A port of the upstream test\n",
+            # Review of #3263 at ea77dae5f, U3.
+            "lower-case based on a project": b"# based on ppsspp's tests\n",
+            "from a project": b"# From PPSSPP (Core/HLE/sceKernel.cpp)\n",
+            "same cases as a project's": b"# Same cases as JPCSP KirkTest.java\n",
+            "original URL": b"# Original: https://example.invalid/upstream/test.py\n",
+            "(c) without a year": b"# (c) Sony Computer Entertainment\n",
+            "written by": b"# Written by Someone Else\n",
+            "@author": b'"""Widget tests.\n\n@author someone\n"""\n',
+        }
+        for label, body in notice_cases.items():
+            with self.subTest(case=label):
+                self.assert_refused("further notice, licence name or origin wording", _rule_py(body))
+        # Ordinary English stays admitted: "based on the size", "a port number", "(c) is".
+        self.assertIsNone(self.refusal(self.PY, _rule_py(b"# The limit is based on the size of a port number.\n")))
+        self.assertIsNone(self.refusal(self.PY, _rule_py(b"# The file written by the tool, read from the cache.\n")))
+
+    def test_binary_large_hidden_and_encoded_content_is_not_admitted(self) -> None:
+        reasons = {
+            "NUL byte": (_rule_py(b"DATA = '\x00'\n"), "U+0000"),
+            "not UTF-8": (_rule_py(b"DATA = '\xff\xfe'\n"), "not UTF-8"),
+            "CRLF": (RULE_GOOD_PY.replace(b"\n", b"\r\n"), "U+000D"),
+            "byte-order mark": (b"\xef\xbb\xbf" + RULE_GOOD_PY, "U+FEFF"),
+            "bidi override": (_rule_py("# ‮ hidden\n".encode("utf-8")), "U+202E"),
+            "zero-width space": (_rule_py("# ​\n".encode("utf-8")), "U+200B"),
+            "form feed": (_rule_py(b"# \x0c\n"), "U+000C"),
+            "no-break space": (_rule_py("# Copyright notice\n".encode("utf-8")), "U+00A0"),
+            "escape": (_rule_py(b"# \x1b\n"), "U+001B"),
+            "oversized": (_rule_py(b"# " + b"a b " * (provenance_ledger.TEST_RULE_MAX_BYTES // 4) + b"\n"), "larger than"),
+            "base64 run": (_rule_py(b"BLOB = '" + b"QUJD" * 60 + b"'\n"), "base64 or hex run"),
+            "hex escapes": (_rule_py(b"BLOB = b'" + b"\\x01" * 130 + b"'\n"), "character escapes"),
+            "octal escapes": (_rule_py(b"BLOB = b'" + b"\\001" * 130 + b"'\n"), "character escapes"),
+            "unicode escapes": (_rule_py(b"BLOB = '" + b"\\u0001" * 130 + b"'\n"), "character escapes"),
+            "byte list": (_rule_py(b"BLOB = bytes([" + b"0x01, " * 260 + b"])\n"), "list of"),
+            "decimal list": (_rule_py(b"BLOB = bytes([" + b"7, " * 260 + b"])\n"), "list of"),
+            "list broken by comments": (_rule_py(b"BLOB = bytes([\n" + (b"7, " * 200 + b"# row\n") * 3 + b"])\n"),
+                                        "list of"),
+            "long token": (_rule_py(b"BLOB = '" + b"~!" * 210 + b"'\n"), "no whitespace"),
+            "chunked base64": (_rule_py(b"BLOB = (\n" + b"    'aGVsbG8gd29ybGQ1MjM0NTY3ODkwYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo='\n" * 200 + b")\n"),
+                               "add up to"),
+            "spaced hex": (_rule_py(b"BLOB = bytes.fromhex('" + b"0a1b2c3d4e5f60718293a4b5c6d7e8f9 " * 300 + b"')\n"),
+                           "add up to"),
+            # Letters alone carry data too (a base52 or similar alphabet): long runs of them count.
+            "letters-only chunks": (_rule_py(b"BLOB = (\n" + b"    'QWxhZGRpbjpvcGVuIHNlcXFtZQKxyzZpqRstUvWabcdeFGHijkLMNOP'\n" * 300
+                                             + b")\n"), "add up to"),
+        }
+        for label, (raw, reason) in reasons.items():
+            with self.subTest(case=label):
+                self.assert_refused(reason, raw)
+        # A short digest or a few short lists stay within the budget.
+        self.assertIsNone(self.refusal(self.PY, _rule_py(
+            b"DIGEST = '" + b"0123456789abcdef" * 4 + b"'\nVALUES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]\n")))
+
+    def test_high_risk_names_take_the_per_path_route(self) -> None:
+        for path in ("tools/test_kirk_engine.py", "tools/test_pgd_widget.py", "tools/test_secret_store.py",
+                     "tools/test_memstick_layout.py", "tools/test_monkey.py"):
+            with self.subTest(path=path):
+                self.assertIn("never adds on its own", self.refusal(path, RULE_GOOD_PY) or "")
+                self.assertFalse(provenance_ledger.is_rule_test_path(path))
+
+    def test_the_rule_evidence_says_what_was_checked_and_a_record_still_wins(self) -> None:
+        classification, evidence = provenance_ledger._class_for(self.PY, None, {self.PY: RULE_GOOD_PY})
+        self.assertEqual((classification, evidence), ("synthetic_fixture", provenance_ledger.TEST_RULE_EVIDENCE))
+        self.assertNotIn("record_id", evidence)
+        self.assertNotIn("path-reviewed", evidence["statement"])
+        # Bytes the rule refuses, or no bytes at all, give the census evidence: the rule's is
+        # never claimed for a file the rule did not admit.
+        for blobs in (None, {self.PY: b"x = 1\n"}, {self.PY: RULE_GOOD_PY, "tools/user.py": b"import test_widget_rule\n"}):
+            with self.subTest(blobs=blobs):
+                self.assertEqual(provenance_ledger._class_for(self.PY, None, blobs)[1]["source"],
+                                 "path-reviewed fixture/test census")
+        record = {"id": "widget-derived", "classification": "derived-translated", "upstream": "u",
+                  "upstream_license": "GPL-2.0-or-later", "evidence_tier": "S"}
+        self.assertEqual(provenance_ledger._class_for(self.PY, record)[0], "upstream_derived")
+        # Paths outside the rule keep their class and evidence: fixtures, nested and native tests.
+        for path in ("tests/fixtures/widget/data.json", "tests/unit/test_widget.py", "tests/native/test_widget.c"):
+            with self.subTest(path=path):
+                self.assertEqual(provenance_ledger._class_for(path, None)[1]["source"],
+                                 "path-reviewed fixture/test census")
+        self.assertEqual(provenance_ledger._class_for("tests/native/widget_selftest.c", None)[0], "unresolved")
+
+    def _split(self, base: dict, candidate: dict, base_blobs: dict, candidate_blobs: dict):
+        def disposition(policy):
+            def resolve(path: str) -> str:
+                if path in policy.get("exclude_paths", []):
+                    return "excluded"
+                return "included" if path in policy["include_paths"] else "unclassified"
+            return resolve
+
+        return provenance_ledger.split_rule_test_files(
+            base, candidate, base_blobs=base_blobs, candidate_blobs=candidate_blobs,
+            base_disposition=disposition(base), candidate_disposition=disposition(candidate),
+        )
+
+    @staticmethod
+    def _ledger(rule: list[str], recorded: list[str]) -> bytes:
+        entries = [{"path": path, "classification": "synthetic_fixture",
+                    "evidence": dict(provenance_ledger.TEST_RULE_EVIDENCE)} for path in rule]
+        entries += [{"path": path, "classification": "project_authored_attested",
+                     "evidence": {"source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json", "record_id": "r"}}
+                    for path in recorded]
+        return json.dumps({"entries": entries}).encode("utf-8")
+
+    def test_the_profile_split_takes_out_only_what_the_rule_admits(self) -> None:
+        ledger = "assets/public_provenance_ledger.json"
+        base = {"name": "p", "exclude_paths": ["tools/test_excluded_rule.py"],
+                "include_paths": ["a.md", "tools/test_gone.py", "tools/test_recorded_gone.py"]}
+        candidate = dict(base, include_paths=sorted([
+            "a.md", "docs/new.md", self.PY, "tools/test_bad_rule.py", "tools/test_excluded_rule.py",
+        ]))
+        blobs = {"a.md": b"a", "docs/new.md": b"n", self.PY: RULE_GOOD_PY,
+                 "tools/test_bad_rule.py": b"def run():\n    pass\n", "tools/test_excluded_rule.py": RULE_GOOD_PY}
+        base_blobs = {"a.md": b"a", "tools/test_gone.py": RULE_GOOD_PY, "tools/test_recorded_gone.py": RULE_GOOD_PY,
+                      ledger: self._ledger(["tools/test_gone.py"], ["tools/test_recorded_gone.py"])}
+        residual, added, removed = self._split(base, candidate, base_blobs, blobs)
+        self.assertEqual((added, removed), ([self.PY], ["tools/test_gone.py"]))
+        # What is left still needs an authority: the other new file, the refused test, the
+        # excluded one, and the removal of a test with a path-specific record (still dropped).
+        self.assertEqual(residual["include_paths"], sorted([
+            "a.md", "docs/new.md", "tools/test_bad_rule.py", "tools/test_excluded_rule.py", "tools/test_gone.py",
+        ]))
+        self.assertNotEqual(residual["include_paths"], base["include_paths"])
+
+    def test_each_split_condition_withholds_the_rule_on_its_own(self) -> None:
+        """One case per condition of ``split_rule_test_files``, the rest held true."""
+        ledger = "assets/public_provenance_ledger.json"
+        include = {"name": "p", "include_paths": ["a.md"]}
+        with_test = dict(include, include_paths=["a.md", self.PY])
+        good = {"a.md": b"a", self.PY: RULE_GOOD_PY}
+        self.assertEqual(self._split(include, with_test, {"a.md": b"a"}, good)[1], [self.PY])
+        # Not new to the base tree: a tracked file the base left unpublished.
+        self.assertEqual(self._split(include, with_test, good, good)[1], [])
+        # The base profile already classifies it (excluded), and the candidate moves it out of the exclusion.
+        excluded = dict(include, exclude_paths=[self.PY])
+        self.assertEqual(self._split(excluded, with_test, {"a.md": b"a"}, good)[1], [])
+        # The candidate profile does not include it (it lists it but also excludes it).
+        self.assertEqual(self._split(include, dict(with_test, exclude_paths=[self.PY]), {"a.md": b"a"}, good)[1], [])
+        # The rule refuses its bytes.
+        self.assertEqual(self._split(include, with_test, {"a.md": b"a"}, {**good, self.PY: b"x = 1\n"})[1], [])
+        # Removal: listed under the rule, gone from the tree, unclassified by the candidate.
+        base_blobs = {**good, ledger: self._ledger([self.PY], [])}
+        self.assertEqual(self._split(with_test, include, base_blobs, {"a.md": b"a"})[2], [self.PY])
+        self.assertEqual(self._split(with_test, include, base_blobs, good)[2], [], "the file is still there")
+        self.assertEqual(self._split(with_test, include, {**good, ledger: self._ledger([], [self.PY])},
+                                     {"a.md": b"a"})[2], [], "it has a path-specific record")
+        self.assertEqual(self._split(with_test, dict(include, exclude_paths=[self.PY]), base_blobs,
+                                     {"a.md": b"a"})[2], [], "the candidate excludes it")
+
+    def test_review_bypass_rows_are_refused(self) -> None:
+        """The rows the review of #3263 at 960b8b791 found accepted, each now refused."""
+        impl = _rule_tail(b"def decode_iso(path):\n    return open(path, 'rb').read()\n\n\n")
+        rows = {
+            "tool: from tools import": (impl, {"tools/zz_tool.py": b"from tools import test_widget_rule\n"}),
+            "tool: relative import": (impl, {"tools/zz_tool.py": b"from .test_widget_rule import decode_iso\n"}),
+            "tool: __import__": (impl, {"tools/zz_tool.py": b"m = __import__('test_widget_rule')\n"}),
+            "Makefile runs it": (impl, {"Makefile": b"zz:\n\tpython tools/test_widget_rule.py\n"}),
+            "module-level code": (_rule_tail(b"import sys as _s\nprint('tool running', _s.argv)\n"), {}),
+            "nested guard": (_rule_tail(b"if True:\n    if __name__ == '__main__':\n        print(1)\n"), {}),
+            "rebound unittest.main": (_rule_tail(b"def cli():\n    print('cli')\n\n\nunittest.main = cli\n"), {}),
+            "base85": (_rule_py(b"D = '" + b"Vr8Z~a{0!" * 60 + b"'\n"), {}),
+            "zero-width": (_rule_py("# ​\n".encode("utf-8")), {}),
+        }
+        for label, (raw, others) in rows.items():
+            with self.subTest(row=label):
+                self.assertIsNotNone(self.refusal(self.PY, raw, others))
+
+    def test_no_upstream_derived_test_of_this_tree_would_be_admitted(self) -> None:
+        """Every test the trusted record calls derived or third-party is refused by the rule.
+
+        This runs the rule over the live tree: a derived test that passed it would be the hole
+        the rule must not have. It also shows the rule still covers a share of the project's
+        own tests (92 of 263 when the rule was written)."""
+        ledger = json.loads((ROOT / "assets" / "public_provenance_ledger.json").read_text(encoding="utf-8"))
+        blobs: dict[str, bytes] = {}
+        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT,
+                                 capture_output=True, check=True).stdout.decode("utf-8").split("\0")
+        for path in filter(None, tracked):
+            if (ROOT / path).is_file():
+                blobs[path] = (ROOT / path).read_bytes()
+        shaped = [entry for entry in ledger["entries"]
+                  if provenance_ledger.is_rule_test_path(entry["path"]) and entry["path"] in blobs]
+        derived = [entry["path"] for entry in shaped if entry["classification"] == "upstream_derived"]
+        self.assertTrue(derived, "the live tree carries derived tests to check against")
+        for path in derived:
+            with self.subTest(path=path):
+                self.assertIsNotNone(provenance_ledger.rule_refusal_for_test_file(path, blobs))
+        authored = [entry["path"] for entry in shaped if entry["classification"] == "project_authored_attested"]
+        admitted = [path for path in authored if provenance_ledger.rule_admits_test_file(path, blobs)]
+        self.assertGreater(len(admitted), len(authored) // 5)
+        # Every test published under the rule still passes it here.
+        for entry in shaped:
+            if entry["evidence"].get("source") == provenance_ledger.TEST_RULE_EVIDENCE["source"]:
+                with self.subTest(rule_entry=entry["path"]):
+                    self.assertIsNone(provenance_ledger.rule_refusal_for_test_file(entry["path"], blobs))

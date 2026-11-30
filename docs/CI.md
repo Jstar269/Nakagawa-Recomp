@@ -559,6 +559,24 @@ differing pixels, and 3, 4 and 5 must fail by differing target bytes. The five m
 and runs took 40 to 70 seconds on a 12-core Windows desktop under load (2026-11-11), once per
 suite run.
 
+The same selftest covers the window the GE reads a display list in VRAM through (#3288). A
+list of 160 small skinned, lit, textured PRIMs in VRAM, with bone, world, material and vertex
+type changes between them and CALLs into VRAM and RAM sub-lists, is run with the window on and
+off (`SR_GE_LIST_WINDOW_DISABLE`), with no backend and with a backend stand-in that reports
+pending bytes: colour, depth and GE state must be identical, and with the window on the list's
+VRAM words must cost at most one check per eight words (`g_ge_list_vram_checks`; the per-word
+load costs one per word). A second list reads words of a depth surface its own clear rewrote,
+across a draw, past a window and by a JUMP back below one: each must read the new depth.
+Further lists use a backend stand-in that keeps one list word pending until it reads it back.
+Each runs, inside one window, a PRIM, VAP, BEZIER, SPLINE, BOUNDINGBOX, TRANSFERSTART or
+LOADCLUT that leaves the word pending, and then reaches it. Two more have the word pending in
+the window's last word and in the word just past it. Each must read the backend's word.
+`ge-list-window-mutants` compiles `src/rt/ge.c` eleven more times with
+`SR_GE_LIST_WINDOW_MUTANT` (1: window kept across a draw, 2: no lower bound, 3: only the first
+word checked, 4: no check, 5: no window, the old per-word load, 6 to 9: window kept across
+VAP, a patch, BOUNDINGBOX, or TRANSFERSTART and LOADCLUT, 10: the word past the window served,
+11: one word less checked than served) and requires each to fail with its own message.
+
 ### Ubuntu packages and mirror outages
 
 Every step that installs Ubuntu packages (the native parts' dependencies, and
@@ -772,7 +790,12 @@ own writes and are not write-once, as many overlapping sprites (and, at scale 1,
 that holds every stencil value, must equal the software GE bit for bit in colour and depth. On the interlock path,
 which orders the fragments at each pixel, each state's primitives must share one batch with no split; on the
 snapshot path, and for the shader-depth state with `--depth 32`, they must split. A list that also holds a state
-that textures from its own target must record the others in interlock ops apart from it. The dst-read cells then run
+that textures from its own target must record the others in interlock ops apart from it. `logic-op` (#3285) runs
+alone at scales 1 and 4 on both paths and with the native twin on both: the sixteen logic operations, plain,
+blended, dithered with a channel masked and blended under a stencil test, as two overlapping sprites per state in
+each framebuffer format, and four clear-mode cells with XOR on, must equal the software GE bit for bit with no
+`logic_op` fallback; their primitives must split where they meet on the snapshot path and share an ordered batch
+on the interlock path. The dst-read cells then run
 with the host twin (#2050) on, native and full colour, on both paths at scales 1 and 4, `stencil-once` with
 the native twin on the interlock path, and `stencil-order` with it on the interlock path at scales 1 and 4 and on
 the snapshot path at 4: the image and the path taken must be those of the twin-off run, a native
@@ -783,7 +806,7 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
-pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Four
+pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Six
 mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
@@ -794,8 +817,17 @@ full-colour twin, 3 sends all four kills back to the early depth test and 6, 11 
 test always pass, 14 skips the copy of the shader's depth back to the depth image, and 15 keeps such an op on the
 snapshot path as before the shader owned depth, 16 copies the twin's shader depth back into the image's, and 17
 writes depth for a batch whose depth writes are off),
-and `gpu-stencil-once-mutants` breaks the write-once stencil batch three ways (`SR_GPU_STENCIL_ONCE_MUTANT`: no
-reordering, every state called write-once, no depth condition).
+`gpu-stencil-once-mutants` breaks the write-once stencil batch three ways (`SR_GPU_STENCIL_ONCE_MUTANT`: no
+reordering, every state called write-once, no depth condition), `gpu-logic-op-mutants` breaks the GPU logic
+operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op batch's primitives meet, the
+fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
+in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
+sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
+textured line path twelve ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
+line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
+batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
+texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
+gate's last pixel in transform mode, and its threshold at exactly one texel per pixel).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -1055,7 +1087,9 @@ claims only (#1673), so for a change to existing files the refresh normally
 changes nothing. Stage your own changes
 first (`git add`); with unstaged edits the refresh refuses with
 `CANDIDATE_INDEX_STALE`. It also refuses a new or removed public path and a
-changed publication profile. Those need maintainer authority, so the tool
+changed publication profile, except a project test the trusted
+[test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which it publishes (and drops,
+once the ledger lists it under the rule) with no record and no delta. The others need maintainer authority, so the tool
 reports them as `SKIP` and points at
 [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path).
 

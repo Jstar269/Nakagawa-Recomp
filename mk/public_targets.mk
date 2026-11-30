@@ -141,6 +141,7 @@ PUBLIC_TARGETS := \
 	ge-float24-selftest \
 	ge-cpu-profile-validate-selftest \
 	ge-vertex-cache-mutants \
+	ge-list-window-mutants \
 	ge-tnl-census-selftest \
 	xr-selftest \
 	ge-patch-tess-selftest \
@@ -192,6 +193,8 @@ PUBLIC_TARGETS := \
 	vram-view-identity-selftest \
 	gpu-dst-read-mutants \
 	gpu-stencil-once-mutants \
+	gpu-logic-op-mutants \
+	gpu-line-mutants \
 	gpu-snapsync-selftest \
 	gpu-ace-selftest \
 	gpu-mips-selftest \
@@ -371,6 +374,7 @@ HELP_DESCRIPTION_fp-convert-selftest := run the FPU conversion selftest
 HELP_DESCRIPTION_ge-float24-selftest := run the GE float24/row-sum/reciprocal reference selftest
 HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile validator selftest on the production GE object
 HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills four broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM)
+HELP_DESCRIPTION_ge-list-window-mutants := prove the GE CPU-profile selftest kills eleven broken VRAM display-list windows (kept across a draw, VAP, a patch, BOUNDINGBOX or a transfer/CLUT load, no lower bound, the word past its end served, a short check, no check, never opened)
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
@@ -422,6 +426,8 @@ HELP_DESCRIPTION_gpu-coherence-pcache-mutant := prove pipeline-cache-cold fails 
 HELP_DESCRIPTION_vram-view-identity-selftest := check that the sources and decode the pause menu's VRAM viewer runs name the expected surfaces and leave later frames, guest memory and the GE state unchanged (#314; needs a Vulkan device and fails without one)
 HELP_DESCRIPTION_gpu-dst-read-mutants := prove the GPU coherence dst-read cells kill nine broken destination-read variants
 HELP_DESCRIPTION_gpu-stencil-once-mutants := prove the GPU coherence stencil-once case kills three broken write-once stencil batch variants
+HELP_DESCRIPTION_gpu-logic-op-mutants := prove the GPU coherence logic-op and fallback-reasons cases kill seven broken GPU logic-op variants
+HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-reasons cases kill twelve broken textured-line variants
 HELP_DESCRIPTION_gpu-snapsync-selftest := run the GPU snapshot-sync selftest
 HELP_DESCRIPTION_gpu-ace-selftest := run Ace Mode's texture filtering selftest on a real Vulkan device (SKIPs without one)
 HELP_DESCRIPTION_gpu-mips-selftest := run the host-built mip chain selftest (Enhanced mips=on) on a real Vulkan device (SKIPs without one)

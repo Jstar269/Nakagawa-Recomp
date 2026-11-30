@@ -118,7 +118,8 @@ Authors, human or agent, check these before requesting review; reviewers flag th
 - **CI claims.** State the platform and the routing condition; for example, hosted `python_tools` runs on Linux and
   only when a change routes Python.
 - **New public paths.** The private admission and policy delta are on the private authority repository's `main`
-  before the hosted attestation runs
+  before the hosted attestation runs, except for a test the trusted
+  [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which needs neither
   ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)).
 
 ### Professional finish
