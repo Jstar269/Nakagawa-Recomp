@@ -9295,6 +9295,30 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["game_running"], "1")
 
+    def test_hidden_window_answers_the_quit_box_with_cancel(self) -> None:
+        """SR_WINDOW_HIDDEN (every test and agent run): the quit confirmation opens no box,
+        writes its title and text to stderr and takes Cancel, its Escape default, so the
+        running game is not closed and the close is not taken as a failed confirmation.
+        Failing before: the player asked SDL for the box whatever SR_WINDOW_HIDDEN said
+        (the dummy driver here has none, so it failed instead of opening one)."""
+        run = self.run_player(
+            "library",
+            ("CLOSE",),
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "1", "SR_WINDOW_HIDDEN": "1"},
+        )
+        stderr = str(run["stderr"])
+        self.assertEqual(
+            [line for line in stderr.splitlines() if "DIALOG_HIDDEN" in line],
+            ["[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): Quit Nakagawa?: "
+             "A game is still running.\\nQuitting closes it, and anything since the game's last "
+             "save is lost. [answered: Cancel]"],
+            stderr)
+        self.assertNotIn("Close confirmation failed", stderr)
+        self.assertEqual(len(self.quit_dialogs(str(run["stdout"]))), 1, run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["game_running"], "1")
+
 def library_disc_ids(scratch: Path) -> list[str]:
     """Disc IDs in every library.json this run wrote below its isolated LOCALAPPDATA."""
     ids: list[str] = []
@@ -9870,6 +9894,46 @@ class FirstRunRouteTests(unittest.TestCase):
                                             "--launch-index=0"])
             self.assertEqual(both.returncode, 2, both.stdout + both.stderr)
             self.assertIn("not both", both.stderr)
+
+    def test_hidden_window_keeps_the_launch_title_box_off_the_desktop(self) -> None:
+        """SR_WINDOW_HIDDEN (set for every test and agent run) opens no message box. A refused
+        --launch-title start, what a Steam shortcut runs, writes the box's title and text to
+        stderr and ends as if the user had clicked OK. Failing before: the player asked SDL
+        for the box whatever SR_WINDOW_HIDDEN said, and a release check's
+        --launch-title=TEST00007 left one on the owner's desktop until it was clicked.
+
+        SDL's dummy video driver (scratch_env) has no message boxes, so neither run here can
+        open a real one: with SR_WINDOW_HIDDEN=0 the player asks SDL, which refuses, and the
+        player names the refusal."""
+        title = "Nakagawa Recomp could not start the game"
+        refusal = "No game with disc ID TEST00007 is in this Nakagawa library."
+        runs: dict[str, subprocess.CompletedProcess[str]] = {}
+        with tempfile.TemporaryDirectory(prefix=".first-run-hidden-dialog-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            user_root = scratch / "user data"
+            user_root.mkdir()
+            for hidden in ("1", "0"):
+                env = self.scratch_env(scratch)
+                env.update({"SR_WINDOW_HIDDEN": hidden, "SDL_VIDEO_DRIVER": "dummy"})
+                runs[hidden] = subprocess.run(
+                    [str(PLAYER_EXE), f"--user-data-root={user_root}", "--launch-title=TEST00007",
+                     f"--runtime-root={scratch / 'runtime'}"],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+                )
+        for hidden, run in runs.items():
+            with self.subTest(SR_WINDOW_HIDDEN=hidden):
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                self.assertIn(f"[PLAYER] --launch-title: {refusal}", run.stderr)
+        lines = [line for line in runs["1"].stderr.splitlines() if "DIALOG_HIDDEN" in line]
+        self.assertEqual(len(lines), 1, runs["1"].stderr)
+        self.assertTrue(lines[0].startswith(
+            "[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): "
+            f"{title}: {refusal}"), lines[0])
+        self.assertTrue(lines[0].endswith("choose Add to Steam on its page again. [answered: OK]"),
+                        lines[0])
+        self.assertNotIn("could not be shown", runs["1"].stderr, "SDL was asked for a box")
+        self.assertNotIn("DIALOG_HIDDEN", runs["0"].stderr)
+        self.assertIn(f'[PLAYER] The message box "{title}" could not be shown', runs["0"].stderr)
 
     def test_demo_launch_index_names_its_bundled_entry_as_a_sample(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-demo-", dir=ROOT) as tmp:

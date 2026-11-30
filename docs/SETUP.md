@@ -932,7 +932,7 @@ Exit codes of a start from the command line (`--help` prints the same list; a co
 - `8`: A headless acceptance checkpoint was not reached, or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's data folder could not be checked.
 - `9`: In staging (--stage-only, --prepare, or --launch-now with --headless-launch), another run holds the game's staging, or a file takes the game's folder name.
 
-When a `--launch-title` start is refused, the player also shows a message box, so a front-end with no console still tells the user.
+When a `--launch-title` start is refused, the player also shows a message box, so a front-end with no console still tells the user. With `SR_WINDOW_HIDDEN=1` (a test or scripted run) no box opens: the box's title and text go to standard error on a `[PLAYER] DIALOG_HIDDEN` line instead.
 
 ### RecompLauncher
 
