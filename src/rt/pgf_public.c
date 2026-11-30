@@ -25,6 +25,8 @@
 #define PGF_COMPOSITE_PARTS 3u
 /* A composite part whose code is 0 (and absent from the map) has no component. */
 #define PGF_COMPONENT_NONE UINT32_MAX
+/* A code no subcharmap range holds. */
+#define PGF_NO_INDEX UINT32_MAX
 #define PGF_FONT_INFO_SIZE 0x108u
 #define PGF_CHAR_INFO_SIZE 0x3cu
 #define PGF_GLYPH_IMAGE_SIZE 0x18u
@@ -54,6 +56,10 @@ struct PGF {
        ranges index the character map (PGF_SPEC.md 3.2); 0 ranges means a direct map. */
     size_t subcharmap_offset;
     uint32_t subcharmap_count;
+    /* Each code's character-map index under those ranges, or PGF_NO_INDEX, for codes 0 up
+       to subcharmap_codes; built once by pgf_index_subcharmap. */
+    uint32_t *subcharmap_index;
+    uint32_t subcharmap_codes;
     size_t char_map_offset;
     size_t char_pointer_offset;
     size_t glyph_data_offset;
@@ -166,28 +172,70 @@ static int pgf_add_section(size_t *cursor, uint64_t length, size_t total_size,
     return 1;
 }
 
+#ifdef PGF_COUNT_RANGE_STEPS
+unsigned long long pgf_range_steps;
+#define PGF_RANGE_STEP() ((void)pgf_range_steps++)
+#else
+#define PGF_RANGE_STEP() ((void)0)
+#endif
+
+/* Walks the revision-3 subcharmap ranges once, in file order, so the first range that holds
+   a code decides its index (PGF_SPEC.md 3.2) and a lookup reads one table entry instead of
+   walking up to 65,535 ranges for every glyph (#3417). The walk stops once the ranges laid
+   end to end reach the character map's count, because every later index is one
+   pgf_map_entry refuses; the table therefore spans fewer than 2 x 65,536 codes. Returns 0
+   only when the host cannot allocate the table. */
+static int pgf_index_subcharmap(PGF *p) {
+    uint64_t base = 0u;
+    uint32_t walked;
+    uint32_t codes = 0u;
+    uint32_t i;
+    uint32_t *index;
+
+    for (walked = 0u; walked < p->subcharmap_count && base < p->char_map_count; ++walked) {
+        const uint8_t *range = p->image + p->subcharmap_offset + (size_t)walked * 4u;
+        uint32_t length = pgf_u16(range + 2u);
+        uint32_t end = (uint32_t)pgf_u16(range) + length;
+        PGF_RANGE_STEP();
+        if (end > codes) codes = end;
+        base += length;
+    }
+    if (codes == 0u) return 1;
+    index = (uint32_t *)malloc((size_t)codes * sizeof(*index));
+    if (!index) return 0;
+    for (i = 0u; i < codes; ++i) index[i] = PGF_NO_INDEX;
+    base = 0u;
+    for (i = 0u; i < walked; ++i) {
+        const uint8_t *range = p->image + p->subcharmap_offset + (size_t)i * 4u;
+        uint32_t start = pgf_u16(range);
+        uint32_t length = pgf_u16(range + 2u);
+        uint32_t offset;
+        PGF_RANGE_STEP();
+        for (offset = 0u; offset < length; ++offset) {
+            if (index[start + offset] == PGF_NO_INDEX) index[start + offset] = (uint32_t)(base + offset);
+        }
+        base += length;
+    }
+    p->subcharmap_index = index;
+    p->subcharmap_codes = codes;
+    return 1;
+}
+
 /* The character-map index of a code: code - firstGlyph for a direct map, or, when the
    revision-3 subcharmap ranges are present, the code's position in those ranges laid end
-   to end in file order (a code in no range has no index). PGF_SPEC.md 3.2. */
+   to end in file order (a code in no range has no index). PGF_SPEC.md 3.2. With ranges, a
+   code whose index would lie past the map reads as absent, which pgf_map_entry refuses
+   either way. */
 static int pgf_map_index(const PGF *p, uint32_t char_code, uint64_t *index) {
-    uint64_t base = 0u;
-    uint32_t i;
     if (p->subcharmap_count == 0u) {
         if (char_code < p->first_glyph) return 0;
         *index = (uint64_t)char_code - p->first_glyph;
         return 1;
     }
-    for (i = 0; i < p->subcharmap_count; ++i) {
-        const uint8_t *range = p->image + p->subcharmap_offset + (size_t)i * 4u;
-        uint32_t start = pgf_u16(range);
-        uint32_t length = pgf_u16(range + 2u);
-        if (char_code >= start && char_code - start < length) {
-            *index = base + (char_code - start);
-            return 1;
-        }
-        base += length;
-    }
-    return 0;
+    PGF_RANGE_STEP();
+    if (char_code >= p->subcharmap_codes || p->subcharmap_index[char_code] == PGF_NO_INDEX) return 0;
+    *index = p->subcharmap_index[char_code];
+    return 1;
 }
 
 static int pgf_map_entry(const PGF *p, uint32_t char_code, uint32_t *glyph_id) {
@@ -565,11 +613,14 @@ static int pgf_parse_directory(PGF *p, PgfRefusal *refusal) {
 
 /* Every rule the reader applies to an image, in order: the directory, then each glyph
  * record with its shadow and composite references. Open and validation both run this, so
- * a validator verdict is the reader's verdict. */
+ * a validator verdict is the reader's verdict. A failure with *refusal left at
+ * PGF_REFUSE_NONE means the host could not allocate the subcharmap index. The caller frees
+ * p->subcharmap_index either way. */
 static int pgf_check_image(PGF *p, PgfRefusal *refusal) {
     uint32_t i;
     *refusal = PGF_REFUSE_NONE;
     if (!pgf_parse_directory(p, refusal)) return 0;
+    if (!pgf_index_subcharmap(p)) return 0;
     for (i = 0; i < p->glyph_count; ++i) {
         PgfGlyph glyph;
         if (!pgf_checked_glyph(p, i, &glyph, 1)) {
@@ -607,6 +658,7 @@ static PGF *pgf_open_owned(uint8_t *image, size_t size, const uint8_t *name,
     return p;
 
 fail:
+    free(p->subcharmap_index);
     free(p->image);
     free(p);
     return NULL;
@@ -765,6 +817,7 @@ PGF *pgf_open_memory(const void *data, size_t size) {
 
 void pgf_close(PGF *p) {
     if (!p) return;
+    free(p->subcharmap_index);
     free(p->image);
     free(p);
 }
@@ -849,6 +902,7 @@ int pgf_validate_memory(const void *data, size_t size, PgfVerdict *verdict) {
     probe.image = (uint8_t *)bytes;
     probe.size = size;
     if (!pgf_check_image(&probe, &refusal)) {
+        free(probe.subcharmap_index);
         verdict->refusal = refusal;
         return 0;
     }
@@ -864,6 +918,7 @@ int pgf_validate_memory(const void *data, size_t size, PgfVerdict *verdict) {
     verdict->has_latin = pgf_probe_latin(&probe) ? 1u : 0u;
     verdict->has_kana = pgf_probe_kana(&probe) ? 1u : 0u;
     verdict->has_hangul = pgf_probe_hangul(&probe) ? 1u : 0u;
+    free(probe.subcharmap_index);
     return 1;
 }
 

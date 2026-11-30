@@ -224,8 +224,8 @@ target_include_directories(test_pgf_public PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/rt
 )
 # This target compiles src/rt/pgf_public.c itself instead of linking nakagawa_core, so it
-# carries the public-safe define directly.
-target_compile_definitions(test_pgf_public PRIVATE SR_PUBLIC_SAFE)
+# carries the public-safe define directly, and the range-step counter one of its cells reads.
+target_compile_definitions(test_pgf_public PRIVATE SR_PUBLIC_SAFE PGF_COUNT_RANGE_STEPS)
 add_test(NAME pgf_public_test COMMAND test_pgf_public)
 
 add_executable(test_disc_expand
