@@ -2392,7 +2392,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(short.returncode, 8,
                          short_output[-4000:])
         self.assertIn("HEADLESS_ACCEPTANCE status=FAIL", short_output)
-        self.assertIn("reason=checkpoint_not_reached", short_output)
+        self.assertRegex(
+            short_output,
+            r"(?m)^\[PLAYER\] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
+            rf"child_exit=-?\d+ requested_presented_frames={FRAMES + 1}\r?$",
+        )
         self.assertNotIn("HEADLESS_ACCEPTANCE status=PASS", short_output)
         self.assertEqual(tracked_status(), before)
 
