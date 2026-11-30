@@ -538,6 +538,8 @@ class TestProjectFontAssetCopy(unittest.TestCase):
             staged_libgcc = build / "libgcc_s_seh-1.dll"
             staged_libgcc.write_bytes(libgcc.read_bytes())
             os.utime(staged_libgcc, (1_000_000_000, 1_000_000_000))
+            # A hidden staged DLL is compared like any other.
+            subprocess.run(["attrib", "+h", str(staged_libgcc)], check=True)
             utility = root / "powershell-7" / "Modules" / "Microsoft.PowerShell.Utility"
             utility.mkdir(parents=True)
             (utility / "Microsoft.PowerShell.Utility.psd1").write_text(

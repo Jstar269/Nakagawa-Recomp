@@ -68,11 +68,12 @@ function Find-ToolchainFile {
 }
 
 # The SHA-256 of a file's bytes. Get-FileHash is not used: in Windows PowerShell 5.1 it is a script
-# function of the Microsoft.PowerShell.Utility module, and 5.1 cannot load that module when the build
-# was started from PowerShell 7, whose PSModulePath lists its own copy of the module first (#3409).
+# function of the Microsoft.PowerShell.Utility module, and when the build was started from PowerShell 7,
+# whose PSModulePath lists its own copy of the module first, 5.1 loads that copy, which defines no
+# script function (#3409). -Force finds a hidden file, as Get-FileHash did.
 function Get-FileSha256 {
     param([string]$LiteralPath)
-    $stream = [System.IO.File]::OpenRead((Get-Item -LiteralPath $LiteralPath).FullName)
+    $stream = [System.IO.File]::OpenRead((Get-Item -LiteralPath $LiteralPath -Force).FullName)
     try {
         $sha256 = [System.Security.Cryptography.SHA256]::Create()
         try {
