@@ -200,6 +200,7 @@ The **Where** column of each table names the places a code can appear:
 | `PACKAGE_INVALID_PLAN` | route | The build plan is invalid. |
 | `PACKAGE_INVALID_TARGET` | route | The package target is not one the build supports (the host or an Android ABI). |
 | `PACKAGE_LICENSE_RECORD_MISSING` | route | A bundled component has no licence record. |
+| `PACKAGE_LICENSE_RECORD_MISMATCH` | route | A copied DLL is not the file its package record describes, so its package version cannot be stated. |
 | `PACKAGE_LICENSE_TEXT_MISSING` | route | A bundled component's licence text is missing. |
 | `PACKAGE_OUTPUT_CONFLICT` | route | The output folder holds files from a different build. |
 | `PACKAGE_OUTPUT_NOT_DEDICATED` | route | The output folder is the repository, its `build/` folder, or a folder that contains the repository. |

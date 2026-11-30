@@ -803,6 +803,12 @@
         "route"
       ]
     },
+    "PACKAGE_LICENSE_RECORD_MISMATCH": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_LICENSE_TEXT_MISSING": {
       "stage": "package",
       "in": [
