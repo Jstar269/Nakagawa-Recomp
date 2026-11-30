@@ -3098,6 +3098,15 @@ class TestSanitizedBringup(unittest.TestCase):
         status, report = self._run_case(case_name="clean-end-plain",
                                         launch_output=self._CLEAN_END_FRAMES)
         self.assertEqual((status, report["failure_class"]), (0, "NONE"))
+        # A run its budget ended was still live: it passes as before.
+        status, report = self._run_case(
+            case_name="clean-end-budget",
+            launch_output=(self._CLEAN_END_FRAMES
+                           + "GUEST_THREADS_ENDED: every guest thread has ended; nothing is left to run\n"
+                           + "BOOT_EVENT phase=exit_at_vblank vblanks=600 (SR_EXIT_AT_VBLANK=600)\n"),
+        )
+        self.assertEqual((status, report["failure_class"], report["exit_classification"]),
+                         (0, "NONE", "RUN_BUDGET_ENDED"))
         # Before the display was set up, the earlier boundary keeps its name.
         status, report = self._run_case(
             case_name="clean-end-before-display",

@@ -6509,8 +6509,9 @@ def _bringup_launch(st):
                         else:
                             # A clean exit after frames is named by how it ended, when the
                             # runtime said (#3382): the game asked to exit, or the scheduler
-                            # found every thread ended or asleep. Otherwise the launch passes.
-                            failure = {
+                            # found every thread ended or asleep. Otherwise the launch passes,
+                            # as a run its budget ended does.
+                            failure = None if budget_ended else {
                                 "exit": "GUEST_EXIT_REQUESTED",
                                 "ended": "GUEST_THREADS_ENDED",
                                 "asleep": "GUEST_THREADS_ASLEEP",
