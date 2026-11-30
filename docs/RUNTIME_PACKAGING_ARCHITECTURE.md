@@ -868,6 +868,14 @@ SemVer. The file name and `id` are names, not versions.
 Logs, the update download (kept only when its SHA-256 matches) and the
 content-addressed package cache (section 6) hold no state a user could lose.
 
+**Save states are not a stable format.** A save state, and the `CpuState` ABI it holds, is
+bound to the exact build that wrote it: `nkstate` stamps `SR_CPUSTATE_ABI_VERSION`
+(`src/rt/recomp.h:48`) and refuses a state from another build by name, as `abi-version` or
+`executable-identity`, before any loader runs (`src/rt/nkstate.h:63-77`, `:239-241`), because a
+resume frame names a generated body and a point inside it. Save states are not in the v0.1.0
+player, and this policy promises nothing about their layout or about a state surviving a
+rebuild.
+
 `tests/fixtures/user_data/` holds each of these files as an earlier player's own writer
 wrote it, and `tests/native/test_player_state.c`,
 `tests/native/test_input_profile.c` and `tools/test_nk_core.py` load, migrate and
