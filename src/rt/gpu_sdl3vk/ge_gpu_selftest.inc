@@ -7295,6 +7295,29 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
+    /* An antialiased line (line_forced) stays on ge.c, textured or not, in either mode; clear mode
+     * and the bit off keep the GPU's own verdict. */
+    struct { const char *what; int aa, tex, clear, persp; int want; } aal[] = {
+        {"antialiased line, untextured", 1, 0, 0, 0, GEGPU_FALLBACK_LINE},
+        {"antialiased line, nearest texture", 1, 1, 0, 0, GEGPU_FALLBACK_LINE},
+        {"antialiased line, transform mode", 1, 1, 0, 1, GEGPU_FALLBACK_LINE},
+        {"antialiased line in clear mode", 1, 0, 1, 0, -1},
+        {"line with antialiasing off, nearest texture", 0, 1, 0, 0, -1},
+    };
+    s_ge->tex_filter = 0u; s_ge->tex_func = 3u; s_ge->tex_max_level = 0u; s_ge->color_test_enable = 0;
+    s_ge->tex_addr = 0x04180000u; s_ge->tex_bufw = 16u;
+    for (unsigned i = 0; i < sizeof(aal) / sizeof(aal[0]); i++) {
+        s_ge->line_aa = aal[i].aa; s_ge->tex_enable = aal[i].tex; s_ge->clear = aal[i].clear;
+        GeVtx a = { 10.0f, 10.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 200, 100, 50, 255 }, e = a;
+        e.x = 18.0f; e.u = 4.0f;
+        const int got = line_forced(&a, &e, aal[i].persp);
+        if (got != aal[i].want) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
+                    aal[i].what, got, aal[i].want);
+            ok = 0;
+        }
+    }
+    s_ge->line_aa = 0; s_ge->tex_enable = 1; s_ge->clear = 0;
     /* The own-framebuffer rule (line_tex_reads_own_fb) compares byte spans, half-open on both
      * sides: the framebuffer's fbw * FB_H pixels at its format's size, and the texture's
      * tex_span_size (a 16x16 5650 texture with a 16-texel stride: 512 bytes). Each cell is a nearest
@@ -7335,9 +7358,10 @@ static int coherence_run_fallback_reasons(void) {
     }
     *s_ge = saved;
     if (ok) printf("gpu coherence selftest: PASS %-22s 16 cells, %u logic-op cells, %u write-mask cells, "
-                   "%u textured-line cells, %u own-framebuffer cells\n", "fallback-reasons",
+                   "%u textured-line cells, %u antialiased-line cells, %u own-framebuffer cells\n", "fallback-reasons",
                    (unsigned)(sizeof(lo) / sizeof(lo[0])), (unsigned)(sizeof(wm) / sizeof(wm[0])),
-                   (unsigned)(sizeof(lt) / sizeof(lt[0])), (unsigned)(sizeof(ov) / sizeof(ov[0])));
+                   (unsigned)(sizeof(lt) / sizeof(lt[0])), (unsigned)(sizeof(aal) / sizeof(aal[0])),
+                   (unsigned)(sizeof(ov) / sizeof(ov[0])));
     return ok;
 }
 

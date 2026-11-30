@@ -577,6 +577,17 @@ word checked, 4: no check, 5: no window, the old per-word load, 6 to 9: window k
 VAP, a patch, BOUNDINGBOX, or TRANSFERSTART and LOADCLUT, 10: the word past the window served,
 11: one word less checked than served) and requires each to fail with its own message.
 
+The same selftest draws antialiased lines (ANTIALIASENABLE, #3325) in through and transform mode
+and requires the values the PSP measurement of PSP-GE-AALINE-001 published (PSP-3000, system
+software 6.61): each pixel's coverage alpha, the texel a nearest and a bilinear texture give at the
+pixel's coordinate moved one pixel across the line (on both sides of it and on it), the texture
+function applied after the coverage, and the game's state on a target textured from itself.
+`ge-aa-line-mutants` compiles `src/rt/ge.c` nine more times with `SR_GE_AA_LINE_MUTANT` (1: the
+enable ignored, 2: the vertex alpha kept, 3: the texel moved the other way, 4: a centre on the line
+moved +1, 5: bilinear forced, 6: the pixel's centre sampled, 7: no size / 512 scale, 8: the texel
+moved along the line, 9: the coverage applied after the texture function) and requires each to fail
+with its own message.
+
 ### Ubuntu packages and mirror outages
 
 Every step that installs Ubuntu packages (the native parts' dependencies, and

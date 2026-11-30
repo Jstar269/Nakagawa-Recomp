@@ -9577,7 +9577,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
  * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
- * exactly (color_test_colour_inexact).
+ * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too
+ * (line_forced).
  *
  * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
@@ -9721,13 +9722,24 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
     return color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
 }
 
+/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. An antialiased line
+ * (ANTIALIASENABLE outside clear mode, ge.c line_aa_on) replaces its alpha with its coverage and
+ * samples a texel point of its own (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
+static int line_forced(const GeVtx *A, const GeVtx *B, int persp) {
+#if SR_GPU_LINE_MUTANT != 13
+    if (s_ge->line_aa && !s_ge->clear) return GEGPU_FALLBACK_LINE;
+#endif
+    const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+    return textured ? line_tex_forced(A, B, persp) : -1;
+}
+
 static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int fb = fallback_hook_result(software_fallback_begin(textured ? line_tex_forced(A, B, persp) : -1));
+    const int fb = fallback_hook_result(software_fallback_begin(line_forced(A, B, persp)));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
