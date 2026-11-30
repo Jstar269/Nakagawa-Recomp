@@ -15483,9 +15483,9 @@ class GeAaLineProbeTests(unittest.TestCase):
         self.assertEqual(sum(1 << k for k in index.values()) & ~int(defined["GAL_G_LINES"], 16)
                          & ~int(defined["GAL_G_STRIP"], 16) & ~int(defined["GAL_G_RULE"], 16)
                          & ~int(defined["GAL_G_SHORT"], 16), 0)
-        for mask, names in bits.items():
+        for mask, mask_geoms in bits.items():
             with self.subTest(mask=mask):
-                self.assertEqual(int(defined[mask], 16), sum(1 << index[name] for name in names))
+                self.assertEqual(int(defined[mask], 16), sum(1 << index[name] for name in mask_geoms))
         rows = []
         for body in re.findall(r'\{("[\w-]+",[^{}]*)\}', " ".join(families.group(1).split())):
             fields = [field.strip() for field in body.split(",")]
