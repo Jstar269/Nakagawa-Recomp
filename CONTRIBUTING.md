@@ -16,11 +16,9 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    and linked pull requests for a claim on the task you want. If it is free, comment with the task name to take it.
    Issues labelled `needs-psp-hardware` need a physical PSP run, and `needs-owner-decision` waits on a
    maintainer. Search existing issues before you open a new one. Title an issue `Area: summary`, for example
-   `VFPU: expand verified semantic coverage for second-title instruction forms`. Every issue carries at least one label and a
-   milestone: `v0.1.0`, the release in development (a second title, the flight recorder, the hardware
-   oracle), `v0.2.0` (product and distribution) or `v0.3.0` (enhancements, diagnostic views, performance, new
-   platforms). The `v0.0.1`, `v0.0.2` and `v0.0.3` milestones are closed. If GitHub won't let you set them, say in the
-   issue which fit and a maintainer sets them.
+   `VFPU: expand verified semantic coverage for second-title instruction forms`. Every issue carries at least one
+   label and a milestone: pick the open milestone that fits; each milestone's description says what it holds. If
+   GitHub won't let you set them, say in the issue which fit and a maintainer sets them.
 3. **Agree the approach.** For anything bigger than a small fix, comment on the issue first.
 4. **Make your change.** Fork the repository to your personal account and create a branch. One pull request
    may group related changes, for example several fixes in the same area or a feature with its tests and docs.
@@ -34,19 +32,16 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    and paste the exact commands and results into the pull request.
 6. **Refresh provenance controls.** If you changed files that already have public entries, run
    `python tools/contrib_refresh.py` (or `make contrib-refresh`) and commit what it stages; usually it
-   stages nothing, because an edit changes no claim. Never hand-edit `PUBLIC_EXPORT.json` or
-   `assets/public_provenance_ledger.json`. A new test file the [test-file class rule](#new-test-files) covers,
+   stages nothing, because an edit changes no claim. Never hand-edit the three provenance controls:
+   `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` and `assets/public_source_profile.json`. A new test file the [test-file class rule](#new-test-files) covers,
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
-7. **Disclose AI help.** If an AI tool helped, follow [docs/AI_USAGE.md](docs/AI_USAGE.md). Add one
-   `Assisted-by: <tool> (<model>)` trailer per tool to each commit it helped produce (not `Co-Authored-By:`),
-   and say so in the pull request. If you work with an AI agent, point it at [AGENTS.md](AGENTS.md): its
-   "Where to start" section is written for your agent and covers the same steps as this list.
-8. **Confirm your right to submit.** Tick the box in the pull request template: you wrote the change, or
-   have the right to submit it, under GPL-3.0-or-later. A DCO sign-off (`git commit -s`, which adds
-   `Signed-off-by: Your Name <you@example.com>`) is welcome but optional, and only the person who wrote the
-   change may add it. See [docs/DCO_POLICY.md](docs/DCO_POLICY.md).
+7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by: <tool> (<model>)` line
+   per tool ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
+   with an AI agent, point it at [AGENTS.md](AGENTS.md): its "Where to start" section is written for your agent.
+8. **Confirm your right to submit** by ticking the box in the pull request template
+   ([Contribution rights](#contribution-rights)).
 9. **Open the pull request.** Fill in the template. Use a draft only while the change is unfinished, and say what is
    left; mark it **Ready for review** as soon as it is finished, with its tests and checks run.
    A pull request from a fork runs the full checks on every push.
@@ -65,22 +60,23 @@ For questions that are not about code, [SUPPORT.md](.github/SUPPORT.md) says whe
 The project as a whole is licensed GPL-3.0-or-later, and new files you write yourself use
 `SPDX-License-Identifier: GPL-3.0-or-later`. Files that came from somewhere else keep the exact SPDX
 identifier and notices recorded for where they came from: don't relabel upstream-derived code as
-project-authored, and don't replace its licence identifier. Some questions about inherited licensing and
-provenance are still under qualified review, so don't bring in code derived from a third party until you
-know exactly where it came from and under which licence.
+project-authored, and don't replace its licence identifier. Don't bring in code derived from a third party unless
+you know exactly where it came from and under which licence ([Importing compatible source](#importing-compatible-source)).
 
 ### Importing compatible source
 
 Read this before vendoring or adapting upstream source ([AGENTS.md section 4](AGENTS.md#4-provenance-and-publication)).
-Source under a GPL-3.0-or-later compatible licence may be vendored or adapted without a per-import decision only
-when it is: pinned to an exact upstream revision, listed in a `PROVENANCE.md` manifest as byte-identical or LOCAL
-DELTA, notices kept (adapted files add a modification note), credited in `CREDITS.md`, and admitted.
+Source under a GPL-3.0-or-later compatible licence (such as FFmpeg, uofw, PPSSPP, JPCSP, MIT, BSD, Apache-2.0, zlib or
+CC0) may be vendored or adapted without a per-import decision only when it is: pinned to an exact upstream revision,
+listed in a `PROVENANCE.md` manifest as byte-identical or LOCAL DELTA, notices kept (adapted files add a modification
+note), credited in `CREDITS.md`, and admitted.
 
 ## Provenance controls
 
-Run `make contrib-refresh`, or leave this to a maintainer. Two files,
-`PUBLIC_EXPORT.json` and `assets/public_provenance_ledger.json`, are generated from a private
-trusted ledger that contributors don't have, so never edit them by hand. For each published file, the
+Run `make contrib-refresh`, or leave this to a maintainer. Never edit the three provenance controls by hand. Two of
+them, `PUBLIC_EXPORT.json` and `assets/public_provenance_ledger.json`, are generated from a private trusted ledger
+that contributors don't have; the third, `assets/public_source_profile.json`, changes only through an admission or the
+[test-file class rule](#new-test-files). For each published file, the
 ledger records where it came from and the evidence for that (its classification and evidence). It
 carries no content hash: the maintainer's **Trusted provenance attestation** regenerates every file's
 SHA-256 from the private authority at landing and compares the committed claims with it, so editing an
@@ -101,13 +97,6 @@ mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 prints `claim kept <path>` for each, writes both files and stages them; for an ordinary change neither
 file's bytes change. Add `CONTRIB_REFRESH_CHECK=--check` to see what would change without writing
 anything.
-
-**After the ledger lost its hashes (#1673).** A branch made before that change may still carry the
-older ledger with a `sha256` per entry. A conflict confined to that file is not a reason to merge
-`main`: the integrator resolves it at landing ([AGENTS.md section 10](AGENTS.md#10-pr-and-integration-authorization)).
-If you merge `main` for another reason and Git reports a conflict in
-`assets/public_provenance_ledger.json`, take `main`'s copy (`git checkout --theirs -- <path>` during a
-merge), stage it, finish the merge, then run `make contrib-refresh` and commit what it stages.
 
 This is a convenience, not an authority. It cannot see the private trusted ledger, so it cannot see
 historical frozen debt or a changed executable path with no public entry, and it never invents a
@@ -184,13 +173,9 @@ validator, which is a bug in the tool rather than in your change, so report it. 
 refreshed (or `--check` reported), 1 refused, 2 the verifier rejected an input, 3 the refreshed
 files could not be staged.
 
-**Expect Trusted provenance attestation to go red on a pull request that adds a file** other than a test the
-[test-file class rule](#new-test-files) covers. That is normal, not something you broke: it stays red until a
-maintainer admits the new path.
-
 **What a provenance failure means for you.** When the only findings are
 `TRUSTED_PATH_MISSING`, `TRUSTED_PATH_UNQUALIFIED`, or a new path the publication scope has not
-admitted yet, the job summary now says so in one line: *a maintainer will admit these N new files;
+admitted yet, the job summary says so in one line: *a maintainer will admit these N new files;
 nothing for you to do*. That is the gate's real answer, not a reprieve — the check still fails
 closed until the admission lands. Any other finding (`CONTENT_MISMATCH`, `CLAIM_UNBACKED`,
 `EXPORT_FIELD_MISMATCH`, a policy or CI finding) is about your change and is yours to fix. The
@@ -207,15 +192,10 @@ approves the new bytes, or re-admits a file that has not landed yet.
 
 ### What the pull-request checks mean
 
-A pull request from a fork runs every check below on each push. A Draft runs only the quick checks (the
-first two rows, the public export audit, `Generated files and repository lints` and `CI quick checks`);
-the Python, native, Windows and Android jobs and `CI required` then show as skipped. A Ready pull request
-from a branch of this repository runs every check below on each push, unless the repository variable
-`NK_CI_TIERS` is `on`. While it is, that pull request runs the quick checks too, and `Trusted CI verdict`
-stays pending with `LIGHT_CI_GREEN` once they pass. That is the normal state of a healthy pull request,
-not a failure. The full checks then run when a maintainer batches it for landing, or earlier when a
-maintainer adds the `ci-full-matrix` label
-([Quick and full checks](docs/CI.md#quick-and-full-checks)).
+A pull request from a fork runs every check below on each push; a Draft runs only the quick checks (the first two
+rows, the public export audit, `Generated files and repository lints` and `CI quick checks`), and the Python,
+native, Windows and Android jobs and `CI required` then show as skipped. The maintainer's own branches follow the
+tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
@@ -235,17 +215,8 @@ maintainer adds the `ci-full-matrix` label
 | CI quick checks | The aggregate of the quick checks | Fix the failing job it names |
 | CI required | The aggregate of the full checks; skipped on a quick run | Fix the failing job it names |
 
-Kilo Code Review is an advisory AI review and never blocks a merge.
-
-## Before changing code
-
-1. Read [AGENTS.md](AGENTS.md) and the maintained documentation relevant to your subsystem.
-2. Search **GitHub Issues**, which are the canonical source of truth for actionable work and acceptance criteria, before opening a duplicate.
-3. Use [docs/STATUS.md](docs/STATUS.md) as the concise project status summary, not as a competing detailed issue tracker.
-4. Never submit game binaries/assets, decrypted PRXs, private oracle traces, generated asset hashes, local databases, logs containing private paths, or files under the private-input directories documented by the project.
-5. Do not edit generated `build/<game>/<game>_recomp_*.c`; change the generator/runtime and rebuild.
-6. Follow [docs/AI_USAGE.md](docs/AI_USAGE.md) when using AI-assisted development tools.
-7. Confirm in the pull request template that you wrote the change or have the right to submit it under GPL-3.0-or-later. A **Developer Certificate of Origin (DCO 1.1)** sign-off (`git commit -s`) is optional. See [docs/DCO_POLICY.md](docs/DCO_POLICY.md) for complete details.
+Automated reviewers' comments are advisory, but every review thread must be resolved before a merge (the branch
+ruleset requires it).
 
 ## Contribution rights
 
@@ -258,33 +229,32 @@ Signed-off-by: Real Name <email@example.com>
 ```
 
 - Use `git commit -s` to automatically append this line. Only the person who wrote a commit may sign it off, and no tool or agent adds one for anyone.
-- A pull request without sign-offs is not blocked for that reason; the maintainer may merge it. The same goes for a box you forgot to tick or a disclosure you left out: the maintainer asks in review instead of closing the pull request. Only code from another project has a firm rule, because the license requires it: name where it came from, and it must be under a GPL-compatible license.
+- A pull request without sign-offs is not blocked for that reason; the maintainer may merge it. The same goes for a box you forgot to tick or a disclosure you left out: the maintainer asks in review instead of closing the pull request. Of these paperwork items, only borrowed code has a firm rule, because the license requires it: name where it came from, and it must be under a GPL-compatible license.
 - Neither the confirmation nor a sign-off is a copyright assignment—you retain ownership of your original contributions.
 - Disclose third-party source origins and AI-assisted generation separately in pull request descriptions. Commits that an AI tool helped produce end with one `Assisted-by: <tool> (<model>)` line per tool; see [docs/AI_USAGE.md](docs/AI_USAGE.md#disclosing-ai-help-in-commits).
-- For complete policy details, bot exceptions, and how to add sign-offs to your own open pull request, see [docs/DCO_POLICY.md](docs/DCO_POLICY.md).
+- For complete policy details and how to add sign-offs to your own open pull request, see [docs/DCO_POLICY.md](docs/DCO_POLICY.md).
 
 ## Development setup
 
-Follow the [authoritative development baseline in docs/SETUP.md](docs/SETUP.md). The core toolchain
-is Windows 11 x64, PowerShell 7.6+ (`pwsh`), CPython 3.15.x (3.14.x is also accepted), current MSYS2 UCRT64, and a current
-auto-detected Vulkan SDK/loader. The native player is the repository's only user interface.
+Follow the [authoritative development baseline in docs/SETUP.md](docs/SETUP.md), which lists the toolchain. The
+native player is the repository's only user interface.
 
 ## Contributing without a game disc
 
 Most work needs no game, no disc and no PSP. The repository builds and tests with synthetic fixtures that it
 generates itself, so you can set up, change code and prove the change without anyone's retail data. The
 make targets below are the real ones; run them from the repository root with MSYS2 UCRT64's `bin` folder on
-`PATH` (Windows) or with `make CC=gcc` (Linux). Times are wall-clock on the maintainer's Windows 11 machine
-(24 threads) on the first, cold build of a fresh worktree; later runs reuse built objects and are faster.
+`PATH` (Windows) or with `make CC=gcc` (Linux). Times are rough, for the first, cold build of a fresh worktree;
+later runs reuse built objects and are faster.
 
 | Command | What it proves | Time |
 | --- | --- | --- |
-| `python tools/nk_doctor.py --scope build` | Your toolchain is complete. | about 2 seconds |
-| `mingw32-make --no-print-directory display-smoke` | Builds the whole pipeline (generator, compiler, runtime) on a synthetic fixture and checks the presented frame. | about 3.5 minutes |
-| `mingw32-make --no-print-directory native-core-tests` | The native runtime self-tests (scheduler, memory, GE, UI core). | about 6 minutes |
+| `python tools/nk_doctor.py --scope build` | Your toolchain is complete. | seconds |
+| `mingw32-make --no-print-directory display-smoke` | Builds the whole pipeline (generator, compiler, runtime) on a synthetic fixture and checks the presented frame. | a few minutes |
+| `mingw32-make --no-print-directory native-core-tests` | The native runtime self-tests (scheduler, memory, GE, UI core). | a few minutes |
 | `python -m unittest tools.test_<name>` | One Python tooling module. Pick the module that matches the file you changed. | seconds to a minute |
-| `python -m unittest tools.test_lint_docs tools.test_dco_policy` | The documentation and DCO policy gates, for a docs change. | about 15 seconds |
-| `mingw32-make contrib-check` | The gates that apply to the files you changed (see below). | about 1 minute for a docs change |
+| `python -m unittest tools.test_lint_docs tools.test_dco_policy` | The documentation and DCO policy gates, for a docs change. | seconds |
+| `mingw32-make contrib-check` | The gates that apply to the files you changed (see below). | about a minute for a docs change |
 
 Two more routes also need no game:
 
@@ -295,8 +265,8 @@ Two more routes also need no game:
   which on Windows runs inside WSL 2 (`mingw32-make showcase showcase-smoke`; setup in
   [docs/SETUP.md](docs/SETUP.md#showcase-demos-on-windows-wsl-2-and-pspdev)). They need no disc either.
 
-The full Python suite (`python -m unittest discover -s tools -p "test_*.py"`) takes about 77 minutes on this
-machine because it also runs heavy native fixtures. Hosted CI runs it in shards before a change lands: on the
+The full Python suite (`python -m unittest discover -s tools -p "test_*.py"`) takes over an hour, because it
+also runs heavy native fixtures. Hosted CI runs it in shards before a change lands: on the
 landing batch, and on a pull request that runs the full checks. So run only the modules for the files you
 changed.
 
@@ -307,7 +277,7 @@ labelled [`no-disc-needed`](https://github.com/Jstar269/nakagawa-recomp/labels/n
 
 ## Make a focused change
 
-- Runtime C: follow `.clang-format`, use `sr_` for public symbols and `s_` for file-static state, and preserve the `CpuState` ABI.
+- Runtime C: follow `.clang-format`, use the prefix of the directory you work in for public symbols (`sr_` in `src/rt`, `nk_` in `src/core` and `src/ui`) and `s_` for file-static state, and preserve the `CpuState` ABI.
 - Python: follow `pyproject.toml`; update or add a focused test when changing codegen/tooling behavior.
 - Documentation: update the maintained document, not an archived investigation. Keep `docs/STATUS.md`
   concise and link the canonical GitHub issue. When adding a confirmed defect or known limitation,
@@ -391,7 +361,7 @@ template points contributors at it instead). The evidence a pull request needs i
 set on its exact head commit — see [docs/CI.md](docs/CI.md) for which jobs run for which changed
 paths and what each one means.
 
-Every gate reports one of these outcomes, and they are not interchangeable:
+In `contrib-check`'s output, every gate reports one of these outcomes, and they are not interchangeable:
 
 | Outcome | Meaning |
 | --- | --- |
@@ -464,7 +434,8 @@ python -m pre_commit install
 python -m pre_commit run --all-files
 ```
 
-What the hooks check. Both stages run `ruff-check`, the generic hygiene hooks (trailing whitespace,
+What the hooks check. Both stages run `ruff-check`, `mypy-tools` (the tools type-check baseline), the generic
+hygiene hooks (trailing whitespace,
 end of file, YAML, JSON and TOML syntax, merge-conflict markers, private-key detection, files over 25 MB),
 `documentation-freshness` (`tools/lint_docs.py`), `publication-policy-sync` (`tools/policy_sync.py`),
 the publication audit (`tools/publish_audit.py`), the modified-file notice audit and the provenance-record gap
@@ -497,10 +468,6 @@ maintainer then runs or asks you to run `make contrib-refresh` and commit what i
 attestation** check stays red until the admission, which is expected: a pull request that is otherwise green with
 only this check red is ready for review. Edits to existing files need no admission.
 
-## Developer Certificate of Origin (DCO 1.1)
-
-Contributors confirm their right to submit in the pull request template; a **Developer Certificate of Origin (DCO 1.1)** sign-off via a `Signed-off-by:` line (`git commit -s`) is optional. The complete text of DCO 1.1, the maintainer standing waiver, bot submission rules, and how to add sign-offs are maintained in [`docs/DCO_POLICY.md`](docs/DCO_POLICY.md).
-
 ## Governance and roles
 
 Nakagawa Recomp is a maintainer-led project.
@@ -513,7 +480,8 @@ Nakagawa Recomp is a maintainer-led project.
 - **AI agents**: used by the maintainer and by contributors as assistants under [`AGENTS.md`](AGENTS.md); their
   commits say so with an `Assisted-by:` trailer. The person who submits a change is accountable for it, and a human
   maintainer for everything merged.
-- **Automated reviewers and CI**: required checks gate every merge, but they advise; they do not decide.
+- **Automated reviewers and CI**: required checks block a merge until they pass; automated reviewers advise. The
+  maintainer decides.
 
 **Access to sensitive resources.** Only the maintainer, [@Jstar269](https://github.com/Jstar269), has admin
 access to this repository: settings, rulesets, Actions secrets, security advisories, releases, and the private
@@ -539,23 +507,27 @@ is no longer used.
 
 ## Pull requests
 
-Use a descriptive branch and commit message (a DCO sign-off with `git commit -s` is optional). The repository PR template prompts for the required
-evidence. In every substantive pull request:
-
-- explain the problem and approach;
-- link the canonical GitHub issue(s) or concrete evidence: `Closes #123` in the body when the pull request finishes
-  the issue, `Tracks #123` only when the issue stays open after the pull request lands, such as
-  an umbrella;
-- list exact tests/routes and results;
-- call out anything blocked or unavailable;
-- keep generated `build/` output and private/proprietary inputs out of Git;
-- update the linked `docs/STATUS.md` status when the current milestone materially changes;
-- confirm your right to submit the change under GPL-3.0-or-later;
-- disclose any new third-party source/data with exact source/revision/license; and
-- disclose material AI-assisted translation/reimplementation so provenance can be reviewed.
+Use a descriptive branch and commit message, and fill in the
+[pull request template](.github/PULL_REQUEST_TEMPLATE.md): it is the checklist. A pull request that finishes its
+issue says `Closes #123` in its body; `Tracks #123` is only for an issue that stays open after it lands, such as an
+umbrella. Update the linked `docs/STATUS.md` status when the current milestone materially changes.
 
 A partial PR does not close an issue merely because CI is green. Record which acceptance criteria
 remain unresolved in the issue/PR discussion.
+
+### Draft, Ready and corrections
+
+[AGENTS.md section 10](AGENTS.md#10-pr-and-integration-authorization) points here; these rules bind every pull request.
+
+- Open a Draft after the first valid commit and mark it Ready once it is finished, with its tests and checks run and
+  its template filled. A finished pull request never stays a Draft, and a Draft is never batched. Hosted CI runs the
+  quick checks on a Draft and the full checks before a head lands
+  ([Quick and full checks](docs/CI.md#quick-and-full-checks)).
+- Ready means finished, not approved. A correction after Ready is pushed to the same pull request, which stays Ready:
+  the new head needs its hosted checks passing again for its tier and, when the correction is substantive (resolving
+  a real conflict in content that is not generated included), a fresh review of that head; a pull request already
+  handed to integration is taken back until then. A clean merge of `main`, or one whose conflicts are only generated
+  content, by the author or the integrator, is not a substantive correction.
 
 ### After your pull request lands
 
@@ -566,6 +538,9 @@ file already matches. Do not open one: it would only repeat what landed.
 
 - A pull request that landed alone shows as **Merged**. One that landed in a batch shows as **Closed**, with a
   comment naming the commit on `main` that carries it.
+- That is why `Closes #123` goes in the pull request's body: GitHub closes the issue when a pull request that lands
+  alone is merged, and the integrator closes it after a batch landing, which leaves the pull request closed rather
+  than merged.
 - To check that your change is in, look for its commit on `main`, whose subject ends with the pull request's
   number: `git fetch origin`, then `git log origin/main --oneline --grep "(#123)"` with your number.
 - Delete the branch, and start your next change from freshly fetched `origin/main`.

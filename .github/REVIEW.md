@@ -28,11 +28,12 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   upstream project is acceptable only under the `AGENTS.md` section 4 import rules (GPL-compatible
   licence, exact revision pinned, `PROVENANCE.md` and `CREDITS.md` entries, notices kept, labelled
   `derived-translated`); reject code that breaks them, including undisclosed copying or
-  line-by-line translation. A PPSSPP/JPCSP-derived interim behavior must meet section 7's source,
-  label, regression and once-per-run logging rules, and never be described as PSP-measured or
-  independent. Unknown NIDs, behavior with no public reference, and unmeasured save-data or flash
-  writes remain fail-closed. Do not present engineering controls as legal conclusions or call code
-  clean-room/independent without a supporting trusted record.
+  line-by-line translation. A PPSSPP/JPCSP-derived interim behavior must meet the second-tier
+  conditions in [the execution contract](../docs/ARCHITECTURE.md#current-execution-contract), and
+  never be described as PSP-measured or independent. Unknown NIDs, behavior with no public
+  reference, and unmeasured save-data or flash writes remain fail-closed. Do not present engineering
+  controls as legal conclusions, and never call project code clean-room or independent: it is
+  project-authored.
 - **Host neutrality:** shared runtime and `*_posix.c` changes must build on Linux as well
   as Windows, and generic PSP semantics must not depend on Windows APIs.
 
@@ -55,22 +56,20 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   (#1673), so a commit that only edits existing files leaves it unchanged. Flag a ledger
   hunk in such a commit, entries for paths the commit does not add, remove or
   reclassify, a refresh commit that changes anything else, or a head whose "Trusted
-  provenance attestation" check failed or did not run (it is currently
-  observation-only, not required).
+  provenance attestation" check failed or did not run (the required Trusted CI verdict
+  judges it).
   Before flagging a ledger entry, attribute the hunk correctly. A unified diff's trailing
   context lines show the *next* entry's `path`, while the changed lines belong to the
   entry above the hunk. Compare that entry's path with the files the commit changes, not
-  the path that follows it. A branch made before #1673 may still show the older ledger
-  with a `sha256` per entry; one conversion to the claims form after merging `main` is
-  expected.
+  the path that follows it.
 - New `assets/public_source_profile.json` entries for files the same PR adds, provided
   the attestation check passed on the head. Otherwise flag them as unauthorized public
   paths.
 - Missing `Signed-off-by:` on any commit. A DCO sign-off is optional for every contributor
   (`docs/DCO_POLICY.md` section 4); an unticked template box is a question for the author, not a finding.
 - Merge commits from `main` into a PR branch; shared branches are not rebased or force-pushed.
-- Fail-closed public stubs such as `iso_unavailable.c` and `pgd_unavailable.c`. Do not infer behavior from a filename: `audio_sdl3.c` (named
-  `audio_unavailable.c` until 2026-11-01) is the active public-safe SDL3 host-audio backend, not a stub.
+- Fail-closed public stubs such as `iso_unavailable.c` and `pgd_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
+  backend, not a stub.
 - Formatting-only differences already enforced by `.clang-format`, Ruff, or markdownlint.
 - Edits to generated `build/<game>/*_recomp_*.c`; those files are never committed. Flag
   a PR only if it actually adds one.
@@ -99,11 +98,9 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   for unproven results; *no title-specific branch* and *title-specific HLE override*. Name exact commands and files
   (`python tools/import_audit_gate.py`, not "the import audit").
 - **Tracking.** Every new claim, roadmap item or milestone links its tracking issue.
-- **Closing keyword.** A pull request that finishes its issue says `Closes #N` in its body; `Tracks #N` leaves the
-  issue open after the pull request lands.
 - **Boundaries.** Widening an allow-list or match pattern adds refused cases that pin its edge.
 - **Indexes.** A new module under `tools/` needs an index entry: a module docstring whose first
-  paragraph says what it does, or a row in `tools/README.md` (#1673; no row is needed when the docstring
+  paragraph says what it does, or a row in `tools/README.md` (no row is needed when the docstring
   exists). Only `python -m unittest tools.test_lint_docs` checks it, not `tools/lint_docs.py` or
   `tools/tree_lint.py`.
 - **Linux native builds.** Native code and selftests build and link on hosted Linux with and without SDL3: no

@@ -13,10 +13,10 @@ campaign's independence claims never cover them, and G14 (PGD/amctrl) stays excl
 kept as the inventory and evidence plan; read its "(a) clean-room rewrite" verdicts as
 "replace only under (1) or (2)".
 
-This is the public-safe engineering plan for reaching the owner goal: a
-definitive PSP static-recompilation platform built from exclusively original
-code wherever possible, with as much low-level emulation (LLE) as makes
-sense. It performs no legal clearance, states no legal conclusion, and changes
+This file is the inventory of upstream-derived production paths and their
+dispositions, which `tools/provenance_record_gap.py` reads, with the evidence
+plan for each group. Inherited code is replaced only under the re-scope above;
+the aim is as much low-level emulation (LLE) as makes sense. It performs no legal clearance, states no legal conclusion, and changes
 no classification by itself. Classifications live in
 `assets/public_provenance_ledger.json`; the vocabulary and the rules for
 changing a classification live in

@@ -5460,7 +5460,7 @@ An AI agent may own the host-side work. It must **never**:
 
 - install or flash custom firmware, or update console firmware;
 - install USB drivers (the Zadig step);
-- handle retail game content in any form.
+- commit, publish or send retail game content: it stays in the private workspace (`AGENTS.md` hard limits).
 
 Physical gates requiring a human: inserting the memory stick, firmware/CFW install, the Zadig
 driver step, launching PSPLink, connecting USB, power-cycling after a hang, and Vita foreground

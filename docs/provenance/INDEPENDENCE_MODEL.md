@@ -2,8 +2,7 @@
 
 **Status: engineering provenance framework, not legal advice.** This defines how Nakagawa
 classifies the origin of its own implementation, how a classification may change, and what evidence
-each change requires. Inclusion in the active public repository or a derived
-candidate does not replace qualified human provenance and distribution review.
+each change requires.
 
 Companions: [NOTICE.md](../../NOTICE.md) (what the project *tells the world*),
 [`PUBLIC_SOURCE_PROFILE.md`](../PUBLIC_SOURCE_PROFILE.md) (candidate scope),
@@ -11,25 +10,24 @@ Companions: [NOTICE.md](../../NOTICE.md) (what the project *tells the world*),
 (the per-path public provenance ledger), and
 [`PUBLICATION_READINESS.md`](../PUBLICATION_READINESS.md) (release gates).
 
-## Goal, stated precisely
+## What the ledger records
 
-The objective is **not** to stop crediting PPSSPP, and it is **not** to make derived code look
-original. It is to reach a state where each of these sentences is either true and provable, or
-explicitly marked false:
+The point is **not** to stop crediting PPSSPP, and **not** to make derived code look original. The
+ledger records two facts where they hold, and one invariant always holds:
 
-1. *Nakagawa does not require PPSSPP source or an installed PPSSPP binary to build or run.*
-2. *For subsystem X, the shipped implementation is authored from documented PSP behavior,
+1. Fact: *Nakagawa does not require PPSSPP source or an installed PPSSPP binary to build or run.*
+2. Fact, per subsystem: *the shipped implementation is authored from documented PSP behavior,
    measured hardware, and source-owned tests.*
-3. *Where (2) is false, the file, the ledger, and NOTICE.md all say so, and the upstream notice is
-   preserved.*
+3. Invariant: *where (2) is false, the file, the ledger, and NOTICE.md all say so, and the upstream
+   notice is preserved.*
 
-**Sentence 1 must be stated with its scope or it is an overclaim.** Measured at the audit commit:
+**Fact 1 must be stated with its scope or it is an overclaim:**
 
 | activity | needs PPSSPP? | why |
 | --- | --- | --- |
 | build the runtime | no | nothing in the build reads `third_party/ppsspp*` |
 | run the game | no | `driver.c` accepts `none` for the reference-trace argument |
-| `make verify` | **yes** *(narrowed 2026-10-01)* | the codegen and microtest gates consume external golden traces and report NOT_RUN without them; the PSP-side v2 trace producer (`tools/psp_oracle/insn_trace.py psp`, #312) needs a PSP; without one, the only traces a user can supply are PPSSPP-captured, which are corroborative only |
+| `make verify` | **yes** | the codegen and microtest gates consume external golden traces and report NOT_RUN without them; the PSP-side v2 trace producer (`tools/psp_oracle/insn_trace.py psp`, #312) needs a PSP; without one, the only traces a user can supply are PPSSPP-captured, which are corroborative only |
 | regenerate `src/rt/nid_names.h` | no *(was yes)* | IND-1 replaced the PPSSPP scrape with the tracked `tools/nid_corpus.json` |
 
 So the honest present-tense claim is "build and run", not "build, run and verify". One `yes` row
@@ -38,13 +36,13 @@ documented in `tools/TRACE_FORMAT.md` and consuming an oracle is not derivation,
 cannot run without upstream output is still an upstream dependency. The PSP-side v2 producer
 exists; the row stays `yes` until the gates run from supplied `PSP_HARDWARE` captures.
 
-Sentence 2 is true for a minority of the runtime today. Sentence 3 is the invariant this ledger
-exists to hold.
+Fact 2 holds for a minority of the runtime. The invariant is what this ledger exists to hold.
 
-**Never claim "clean room" or "zero PPSSPP influence".** Those are terms of art about a development
-process this project did not follow and cannot retroactively adopt. The defensible claim is
-narrower and still valuable: *this unit's behavior is independently established, and its expression
-is project-authored.*
+**Never call project code "clean room", "independent" or "zero PPSSPP influence".** "Clean room" and
+"zero influence" are terms of art about a development process this project did not follow and cannot
+retroactively adopt. Call it *project-authored*; its classification and evidence tier below record
+how its behavior was established. The class names below, `project-authored-independent` included,
+are ledger labels, not claims to repeat in prose.
 
 ## Classification vocabulary
 
@@ -105,67 +103,21 @@ Tier R localizes a divergence. It does not establish what the PSP does. Renderer
 `ge.c` and `ge_gpu.c` proves the two agree with each other, and both descend from the same upstream
 model.
 
-## Replacement process
+## Changing a classification
 
-Wholesale rewrites are forbidden. Each candidate moves through five phases, and a phase may not be
-skipped because the unit "looks obvious".
+A classification changes only when protectable derived implementation is genuinely gone from the
+shipped file. If upstream source was consulted while implementing, the record says so: the result is
+`behavior-informed`, not `project-authored-independent`. Historic attribution is never deleted
+because current code is new: `NOTICE.md` and Git history keep explaining the lineage, and the ledger
+keeps the prior classification in `replacement_state`.
 
-**Phase A — behavioral specification.** Write the guest-visible contract from independent evidence:
-inputs, outputs, error values and their precedence, state transitions, edge cases, and any
-guest-observable ordering or timing. If the contract cannot be written without consulting upstream
-implementation, the candidate is not ready; file a hardware question instead.
-
-**Phase B — source-owned regression corpus.** Tests must not simply assert agreement with PPSSPP.
-Acceptable: PSPLINK hardware oracle records, PSPAutotests-derived expectations where licensing
-permits, PSPSDK ABI declarations, mathematical identities, synthetic or homebrew fixtures built from
-source this project owns.
-
-**Phase C — implementation.** Implement from the Phase A contract. Do not place the upstream
-function beside the new one and paraphrase it. If upstream source is consulted during
-implementation, record that truthfully — the result is `behavior-informed`, not
-`project-authored-independent`.
-
-**Phase D — provenance review.** Check for accidental structural copying where practical (identical
-helper decomposition, identical constant ordering, identical control-flow shape with renamed
-identifiers). Record: authoring process, behavior sources, upstream source consulted or deliberately
-not consulted, tests, hardware fixtures, and the commit that replaced the old code.
-
-**Phase E — attribution retirement.** A classification may change **only** when protectable derived
-implementation is genuinely gone from the shipped file. Historic attribution is never deleted merely
-because current code is new: `NOTICE.md` and Git history must continue to explain the lineage
-accurately, and the ledger keeps the prior classification in `replacement_state`.
-
-## Prioritization
-
-Candidates are ranked by
-
-```text
-independence leverage x confidence x evidence availability / replacement risk
-```
-
-- **Independence leverage** — does this remove a real derived unit, or retire a required upstream
-  dependency? A PPSSPP name in a comment is not leverage by itself.
-- **Confidence** — can the contract be stated completely today?
-- **Evidence availability** — does hardware/spec/test evidence exist now, or must it be collected?
-- **Replacement risk** — blast radius, guest-visible surface, and how a regression would present.
-
-Deliberately *low* priority regardless of score: anything owned by another active agent lane,
-anything blocked on unresolved licensing (the derived `pgf.c` is excluded private
-material; the public reader is the project-authored `src/rt/pgf_public.c`, and font
-payload distribution remains tracked in #300), and anything requiring
-speculative PSP semantics.
-
-## Rules that override the score
+## Rules
 
 1. Do not change `assets/vfpu/*.dat` to remove PPSSPP provenance. Bit-exactness is the requirement;
    provenance cosmetics are not. If independent regeneration cannot be proven, the ledger says so.
 2. Do not generate replacement fonts and call their provenance/distribution review solved.
-3. Do not touch a subsystem another agent lane currently owns. Audit it, record it, defer.
-4. Do not rewrite or reconnect repository history. The active public history
-   deliberately begins with the sanitized restoration lineage; any topology
-   change requires a separately authorized review.
-5. Do not remove or weaken an upstream notice on the strength of this engineering audit alone.
-6. Never invent a `Signed-off-by:` identity.
+
+Notices, history and sign-offs follow `AGENTS.md` sections 3 and 4.
 
 ## Ledger maintenance
 
