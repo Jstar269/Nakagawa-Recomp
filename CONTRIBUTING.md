@@ -72,9 +72,10 @@ know exactly where it came from and under which licence.
 ### Importing compatible source
 
 Read this before vendoring or adapting upstream source ([AGENTS.md section 4](AGENTS.md#4-provenance-and-publication)).
-Source under a GPL-3.0-or-later compatible licence may be vendored or adapted without a per-import decision only
-when it is: pinned to an exact upstream revision, listed in a `PROVENANCE.md` manifest as byte-identical or LOCAL
-DELTA, notices kept (adapted files add a modification note), credited in `CREDITS.md`, and admitted.
+Source under a GPL-3.0-or-later compatible licence (such as FFmpeg, uofw, PPSSPP, JPCSP, MIT, BSD, Apache-2.0, zlib or
+CC0) may be vendored or adapted without a per-import decision only when it is: pinned to an exact upstream revision,
+listed in a `PROVENANCE.md` manifest as byte-identical or LOCAL DELTA, notices kept (adapted files add a modification
+note), credited in `CREDITS.md`, and admitted.
 
 ## Provenance controls
 
@@ -557,6 +558,20 @@ evidence. In every substantive pull request:
 A partial PR does not close an issue merely because CI is green. Record which acceptance criteria
 remain unresolved in the issue/PR discussion.
 
+### Draft, Ready and corrections
+
+[AGENTS.md section 10](AGENTS.md#10-pr-and-integration-authorization) points here; these rules bind every pull request.
+
+- Open a Draft after the first valid commit and mark it Ready once it is finished, with its tests and checks run and
+  its template filled. A finished pull request never stays a Draft, and a Draft is never batched. Hosted CI runs the
+  quick checks on a Draft and the full checks before a head lands
+  ([Quick and full checks](docs/CI.md#quick-and-full-checks)).
+- Ready means finished, not approved. A correction after Ready is pushed to the same pull request, which stays Ready:
+  the new head needs its hosted checks passing again for its tier and, when the correction is substantive (resolving
+  a real conflict in content that is not generated included), a fresh review of that head; a pull request already
+  handed to integration is taken back until then. A clean merge of `main`, or one whose conflicts are only generated
+  content, by the author or the integrator, is not a substantive correction.
+
 ### After your pull request lands
 
 The maintainer lands a pull request by rebase-merge, sometimes as one commit of a batch. Either way `main` receives
@@ -566,6 +581,9 @@ file already matches. Do not open one: it would only repeat what landed.
 
 - A pull request that landed alone shows as **Merged**. One that landed in a batch shows as **Closed**, with a
   comment naming the commit on `main` that carries it.
+- That is why `Closes #123` goes in the pull request's body: GitHub closes the issue when a pull request that lands
+  alone is merged, and the integrator closes it after a batch landing, which leaves the pull request closed rather
+  than merged.
 - To check that your change is in, look for its commit on `main`, whose subject ends with the pull request's
   number: `git fetch origin`, then `git log origin/main --oneline --grep "(#123)"` with your number.
 - Delete the branch, and start your next change from freshly fetched `origin/main`.

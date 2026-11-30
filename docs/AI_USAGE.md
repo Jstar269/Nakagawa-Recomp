@@ -32,8 +32,17 @@ licensing and provenance.
 
 ## Evidence and completion claims
 
+[AGENTS.md section 6](../AGENTS.md#6-correctness-and-evidence) points here; these rules bind every claim of a result.
 AI-generated summaries must describe what the exact diff and tests actually prove.
 
+- Keep source correctness, provenance/publication readiness, private title acceptance, physical PSP correctness,
+  visual evidence and release readiness as separate claims. Public CI and private title routes are different
+  evidence classes. A private title run proves only its route; a white-box fixture is not a production syscall
+  proof; software/Vulkan agreement is not a PSP hardware oracle.
+- Missing private or oracle inputs are `NOT_RUN`, `BLOCKED` or `SKIP`, never silent passes. A source/configuration
+  mission runs title or hardware routes only when required. Remote host work stays reversible and non-overlapping.
+- A mutation is evidence only when it generates, compiles, executes, and fails for the intended semantic reason;
+  build-only or in-place tracked-file mutations are not kills.
 - Distinguish registered production-NID/entry execution from helper-level, white-box, model, and
   source-shape tests. Do not promote a weaker test category into a public-behavior claim.
 - A test that manually seeds a postcondition does not prove the production operation created that

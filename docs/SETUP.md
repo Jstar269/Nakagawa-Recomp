@@ -1813,7 +1813,7 @@ in the feature's public issue, its consent text, `docs/SETUP.md` Network use and
 `tools/test_prereq_fetcher.py`. A first-run question may offer a documented opt-in feature: nothing connects
 before the player answers, and no answer means off. Each feature's public issue must name its hosts, payload,
 consent and data boundaries; before it ships it is off by default, listed in `docs/SETUP.md` Network use and in
-the allowlist test.
+the allowlist test. Anything outside this checklist needs a maintainer decision.
 
 ### Build lifecycle and cleanup targets
 

@@ -1798,14 +1798,22 @@ have their own route below.
 
 ## Merging regenerated files
 
+[`AGENTS.md` section 10](../AGENTS.md#10-pr-and-integration-authorization) sends anyone about to merge `main` here,
+and these rules bind that merge. Generated content means the three provenance controls and what
+`python tools/regen_all.py --list` names; the outputs it marks skipped stay the author's. The integrator merges
+`main` into a handed-off pull request, resolves its generated-content conflicts and refreshes its controls to produce a
+head hosted CI can test. It lands only a head, a landing batch's or the pull request's own, whose full required hosted
+CI is green. GitHub runs no CI on a conflicting pull request, so until then the evidence is the author's local gates.
+The integrator does not fix the author's code.
+
 The files that `python tools/regen_all.py --list` names (`docs/HLE_COVERAGE.md`, `src/rt/hle_evidence.h`,
 `src/rt/nid_names.h`, `docs/RECOMP_HELPER_INVENTORY.md`, the HLE baseline and the census block in
 `docs/HLE_AND_WORKAROUND_INVENTORY.md`, the waits census, the title catalog, the provenance controls and
 the rest) are rewritten whole from the tree. Two pull requests that each touch an HLE or runtime source
 therefore conflict in those files even when their own changes are far apart, and every landing makes the
 rest of the queue conflict again. Under section 10 of `AGENTS.md` such a conflict is generated content,
-not a substantive correction. Neither side's copy is right after the merge: the right bytes are a fresh
-generation from the merged tree. `tools/regen_all.py --resolve-merge` produces them:
+not a substantive correction ([Draft, Ready and corrections](../CONTRIBUTING.md#draft-ready-and-corrections)).
+Neither side's copy is right after the merge: the right bytes are a fresh generation from the merged tree. `tools/regen_all.py --resolve-merge` produces them:
 
 ```bash
 git merge origin/main             # or: git merge --squash --no-commit <branch>, git cherry-pick <commit>
