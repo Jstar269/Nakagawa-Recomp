@@ -111,12 +111,19 @@ ahead of time without a load address and laid out only when the game loads it
   `PSP_SMEM_Low` does -- relocates the image with the project PRX loader, clears its
   BSS, binds the translation at that base and registers the module's exports. The
   bound image is the only dispatch and fetch authority for its range.
-- **Lifecycle.** `module_start` and `module_stop` run with the module's own `$gp`;
-  `module_start` still runs as a nested call, while `module_stop` runs on a
-  scheduler-managed guest thread with copied `arglen`/`argp`. The stop thread uses
-  the synthetic scheduler defaults; nonzero stop options fail closed. Stop keeps the
-  image and export authority loaded. Unload unbinds dispatch/fetch authority and stale
-  code, unlinks exports and imports, and frees the image. PSP-3000 measurement #1106
+- **Lifecycle.** `module_start` and `module_stop` each run with the module's own `$gp`
+  on a scheduler-managed guest thread of their own, which gets a copy of the
+  `arglen`/`argp` block on its stack; the caller waits for that thread, the runtime
+  deletes it when the entry returns, and the status word is its exit status (#3359).
+  The start thread is named `SceModmgrStart` and runs at priority 0x20 with a
+  0x40000-byte stack in user mode, as PSP-MODULE-START-001 measures, unless the
+  module declares a `module_start_thread_parameter` or the caller passes a
+  `SceKernelSMOption` (uOFW `modulemgr.c`, `_PrologueModule`); a declaration outside
+  the placed image refuses the load. The stop thread uses the synthetic scheduler
+  defaults unless the caller's option says otherwise. An option asking for another
+  partition fails closed. Stop keeps the image and export authority loaded. Unload
+  unbinds dispatch/fetch authority and stale code, unlinks exports and imports, and
+  frees the image. PSP-3000 measurement #1106
   shows module-owned waiters and kernel objects can survive unload, so they remain
   intact; a ready/running continuation into the image is refused with a named
   synthetic `NOT_IMPLEMENTED` result. `sceKernelSelfStopUnloadModule` runs the same
@@ -133,9 +140,10 @@ ahead of time without a load address and laid out only when the game loads it
   placement is placed through `alloc_block_high`, and is refused only when the
   partition base lies below the runtime stacks.
 
-Remaining work on this path: `module_start` runs as a nested call on the caller's
-thread rather than in its own thread, module entry return values have no broader
-start-state policy beyond the stop status output, one translation binds one live
+Remaining work on this path: module entry return values have no broader start-state
+policy beyond the status output (uOFW stops and unloads a module whose `module_start`
+does not return 0; that case is not measured), a fixed-address module's declared
+`module_start_thread_parameter` is not read, one translation binds one live
 image, fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
 thread stacks and nested-call frames occupy a fixed region near
 the top of user memory instead of partition blocks, so the allocator neither

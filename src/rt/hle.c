@@ -3468,7 +3468,9 @@ extern void f_322f8868(CpuState *s);
 uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity);
 
 #ifdef SR_HLE_THREAD_SELFTEST
-/* The module-stop NIDs sr_syscall routes onto a guest thread for direct test calls. */
+/* The module start and stop NIDs sr_syscall routes onto a guest thread for direct test calls:
+ * each runs its module entry on a thread of its own and joins it (#3359). */
+#define NID_SCE_KERNEL_START_MODULE 0x50f0c1ecu
 #define NID_SCE_KERNEL_STOP_MODULE 0xd1ff982au
 #define NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE 0xd675ebb8u
 uint32_t sr_hle_test_stop_module(CpuState *s) { return sr_syscall(s, NID_SCE_KERNEL_STOP_MODULE); }
@@ -3491,6 +3493,13 @@ static void hle_test_scheduled_call_body(CpuState *s) {
     s_hle_test_scheduled_call_uid = sched_current_uid();
     s_hle_test_scheduled_result = sr_syscall(s, s_hle_test_scheduled_nid);
     s->r[2] = s_hle_test_scheduled_result;
+}
+
+/* A StartModule of this uid has a translated module_start, which runs on a thread of its
+ * own that only a guest thread can join (#3359). */
+static int hle_test_start_runs_entry(uint32_t uid) {
+    const LoadedModule *mod = find_loaded_module(uid);
+    return mod && mod->module_start != 0u && sr_lookup(mod->module_start) != NULL;
 }
 
 static uint32_t hle_test_run_on_guest_thread(CpuState *s, uint32_t nid) {
@@ -4700,8 +4709,11 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
 #ifdef SR_HLE_THREAD_SELFTEST
     /* Direct white-box calls have no current TCB. Route module stop/self-stop
      * through the production handlers inside the real scheduler; nested calls
-     * from that guest thread take the ordinary dispatch path below. */
-    if ((nid == NID_SCE_KERNEL_STOP_MODULE || nid == NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE) &&
+     * from that guest thread take the ordinary dispatch path below. A start is
+     * routed only when it has a translated module_start to run on a thread: the
+     * flight-recorder tests start modules with no start entry as plain imports. */
+    if ((nid == NID_SCE_KERNEL_STOP_MODULE || nid == NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE ||
+         (nid == NID_SCE_KERNEL_START_MODULE && hle_test_start_runs_entry(s->r[4]))) &&
         !sched_guest_thread_running())
         return hle_test_run_on_guest_thread(s, nid);
 #endif

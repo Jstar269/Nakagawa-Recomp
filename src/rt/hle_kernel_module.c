@@ -283,24 +283,35 @@ static int hle_loadexec_dialog_busy(void);
 SrLoadExecRequest s_loadexec_request;
 int s_loadexec_pending;
 
-/* Run a module entry (module_start/module_stop) as a nested guest call with the entry
- * ABI (args length, args pointer). A guest-placed module's entries run with its own
- * $gp; the fixed-address path keeps the caller's, as it always has. */
-static uint32_t module_entry_call(CpuState *s, const LoadedModule *mod, uint32_t entry,
-                                  uint32_t arglen, uint32_t argp) {
-    if (mod->runtime_placed && mod->code)
-        return ge_call_guest_gp_rv(s, entry, mod->gp, arglen, argp, 0);
-    return ge_call_guest_rv(s, entry, arglen, argp, 0);
-}
-
-/* The thread a module's stop entry runs on: the module-init priority and the default stack
- * unless the caller's SceKernelSMOption says otherwise. */
-typedef struct ModuleStopThread {
+/* The thread a module entry (module_start or module_stop) runs on. A stop entry takes the
+ * module-init priority and the default stack unless the caller's SceKernelSMOption says
+ * otherwise; module_start_thread() builds the start entry's. */
+typedef struct ModuleEntryThread {
     int priority;
     uint32_t stack_size;
     uint32_t attr;
-} ModuleStopThread;
-#define MODULE_STOP_THREAD_DEFAULT ((ModuleStopThread){SCE_KERNEL_MODULE_INIT_PRIORITY, 0u, 0u})
+} ModuleEntryThread;
+#define MODULE_STOP_THREAD_DEFAULT ((ModuleEntryThread){SCE_KERNEL_MODULE_INIT_PRIORITY, 0u, 0u})
+#define SCE_KERNEL_TH_USER_DEFAULT_STACK   0x40000u
+#define SCE_KERNEL_TH_USER_MODE            0x80000000u
+/* The system library's module_start_thread_parameter variable (tools/codegen.py
+ * MODULE_START_THREAD_PARAMETER_NID reads the main module's). */
+#define SR_PRX_NID_MODULE_START_THREAD_PARAM 0x0F7C276Cu
+
+/* The two module-manager entries, as their diagnostics name them. */
+typedef struct ModuleEntryKind {
+    const char *tag;          /* START or STOP, in the line names */
+    const char *kind;         /* start or stop */
+    const char *entry;        /* module_start or module_stop */
+    const char *thread_name;  /* the name the entry thread is created with */
+    const char *pending;      /* the state a caller leaves while the entry still runs */
+} ModuleEntryKind;
+/* PSP-MODULE-START-001 measures the start thread's name. The stop thread's name is this
+ * runtime's own (uOFW names it SceKernelModmgrStop; not measured). */
+static const ModuleEntryKind k_module_start_entry = {
+    "START", "start", "module_start", "SceModmgrStart", "starting"};
+static const ModuleEntryKind k_module_stop_entry = {
+    "STOP", "stop", "module_stop", "module_stop", "stopping"};
 
 /* The attributes a SceKernelSMOption may ask for: NO_FILLSTACK, CLEAR_STACK, LOW_STACK, the
  * unnamed 0x00800000, USE_VFPU and NEVERUSE_FPU (uOFW THREAD_SM_LEGAL_ATTR). */
@@ -310,10 +321,12 @@ typedef struct ModuleStopThread {
 
 /* Apply a SceKernelSMOption {size, mpIdStack, stackSize, priority, attribute}, as the module
  * manager reads it (uOFW src/kd/modulemgr/loadModuleChecks_inline.h, _checkSMOptionConditions,
- * and modulemgr.c, _StopModule): a size from SDK 2.08 on, legal attributes, and a zero
- * priority or stack size leaving the default in place. Only the user partition is modelled
- * for the stack, so another one is refused by name. */
-static uint32_t read_module_stop_option(uint32_t option, ModuleStopThread *thread) {
+ * and modulemgr.c, _StopModule and _PrologueModule): a size from SDK 2.08 on, legal attributes,
+ * and a zero priority or stack size leaving the default in place. The option's attribute is
+ * stored in thread->attr. Only the user partition is modelled for the stack, so another one is
+ * refused by name. */
+static uint32_t read_module_sm_option(uint32_t option, ModuleEntryThread *thread,
+                                      const ModuleEntryKind *k) {
     if (!option) return 0u;
     if (!sr_guest_span_readable(option, MODULE_SM_OPTION_SIZE)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if ((sr_sdkver_get(&g_sdk_version) & 0xffff0000u) >= 0x02080000u &&
@@ -323,8 +336,9 @@ static uint32_t read_module_stop_option(uint32_t option, ModuleStopThread *threa
     const uint32_t priority = MEM_R32(option + 12u), attr = MEM_R32(option + 16u);
     if (attr & ~MODULE_SM_LEGAL_ATTR) return 0x80020001u; /* SCE_KERNEL_ERROR_ERROR */
     if (mpid != 0u && mpid != GUEST_MODULE_PARTITION_USER) {
-        fprintf(stderr, "SEMANTIC_BOUNDARY: MODULE_STOP_PARTITION_UNSUPPORTED: stop thread stack "
-                        "in partition %u; only the user partition is modelled; refusing\n", (unsigned)mpid);
+        fprintf(stderr, "SEMANTIC_BOUNDARY: MODULE_%s_PARTITION_UNSUPPORTED: %s thread stack "
+                        "in partition %u; only the user partition is modelled; refusing\n",
+                k->tag, k->kind, (unsigned)mpid);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
     if (priority != 0u) thread->priority = (int)priority;
@@ -333,39 +347,68 @@ static uint32_t read_module_stop_option(uint32_t option, ModuleStopThread *threa
     return 0u;
 }
 
-/* module_stop is a module-manager entry, so execute it in its own guest thread. The
- * scheduler copies argp to the stop thread's stack before starting it, then this caller
- * joins and deletes the temporary thread. *running_out is set when the call fails with
- * module_stop still running on its thread: the module is then neither started nor stopped,
- * and the caller leaves it STOPPING so no second stop runs module_stop beside the first. */
-static uint32_t module_stop_thread_invoke(CpuState *caller, const LoadedModule *mod,
-                                          ModuleStopThread thread, uint32_t arglen, uint32_t argp,
-                                          uint32_t *status_out, int *running_out) {
+/* The thread module_start runs on, as the module manager creates it (uOFW
+ * src/kd/modulemgr/modulemgr.c, _PrologueModule; PSP-MODULE-START-001 measures the defaults):
+ * the option's priority and stack size when non-zero, else the module's declared
+ * module_start_thread_parameter, else the module-init priority 32 and the 256 KiB user stack.
+ * The attribute is the declared one plus the option's legal bits, with the top nibble cleared
+ * and the user-mode bit set. Returns the option's error, before any thread exists. */
+static uint32_t module_start_thread(const LoadedModule *mod, uint32_t option,
+                                    ModuleEntryThread *thread) {
+    int priority = SCE_KERNEL_MODULE_INIT_PRIORITY;
+    uint32_t stack_size = 0u, declared_attr = 0u;
+    if (mod->info.has_start_thread_param) {
+        priority = (int)mod->info.start_thread_priority;
+        stack_size = mod->info.start_thread_stack_size;
+        declared_attr = mod->info.start_thread_attr;
+    }
+    ModuleEntryThread t = {priority, stack_size, 0u};
+    uint32_t error = read_module_sm_option(option, &t, &k_module_start_entry);
+    if (error != 0u) return error;
+    if (t.stack_size == 0u) t.stack_size = SCE_KERNEL_TH_USER_DEFAULT_STACK;
+    t.attr = ((declared_attr | t.attr) & ~0xf0000000u) | SCE_KERNEL_TH_USER_MODE;
+    *thread = t;
+    return 0u;
+}
+
+/* module_start and module_stop are module-manager entries, so each runs in a guest thread of
+ * its own (uOFW modulemgr.c, _StartModule and _StopModule). The scheduler copies argp to the
+ * entry thread's stack before starting it, then this caller joins and deletes the temporary
+ * thread, and the entry's status is that thread's exit status. *running_out is set when the
+ * call fails with the entry still running on its thread: the module is then in neither state,
+ * and the caller leaves it STARTING or STOPPING so no second call runs the entry beside the
+ * first. */
+static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule *mod,
+                                           uint32_t entry, const ModuleEntryKind *k,
+                                           ModuleEntryThread thread, uint32_t arglen,
+                                           uint32_t argp, uint32_t *status_out,
+                                           int *running_out) {
     *running_out = 0;
-    if (!caller || !mod || !mod->module_stop || sched_current_uid() == 0u) {
-        fprintf(stderr, "PRX_MODULE_STOP_THREAD_UNAVAILABLE_SYNTHETIC: no running guest "
-                        "thread or stop entry; refusing inline execution\n");
+    if (!caller || !mod || !entry || sched_current_uid() == 0u) {
+        fprintf(stderr, "PRX_MODULE_%s_THREAD_UNAVAILABLE_SYNTHETIC: no running guest "
+                        "thread or %s entry; refusing inline execution\n", k->tag, k->kind);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
     if (arglen != 0u && (!argp || !sr_guest_span_readable(argp, arglen)))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    /* With dispatch or interrupts suspended the join below cannot wait. Refuse before the stop
-     * thread exists, or module_stop would run later behind a module still reported started.
-     * The result is the wait's own; the PSP's StopModule return here is unmeasured. */
+    /* With dispatch or interrupts suspended the join below cannot wait. Refuse before the entry
+     * thread exists, or the entry would run later behind a module still reported in its old
+     * state. The result is the wait's own; the PSP's return here is unmeasured. */
     if (!sched_wait_permitted()) {
-        fprintf(stderr, "PRX_MODULE_STOP_THREAD_CAN_NOT_WAIT: dispatch or interrupts are "
-                        "suspended, so the caller cannot join a stop thread; refusing before "
-                        "module_stop starts\n");
+        fprintf(stderr, "PRX_MODULE_%s_THREAD_CAN_NOT_WAIT: dispatch or interrupts are "
+                        "suspended, so the caller cannot join a %s thread; refusing before "
+                        "%s starts\n", k->tag, k->kind, k->entry);
         return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     }
 
-    uint32_t thread_uid = sched_create_thread_ex(mod->module_stop, thread.priority,
-                                                 thread.stack_size, thread.attr, "module_stop");
+    uint32_t thread_uid = sched_create_thread_ex(entry, thread.priority, thread.stack_size,
+                                                 thread.attr, k->thread_name);
     if (!thread_uid) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
     uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];
     if (sched_thread_set_gp(thread_uid, gp) != 0) {
         (void)sched_delete_thread(thread_uid);
-        fprintf(stderr, "PRX_MODULE_STOP_THREAD_GP_SYNTHETIC: failed to seed $gp; refusing\n");
+        fprintf(stderr, "PRX_MODULE_%s_THREAD_GP_SYNTHETIC: failed to seed $gp; refusing\n",
+                k->tag);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
     uint32_t rc = sched_start_thread(thread_uid, arglen, argp);
@@ -377,28 +420,37 @@ static uint32_t module_stop_thread_invoke(CpuState *caller, const LoadedModule *
     caller->r[4] = thread_uid;
     caller->r[5] = 0u;
     uint32_t join_rc = h_WaitThreadEnd_impl(caller, 0);
-    /* The module's status is the stop thread's exit status, not the join's result: a join
-     * another thread released (ReleaseWaitThread) ends without the stop thread ending. Whether
-     * the stop thread still runs is read from its state, never from that status: module_stop
+    /* The module's status is the entry thread's exit status, not the join's result: a join
+     * another thread released (ReleaseWaitThread) ends without the entry thread ending. Whether
+     * the entry thread still runs is read from its state, never from that status: the entry
      * may return any value, NOT_DORMANT (0x800201A4) among them. */
-    SrThreadInfo stop_info;
-    if (sched_thread_info(thread_uid, &stop_info) == 0 && !sched_is_dormant(thread_uid)) {
+    SrThreadInfo entry_info;
+    if (sched_thread_info(thread_uid, &entry_info) == 0 && !sched_is_dormant(thread_uid)) {
         *running_out = 1;
-        fprintf(stderr, "PRX_MODULE_STOP_THREAD_JOIN_INTERRUPTED: the join on stop thread "
-                        "uid=0x%x ended with 0x%08x while module_stop still runs; the module "
-                        "stays stopping\n", thread_uid, join_rc);
+        fprintf(stderr, "PRX_MODULE_%s_THREAD_JOIN_INTERRUPTED: the join on %s thread "
+                        "uid=0x%x ended with 0x%08x while %s still runs; the module "
+                        "stays %s\n", k->tag, k->kind, thread_uid, join_rc, k->entry,
+                k->pending);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
     uint32_t module_status = sched_thread_exit_status(thread_uid);
     uint32_t delete_rc = sched_delete_thread(thread_uid);
     if (delete_rc != 0u) {
-        fprintf(stderr, "PRX_MODULE_STOP_THREAD_JOIN_SYNTHETIC: stop thread uid=0x%x "
+        fprintf(stderr, "PRX_MODULE_%s_THREAD_JOIN_SYNTHETIC: %s thread uid=0x%x "
                         "did not become deletable (0x%08x); refusing module transition\n",
-                thread_uid, delete_rc);
+                k->tag, k->kind, thread_uid, delete_rc);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
     if (status_out) *status_out = module_status;
     return 0u;
+}
+
+static uint32_t module_stop_thread_invoke(CpuState *caller, const LoadedModule *mod,
+                                          ModuleEntryThread thread, uint32_t arglen, uint32_t argp,
+                                          uint32_t *status_out, int *running_out) {
+    return module_entry_thread_invoke(caller, mod, mod ? mod->module_stop : 0u,
+                                      &k_module_stop_entry, thread, arglen, argp, status_out,
+                                      running_out);
 }
 
 /* Claim a module record, reusing a slot a previous unload released before growing the
@@ -1303,6 +1355,30 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     memcpy(SR_HOST(image), s_prx_stage, s_prx_stage_len);
     if (span > s_prx_stage_len) memset(SR_HOST(image + s_prx_stage_len), 0, span - s_prx_stage_len);
 
+    /* The module's start-thread parameters: the system library's first
+     * module_start_thread_parameter variable, {count, priority, stack size, attribute}, as the
+     * module manager reads it (uOFW src/kd/modulemgr/modulemgr.c, _ProcessModuleExportEnt;
+     * tools/codegen.py reads the main module's the same way). A declaration the placed image
+     * does not hold refuses the load rather than start the module on guessed values. */
+    int has_start_param = 0;
+    uint32_t start_param[3] = {0u, 0u, 0u};
+    for (uint32_t i = 0; i < img.nexp; i++) {
+        const SrPrxExport *e = &img.exps[i];
+        if (e->is_func || e->lib[0] != '\0' || e->nid != SR_PRX_NID_MODULE_START_THREAD_PARAM)
+            continue;
+        if (e->addr < image || span < 16u || e->addr - image > span - 16u) {
+            snprintf(detail, sizeof(detail), "module_start_thread_parameter at 0x%08x is not "
+                     "inside the image [0x%08x,0x%08x)", e->addr, image, image + span);
+            sr_prx_image_free(&img);
+            free_block(alloc_uid);
+            return guest_module_boundary("guest-module-start-thread-parameter-refused", file,
+                                         detail);
+        }
+        has_start_param = 1;
+        for (uint32_t w = 0; w < 3u; w++) start_param[w] = MEM_R32(e->addr + 4u + 4u * w);
+        break;
+    }
+
     /* The module's own variable imports link now, while it loads, and before the bind
      * records its words (a patched word is a loaded word, not a later overwrite). */
     for (uint32_t i = 0; code && i < code->nvar_imports; i++) {
@@ -1374,6 +1450,12 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     mod->image_base = image;
     mod->image_end = image + span;
     memset(&mod->info, 0, sizeof(mod->info));
+    /* The start-thread fields are kept whether or not the rest of the record is complete
+     * (has_info): sceKernelStartModule reads them, sceKernelQueryModuleInfo does not. */
+    mod->info.has_start_thread_param = (uint32_t)has_start_param;
+    mod->info.start_thread_priority = start_param[0];
+    mod->info.start_thread_stack_size = start_param[1];
+    mod->info.start_thread_attr = start_param[2];
     mod->has_info = sized && img.nseg <= 4u;
     if (mod->has_info) {
         mod->info.nsegment = img.nseg;
@@ -1686,8 +1768,6 @@ static uint32_t h_GetModuleIdList(CpuState *s) {
 const SrMainModuleRecord *s_main_module_record;
 
 #define SCE_MODULE_PRIVILEGE_LEVELS        0x1e00u   /* MS|USB_WLAN|APP|VSH|KERNEL */
-#define SCE_KERNEL_TH_USER_DEFAULT_STACK   0x40000u
-#define SCE_KERNEL_TH_USER_MODE            0x80000000u
 
 /* The module manager creates the module-start thread from the record (uOFW
  * src/kd/modulemgr/modulemgr.c, _StartModule): the declared module_start_thread_parameter
@@ -1808,8 +1888,9 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
         return SCE_ERROR_MODULE_BAD_ID;
     }
 
-    ModuleStopThread stop_thread = MODULE_STOP_THREAD_DEFAULT;
-    uint32_t option_error = read_module_stop_option(stack_arg(s, 0), &stop_thread);
+    ModuleEntryThread stop_thread = MODULE_STOP_THREAD_DEFAULT;
+    uint32_t option_error = read_module_sm_option(stack_arg(s, 0), &stop_thread,
+                                                  &k_module_stop_entry);
     if (option_error != 0u) return option_error;
 
     if (!mod->start_entry_ran) {
@@ -2270,6 +2351,11 @@ static uint32_t h_StartModule(CpuState *s) {
         return SCE_ERROR_MODULE_BAD_ID;
     }
     LoadedModuleState previous_state = mod->state;
+    /* The module manager checks the SceKernelSMOption before it starts anything (uOFW
+     * start-stopModule.c, sceKernelStartModule), as sceKernelStopModule does here. */
+    ModuleEntryThread start_thread;
+    uint32_t option_error = module_start_thread(mod, stack_arg(s, 0), &start_thread);
+    if (option_error != 0u) return option_error;
     mod->start_entry_ran = 0;
 
     int is_libfont = module_path_is(path, "libfont.prx");
@@ -2339,7 +2425,17 @@ static uint32_t h_StartModule(CpuState *s) {
         mod->state = MODULE_STATE_STARTING;
         fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x): executing module_start\n",
                 uid, mod->path, mod->module_start);
-        uint32_t rv = module_entry_call(s, mod, mod->module_start, arglen, argp);
+        /* module_start runs on a SceModmgrStart thread of its own, which the caller joins and
+         * deletes; the status is that thread's exit status (PSP-MODULE-START-001). */
+        uint32_t rv = 0u;
+        int start_running = 0;
+        uint32_t call_rc = module_entry_thread_invoke(s, mod, mod->module_start,
+                                                      &k_module_start_entry, start_thread,
+                                                      arglen, argp, &rv, &start_running);
+        if (call_rc != 0u) {
+            if (!start_running) mod->state = previous_state;
+            return call_rc;
+        }
         mark_module_started(mod->module_start);
         if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
             MEM_W32(status_ptr, rv);
@@ -2381,7 +2477,9 @@ static uint32_t h_StartModule(CpuState *s) {
 /* Test-build-only call-throughs to the production handlers. */
 uint32_t sr_hle_test_load_module(CpuState *s) { return h_LoadModule(s); }
 uint32_t sr_hle_test_load_module_by_id(CpuState *s) { return h_LoadModuleByID(s); }
-uint32_t sr_hle_test_start_module(CpuState *s) { return h_StartModule(s); }
+/* Through sr_syscall, which runs a direct test call on a guest thread: module_start runs on a
+ * thread of its own, which only a guest thread can join. */
+uint32_t sr_hle_test_start_module(CpuState *s) { return sr_syscall(s, 0x50f0c1ecu); }
 uint32_t sr_hle_test_unload_module(CpuState *s) { return h_UnloadModule_Trace(s); }
 /* Forget the program a test LoadExec booted, so the boot path decides again. */
 void sr_hle_test_loadexec_program_reset(void) {

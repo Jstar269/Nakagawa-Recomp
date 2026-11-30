@@ -2130,12 +2130,15 @@ static uint32_t s_rt_alpha_base;
 static uint32_t s_rt_delta_base;
 static unsigned s_rt_start_calls, s_rt_stop_calls;
 static uint32_t s_rt_start_gp, s_rt_start_a0, s_rt_start_a1;
+static uint32_t s_rt_start_words[2];
 
 static void rt_alpha_start(CpuState *s) {
     s_rt_start_calls++;
     s_rt_start_gp = s->r[28];
     s_rt_start_a0 = s->r[4];
     s_rt_start_a1 = s->r[5];
+    for (unsigned i = 0; i < 2u; i++)
+        s_rt_start_words[i] = s->r[5] && s->r[4] >= (i + 1u) * 4u ? MEM_R32(s->r[5] + i * 4u) : 0u;
     MEM_W32(s_rt_alpha_base + RT_BSS_MARK, RT_START_MARK);
     s->r[2] = 0u;
 }
@@ -2287,6 +2290,19 @@ static int write_runtime_module_prx_named(const char *path, uint8_t flavour, int
 static int write_runtime_module_prx_lib(const char *path, uint8_t flavour, int with_start,
                                         uint32_t export_nid, const char *modname,
                                         uint32_t sdk_version, const char *libname);
+/* A module_start_thread_parameter the system library declares: the variable sits at link
+ * address `where` and holds {3, priority, stack_size, attr}. */
+typedef struct RtStartParam {
+    uint32_t where;
+    uint32_t priority;
+    uint32_t stack_size;
+    uint32_t attr;
+} RtStartParam;
+#define RT_START_PARAM_WORD 0x1E8u
+static int write_runtime_module_prx_full(const char *path, uint8_t flavour, int with_start,
+                                         uint32_t export_nid, const char *modname,
+                                         uint32_t sdk_version, const char *libname,
+                                         const RtStartParam *start_param);
 
 /* with_start == 0 writes a library module with no start routine: the system library
  * exports only module_stop and the ELF entry is 0xFFFFFFFF. The named library exports
@@ -2312,16 +2328,32 @@ static int write_runtime_module_prx_named(const char *path, uint8_t flavour, int
 static int write_runtime_module_prx_lib(const char *path, uint8_t flavour, int with_start,
                                         uint32_t export_nid, const char *modname,
                                         uint32_t sdk_version, const char *libname) {
+    return write_runtime_module_prx_full(path, flavour, with_start, export_nid, modname,
+                                         sdk_version, libname, NULL);
+}
+
+/* With start_param (a module with a start routine only), the system library also exports
+ * module_start_thread_parameter: two functions and one variable, so its three addresses
+ * follow the three NIDs at table + 12, + 16 and + 20, and a thirteenth relocation covers
+ * the variable's address. Without it the bytes are the ones this writer always wrote. */
+static int write_runtime_module_prx_full(const char *path, uint8_t flavour, int with_start,
+                                         uint32_t export_nid, const char *modname,
+                                         uint32_t sdk_version, const char *libname,
+                                         const RtStartParam *start_param) {
     enum { PHOFF = 0x34u, RELOC_OFFSET = RT_SEG_OFFSET + RT_FILE_SPAN,
-           SIZE = RELOC_OFFSET + RT_RELOC_COUNT * 8u };
+           SIZE = RELOC_OFFSET + (RT_RELOC_COUNT + 1u) * 8u };
     const int sdk_var = !with_start && sdk_version != 0u;
+    if (start_param && (!with_start || start_param->where < RT_DATA_PTR + 4u)) return 0;
+    const uint32_t nrel = RT_RELOC_COUNT + (start_param ? 1u : 0u);
     /* A start-less module's single system-library address sits at table + 4; with the
      * version variable, the two addresses follow the two NIDs at table + 8 and + 12. */
-    const uint32_t sites[RT_RELOC_COUNT] = {
+    const uint32_t sites[RT_RELOC_COUNT + 1u] = {
         RT_MODINFO + 32u, RT_MODINFO + 36u, RT_MODINFO + 40u, RT_MODINFO + 44u,
         RT_MODINFO + 48u, RT_LIBENT + 12u, RT_LIBENT + 16u, RT_LIBENT + 28u,
-        with_start ? RT_SYSLIB_TABLE + 8u : sdk_var ? RT_SYSLIB_TABLE + 8u : RT_SYSLIB_TABLE + 4u,
-        RT_SYSLIB_TABLE + 12u, RT_LIB_TABLE + 4u, RT_DATA_PTR,
+        start_param ? RT_SYSLIB_TABLE + 12u
+        : with_start ? RT_SYSLIB_TABLE + 8u : sdk_var ? RT_SYSLIB_TABLE + 8u : RT_SYSLIB_TABLE + 4u,
+        start_param ? RT_SYSLIB_TABLE + 16u : RT_SYSLIB_TABLE + 12u, RT_LIB_TABLE + 4u, RT_DATA_PTR,
+        RT_SYSLIB_TABLE + 20u,
     };
     if (strlen(modname) >= 27u || strlen(libname) >= RT_SDK_VERSION_WORD - RT_LIBNAME) return 0;
     uint8_t image[SIZE];
@@ -2351,7 +2383,7 @@ static int write_runtime_module_prx_lib(const char *path, uint8_t flavour, int w
     ph += 32;
     fixture_wr32(ph + 0, 0x700000A0u);                 /* format-A relocations */
     fixture_wr32(ph + 4, RELOC_OFFSET);
-    fixture_wr32(ph + 16, RT_RELOC_COUNT * 8u);
+    fixture_wr32(ph + 16, nrel * 8u);
 
     for (uint32_t word = RT_START; word < RT_TEXT_END; word += 0x40u) {
         fixture_wr32(seg + word, 0x03E00008u);         /* jr ra */
@@ -2400,20 +2432,36 @@ static int write_runtime_module_prx_lib(const char *path, uint8_t flavour, int w
         fixture_wr32(seg + RT_SYSLIB_TABLE + 12, RT_SDK_VERSION_WORD);
         fixture_wr32(seg + RT_SDK_VERSION_WORD, sdk_version);
     }
+    if (start_param) {
+        /* {2 funcs, 1 var}: NIDs start, stop, module_start_thread_parameter; then their
+         * addresses. */
+        seg[RT_LIBENT + 9] = 1;
+        fixture_wr32(seg + RT_SYSLIB_TABLE + 8, 0x0F7C276Cu);
+        fixture_wr32(seg + RT_SYSLIB_TABLE + 12, RT_START);
+        fixture_wr32(seg + RT_SYSLIB_TABLE + 16, RT_STOP);
+        fixture_wr32(seg + RT_SYSLIB_TABLE + 20, start_param->where);
+        if (start_param->where + 16u <= RT_FILE_SPAN) {
+            fixture_wr32(seg + start_param->where + 0u, 3u);
+            fixture_wr32(seg + start_param->where + 4u, start_param->priority);
+            fixture_wr32(seg + start_param->where + 8u, start_param->stack_size);
+            fixture_wr32(seg + start_param->where + 12u, start_param->attr);
+        }
+    }
     fixture_wr32(seg + RT_LIB_TABLE + 0, export_nid);
     fixture_wr32(seg + RT_LIB_TABLE + 4, RT_QUERY);
     memcpy(seg + RT_LIBNAME, libname, strlen(libname) + 1u);
     fixture_wr32(seg + RT_DATA_PTR, RT_QUERY);
-    for (uint32_t i = 0; i < RT_RELOC_COUNT; i++) {
+    for (uint32_t i = 0; i < nrel; i++) {
         fixture_wr32(image + RELOC_OFFSET + 8u * i, sites[i]);
         fixture_wr32(image + RELOC_OFFSET + 8u * i + 4u, 2u);   /* R_MIPS_32, segments 0/0 */
     }
 
+    const size_t size = RELOC_OFFSET + (size_t)nrel * 8u;
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
-    size_t written = fwrite(image, 1, sizeof(image), f);
+    size_t written = fwrite(image, 1, size, f);
     int close_result = fclose(f);
-    return written == sizeof(image) && close_result == 0;
+    return written == size && close_result == 0;
 }
 
 /* Record the identity of the bytes on disk in a descriptor, as codegen records the
@@ -2480,7 +2528,9 @@ static void test_guest_module_fixture_path_needs_its_directory(void) {
 
 static int s_rt_capture_fd = -1;
 static FILE *s_rt_capture;
-static char s_rt_output[8192];
+/* Room for a direct StartModule that runs on a guest thread (#3359): its scheduler run ends
+ * with a dump of the whole thread table, which would push the lines after it out of 8 KiB. */
+static char s_rt_output[65536];
 
 static void rt_capture_begin(void) {
     s_rt_output[0] = '\0';
@@ -2610,6 +2660,141 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
            "runtime placement: unload returns the shadowed NID to the builtin");
     expect(rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: after unload the shadowed import reaches host HLE again");
+
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+}
+
+/* The start thread of a guest-placed module that declares module_start_thread_parameter
+ * (#3359): the module manager creates it at the declared priority, stack size and
+ * attribute, a SceKernelSMOption passed to sceKernelStartModule overrides the priority and
+ * stack size and adds its attribute bits, and an option it refuses starts nothing (uOFW
+ * src/kd/modulemgr/modulemgr.c, _PrologueModule, and start-stopModule.c). A declaration the
+ * image does not hold refuses the load by name.
+ * MUTANT: ignore the declared parameter at load -- the thread gets priority 0x20 and a
+ *   0x40000 stack. MUTANT: replace the declared attribute with the option's instead of adding
+ *   to it -- the attribute loses 0x4000. MUTANT: skip the option check on StartModule --
+ *   module_start runs. MUTANT: drop the image bound on the declaration -- the load succeeds. */
+static uint32_t s_rt_param_base;
+static unsigned s_rt_param_start_calls;
+static uint32_t s_rt_param_start_gp;
+static int s_rt_param_start_info_rc = -1;
+static SrThreadInfo s_rt_param_start_info;
+
+static void rt_param_start(CpuState *s) {
+    s_rt_param_start_calls++;
+    s_rt_param_start_gp = s->r[28];
+    memset(&s_rt_param_start_info, 0, sizeof(s_rt_param_start_info));
+    s_rt_param_start_info_rc = sched_thread_info(sched_current_uid(), &s_rt_param_start_info);
+    s->r[2] = 0u;
+}
+
+static const SrModuleFunc s_rt_param_funcs[] = {
+    {RT_START, 2u, rt_param_start},
+    {RT_STOP, 2u, rt_alpha_stop},
+    {RT_QUERY, 2u, rt_alpha_query},
+};
+static SrModuleCode s_rt_param_code = {
+    "rt-alpha.prx", 0u, 0u, 0u, RT_MEM_SPAN, 0x40u, 1u, NULL, &s_rt_param_base,
+    s_rt_param_funcs, 3u, s_rt_alpha_spans, 1u, 0u, 0u,
+};
+
+/* A SceKernelSMOption at RT_STOP_OPTION_ADDR: {size, mpIdStack, stackSize, priority,
+ * attribute}. */
+static void rt_write_sm_option(uint32_t size, uint32_t mpid, uint32_t stack_size,
+                               uint32_t priority, uint32_t attr) {
+    MEM_W32(RT_STOP_OPTION_ADDR, size);
+    MEM_W32(RT_STOP_OPTION_ADDR + 4u, mpid);
+    MEM_W32(RT_STOP_OPTION_ADDR + 8u, stack_size);
+    MEM_W32(RT_STOP_OPTION_ADDR + 12u, priority);
+    MEM_W32(RT_STOP_OPTION_ADDR + 16u, attr);
+}
+
+static uint32_t rt_start_with_option(uint32_t uid, uint32_t option) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    cpu.r[7] = RT_STATUS_ADDR;
+    cpu.r[8] = option;
+    return sr_hle_test_start_module(&cpu);
+}
+
+static int rt_param_thread_is(uint32_t priority, uint32_t stack_size, uint32_t attr) {
+    return s_rt_param_start_info_rc == 0 &&
+           strcmp(s_rt_param_start_info.name, "SceModmgrStart") == 0 &&
+           s_rt_param_start_info.initPriority == priority &&
+           s_rt_param_start_info.stackSize == stack_size &&
+           s_rt_param_start_info.attr == attr;
+}
+
+static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
+                                                       const char *alpha_path) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
+    const RtStartParam declared = {RT_START_PARAM_WORD, 0x28u, 0x8000u, 0x00004000u};
+    const RtStartParam outside = {RT_MEM_SPAN, 0x28u, 0x8000u, 0x00004000u};
+    const char *out;
+    uint32_t base = 0;
+    expect(write_runtime_module_prx_full(alpha_path, 1u, 1, RT_EXPORT_NID, "rtplaced", 0u,
+                                         "RtPlacedLib", &declared) &&
+               runtime_module_identity(alpha_path, &s_rt_param_code),
+           "start thread: the fixture module declares a module_start_thread_parameter");
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+    sr_module_code_register(&s_rt_param_code);
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    s_rt_param_start_calls = 0;
+
+    uint32_t uid = rt_load(alpha_guest, 0u);
+    expect(uid != 0u && (uid & 0x80000000u) == 0u &&
+               sr_module_code_is_bound(&s_rt_param_code, &base),
+           "start thread: the module that declares its start thread loads");
+    rt_write_sm_option(20u, 0u, 0u, 0u, 0x80000000u);
+    expect(rt_start_with_option(uid, RT_STOP_OPTION_ADDR) == 0x80020001u &&
+               s_rt_param_start_calls == 0u,
+           "start thread: a start option with an illegal attribute is refused before "
+           "module_start runs");
+    expect(rt_start_with_option(uid, 0u) == 0u && s_rt_param_start_calls == 1u &&
+               rt_param_thread_is(0x28u, 0x8000u, 0x80004000u) &&
+               s_rt_param_start_gp == base + RT_GP_LINK,
+           "start thread: module_start runs at the declared priority, stack size and "
+           "attribute, user mode, with the module's $gp");
+    expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+           "start thread: the declared-thread module stops and unloads");
+
+    uid = rt_load(alpha_guest, 0u);
+    rt_write_sm_option(20u, 2u, 0x10000u, 0x30u, 0x00002000u);
+    expect(uid != 0u && (uid & 0x80000000u) == 0u &&
+               rt_start_with_option(uid, RT_STOP_OPTION_ADDR) == 0u &&
+               s_rt_param_start_calls == 2u &&
+               rt_param_thread_is(0x30u, 0x10000u, 0x80006000u),
+           "start thread: a start option's priority and stack size win over the declared "
+           "ones, and its attribute bits add to the declared attribute");
+    expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+           "start thread: the option-started module stops and unloads");
+
+    expect(write_runtime_module_prx_full(alpha_path, 1u, 1, RT_EXPORT_NID, "rtplaced", 0u,
+                                         "RtPlacedLib", &outside) &&
+               runtime_module_identity(alpha_path, &s_rt_param_code),
+           "start thread: the fixture module declares its start thread outside its image");
+    unsigned modules_before = sr_hle_test_module_count();
+    uint32_t heap_before = sr_hle_test_partition_heap_ptr();
+    rt_capture_begin();
+    uint32_t refused = rt_load(alpha_guest, 0u);
+    out = rt_capture_end();
+    expect(refused == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               strstr(out, "GUEST_MODULE_BOUNDARY: guest-module-start-thread-parameter-refused "
+                           "module=rt-alpha.prx") != NULL &&
+               !sr_module_code_is_bound(&s_rt_param_code, NULL) &&
+               sr_hle_test_module_count() == modules_before &&
+               sr_hle_test_partition_heap_ptr() == heap_before,
+           "start thread: a module_start_thread_parameter outside the image refuses the load "
+           "by name");
 
     hle_test_setenv("SR_REAL_MODULE_START", NULL);
     sr_hle_test_module_reset();
@@ -2985,12 +3170,17 @@ static void test_runtime_placed_modules(void) {
 
     /* Start: module_start runs by default, with the module's own $gp. */
     MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
+    MEM_W32(RT_ARG_ADDR, 0x0a1b2c3du);
+    MEM_W32(RT_ARG_ADDR + 4u, 0x4e5f6071u);
     expect(rt_lifecycle(sr_hle_test_start_module, uid, 8u, RT_ARG_ADDR, RT_STATUS_ADDR) == 0u &&
                s_rt_start_calls == 1u,
            "runtime placement: StartModule runs the translated module_start by default");
     expect(s_rt_start_gp == base + RT_GP_LINK,
            "runtime placement: module_start runs with the module's relocated $gp");
-    expect(s_rt_start_a0 == 8u && s_rt_start_a1 == RT_ARG_ADDR && MEM_R32(RT_STATUS_ADDR) == 0u,
+    /* The start thread gets a copy of the argument block on its own stack (#3359). */
+    expect(s_rt_start_a0 == 8u && s_rt_start_a1 != 0u && s_rt_start_a1 != RT_ARG_ADDR &&
+               s_rt_start_words[0] == 0x0a1b2c3du && s_rt_start_words[1] == 0x4e5f6071u &&
+               MEM_R32(RT_STATUS_ADDR) == 0u,
            "runtime placement: module_start gets the start arguments and reports its status");
     expect(sr_hle_test_started_export(RT_EXPORT_NID) == base + RT_QUERY,
            "runtime placement: the export links once the module has started");
@@ -3592,6 +3782,7 @@ static void test_runtime_placed_modules(void) {
     }
 
     test_runtime_placed_hle_shadow(alpha_guest, alpha_path);
+    test_runtime_placed_start_thread_parameter(alpha_guest, alpha_path);
     test_runtime_placed_guest_owned_library();
     test_runtime_placed_guest_owned_mpeg();
     test_runtime_placed_upper_case_libfont();
@@ -62589,11 +62780,25 @@ static void test_exit_game_ignores_argument_registers(const char *self) {
 static uint32_t s_synth_start_calls = 0;
 static uint32_t s_synth_start_a0 = 0;
 static uint32_t s_synth_start_a1 = 0;
+/* What module_start sees of the thread it runs on: its uid, the thread's
+ * sceKernelReferThreadStatus record, its $gp and the first argument words. */
+static uint32_t s_synth_start_uid = 0;
+static uint32_t s_synth_start_gp = 0;
+static int s_synth_start_info_rc = -1;
+static SrThreadInfo s_synth_start_info;
+static uint32_t s_synth_start_arg_words[3];
 
 static void synth_module_start_fn(CpuState *s) {
     s_synth_start_calls++;
     s_synth_start_a0 = s->r[4];
     s_synth_start_a1 = s->r[5];
+    s_synth_start_gp = s->r[28];
+    s_synth_start_uid = sched_current_uid();
+    memset(&s_synth_start_info, 0, sizeof(s_synth_start_info));
+    s_synth_start_info_rc = sched_thread_info(s_synth_start_uid, &s_synth_start_info);
+    for (unsigned i = 0; i < 3u; i++)
+        s_synth_start_arg_words[i] = s->r[5] && s->r[4] >= (i + 1u) * 4u
+                                   ? MEM_R32(s->r[5] + i * 4u) : 0u;
     s->r[2] = 0x42u;
 }
 
@@ -62701,6 +62906,12 @@ static void test_real_module_start_lifecycle(void) {
            "gate on: synthetic module image range and $gp are recorded");
 
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
+    MEM_W32(0x089a0200u, 0x13572468u);
+    MEM_W32(0x089a0204u, 0x2468ace0u);
+    MEM_W32(0x089a0208u, 0x0f1e2d3cu);
+    extern uint32_t sr_hle_test_scheduled_call_uid(void);
+    s_synth_start_uid = 0u;
+    s_synth_start_gp = 0u;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
     cpu.r[5] = 24u;
@@ -62710,7 +62921,35 @@ static void test_real_module_start_lifecycle(void) {
     expect(ret == 0, "gate on: sceKernelStartModule returns 0 on success");
     expect(s_synth_start_calls == 1, "gate on: module_start executed exactly once");
     expect(s_synth_start_a0 == 24u, "gate on: module_start received arglen in $a0");
-    expect(s_synth_start_a1 == 0x089a0200u, "gate on: module_start received argp in $a1");
+    /* PSP-MODULE-START-001: module_start runs in a thread of its own named SceModmgrStart,
+     * priority 0x20, with a 0x40000-byte stack, and that thread is gone once it returns. The
+     * module manager starts it with the caller's argument block, which StartThread copies
+     * onto the new stack (uOFW modulemgr.c, _StartModule).
+     * MUTANT: run module_start as a nested call on the caller's thread again -- the uid,
+     *   name, priority, stack, $gp and argument-block checks fail. MUTANT: skip the
+     *   sched_delete_thread after the join -- the thread is still there. */
+    expect(s_synth_start_a1 != 0u && s_synth_start_a1 != 0x089a0200u &&
+               s_synth_start_arg_words[0] == 0x13572468u &&
+               s_synth_start_arg_words[1] == 0x2468ace0u &&
+               s_synth_start_arg_words[2] == 0x0f1e2d3cu,
+           "gate on: module_start runs on a guest thread with a copied argp block");
+    expect(s_synth_start_uid != 0u && sr_hle_test_scheduled_call_uid() != 0u &&
+               s_synth_start_uid != sr_hle_test_scheduled_call_uid() &&
+               s_synth_start_info_rc == 0 &&
+               strcmp(s_synth_start_info.name, "SceModmgrStart") == 0 &&
+               s_synth_start_info.initPriority == 0x20u &&
+               s_synth_start_info.stackSize == 0x40000u &&
+               (s_synth_start_info.attr & 0x80000000u) != 0u,
+           "gate on: module_start runs on its own SceModmgrStart thread, priority 0x20, "
+           "0x40000-byte stack, user mode (PSP-MODULE-START-001)");
+    expect(s_synth_start_gp == 0x0aabbccdu,
+           "gate on: module_start thread runs with the module's $gp");
+    {
+        SrThreadInfo gone;
+        expect(s_synth_start_uid != 0u && sched_thread_info(s_synth_start_uid, &gone) != 0,
+               "gate on: the module_start thread is deleted once module_start returns "
+               "(PSP-MODULE-START-001)");
+    }
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x42u,
            "gate on: module_start return status written to status pointer");
 
@@ -62908,7 +63147,7 @@ static void test_prx_stop_entry_boundaries(void) {
  * later behind a module the caller was told is still started. When the caller's join is
  * released while module_stop still runs on its thread, the module stays STOPPING, so a second
  * StopModule cannot run module_stop a second time beside the first.
- * MUTANT: drop the sched_wait_permitted() refusal in module_stop_thread_invoke -- the stop
+ * MUTANT: drop the sched_wait_permitted() refusal in module_entry_thread_invoke -- the stop
  *   thread starts and runs module_stop once dispatch resumes. MUTANT: restore STARTED when the
  *   stop thread is still running -- the second StopModule runs module_stop again. */
 #define STOPJOIN_CALLER_ENTRY 0x089a0400u
@@ -63025,6 +63264,126 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
     sched_run(STOPJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_stopjoin_rc[0] == 0u && s_stopjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STOPPED,
            "stop join: a module_stop thread ending with status 0x800201A4 stops the module once");
+
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    reset_fixture();
+}
+
+/* module_start on a thread of its own (#3359), seen from a caller thread. With dispatch
+ * suspended the caller cannot join the start thread, so the start is refused before
+ * module_start runs and the module stays loaded. When the caller's join is released while
+ * module_start still runs, the module stays STARTING, so a second StartModule answers
+ * MODULE_MGR_BUSY instead of running module_start beside the first. A module_start that ends
+ * its thread with sceKernelExitThread ends only that thread: the caller goes on, and the
+ * status is the exit status.
+ * MUTANT: drop the sched_wait_permitted() refusal in module_entry_thread_invoke -- the start
+ *   thread starts and runs module_start once dispatch resumes. MUTANT: restore the previous
+ *   state when the start thread is still running -- the second StartModule runs module_start
+ *   again. MUTANT: run module_start as a nested call -- its ExitThread ends the caller. */
+#define STARTJOIN_CALLER_ENTRY 0x089a0500u
+#define STARTJOIN_RELEASE_START 0x089a0140u
+#define STARTJOIN_EXIT_START 0x089a0180u
+static uint32_t s_startjoin_uid, s_startjoin_caller, s_startjoin_rc[2];
+static int s_startjoin_dispatch, s_startjoin_caller_done;
+static uint32_t s_startjoin_release_calls, s_startjoin_exit_calls;
+
+static uint32_t startjoin_start_call(CpuState *s) {
+    s->r[4] = s_startjoin_uid;
+    s->r[5] = 0u;
+    s->r[6] = 0u;
+    s->r[7] = SYNTH_MOD_STATUS_ADDR;
+    s->r[8] = 0u;
+    return sr_syscall(s, 0x50f0c1ecu);
+}
+
+static void startjoin_caller_body(CpuState *s) {
+    s_startjoin_caller = sched_current_uid();
+    if (s_startjoin_dispatch) {
+        uint32_t token = sched_suspend_dispatch();
+        s_startjoin_rc[0] = startjoin_start_call(s);
+        sched_resume_dispatch(token);
+    } else {
+        s_startjoin_rc[0] = startjoin_start_call(s);
+        s_startjoin_rc[1] = startjoin_start_call(s);
+    }
+    s_startjoin_caller_done = 1;
+    sched_delay_current(50000u);   /* any start thread still alive runs to its end here */
+}
+
+/* The first call releases its caller's join and keeps running past it. */
+static void startjoin_release_start_fn(CpuState *s) {
+    if (s_startjoin_release_calls++ == 0u) {
+        s->r[4] = s_startjoin_caller;
+        (void)sr_syscall(s, 0x2c34e053u);   /* sceKernelReleaseWaitThread */
+        sched_delay_current(10000u);
+    }
+    s->r[2] = 0u;
+}
+
+/* module_start ends its own thread with sceKernelExitThread(0x55). */
+static void startjoin_exit_start_fn(CpuState *s) {
+    s_startjoin_exit_calls++;
+    s->r[4] = 0x55u;
+    (void)sr_syscall(s, NID_SCE_KERNEL_EXIT_THREAD);
+    s->r[2] = 0x66u;
+}
+
+static void test_module_start_thread_join_boundaries(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    sr_test_register_guest_fn(SYNTH_MOD_START, synth_module_start_fn);
+    sr_test_register_guest_fn(SYNTH_MOD_STOP, synth_module_stop_fn);
+    sr_test_register_guest_fn(STARTJOIN_RELEASE_START, startjoin_release_start_fn);
+    sr_test_register_guest_fn(STARTJOIN_EXIT_START, startjoin_exit_start_fn);
+    sr_test_register_guest_fn(STARTJOIN_CALLER_ENTRY, startjoin_caller_body);
+    s_synth_start_calls = 0;
+    s_startjoin_release_calls = 0;
+    s_startjoin_exit_calls = 0;
+    CpuState cpu;
+
+    s_startjoin_uid = sr_hle_test_register_module("startjoin_dispatch.prx", SYNTH_MOD_START,
+                                                  SYNTH_MOD_STOP);
+    s_startjoin_dispatch = 1;
+    s_startjoin_rc[0] = s_startjoin_rc[1] = 0u;
+    sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
+    expect(s_startjoin_uid != 0u && s_startjoin_rc[0] == SCE_KERNEL_ERROR_CAN_NOT_WAIT &&
+               s_synth_start_calls == 0u,
+           "start join: StartModule with dispatch suspended is refused before module_start runs");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = s_startjoin_uid;
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0 && s_synth_start_calls == 1u,
+           "start join: the refused module is still loaded and starts once afterwards");
+
+    s_startjoin_uid = sr_hle_test_register_module("startjoin_release.prx",
+                                                  STARTJOIN_RELEASE_START, SYNTH_MOD_STOP);
+    s_startjoin_dispatch = 0;
+    s_startjoin_rc[0] = s_startjoin_rc[1] = 0u;
+    sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
+    expect(s_startjoin_uid != 0u && s_startjoin_rc[0] != 0u &&
+               s_startjoin_rc[1] == SCE_KERNEL_ERROR_MODULE_MGR_BUSY,
+           "start join: a released join leaves the module starting, not loaded");
+    expect(s_startjoin_release_calls == 1u,
+           "start join: module_start runs once although the caller's join was released");
+
+    s_startjoin_uid = sr_hle_test_register_module("startjoin_exit.prx", STARTJOIN_EXIT_START,
+                                                  SYNTH_MOD_STOP);
+    s_startjoin_dispatch = 0;
+    s_startjoin_caller_done = 0;
+    s_startjoin_rc[0] = s_startjoin_rc[1] = 0xFFFFFFFFu;
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
+    sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
+    expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
+               s_startjoin_rc[0] == 0u &&
+               s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED,
+           "start join: a module_start that calls sceKernelExitThread ends its own thread, "
+           "not the caller's");
+    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x55u,
+           "start join: the status is the start thread's exit status");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();
@@ -74922,6 +75281,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_real_module_start_lifecycle();
     test_prx_stop_entry_boundaries();
     test_module_stop_join_failure_keeps_stop_single();
+    test_module_start_thread_join_boundaries();
     test_late_prx_unload_reload_lifecycle();
     test_self_stop_unload_measured_forms();
     test_module_without_entry_runs_no_code();
