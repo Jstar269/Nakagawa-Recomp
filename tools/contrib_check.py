@@ -1202,6 +1202,10 @@ def _bounded_process(command: list[str], *, timeout: int) -> subprocess.Complete
         with _UNIT_LIVE_LOCK:
             _UNIT_LIVE.add(test)
         try:
+            # An interrupt that came while the process was being created stopped only the
+            # processes registered then, so this one is stopped here, by the finally below.
+            if _UNIT_INTERRUPTED.is_set():
+                raise _UnitInterrupted
             try:
                 returncode = test.process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
