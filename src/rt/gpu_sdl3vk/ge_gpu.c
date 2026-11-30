@@ -1071,7 +1071,9 @@ static unsigned long s_cnt_target_failed = 0;      /* primitives handed to ge.c 
  * the handover at the start of a run (a run that ended still serves), 2 does not end the run at
  * GPU work, 3 does not end it when the colour target (fbp) changes, 4 does not end it at a
  * readback or a present, 5 never uses the run (one handover per primitive), 6 does not end it at a
- * flush, 7 does not end it when the depth surface (zbp, zbw) changes. */
+ * flush, 7 does not end it when the depth surface (zbp, zbw) changes, 8 does not end it at a
+ * target upload or a GPU block transfer, 9 does not end it when the colour stride (fbw) changes,
+ * 10 does not end it when the movie clock or tracking changes. */
 #ifndef SR_GPU_HANDOVER_MUTANT
 #define SR_GPU_HANDOVER_MUTANT 0
 #endif
@@ -3814,7 +3816,9 @@ static int target_upload(Target *t) {
 #endif
     if (!upload_finish(&upload, SR_PERF_GE_TARGET_UPLOAD)) return 0;
     t->gpu_valid = 1;
+#if SR_GPU_HANDOVER_MUTANT != 8
     handover_run_end(HANDOVER_END_GPU);
+#endif
     t->cpu_n = 0;                          /* the whole image now holds guest VRAM */
     t->render_gen++; t->cseq = ++s_write_seq;                       /* image content changed (snapshot reuse check) */
     target_note_clean(t);                  /* VRAM is the source: in sync by definition */
@@ -8991,9 +8995,10 @@ static int handover_run_holds(void) {
     const GeState *g = s_ge;
     return (s_handover_run.on || SR_GPU_HANDOVER_MUTANT == 1) &&
            (s_handover_run.fbp == g->fbp || SR_GPU_HANDOVER_MUTANT == 3) &&
-           s_handover_run.fbw == g->fbw && s_handover_run.fbfmt == g->fbfmt &&
+           (s_handover_run.fbw == g->fbw || SR_GPU_HANDOVER_MUTANT == 9) && s_handover_run.fbfmt == g->fbfmt &&
            ((s_handover_run.zbp == g->zbp && s_handover_run.zbw == g->zbw) || SR_GPU_HANDOVER_MUTANT == 7) &&
-           s_handover_run.movie_clock == sr_movie_clock() && s_handover_run.movie_tracking == sr_movie_tracking();
+           ((s_handover_run.movie_clock == sr_movie_clock() && s_handover_run.movie_tracking == sr_movie_tracking()) ||
+            SR_GPU_HANDOVER_MUTANT == 10);
 }
 
 static int software_fallback_handover_once(int reason) {
@@ -10018,7 +10023,9 @@ static int hook_xfer(uint32_t startdata) {
     sr_vram_mark_renderer_pending();
     dst->lru = s_lru++;
     s_cnt_xferblit++;
+#if SR_GPU_HANDOVER_MUTANT != 8
     handover_run_end(HANDOVER_END_GPU);
+#endif
     return 1;
 }
 

@@ -6845,8 +6845,8 @@ static int coherence_run_points(void) {
  * run, with one per primitive (the run off, SR_GPU_HANDOVER_RUN_DISABLE's path), and through ge.c
  * alone. Both colour targets and both depth surfaces must be byte-identical on all three, and the
  * run must make exactly the cell's number of handovers, where the per-primitive path makes one per
- * line, and the same target readbacks and uploads as that path (a handover the run skips has nothing
- * to copy). Each list fills every depth surface it tests before its first depth-tested draw. Cells:
+ * line, the same target readbacks and uploads as that path (a handover the run skips has nothing
+ * to copy), and the same movie decisions at its presents. Each list fills every depth surface it tests before its first depth-tested draw. Cells:
  *  - run: a GPU sprite and depth fill, then one PRIM of HOR_RUN_LINES lines: 1 handover;
  *  - mixed: line PRIMs with GPU sprites between them over the same pixels: one per line PRIM (3);
  *  - targets: lines on target A, then lines on target B, which the GPU drew, after an fbp change
@@ -6858,7 +6858,20 @@ static int coherence_run_points(void) {
  *  - readback: one PRIM of lines that sample target B, which the GPU drew: the first line's
  *    texel reads write B back to guest VRAM, which ends the run: 2;
  *  - present: a list that stalls between two line PRIMs, and target B presented at the stall: 2;
- *  - lists: two lists of lines, the first one's end between them: 2.
+ *  - lists: two lists of lines, the first one's end between them: 2;
+ *  - xfer: lines on target A, then a GE block transfer on the GPU from target B (which the GPU drew)
+ *    into A, then lines on A that texture from VRAM no target holds: 2. The transfer uploads A and
+ *    copies into its image, so the second lines need A's pixels written back first. A run kept
+ *    past the copy draws them over guest VRAM without that write-back, and the VRAM write hooks
+ *    then patch A's image line by line: more uploads than the per-primitive path;
+ *  - fbw: with zbw 0 (ge.c's depth stride is then fbw), lines on A at stride 512 with the depth
+ *    test off, then at stride 256 on the depth surface the GPU filled at that stride with a depth
+ *    the lines fail: 2 (only fbw changes between them);
+ *  - movie: with movie tracking on, lines on A, a movie picture noted in A's rows 40 on at a list
+ *    stall (the movie clock steps), then lines scissored to rows 0 to 39, and A presented: 2. The
+ *    handover moves A's movie clock to the new one, so the present shows no movie frame; without
+ *    it, the present would take the picture for a movie frame. The presents' movie decisions must
+ *    agree.
  * Last, SR_GPU_HANDOVER_RUN_DISABLE=1 must turn the run off and an unset switch leave it on. */
 #define HOR_FB_A 0x140000u                 /* 5551 colour targets, stride 512 (VRAM offsets) */
 #define HOR_FB_B 0x088000u
@@ -6866,19 +6879,28 @@ static int coherence_run_points(void) {
 #define HOR_Z2 0x1B0000u
 #define HOR_SPAN (512u * FB_H * 2u)        /* one target's or depth surface's bytes */
 #define HOR_RUN_LINES 2000u
-enum { HOR_RUN, HOR_MIXED, HOR_TARGETS, HOR_DEPTHS, HOR_READBACK, HOR_PRESENT, HOR_LISTS, HOR_CELLS };
+#define HOR_MOVIE_ROW 40u                  /* the movie cell's picture: rows 40 on of target A */
+enum { HOR_RUN, HOR_MIXED, HOR_TARGETS, HOR_DEPTHS, HOR_READBACK, HOR_PRESENT, HOR_LISTS, HOR_XFER, HOR_FBW,
+       HOR_MOVIE, HOR_CELLS };
 
 static int pcache_set_env(const char *name, const char *value);
 
-static void hor_fb(StpList *l, uint32_t off) {
+static void hor_fbw(StpList *l, uint32_t off, uint32_t stride) {
     stp_emit(l, 0x9C, (0x04000000u | off) & 0x00FFFFFFu);
-    stp_emit(l, 0x9D, 512u | 0x040000u);
+    stp_emit(l, 0x9D, stride | 0x040000u);
 }
 
-static void hor_zb(StpList *l, uint32_t off) {
+static void hor_fb(StpList *l, uint32_t off) { hor_fbw(l, off, 512u); }
+
+static void hor_zbw(StpList *l, uint32_t off, uint32_t stride) {
     stp_emit(l, 0x9E, off & 0x00FFFFFFu);
-    stp_emit(l, 0x9F, 512u | 0x040000u);
+    stp_emit(l, 0x9F, stride | 0x040000u);
 }
+
+static void hor_zb(StpList *l, uint32_t off) { hor_zbw(l, off, 512u); }
+
+/* The scissor's right and bottom edges (the left and top stay 0). */
+static void hor_scissor(StpList *l, uint32_t x1, uint32_t y1) { stp_emit(l, 0xD5, (y1 << 10) | x1); }
 
 /* The texture: the 512 x 256 texels of the target at `off`, 5551, clamped, REPLACE of RGB (the
  * line's alpha blends it), nearest or linear. */
@@ -7019,14 +7041,54 @@ static void hor_list(int cell, uint32_t *stall, unsigned *soft, unsigned *want) 
         *stall = 0x08040000u + 4u * (uint32_t)l.p;
         hor_lines(&l, &vaddr, 300u, 0x6100u, 24000.0f, HOR_FB_A, 0);
         break;
-    default: {                                             /* HOR_LISTS */
+    case HOR_LISTS:
         hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
         hor_lines(&l, &vaddr, 300u, 0x7000u, 24000.0f, HOR_FB_A, 0);
         stp_end(&l);
         hor_begin(&l, 0x08050000u);
         hor_lines(&l, &vaddr, 300u, 0x7100u, 24000.0f, HOR_FB_A, 0);
         break;
+    case HOR_XFER: {
+        const uint32_t src = 0x04000000u | HOR_FB_B, dst = 0x04000000u | HOR_FB_A;
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_fb(&l, HOR_FB_B);
+        hor_gpu_sprite(&l, &vaddr, 0, 0xFF30A0E0u, 0.0f, 0.0f, 480.0f, (float)FB_H, 20000.0f);
+        hor_fb(&l, HOR_FB_A);
+        hor_lines(&l, &vaddr, 300u, 0x8000u, 24000.0f, HOR_FB_A, 0);
+        /* B (200 x 120 from 60,40) to A at 100,60: both targets on the GPU, so hook_xfer copies. */
+        stp_emit(&l, 0xB2, src & 0x00FFFFF0u);
+        stp_emit(&l, 0xB3, 512u | ((src & 0xFF000000u) >> 8));
+        stp_emit(&l, 0xB4, dst & 0x00FFFFF0u);
+        stp_emit(&l, 0xB5, 512u | ((dst & 0xFF000000u) >> 8));
+        stp_emit(&l, 0xEB, 60u | (40u << 10));
+        stp_emit(&l, 0xEC, 100u | (60u << 10));
+        stp_emit(&l, 0xEE, 199u | (119u << 10));
+        stp_emit(&l, 0xEA, 0);                             /* 16-bit */
+        /* Texels from Z2, which no target or GPU surface holds: no texel read writes a target back. */
+        hor_lines(&l, &vaddr, 300u, 0x8100u, 24000.0f, HOR_Z2, 0);
+        break;
     }
+    case HOR_FBW:
+        hor_zbw(&l, HOR_Z2, 0);                            /* the depth stride is fbw */
+        hor_fbw(&l, HOR_FB_B, 256u);
+        hor_scissor(&l, 255u, FB_H - 1u);
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 256.0f, (float)FB_H, 60000.0f);   /* Z2 at stride 256 */
+        hor_fb(&l, HOR_FB_A);
+        hor_scissor(&l, FB_W - 1u, FB_H - 1u);
+        stp_emit(&l, 0x23, 0);                             /* depth test off: Z2 at stride 512 untouched */
+        hor_lines(&l, &vaddr, 300u, 0x9000u, 24000.0f, HOR_FB_A, 0);
+        hor_fbw(&l, HOR_FB_A, 256u);                       /* only fbw changes: Z2 at stride 256 */
+        hor_scissor(&l, 255u, FB_H - 1u);
+        stp_emit(&l, 0x23, 1);
+        hor_lines(&l, &vaddr, 300u, 0x9100u, 24000.0f, HOR_FB_A, 0);
+        break;
+    default:                                               /* HOR_MOVIE */
+        hor_gpu_sprite(&l, &vaddr, 1, 0, 0.0f, 0.0f, 480.0f, (float)FB_H, 16384.0f);
+        hor_lines(&l, &vaddr, 300u, 0xA000u, 24000.0f, HOR_FB_A, 0);
+        *stall = 0x08040000u + 4u * (uint32_t)l.p;
+        hor_scissor(&l, FB_W - 1u, HOR_MOVIE_ROW - 1u);    /* the picture's rows stay as noted */
+        hor_lines(&l, &vaddr, 300u, 0xA100u, 24000.0f, HOR_FB_A, 0);
+        break;
     }
     stp_emit(&l, 0x1E, 0);
     stp_emit(&l, 0x21, 0);
@@ -7037,7 +7099,10 @@ static void hor_list(int cell, uint32_t *stall, unsigned *soft, unsigned *want) 
 /* Run `cell` from a fresh guest VRAM: `path` 0 through ge.c alone, 1 with one handover per
  * primitive, 2 with one per run. `out` gets targets A and B and depth surfaces Z1 and Z2, as guest
  * VRAM holds them after every GPU and ge.c copy is written back. */
-typedef struct HorCounts { unsigned long long made, skipped, fallback_readbacks; unsigned long readbacks, uploads; } HorCounts;
+typedef struct HorCounts {
+    unsigned long long made, skipped, fallback_readbacks;
+    unsigned long readbacks, uploads, movie_frames;   /* movie_frames: presents shown as a target's movie frame */
+} HorCounts;
 
 static void hor_run(int cell, int path, uint8_t *out, HorCounts *c) {
     static const uint32_t spans[4] = { HOR_FB_A, HOR_FB_B, HOR_Z1, HOR_Z2 };
@@ -7058,6 +7123,9 @@ static void hor_run(int cell, int path, uint8_t *out, HorCounts *c) {
     const unsigned long readbacks0 = s_cnt_readback, uploads0 = s_cnt_upload;
     unsigned long long fallback0 = 0;
     for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) fallback0 += s_replay_stats.fallback_readbacks[r];
+    const int saved_tracking = sr_movie_tracking();
+    unsigned long movie0 = 0;
+    gegpu_movie_counts(NULL, NULL, &movie0);
     ge_set_gpu_hooks(path ? &k_hooks : NULL);
     if (cell == HOR_PRESENT) {
         g_ge_stall_addr = stall;
@@ -7065,6 +7133,18 @@ static void hor_run(int cell, int path, uint8_t *out, HorCounts *c) {
         g_ge_stall_addr = 0;
         if (path) (void)gegpu_present(0x04000000u | HOR_FB_B, 1, 512u);
         (void)ge_run_list(next, 1);
+    } else if (cell == HOR_MOVIE) {
+        sr_movie_set_tracking(0);                          /* no note from an earlier path */
+        sr_movie_set_tracking(1);
+        g_ge_stall_addr = stall;
+        const uint32_t next = ge_run_list(0x08040000u, 0);
+        g_ge_stall_addr = 0;
+        /* A decoder's picture over A's rows from HOR_MOVIE_ROW: the movie clock steps. */
+        sr_movie_note_picture(0x4D564945u, 0x04000000u | (HOR_FB_A + HOR_MOVIE_ROW * 512u * 2u), 512u, 1u,
+                              480u, FB_H - HOR_MOVIE_ROW);
+        (void)ge_run_list(next, 1);
+        if (path) (void)gegpu_present(0x04000000u | HOR_FB_A, 1, 512u);
+        sr_movie_set_tracking(saved_tracking);
     } else {
         (void)ge_run_list(0x08040000u, 0);
         if (cell == HOR_LISTS) (void)ge_run_list(0x08050000u, 0);
@@ -7077,6 +7157,8 @@ static void hor_run(int cell, int path, uint8_t *out, HorCounts *c) {
     c->fallback_readbacks = 0;
     for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) c->fallback_readbacks += s_replay_stats.fallback_readbacks[r];
     c->fallback_readbacks -= fallback0;
+    gegpu_movie_counts(NULL, NULL, &c->movie_frames);
+    c->movie_frames -= movie0;
     s_handover_run_mode = saved_mode;
     /* ge.c's depth first, then the GPU's: a GPU surface newer than ge.c's copy is written over it. */
     (void)ge_zbuf_materialize_current();
@@ -7109,7 +7191,7 @@ static unsigned hor_diff(const char *cell, const char *what, const uint8_t *a, c
 
 static int coherence_run_handover_run(void) {
     static const char *const names[HOR_CELLS] = { "run", "mixed", "targets", "depths", "readback",
-                                                  "present", "lists" };
+                                                  "present", "lists", "xfer", "fbw", "movie" };
     const size_t bytes = 4u * (size_t)HOR_SPAN;
     uint8_t *run_out = (uint8_t *)malloc(bytes), *item_out = (uint8_t *)malloc(bytes);
     uint8_t *ge_out = (uint8_t *)malloc(bytes);
@@ -7150,12 +7232,18 @@ static int coherence_run_handover_run(void) {
         /* The handovers a run skips have nothing to copy: the same readbacks and uploads happen. The
          * present cell's present may copy for reasons of its own (the host twin's), so there only
          * the handovers' own readbacks are compared. */
-        if ((cell != HOR_PRESENT && (run.readbacks != item.readbacks || run.uploads != item.uploads)) ||
+        if ((cell != HOR_PRESENT && cell != HOR_MOVIE &&
+             (run.readbacks != item.readbacks || run.uploads != item.uploads)) ||
             run.fallback_readbacks != item.fallback_readbacks) {
             fprintf(stderr, "gpu coherence selftest [handover-run]: %s: the run made %lu readbacks (%llu at a "
                             "handover) and %lu uploads, the per-primitive path %lu (%llu) and %lu\n", name,
                     run.readbacks, run.fallback_readbacks, run.uploads, item.readbacks, item.fallback_readbacks,
                     item.uploads);
+            ok = 0;
+        }
+        if (run.movie_frames != item.movie_frames) {
+            fprintf(stderr, "gpu coherence selftest [handover-run]: %s: the run's presents showed %lu movie frames, "
+                            "the per-primitive path's %lu\n", name, run.movie_frames, item.movie_frames);
             ok = 0;
         }
         if (hor_diff(name, "the per-primitive path", run_out, item_out)) ok = 0;

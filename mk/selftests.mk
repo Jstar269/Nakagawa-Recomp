@@ -1396,12 +1396,14 @@ gpu-coherence-pcache-mutant: shader-verify $(RT_GE_O)
 # primitives: 1 skips the handover at the start of a run (a run that ended still serves), 2 does not
 # end the run at GPU work, 3 does not end it when the colour target (fbp) changes, 4 does not end it
 # at a readback or a present, 5 never uses the run (one handover per primitive), 6 does not end it at a
-# flush (a list end), and 7 does not end it when the depth surface (zbp, zbw) changes. Each builds its
-# own binary and must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and
-# fails the target with status 77.
+# flush (a list end), 7 does not end it when the depth surface (zbp, zbw) changes, 8 does not end it at
+# a target upload or a GPU block transfer, 9 does not end it when the colour stride (fbw) changes, and
+# 10 does not end it when the movie clock or tracking changes. Each builds its own binary and must fail
+# with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with
+# status 77.
 gpu-handover-run-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10; do \
 		case $$m in \
 			1) kill="handover-run\]: mixed: colour of target A differs from the per-primitive path in [1-9]";; \
 			2) kill="handover-run\]: mixed: colour of target A differs from the per-primitive path in [1-9]";; \
@@ -1409,7 +1411,10 @@ gpu-handover-run-mutants: shader-verify $(RT_GE_O)
 			4) kill="handover-run\]: readback: 1 handovers .* want 2 .*handover-run\]: present: 1 handovers .* want 2";; \
 			5) kill="handover-run\]: run: 2000 handovers and 0 skipped for 2000 software primitives, want 1 and 1999";; \
 			6) kill="handover-run\]: lists: 1 handovers and 599 skipped for 600 software primitives, want 2 and 598";; \
-			*) kill="handover-run\]: depths: colour of target A differs from the per-primitive path in [1-9]";; \
+			7) kill="handover-run\]: depths: colour of target A differs from the per-primitive path in [1-9]";; \
+			8) kill="handover-run\]: xfer: the run made [0-9]+ readbacks \([0-9]+ at a handover\) and [0-9]+ uploads, the per-primitive path";; \
+			9) kill="handover-run\]: fbw: colour of target A differs from the per-primitive path in [1-9]";; \
+			*) kill="handover-run\]: movie: the run's presents showed 1 movie frames, the per-primitive path's 0";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_handover_mutant$$m.exe; \
 		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_HANDOVER_MUTANT=$$m -ffunction-sections -fdata-sections \
