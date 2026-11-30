@@ -51,6 +51,8 @@ MAX_LINE_CHARS = 4096
 #: Carry-over characters preserved across continuation pieces of an overlong stderr line so
 #: unanchored markers (FATAL, ROUTE_OK, AUDIOSTAT_*) straddling a read boundary are still seen
 #: (>= 64 chars; 256 also spans full AUDIOSTAT_HOST / AUDIOSTAT_DRIFT tokens in O(1) memory).
+#: A row still open at a boundary is carried whole, up to MAX_LINE_CHARS + LINE_CARRY_CHARS
+#: characters (_find_piece_matches).
 LINE_CARRY_CHARS = 256
 
 FATAL_PATTERNS = (
@@ -457,19 +459,57 @@ def check_compat_patches(report: Report, text: str, counts_only: bool) -> None:
     report.add("compat_patches", None, "no COMPAT_PATCH_REPORT in the log (build predates #1274?)")
 
 
-def _iter_log_pieces(path: Path) -> Iterator[tuple[str, str, bool, bool, int, int]]:
+@dataclass
+class _LineState:
+    """What the matchers of one physical line hand from one piece of it to the next.
+
+    ``resume`` maps each pattern to where, in the line, its last judged match ended; ``hold`` is
+    the offset in the current piece of the earliest text a later piece must still see, set by the
+    matchers; ``offset`` is where the current piece starts in its line.
+    """
+
+    resume: dict[re.Pattern[str], int] = field(default_factory=dict)
+    hold: int | None = None
+    offset: int = 0
+
+
+def _iter_log_pieces(
+    path: Path, state: _LineState | None = None
+) -> Iterator[tuple[str, str, bool, bool, int, int]]:
     """Stream physical lines from *path* as bounded pieces with carry-over.
 
-    Yields ``(piece, line_head, is_first, is_final, carry_len, carry_limit)`` while
-    requesting at most ``MAX_LINE_CHARS + 1`` characters per ``readline`` call.
+    Yields ``(piece, line_head, is_first, is_final, offset, carry_limit)`` while requesting at
+    most ``MAX_LINE_CHARS + 1`` characters per ``readline`` call. A later piece of a line starts
+    with the end of the piece before it: the last ``carry_limit`` characters, or from
+    ``state.hold`` when a matcher set it earlier, but never more than ``MAX_LINE_CHARS +
+    carry_limit`` characters, so a piece is at most ``2 * MAX_LINE_CHARS + carry_limit + 1``
+    characters long.
     """
+    if state is None:
+        state = _LineState()
     limit = MAX_LINE_CHARS + 1
     carry_limit = min(LINE_CARRY_CHARS, MAX_LINE_CHARS)
+
+    def start_line() -> None:
+        state.resume.clear()
+        state.hold = None
+        state.offset = 0
+
+    def carried(piece: str) -> str:
+        keep = len(piece) - carry_limit
+        if state.hold is not None:
+            keep = min(keep, state.hold)
+        keep = max(keep, len(piece) - MAX_LINE_CHARS - carry_limit)
+        state.hold = None
+        state.offset += keep
+        return piece[keep:]
+
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         while True:
             chunk = handle.readline(limit)
             if not chunk:
                 return
+            start_line()
             if chunk.endswith("\n") or len(chunk) < limit:
                 text = chunk.rstrip("\r\n")
                 yield text, text[:120], True, True, 0, carry_limit
@@ -481,50 +521,61 @@ def _iter_log_pieces(path: Path) -> Iterator[tuple[str, str, bool, bool, int, in
                 yield text, text[:120], True, True, 0, carry_limit
                 return
             yield chunk, line_head, True, False, 0, carry_limit
-            tail = chunk[-carry_limit:] if carry_limit > 0 else ""
+            tail = carried(chunk)
             while True:
                 if nxt.endswith("\n") or len(nxt) < limit:
                     body = nxt.rstrip("\r\n")
-                    yield tail + body, line_head, False, True, len(tail), carry_limit
+                    yield tail + body, line_head, False, True, state.offset, carry_limit
                     break
                 after = handle.readline(limit)
                 if not after:
                     body = nxt.rstrip("\r\n")
-                    yield tail + body, line_head, False, True, len(tail), carry_limit
+                    yield tail + body, line_head, False, True, state.offset, carry_limit
                     return
                 piece = tail + nxt
-                yield piece, line_head, False, False, len(tail), carry_limit
-                tail = piece[-carry_limit:] if carry_limit > 0 else ""
+                yield piece, line_head, False, False, state.offset, carry_limit
+                tail = carried(piece)
                 nxt = after
 
 
 def _find_piece_matches(
     pattern: re.Pattern[str],
     piece: str,
-    carry_len: int,
     is_final: bool,
     carry_limit: int,
-    resume: dict[re.Pattern[str], int],
-) -> Iterator[re.Match[str]]:
-    """Yield each match in *piece* once across the pieces of one line.
+    state: _LineState,
+) -> list[re.Match[str]]:
+    """Return the matches of *pattern* in *piece* that are judged here, each once per line.
 
-    The last ``carry_limit`` characters of a piece that is not the line's final piece begin the
-    next piece. A match that starts there is left to the next piece, where the rest of its row
-    follows it: judged here it could end early (an optional ``queued=... lead_ms=...`` tail cut by
-    the piece boundary) and then match again, whole, in the carried text. So is a match that runs
-    to the end of the piece, whose last number the boundary may have cut. A match judged here can
-    still end inside the carried text (the lazy ``AUDIOSTAT_DRIFT`` runs from a row with no tail to
-    the next row's tail), so *resume* keeps, per pattern, where in the next piece the last judged
-    match ended, and the next piece searches from there, as a read of the whole line would.
+    A read of the whole line is the reference. In a piece that is not the line's last, a match
+    that ends inside the last ``carry_limit`` characters is not judged yet: the boundary may have
+    cut its last number or its optional ``queued=... lead_ms=...`` tail. Neither is the text from
+    the first place this pattern could still start a match (its literal marker) onwards, since the
+    rest of that match may come in a later piece: the lazy ``AUDIOSTAT_DRIFT`` runs from a row with
+    no tail to the next tail, however far along the line it is. Both set ``state.hold``, so the
+    next piece starts at that text, and ``state.resume`` makes the next piece search from where
+    the last judged match ended, as the whole-line read does. Each reading is therefore counted
+    once, with its complete numbers, for every row up to ``MAX_LINE_CHARS`` characters long whose
+    optional tail is shorter than ``carry_limit``. The carried text never grows past
+    ``MAX_LINE_CHARS + carry_limit`` characters: a longer match that a boundary cuts is not
+    counted, never counted with a cut number.
     """
-    start = resume.get(pattern, 0) if carry_len else 0
-    resume[pattern] = 0
-    defer_from = len(piece) - carry_limit if not is_final and carry_limit > 0 else len(piece) + 1
-    for match in pattern.finditer(piece, start):
-        if match.start() >= defer_from or (not is_final and match.end() == len(piece)):
-            continue
-        resume[pattern] = max(0, match.end() - defer_from)
-        yield match
+    pos = max(0, state.resume.get(pattern, 0) - state.offset)
+    if is_final:
+        return list(pattern.finditer(piece, pos))
+    judged: list[re.Match[str]] = []
+    settled_to = len(piece) - carry_limit
+    for match in pattern.finditer(piece, pos):
+        if match.end() > settled_to:
+            break
+        judged.append(match)
+        pos = match.end()
+    state.resume[pattern] = state.offset + pos
+    marker = re.match(r"[\w: ]*", pattern.pattern)
+    hold = piece.find(marker.group() if marker else "", pos)
+    if hold >= 0 and (state.hold is None or hold < state.hold):
+        state.hold = hold
+    return judged
 
 
 def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> None:
@@ -542,18 +593,16 @@ def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> No
     windows: list[tuple[str, ...]] = []
     drift_readings: list[tuple[str, str]] = []
 
-    resume: dict[re.Pattern[str], int] = {}
-    for piece, line_head, is_first, is_final, carry_len, carry_limit in _iter_log_pieces(path):
+    state = _LineState()
+    for piece, line_head, is_first, is_final, _offset, carry_limit in _iter_log_pieces(path, state):
         matched_fatal = [p for p in FATAL_PATTERNS if p in piece]
         if matched_fatal:
             fatal_hits.add(line_head)
             fatal_kinds.update(matched_fatal)
         if route_ok is None:
-            for match in _find_piece_matches(
-                ROUTE_OK, piece, carry_len, is_final, carry_limit, resume
-            ):
-                route_ok = match
-                break
+            route_matches = _find_piece_matches(ROUTE_OK, piece, is_final, carry_limit, state)
+            if route_matches:
+                route_ok = route_matches[0]
         if is_first:
             if not route_narration and piece.startswith("ROUTE"):
                 route_narration = True
@@ -569,31 +618,31 @@ def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> No
             host.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_HOST, piece, carry_len, is_final, carry_limit, resume
+                    AUDIOSTAT_HOST, piece, is_final, carry_limit, state
                 )
             )
             pushes.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_PUSH, piece, carry_len, is_final, carry_limit, resume
+                    AUDIOSTAT_PUSH, piece, is_final, carry_limit, state
                 )
             )
             callbacks.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_CB, piece, carry_len, is_final, carry_limit, resume
+                    AUDIOSTAT_CB, piece, is_final, carry_limit, state
                 )
             )
             windows.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_WIN, piece, carry_len, is_final, carry_limit, resume
+                    AUDIOSTAT_WIN, piece, is_final, carry_limit, state
                 )
             )
             drift_readings.extend(
                 (match.group(1), match.group(2))
                 for match in _find_piece_matches(
-                    AUDIOSTAT_DRIFT, piece, carry_len, is_final, carry_limit, resume
+                    AUDIOSTAT_DRIFT, piece, is_final, carry_limit, state
                 )
             )
 
