@@ -881,7 +881,7 @@ def _embedded_prx_claim(stream, file_size: int, lba: int, room: int) -> int | No
         return None
     section_table = struct.unpack_from("<I", header, 0x20)[0]
     entry_size, count = struct.unpack_from("<HH", header, 0x2E)
-    size = section_table + entry_size * count
+    size: int = section_table + entry_size * count
     if not count or size > min(room, MAX_GUEST_MODULE_BYTES):
         return None
     return size

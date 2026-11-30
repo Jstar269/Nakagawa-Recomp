@@ -1467,7 +1467,8 @@ int main(int argc, char **argv) {
 
         def counted(stream, file_size: int, lba: int, size: int, offset: int, count: int) -> bytes:
             requested[0] += count
-            return read_extent(stream, file_size, lba, size, offset, count)
+            data: bytes = read_extent(stream, file_size, lba, size, offset, count)
+            return data
 
         with patch.object(nk_cli, "_read_iso_extent", counted), \
                 patch.object(iso_inspect, "_read_iso_extent", counted):
