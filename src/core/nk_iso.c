@@ -617,14 +617,17 @@ int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index
     return scanned < 0 ? -1 : wanted.result;
 }
 
+/* The directories above a module root: the disc root and PSP_GAME. */
+#define NK_ISO_MODULE_PATH_ABOVE_ROOT 2u
+
 typedef struct {
     NkIsoReader *reader;
     NkIsoModuleWalkCallback callback;
     void *userdata;
     size_t directories_visited;
-    /* The LBA of the directory being walked and of each directory above it, from the module
-     * root down. A directory that names one of them is a cycle. */
-    uint32_t path_lbas[NK_ISO_MODULE_TREE_MAX_DEPTH + 1u];
+    /* The LBA of the disc root, of PSP_GAME, and from the module root down of each directory
+     * to the one being walked. A directory that names one of them is a cycle. */
+    uint32_t path_lbas[NK_ISO_MODULE_PATH_ABOVE_ROOT + NK_ISO_MODULE_TREE_MAX_DEPTH + 1u];
 } NkIsoModuleWalkContext;
 
 /* One directory of the walk while its records are reported. */
@@ -686,7 +689,7 @@ static bool nk_iso_walk_module_record(const NkIsoDirRecord *record, void *userda
             level->status = NK_ISO_MODULE_WALK_INVALID_TREE;
             return false;
         }
-        for (unsigned above = 0; above <= level->depth; above++) {
+        for (unsigned above = 0; above <= NK_ISO_MODULE_PATH_ABOVE_ROOT + level->depth; above++) {
             if (context->path_lbas[above] == child_lba) {
                 level->status = NK_ISO_MODULE_WALK_INVALID_TREE;
                 return false;
@@ -719,7 +722,7 @@ static NkIsoModuleWalkStatus nk_iso_walk_module_directory(
     if (nk_iso_read_directory(context->reader, lba, size, &records) != NK_OK) {
         return NK_ISO_MODULE_WALK_INVALID_TREE;
     }
-    context->path_lbas[depth] = lba;
+    context->path_lbas[NK_ISO_MODULE_PATH_ABOVE_ROOT + depth] = lba;
     NkIsoModuleWalkLevel level = {
         context, directory, records, size, depth, NK_ISO_MODULE_WALK_OK
     };
@@ -809,6 +812,8 @@ NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
                                   root_is_directory)) {
         return NK_ISO_MODULE_WALK_INVALID_TREE;
     }
+    context.path_lbas[0] = reader->root_lba;
+    context.path_lbas[1] = psp_game_lba;
 
     for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
         uint32_t lba = 0, size = 0;
