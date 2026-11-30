@@ -876,6 +876,7 @@ The diagnostic does not skip guest work or change GE execution.
 | `SR_PADSCRIPT_READ_BUDGET=N` | Vblanks a scripted press may wait for the guest to read it before the run fails (default 1800; a press whose width is in guest reads may wait for all of them); not a whole number >= 1 refuses the script |
 | `SR_OSK_SCRIPT=FILE` | Scripted on-screen-keyboard answers, one per input field in order (`CANCEL` answers that field as cancelled) |
 | `SR_OSK_TEXT=TEXT` | Answer every on-screen-keyboard field with the same text |
+| `SR_DIALOG_UI=0\|1` | The message dialog and the savedata list in the game window: `0` never shows them (each is answered at once), `1` shows them in a hidden or scripted run too, where a pad script answers them ([below](#the-message-dialog-and-the-save-list-in-the-game-window)) |
 | `SR_NOINPUT=1` | Disable the automatic START pulse; live and scripted input still work |
 | `SR_ROUTE_LEARN=1` | Print the route signature of every sampled and captured frame (`ROUTE_SIG v=<n> <hex>`) |
 | `SR_ROUTE_NO_EXIT=1` | Do not terminate on a route failure (executable regression tests only) |
@@ -988,6 +989,35 @@ Otherwise Windows uses its native input box when the presenter cannot draw the k
 that fallback, a live field stops the run at `osk-host-unavailable` without supplying an answer or
 changing the field's output. If SDL refuses the surface or renderer after opening a keyboard, the log
 names the SDL error and the next poll uses the same host rules.
+
+### The message dialog and the save list in the game window
+
+On the SDL3/Vulkan presenter a game's message dialog (`sceUtilityMsgDialog`) and its savedata
+list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`) are drawn in the game window, over the dimmed frame
+(`src/rt/msgdialog_overlay.c` and `src/rt/dialog_ui.c` for the state, `src/rt/gpu_sdl3vk/ace_ui.c`
+for the drawing), and a person answers them:
+
+- **Message dialog.** Left and Right move between Yes and No, Cross (Enter, X) confirms, and
+  Circle (Esc, Z) answers No. The cursor starts on the game's default button. A dialog with OK
+  alone is confirmed with Cross and cannot be cancelled. An error dialog shows `Game error 0x...`
+  with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
+  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP).
+- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
+  onto a row that already holds a save asks "Overwrite this save data?" first, and every delete
+  asks "Delete this save data?"; both questions start on No.
+
+While a dialog is open the game's pad reads nothing and guest time keeps running, as under the
+keyboard, and Esc answers the dialog instead of opening the pause menu.
+
+A run that nobody is watching keeps the answer it has always had, at the dialog's first
+update, so no test or route waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or
+offscreen presenter, and a run with `SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`,
+`SR_PAUSE_SCRIPT`, `SR_RECORD` or `SR_REPLAY` set. There the message dialog is answered with its
+default button, `LISTLOAD` and `LISTSAVE` take the row the cursor starts on (a `LISTSAVE` over a
+save keeps the replaced version), and `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT` names
+a row. `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
+with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
+in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
 
 ### Scripted keyboard answers
 

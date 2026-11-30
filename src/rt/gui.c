@@ -35,6 +35,7 @@
 #include "videorec.h"         /* video recording: the CPU presenters hand over their frame */
 #include "osk_overlay.h"        /* the in-window keyboard: keys in, the frame drawn over */
 #include "osk_overlay_paint.h"
+#include "dialog_ui.h"          /* the in-window message dialog and save list: keys in, drawn by the UI pass */
 #include "ace.h"             /* Ace Mode: crisp keyboard; refused by the acceptance checkpoint */
 #include "cheats.h"          /* the user's cheats: read at start, their marker drawn (#2639) */
 #include "ge_shared.h"       /* the software renderer's twin rows (#2050) and the VRAM viewer's
@@ -732,13 +733,34 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
 #endif /* _WIN32 */
 
 #ifdef SR_SDL3VK
-/* The window's keys and typed text go to the in-window keyboard while it is open. The text
- * input is claimed only then, so Escape opens the pause the rest of the time. */
+/* The window's keys and typed text go to the in-window keyboard while it is open, or to the
+ * message dialog or the save list while one of those is (#3389; the utility slot keeps them
+ * apart). The text input is claimed only then, so Escape opens the pause the rest of the time.
+ * A dialog takes the arrows, Enter and Esc, and the typed X and Z the window's control table
+ * gives Cross and Circle (the key routing is pataport's). */
 static void sr_gui_feed_keyboard(void) {
-    sdl3vk_set_text_claim(sr_osk_overlay_active());
+    sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
     for (int i = 0; i < n; i++) {
+        if (sr_dialog_ui_active()) {
+            switch (ev[i].key) {
+            case SDL3VK_KEY_UP:     sr_dialog_ui_key(MSGDIALOG_KEY_UP); break;
+            case SDL3VK_KEY_DOWN:   sr_dialog_ui_key(MSGDIALOG_KEY_DOWN); break;
+            case SDL3VK_KEY_LEFT:   sr_dialog_ui_key(MSGDIALOG_KEY_LEFT); break;
+            case SDL3VK_KEY_RIGHT:  sr_dialog_ui_key(MSGDIALOG_KEY_RIGHT); break;
+            case SDL3VK_KEY_ENTER:  sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
+            case SDL3VK_KEY_ESCAPE: sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); break;
+            case SDL3VK_KEY_TEXT:
+                if (ev[i].codepoint == 'x' || ev[i].codepoint == 'X')
+                    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+                else if (ev[i].codepoint == 'z' || ev[i].codepoint == 'Z')
+                    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+                break;
+            default: break;
+            }
+            continue;
+        }
         switch (ev[i].key) {
         case SDL3VK_KEY_UP:        sr_osk_overlay_key(OSK_KEY_UP); break;
         case SDL3VK_KEY_DOWN:      sr_osk_overlay_key(OSK_KEY_DOWN); break;
@@ -1193,8 +1215,12 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         }
     }
     if (s_ace_keyboard_now) f.keyboard = sr_osk_overlay_view();
+    /* The message dialog and the save list (#3389), in any mode: they are the console's own
+     * dialogs, drawn over the frame at the window's resolution, never into it. */
+    if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
+    if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
     /* The render notice (#2151), in any mode, until the person hides it. */
-    if (render_notice_shows(&s_render_notice, sr_osk_overlay_active()))
+    if (render_notice_shows(&s_render_notice, sr_osk_overlay_active() || sr_dialog_ui_active()))
         (void)render_notice_words(s_render_notice.fallback, &f.host_notice_head, &f.host_notice,
                                   &f.host_notice_hint);
     /* The player's message for the toast, read and prepared before the present
@@ -1324,6 +1350,48 @@ static void gui_ace_ui_init(void) {
     ace_confirm(ACE_FEATURE_TEXT);
     ace_confirm(ACE_FEATURE_READOUT);
     ace_confirm(ACE_FEATURE_NOTICE);
+}
+
+/* SR_WINDOW_HIDDEN, read as sdl3vk.c reads it: the window was made hidden for a headless route. */
+static int gui_window_hidden_env(void) {
+    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
+}
+
+/* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
+ * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
+ * once, so a route recorded before there was a dialog UI still replays (#3389). */
+static int gui_dialog_automation(void) {
+    static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                         "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *value = getenv(names[i]);
+        if (value && value[0]) return 1;
+    }
+    return 0;
+}
+
+/* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
+ * dialog_ui_wanted). They are drawn by the UI pass, in an authentic run too, so the UI is made
+ * here on the first dialog unless the run made it at start. A window that cannot make it says
+ * so once, and its dialogs keep the answer given at once. */
+static int gui_dialog_host_sdl(void) {
+    static int s_unavailable;
+    if (!s_sdl3 || !s_on || s_unavailable) return 0;
+    if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
+                          gui_dialog_automation()))
+        return 0;
+    if (!s_ui_ready) {
+        char error[256] = "";
+        if (!gui_ui_create(error, sizeof(error))) {
+            s_unavailable = 1;
+            fprintf(stderr, "DIALOG_UI: the message dialog and the save list are not shown in the "
+                            "window: the in-game UI is unavailable (%s); each dialog is answered at "
+                            "once, as in a headless run\n", error[0] ? error : "unknown");
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* The cheats marker (cheats.h, #2639) is drawn by the same UI pass, in an authentic run too. The
@@ -2959,8 +3027,17 @@ int gui_pause_presenter(void) {
 #endif
 }
 
+int gui_dialog_host(void) {
+#if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
+    return gui_dialog_host_sdl();
+#else
+    return 0;   /* the GDI and offscreen presenters draw no dialog */
+#endif
+}
+
 int gui_pause_busy_reason(void) {
     if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
+    if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
 #ifdef SR_SDL3VK
     if (s_sdl3 && sdl3vk_renderer_terminal()) return SR_PAUSE_REFUSED_STOPPING;
 #endif
@@ -3369,6 +3446,8 @@ int sdl3vk_take_pause_request(void) {
     return request;
 }
 int sr_osk_overlay_active(void) { return 0; }
+int sr_dialog_ui_active(void) { return 0; }
+void sr_dialog_ui_key(MsgDialogKey key) { (void)key; selftest_unexpected("sr_dialog_ui_key"); }
 void sr_osk_overlay_key(OskKey key) { (void)key; selftest_unexpected("sr_osk_overlay_key"); }
 void sr_osk_overlay_type(uint32_t codepoint) { (void)codepoint; selftest_unexpected("sr_osk_overlay_type"); }
 SrPauseVerdict sched_pause_request(SrPauseSource source) {

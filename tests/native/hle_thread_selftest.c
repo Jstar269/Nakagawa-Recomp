@@ -68,6 +68,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "nk_input_profile.h"   /* NK_PSP_BTN_*_BIT: the buttons a route may name */
 #include "osk_text_entry.h"     /* the keyboard's text-entry seam, stubbed below */
 #include "osk_overlay.h"        /* the in-window keyboard the integration test drives */
+#include "dialog_ui.h"          /* the in-window message dialog and save list (#3389) */
 #include "flash0_font.h"        /* flash0: font device: slot binding seam */
 #include "../core/nk_font.h"    /* owner font import/cache path */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
@@ -745,6 +746,11 @@ int gui_on(void) { return s_test_gui_on; }
 /* A real host window with a person at it (not the offscreen sink or an acceptance launch). */
 static int s_test_gui_interactive;
 int gui_interactive(void) { return s_test_gui_interactive; }
+/* 1: a person is at a visible window that draws the system dialogs (#3389), so a message
+ * dialog or a savedata list waits for them. 0, as in a hidden, headless or automated run:
+ * every dialog is answered at its first Update, as before there was a dialog UI. */
+static int s_test_dialog_host;
+int gui_dialog_host(void) { return s_test_dialog_host; }
 /* The live pad: the keyboard tests hold a button on it for one frame; zero elsewhere. The pulse
  * is sdl3vk's: presses since the last VBLANK sample, in gui_buttons() until consumed. */
 static uint32_t s_test_gui_buttons;
@@ -16820,6 +16826,162 @@ static void test_msg_dialog_answer_field(void) {
            "a size word rewritten after InitStart does not open +0x240 to the answer");
 }
 
+/* ---- the message dialog in the game window (#3389), through the production HLE path ---------
+ * With a person at the window (gui_dialog_host) the dialog opens there and stays RUNNING until
+ * they answer; the pad reaches it through the vblank controller latch (sr_ctrl_sample), one
+ * press per frame, as it reaches the keyboard. Without one it is answered at its first Update.
+ * Synthetic messages only. */
+static void msg_ui_block(uint32_t size, uint32_t options, const char *message) {
+    utility_param_block(UTILITY_MSG_PARAM_ADDR, 0x2c4u);
+    MEM_W32(UTILITY_MSG_PARAM_ADDR, size);
+    MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x34u, 1u);              /* PSPSDK MODE_TEXT */
+    for (uint32_t i = 0; message[i]; i++)
+        MEM_W8(UTILITY_MSG_PARAM_ADDR + 0x3cu + i, (uint8_t)message[i]);
+    MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x23cu, options);
+    MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x240u, 0x5a5a5a5au);    /* buttonPressed: a sentinel */
+}
+
+/* InitStart, the frames to RUNNING, and the dialog's first Update: the status after it. */
+static uint32_t msg_ui_open(CpuState *cpu) {
+    if (utility_call(cpu, NID_MSG_DIALOG_INIT, UTILITY_MSG_PARAM_ADDR) != 0u) return 0xffffffffu;
+    for (int frame = 0; frame < 4; frame++)
+        if (utility_status(cpu, NID_MSG_DIALOG_STATUS) == 2u) break;
+    (void)utility_call(cpu, NID_MSG_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_MSG_DIALOG_STATUS);
+}
+
+/* One frame as a title runs it: the pad sample with one press, Update, GetStatus. */
+static uint32_t msg_ui_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_ctrl_sample();
+    (void)utility_call(cpu, NID_MSG_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_MSG_DIALOG_STATUS);
+}
+
+static uint32_t msg_ui_pressed(void) { return MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x240u); }
+
+static void test_msg_dialog_in_window(void) {
+    CpuState cpu;
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;                /* a person is at a window that draws the dialog */
+
+    /* 1. A yes/no question waits for the person and takes the pad. */
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(),
+           "with a person at the window the message dialog opens there and stays RUNNING");
+    expect(view->yesno == 1 && view->cursor == 0 && view->error_mode == 0 && view->len == 17 &&
+               view->text[0] == 'D' && view->text[16] == '?',
+           "the window shows the title's message with Yes and No, the cursor on Yes");
+    int left_running = 0;
+    for (int frame = 0; frame < 300; frame++)
+        if (msg_ui_frame(&cpu, 0u) != 2u) left_running++;
+    expect(left_running == 0 && sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
+           "with no press the dialog waits 300 frames and writes no answer");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && view->cursor == 1, "Right moves the cursor to No");
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "while the dialog is open the title's pad reads nothing (the press went to the dialog)");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active() &&
+               msg_ui_pressed() == 2u,
+           "Cross on No answers No: buttonPressed (+0x240) is 2");
+    expect(osk_latched_buttons(&cpu) == 0u, "the answering press does not reach the title");
+    expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u &&
+               MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x23cu) == 0x10u,
+           "the answered dialog is FINISHED with result 0 and its options word as written");
+    sr_hle_test_osk_slot_reset();
+
+    /* 2. Default No puts the cursor on No, and Circle answers No. */
+    msg_ui_block(0x2c4u, 0x110u, "Overwrite?");
+    expect(msg_ui_open(&cpu) == 2u && view->cursor == 1, "options 0x110: the cursor starts on No");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && msg_ui_pressed() == 2u &&
+               msg_ui_frame(&cpu, 0u) == 3u,
+           "Circle answers a yes/no dialog No");
+    sr_hle_test_osk_slot_reset();
+
+    /* 3. Option 0x80 on a 708-byte block takes Circle away (PPSSPP-derived, not PSP-measured);
+     * a 580-byte block does not carry the rule. */
+    msg_ui_block(0x2c4u, 0x90u, "Choose.");
+    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+               sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
+           "option 0x80 on a V3 block: Circle does not cancel the dialog");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
+               msg_ui_frame(&cpu, 0u) == 3u,
+           "the person still answers it with Cross: Yes");
+    sr_hle_test_osk_slot_reset();
+    msg_ui_block(0x244u, 0x90u, "Choose.");
+    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+               msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
+           "option 0x80 on a V2 block is not that rule: Circle answers No");
+    sr_hle_test_osk_slot_reset();
+
+    /* 4. An OK-only dialog cannot be cancelled; Cross confirms it. */
+    msg_ui_block(0x2c4u, 0u, "Saved.");
+    expect(msg_ui_open(&cpu) == 2u && view->yesno == 0 &&
+               msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && sr_msgdialog_overlay_active(),
+           "an OK-only dialog stays open after Circle");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
+               msg_ui_frame(&cpu, 0u) == 3u,
+           "Cross confirms an OK-only dialog: buttonPressed is 1");
+    sr_hle_test_osk_slot_reset();
+
+    /* 5. A 572-byte V1 block has no options word and no buttonPressed: nothing past it is
+     * read or written. */
+    msg_ui_block(0x23cu, 0x10u /* past the V1 block */, "Old block.");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active() && view->yesno == 0,
+           "a V1 block is an OK dialog whatever the word after it holds");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_frame(&cpu, 0u) == 3u &&
+               msg_ui_pressed() == 0x5a5a5a5au && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x23cu) == 0x10u,
+           "answering a V1 block writes nothing past its 572 bytes");
+    sr_hle_test_osk_slot_reset();
+
+    /* 6. An error dialog shows its code. */
+    msg_ui_block(0x2c4u, 0u, "");
+    MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x34u, 0u);              /* PSPSDK MODE_ERROR */
+    MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x38u, 0x80110001u);
+    expect(msg_ui_open(&cpu) == 2u && view->error_mode == 1 && view->error_code == 0x80110001u,
+           "an error dialog hands the window its error code");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_frame(&cpu, 0u) == 3u,
+           "the error dialog is confirmed with Cross");
+    sr_hle_test_osk_slot_reset();
+
+    /* 7. The message is the 512-byte field [+0x3c, +0x23c), UTF-8: a message with no
+     * terminator ends there, and a character the field's end cuts is not completed from the
+     * options word after it. Here those next bytes (0x81 0x82) would finish U+3042. */
+    msg_ui_block(0x2c4u, 0x8281u, "");
+    for (uint32_t i = 0; i < 511u; i++) MEM_W8(UTILITY_MSG_PARAM_ADDR + 0x3cu + i, 'A');
+    MEM_W8(UTILITY_MSG_PARAM_ADDR + 0x3cu + 511u, 0xE3u);
+    expect(msg_ui_open(&cpu) == 2u && view->len == 512 && view->text[510] == 'A' &&
+               view->text[511] == 0xFFFDu && view->text[512] == 0,
+           "an unterminated message is read only within its 512-byte field");
+    sr_hle_test_osk_slot_reset();
+    msg_ui_block(0x2c4u, 0u, "\xE3\x81\x82\xF0\x9F\x98\x80!");
+    expect(msg_ui_open(&cpu) == 2u && view->len == 4 && view->text[0] == 0x3042u &&
+               view->text[1] == 0xD83Du && view->text[2] == 0xDE00u && view->text[3] == '!',
+           "the message is UTF-8: a kana and a character outside the BMP reach the window as UTF-16");
+    sr_hle_test_osk_slot_reset();
+
+    /* 8. Abort closes the open dialog and writes no answer. */
+    msg_ui_block(0x2c4u, 0x10u, "Abort me.");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active() &&
+               utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u && !sr_msgdialog_overlay_active(),
+           "Abort closes the dialog the window shows");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 3u &&
+               MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 2u && msg_ui_pressed() == 0x5a5a5a5au,
+           "the aborted dialog finishes with RESULT_ABORT and no answer, whatever is pressed after");
+    sr_hle_test_osk_slot_reset();
+
+    /* 9. A hidden, headless or automated run has nobody to ask: the default button answers at
+     * the first Update and nothing opens, so no test or route waits. */
+    s_test_dialog_host = 0;
+    msg_ui_block(0x2c4u, 0x110u, "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && !sr_msgdialog_overlay_active() && msg_ui_pressed() == 2u,
+           "with nobody at the window the dialog is answered at its first Update with its default (No)");
+    expect(msg_ui_frame(&cpu, 0u) == 3u, "and it is FINISHED on the next Update");
+    sr_hle_test_osk_slot_reset();
+}
+
 static void test_savedata_older_parameter_versions(void) {
     CpuState cpu;
     static const uint32_t sizes[] = {0x5c8u, 0x5dcu};
@@ -18026,6 +18188,161 @@ static int sdt_date_is(uint32_t at, unsigned y, unsigned mo, unsigned d, unsigne
  * modification time; created, accessed and modified all carry it; and it is shown in the
  * console's time zone (here +9:00, no daylight saving), never the host's. 1000000000 is
  * 2001-09-09 01:46:40 UTC, so 10:46:40 local. */
+/* ---- the savedata list in the game window (#3389), through the dialog's own HLE path -----------
+ * With a person at the window a LISTLOAD, LISTSAVE or LISTDELETE dialog shows its rows and waits
+ * for a choice; an overwrite and a delete are confirmed first, with the cursor on No. Without
+ * one the dialog runs as it did before. A synthetic Memory Stick under the build directory. */
+static uint32_t sd_ui_open(CpuState *cpu) {
+    if (utility_call(cpu, NID_SAVEDATA_DIALOG_INIT, SDT_PARAM) != 0u) return 0xffffffffu;
+    for (int frame = 0; frame < 4; frame++)
+        if (utility_status(cpu, NID_SAVEDATA_DIALOG_STATUS) == 2u) break;
+    (void)utility_call(cpu, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_SAVEDATA_DIALOG_STATUS);
+}
+
+static uint32_t sd_ui_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_ctrl_sample();
+    (void)utility_call(cpu, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_SAVEDATA_DIALOG_STATUS);
+}
+
+static void sd_ui_save_text(const char *text) {
+    fd_guest_copy(SDT_BUF, text, (uint32_t)strlen(text));
+    MEM_W32(SDT_PARAM + 0x7cu, (uint32_t)strlen(text));
+}
+
+static void test_savedata_list_in_window(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_list_ui";
+    char *old = sdt_root_begin(root);
+    char slot1[600], slot2[600], slot4[600], kept[600], text[64];
+    CpuState cpu;
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    snprintf(slot1, sizeof(slot1), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    snprintf(slot2, sizeof(slot2), "%s/PSP/SAVEDATA/NKLISTSLOT2/DATA.BIN", root);
+    snprintf(slot4, sizeof(slot4), "%s/PSP/SAVEDATA/NKLISTSLOT4/DATA.BIN", root);
+    snprintf(kept, sizeof(kept), "%s/PSP/SAVEDATA/NKLISTSLOT1/.nakagawa-kept-replaced-DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT3", "THREE", (time_t)1300000000) &&
+               sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "three dated list saves can be planted");
+    static const char *const listed[] = { "SLOT1", "SLOT4", "SLOT2", "SLOT3", NULL };
+    static const char *const save_list[] = { "SLOT1", "SLOT4", "SLOT2", NULL };
+
+    /* Nobody at the window (a hidden, headless or automated run): the dialog does at its first
+     * Update what it always did. LISTLOAD loads the focus row; LISTDELETE cancels. */
+    s_test_dialog_host = 0;
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !strcmp(sdt_loaded(), "ONE") &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "with nobody at the window LISTLOAD loads the focus row at its first Update");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u /* LISTDELETE */, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "with nobody at the window LISTDELETE still cancels and deletes nothing");
+    sr_hle_test_osk_slot_reset();
+
+    /* 1. LISTLOAD: the list waits, the pad moves the cursor, Cross loads the chosen row. */
+    s_test_dialog_host = 1;
+    sdt_list(4u, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(),
+           "with a person at the window the LISTLOAD list opens there and the dialog stays RUNNING");
+    expect(view->mode == SAVELIST_MODE_LOAD && view->count == 3 && view->cursor == 0 &&
+               !strcmp(view->rows[0].name, "SLOT1") && !strcmp(view->rows[1].name, "SLOT2") &&
+               !strcmp(view->rows[2].name, "SLOT3") && view->rows[0].exists &&
+               strlen(view->rows[0].when) == 16u,
+           "the list shows the dialog's own rows, dated, with the cursor on the focus row");
+    int left_running = 0;
+    for (int frame = 0; frame < 300; frame++)
+        if (sd_ui_frame(&cpu, 0u) != 2u) left_running++;
+    expect(left_running == 0 && sr_savelist_overlay_active() && sdt_loaded()[0] == '\0',
+           "with no press the list waits 300 frames and loads nothing");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && view->cursor == 1 &&
+               osk_latched_buttons(&cpu) == 0u,
+           "Down moves the cursor, and the press does not reach the title");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_savelist_overlay_active() &&
+               !strcmp(sdt_loaded(), "TWO"),
+           "Cross loads the row the person chose, not the focus row");
+    expect(sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "the dialog is then FINISHED with result 0");
+    sr_hle_test_osk_slot_reset();
+
+    /* 2. Circle cancels the list: result CANCEL, nothing loaded. */
+    sdt_list(4u, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+               !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && sdt_loaded()[0] == '\0',
+           "Circle cancels the list: the dialog finishes CANCELLED and loads nothing");
+    sr_hle_test_osk_slot_reset();
+
+    /* 3. LISTSAVE onto a save asks first, with the cursor on No. */
+    sdt_list(5u /* LISTSAVE */, 0u /* NAME */, "SLOT1", save_list);
+    sd_ui_save_text("UNO");
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_SAVE && view->count == 3 &&
+               view->cursor == 0 && !view->rows[1].exists,
+           "the LISTSAVE list keeps the row with no save yet");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && view->status == SAVELIST_OVERLAY_CONFIRM &&
+               view->confirm.cursor == 1 && sr_savelist_overlay_active(),
+           "Cross on a row that holds a save asks to overwrite, with the cursor on No");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && view->status == SAVELIST_OVERLAY_OPEN &&
+               sdt_read(slot1, text, sizeof(text)) && !strcmp(text, "ONE"),
+           "the default No returns to the rows and the save is untouched");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_LEFT_BIT) == 2u &&
+               view->confirm.cursor == 0 && sdt_read(slot1, text, sizeof(text)) && !strcmp(text, "ONE"),
+           "moving to Yes writes nothing yet");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_savelist_overlay_active() &&
+               sdt_read(slot1, text, sizeof(text)) && !strcmp(text, "UNO") &&
+               !nk_platform_file_exists(kept),
+           "Yes overwrites the save; the version a person chose to replace is not kept");
+    expect(sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "the confirmed LISTSAVE finishes with result 0");
+    sr_hle_test_osk_slot_reset();
+
+    /* A row with no save has nothing to overwrite: Cross saves there at once. */
+    sdt_list(5u, 0u, "SLOT1", save_list);
+    sd_ui_save_text("FOUR");
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && view->cursor == 1 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_savelist_overlay_active() &&
+               sdt_read(slot4, text, sizeof(text)) && !strcmp(text, "FOUR") &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "Cross on an empty row saves there without a question");
+    sr_hle_test_osk_slot_reset();
+
+    /* 4. LISTDELETE always asks, with the cursor on No. */
+    sdt_list(6u, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_DELETE && view->count == 4 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u &&
+               !strcmp(view->rows[view->cursor].name, "SLOT2"),
+           "the LISTDELETE list opens and the cursor moves to SLOT2");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && view->status == SAVELIST_OVERLAY_CONFIRM &&
+               view->confirm.cursor == 1 && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               view->status == SAVELIST_OVERLAY_OPEN && nk_platform_file_exists(slot2),
+           "the delete question's default No deletes nothing");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_LEFT_BIT) == 2u &&
+               nk_platform_file_exists(slot2) && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               !sr_savelist_overlay_active() && !nk_platform_file_exists(slot2) &&
+               nk_platform_file_exists(slot1),
+           "Yes deletes the chosen save and no other");
+    expect(sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "the confirmed LISTDELETE finishes with result 0");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && view->status == SAVELIST_OVERLAY_OPEN &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "Circle leaves the delete question, then the list: CANCELLED, nothing deleted");
+
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
 static void test_savedata_listing_times(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_times";
     char *old = sdt_root_begin(root);
@@ -74515,12 +74832,14 @@ static int hle_selftest_main(int argc, char **argv) {
     test_utility_dialog_start_up_during_status_spin();
     test_savedata_older_parameter_versions();
     test_msg_dialog_answer_field();
+    test_msg_dialog_in_window();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
     test_io_devctl_memory_stick();
     test_memstick_capacity_is_fixed_under_the_deterministic_clock();
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
+    test_savedata_list_in_window();
     test_savedata_listing_times();
     test_savedata_encrypted_save_refused();
     test_savedata_empty_stick_and_broken_saves();

@@ -315,3 +315,47 @@ Created in this repository. The code moved out of a sal063-lineage file, so the 
   any file. No similarity analysis was run.
 - Regenerate the per-file numbers by repeating the steps above; the narrative
   columns need a person to re-read the headers.
+
+## pataport import: the in-window message dialog (#3389)
+
+[pataport](https://github.com/AlessioGiacobbe/pataport) is a port built on Nakagawa Recomp, licensed
+GPL-3.0-or-later (its `LICENSE`, its README badge and the SPDX line of each file below). These files have no
+sal063 or PPSSPP lineage. They were written in pataport by Danilo Civati (CDanilo25; commit
+`ca70c962263fb37ad25649112a7a5fa1e0c0d3c8`, 2026-11-04, "msgdialog: draw the PSP message dialog in the game
+window", whose message carries `Assisted-by: ZCode (GLM-5.3-Flash)`) and are imported at the pinned revision
+`8c47d59a93d52e25e4611635311ae8b0e7428bd5` (Alessio Giacobbe, AlessioGiacobbe: "msgdialog: read the message only
+within its 512-byte field"). Their headers read "Copyright (C) 2026 the Nakagawa Recomp authors", as upstream wrote
+them; the notices are kept unchanged, and this manifest and `CREDITS.md` record that the files are pataport's work,
+not project-authored.
+
+| File | Kind | Upstream file | Upstream blob | SHA-256 in this tree |
+| --- | --- | --- | --- | --- |
+| `msgdialog_overlay.c` | imported byte-identical | `src/rt/msgdialog_overlay.c` | `7ec30b125f1064d09ed608a8f0bcd1974d09ae37` | `786f1d2772fd4fe33ce06668785890beca6ebda088e7b1e34c287353ae378cce` |
+| `msgdialog_overlay.h` | imported byte-identical | `src/rt/msgdialog_overlay.h` | `1ffeae84e38e74e252f3bf7ae5dd6304ef0788a4` | `92b813023cd02c9a97e41978f92c2cc47401ab29ddf8c4215dd621b803b7a8fd` |
+| `../../tests/native/msgdialog_overlay_selftest.c` | imported byte-identical | `tests/native/msgdialog_overlay_selftest.c` | `bd468542d78560ff465bf743c8dc9922dcbc8b6f` | `767f5967ba99fbc0c51556e4d7ce5b26cd3f6bdf6285bf8b8b915e887f4c6745` |
+
+Not imported: pataport's painter (`src/rt/msgdialog_overlay_paint.c`, `.h`) and its selftest. The dialog is drawn by
+the in-game UI pass instead (`gpu_sdl3vk/ace_ui.c`, project-authored), so `msgdialog_overlay.h`'s sentence about a
+painter that marks non-Latin text with `?` describes pataport, not this tree. Also not imported: pataport's scripted
+answers (`SR_MSGDIALOG_SCRIPT`, `SR_MSGDIALOG_TEXT`) and its UTF-16 message reader; this tree reads the message as
+the UTF-8 the PSPSDK declares.
+
+Adapted from the same revision into existing files (their records are unchanged; the adaptation is noted where it
+stands in each file):
+
+- `rt/hle_utility.c`: a message dialog the window shows stays RUNNING and each Update polls the answer; Abort and
+  ShutdownStart close an open request; the message is read only within its field `[+0x3c, +0x23c)`.
+- `rt/hle_route.c`: the open dialog takes the pad in `sr_ctrl_sample` beside the keyboard, and a sample it took
+  counts as read.
+- `rt/gui.c`, `rt/recomp.h`, `rt/sched.c`: the window's keys go to the open dialog (arrows, Enter, Esc, X, Z) and a
+  pause is refused with `SR_PAUSE_REFUSED_DIALOG` while it waits.
+
+Project-authored beside the import (GPL-3.0-or-later): `rt/dialog_ui.c`, `rt/dialog_ui.h` and
+`tests/native/dialog_ui_selftest.c` (when a dialog waits on a person, the savedata list chooser and the session that
+routes input), the drawing in `rt/gpu_sdl3vk/ace_ui.c`, and the savedata list's rows and choice in `rt/savedata.c`.
+
+One rule in `rt/hle_utility.c` is PPSSPP-derived, not PSP-measured: option bit `0x80` on a 708-byte message-dialog
+block takes Circle away. Source: PPSSPP `9e430c9729d2c0db6aeb0563d662a6f2c5a7a209`, `Core/Dialog/PSPMsgDialog.cpp`
+(blob `faeec5d1f1875cf14c1119cff23f2e3fa357ca2c`), `PSPMsgDialog::Init`, and `Core/Dialog/PSPMsgDialog.h` (blob
+`374116a42ab238baf4d3315764da89d1eeb3119a`), `SCE_UTILITY_MSGDIALOG_OPTION_NOCANCEL`. Only the bit's meaning and its
+708-byte condition are taken; no PPSSPP code is copied.

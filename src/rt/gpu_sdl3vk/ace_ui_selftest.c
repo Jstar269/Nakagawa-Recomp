@@ -17,6 +17,12 @@
  *           readout, left-aligned with it and apart from it (it once sat under the readout's
  *           chip), its words whole, clear of the launch notice, the keyboard and the render
  *           notice; alone, in the top-left corner.
+ *           The message dialog and the save list (#3389) at those windows and scales: the panel
+ *           in the middle of the window inside the safe area, the message's lines and the
+ *           buttons inside it, Yes beside No, at most ACE_UI_DIALOG_LINES lines with every
+ *           character of a message that has no spaces kept; the list's rows under one another
+ *           inside the panel, the cursor's row among them wherever the cursor is; a list whose
+ *           question is up shows the question; a closed dialog draws nothing.
  *   gpu     on a headless Vulkan device: the pass loads an image cleared to one colour, draws
  *           the chips and the keyboard over it, and leaves every other pixel as it was. The
  *           image is written to <dir>/ace_ui_selftest.ppm for review. Then the render notice
@@ -25,10 +31,12 @@
  *           slowed-logic warning under it (<dir>/ace_ui_selftest_logic.ppm). Then the launch notice with
  *           every part on (<dir>/ace_ui_selftest_every_part.ppm). Then the player's notification
  *           toast (an achievement unlocked) at 1280x720 and 960x540, each at 100% and 150%
- *           display scale (<dir>/ace_ui_selftest_toast_<w>x<h>_<scale>.ppm). Exit 77 without
- *           Vulkan.
+ *           display scale (<dir>/ace_ui_selftest_toast_<w>x<h>_<scale>.ppm). Then the message
+ *           dialog, an error dialog, the save list and its delete question, each over the dimmed
+ *           frame (<dir>/ace_ui_selftest_dialog_<name>.ppm). Exit 77 without Vulkan.
  *
- * Built twice. With ACE_UI_SELFTEST_S1 it is linked from ace_ui.c, osk_overlay.c, nk_ui and its
+ * Built twice. With ACE_UI_SELFTEST_S1 it is linked from ace_ui.c, osk_overlay.c, the dialogs'
+ * models (msgdialog_overlay.c, dialog_ui.c), nk_ui and its
  * Vulkan backend alone: a reference from the UI pass to anything of the runtime fails that link
  * (invariant S1). The build that runs adds ace.c, which only this test's every-part cells read.
  * With --fonts <player folder> and SDL3_ttf the GPU frames and the every-part layout use the
@@ -684,6 +692,223 @@ static void cell_cheats_marker(void) {
     alone.cheats_marker = "";
     CHECK(!ace_ui_frame_wants(&alone), "an empty cheats marker is wanted");
     osk_overlay_reset(&s_keyboard);
+    nk_ui_destroy(ui);
+}
+
+/* ---- the message dialog and the save list (#3389): synthetic messages and rows ---------------- */
+
+static MsgDialogOverlay s_dialog;
+static SaveListOverlay s_save_list;
+
+static void dialog_open_text(const char *utf8_ascii, uint32_t options) {
+    uint16_t units[MSGDIALOG_TEXT_MAX];
+    int n = 0;
+    while (utf8_ascii[n] && n < MSGDIALOG_TEXT_MAX - 1) {
+        units[n] = (uint16_t)(unsigned char)utf8_ascii[n];
+        n++;
+    }
+    units[n] = 0;
+    msgdialog_overlay_reset(&s_dialog);
+    msgdialog_overlay_open(&s_dialog, units, 0, 0u, options);
+}
+
+/* `count` rows; every third one holds no save yet, as a LISTSAVE list may. */
+static void save_list_open_rows(SaveListMode mode, int count, int cursor) {
+    static SaveListEntry rows[SAVELIST_ROWS_MAX];
+    memset(rows, 0, sizeof(rows));
+    for (int i = 0; i < count && i < SAVELIST_ROWS_MAX; i++) {
+        snprintf(rows[i].name, sizeof(rows[i].name), "SLOT%02d", i + 1);
+        rows[i].exists = mode != SAVELIST_MODE_SAVE || i % 3 != 2;
+        if (!rows[i].exists) continue;
+        snprintf(rows[i].title, sizeof(rows[i].title), "Synthetic save %d: the long road to the open", i + 1);
+        snprintf(rows[i].when, sizeof(rows[i].when), "2026-11-%02d 21:%02d", 1 + i % 28, i % 60);
+    }
+    savelist_overlay_reset(&s_save_list);
+    savelist_overlay_open(&s_save_list, mode, rows, count, cursor);
+}
+
+static AceUiFrame frame_modal(int w, int h, float scale) {
+    AceUiFrame f;
+    memset(&f, 0, sizeof(f));
+    f.pixel_w = w;
+    f.pixel_h = h;
+    f.display_scale = scale;
+    f.now_s = 1.0;
+    f.reduce_motion = 1;
+    return f;
+}
+
+/* `inner` lies inside `outer`, with one device px of rounding. */
+static int modal_inside(const int inner[4], const int outer[4]) {
+    return inner[0] >= outer[0] - 1 && inner[1] >= outer[1] - 1 && inner[2] <= outer[2] + 1 &&
+           inner[3] <= outer[3] + 1;
+}
+
+/* The panel: drawn, inside the safe area, and in the middle of the window's width. */
+static int modal_panel(const NkUiDrawList *list, NkUiId id, const AceUiFrame *f, float density,
+                       int panel[4], const char *what) {
+    const int safe = (int)(16.0f * density + 0.5f);
+    const int window[4] = {safe, safe, f->pixel_w - safe, f->pixel_h - safe};
+    if (!element_bounds(list, id, panel)) {
+        CHECK(0, "%s at %dx%d@%.2f: the panel was not drawn", what, f->pixel_w, f->pixel_h, f->display_scale);
+        return 0;
+    }
+    CHECK(modal_inside(panel, window), "%s at %dx%d@%.2f: the panel [%d,%d,%d,%d] leaves the safe area",
+          what, f->pixel_w, f->pixel_h, f->display_scale, panel[0], panel[1], panel[2], panel[3]);
+    const int left = panel[0], right = f->pixel_w - panel[2];
+    CHECK(left - right <= 2 && right - left <= 2, "%s at %dx%d@%.2f: the panel is not centred (%d, %d)",
+          what, f->pixel_w, f->pixel_h, f->display_scale, left, right);
+    return 1;
+}
+
+static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
+    float density = 1.0f;
+    const NkUiDrawList *list = build(ui, f, &density);
+    const MsgDialogOverlay *d = f->dialog ? f->dialog : &f->save_list->confirm;
+    int panel[4], box[4], other[4];
+    CHECK(ace_ui_frame_wants(f), "%s: an open dialog is not wanted", what);
+    if (!modal_panel(list, ACE_UI_ID_DIALOG, f, density, panel, what)) return;
+    int lines = 0;
+    for (int line = 0; line < ACE_UI_DIALOG_LINES + 1; line++) {
+        if (!element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)line, box)) continue;
+        lines++;
+        CHECK(line < ACE_UI_DIALOG_LINES, "%s: the message has more than %d lines", what, ACE_UI_DIALOG_LINES);
+        CHECK(modal_inside(box, panel), "%s at %dx%d@%.2f: message line %d [%d,%d,%d,%d] leaves the panel "
+              "[%d,%d,%d,%d]", what, f->pixel_w, f->pixel_h, f->display_scale, line, box[0], box[1], box[2],
+              box[3], panel[0], panel[1], panel[2], panel[3]);
+    }
+    CHECK(lines >= 1, "%s: the dialog has no message line", what);
+    CHECK(element_bounds(list, ACE_UI_ID_DIALOG_BUTTON, box) && modal_inside(box, panel),
+          "%s at %dx%d@%.2f: the first button is not inside the panel", what, f->pixel_w, f->pixel_h,
+          f->display_scale);
+    const int second = element_bounds(list, ACE_UI_ID_DIALOG_BUTTON + 2u, other);
+    CHECK(second == (d->yesno != 0), "%s: %s", what,
+          d->yesno ? "a yes/no dialog has no second button" : "an OK dialog has a second button");
+    if (second)
+        CHECK(modal_inside(other, panel) && other[0] >= box[2],
+              "%s at %dx%d@%.2f: No [%d,%d] is not beside Yes [%d,%d] inside the panel", what, f->pixel_w,
+              f->pixel_h, f->display_scale, other[0], other[2], box[0], box[2]);
+    CHECK(element_bounds(list, ACE_UI_ID_DIALOG_HINT, box) && modal_inside(box, panel),
+          "%s: the controls line is not inside the panel", what);
+}
+
+static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
+    float density = 1.0f;
+    const NkUiDrawList *list = build(ui, f, &density);
+    const SaveListOverlay *l = f->save_list;
+    int panel[4], row[4], before[4] = {0, 0, 0, 0};
+    CHECK(ace_ui_frame_wants(f), "%s: an open list is not wanted", what);
+    if (!modal_panel(list, ACE_UI_ID_SAVE_LIST, f, density, panel, what)) return;
+    const int want = l->count < ACE_UI_SAVE_LIST_ROWS ? l->count : ACE_UI_SAVE_LIST_ROWS;
+    int shown = 0;
+    for (int i = 0; i < ACE_UI_SAVE_LIST_ROWS + 1; i++) {
+        if (!element_bounds(list, ACE_UI_ID_SAVE_LIST_ROWS + (NkUiId)(4 * i), row)) continue;
+        CHECK(modal_inside(row, panel), "%s at %dx%d@%.2f: row %d [%d,%d,%d,%d] leaves the panel", what,
+              f->pixel_w, f->pixel_h, f->display_scale, i, row[0], row[1], row[2], row[3]);
+        CHECK(!shown || row[1] >= before[3], "%s at %dx%d@%.2f: row %d is not under the row before it",
+              what, f->pixel_w, f->pixel_h, f->display_scale, i);
+        memcpy(before, row, sizeof(before));
+        shown++;
+    }
+    CHECK(shown == want, "%s at %dx%d@%.2f: %d rows are shown, not %d", what, f->pixel_w, f->pixel_h,
+          f->display_scale, shown, want);
+    /* The window of rows follows the cursor: its row is one of those shown. */
+    int first = l->cursor - ACE_UI_SAVE_LIST_ROWS / 2;
+    if (first > l->count - ACE_UI_SAVE_LIST_ROWS) first = l->count - ACE_UI_SAVE_LIST_ROWS;
+    if (first < 0) first = 0;
+    CHECK(l->cursor >= first && l->cursor < first + want, "%s: the cursor's row %d is outside the rows shown",
+          what, l->cursor);
+    CHECK(element_bounds(list, ACE_UI_ID_SAVE_LIST_HEAD, row) && modal_inside(row, panel) &&
+          element_bounds(list, ACE_UI_ID_SAVE_LIST_HINT, row) && modal_inside(row, panel),
+          "%s at %dx%d@%.2f: the heading or the controls line is not inside the panel", what, f->pixel_w,
+          f->pixel_h, f->display_scale);
+    CHECK(!element_bounds(list, ACE_UI_ID_DIALOG, row), "%s: the question shows while the rows do", what);
+}
+
+static const char k_dialog_long[] =
+    "The save data could not be loaded because it is damaged. Do you want to delete the damaged "
+    "save data and start again from the beginning of the first course? Progress made since the "
+    "last save will be lost and cannot be recovered afterwards.\nThis cannot be undone.";
+/* No spaces: every character must still be shown, on as many lines as it needs. */
+static const char k_dialog_unbroken[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+static void cell_dialogs(void) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}, {480, 272, 1.0f}, {960, 544, 1.0f},
+        {1280, 720, 1.0f}, {2560, 1080, 1.0f}, {5120, 1440, 2.0f}, {480, 272, 2.0f}, {720, 408, 1.5f},
+        {320, 180, 1.0f}, {640, 1136, 1.0f}, {3840, 2160, 2.0f}, {1920, 1080, 1.0f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_shaped;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (dialogs)");
+    if (!ui) return;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        AceUiFrame f = frame_modal(sizes[s].w, sizes[s].h, sizes[s].scale);
+        CHECK(!ace_ui_frame_wants(&f), "a frame with no dialog is wanted");
+        msgdialog_overlay_reset(&s_dialog);
+        f.dialog = &s_dialog;
+        CHECK(!ace_ui_frame_wants(&f), "a closed dialog is wanted");
+
+        dialog_open_text(k_dialog_long, 0x110u);
+        dialog_check(ui, &f, "a long yes/no question");
+        dialog_open_text("Saved.", 0u);
+        dialog_check(ui, &f, "an OK dialog");
+        msgdialog_overlay_reset(&s_dialog);
+        msgdialog_overlay_open(&s_dialog, NULL, 1, 0x80110327u, 0u);
+        dialog_check(ui, &f, "an error dialog");
+        /* The chips of an Ace run above it do not push the panel out of the window. */
+        dialog_open_text(k_dialog_long, 0x10u);
+        f.readout = "100%  30 FPS";
+        f.cheats_marker = k_cheats;
+        dialog_check(ui, &f, "a question under the chips");
+        f.readout = NULL;
+        f.cheats_marker = NULL;
+
+        /* A message with no spaces is broken between characters: nothing is cut. */
+        dialog_open_text(k_dialog_unbroken, 0u);
+        {
+            float density = 1.0f;
+            const NkUiDrawList *list = build(ui, &f, &density);
+            size_t drawn = 0;
+            for (uint32_t i = 0; i < list->ncmd; i++) {
+                const NkUiDrawCmd *c = &list->cmd[i];
+                if (c->kind != NK_UI_DRAW_TEXT || c->element_id < ACE_UI_ID_DIALOG_TEXT ||
+                    c->element_id >= ACE_UI_ID_DIALOG_TEXT + ACE_UI_DIALOG_LINES) continue;
+                drawn += ((const NkUiTextRun *)c->custom)->length;
+            }
+            CHECK(drawn == sizeof(k_dialog_unbroken) - 1u,
+                  "a message with no spaces at %dx%d@%.2f: %zu of its %zu characters are drawn", sizes[s].w,
+                  sizes[s].h, sizes[s].scale, drawn, sizeof(k_dialog_unbroken) - 1u);
+        }
+        f.dialog = NULL;
+
+        /* The list: fewer rows than the window shows, and more, with the cursor at each end and
+         * in the middle. */
+        static const struct { int count, cursor; } lists[] = { {1, 0}, {3, 2}, {12, 0}, {12, 7}, {12, 11}, {99, 98} };
+        for (size_t k = 0; k < sizeof(lists) / sizeof(lists[0]); k++) {
+            save_list_open_rows(k % 2 ? SAVELIST_MODE_SAVE : SAVELIST_MODE_LOAD, lists[k].count, lists[k].cursor);
+            f.save_list = &s_save_list;
+            save_list_check(ui, &f, "the save list");
+        }
+        /* Its delete question replaces the rows while it is up. */
+        save_list_open_rows(SAVELIST_MODE_DELETE, 12, 4);
+        (void)savelist_overlay_press(&s_save_list, MSGDIALOG_KEY_SELECT);
+        CHECK(s_save_list.status == SAVELIST_OVERLAY_CONFIRM, "the delete question did not open");
+        dialog_check(ui, &f, "the delete question");
+        {
+            float density = 1.0f;
+            int box[4];
+            const NkUiDrawList *list = build(ui, &f, &density);
+            CHECK(!element_bounds(list, ACE_UI_ID_SAVE_LIST, box), "the rows show under the delete question");
+            CHECK(element_bounds(list, ACE_UI_ID_DIALOG_HEAD, box), "the delete question does not name its save");
+        }
+        savelist_overlay_reset(&s_save_list);
+        CHECK(!ace_ui_frame_wants(&f), "a closed list is wanted");
+    }
     nk_ui_destroy(ui);
 }
 
@@ -1644,6 +1869,38 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
         /* The player's notification toast (an achievement unlocked, #1316) at 100% and 150%
          * display scale: its chip at the window's right, the rest of the frame the game's. */
         for (int s = 0; s < 2; s++) toast_picture(ui, text, w, h, s ? 1.5f : 1.0f, frame_colour, dir);
+        /* The message dialog, an error dialog, the save list and its delete question (#3389):
+         * each dims the whole frame and stands in the middle of it. */
+        {
+            static const char *const names[] = { "question", "error", "list", "delete" };
+            for (int k = 0; k < 4; k++) {
+                AceUiFrame modal = frame_modal(w, h, 1.0f);
+                if (k == 0) {
+                    dialog_open_text("Do you want to overwrite the save data in this slot?\nThe data it "
+                                     "holds will be lost.", 0x110u);
+                    modal.dialog = &s_dialog;
+                } else if (k == 1) {
+                    msgdialog_overlay_reset(&s_dialog);
+                    msgdialog_overlay_open(&s_dialog, NULL, 1, 0x80110327u, 0u);
+                    modal.dialog = &s_dialog;
+                } else {
+                    save_list_open_rows(k == 2 ? SAVELIST_MODE_SAVE : SAVELIST_MODE_DELETE, 12, 4);
+                    if (k == 3) (void)savelist_overlay_press(&s_save_list, MSGDIALOG_KEY_SELECT);
+                    modal.save_list = &s_save_list;
+                }
+                CHECK(present(ui, &modal, w, h, 0) == 1, "the %s dialog did not draw", names[k]);
+                CHECK(pixel(w, 8, 8) != frame_colour && pixel(w, w - 8, h - 8) != frame_colour,
+                      "the %s dialog: the frame around it is not dimmed", names[k]);
+                CHECK(pixel(w, w / 2 - 250, h / 2) != pixel(w, 8, 8),
+                      "the %s dialog: no panel in the middle of the window", names[k]);
+                snprintf(path, sizeof(path), "%s%sace_ui_selftest_dialog_%s.ppm", dir ? dir : "",
+                         dir ? "/" : "", names[k]);
+                write_ppm(path, w, h);
+                printf("ace-ui-selftest: the %s dialog written to %s\n", names[k], path);
+            }
+            msgdialog_overlay_reset(&s_dialog);
+            savelist_overlay_reset(&s_save_list);
+        }
 #if !defined(ACE_UI_SELFTEST_S1)
         /* The launch notice with every part on: its chip grows down from the top right, and the
          * frame beside it, under it and in the safe area stays the game's. */
@@ -1679,6 +1936,7 @@ int main(int argc, char **argv) {
     cell_layout();
     cell_logic_notice();
     cell_cheats_marker();
+    cell_dialogs();
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
 #endif

@@ -1,0 +1,265 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 the Nakagawa Recomp authors */
+/*
+ * dialog_ui_selftest.c - the in-window system dialogs' own rules (src/rt/dialog_ui.c, #3389):
+ * when a dialog waits on a person (a hidden or automated run never does), the save list
+ * chooser (moving, choosing a row, cancelling, the overwrite and delete questions with the
+ * cursor on No), one press per pad sample, the message dialog that refuses Circle, and the
+ * session the HLE dialogs poll. Pure C with no window, no SDL and no game data, so it runs on
+ * every host. Synthetic rows only.
+ */
+#include "dialog_ui.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int s_checks;
+static int s_failures;
+
+#define CHECK(cond, msg)                                                  \
+    do {                                                                  \
+        s_checks++;                                                       \
+        if (!(cond)) {                                                    \
+            s_failures++;                                                 \
+            fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); \
+        }                                                                 \
+    } while (0)
+
+static SaveListEntry s_rows[4];
+
+static void rows_build(void) {
+    static const char *const names[] = { "SLOT1", "SLOT2", "SLOT3", "SLOT4" };
+    memset(s_rows, 0, sizeof s_rows);
+    for (int i = 0; i < 4; i++) {
+        snprintf(s_rows[i].name, sizeof s_rows[i].name, "%s", names[i]);
+        s_rows[i].exists = i != 3;                 /* SLOT4 holds no save yet */
+        if (s_rows[i].exists) {
+            snprintf(s_rows[i].title, sizeof s_rows[i].title, "Synthetic save %d", i + 1);
+            snprintf(s_rows[i].when, sizeof s_rows[i].when, "2026-11-3%d 12:00", i);
+        }
+    }
+}
+
+static const uint16_t *units(const char *ascii) {
+    static uint16_t out[64];
+    int n = 0;
+    while (ascii[n] && n < 63) {
+        out[n] = (uint16_t)(unsigned char)ascii[n];
+        n++;
+    }
+    out[n] = 0;
+    return out;
+}
+
+static int confirm_says(const SaveListOverlay *l, const char *ascii) {
+    const size_t n = strlen(ascii);
+    if (l->confirm.len != (int)n) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (l->confirm.text[i] != (uint16_t)(unsigned char)ascii[i]) return 0;
+    return 1;
+}
+
+static void test_policy(void) {
+    CHECK(dialog_ui_wanted(NULL, 1, 0, 0) == 1, "a person at a visible window answers the dialog");
+    CHECK(dialog_ui_wanted(NULL, 1, 1, 0) == 0,
+          "a hidden window (SR_WINDOW_HIDDEN) keeps the answer given at once");
+    CHECK(dialog_ui_wanted(NULL, 0, 0, 0) == 0, "a headless presenter keeps the answer given at once");
+    CHECK(dialog_ui_wanted(NULL, 1, 0, 1) == 0, "an automated run keeps the answer given at once");
+    CHECK(dialog_ui_wanted("", 1, 1, 0) == 0, "an empty SR_DIALOG_UI is the default");
+    CHECK(dialog_ui_wanted("1", 0, 1, 1) == 1, "SR_DIALOG_UI=1 shows the dialog in a hidden, scripted run");
+    CHECK(dialog_ui_wanted("0", 1, 0, 0) == 0, "SR_DIALOG_UI=0 never shows it");
+}
+
+static void test_list_moves_and_load(void) {
+    SaveListOverlay l;
+    int row = -1;
+    savelist_overlay_reset(&l);
+    CHECK(l.status == SAVELIST_OVERLAY_IDLE && savelist_overlay_result(&l, &row) == 0, "reset: idle");
+    savelist_overlay_open(&l, SAVELIST_MODE_LOAD, s_rows, 0, 0);
+    CHECK(l.status == SAVELIST_OVERLAY_IDLE, "a list with no row does not open");
+
+    savelist_overlay_open(&l, SAVELIST_MODE_LOAD, s_rows, 3, 1);
+    CHECK(l.status == SAVELIST_OVERLAY_OPEN && l.count == 3 && l.cursor == 1,
+          "open: the cursor starts on the focus row");
+    CHECK(strcmp(l.rows[2].name, "SLOT3") == 0 && strcmp(l.rows[0].title, "Synthetic save 1") == 0,
+          "open: the rows are copied");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_UP) == 1 && l.cursor == 0, "Up moves to the row above");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_UP) == 0 && l.cursor == 0, "Up stops at the first row");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_DOWN) == 1 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_DOWN) == 1 && l.cursor == 2,
+          "Down moves to the last row");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_DOWN) == 0 && l.cursor == 2, "Down stops at the last row");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_LEFT) == 0 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_RIGHT) == 0 && l.status == SAVELIST_OVERLAY_OPEN,
+          "Left and Right do nothing in the list");
+    CHECK(savelist_overlay_result(&l, &row) == 0, "nothing is chosen while the person moves");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 && l.status == SAVELIST_OVERLAY_CHOSEN,
+          "LISTLOAD: Cross chooses the row at once");
+    CHECK(savelist_overlay_result(&l, &row) == 1 && row == 2, "the chosen row is the cursor's");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_UP) == 0 && l.cursor == 2,
+          "a settled list takes no more keys");
+
+    savelist_overlay_open(&l, SAVELIST_MODE_LOAD, s_rows, 3, 99);
+    CHECK(l.cursor == 2, "a focus past the rows is clamped to the last row");
+    savelist_overlay_open(&l, SAVELIST_MODE_LOAD, s_rows, 3, -4);
+    CHECK(l.cursor == 0, "a negative focus is clamped to the first row");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_CANCEL) == 1 && l.status == SAVELIST_OVERLAY_CANCELLED &&
+              savelist_overlay_result(&l, &row) == 2,
+          "Circle cancels the list");
+}
+
+static void test_list_overwrite_and_delete(void) {
+    SaveListOverlay l;
+    int row = -1;
+    savelist_overlay_reset(&l);
+
+    /* LISTSAVE to a row with no save yet changes nothing that exists: no question. */
+    savelist_overlay_open(&l, SAVELIST_MODE_SAVE, s_rows, 4, 3);
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 && savelist_overlay_result(&l, &row) == 1 &&
+              row == 3,
+          "LISTSAVE: Cross on an empty row saves there at once");
+
+    /* LISTSAVE onto a save asks first, with the cursor on No. */
+    savelist_overlay_open(&l, SAVELIST_MODE_SAVE, s_rows, 4, 0);
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 && l.status == SAVELIST_OVERLAY_CONFIRM,
+          "LISTSAVE: Cross on a save opens the question");
+    CHECK(confirm_says(&l, "Overwrite this save data?") && l.confirm.yesno == 1 && l.confirm.cursor == 1,
+          "the overwrite question is yes/no with the cursor on No");
+    CHECK(savelist_overlay_result(&l, &row) == 0, "nothing is chosen while the question is up");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 && l.status == SAVELIST_OVERLAY_OPEN &&
+              savelist_overlay_result(&l, &row) == 0 && l.cursor == 0,
+          "Cross on the default No returns to the rows and overwrites nothing");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_CANCEL) == 1 && l.status == SAVELIST_OVERLAY_OPEN,
+          "Circle answers the question No and returns to the rows");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_LEFT) == 1 && l.confirm.cursor == 0 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 &&
+              savelist_overlay_result(&l, &row) == 1 && row == 0,
+          "moving to Yes and pressing Cross confirms the overwrite");
+
+    /* LISTDELETE always asks. */
+    savelist_overlay_open(&l, SAVELIST_MODE_DELETE, s_rows, 3, 1);
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 && l.status == SAVELIST_OVERLAY_CONFIRM &&
+              confirm_says(&l, "Delete this save data?") && l.confirm.cursor == 1,
+          "LISTDELETE: Cross opens the delete question with the cursor on No");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 && l.status == SAVELIST_OVERLAY_OPEN &&
+              savelist_overlay_result(&l, &row) == 0,
+          "LISTDELETE: the default No deletes nothing");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_DOWN) == 1 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_RIGHT) == 1 &&
+              savelist_overlay_press(&l, MSGDIALOG_KEY_SELECT) == 1 &&
+              savelist_overlay_result(&l, &row) == 1 && row == 2,
+          "LISTDELETE: Yes deletes the row the cursor was moved to");
+    CHECK(savelist_overlay_press(&l, MSGDIALOG_KEY_CANCEL) == 0 && savelist_overlay_result(&l, &row) == 1,
+          "a confirmed choice is not cancelled by a later Circle");
+}
+
+static void test_list_pad(void) {
+    SaveListOverlay l;
+    int row = -1;
+    savelist_overlay_reset(&l);
+    savelist_overlay_open(&l, SAVELIST_MODE_DELETE, s_rows, 3, 0);
+    savelist_overlay_pad(&l, MSGDIALOG_BTN_DOWN, 0u);
+    CHECK(l.cursor == 1, "pad: a rising Down moves the cursor");
+    savelist_overlay_pad(&l, MSGDIALOG_BTN_DOWN, 0u);
+    CHECK(l.cursor == 1, "pad: the same held bit does not press again");
+    savelist_overlay_pad(&l, 0u, MSGDIALOG_BTN_CROSS);
+    CHECK(l.status == SAVELIST_OVERLAY_CONFIRM, "pad: a live Cross opens the question");
+    /* Left moves the question's cursor to Yes; a Cross in the same sample must wait. */
+    savelist_overlay_pad(&l, 0u, MSGDIALOG_BTN_LEFT | MSGDIALOG_BTN_CROSS);
+    CHECK(l.status == SAVELIST_OVERLAY_CONFIRM && l.confirm.cursor == 0 &&
+              savelist_overlay_result(&l, &row) == 0,
+          "pad: one sample is one step, so one sample cannot move to Yes and confirm it");
+    savelist_overlay_pad(&l, 0u, MSGDIALOG_BTN_CROSS);
+    CHECK(savelist_overlay_result(&l, &row) == 1 && row == 1, "pad: the next Cross confirms the delete");
+
+    /* A button held when the list opens does not act on it. */
+    savelist_overlay_reset(&l);
+    savelist_overlay_pad(&l, MSGDIALOG_BTN_CROSS, 0u);
+    savelist_overlay_open(&l, SAVELIST_MODE_LOAD, s_rows, 3, 0);
+    savelist_overlay_pad(&l, MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(l.status == SAVELIST_OVERLAY_OPEN, "pad: a Cross held from before the list does not choose");
+    savelist_overlay_pad(&l, 0u, 0u);
+    savelist_overlay_pad(&l, MSGDIALOG_BTN_CIRCLE, 0u);
+    CHECK(savelist_overlay_result(&l, &row) == 2, "pad: a fresh Circle cancels");
+}
+
+static void test_session(void) {
+    char name[SAVELIST_NAME_MAX] = "";
+    sr_msgdialog_overlay_abandon();
+    sr_savelist_overlay_abandon();
+    sr_msgdialog_overlay_set_host(0);
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 0 &&
+              !sr_dialog_ui_active(),
+          "session: no list without a host");
+    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 0, "session: a poll without a request answers 0");
+
+    sr_msgdialog_overlay_set_host(1);
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 1) == 1 &&
+              sr_savelist_overlay_active() && sr_dialog_ui_active(),
+          "session: the list opens with a host");
+    CHECK(sr_savelist_overlay_view()->cursor == 1 && sr_savelist_overlay_view()->count == 3,
+          "session: the presenter's view is the open list");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 0,
+          "session: a second list is refused while one is open");
+    CHECK(sr_dialog_ui_msg_open(units("Second"), 0, 0u, 0u, 0) == 0 && !sr_msgdialog_overlay_active(),
+          "session: a message dialog is refused while the list is open");
+    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 0, "session: the poll pends while the person chooses");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CROSS);
+    CHECK(!sr_savelist_overlay_active(), "session: choosing closes the list");
+    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 1 && strcmp(name, "SLOT3") == 0,
+          "session: the poll hands over the chosen saveName");
+    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 0, "session: the choice is taken once");
+
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_DELETE, s_rows, 3, 0) == 1,
+          "session: a new list opens after the answer");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_savelist_overlay_active() && sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM,
+          "session: the list stays active while its question is up");
+    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 2, "session: Circle twice leaves the question, then the list");
+
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 1,
+          "session: a list opens after a cancel");
+    sr_savelist_overlay_abandon();
+    CHECK(!sr_dialog_ui_active() && sr_savelist_overlay_poll(name, sizeof name) == 0,
+          "session: an abandoned list answers 0");
+
+    /* The message dialog through the session: Circle answers No unless the caller refuses it. */
+    CHECK(sr_dialog_ui_msg_open(units("Delete?"), 0, 0u, 0x10u, 0) == 1 && sr_dialog_ui_active(),
+          "session: a yes/no message dialog opens");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 0,
+          "session: a list is refused while the message dialog is open");
+    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+    CHECK(sr_msgdialog_overlay_poll() == 2, "session: Circle answers No where the dialog allows it");
+
+    CHECK(sr_dialog_ui_msg_open(units("Choose."), 0, 0u, 0x10u, 1) == 1, "session: a no-cancel dialog opens");
+    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CIRCLE, 0u);
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
+    CHECK(sr_msgdialog_overlay_active() && sr_msgdialog_overlay_poll() == 0,
+          "session: Esc and Circle do nothing on a dialog that refuses cancel");
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_RIGHT);
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CROSS);
+    CHECK(sr_msgdialog_overlay_poll() == 2, "session: the person still chooses No with the cursor");
+
+    CHECK(sr_dialog_ui_msg_open(units("Again?"), 0, 0u, 0x10u, 0) == 1, "session: the next dialog opens");
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
+    CHECK(sr_msgdialog_overlay_poll() == 2, "session: the cancel rule is the open dialog's, not the last one's");
+    sr_msgdialog_overlay_set_host(0);
+}
+
+int main(void) {
+    rows_build();
+    test_policy();
+    test_list_moves_and_load();
+    test_list_overwrite_and_delete();
+    test_list_pad();
+    test_session();
+    printf("dialog-ui-selftest: %d checks, %d failures\n", s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}

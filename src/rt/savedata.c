@@ -27,6 +27,7 @@
 #include "vfs_contained.h"
 #include "recomp.h"
 #include "vfs_path.h"
+#include "dialog_ui.h"      /* SaveListEntry: the rows the in-window list shows (#3389) */
 #include "../core/nk_shared_helpers.h"
 #include <dirent.h>
 #include <errno.h>
@@ -1713,7 +1714,11 @@ static int64_t savedata_guest_unix_seconds(void) {
  * an instant in seconds since 1970-01-01 UTC, in the console's local time. The civil date is
  * computed here (days-from-civil inverse), not by the host's localtime, which applies the host
  * process's zone. */
-static void put_psp_time(uint32_t addr, int64_t unix_seconds) {
+typedef struct {
+    int64_t year, month, day, hour, minute, second;   /* all 0 when the year does not fit 16 bits */
+} SdCivilTime;
+
+static void sd_civil_time(int64_t unix_seconds, SdCivilTime *c) {
     int64_t t = unix_seconds + (int64_t)sr_savedata_console_offset_minutes() * 60;
     int64_t days = t >= 0 ? t / 86400 : -((-t + 86399) / 86400);
     int64_t secs = t - days * 86400;
@@ -1727,10 +1732,21 @@ static void put_psp_time(uint32_t addr, int64_t unix_seconds) {
     int64_t month = mp < 10 ? mp + 3 : mp - 9;
     int64_t year = yoe + era * 400 + (month <= 2);
     if (year < 0 || year > 0xffff) year = 0, month = 0, day = 0, secs = 0;
-    MEM_W16(addr + 0, (uint16_t)year);
-    MEM_W16(addr + 2, (uint16_t)month); MEM_W16(addr + 4, (uint16_t)day);
-    MEM_W16(addr + 6, (uint16_t)(secs / 3600)); MEM_W16(addr + 8, (uint16_t)(secs / 60 % 60));
-    MEM_W16(addr + 10, (uint16_t)(secs % 60)); MEM_W32(addr + 12, 0);
+    c->year = year;
+    c->month = month;
+    c->day = day;
+    c->hour = secs / 3600;
+    c->minute = secs / 60 % 60;
+    c->second = secs % 60;
+}
+
+static void put_psp_time(uint32_t addr, int64_t unix_seconds) {
+    SdCivilTime c;
+    sd_civil_time(unix_seconds, &c);
+    MEM_W16(addr + 0, (uint16_t)c.year);
+    MEM_W16(addr + 2, (uint16_t)c.month); MEM_W16(addr + 4, (uint16_t)c.day);
+    MEM_W16(addr + 6, (uint16_t)c.hour); MEM_W16(addr + 8, (uint16_t)c.minute);
+    MEM_W16(addr + 10, (uint16_t)c.second); MEM_W32(addr + 12, 0);
 }
 
 /* The three ScePspDateTime fields of a listing entry (created, accessed, modified), all one
@@ -2965,39 +2981,28 @@ typedef struct {
     int keep_previous;      /* an automatic LISTSAVE onto an existing save keeps what it replaces */
 } SaveChoice;
 
-/* Resolve the effective saveName (PPSSPP SavedataParam::SetPspParam and GetSaveName).
- *
- * A saveName of "<>" is the empty name. Only the list modes read saveNameList: the dialog lists
- * one row per entry in list order, LISTSAVE keeping the entries that have no save yet and
- * LISTLOAD/LISTDELETE dropping them, and a "<>" entry stands for the first save of this game,
- * in sorted directory order, that the list does not already hold. The cursor starts on the row
- * the focus field names.
- *
- * There is no savedata list UI, so a person cannot move the cursor. SR_SAVEDATA_LIST_SELECT
- * picks for them: a saveName chooses that row, CANCEL (or a name that is not a row) cancels.
- * Without it:
- *  - LISTLOAD loads the focus row, as a person pressing X at once would;
- *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
- *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
- *  - LISTDELETE cancels: no save is deleted that nobody chose.
- * Every selection is logged. A list mode whose list is absent or empty, or a LISTSAVE list that
- * yields no row, uses saveName. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed
- * save (the dialog's "There is no data"), or an unreadable list. */
-static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
-                             char *save, int cap, SaveChoice *choice) {
-    memset(choice, 0, sizeof(*choice));
-    rd_cstr(param + SDP_saveName, save, cap);
-    const int isList = (mode == SD_LISTLOAD || mode == SD_LISTSAVE || mode == SD_LISTDELETE);
-    if (!strcmp(save, "<>")) {
-        save[0] = 0;
-        if (!isList)
-            fprintf(stderr, "savedata: mode %" PRIu32 ": saveName \"<>\" is the empty name: the save "
-                    "named by the game name alone\n", mode);
-    }
-    uint32_t list = MEM_R32(param + SDP_saveNameList);
-    if (!isList || !list) return 0;
+/* The choice a person made on the in-window save list (dialog_ui.h, #3389), for the list-mode
+ * operation that runs next: a row's saveName, or a cancel. sr_savedata_execute_sized takes it
+ * once, so it never reaches a later operation. */
+typedef struct {
+    int set;
+    int cancel;
+    char name[24];
+} SavePersonChoice;
+static SavePersonChoice s_list_person;
 
-    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+void sr_savedata_list_person_choice(const char *name) {
+    memset(&s_list_person, 0, sizeof(s_list_person));
+    s_list_person.set = 1;
+    s_list_person.cancel = name == NULL;
+    if (name) snprintf(s_list_person.name, sizeof(s_list_person.name), "%s", name);
+}
+
+/* The rows of a list-mode dialog (the rule is resolve_save's, below): `*entries_out` counts the
+ * saveNameList names read, `*count_out` the rows they give. Returns 0, or the mode's parameter
+ * error when a list entry is not readable. */
+static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, SaveListRow *rows,
+                               size_t *count_out, size_t *entries_out) {
     size_t count = 0, entries = 0;
     char **names = NULL;
     size_t name_count = 0;
@@ -3034,6 +3039,50 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
         if (rows[count].exists || mode == SD_LISTSAVE) count++;
     }
     free_names(names, name_count);
+    *count_out = count;
+    *entries_out = entries;
+    return 0;
+}
+
+/* Resolve the effective saveName (PPSSPP SavedataParam::SetPspParam and GetSaveName).
+ *
+ * A saveName of "<>" is the empty name. Only the list modes read saveNameList: the dialog lists
+ * one row per entry in list order, LISTSAVE keeping the entries that have no save yet and
+ * LISTLOAD/LISTDELETE dropping them, and a "<>" entry stands for the first save of this game,
+ * in sorted directory order, that the list does not already hold. The cursor starts on the row
+ * the focus field names.
+ *
+ * A person at the window chooses on the in-window list (dialog_ui.h, #3389): `person` is that
+ * choice, a row to load, to save to (they confirmed an overwrite, so nothing is kept) or to
+ * delete (they confirmed it), or a cancel; a row that is no longer listed cancels. With no
+ * person (a hidden, headless or automated run), SR_SAVEDATA_LIST_SELECT picks: a saveName
+ * chooses that row, CANCEL (or a name that is not a row) cancels. Without it:
+ *  - LISTLOAD loads the focus row, as a person pressing X at once would;
+ *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
+ *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
+ *  - LISTDELETE cancels: no save is deleted that nobody chose.
+ * Every selection is logged. A list mode whose list is absent or empty, or a LISTSAVE list that
+ * yields no row, uses saveName. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed
+ * save (the dialog's "There is no data"), or an unreadable list. */
+static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
+                             char *save, int cap, SaveChoice *choice,
+                             const SavePersonChoice *person) {
+    memset(choice, 0, sizeof(*choice));
+    rd_cstr(param + SDP_saveName, save, cap);
+    const int isList = (mode == SD_LISTLOAD || mode == SD_LISTSAVE || mode == SD_LISTDELETE);
+    if (!strcmp(save, "<>")) {
+        save[0] = 0;
+        if (!isList)
+            fprintf(stderr, "savedata: mode %" PRIu32 ": saveName \"<>\" is the empty name: the save "
+                    "named by the game name alone\n", mode);
+    }
+    uint32_t list = MEM_R32(param + SDP_saveNameList);
+    if (!isList || !list) return 0;
+
+    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+    size_t count = 0, entries = 0;
+    const uint32_t refused = save_list_rows(list, mode, game, rows, &count, &entries);
+    if (refused) return refused;
     if (!entries) return 0;
 
     static const char *const mode_names[] = { "LISTLOAD", "LISTSAVE", "LISTDELETE" };
@@ -3049,6 +3098,23 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
     }
     size_t pick = save_list_focus(rows, count, focus, save);
     const char *select = getenv("SR_SAVEDATA_LIST_SELECT");
+    if (person && person->set) {
+        size_t chosen = count;
+        for (size_t i = 0; !person->cancel && i < count; i++)
+            if (!strcmp(rows[i].name, person->name)) chosen = i;
+        if (chosen == count) {
+            fprintf(stderr, "savedata: %s cancelled on the in-window list (%zu rows)%s\n", mode_name,
+                    count, person->cancel ? "" : ": the chosen row is no longer listed");
+            choice->cancel = 1;
+            return 0;
+        }
+        snprintf(save, (size_t)cap, "%s", rows[chosen].name);
+        fprintf(stderr, "savedata: %s list of %zu rows: the person chose row %zu '%s'%s\n", mode_name,
+                count, chosen, save,
+                mode == SD_LISTSAVE && rows[chosen].exists ? " and confirmed the overwrite"
+                    : mode == SD_LISTDELETE ? " and confirmed the delete" : "");
+        return 0;
+    }
     if (select && *select) {
         size_t chosen = count;
         for (size_t i = 0; strcmp(select, "CANCEL") != 0 && i < count; i++)
@@ -3145,6 +3211,94 @@ static uint32_t savedata_dispatch(uint32_t param, uint32_t size, uint32_t mode, 
     }
 }
 
+/* A save's title for the in-window list: PARAM.SFO SAVEDATA_TITLE, else TITLE, as UTF-8 with
+ * control characters as spaces; "" when the save has neither or the text is not UTF-8. A title
+ * longer than the row's field keeps its whole characters that fit. */
+static void save_list_title(const char *dir, char *out, size_t cap) {
+    static const char *const keys[] = { "SAVEDATA_TITLE", "TITLE" };
+    uint32_t n = 0;
+    out[0] = '\0';
+    uint8_t *b = sfo_read(dir, &n);
+    if (!b) return;
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]) && !out[0]; k++) {
+        uint16_t fmt;
+        const uint8_t *val;
+        uint32_t len;
+        if (!sfo_find(b, n, keys[k], &fmt, &val, &len) || fmt != 0x0204) continue;
+        size_t used = 0;
+        int valid = 1;
+        uint32_t i = 0;
+        while (i < len && val[i]) {
+            const uint8_t c = val[i];
+            const uint32_t more = c < 0x80u ? 0u : (c & 0xE0u) == 0xC0u ? 1u
+                                : (c & 0xF0u) == 0xE0u ? 2u : (c & 0xF8u) == 0xF0u ? 3u : 4u;
+            if (more == 4u || more >= len - i) {      /* a stray byte, or a sequence cut short */
+                valid = 0;
+                break;
+            }
+            for (uint32_t j = 1; j <= more; j++)
+                if ((val[i + j] & 0xC0u) != 0x80u) valid = 0;
+            if (!valid || used + more + 2u > cap) break;
+            out[used++] = c < 0x20u ? ' ' : (char)c;
+            for (uint32_t j = 1; j <= more; j++) out[used++] = (char)val[i + j];
+            i += more + 1u;
+        }
+        out[valid ? used : 0] = '\0';
+    }
+    free(b);
+}
+
+/* The rows of a list-mode dialog a person can choose from, for the in-window list (dialog_ui.h):
+ * the same rows, in the same order, with the cursor on the same row as the operation itself
+ * would use (resolve_save). Returns the number of rows written to `out` (at most `max`), with
+ * the mode in *mode_out (4 LISTLOAD, 5 LISTSAVE, 6 LISTDELETE) and the focus row in *focus_out.
+ * 0 when there is nothing to choose and the operation should simply run: another mode, no list,
+ * no row, an unreadable block or list, SR_SAVEDATA_LIST_SELECT set, or the Memory Stick busy
+ * (the operation then reports that itself). Reads the Memory Stick under the root lock; writes
+ * nothing to the guest. */
+int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, SaveListEntry *out,
+                          int max, int *focus_out) {
+    if (!param || !out || max <= 0 || (size != 0x5c8u && size != 0x5dcu && size != 0x600u) ||
+        !sr_guest_span_readable(param, size)) return 0;
+    const uint32_t mode = MEM_R32(param + SDP_mode);
+    if (mode != SD_LISTLOAD && mode != SD_LISTSAVE && mode != SD_LISTDELETE) return 0;
+    const uint32_t list = MEM_R32(param + SDP_saveNameList);
+    const char *select = getenv("SR_SAVEDATA_LIST_SELECT");
+    if (!list || (select && *select) || s_sd_flight.active) return 0;
+    char game[16], save[24], dir[PATH_MAX];
+    rd_cstr(param + SDP_gameName, game, 14);
+    rd_cstr(param + SDP_saveName, save, 21);
+    if (!strcmp(save, "<>")) save[0] = 0;
+    const int lock = savedata_lock(0);
+    if (lock == SD_LOCK_BUSY) return 0;
+    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+    size_t count = 0, entries = 0;
+    const uint32_t refused = save_list_rows(list, mode, game, rows, &count, &entries);
+    if (refused || !entries || !count) {
+        savedata_unlock(lock);
+        return 0;
+    }
+    if (count > (size_t)max) count = (size_t)max;
+    const uint32_t focus = SDP_focus + 4u <= size ? MEM_R32(param + SDP_focus) : FOCUS_NAME;
+    for (size_t i = 0; i < count; i++) {
+        SaveListEntry *e = &out[i];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->name, sizeof(e->name), "%s", rows[i].name);
+        e->exists = rows[i].exists;
+        if (!e->exists || !save_dir(dir, sizeof(dir), game, rows[i].name)) continue;
+        save_list_title(dir, e->title, sizeof(e->title));
+        SdCivilTime c;
+        sd_civil_time(rows[i].time, &c);
+        if (c.year)
+            snprintf(e->when, sizeof(e->when), "%04d-%02d-%02d %02d:%02d", (int)c.year, (int)c.month,
+                     (int)c.day, (int)c.hour, (int)c.minute);
+    }
+    savedata_unlock(lock);
+    *mode_out = mode;
+    *focus_out = (int)save_list_focus(rows, count, focus, save);
+    return (int)count;
+}
+
 /* size is the parameter block's own size word, one of the three versions InitStart accepts
  * (0x5c8, 0x5dc, 0x600; pspautotests e2d098fc): nothing past it is read or written. The whole
  * operation runs under the root lock (savedata_lock). */
@@ -3154,6 +3308,9 @@ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
     uint32_t mode = MEM_R32(param + SDP_mode);
     char game[16], save[24];
     SaveChoice choice;
+    /* The person's list choice is for this operation only, whatever becomes of it. */
+    const SavePersonChoice person = s_list_person;
+    memset(&s_list_person, 0, sizeof(s_list_person));
     rd_cstr(param + SDP_gameName, game, 14);
     const int writes = mode == SD_AUTOSAVE || mode == SD_SAVE || mode == SD_LISTSAVE ||
                        mode == SD_MAKEDATA || mode == SD_MAKEDATASECURE ||
@@ -3173,7 +3330,7 @@ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
     s_sd_flight.owner = sched_current_uid();
     s_sd_flight.mode = mode;
     s_sd_flight.lock = lock;
-    uint32_t r = resolve_save(param, size, mode, game, save, 21, &choice);
+    uint32_t r = resolve_save(param, size, mode, game, save, 21, &choice, &person);
     if (sdlog()) fprintf(stderr, "savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
     if (!r) r = choice.cancel ? SAVEDATA_DIALOG_RESULT_CANCEL
                               : savedata_dispatch(param, size, mode, game, save, &choice);
