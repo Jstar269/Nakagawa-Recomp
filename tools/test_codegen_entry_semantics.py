@@ -1858,11 +1858,13 @@ class SymbolMapFileTests(unittest.TestCase):
         makefile = read_makefile(ROOT)
         self.assertIn("SYMBOL_MAP_ARG := --symbol-map=$(SYMBOL_MAP)", makefile)
         self.assertIn("SYMBOL_MAP_PROFILE_LINE := $(NEWLINE)SYMBOL_MAP=$(SYMBOL_MAP)", makefile)
-        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c [^\n]*: ([^\n]*)\n\t([^\n]*)",
+        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: ([^\n]*)\n\t\$\(CODEGEN_RUN\)$",
                          makefile, re.M)
+        run = re.search(r"^CODEGEN_RUN = ([^\n]*)", makefile, re.M)
         self.assertIsNotNone(rule)
+        self.assertIsNotNone(run)
         self.assertIn("$(SYMBOL_MAP)", rule.group(1).split())
-        self.assertIn("$(SYMBOL_MAP_ARG)", rule.group(2).split())
+        self.assertIn("$(SYMBOL_MAP_ARG)", run.group(1).split())
         entries = re.search(r"^export NK_CODEGEN_PROFILE_ENTRIES := ([^\n]*)", makefile, re.M)
         self.assertIn("$(SYMBOL_MAP_PROFILE_LINE)", entries.group(1))
 
