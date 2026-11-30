@@ -77,6 +77,8 @@ class TestGovernanceSurfaces(unittest.TestCase):
                 "CLAUDE.md",
                 ".github/copilot-instructions.md",
                 ".github/PULL_REQUEST_TEMPLATE.md",
+                "docs/README.md",
+                "docs/PREVIEW_RELEASE.md",
             )
         )
         self.assertNotRegex(
