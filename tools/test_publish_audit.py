@@ -13,6 +13,7 @@ from typing import Literal
 import hashlib
 import os
 import random
+import tarfile
 import unittest
 from unittest import mock
 import zipfile
@@ -119,6 +120,106 @@ class ReleaseArtifactTests(unittest.TestCase):
             with self.subTest(byte_order=byte_order):
                 files = self._reference({**self.members, "source/test-header.txt": elf(byte_order, 62)})
                 self.assertEqual(self._audit(self._zip(files))[0], 0)
+
+    _TAR_ROOT = "nakagawa-recomp-0.0.2-linux-x64"
+
+    def _tar(self, files: dict[str, bytes], *, extra: tuple[tarfile.TarInfo, ...] = (),
+             root: str | None = None, tar_format: int = tarfile.PAX_FORMAT) -> Path:
+        """The Linux archive form: every member under one folder named after the archive (#306)."""
+        root = self._TAR_ROOT if root is None else root
+        out = self.root / f"{self._TAR_ROOT}.tar.gz"
+        out.unlink(missing_ok=True)
+
+        def folder(name: str) -> tarfile.TarInfo:
+            info = tarfile.TarInfo(name)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            return info
+
+        with tarfile.open(out, "w:gz", format=tar_format) as archive:
+            for name in (root, f"{root}/bin", f"{root}/bin/empty", f"{root}/docs", f"{root}/source"):
+                archive.addfile(folder(name))
+            for name, data in files.items():
+                info = tarfile.TarInfo(f"{root}/{name}")
+                info.size, info.mode = len(data), 0o644
+                archive.addfile(info, io.BytesIO(data))
+            for info in extra:
+                archive.addfile(info, io.BytesIO(bytes(info.size)) if info.isreg() else None)
+        return out
+
+    def test_linux_archive_matches_the_same_approved_bytes_as_the_zip(self):
+        files = self._reference(self.members)
+        zip_report = self._audit(self._zip(files))
+        self.assertEqual(zip_report[0], 0)
+        self.assertEqual(self._audit(self._tar(files)), zip_report)
+        # A closed archive under a temporary name is read by its gzip magic, with the folder given.
+        partial = self.root / "out.tar.gz.part"
+        self._tar(files).rename(partial)
+        reference = publish_audit.load_artifact_reference(self.pins)
+        publish_audit.audit_artifact(partial, reference, tar_root=self._TAR_ROOT)
+        with self.assertRaisesRegex(publish_audit.ArtifactAuditError, "ARTIFACT_TAR_OUTSIDE_ROOT"):
+            publish_audit.audit_artifact(partial, reference, tar_root="another-root")
+
+    def test_linux_archive_refuses_altered_extra_and_unsafe_members(self):
+        files = self._reference(self.members)
+
+        def member(name: str, kind: bytes = tarfile.REGTYPE, *, size: int = 0, link: str = "",
+                   mode: int = 0o644) -> tarfile.TarInfo:
+            info = tarfile.TarInfo(name)
+            info.type, info.size, info.linkname, info.mode = kind, size, link, mode
+            return info
+
+        root = self._TAR_ROOT
+
+        def tar(*args, **kwargs) -> bytes:
+            return self._tar(*args, **kwargs).read_bytes()
+
+        long_escape = member("short-name", size=1)
+        long_escape.pax_headers = {"path": "../" + "x" * 120}
+        cases = (
+            (tar({**files, "source/README.md": b"Original source bytes"}), "ARTIFACT_MEMBER_DIGEST: source/README.md"),
+            (tar({**files, "docs/surprise.txt": b"extra"}), "ARTIFACT_MEMBER_UNEXPECTED: docs/surprise.txt"),
+            (tar({n: b for n, b in files.items() if n != "toolchain.json"}), "ARTIFACT_MEMBER_MISSING: toolchain.json"),
+            (tar(files, extra=(member(f"{root}/docs/link.md", tarfile.SYMTYPE, link="../../etc/passwd"),)),
+             "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member(f"{root}/docs/hard.md", tarfile.LNKTYPE, link=f"{root}/docs/SETUP.md"),)),
+             "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member(f"{root}/docs/tty", tarfile.CHRTYPE),)), "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member(f"{root}/docs/fifo", tarfile.FIFOTYPE),)), "ARTIFACT_MEMBER_TYPE"),
+            (tar(files, extra=(member("outside.txt", size=1),)), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+            (tar(files, extra=(member("/etc/evil", size=1),)), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+            (tar(files, extra=(member(f"{root}/../evil", size=1),)), "ARTIFACT_MEMBER_PATH"),
+            (tar(files, extra=(member(f"{root}/docs/SETUP.md", size=1),)), "ARTIFACT_MEMBER_DUPLICATE"),
+            (tar(files, extra=(member(f"{root}/docs/run", size=1, mode=0o4755),)), "ARTIFACT_MEMBER_MODE"),
+            (tar(files, extra=(long_escape,)), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+            (tar(files, extra=(member(f"{root}/" + "d" * 120 + "/../../escape", size=1),),
+                       tar_format=tarfile.GNU_FORMAT), "ARTIFACT_MEMBER_PATH"),
+            (tar(files, root="another-root"), "ARTIFACT_TAR_OUTSIDE_ROOT"),
+        )
+        for artifact_bytes, code in cases:
+            with self.subTest(code=code):
+                artifact = self.root / f"{self._TAR_ROOT}.tar.gz"
+                artifact.write_bytes(artifact_bytes)
+                status, problem = self._audit(artifact)
+                self.assertEqual(status, 1)
+                self.assertIn(code, problem)
+
+    def test_linux_archive_without_its_folder_entry_or_name_is_refused(self):
+        files = self._reference(self.members)
+        out = self.root / f"{self._TAR_ROOT}.tar.gz"
+        with tarfile.open(out, "w:gz", format=tarfile.PAX_FORMAT) as archive:
+            for name, data in files.items():
+                info = tarfile.TarInfo(f"{self._TAR_ROOT}/{name}")
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        status, problem = self._audit(out)
+        self.assertEqual(status, 1)
+        self.assertIn("ARTIFACT_TAR_ROOT_MISSING", problem)
+        good = self._tar(files)
+        renamed = self.root / "package.gz"
+        renamed.write_bytes(good.read_bytes())
+        status, problem = self._audit(renamed)
+        self.assertEqual(status, 1)
+        self.assertIn("ARTIFACT_TAR_NAME", problem)
 
     def test_toolchain_file_must_identify_the_reference_commit(self):
         files = self._reference({**self.members, "toolchain.json": b'{"candidate":{"commit":"other"}}'})

@@ -67,10 +67,19 @@ time unless set), with fixed permissions, no extra fields and no comment.
 Links, absolute or parent-relative names and Git metadata (a `.git` entry,
 which the source export rewrites on every run) are refused.
 
+``--portable-tar`` writes the Linux archive (``nakagawa-recomp-<version>-linux-x64.tar.gz``)
+from a stage made on Linux, with the same checks, reference audit and record (#306):
+one top-level folder named after the archive, a PAX entry for every folder and
+file in ordinal path order, owner 0 with no user or group name, every time
+``SOURCE_DATE_EPOCH``, mode 0755 for folders and for files with an execute bit
+in the stage (0644 otherwise), and gzip with no file name and time 0. A host
+that does not record the execute bit (Windows) refuses rather than guess.
+
 Usage::
 
     python tools/stage_install.py --dest "<install folder>" --desktop-shortcut --start-menu-shortcut
     python tools/stage_install.py --portable-zip <out.zip> --zip-stage <staged folder> --artifact-reference <pins>
+    python tools/stage_install.py --portable-tar <out.tar.gz> --archive-stage <staged folder> --artifact-reference <pins>
     python tools/stage_install.py --check-assets <release folder, or file names>
 
 ``--check-assets`` checks the names of a release's files against the one-archive-
@@ -81,6 +90,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import gzip
 import io
 import json
 import os
@@ -91,7 +101,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from typing import NamedTuple, NoReturn
+from typing import Callable, NamedTuple, NoReturn
 import zipfile
 import zlib
 
@@ -707,6 +717,12 @@ ZIP_FILE_MODE = 0o100644
 ZIP_DIR_MODE = 0o040755
 ZIP_COMPRESS_LEVEL = 9
 _MSDOS_DIRECTORY = 0x10
+#: The Linux archive (#306): its suffix, entry modes and gzip level.
+TAR_SUFFIX = ".tar.gz"
+TAR_DIR_MODE = 0o755
+TAR_EXEC_MODE = 0o755
+TAR_FILE_MODE = 0o644
+TAR_COMPRESS_LEVEL = 9
 
 
 def resolve_source_date_epoch(explicit: str | None = None, *, repo: Path = ROOT,
@@ -805,6 +821,7 @@ TOOLCHAIN_RECORD = "toolchain.json"
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 #: The ``--record`` file of a portable ZIP: what a release dry run compares (#324).
 PORTABLE_RECORD_FORMAT = "nakagawa-portable-zip-record"
+PORTABLE_TAR_RECORD_FORMAT = "nakagawa-portable-tar-record"
 PORTABLE_RECORD_SCHEMA_VERSION = 1
 
 
@@ -840,42 +857,11 @@ def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
     ``expected_commit`` when that is given. The closed ZIP must match the
     independently approved reference before it is promoted.
     """
-    stage = Path(stage).resolve()
-    zip_path = Path(zip_path).resolve()
-    if not stage.is_dir():
-        raise InstallError(f"PORTABLE_STAGE_MISSING: {stage} is not a folder")
-    if zip_path.exists():
-        raise InstallError(f"PORTABLE_ZIP_EXISTS: {zip_path} already exists; write a new file")
-    if zip_path.is_relative_to(stage):
-        raise InstallError("PORTABLE_ZIP_INSIDE_STAGE: write the ZIP outside the staged folder")
-    source_commit = staged_source_commit(stage)
-    if expected_commit is not None and source_commit != expected_commit:
-        raise InstallError(
-            f"PORTABLE_SOURCE_COMMIT_MISMATCH: the stage was built from {source_commit}, "
-            f"not from {expected_commit}"
-        )
-    bin_dir = stage / "bin"
-    try:
-        if verify_runtime is None:
-            stage_runtime_dlls.verify_runtime_manifest(bin_dir)
-        else:
-            verify_runtime(bin_dir)
-    except stage_runtime_dlls.StageError as exc:
-        raise InstallError(f"PORTABLE_RUNTIME_UNVERIFIED: {exc}") from exc
-    if artifact_reference is None:
-        raise InstallError("PORTABLE_ARTIFACT_REFERENCE_REQUIRED: supply an independent release reference")
-    partial = zip_path.with_name(zip_path.name + ".part")
-    try:
-        for approved in (artifact_reference, approved_bundle, approved_prereqs, attested_bundle):
-            if approved is not None:
-                for candidate in (stage, zip_path, partial):
-                    publish_audit.require_separate_artifact_paths(candidate, approved)
-        reference = publish_audit.load_artifact_reference(artifact_reference, approved_bundle=approved_bundle,
-                                                          approved_prereqs=approved_prereqs, attested_bundle=attested_bundle)
-    except publish_audit.ArtifactAuditError as exc:
-        raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
-    if reference.source_commit != source_commit:
-        raise InstallError("PORTABLE_ARTIFACT_REFERENCE_COMMIT: the reference and stage identify different commits")
+    prepared = _prepare_portable(stage, zip_path, "ZIP", verify_runtime=verify_runtime,
+                                 expected_commit=expected_commit, artifact_reference=artifact_reference,
+                                 approved_bundle=approved_bundle, approved_prereqs=approved_prereqs,
+                                 attested_bundle=attested_bundle)
+    stage, zip_path, partial = prepared.stage, prepared.out, prepared.partial
     write_sha256sums(stage)
     files, empty = _stage_tree(stage)
     date_time = _zip_date_time(source_date_epoch)
@@ -894,25 +880,210 @@ def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
                         archive.open(_zip_info(name, date_time, directory=False, size=size), "w") as output:
                     shutil.copyfileobj(source, output, 1 << 20)
                 total += size
-        try:
-            publish_audit.audit_artifact(partial, reference)
-        except publish_audit.ArtifactAuditError as exc:
-            raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
-        os.replace(partial, zip_path)
+        _audit_and_promote(partial, zip_path, prepared.reference)
     finally:
         partial.unlink(missing_ok=True)
     return {
         "zip": str(zip_path),
         "zip_bytes": zip_path.stat().st_size,
-        "sha256": sha256_file(zip_path),
+        **_portable_summary(stage, zip_path, files, empty, total, source_date_epoch, prepared.source_commit),
+    }
+
+
+class _PortableInputs(NamedTuple):
+    stage: Path
+    out: Path
+    partial: Path
+    reference: publish_audit.ArtifactReference
+    source_commit: str
+
+
+def _prepare_portable(stage: Path, out: Path, kind: str, *, verify_runtime, expected_commit: str | None,
+                      artifact_reference: Path | None, approved_bundle: Path | None,
+                      approved_prereqs: Path | None, attested_bundle: Path | None) -> _PortableInputs:
+    """The checks a portable ZIP and the Linux archive share, before anything is written.
+
+    ``kind`` (``ZIP`` or ``TAR``) names the output in the refusal codes. The stage must
+    name its source commit (``expected_commit`` when given), pass the runtime check and
+    match an independent reference that lies outside the stage and the output.
+    """
+    stage = Path(stage).resolve()
+    out = Path(out).resolve()
+    label = "ZIP" if kind == "ZIP" else "archive"
+    if not stage.is_dir():
+        raise InstallError(f"PORTABLE_STAGE_MISSING: {stage} is not a folder")
+    if out.exists():
+        raise InstallError(f"PORTABLE_{kind}_EXISTS: {out} already exists; write a new file")
+    if out.is_relative_to(stage):
+        raise InstallError(f"PORTABLE_{kind}_INSIDE_STAGE: write the {label} outside the staged folder")
+    source_commit = staged_source_commit(stage)
+    if expected_commit is not None and source_commit != expected_commit:
+        raise InstallError(
+            f"PORTABLE_SOURCE_COMMIT_MISMATCH: the stage was built from {source_commit}, "
+            f"not from {expected_commit}"
+        )
+    bin_dir = stage / "bin"
+    try:
+        if verify_runtime is None:
+            stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        else:
+            verify_runtime(bin_dir)
+    except stage_runtime_dlls.StageError as exc:
+        raise InstallError(f"PORTABLE_RUNTIME_UNVERIFIED: {exc}") from exc
+    if artifact_reference is None:
+        raise InstallError("PORTABLE_ARTIFACT_REFERENCE_REQUIRED: supply an independent release reference")
+    partial = out.with_name(out.name + ".part")
+    try:
+        for approved in (artifact_reference, approved_bundle, approved_prereqs, attested_bundle):
+            if approved is not None:
+                for candidate in (stage, out, partial):
+                    publish_audit.require_separate_artifact_paths(candidate, approved)
+        reference = publish_audit.load_artifact_reference(artifact_reference, approved_bundle=approved_bundle,
+                                                          approved_prereqs=approved_prereqs, attested_bundle=attested_bundle)
+    except publish_audit.ArtifactAuditError as exc:
+        raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
+    if reference.source_commit != source_commit:
+        raise InstallError("PORTABLE_ARTIFACT_REFERENCE_COMMIT: the reference and stage identify different commits")
+    return _PortableInputs(stage, out, partial, reference, source_commit)
+
+
+def _audit_and_promote(partial: Path, out: Path, reference: publish_audit.ArtifactReference,
+                       tar_root: str | None = None) -> None:
+    """Audit the closed archive against the reference, then move it to its final name."""
+    try:
+        if tar_root is None:
+            publish_audit.audit_artifact(partial, reference)
+        else:
+            publish_audit.audit_artifact(partial, reference, tar_root=tar_root)
+    except publish_audit.ArtifactAuditError as exc:
+        raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
+    os.replace(partial, out)
+
+
+def _portable_summary(stage: Path, out: Path, files: list, empty: list, total: int,
+                      source_date_epoch: int, source_commit: str) -> dict:
+    return {
+        "sha256": sha256_file(out),
         "files": len(files),
         "empty_folders": len(empty),
         "unpacked_bytes": total,
         "source_date_epoch": source_date_epoch,
         "source_commit": source_commit,
-        "sha256sums_sha256": sha256_file(stage / "SHA256SUMS.txt"),
+        "sha256sums_sha256": sha256_file(stage / SUMS_NAME),
         "zlib": zlib.ZLIB_RUNTIME_VERSION,
     }
+
+
+def _host_execute_bit(path: Path) -> bool:
+    return bool(path.stat().st_mode & 0o111)
+
+
+def _execute_bit_reader() -> Callable[[Path], bool]:
+    """How the Linux archive learns which staged files are programs (mode 0755).
+
+    Windows keeps no execute bit, and guessing from a name would ship a program that
+    does not start, or a data file that does, so a Windows host is refused.
+    """
+    if IS_WINDOWS:
+        raise InstallError("PORTABLE_TAR_MODE_UNKNOWN: this host does not record which files are "
+                           "executable; stage and write the Linux archive on Linux")
+    return _host_execute_bit
+
+
+def _tar_root_name(tar_path: Path) -> str:
+    name = tar_path.name
+    if not name.endswith(TAR_SUFFIX) or name == TAR_SUFFIX:
+        raise InstallError(f"PORTABLE_TAR_NAME: {name!r} does not end in {TAR_SUFFIX}; the archive's "
+                           "one top-level folder is named after it")
+    try:
+        return _check_entry_name(name.removesuffix(TAR_SUFFIX))
+    except InstallError as exc:
+        raise InstallError(f"PORTABLE_TAR_NAME: {name!r} cannot name the archive's top-level folder") from exc
+
+
+def _tar_info(name: str, epoch: int, *, mode: int, size: int | None) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE if size is None else tarfile.REGTYPE
+    info.size = size or 0
+    info.mode = mode
+    info.mtime = epoch
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
+def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
+                       verify_runtime=None, executable: Callable[[Path], bool] | None = None,
+                       expected_commit: str | None = None, artifact_reference: Path | None = None,
+                       approved_bundle: Path | None = None, approved_prereqs: Path | None = None,
+                       attested_bundle: Path | None = None) -> dict:
+    """Write ``stage`` as the byte-reproducible Linux archive at ``tar_path``; return its summary.
+
+    The checks, ``SHA256SUMS.txt`` and the reference audit are the portable ZIP's. Every
+    entry sits under one folder named after the archive (``<name>.tar.gz`` holds
+    ``<name>/``) and every folder has its own entry. ``executable`` says whether a
+    staged file is a program (mode 0755); by default it reads the stage's execute bits,
+    and a host without them is refused (``PORTABLE_TAR_MODE_UNKNOWN``).
+    """
+    root = _tar_root_name(Path(tar_path))
+    if executable is None:
+        executable = _execute_bit_reader()
+    prepared = _prepare_portable(stage, tar_path, "TAR", verify_runtime=verify_runtime,
+                                 expected_commit=expected_commit, artifact_reference=artifact_reference,
+                                 approved_bundle=approved_bundle, approved_prereqs=approved_prereqs,
+                                 attested_bundle=attested_bundle)
+    stage, tar_path, partial = prepared.stage, prepared.out, prepared.partial
+    write_sha256sums(stage)
+    files, empty = _stage_tree(stage)
+    folders = {name.removesuffix("/") for name in empty}
+    for name in [*(name for name, _ in files), *folders]:
+        parts = name.split("/")
+        folders.update("/".join(parts[:count]) for count in range(1, len(parts)))
+    entries: list[tuple[str, Path | None]] = [(f"{root}/{name}", None) for name in folders]
+    entries += [(f"{root}/{name}", path) for name, path in files]
+    entries.append((root, None))
+    # Ordinal order of the stored names, where a folder's name ends in "/".
+    entries.sort(key=lambda item: (item[0] + ("/" if item[1] is None else "")).encode("utf-8"))
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    programs = 0
+    try:
+        with partial.open("wb") as raw, \
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=TAR_COMPRESS_LEVEL,
+                              mtime=0) as compressed, \
+                tarfile.TarFile(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for name, path in entries:
+                if path is None:
+                    archive.addfile(_tar_info(name, source_date_epoch, mode=TAR_DIR_MODE, size=None))
+                    continue
+                size = path.stat().st_size
+                program = executable(path)
+                programs += program
+                info = _tar_info(name, source_date_epoch, mode=TAR_EXEC_MODE if program else TAR_FILE_MODE,
+                                 size=size)
+                with path.open("rb") as source:
+                    archive.addfile(info, source)
+                total += size
+        _audit_and_promote(partial, tar_path, prepared.reference, tar_root=root)
+    finally:
+        partial.unlink(missing_ok=True)
+    return {
+        "tar": str(tar_path),
+        "tar_bytes": tar_path.stat().st_size,
+        "root_folder": root,
+        "executable_files": programs,
+        **_portable_summary(stage, tar_path, files, empty, total, source_date_epoch, prepared.source_commit),
+    }
+
+
+def _portable_record(summary: dict, key: str, record_format: str) -> bytes:
+    record = {name: value for name, value in summary.items() if name != key}
+    record.update({
+        "format": record_format,
+        "schema_version": PORTABLE_RECORD_SCHEMA_VERSION,
+        f"{key}_name": Path(summary[key]).name,
+    })
+    return (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
 
 
 def portable_zip_record(summary: dict) -> bytes:
@@ -922,13 +1093,12 @@ def portable_zip_record(summary: dict) -> bytes:
     SHA-256 of ``SHA256SUMS.txt`` (which covers every other file), the entry time and
     the zlib that deflated it. Two builds of one package give the same bytes.
     """
-    record = {key: value for key, value in summary.items() if key != "zip"}
-    record.update({
-        "format": PORTABLE_RECORD_FORMAT,
-        "schema_version": PORTABLE_RECORD_SCHEMA_VERSION,
-        "zip_name": Path(summary["zip"]).name,
-    })
-    return (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
+    return _portable_record(summary, "zip", PORTABLE_RECORD_FORMAT)
+
+
+def portable_tar_record(summary: dict) -> bytes:
+    """The ``--record`` bytes of a Linux archive summary, the ZIP record's counterpart (``tar_name``)."""
+    return _portable_record(summary, "tar", PORTABLE_TAR_RECORD_FORMAT)
 
 
 def resolve_commit(revision: str, *, repo: Path = ROOT) -> str:
@@ -941,13 +1111,14 @@ def resolve_commit(revision: str, *, repo: Path = ROOT) -> str:
                            f"{detail}") from exc
 
 
-def _check_record_path(record: Path, zip_path: Path, stage: Path, *verification_inputs: Path | None) -> Path:
-    """Keep a new record outside the stage, ZIP and all verification inputs."""
+def _check_record_path(record: Path, zip_path: Path, stage: Path, *verification_inputs: Path | None,
+                       kind: str = "ZIP") -> Path:
+    """Keep a new record outside the stage, the archive (``kind`` ZIP or TAR) and all verification inputs."""
     record = Path(record).resolve()
     zip_path = Path(zip_path).resolve()
     if record.is_relative_to(zip_path) or zip_path.is_relative_to(record):
-        raise InstallError("PORTABLE_RECORD_IS_ZIP: --record and --portable-zip name the same path, "
-                           "or one lies inside the other")
+        raise InstallError(f"PORTABLE_RECORD_IS_{kind}: --record and --portable-{kind.lower()} name the same "
+                           "path, or one lies inside the other")
     if record.is_relative_to(Path(stage).resolve()):
         raise InstallError("PORTABLE_RECORD_INSIDE_STAGE: write the record outside the staged folder; "
                            "SHA256SUMS.txt would not list it")
@@ -1267,13 +1438,17 @@ def main(argv=None) -> int:
     parser.add_argument("--portable-zip", type=Path,
                         help="instead of installing, write this reproducible portable ZIP from "
                              "--zip-stage")
+    parser.add_argument("--portable-tar", type=Path,
+                        help="instead of installing, write this reproducible Linux archive "
+                             "(<name>.tar.gz, one top-level <name>/ folder) from --archive-stage")
     parser.add_argument("--check-assets", nargs="+", metavar="PATH",
                         help="check a release folder's file names (or the file names given) against the "
                              "one-archive-per-platform contract")
-    parser.add_argument("--zip-stage", type=Path,
-                        help="the staged release folder --portable-zip archives")
+    parser.add_argument("--zip-stage", "--archive-stage", dest="zip_stage", type=Path,
+                        help="the staged release folder --portable-zip or --portable-tar archives")
     parser.add_argument("--artifact-reference", type=Path,
-                        help="independently approved pin JSON or verified layout for --portable-zip")
+                        help="independently approved pin JSON or verified layout for --portable-zip "
+                             "or --portable-tar")
     parser.add_argument("--approved-bundle", type=Path,
                         help="separately verified candidate bundle for a layout reference")
     parser.add_argument("--attested-bundle", type=Path,
@@ -1281,17 +1456,18 @@ def main(argv=None) -> int:
     parser.add_argument("--approved-prereqs", type=Path,
                         help="separately reconstructed pinned prerequisites for a layout reference")
     parser.add_argument("--record", type=Path,
-                        help="with --portable-zip, also write the ZIP's record (file name, size, SHA-256, "
-                             "source commit) to this new file, the evidence a release dry run compares")
+                        help="with --portable-zip or --portable-tar, also write the archive's record (file "
+                             "name, size, SHA-256, source commit) to this new file, the evidence a release "
+                             "dry run compares")
     parser.add_argument("--source-date-epoch",
-                        help="ZIP entry time as a Unix time (default: $SOURCE_DATE_EPOCH, else "
+                        help="archive entry time as a Unix time (default: $SOURCE_DATE_EPOCH, else "
                              "the commit time of --revision)")
     default_player = default_player_path(IS_WINDOWS)
     parser.add_argument("--player", type=Path, default=default_player,
                         help=f"built player executable (default: build/{default_player.name})")
     parser.add_argument("--revision", default="HEAD",
-                        help="committed revision exported as source/; with --portable-zip, the commit the "
-                             "stage's toolchain.json must name (default: HEAD)")
+                        help="committed revision exported as source/; with --portable-zip or --portable-tar, "
+                             "the commit the stage's toolchain.json must name (default: HEAD)")
     parser.add_argument("--allow-player-source-mismatch", action="store_true",
                         help="warn instead of stopping when the player executable's build identity "
                              "stamp does not match the source commit being exported")
@@ -1311,17 +1487,20 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="with --uninstall, list what would be removed and remove nothing")
     args = parser.parse_args(argv)
-    if args.record is not None and args.portable_zip is None:
-        parser.error("--record goes with --portable-zip")
-    if args.portable_zip is None and any(path is not None for path in
-                                         (args.artifact_reference, args.approved_bundle, args.approved_prereqs,
-                                          args.attested_bundle)):
-        parser.error("release reference options go with --portable-zip")
+    if args.portable_zip is not None and args.portable_tar is not None:
+        parser.error("--portable-zip and --portable-tar write one archive each; run the tool once per archive")
+    archive = args.portable_zip if args.portable_zip is not None else args.portable_tar
+    if args.record is not None and archive is None:
+        parser.error("--record goes with --portable-zip or --portable-tar")
+    if archive is None and any(path is not None for path in
+                               (args.artifact_reference, args.approved_bundle, args.approved_prereqs,
+                                args.attested_bundle)):
+        parser.error("release reference options go with --portable-zip or --portable-tar")
     if args.dry_run and not args.uninstall:
         parser.error("--dry-run goes with --uninstall")
     if args.uninstall:
-        if args.dest is None or args.portable_zip is not None or args.zip_stage is not None:
-            parser.error("--uninstall needs --dest and cannot be combined with --portable-zip")
+        if args.dest is None or archive is not None or args.zip_stage is not None:
+            parser.error("--uninstall needs --dest and cannot be combined with --portable-zip or --portable-tar")
         try:
             summary = uninstall(args.dest, dry_run=args.dry_run)
         except InstallError as exc:
@@ -1339,35 +1518,41 @@ def main(argv=None) -> int:
         for problem in problems:
             print(f"stage_install: FAIL: {problem}", file=sys.stderr)
         return 1 if problems else 0
-    if args.portable_zip is not None or args.zip_stage is not None:
-        if args.portable_zip is None or args.zip_stage is None or args.dest is not None:
-            parser.error("--portable-zip and --zip-stage go together, without --dest")
+    if archive is not None or args.zip_stage is not None:
+        if archive is None or args.zip_stage is None or args.dest is not None:
+            parser.error("--portable-zip (or --portable-tar) and --zip-stage (or --archive-stage) go together, "
+                         "without --dest")
+        tar = args.portable_tar is not None
+        kind, label, key = ("TAR", "archive", "tar") if tar else ("ZIP", "ZIP", "zip")
         try:
+            if tar:
+                _tar_root_name(archive)  # a misnamed archive is refused before anything else is checked
             record_path = (None if args.record is None
-                           else _check_record_path(args.record, args.portable_zip, args.zip_stage,
+                           else _check_record_path(args.record, archive, args.zip_stage,
                                                    args.artifact_reference, args.approved_bundle,
-                                                   args.approved_prereqs, args.attested_bundle))
+                                                   args.approved_prereqs, args.attested_bundle, kind=kind))
             expected_commit = resolve_commit(args.revision)
             epoch = resolve_source_date_epoch(args.source_date_epoch, revision=args.revision)
-            summary = write_portable_zip(args.zip_stage, args.portable_zip, source_date_epoch=epoch,
-                                         expected_commit=expected_commit, artifact_reference=args.artifact_reference,
-                                         approved_bundle=args.approved_bundle, approved_prereqs=args.approved_prereqs,
-                                         attested_bundle=args.attested_bundle)
+            writer = write_portable_tar if tar else write_portable_zip
+            summary = writer(args.zip_stage, archive, source_date_epoch=epoch,
+                             expected_commit=expected_commit, artifact_reference=args.artifact_reference,
+                             approved_bundle=args.approved_bundle, approved_prereqs=args.approved_prereqs,
+                             attested_bundle=args.attested_bundle)
             if record_path is not None:
                 try:
                     record_path.parent.mkdir(parents=True, exist_ok=True)
                     with record_path.open("xb") as output:
-                        output.write(portable_zip_record(summary))
+                        output.write(portable_tar_record(summary) if tar else portable_zip_record(summary))
                 except OSError as exc:
-                    raise InstallError(f"PORTABLE_RECORD_UNWRITTEN: {args.record}: {exc}; the ZIP "
-                                       f"{summary['zip']} was written, its record was not") from exc
+                    raise InstallError(f"PORTABLE_RECORD_UNWRITTEN: {args.record}: {exc}; the {label} "
+                                       f"{summary[key]} was written, its record was not") from exc
         except InstallError as exc:
             print(f"stage_install: FAIL: {exc}", file=sys.stderr)
             return 1
-        print(json.dumps({"event": "portable-zip", **summary}, sort_keys=True))
+        print(json.dumps({"event": f"portable-{key}", **summary}, sort_keys=True))
         return 0
     if args.dest is None:
-        parser.error("--dest is required unless --portable-zip is given")
+        parser.error("--dest is required unless --portable-zip or --portable-tar is given")
     try:
         if args.shortcut is not None and not IS_WINDOWS:
             raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: --shortcut writes a Windows .lnk; "
