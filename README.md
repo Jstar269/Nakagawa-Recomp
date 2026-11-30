@@ -11,8 +11,8 @@
 **Play PSP games you own as native Windows programs: add your disc image, build it, play.**
 
 Nakagawa translates a game's code into C ahead of time and compiles it into a native Windows program. Like an
-emulator, its runtime re-creates the PSP's system software, graphics and sound, and a small interpreter runs any code
-that wasn't translated. Opt-in extras include Widescreen, which shows more of a game's 3D scene on an ultrawide
+emulator, its runtime re-creates the PSP's system software, graphics and sound, and a small interpreter runs valid
+code that wasn't translated, inside code the analyzer found. Opt-in extras include Widescreen, which shows more of a game's 3D scene on an ultrawide
 screen, and 60 FPS game logic (Ace) for Hot Shots Tennis, with an Experimental Ace package for LittleBigPlanet.
 
 Experimental pre-release: one retail game is playable so far, besides two demos the project wrote.
@@ -40,9 +40,10 @@ Windows program. It doesn't include any game.
   console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
   decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software.
   The development version (`main`) refuses those files by tag, by form and, in a disc image, by path, and since
-  2026-11-19 carries no key for the kernel, VSH, updater, Media Engine or system-menu tags on its refusal list
+  2026-11-19 carries no key for the tags on its refusal list, except two user-module tags that the library modules
+  games ship on their own disc also carry, which it opens only for a file it reads from that disc
   ([how](docs/SETUP.md#encrypted-executables)). The v0.0.3 download predates that change: it still carries
-  PPSSPP's keys for the kernel and VSH module tags.
+  PPSSPP's keys for the flash0 firmware module tags (kernel, VSH and user-mode modules).
 - **You bring your own copy.** You add a disc image of a game you own. Nakagawa decrypts and recompiles it on your
   own computer, and nothing uploads your game, its decrypted files, the program built from it or your saves, or
   shares anything built from it.
@@ -148,7 +149,8 @@ runtime and the player and smoke-tests them without a display, but interactive p
 
 Nakagawa Recomp is a static recompiler for the PlayStation Portable. It translates a game's MIPS code into C once,
 before you play, and compiles it into a native Windows program. Like an emulator, its runtime re-creates the PSP's
-system software, graphics and sound, and a small interpreter runs any code that wasn't translated. You supply the
+system software, graphics and sound, and a small interpreter runs valid code that wasn't translated, inside code the
+analyzer found. You supply the
 game from your own disc: Nakagawa includes no games, game data, firmware or system fonts.
 
 | Approach | How the game runs | Which games | What you get |
@@ -170,7 +172,8 @@ your own copy of its game.
 - [Pataport](https://github.com/AlessioGiacobbe/pataport): a fork of Nakagawa tuned for *Patapon 3*, which its README
   says plays at 60 fps on macOS (Apple Silicon).
 - [Lord of Apocalypse Recompiled](https://github.com/Khagatai/Lord-of-Apocalypse-Recompiled): an experimental Windows
-  port of the Japanese *Lord of Apocalypse* with an English translation, using Nakagawa as its framework.
+  port of the Japanese *Lord of Apocalypse*, with an English translation its README calls a work in progress, using
+  Nakagawa as its framework.
 
 ## Download
 
@@ -350,7 +353,9 @@ Entertainment Inc., and game titles are trademarks of their owners; they are nam
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc
 locally with the public game key tables PPSSPP ships; it never downloads games, and it is built to refuse PSP system
 software ([how](docs/SETUP.md#encrypted-executables)). The v0.0.3 download still carries PPSSPP's keys for the
-kernel and VSH module tags; the development version has none since 2026-11-19.
+flash0 firmware module tags (kernel, VSH and user-mode modules). Since 2026-11-19 the development version carries
+none of them except two user-module tags that games' own disc libraries also carry, which it opens only for a file it
+reads from that disc.
 
 Rights holders with a concern about anything here can contact the maintainer privately through
 [GitHub private reporting](https://github.com/Jstar269/Nakagawa-Recomp/security/advisories/new) or the contact on
