@@ -70,6 +70,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "osk_overlay.h"        /* the in-window keyboard the integration test drives */
 #include "flash0_font.h"        /* flash0: font device: slot binding seam */
 #include "../core/nk_font.h"    /* owner font import/cache path */
+#include "../core/nk_memstick_layout.h" /* the saves claims record the runtime writes (#2744) */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
 #include "audio_resample.h"
 #include "vfpu_tables.h"        /* sr_vfpu_sha256: enhancement data-file digests */
@@ -288,6 +289,7 @@ extern int sr_hle_test_data_state(void);
 extern size_t sr_hle_test_data_entry_count(void);
 extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
+extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
 extern unsigned long long sr_hle_test_data_phase_ms(unsigned int phase);
 
@@ -40510,6 +40512,218 @@ static void test_savedata_thread_ended_inside_a_parked_save(void) {
     free(save_ms);
 }
 
+/* #2744: the saves claims record SR_SAVES_CLAIMS names. The production path: the savedata dialog
+ * (hle_utility.c: InitStart, Update, ShutdownStart) and sceIoOpen (hle_io.c -> hle_data.c) on a
+ * synthetic Memory Stick, with the record read back through the core reader the player uses.
+ * - A SAVE records its gameName; a new ms0: file outside PSP/SAVEDATA records its stick path;
+ *   reopening it, opening a file that was there before, and a file under PSP/SAVEDATA add
+ *   nothing, so the record stays byte-identical.
+ * - Unset, nothing is written and nothing is printed.
+ * - A damaged or newer record stays byte-identical, with one named note per run.
+ * - A record that cannot be written gives SAVES_CLAIMS_WRITE_FAILED and the guest the same
+ *   results as a run without the variable.
+ * No note holds a path or a save name.
+ *
+ * MUTANT: drop the sr_saves_claims_game_name call in h_SavedataUpdate -- the record has no game
+ *   name. MUTANT: drop the claims_new_file existence check -- reopening adds nothing still, but
+ *   the file that existed before is recorded. MUTANT: replace a damaged record -- its bytes
+ *   change. */
+#define CLAIMS_ROOT HLE_BUILD_ROOT "/hle_saves_claims"
+#define CLAIMS_PATH_ADDR 0x09037000u
+#define CLAIMS_DATA_ADDR 0x09037400u
+
+static uint32_t claims_test_save(const char *game) {
+    CpuState cpu;
+    static const char data[] = "CLAIMS-SAVE";
+    utility_param_block(UTILITY_SAVEDATA_PARAM_ADDR, 0x600u);
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x3cu, game, strlen(game) + 1u);
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x4cu, "SLOT0", sizeof("SLOT0"));
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
+    fd_guest_copy(CLAIMS_DATA_ADDR, data, sizeof(data) - 1u);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x30u, 3u);   /* SAVE */
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x74u, CLAIMS_DATA_ADDR);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x78u, sizeof(data) - 1u);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x7cu, sizeof(data) - 1u);
+    if (utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) != 0u ||
+        !utility_poll_to_finished(&cpu, NID_SAVEDATA_DIALOG_UPDATE, NID_SAVEDATA_DIALOG_STATUS))
+        return 0xdeadbeefu;
+    const uint32_t result = MEM_R32(UTILITY_SAVEDATA_PARAM_ADDR + 0x1cu);
+    if (utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) != 0u) return 0xdeadbeefu;
+    for (int frame = 0; frame < 4; frame++)
+        if (utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u) return result;
+    return 0xdeadbeefu;
+}
+
+/* sceIoOpen(guest, flags) and, when it opened, sceIoClose: the open's result. */
+static uint32_t claims_test_open(const char *guest, uint32_t flags) {
+    CpuState cpu;
+    fd_set_path(&cpu, CLAIMS_PATH_ADDR, guest);
+    cpu.r[5] = flags;
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    if (fd < 0x80000000u) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fd;
+        (void)sr_hle_test_io_close(&cpu);
+    }
+    return fd;
+}
+
+/* The whole host file into buf (NUL-terminated): its length, or -1 when it cannot be read. */
+static long claims_test_read(const char *path, char *buf, size_t capacity) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1u, capacity - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    return (long)n;
+}
+
+static void claims_test_write(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static size_t claims_test_count(const char *haystack, const char *needle) {
+    size_t n = 0u;
+    for (const char *at = haystack; (at = strstr(at, needle)) != NULL; at += strlen(needle)) n++;
+    return n;
+}
+
+/* Run one SAVE of `game` and one create of `guest` with stderr captured. */
+static void claims_test_captured(const char *game, const char *guest, uint32_t *save_result,
+                                 uint32_t *open_result, char *log, size_t log_size) {
+    FILE *capture = NULL;
+    int saved = -1;
+    log[0] = '\0';
+    const int captured = hle_data_stderr_capture_begin(&capture, &saved);
+    *save_result = claims_test_save(game);
+    *open_result = guest ? claims_test_open(guest, 0x602u) : 0u;
+    if (captured) (void)hle_data_stderr_capture_end(capture, saved, log, log_size);
+    fputs(log, stderr);
+    expect(captured, "the saves claims case captures stderr");
+}
+
+static void test_saves_claims_record(void) {
+    static const char ms_root[] = CLAIMS_ROOT "/ms";
+    static const char claims_dir[] = CLAIMS_ROOT "/saves/.nakagawa-claims";
+    static const char record[] = CLAIMS_ROOT "/saves/.nakagawa-claims/ULUS99999.json";
+    static const char blocker[] = CLAIMS_ROOT "/blocker";
+    static const char blocked[] = CLAIMS_ROOT "/blocker/ULUS99999.json";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    char *saved_claims = hle_test_env_save("SR_SAVES_CLAIMS");
+    char host[600], before[4096], after[4096], log[4096];
+    uint32_t save_plain = 0u, open_plain = 0u, save_r = 0u, open_r = 0u;
+
+    nk_platform_remove_tree(CLAIMS_ROOT, NULL);
+    sr_hle_init();
+    nk_platform_mkdir_p(ms_root);
+    nk_platform_mkdir_p(CLAIMS_ROOT "/saves");
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON", ms_root);
+    nk_platform_mkdir_p(host);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON/OLD.BIN", ms_root);
+    claims_test_write(host, "made before the game ran");
+    sr_hle_test_osk_slot_reset();
+
+    /* Unset: the game's calls succeed, and nothing is written or printed. */
+    hle_test_setenv("SR_SAVES_CLAIMS", NULL);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/UNSET.BIN", &save_plain, &open_plain, log,
+                         sizeof(log));
+    expect(save_plain == 0u && open_plain < 0x80000000u,
+           "without SR_SAVES_CLAIMS the SAVE and the create succeed");
+    expect(nk_platform_path_missing(claims_dir) && !strstr(log, "SAVES_CLAIMS"),
+           "without SR_SAVES_CLAIMS no claims record is made and nothing is printed about it");
+
+    /* Set: the SAVE's gameName and the new file are recorded. */
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/NKNEW.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    expect(save_r == save_plain && open_r < 0x80000000u,
+           "with SR_SAVES_CLAIMS the SAVE and the create return what they return without it");
+    NkMemstickClaims claims;
+    char err[256];
+    NkMemstickClaimsResult read = nk_memstick_claims_read_file(record, &claims, err, sizeof(err));
+    if (read != NK_MEMSTICK_CLAIMS_OK) printf("  claims record: %s\n", err);
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u &&
+               strcmp(claims.game_names[0], "NKCLAIMA") == 0,
+           "a SAVE with SR_SAVES_CLAIMS set records its gameName");
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.path_count == 1u &&
+               strcmp(claims.paths[0], "PSP/COMMON/NKNEW.BIN") == 0,
+           "a new ms0: file outside PSP/SAVEDATA records its stick path");
+    nk_memstick_claims_free(&claims);
+    expect(!strstr(log, "SAVES_CLAIMS"), "a record that is written prints nothing");
+
+    /* Reopening that file, opening one that was there before, a file under PSP/SAVEDATA and
+     * the same gameName again add nothing: the record is not rewritten. */
+    long before_length = claims_test_read(record, before, sizeof(before));
+    snprintf(host, sizeof(host), "%s/PSP/SAVEDATA/NKCLAIMASLOT0", ms_root);
+    expect(claims_test_open("ms0:/PSP/COMMON/NKNEW.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/PSP/COMMON/OLD.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/PSP/SAVEDATA/NKCLAIMASLOT0/EXTRA.BIN", 0x602u) < 0x80000000u &&
+               claims_test_save("NKCLAIMA") == save_plain,
+           "the reopen, the old file, the PSP/SAVEDATA file and the second SAVE succeed");
+    long after_length = claims_test_read(record, after, sizeof(after));
+    expect(before_length > 0 && before_length == after_length && memcmp(before, after,
+                                                                        (size_t)after_length) == 0,
+           "reopening an existing file adds nothing: the claims record is byte-identical");
+
+    /* A damaged record stays exactly as it was, with one named note. */
+    static const char damaged_text[] = "{\"schema_version\": 1, \"disc_id\": ";
+    claims_test_write(record, damaged_text);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMB", "ms0:/PSP/COMMON/DAMAGED.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    uint32_t again = claims_test_save("NKCLAIMC");
+    after_length = claims_test_read(record, after, sizeof(after));
+    expect(save_r == save_plain && open_r < 0x80000000u && again == save_plain,
+           "with a damaged claims record the guest's calls return what they return without it");
+    expect(after_length == (long)(sizeof(damaged_text) - 1u) && strcmp(after, damaged_text) == 0,
+           "a damaged claims record is left byte-identical");
+    expect(claims_test_count(log, "SAVES_CLAIMS_DAMAGED") == 1u,
+           "a damaged claims record is named once: SAVES_CLAIMS_DAMAGED");
+    expect(!strstr(log, "NKCLAIMB") && !strstr(log, CLAIMS_ROOT) && !strstr(log, "ULUS99999") &&
+               !strstr(log, "DAMAGED.BIN"),
+           "the claims note names no path and no save");
+
+    /* A newer record, the same. */
+    static const char newer_text[] = "{\"schema_version\": 2}\n";
+    claims_test_write(record, newer_text);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMB", NULL, &save_r, &open_r, log, sizeof(log));
+    after_length = claims_test_read(record, after, sizeof(after));
+    expect(save_r == save_plain && after_length == (long)(sizeof(newer_text) - 1u) &&
+               strcmp(after, newer_text) == 0 &&
+               claims_test_count(log, "SAVES_CLAIMS_NEWER") == 1u,
+           "a newer claims record is left byte-identical and named SAVES_CLAIMS_NEWER");
+
+    /* A record that cannot be written: the folder that would hold it is a file. */
+    claims_test_write(blocker, "not a folder");
+    hle_test_setenv("SR_SAVES_CLAIMS", blocked);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/BLOCKED.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    again = claims_test_open("ms0:/PSP/COMMON/BLOCKED2.BIN", 0x602u);
+    expect(save_r == save_plain && open_r < 0x80000000u && again < 0x80000000u,
+           "an unwritable claims record gives the guest the same results as no SR_SAVES_CLAIMS");
+    expect(claims_test_count(log, "SAVES_CLAIMS_WRITE_FAILED: ") == 1u && strstr(log, "(error "),
+           "an unwritable claims record is named once: SAVES_CLAIMS_WRITE_FAILED with its error "
+           "number");
+    expect(!strstr(log, CLAIMS_ROOT) && !strstr(log, "NKCLAIMA") && !strstr(log, "BLOCKED"),
+           "the write-failure note names no path and no save");
+
+    hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
+    hle_test_setenv("SR_MEMSTICK", saved_ms);
+    sr_hle_test_saves_claims_reset();
+    sr_hle_test_osk_slot_reset();
+    free(saved_claims);
+    free(saved_ms);
+}
+
 /* #1296, #2361: a read of the disc parks its thread for the drive's time, so the other threads
  * run through it, as they do on a PSP while the drive transfers. The production path: real
  * threads on their own coroutines, sceIoRead through the dispatcher, the blocking sound output
@@ -74480,6 +74694,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_blocking_sync_waits_for_stalled_list();
     test_ge_list_stops_for_a_stronger_thread();
     test_savedata_thread_ended_inside_a_parked_save();
+    test_saves_claims_record();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();
     test_ge_enqueue_refuses_misaligned_addresses();

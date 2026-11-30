@@ -436,6 +436,14 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
     }
     dialog_unlock();
     if (param) {
+        /* The gameName this call names (char[13] at +0x3c, inside the block InitStart proved),
+         * for the saves claims record (#2744); recording it never changes the call's result. */
+        char game_name[14];
+        size_t length = 0u;
+        while (length < 13u && (game_name[length] = (char)MEM_R8(param + 0x3cu + length)) != '\0')
+            length++;
+        game_name[length] = '\0';
+        sr_saves_claims_game_name(game_name);
         uint32_t result = sr_savedata_execute_sized(param, size);
         dialog_lock();
         if (generation == s_dlg_generation) {

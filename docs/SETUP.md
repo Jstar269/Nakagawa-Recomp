@@ -688,6 +688,11 @@ For automated or pre-loaded runs that require installed game data:
   canonical host Memory Stick root (`SR_MEMSTICK`, default `memstick/`) and
   one path resolver. Title-specific cached assets and save identities are
   private inputs; this public guide deliberately does not enumerate them.
+- `SR_SAVES_CLAIMS`, a launcher-owned path, names the game's saves claims
+  record (`<saves>/.nakagawa-claims/<DISC_ID>.json`, #2744). The runtime
+  writes into it, names only, the savedata game names and the `ms0:` files
+  outside `PSP/SAVEDATA` that the game creates. Unset or empty, nothing is
+  recorded.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified
   root, but write/create never creates under `fs/`.

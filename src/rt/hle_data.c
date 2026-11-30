@@ -12,6 +12,7 @@
 
 #include "hle_internal.h"
 #include "ge_scene.h"
+#include "nk_memstick_layout.h"   /* the saves claims record (#2744) */
 
 /* The SR_IOLOG and SR_FONTLOG switches, read once (hle_env_switch): sceIoOpen and sceIoIoctl
  * test them on every call. */
@@ -2092,6 +2093,187 @@ int data_archive_guest_path_allowed(const char *guest_path) {
             guest_path[4] >= '0' && guest_path[4] <= '9' && guest_path[5] == ':');
 }
 
+/* ---- The saves claims record (#2744, nk_memstick_layout.h) ----
+ *
+ * With SR_SAVES_CLAIMS naming <saves>/.nakagawa-claims/<DISC_ID>.json, the runtime records the
+ * names this game uses on the shared Memory Stick: each savedata gameName (hle_utility.c) and
+ * each file it creates on ms0: outside PSP/SAVEDATA (h_io_open_path_stock). Names only, never
+ * save contents. The record is read once, and rewritten only when a new name appears. Unset or
+ * empty, nothing is recorded and nothing is printed.
+ *
+ * Nothing here changes what the guest's call returns: every outcome is a note on stderr, printed
+ * once per run for each code and never holding a path or a save name. A newer or damaged record
+ * (SAVES_CLAIMS_NEWER, SAVES_CLAIMS_DAMAGED), or one that cannot be read (SAVES_CLAIMS_IO), is
+ * never replaced: the run records nothing more. A name the record cannot hold is left out
+ * (SAVES_CLAIMS_NAME_REFUSED, SAVES_CLAIMS_FULL). A write that fails (SAVES_CLAIMS_WRITE_FAILED,
+ * with the error number) is tried again with the next new name. */
+enum {
+    CLAIMS_NOTE_NEWER = 1u << 0,
+    CLAIMS_NOTE_DAMAGED = 1u << 1,
+    CLAIMS_NOTE_IO = 1u << 2,
+    CLAIMS_NOTE_REFUSED = 1u << 3,
+    CLAIMS_NOTE_FULL = 1u << 4,
+    CLAIMS_NOTE_WRITE = 1u << 5
+};
+static atomic_flag s_claims_lock = ATOMIC_FLAG_INIT;
+static int s_claims_state;        /* 0 not read yet, 1 recording, -1 off for this run */
+static char *s_claims_path;
+static NkMemstickClaims s_claims;
+static unsigned s_claims_noted;
+
+static void claims_note(unsigned bit, const char *text, int os_error) {
+    if (s_claims_noted & bit) return;
+    s_claims_noted |= bit;
+    if (bit == CLAIMS_NOTE_WRITE)
+        fprintf(stderr, "%s (error %d)\n", text, os_error);
+    else
+        fprintf(stderr, "%s\n", text);
+}
+
+static void claims_note_result(NkMemstickClaimsResult result, int os_error) {
+    switch (result) {
+    case NK_MEMSTICK_CLAIMS_NEWER:
+        claims_note(CLAIMS_NOTE_NEWER, "SAVES_CLAIMS_NEWER: a later Nakagawa wrote the saves "
+                    "claims record; it is kept as it is and this run records no names", 0);
+        break;
+    case NK_MEMSTICK_CLAIMS_DAMAGED:
+        claims_note(CLAIMS_NOTE_DAMAGED, "SAVES_CLAIMS_DAMAGED: the saves claims record is "
+                    "damaged; it is kept as it is and this run records no names", 0);
+        break;
+    case NK_MEMSTICK_CLAIMS_INVALID:
+        claims_note(CLAIMS_NOTE_REFUSED, "SAVES_CLAIMS_NAME_REFUSED: a name the game used is "
+                    "not one the saves claims record can hold; it is not recorded", 0);
+        break;
+    case NK_MEMSTICK_CLAIMS_FULL:
+        claims_note(CLAIMS_NOTE_FULL, "SAVES_CLAIMS_FULL: the saves claims record holds as many "
+                    "names as it may; a new one is not recorded", 0);
+        break;
+    default:
+        claims_note(CLAIMS_NOTE_WRITE, "SAVES_CLAIMS_WRITE_FAILED: the saves claims record "
+                    "could not be written", os_error);
+        break;
+    }
+}
+
+/* Caller holds s_claims_lock. Whether this run records names, reading the record the first
+ * time. */
+static int claims_ready_locked(void) {
+    if (s_claims_state) return s_claims_state > 0;
+    s_claims_state = -1;
+    char *env = NULL, disc_id[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + 1u];
+    int present = 0;
+    if (!sr_utf8_env_alloc(L"SR_SAVES_CLAIMS", &env, &present) || !present || !env || !env[0]) {
+        free(env);
+        return 0;
+    }
+    if (!nk_memstick_claims_disc_id_of(env, disc_id)) {
+        free(env);
+        claims_note_result(NK_MEMSTICK_CLAIMS_IO, EINVAL);
+        return 0;
+    }
+    NkMemstickClaimsResult read = nk_memstick_claims_read_file(env, &s_claims, NULL, 0u);
+    if (read == NK_MEMSTICK_CLAIMS_ABSENT && nk_memstick_claims_init(&s_claims, disc_id))
+        read = NK_MEMSTICK_CLAIMS_OK;
+    if (read != NK_MEMSTICK_CLAIMS_OK) {
+        free(env);
+        nk_memstick_claims_free(&s_claims);
+        if (read == NK_MEMSTICK_CLAIMS_IO)
+            claims_note(CLAIMS_NOTE_IO, "SAVES_CLAIMS_IO: the saves claims record cannot be "
+                        "read; it is kept as it is and this run records no names", 0);
+        else
+            claims_note_result(read, 0);
+        return 0;
+    }
+    s_claims_path = env;
+    s_claims_state = 1;
+    return 1;
+}
+
+/* Whether this run records names (SR_SAVES_CLAIMS is set and its record can be kept). */
+static int claims_active(void) {
+    while (atomic_flag_test_and_set_explicit(&s_claims_lock, memory_order_acquire)) { }
+    const int active = claims_ready_locked();
+    atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
+    return active;
+}
+
+/* Record one name: a game name, or a stick path. */
+static void claims_record(int path, const char *name) {
+    while (atomic_flag_test_and_set_explicit(&s_claims_lock, memory_order_acquire)) { }
+    if (claims_ready_locked()) {
+        bool added = false;
+        NkMemstickClaimsResult result = path ? nk_memstick_claims_add_path(&s_claims, name, &added)
+                                             : nk_memstick_claims_add_game_name(&s_claims, name, &added);
+        if (result != NK_MEMSTICK_CLAIMS_OK) {
+            claims_note_result(result, 0);
+        } else if (added) {
+            int os_error = 0;
+            result = nk_memstick_claims_write_file(s_claims_path, &s_claims, &os_error);
+            if (result == NK_MEMSTICK_CLAIMS_NEWER || result == NK_MEMSTICK_CLAIMS_DAMAGED) {
+                /* Another program changed the record since it was read: it stays as it is. */
+                claims_note_result(result, 0);
+                s_claims_state = -1;
+            } else if (result != NK_MEMSTICK_CLAIMS_OK) {
+                claims_note_result(NK_MEMSTICK_CLAIMS_IO, os_error);
+            }
+        }
+    }
+    atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
+}
+
+/* A savedata call's gameName, read by the caller from the call's own parameter block. */
+void sr_saves_claims_game_name(const char *game_name) {
+    if (game_name && game_name[0]) claims_record(0, game_name);
+}
+
+/* A file the guest just created at `guest_path` (ms0: or fatms0:). Its stick path is the part
+ * after the device, with '/' between non-empty components; a file under PSP/SAVEDATA belongs to
+ * a save and is not recorded here. */
+static void claims_created_file(const char *guest_path) {
+    const char *rel = NULL;
+    if (sr_ms0_classify(guest_path, &rel) != SR_MS0_OWNED || !rel) return;
+    char path[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u];
+    size_t length = 0u, components = 0u;
+    int too_long = 0, savedata = 0;
+    for (const char *part = rel; *part;) {
+        size_t span = strcspn(part, "/\\");
+        if (span) {
+            if (length + (length ? 1u : 0u) + span >= sizeof(path)) {
+                too_long = 1;
+                break;
+            }
+            if (length) path[length++] = '/';
+            memcpy(path + length, part, span);
+            length += span;
+            if (components == 0u && span == 3u && sr_vfs_strnicmp(part, "PSP", 3u) == 0)
+                savedata = 1;
+            else if (components == 1u && savedata && span == 8u &&
+                     sr_vfs_strnicmp(part, "SAVEDATA", 8u) == 0)
+                savedata = 2;
+            else if (components <= 1u)
+                savedata = 0;
+            components++;
+        }
+        part += span;
+        if (*part) part++;
+    }
+    path[length] = '\0';
+    if (savedata == 2 && components > 2u) return;
+    if (too_long) path[0] = '\0';   /* refused by name below, never cut to another path */
+    claims_record(1, path);
+}
+
+/* Forget this run's record and notes (the self-test runs several cases in one process). */
+void sr_hle_test_saves_claims_reset(void) {
+    while (atomic_flag_test_and_set_explicit(&s_claims_lock, memory_order_acquire)) { }
+    nk_memstick_claims_free(&s_claims);
+    free(s_claims_path);
+    s_claims_path = NULL;
+    s_claims_state = 0;
+    s_claims_noted = 0u;
+    atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
+}
+
 /* sceIoOpen with PSP_O_CREAT | PSP_O_EXCL found an existing file (#1380): EEXIST
  * (0x80010011), and the file is left as it was (not truncated), measured on a PSP-3000 6.61
  * Memory Stick by PSP-KERNEL-SEM-001 io-excl-existing (2026-10-31, probe 0c3cf0da), with and
@@ -2329,6 +2511,10 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         Ms0OpenExistence existence = exclusive ? MS0_OPEN_NEW :
                                      creating ? MS0_OPEN_BY_MODE : MS0_OPEN_EXISTING;
         int exclusive_found = 0;
+        /* A create that makes a new Memory Stick file goes into the saves claims record once
+         * the open succeeds; opening a file that exists adds nothing. */
+        const int claims_new_file = memstick_device && creating && hp && claims_active() &&
+                                    nk_platform_path_missing(hp);
 #ifdef _WIN32
         FILE *fp = hp ? ms0_fopen_existence_utf8(hp, mode, existence) : NULL;
         if (!fp && creating && !exclusive && hp) fp = ms0_fopen_utf8(hp, L"w+b");
@@ -2526,6 +2712,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         s_fds[slot].append = (writing || creating) && (flags & 0x0100u) != 0u;
         s_fds[slot].truncated_bytes = truncated_bytes;
         s_fds[slot].truncated_size = truncated_bytes ? truncated_size : 0u;
+        if (claims_new_file) claims_created_file(path);
         return (uint32_t)slot;
     }
 from_iso:

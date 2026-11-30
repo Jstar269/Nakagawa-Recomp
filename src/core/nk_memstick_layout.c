@@ -10,6 +10,7 @@
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -837,6 +838,499 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
     }
     if (err && err_size) err[0] = '\0';
     return NK_MEMSTICK_LAYOUT_OK;
+}
+
+/* ---- The claims record ---- */
+
+#define CLAIMS_SUFFIX ".json"
+#define CLAIMS_TEMP_SUFFIX ".tmp"
+
+const char *nk_memstick_claims_result_code(NkMemstickClaimsResult result) {
+    switch (result) {
+        case NK_MEMSTICK_CLAIMS_OK: return "SAVES_CLAIMS_OK";
+        case NK_MEMSTICK_CLAIMS_ABSENT: return "SAVES_CLAIMS_ABSENT";
+        case NK_MEMSTICK_CLAIMS_NEWER: return "SAVES_CLAIMS_NEWER";
+        case NK_MEMSTICK_CLAIMS_DAMAGED: return "SAVES_CLAIMS_DAMAGED";
+        case NK_MEMSTICK_CLAIMS_IO: return "SAVES_CLAIMS_IO";
+        case NK_MEMSTICK_CLAIMS_INVALID: return "SAVES_CLAIMS_NAME_REFUSED";
+        case NK_MEMSTICK_CLAIMS_FULL: return "SAVES_CLAIMS_FULL";
+    }
+    return "SAVES_CLAIMS_NAME_REFUSED";
+}
+
+/* Printable ASCII without a separator ('/', '\' or ':'), of 1 to max bytes. */
+static bool claims_text_valid(const char *text, size_t length, size_t max) {
+    if (length == 0u || length > max) return false;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch < 0x20u || ch > 0x7eu || ch == '/' || ch == '\\' || ch == ':') return false;
+    }
+    return true;
+}
+
+static bool claims_dot_segment(const char *text, size_t length) {
+    return (length == 1u && text[0] == '.') || (length == 2u && text[0] == '.' && text[1] == '.');
+}
+
+bool nk_memstick_claims_game_name_valid(const char *name) {
+    if (!name) return false;
+    size_t length = strlen(name);
+    return claims_text_valid(name, length, NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES) &&
+           !claims_dot_segment(name, length);
+}
+
+bool nk_memstick_claims_disc_id_valid(const char *disc_id) {
+    return nk_memstick_claims_game_name_valid(disc_id) && component_valid(disc_id);
+}
+
+/* Component `index` of a '/' path: its start and length, false past the last one. */
+static bool claims_component(const char *path, size_t index, const char **start, size_t *length) {
+    const char *part = path;
+    for (size_t i = 0; i < index; ++i) {
+        part = strchr(part, '/');
+        if (!part) return false;
+        ++part;
+    }
+    *start = part;
+    *length = strcspn(part, "/");
+    return true;
+}
+
+static bool claims_component_is(const char *path, size_t index, const char *name) {
+    const char *start;
+    size_t length;
+    if (!claims_component(path, index, &start, &length) || length != strlen(name)) return false;
+    for (size_t i = 0; i < length; ++i) {
+        if (ascii_fold((unsigned char)start[i]) != ascii_fold((unsigned char)name[i])) return false;
+    }
+    return true;
+}
+
+/* A path under PSP/SAVEDATA belongs to the game names, never to the paths list. */
+static bool claims_under_savedata(const char *path) {
+    return claims_component_is(path, 0u, "PSP") && claims_component_is(path, 1u, "SAVEDATA");
+}
+
+static bool claims_path_shape_valid(const char *path) {
+    if (!path) return false;
+    size_t length = strlen(path);
+    if (length == 0u || length > NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES) return false;
+    for (const char *part = path;;) {
+        size_t part_length = strcspn(part, "/");
+        if (part_length == 0u || claims_dot_segment(part, part_length) ||
+            !claims_text_valid(part, part_length, NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES)) return false;
+        if (!part[part_length]) return true;
+        part += part_length + 1u;
+    }
+}
+
+bool nk_memstick_claims_path_valid(const char *path) {
+    return claims_path_shape_valid(path) && !claims_under_savedata(path);
+}
+
+bool nk_memstick_claims_disc_id_of(const char *path,
+                                   char out[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + 1u]) {
+    out[0] = '\0';
+    if (!path) return false;
+    const char *name = path;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\') name = p + 1;
+    }
+    size_t length = strlen(name), suffix = sizeof(CLAIMS_SUFFIX) - 1u;
+    if (length <= suffix || length - suffix > NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES ||
+        strcmp(name + length - suffix, CLAIMS_SUFFIX) != 0) return false;
+    memcpy(out, name, length - suffix);
+    out[length - suffix] = '\0';
+    if (!nk_memstick_claims_disc_id_valid(out)) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool nk_memstick_claims_file(const char *saves_root, const char *disc_id, char out[NK_MAX_PATH]) {
+    NkMemstickPaths paths;
+    char name[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + sizeof(CLAIMS_SUFFIX)];
+    out[0] = '\0';
+    if (!nk_memstick_claims_disc_id_valid(disc_id) ||
+        !nk_memstick_layout_paths(saves_root, &paths)) return false;
+    snprintf(name, sizeof(name), "%s%s", disc_id, CLAIMS_SUFFIX);
+    return layout_join(paths.claims, name, out);
+}
+
+bool nk_memstick_claims_init(NkMemstickClaims *claims, const char *disc_id) {
+    if (!claims) return false;
+    memset(claims, 0, sizeof(*claims));
+    if (!nk_memstick_claims_disc_id_valid(disc_id)) return false;
+    memcpy(claims->disc_id, disc_id, strlen(disc_id) + 1u);
+    return true;
+}
+
+static void claims_list_free(char **items, size_t count) {
+    for (size_t i = 0; i < count; ++i) free(items[i]);
+    free(items);
+}
+
+void nk_memstick_claims_free(NkMemstickClaims *claims) {
+    if (!claims) return;
+    claims_list_free(claims->game_names, claims->game_name_count);
+    claims_list_free(claims->paths, claims->path_count);
+    memset(claims, 0, sizeof(*claims));
+}
+
+static NkMemstickClaimsResult claims_list_add(char ***items, size_t *count, size_t max,
+                                              const char *text, bool *added) {
+    *added = false;
+    for (size_t i = 0; i < *count; ++i) {
+        if (ascii_equal_ignoring_case((*items)[i], text)) return NK_MEMSTICK_CLAIMS_OK;
+    }
+    if (*count >= max) return NK_MEMSTICK_CLAIMS_FULL;
+    char *copy = copy_text(text);
+    char **grown = copy ? realloc(*items, (*count + 1u) * sizeof(**items)) : NULL;
+    if (!grown) {
+        free(copy);
+        return NK_MEMSTICK_CLAIMS_IO;
+    }
+    grown[*count] = copy;
+    *items = grown;
+    ++*count;
+    *added = true;
+    return NK_MEMSTICK_CLAIMS_OK;
+}
+
+NkMemstickClaimsResult nk_memstick_claims_add_game_name(NkMemstickClaims *claims,
+                                                        const char *name, bool *added) {
+    bool ignored;
+    if (!added) added = &ignored;
+    *added = false;
+    if (!claims || !nk_memstick_claims_game_name_valid(name)) return NK_MEMSTICK_CLAIMS_INVALID;
+    return claims_list_add(&claims->game_names, &claims->game_name_count,
+                           NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES, name, added);
+}
+
+NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, const char *path,
+                                                   bool *added) {
+    bool ignored;
+    if (!added) added = &ignored;
+    *added = false;
+    if (!claims || !nk_memstick_claims_path_valid(path)) return NK_MEMSTICK_CLAIMS_INVALID;
+    return claims_list_add(&claims->paths, &claims->path_count, NK_MEMSTICK_CLAIMS_MAX_PATHS,
+                           path, added);
+}
+
+/* One list member: exactly one array of unique valid strings. */
+static NkMemstickClaimsResult claims_parse_list(const NkJsonNode *root, const char *key,
+                                                bool paths, NkMemstickClaims *out, char *err,
+                                                size_t err_size) {
+    size_t count = 0u;
+    const NkJsonNode *list = object_member(root, key, &count);
+    if (count != 1u || list->type != NK_JSON_ARRAY) {
+        layout_error(err, err_size, "it needs exactly one %s array", key);
+        return NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    size_t items = nk_json_array_count(list);
+    size_t max = paths ? NK_MEMSTICK_CLAIMS_MAX_PATHS : NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES;
+    if (items > max) {
+        layout_error(err, err_size, "it lists more than %u %s", (unsigned)max, key);
+        return NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    for (size_t i = 0; i < items; ++i) {
+        const char *text = nk_json_get_string(nk_json_array_get(list, i));
+        bool added = false;
+        NkMemstickClaimsResult result = !text ? NK_MEMSTICK_CLAIMS_INVALID
+            : paths ? nk_memstick_claims_add_path(out, text, &added)
+                    : nk_memstick_claims_add_game_name(out, text, &added);
+        if (result == NK_MEMSTICK_CLAIMS_IO) {
+            layout_error(err, err_size, "out of memory");
+            return result;
+        }
+        if (result != NK_MEMSTICK_CLAIMS_OK || !added) {
+            layout_error(err, err_size, "%s entry %u is not a name the record holds, or is "
+                         "listed twice (ASCII case aside)", key, (unsigned)i);
+            return NK_MEMSTICK_CLAIMS_DAMAGED;
+        }
+    }
+    return NK_MEMSTICK_CLAIMS_OK;
+}
+
+NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,
+                                                NkMemstickClaims *out, char *err,
+                                                size_t err_size) {
+    if (!out) {
+        layout_error(err, err_size, "no record to parse into");
+        return NK_MEMSTICK_CLAIMS_INVALID;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!text || length == 0u) {
+        layout_error(err, err_size, "it is empty");
+        return NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    if (length > NK_MEMSTICK_CLAIMS_MAX_BYTES) {
+        layout_error(err, err_size, "it is larger than %u bytes",
+                     (unsigned)NK_MEMSTICK_CLAIMS_MAX_BYTES);
+        return NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    /* A string with \u0000 would end early in C and read as a different, shorter name. No name
+       the record holds has a backslash, so any \u0000 in the text is damage. */
+    for (size_t i = 0; i + 6u <= length; ++i) {
+        if (memcmp(text + i, "\\u0000", 6u) == 0) {
+            layout_error(err, err_size, "it holds a NUL escape");
+            return NK_MEMSTICK_CLAIMS_DAMAGED;
+        }
+    }
+    char json_error[160] = "";
+    NkJsonNode *root = nk_json_parse(text, length, json_error, sizeof(json_error));
+    if (!root) {
+        layout_error(err, err_size, "it is not JSON (%s)", json_error[0] ? json_error : "?");
+        return NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    NkMemstickClaimsResult result = NK_MEMSTICK_CLAIMS_DAMAGED;
+    size_t count = 0u;
+    const NkJsonNode *version = root->type == NK_JSON_OBJECT
+        ? object_member(root, "schema_version", &count) : NULL;
+    int64_t schema_version = 0;
+    bool id_ok = false;
+    if (root->type != NK_JSON_OBJECT) {
+        layout_error(err, err_size, "it is not a JSON object");
+    } else if (count != 1u || !nk_json_get_int64(version, &schema_version)) {
+        layout_error(err, err_size, "it has no single integer schema_version");
+    } else if (schema_version > NK_MEMSTICK_CLAIMS_SCHEMA_VERSION) {
+        layout_error(err, err_size, "it is schema_version %lld, and this Nakagawa reads %d; "
+                     "a later Nakagawa wrote it", (long long)schema_version,
+                     NK_MEMSTICK_CLAIMS_SCHEMA_VERSION);
+        result = NK_MEMSTICK_CLAIMS_NEWER;
+    } else if (schema_version < NK_MEMSTICK_CLAIMS_SCHEMA_VERSION) {
+        layout_error(err, err_size, "schema_version %lld is not a version",
+                     (long long)schema_version);
+    } else {
+        const char *disc_id = string_member(root, "disc_id", true, &id_ok);
+        if (!id_ok || !nk_memstick_claims_init(out, disc_id)) {
+            layout_error(err, err_size, "it needs exactly one string disc_id that is a disc ID");
+        } else {
+            result = claims_parse_list(root, "game_names", false, out, err, err_size);
+            if (result == NK_MEMSTICK_CLAIMS_OK)
+                result = claims_parse_list(root, "paths", true, out, err, err_size);
+        }
+    }
+    nk_json_free(root);
+    if (result != NK_MEMSTICK_CLAIMS_OK) nk_memstick_claims_free(out);
+    return result;
+}
+
+static bool claims_valid(const NkMemstickClaims *claims) {
+    if (!claims || !memchr(claims->disc_id, '\0', sizeof(claims->disc_id)) ||
+        !nk_memstick_claims_disc_id_valid(claims->disc_id) ||
+        claims->game_name_count > NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES ||
+        claims->path_count > NK_MEMSTICK_CLAIMS_MAX_PATHS ||
+        (claims->game_name_count && !claims->game_names) ||
+        (claims->path_count && !claims->paths)) return false;
+    for (size_t i = 0; i < claims->game_name_count; ++i) {
+        if (!nk_memstick_claims_game_name_valid(claims->game_names[i])) return false;
+        for (size_t j = 0; j < i; ++j) {
+            if (ascii_equal_ignoring_case(claims->game_names[j], claims->game_names[i])) return false;
+        }
+    }
+    for (size_t i = 0; i < claims->path_count; ++i) {
+        if (!nk_memstick_claims_path_valid(claims->paths[i])) return false;
+        for (size_t j = 0; j < i; ++j) {
+            if (ascii_equal_ignoring_case(claims->paths[j], claims->paths[i])) return false;
+        }
+    }
+    return true;
+}
+
+static void claims_text_list(LayoutText *text, const char *key, char *const *items, size_t count) {
+    text_literal(text, ",\n  ");
+    text_string(text, key);
+    text_literal(text, ": [");
+    for (size_t i = 0; i < count; ++i) {
+        text_literal(text, i ? ",\n    " : "\n    ");
+        text_string(text, items[i]);
+    }
+    text_literal(text, count ? "\n  ]" : "]");
+}
+
+NkMemstickClaimsResult nk_memstick_claims_format(const NkMemstickClaims *claims, char **out_text,
+                                                 size_t *out_length) {
+    if (out_text) *out_text = NULL;
+    if (out_length) *out_length = 0u;
+    if (!out_text || !claims_valid(claims)) return NK_MEMSTICK_CLAIMS_INVALID;
+    LayoutText text = {0};
+    char version[48];
+    snprintf(version, sizeof(version), "{\n  \"schema_version\": %d,\n  ",
+             NK_MEMSTICK_CLAIMS_SCHEMA_VERSION);
+    text_literal(&text, version);
+    text_member(&text, "disc_id", claims->disc_id);
+    claims_text_list(&text, "game_names", claims->game_names, claims->game_name_count);
+    claims_text_list(&text, "paths", claims->paths, claims->path_count);
+    text_literal(&text, "\n}\n");
+    /* The bounds keep a valid record far below NK_MEMSTICK_CLAIMS_MAX_BYTES; checked anyway, so
+       nothing this writes is a record parse refuses. */
+    if (text.failed || !text.bytes || text.length > NK_MEMSTICK_CLAIMS_MAX_BYTES) {
+        bool failed = text.failed || !text.bytes;
+        free(text.bytes);
+        return failed ? NK_MEMSTICK_CLAIMS_IO : NK_MEMSTICK_CLAIMS_INVALID;
+    }
+    *out_text = text.bytes;
+    if (out_length) *out_length = text.length;
+    return NK_MEMSTICK_CLAIMS_OK;
+}
+
+NkMemstickClaimsResult nk_memstick_claims_read_file(const char *path, NkMemstickClaims *out,
+                                                    char *err, size_t err_size) {
+    char stem[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + 1u];
+    if (out) memset(out, 0, sizeof(*out));
+    if (!out || !nk_memstick_claims_disc_id_of(path, stem)) {
+        layout_error(err, err_size, "SAVES_CLAIMS_NAME_REFUSED: the record's file name is not "
+                     "<disc ID>.json");
+        return NK_MEMSTICK_CLAIMS_INVALID;
+    }
+    if (nk_platform_dir_exists(path)) {
+        layout_error(err, err_size, "SAVES_CLAIMS_DAMAGED: %s: a folder, not a record", stem);
+        return NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    if (nk_platform_path_missing(path)) {
+        layout_error(err, err_size, "SAVES_CLAIMS_ABSENT: %s", stem);
+        return NK_MEMSTICK_CLAIMS_ABSENT;
+    }
+    FILE *file = nk_platform_open_regular_file(path);
+    unsigned char *bytes = NULL;
+    size_t length = 0u;
+    NkReadFileStatus got = file ? nk_read_stream_bounded(file, NK_MEMSTICK_CLAIMS_MAX_BYTES,
+                                                         &bytes, &length)
+                                : NK_READ_FILE_READ_FAILED;
+    bool closed = !file || fclose(file) == 0;
+    if (got == NK_READ_FILE_TOO_LARGE && closed) {
+        free(bytes);
+        layout_error(err, err_size, "SAVES_CLAIMS_DAMAGED: %s: larger than %u bytes", stem,
+                     (unsigned)NK_MEMSTICK_CLAIMS_MAX_BYTES);
+        return NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    if (!file || got != NK_READ_FILE_OK || !closed) {
+        free(bytes);
+        layout_error(err, err_size, "SAVES_CLAIMS_IO: %s cannot be read; it is left as it is",
+                     stem);
+        return NK_MEMSTICK_CLAIMS_IO;
+    }
+    char detail[256] = "";
+    NkMemstickClaimsResult result = nk_memstick_claims_parse((const char *)bytes, length, out,
+                                                             detail, sizeof(detail));
+    free(bytes);
+    if (result == NK_MEMSTICK_CLAIMS_OK && strcmp(out->disc_id, stem) != 0) {
+        nk_memstick_claims_free(out);
+        snprintf(detail, sizeof(detail), "it names another disc ID than its file");
+        result = NK_MEMSTICK_CLAIMS_DAMAGED;
+    }
+    if (result != NK_MEMSTICK_CLAIMS_OK) {
+        layout_error(err, err_size, "%s: %s: %s", nk_memstick_claims_result_code(result), stem,
+                     detail);
+    } else if (err && err_size) {
+        err[0] = '\0';
+    }
+    return result;
+}
+
+static int claims_errno(void) {
+    return errno ? errno : EIO;
+}
+
+/* The folder part of `path` (before its last separator) into out: false when there is none or
+   it does not fit. */
+static bool claims_folder_of(const char *path, char out[NK_MAX_PATH]) {
+    size_t cut = 0u;
+    for (size_t i = 0; path[i]; ++i) {
+        if (path[i] == '/' || path[i] == '\\') cut = i;
+    }
+    if (cut == 0u || cut >= NK_MAX_PATH) return false;
+    memcpy(out, path, cut);
+    out[cut] = '\0';
+    return true;
+}
+
+/* The folder that holds `path`, made when it is missing and its own parent is a folder. Nothing
+   further up is made: a record never creates a saves folder. */
+static bool claims_parent_ready(const char *path, int *os_error) {
+    char parent[NK_MAX_PATH], grand[NK_MAX_PATH];
+    if (!claims_folder_of(path, parent) || nk_platform_dir_exists(parent)) return true;
+    if (!nk_platform_path_missing(parent)) {
+        *os_error = ENOTDIR;
+        return false;
+    }
+    if (claims_folder_of(parent, grand) && !nk_platform_dir_exists(grand)) {
+        *os_error = ENOENT;
+        return false;
+    }
+    errno = 0;
+    if (!nk_platform_mkdir_p_private(parent)) {
+        *os_error = claims_errno();
+        return false;
+    }
+    return true;
+}
+
+NkMemstickClaimsResult nk_memstick_claims_write_file(const char *path,
+                                                     const NkMemstickClaims *claims,
+                                                     int *os_error) {
+    int ignored = 0;
+    if (!os_error) os_error = &ignored;
+    *os_error = 0;
+    char stem[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + 1u], temp[NK_MAX_PATH];
+    if (!claims_valid(claims) || !nk_memstick_claims_disc_id_of(path, stem) ||
+        strcmp(stem, claims->disc_id) != 0) return NK_MEMSTICK_CLAIMS_INVALID;
+    int temp_length = snprintf(temp, sizeof(temp), "%s%s", path, CLAIMS_TEMP_SUFFIX);
+    if (temp_length <= 0 || (size_t)temp_length >= sizeof(temp)) {
+        *os_error = ENAMETOOLONG;
+        return NK_MEMSTICK_CLAIMS_IO;
+    }
+    /* The record on the disk decides whether it may be replaced. */
+    NkMemstickClaims current;
+    NkMemstickClaimsResult found = nk_memstick_claims_read_file(path, &current, NULL, 0u);
+    nk_memstick_claims_free(&current);
+    if (found == NK_MEMSTICK_CLAIMS_IO) *os_error = claims_errno();
+    if (found != NK_MEMSTICK_CLAIMS_OK && found != NK_MEMSTICK_CLAIMS_ABSENT) return found;
+    char *text = NULL;
+    size_t length = 0u;
+    NkMemstickClaimsResult formatted = nk_memstick_claims_format(claims, &text, &length);
+    if (formatted != NK_MEMSTICK_CLAIMS_OK) {
+        if (formatted == NK_MEMSTICK_CLAIMS_IO) *os_error = ENOMEM;
+        return formatted;
+    }
+    if (!claims_parent_ready(path, os_error)) {
+        free(text);
+        return NK_MEMSTICK_CLAIMS_IO;
+    }
+    errno = 0;
+    FILE *file = nk_fopen_utf8(temp, "wb");
+    bool written = file != NULL;
+    if (!file) *os_error = claims_errno();
+    if (file) {
+        errno = 0;
+        written = fwrite(text, 1u, length, file) == length;
+        written = nk_platform_sync_file(file) && written;
+        if (!written) *os_error = claims_errno();
+        errno = 0;
+        if (fclose(file) != 0 && written) {
+            written = false;
+            *os_error = claims_errno();
+        }
+    }
+    free(text);
+    if (!written) {
+        if (file) (void)nk_remove_utf8(temp);
+        return NK_MEMSTICK_CLAIMS_IO;
+    }
+    errno = 0;
+    if (nk_rename_utf8(temp, path) != 0) {
+        *os_error = claims_errno();
+        (void)nk_remove_utf8(temp);
+        return NK_MEMSTICK_CLAIMS_IO;
+    }
+    /* The record is in place. A power loss before the folder reaches the disk can bring back the
+       previous record, which loses names, never a save, so a failed folder sync is not a write
+       failure. */
+    char parent[NK_MAX_PATH];
+    if (claims_folder_of(path, parent)) (void)nk_platform_sync_dir(parent);
+    return NK_MEMSTICK_CLAIMS_OK;
 }
 
 /* ---- First migration: one colliding PSP/SAVEDATA unit ---- */
@@ -2854,4 +3348,359 @@ const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result) {
     case NK_MEMSTICK_COLLISION_IO: return "BRING_IN_IO";
     }
     return "BRING_IN_IO";
+}
+
+/* ---- Ownership of a READY stick's units ---- */
+
+const char *nk_memstick_ownership_result_code(NkMemstickOwnershipResult result) {
+    switch (result) {
+    case NK_MEMSTICK_OWNERSHIP_OK: return "SAVES_OWNERSHIP_OK";
+    case NK_MEMSTICK_OWNERSHIP_INVALID: return "SAVES_OWNERSHIP_INVALID";
+    case NK_MEMSTICK_OWNERSHIP_NOT_READY: return "SAVES_STICK_NOT_READY";
+    case NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE: return "MIGRATION_PLAN_UNREADABLE";
+    case NK_MEMSTICK_OWNERSHIP_CLAIMS_NEWER: return "SAVES_CLAIMS_NEWER";
+    case NK_MEMSTICK_OWNERSHIP_CLAIMS_DAMAGED: return "SAVES_CLAIMS_DAMAGED";
+    case NK_MEMSTICK_OWNERSHIP_CLAIMS_UNREADABLE: return "SAVES_CLAIMS_IO";
+    case NK_MEMSTICK_OWNERSHIP_STICK_UNREADABLE: return "SAVES_STICK_UNREADABLE";
+    case NK_MEMSTICK_OWNERSHIP_IO: return "SAVES_OWNERSHIP_IO";
+    }
+    return "SAVES_OWNERSHIP_IO";
+}
+
+typedef struct {
+    NkMemstickOwnedUnit *items;
+    size_t count;
+    size_t capacity;
+} OwnerUnits;
+
+static bool owner_append(OwnerUnits *units, const NkMemstickOwnedUnit *unit) {
+    if (units->count == units->capacity) {
+        size_t capacity = units->capacity ? units->capacity * 2u : 16u;
+        if (capacity <= units->capacity || capacity > SIZE_MAX / sizeof(*units->items))
+            return false;
+        NkMemstickOwnedUnit *items = realloc(units->items, capacity * sizeof(*items));
+        if (!items) return false;
+        units->items = items;
+        units->capacity = capacity;
+    }
+    units->items[units->count++] = *unit;
+    return true;
+}
+
+/* The stick's units, by the first move's walk (plan_scan_units over a whole old stick): each
+   entry of PSP/SAVEDATA and PSP/GAME is one unit, and every other file is one. An entry the walk
+   cannot read (a link, a name the move refuses, two names that differ only in ASCII case) stops
+   the walk: such a stick is not classified at all. */
+static NkMemstickOwnershipResult owner_walk(const char *folder, const char *relative,
+                                            OwnerUnits *units) {
+    UnitEntries entries = {0};
+    if (!unit_read_entries(folder, &entries)) {
+        unit_free_entries(&entries);
+        return NK_MEMSTICK_OWNERSHIP_STICK_UNREADABLE;
+    }
+    const bool savedata = ascii_equal_ignoring_case(relative, "PSP/SAVEDATA");
+    const bool game = ascii_equal_ignoring_case(relative, "PSP/GAME");
+    NkMemstickOwnershipResult result = NK_MEMSTICK_OWNERSHIP_OK;
+    for (size_t i = 0; result == NK_MEMSTICK_OWNERSHIP_OK && i < entries.count; ++i) {
+        const UnitEntry *entry = &entries.items[i];
+        char from[NK_MAX_PATH];
+        NkMemstickOwnedUnit unit = {0};
+        int length = snprintf(unit.path, sizeof(unit.path), "%s%s%s", relative,
+                              *relative ? "/" : "", entry->name);
+        if (length <= 0 || (size_t)length >= sizeof(unit.path) ||
+            !layout_join(folder, entry->name, from)) {
+            result = NK_MEMSTICK_OWNERSHIP_STICK_UNREADABLE;
+        } else if (entry->is_dir && !savedata && !game) {
+            result = owner_walk(from, unit.path, units);
+        } else if (units->count >= NK_MEMSTICK_LAYOUT_MAX_BYTES / 70u) {
+            /* The first move's own bound on a plan's units. */
+            result = NK_MEMSTICK_OWNERSHIP_STICK_UNREADABLE;
+        } else {
+            unit.kind = entry->is_dir ? NK_MEMSTICK_UNIT_TREE : NK_MEMSTICK_UNIT_FILE;
+            unit.owner = NK_MEMSTICK_OWNER_UNCLAIMED;
+            if (!owner_append(units, &unit)) result = NK_MEMSTICK_OWNERSHIP_IO;
+        }
+    }
+    unit_free_entries(&entries);
+    return result;
+}
+
+/* Split a unit's path into the plan's parent and name. */
+static void owner_split(const char *path, NkMemstickPlanUnit *key) {
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    size_t parent = slash ? (size_t)(slash - path) : 0u;
+    memcpy(key->parent, path, parent);
+    key->parent[parent] = '\0';
+    memcpy(key->name, name, strlen(name) + 1u);
+}
+
+static bool owner_has_name(const char *const *names, size_t count, const char *name) {
+    for (size_t i = 0; i < count; ++i) {
+        if (ascii_equal_ignoring_case(names[i], name)) return true;
+    }
+    return false;
+}
+
+/* Rule (a): the frozen plan put this unit on the stick from one of the game's old folders. A row
+   is on the stick when it was staged, or when it is identical to the staged row and so kept
+   once; a differing version went to Kept copies instead. */
+static bool owner_rule_plan(const NkMemstickSavePlan *plan, const NkMemstickPlanUnit *key,
+                            NkMemstickUnitKind kind, const NkMemstickOwnerGame *game) {
+    size_t lo = 0u, hi = plan->unit_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (plan_unit_path_order(&plan->units[mid], key) < 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    for (; lo < plan->unit_count && plan_unit_path_order(&plan->units[lo], key) == 0; ++lo) {
+        const NkMemstickPlanUnit *row = &plan->units[lo];
+        bool on_stick = row->decision == NK_MEMSTICK_PLAN_STAGE ||
+                        (row->decision == NK_MEMSTICK_PLAN_DEDUPLICATE &&
+                         plan->units[row->copy_of].decision == NK_MEMSTICK_PLAN_STAGE);
+        if (on_stick && row->kind == kind &&
+            owner_has_name(game->slots, game->slot_count, row->slot)) return true;
+    }
+    return false;
+}
+
+/* The unit a claimed path lies in: PSP/GAME/<folder> for a path inside one, else the path. */
+static size_t owner_claimed_unit_length(const char *path) {
+    const char *start;
+    size_t length;
+    if (claims_component_is(path, 0u, "PSP") && claims_component_is(path, 1u, "GAME") &&
+        claims_component(path, 2u, &start, &length))
+        return (size_t)(start - path) + length;
+    return strlen(path);
+}
+
+static bool owner_rule_claims(const NkMemstickClaims *claims, const NkMemstickOwnedUnit *unit,
+                              const NkMemstickPlanUnit *key, bool savedata) {
+    for (size_t i = 0; savedata && i < claims->game_name_count; ++i) {
+        if (plan_disc_prefix(key->name, claims->game_names[i])) return true;
+    }
+    size_t unit_length = strlen(unit->path);
+    for (size_t i = 0; i < claims->path_count; ++i) {
+        const char *path = claims->paths[i];
+        if (owner_claimed_unit_length(path) != unit_length) continue;
+        bool same = true;
+        for (size_t j = 0; same && j < unit_length; ++j)
+            same = ascii_fold((unsigned char)path[j]) == ascii_fold((unsigned char)unit->path[j]);
+        if (same) return true;
+    }
+    return false;
+}
+
+static unsigned owner_rules(const NkMemstickSavePlan *plan, const NkMemstickOwnerGame *game,
+                            const NkMemstickClaims *claims, const NkMemstickOwnedUnit *unit,
+                            const NkMemstickPlanUnit *key) {
+    const bool savedata = ascii_equal_ignoring_case(key->parent, "PSP/SAVEDATA");
+    unsigned rules = 0u;
+    if (owner_rule_plan(plan, key, unit->kind, game)) rules |= NK_MEMSTICK_RULE_PLAN;
+    if (savedata && plan_disc_prefix(key->name, game->disc_id))
+        rules |= NK_MEMSTICK_RULE_DISC_PREFIX;
+    if (claims && owner_rule_claims(claims, unit, key, savedata)) rules |= NK_MEMSTICK_RULE_CLAIMS;
+    if (unit->kind == NK_MEMSTICK_UNIT_TREE && ascii_equal_ignoring_case(key->parent, "PSP/GAME") &&
+        owner_has_name(game->homebrew_folders, game->homebrew_folder_count, key->name))
+        rules |= NK_MEMSTICK_RULE_HOMEBREW;
+    return rules;
+}
+
+static bool owner_game_valid(const NkMemstickOwnerGame *game) {
+    if ((game->slot_count && !game->slots) ||
+        (game->homebrew_folder_count && !game->homebrew_folders) ||
+        game->slot_count > NK_MEMSTICK_LAYOUT_MAX_SOURCES ||
+        game->homebrew_folder_count > NK_MEMSTICK_LAYOUT_MAX_SOURCES) return false;
+    if (game->claims_id && game->claims_id[0] && !nk_memstick_claims_disc_id_valid(game->claims_id))
+        return false;
+    if (game->disc_id && game->disc_id[0] &&
+        (!component_valid(game->disc_id) || strlen(game->disc_id) >= NK_MAX_DISC_ID_LEN))
+        return false;
+    for (size_t i = 0; i < game->slot_count; ++i) {
+        if (!slot_valid(game->slots[i])) return false;
+    }
+    for (size_t i = 0; i < game->homebrew_folder_count; ++i) {
+        if (!component_valid(game->homebrew_folders[i])) return false;
+    }
+    return true;
+}
+
+void nk_memstick_game_units_free(NkMemstickGameUnits *units) {
+    if (!units) return;
+    free(units->units);
+    free(units->unclaimed);
+    claims_list_free(units->names, units->name_count);
+    memset(units, 0, sizeof(*units));
+}
+
+static bool owner_add_name(NkMemstickGameUnits *out, const char *name) {
+    for (size_t i = 0; i < out->name_count; ++i) {
+        if (ascii_equal_ignoring_case(out->names[i], name)) return true;
+    }
+    char *copy = copy_text(name);
+    char **grown = copy ? realloc(out->names, (out->name_count + 1u) * sizeof(*out->names)) : NULL;
+    if (!grown) {
+        free(copy);
+        return false;
+    }
+    grown[out->name_count++] = copy;
+    out->names = grown;
+    return true;
+}
+
+/* Every library game's claims record. A newer, damaged or unreadable record, or a claims folder
+   that is not a plain folder, is a refusal: it could hide an owner. */
+static NkMemstickOwnershipResult owner_read_claims(const NkMemstickPaths *paths,
+                                                   const NkMemstickOwnerGame *games,
+                                                   size_t game_count, NkMemstickClaims *claims,
+                                                   bool *present, char *err, size_t err_size) {
+    const bool folder_missing = nk_platform_path_missing(paths->claims);
+    if (!folder_missing && !unit_plain_directory(paths->claims)) {
+        layout_error(err, err_size, "SAVES_CLAIMS_DAMAGED: %s is not a plain folder",
+                     NK_MEMSTICK_CLAIMS_NAME);
+        return NK_MEMSTICK_OWNERSHIP_CLAIMS_DAMAGED;
+    }
+    for (size_t i = 0; !folder_missing && i < game_count; ++i) {
+        const char *id = games[i].claims_id;
+        if (!id || !id[0]) continue;
+        char file[NK_MAX_PATH];
+        if (!nk_memstick_claims_file(paths->saves, id, file)) {
+            layout_error(err, err_size, "SAVES_OWNERSHIP_INVALID: no claims record path for %s", id);
+            return NK_MEMSTICK_OWNERSHIP_INVALID;
+        }
+        NkMemstickClaimsResult read = nk_memstick_claims_read_file(file, &claims[i], err, err_size);
+        if (read == NK_MEMSTICK_CLAIMS_OK) {
+            present[i] = true;
+            continue;
+        }
+        if (read == NK_MEMSTICK_CLAIMS_ABSENT) continue;
+        return read == NK_MEMSTICK_CLAIMS_NEWER ? NK_MEMSTICK_OWNERSHIP_CLAIMS_NEWER
+             : read == NK_MEMSTICK_CLAIMS_DAMAGED ? NK_MEMSTICK_OWNERSHIP_CLAIMS_DAMAGED
+             : NK_MEMSTICK_OWNERSHIP_CLAIMS_UNREADABLE;
+    }
+    if (err && err_size) err[0] = '\0';
+    return NK_MEMSTICK_OWNERSHIP_OK;
+}
+
+static NkMemstickOwnershipResult owner_classify(const NkMemstickSavePlan *plan,
+                                                const NkMemstickOwnerGame *games,
+                                                size_t game_count, size_t game,
+                                                const NkMemstickClaims *claims,
+                                                const bool *present, const OwnerUnits *units,
+                                                NkMemstickGameUnits *out) {
+    OwnerUnits mine = {0}, unclaimed = {0};
+    NkMemstickPlanUnit key;
+    for (size_t u = 0; u < units->count; ++u) {
+        NkMemstickOwnedUnit unit = units->items[u];
+        memset(&key, 0, sizeof(key));
+        owner_split(unit.path, &key);
+        unsigned rules = 0u;
+        bool others = false;
+        for (size_t g = 0; g < game_count; ++g) {
+            unsigned found = owner_rules(plan, &games[g], present[g] ? &claims[g] : NULL,
+                                         &unit, &key);
+            if (g == game) rules = found;
+            else if (found) others = true;
+        }
+        bool ok = true;
+        if (rules) {
+            unit.rules = rules;
+            unit.owner = others ? NK_MEMSTICK_OWNER_SHARED : NK_MEMSTICK_OWNER_OWN;
+            ok = owner_append(&mine, &unit);
+        } else if (!others) {
+            unit.rules = 0u;
+            unit.owner = NK_MEMSTICK_OWNER_UNCLAIMED;
+            ok = owner_append(&unclaimed, &unit);
+        }
+        if (!ok) {
+            free(mine.items);
+            free(unclaimed.items);
+            return NK_MEMSTICK_OWNERSHIP_IO;
+        }
+    }
+    out->units = mine.items;
+    out->unit_count = mine.count;
+    out->unclaimed = unclaimed.items;
+    out->unclaimed_count = unclaimed.count;
+    const NkMemstickOwnerGame *queried = &games[game];
+    bool named = !queried->disc_id || !queried->disc_id[0] || owner_add_name(out, queried->disc_id);
+    for (size_t i = 0; named && present[game] && i < claims[game].game_name_count; ++i)
+        named = owner_add_name(out, claims[game].game_names[i]);
+    return named ? NK_MEMSTICK_OWNERSHIP_OK : NK_MEMSTICK_OWNERSHIP_IO;
+}
+
+NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
+                                                      const NkMemstickOwnerGame *games,
+                                                      size_t game_count, size_t game,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size) {
+    if (err && err_size) err[0] = '\0';
+    if (out) memset(out, 0, sizeof(*out));
+    if (!out || !saves_root || !games || game >= game_count ||
+        game_count > NK_MEMSTICK_LAYOUT_MAX_SOURCES) {
+        layout_error(err, err_size, "SAVES_OWNERSHIP_INVALID: no saves folder or game");
+        return NK_MEMSTICK_OWNERSHIP_INVALID;
+    }
+    for (size_t i = 0; i < game_count; ++i) {
+        if (!owner_game_valid(&games[i])) {
+            layout_error(err, err_size, "SAVES_OWNERSHIP_INVALID: library game %u", (unsigned)i);
+            return NK_MEMSTICK_OWNERSHIP_INVALID;
+        }
+    }
+    char saves[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    if (!nk_platform_real_path(saves_root, saves, sizeof(saves)) ||
+        !nk_memstick_layout_paths(saves, &paths)) {
+        layout_error(err, err_size, "SAVES_STICK_NOT_READY: the saves folder cannot be resolved");
+        return NK_MEMSTICK_OWNERSHIP_NOT_READY;
+    }
+    NkMemstickLayoutResult read = nk_memstick_layout_read(saves, &layout, NULL, 0u);
+    bool ready = read == NK_MEMSTICK_LAYOUT_OK && layout.state == NK_MEMSTICK_STATE_READY &&
+                 unit_plain_directory(paths.stick);
+    nk_memstick_layout_free(&layout);
+    if (!ready) {
+        layout_error(err, err_size, "SAVES_STICK_NOT_READY: %s",
+                     read == NK_MEMSTICK_LAYOUT_OK ? "the stick is not ready"
+                                                   : nk_memstick_layout_result_code(read));
+        return NK_MEMSTICK_OWNERSHIP_NOT_READY;
+    }
+    NkMemstickSavePlan plan = {0};
+    char directory[NK_MAX_PATH], hash[65];
+    NkMemstickCollisionResult journal = move_load_plan(&paths, directory, &plan, hash);
+    if (journal != NK_MEMSTICK_COLLISION_COPIED) {
+        nk_memstick_save_plan_free(&plan);
+        layout_error(err, err_size, "MIGRATION_PLAN_UNREADABLE: %s",
+                     journal == NK_MEMSTICK_COLLISION_JOURNAL_MISSING ? "MIGRATION_JOURNAL_MISSING"
+                     : journal == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED ? "MIGRATION_JOURNAL_DAMAGED"
+                     : "MIGRATION_PLAN_IO");
+        return NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE;
+    }
+    NkMemstickClaims *claims = calloc(game_count, sizeof(*claims));
+    bool *present = calloc(game_count, sizeof(*present));
+    OwnerUnits units = {0};
+    NkMemstickOwnershipResult result = claims && present ? NK_MEMSTICK_OWNERSHIP_OK
+                                                         : NK_MEMSTICK_OWNERSHIP_IO;
+    if (result == NK_MEMSTICK_OWNERSHIP_OK)
+        result = owner_read_claims(&paths, games, game_count, claims, present, err, err_size);
+    if (result == NK_MEMSTICK_OWNERSHIP_OK) {
+        result = owner_walk(paths.stick, "", &units);
+        if (result != NK_MEMSTICK_OWNERSHIP_OK)
+            layout_error(err, err_size, "%s", nk_memstick_ownership_result_code(result));
+    }
+    if (result == NK_MEMSTICK_OWNERSHIP_OK) {
+        result = owner_classify(&plan, games, game_count, game, claims, present, &units, out);
+        if (result != NK_MEMSTICK_OWNERSHIP_OK) {
+            nk_memstick_game_units_free(out);
+            layout_error(err, err_size, "%s", nk_memstick_ownership_result_code(result));
+        }
+    }
+    if (result == NK_MEMSTICK_OWNERSHIP_IO && err && err_size && !err[0])
+        layout_error(err, err_size, "SAVES_OWNERSHIP_IO");
+    for (size_t i = 0; claims && i < game_count; ++i) nk_memstick_claims_free(&claims[i]);
+    free(claims);
+    free(present);
+    free(units.items);
+    nk_memstick_save_plan_free(&plan);
+    return result;
 }

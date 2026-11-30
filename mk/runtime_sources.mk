@@ -178,6 +178,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/core/nk_input_profile.c \
               src/core/nk_font.c \
               src/core/nk_json.c \
+              src/core/nk_memstick_layout.c \
               $(RT_NK_UI_SRCS) \
               $(PLAYER_PLATFORM_SRC)
 

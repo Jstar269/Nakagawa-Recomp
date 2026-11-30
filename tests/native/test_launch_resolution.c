@@ -4347,6 +4347,352 @@ static void test_memstick_bring_in_after_full_move(const char *base) {
     assert(!offer.name[0]);
 }
 
+/* A claims record's text with `count` generated entries in one list (#2744). */
+static char *claims_fixture_text(const char *game_names, const char *paths) {
+    size_t length = strlen(game_names) + strlen(paths) + 128u;
+    char *text = malloc(length);
+    assert(text);
+    snprintf(text, length, "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+             "\"game_names\": [%s], \"paths\": [%s]}", game_names, paths);
+    return text;
+}
+
+static char *claims_fixture_list(size_t count, const char *format) {
+    size_t capacity = count * 32u + 1u, used = 0u;
+    char *list = malloc(capacity);
+    assert(list);
+    list[0] = '\0';
+    for (size_t i = 0; i < count; ++i) {
+        int n = snprintf(list + used, capacity - used, i ? ",\"" : "\"");
+        used += (size_t)n;
+        n = snprintf(list + used, capacity - used, format, (unsigned)i);
+        used += (size_t)n;
+        n = snprintf(list + used, capacity - used, "\"");
+        used += (size_t)n;
+    }
+    return list;
+}
+
+static NkMemstickClaimsResult claims_fixture_parse(const char *text) {
+    NkMemstickClaims claims;
+    char err[256];
+    NkMemstickClaimsResult result = nk_memstick_claims_parse(text, strlen(text), &claims, err,
+                                                             sizeof(err));
+    if (result == NK_MEMSTICK_CLAIMS_OK) nk_memstick_claims_free(&claims);
+    else assert(claims.game_name_count == 0u && claims.path_count == 0u && !claims.disc_id[0]);
+    return result;
+}
+
+static NkMemstickClaimsResult claims_fixture_lists(const char *game_names, const char *paths) {
+    char *text = claims_fixture_text(game_names, paths);
+    NkMemstickClaimsResult result = claims_fixture_parse(text);
+    free(text);
+    return result;
+}
+
+/* The claims record's reader against hostile text, and its writer's refusal to replace a
+   record it cannot read (#2744). */
+static void test_memstick_claims_record(const char *base) {
+    puts("[LAUNCH_TEST] The saves claims record refuses hostile text and keeps what it cannot read");
+    /* A valid record round-trips; members a version-1 reader does not know are skipped. */
+    NkMemstickClaims claims;
+    bool added = false;
+    assert(nk_memstick_claims_init(&claims, "ULUS90001"));
+    assert(nk_memstick_claims_add_game_name(&claims, "NKSAVE", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           added);
+    assert(nk_memstick_claims_add_game_name(&claims, "nksave", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           !added);
+    assert(nk_memstick_claims_add_path(&claims, "PSP/COMMON/a \"b\".bin", &added) ==
+           NK_MEMSTICK_CLAIMS_OK && added);
+    char *text = NULL;
+    size_t length = 0u;
+    assert(nk_memstick_claims_format(&claims, &text, &length) == NK_MEMSTICK_CLAIMS_OK);
+    NkMemstickClaims back;
+    assert(nk_memstick_claims_parse(text, length, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    assert(!strcmp(back.disc_id, "ULUS90001") && back.game_name_count == 1u &&
+           !strcmp(back.game_names[0], "NKSAVE") && back.path_count == 1u &&
+           !strcmp(back.paths[0], "PSP/COMMON/a \"b\".bin"));
+    nk_memstick_claims_free(&back);
+    free(text);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                                "\"game_names\": [], \"paths\": [], \"later\": {\"x\": 1}}") ==
+           NK_MEMSTICK_CLAIMS_OK);
+
+    /* Names the record never holds: refused on the way in, and damage in a record. */
+    static const char *const bad_names[] = {"", "a/b", "a\\b", "ms0:x", ".", "..", "\x01x",
+                                            "caf\xc3\xa9",
+                                            "0123456789012345678901234567890123456789012345678901234567890123"};
+    for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); ++i) {
+        assert(nk_memstick_claims_add_game_name(&claims, bad_names[i], &added) ==
+               NK_MEMSTICK_CLAIMS_INVALID && !added);
+    }
+    static const char *const bad_paths[] = {"", "/PSP/x", "PSP//x", "PSP/./x", "PSP/../x",
+                                            "PSP/x/", "a\\b", "C:/x", "PSP/SAVEDATA/NK/DATA.BIN",
+                                            "psp/savedata/NK", "\x7f"};
+    for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); ++i) {
+        assert(nk_memstick_claims_add_path(&claims, bad_paths[i], &added) ==
+               NK_MEMSTICK_CLAIMS_INVALID && !added);
+    }
+    assert(claims_fixture_lists("\"a/b\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"..\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"\\u0001x\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"NK\\u0000HIDDEN\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("\"NKSAVE\", \"nksave\"", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("1", "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("", "\"PSP/../x\"") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_lists("", "\"PSP/SAVEDATA/NK/DATA.BIN\"") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"..\", "
+                                "\"game_names\": [], \"paths\": []}") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                                "\"game_names\": []}") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 1, \"schema_version\": 1, \"disc_id\": "
+                                "\"ULUS90001\", \"game_names\": [], \"paths\": []}") ==
+           NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("{\"schema_version\": 0, \"disc_id\": \"ULUS90001\", "
+                                "\"game_names\": [], \"paths\": []}") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("[]") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse("not json") == NK_MEMSTICK_CLAIMS_DAMAGED);
+
+    /* Too many entries: one past each bound is damage, the bound itself is a record. */
+    char *names = claims_fixture_list(NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES, "NK%04u");
+    assert(claims_fixture_lists(names, "") == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_parse(NULL, 0u, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    free(names);
+    names = claims_fixture_list(NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES + 1u, "NK%04u");
+    assert(claims_fixture_lists(names, "") == NK_MEMSTICK_CLAIMS_DAMAGED);
+    free(names);
+    char *paths = claims_fixture_list(NK_MEMSTICK_CLAIMS_MAX_PATHS + 1u, "PSP/COMMON/F%04u");
+    assert(claims_fixture_lists("", paths) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    free(paths);
+    for (unsigned i = (unsigned)claims.game_name_count; i < NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES; ++i) {
+        char name[16];
+        snprintf(name, sizeof(name), "NK%04u", i);
+        assert(nk_memstick_claims_add_game_name(&claims, name, &added) == NK_MEMSTICK_CLAIMS_OK);
+    }
+    assert(nk_memstick_claims_add_game_name(&claims, "ONEMORE", &added) == NK_MEMSTICK_CLAIMS_FULL &&
+           !added);
+    nk_memstick_claims_free(&claims);
+
+    /* Oversize: one byte past the bound is damage, whatever it holds. */
+    size_t oversize = NK_MEMSTICK_CLAIMS_MAX_BYTES + 1u;
+    char *big = malloc(oversize + 1u);
+    assert(big);
+    memset(big, ' ', oversize);
+    big[oversize] = '\0';
+    static const char head[] = "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                               "\"game_names\": [], \"paths\": []}";
+    memcpy(big, head, sizeof(head) - 1u);
+    assert(nk_memstick_claims_parse(big, oversize, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(nk_memstick_claims_parse(big, oversize - 1u, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&back);
+    free(big);
+
+    /* A newer schema is NEWER whatever the rest holds. */
+    assert(claims_fixture_parse("{\"schema_version\": 2}") == NK_MEMSTICK_CLAIMS_NEWER);
+    assert(claims_fixture_parse("{\"schema_version\": 7, \"disc_id\": 3, \"paths\": \"x\"}") ==
+           NK_MEMSTICK_CLAIMS_NEWER);
+
+    /* The file: its name is its disc ID, and the writer replaces only a record it can read. */
+    char saves[NK_MAX_PATH], file[NK_MAX_PATH], other[NK_MAX_PATH], folder[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, "memstick-claims-record");
+    (void)nk_platform_remove_tree(saves, NULL);
+    assert(nk_platform_mkdir_p(saves));
+    assert(nk_memstick_claims_file(saves, "ULUS90001", file));
+    assert(!nk_memstick_claims_file(saves, "../x", other));
+    assert(nk_memstick_claims_read_file(file, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_ABSENT);
+    assert(nk_memstick_claims_init(&claims, "ULUS90001"));
+    assert(nk_memstick_claims_add_game_name(&claims, "NKSAVE", &added) == NK_MEMSTICK_CLAIMS_OK);
+    int os_error = -1;
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_read_file(file, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK &&
+           back.game_name_count == 1u);
+    nk_memstick_claims_free(&back);
+    assert(nk_memstick_claims_file(saves, "ULES90002", other));
+    assert(nk_memstick_claims_write_file(other, &claims, &os_error) == NK_MEMSTICK_CLAIMS_INVALID);
+    write_file_utf8(other, "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
+                           "\"game_names\": [], \"paths\": []}");
+    assert(nk_memstick_claims_read_file(other, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    static const char damaged[] = "{\"schema_version\": 1, \"disc_id\"";
+    write_file_utf8(file, damaged);
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert_file_text(file, damaged);
+    static const char newer[] = "{\"schema_version\": 2, \"future\": true}";
+    write_file_utf8(file, newer);
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_NEWER);
+    assert_file_text(file, newer);
+    assert(nk_remove_utf8(file) == 0);
+    assert(nk_platform_mkdir_p(file));
+    assert(nk_memstick_claims_read_file(file, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    /* The folder that holds the record is made only below an existing folder. */
+    memstick_fixture_path(folder, saves, "missing/deeper/ULUS90001.json");
+    os_error = 0;
+    assert(nk_memstick_claims_write_file(folder, &claims, &os_error) == NK_MEMSTICK_CLAIMS_IO &&
+           os_error != 0);
+    memstick_fixture_path(folder, saves, "missing");
+    assert(nk_platform_path_missing(folder));
+    nk_memstick_claims_free(&claims);
+}
+
+/* Find `path` among a reader's units. */
+static const NkMemstickOwnedUnit *owner_fixture_find(const NkMemstickOwnedUnit *units,
+                                                     size_t count, const char *path) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!strcmp(units[i].path, path)) return &units[i];
+    }
+    return NULL;
+}
+
+static void owner_fixture_file(const char *root, const char *relative, const char *text) {
+    char path[NK_MAX_PATH], folder[NK_MAX_PATH];
+    memstick_fixture_path(path, root, relative);
+    snprintf(folder, sizeof(folder), "%s", path);
+    /* The relative part keeps its '/' on every host, so cut at the last separator of either kind. */
+    char *cut = strrchr(folder, '/');
+    char *native = strrchr(folder, nk_platform_path_separator());
+    if (!cut || (native && native > cut)) cut = native;
+    assert(cut);
+    *cut = '\0';
+    assert(nk_platform_mkdir_p(folder));
+    write_file_utf8(path, text);
+}
+
+/* The live-stick ownership reader (#2744) on a synthetic READY stick: each rule alone, a unit
+   two games share, an unclaimed unit, and the refusals that keep a damaged claims record or an
+   unreadable plan from turning into "no owner". */
+static void test_memstick_ownership(const char *base) {
+    puts("[LAUNCH_TEST] The ownership reader classifies a READY stick's units by rules a to d");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], error[512], plan_path[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, "memstick-ownership");
+    (void)nk_platform_remove_tree(saves, NULL);
+    /* Old per-game folders: one save only Alpha had, and one both had with the same bytes. */
+    owner_fixture_file(saves, "ULUS90001/PSP/SAVEDATA/OLDSAVE1/DATA.BIN", "alpha's old save");
+    owner_fixture_file(saves, "ULUS90001/PSP/SAVEDATA/SHARED01/DATA.BIN", "the same save");
+    owner_fixture_file(saves, "ULES90002/PSP/SAVEDATA/SHARED01/DATA.BIN", "the same save");
+    const NkMemstickPlanInput inputs[] = {{"ULES90002", "ULES90002"}, {"ULUS90001", "ULUS90001"}};
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_legacy(saves, inputs, 2u, NULL, 0u, &plan));
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+
+    /* Units the games made on the shared stick after the move. */
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/ULUS90001DATA00/DATA.BIN", "alpha's new save");
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/NKNAMEXYZ01/DATA.BIN", "beta's named save");
+    owner_fixture_file(paths.stick, "PSP/COMMON/BETA.CFG", "beta's settings");
+    owner_fixture_file(paths.stick, "PSP/GAME/HBGAME/EBOOT.PBP", "the homebrew program");
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's save");
+    owner_fixture_file(paths.stick, "ROOTFILE.BIN", "nobody's file");
+    NkMemstickClaims claims;
+    bool added;
+    char file[NK_MAX_PATH];
+    assert(nk_memstick_claims_init(&claims, "ULES90002"));
+    assert(nk_memstick_claims_add_game_name(&claims, "NKNAMEXYZ", &added) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_add_path(&claims, "psp/common/beta.cfg", &added) ==
+           NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_file(saves, "ULES90002", file));
+    assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&claims);
+
+    const char *const alpha_slots[] = {"ULUS90001"};
+    const char *const beta_slots[] = {"ULES90002"};
+    const char *const homebrew_slots[] = {"XHBW00001"};
+    const char *const homebrew_folders[] = {"HBGAME"};
+    const NkMemstickOwnerGame games[] = {
+        {"ULUS90001", "ULUS90001", alpha_slots, 1u, NULL, 0u},
+        {"ULES90002", "ULES90002", beta_slots, 1u, NULL, 0u},
+        {"XHBW00001", NULL, homebrew_slots, 1u, homebrew_folders, 1u},
+    };
+    NkMemstickGameUnits units;
+    const NkMemstickOwnedUnit *unit;
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 3u);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/OLDSAVE1");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_PLAN &&
+           unit->kind == NK_MEMSTICK_UNIT_TREE);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/SHARED01");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_SHARED && unit->rules == NK_MEMSTICK_RULE_PLAN);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/ULUS90001DATA00");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN &&
+           unit->rules == NK_MEMSTICK_RULE_DISC_PREFIX);
+    assert(units.unclaimed_count == 2u);
+    unit = owner_fixture_find(units.unclaimed, units.unclaimed_count, "PSP/SAVEDATA/STRAY00001");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_UNCLAIMED && unit->rules == 0u);
+    unit = owner_fixture_find(units.unclaimed, units.unclaimed_count, "ROOTFILE.BIN");
+    assert(unit && unit->kind == NK_MEMSTICK_UNIT_FILE);
+    assert(units.name_count == 1u && !strcmp(units.names[0], "ULUS90001"));
+    nk_memstick_game_units_free(&units);
+
+    assert(nk_memstick_read_game_units(saves, games, 3u, 1u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 3u);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/SHARED01");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_SHARED);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/NKNAMEXYZ01");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_CLAIMS);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/COMMON/BETA.CFG");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_CLAIMS &&
+           unit->kind == NK_MEMSTICK_UNIT_FILE);
+    assert(units.name_count == 2u && !strcmp(units.names[0], "ULES90002") &&
+           !strcmp(units.names[1], "NKNAMEXYZ"));
+    nk_memstick_game_units_free(&units);
+
+    assert(nk_memstick_read_game_units(saves, games, 3u, 2u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 1u && !strcmp(units.units[0].path, "PSP/GAME/HBGAME") &&
+           units.units[0].owner == NK_MEMSTICK_OWNER_OWN &&
+           units.units[0].rules == NK_MEMSTICK_RULE_HOMEBREW && units.name_count == 0u);
+    nk_memstick_game_units_free(&units);
+
+    /* Another game's damaged or newer claims record refuses the whole reading: it could hide
+       that game's claim on a unit this one would then call its own. */
+    char homebrew_file[NK_MAX_PATH];
+    assert(nk_memstick_claims_file(saves, "XHBW00001", homebrew_file));
+    write_file_utf8(homebrew_file, "{\"schema_version\": 1, \"disc_id\": \"XHBW00001\"");
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_CLAIMS_DAMAGED);
+    assert(strstr(error, "SAVES_CLAIMS_DAMAGED") && strstr(error, "XHBW00001") &&
+           units.unit_count == 0u && !units.units && units.unclaimed_count == 0u);
+    write_file_utf8(homebrew_file, "{\"schema_version\": 9}");
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_CLAIMS_NEWER);
+    assert(nk_remove_utf8(homebrew_file) == 0);
+
+    /* An unreadable or missing plan is named, never read as "no plan, so no owner". */
+    memstick_fixture_path(plan_path, paths.migration, "psp-savedata/plan.json");
+    char *plan_text = read_text_file(plan_path);
+    assert(plan_text);
+    write_file_utf8(plan_path, "{\"schema_version\":2}");
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE);
+    assert(strstr(error, "MIGRATION_PLAN_UNREADABLE") && units.unit_count == 0u);
+    assert(nk_remove_utf8(plan_path) == 0);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE);
+    write_file_utf8(plan_path, plan_text);
+    free(plan_text);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    nk_memstick_game_units_free(&units);
+
+    /* A stick that is not READY, and input the reader refuses. */
+    memstick_fixture_path(path, base, "memstick-ownership-none");
+    assert(nk_platform_mkdir_p(path));
+    assert(nk_memstick_read_game_units(path, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_NOT_READY);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 3u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_INVALID);
+    const char *const bad_slots[] = {"../ULUS90001"};
+    const NkMemstickOwnerGame bad[] = {{"ULUS90001", "ULUS90001", bad_slots, 1u, NULL, 0u}};
+    assert(nk_memstick_read_game_units(saves, bad, 1u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_INVALID);
+}
+
 #if !defined(_WIN32) && !defined(_WIN64)
 /* A stock-form folder name that is a link is not read, and it is not left out without
    a word either: the plan names it unreadable and the move does not begin. */
@@ -5245,6 +5591,8 @@ int main(int argc, char **argv) {
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
+    test_memstick_claims_record(base);
+    test_memstick_ownership(base);
     test_memstick_first_move_refuses_an_unjournalled_stick(base);
     test_memstick_first_move_names_a_damaged_journal(base);
     test_memstick_promotion_verifies_the_whole_stick(base);
