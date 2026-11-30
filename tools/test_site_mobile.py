@@ -6,8 +6,8 @@ the assembled site (every local
 ``src``, ``srcset`` or ``href`` names a file the site publishes, and so does every absolute link to the site
 itself, such as the share-card image), check that the canonical, ``og:url`` and ``og:image`` addresses spell the
 site's case-sensitive address as Pages serves it, that in-page anchors resolve, that the page loads nothing from
-another host, that the two copies of the dark colour tokens agree, and that the page keeps the owner's content
-decisions (``FORBIDDEN``).
+another host but the showcase video's player (``VIDEO_EMBED``, embedded once at exactly that address), that the
+two copies of the dark colour tokens agree, and that the page keeps the owner's content decisions (``FORBIDDEN``).
 
 The browser checks render the page in headless Chromium through Playwright, at three phone sizes and one desktop
 size, in four theme states: Auto with a light system, Auto with a dark system, Light picked on a dark system and
@@ -26,7 +26,8 @@ Dark picked on a light system. For each they check that
 
 Further tests drive the picker (it switches the whole page and is remembered), check that a remembered theme is in
 place before the first paint, that blocked storage falls back to Auto without errors, that reduced motion
-stops every animation and smooth scrolling, and that every keyboard focus stop draws a visible outline.
+stops every animation and smooth scrolling, and that every keyboard focus stop draws a visible outline, apart from
+the video's player, which must be exactly one stop.
 
 Without Playwright for Python or its Chromium, the browser tests SKIP; they never pass. The Pages workflow sets
 ``NK_SITE_TEST_REQUIRED=1``, which turns a missing tool into a failure.
@@ -88,8 +89,9 @@ EXCEPTIONS = (BAR, ".btn", '.theme button[aria-pressed="true"]', ".skip")
 # Content rules for this page: no hst-decomp mention, no "PSN download" wording, no
 # Hot Shots Tennis screenshot, and no review-draft text.
 FORBIDDEN = ("hst-decomp", "PSN", "hst-title-screen", "Draft for review")
-# The one thing the page loads from another site: the showcase video's player, embedded once in the opening section.
-VIDEO_EMBED = "https://www.youtube-nocookie.com/embed/"
+# The page's one embed from another site: the showcase video's player, embedded once in the opening section at
+# exactly this address (no other video, and no options such as autoplay).
+VIDEO_EMBED = "https://www.youtube-nocookie.com/embed/mddOVOH1U6g"
 # A region's background must be clearly of its theme (WCAG relative luminance).
 LIGHT_MIN_LUMINANCE = 0.6
 DARK_MAX_LUMINANCE = 0.05
@@ -203,6 +205,10 @@ class SiteStaticTests(unittest.TestCase):
         problems = []
         embeds: list[str] = []
         for tag, attrs in collector.tags:
+            if "srcdoc" in attrs:
+                problems.append(f"<{tag} srcdoc>")
+            if tag == "iframe" and attrs.get("src") == VIDEO_EMBED and not str(attrs.get("title") or "").strip():
+                problems.append("the video's <iframe> has no title")
             if tag == "script" and attrs.get("src"):
                 problems.append(f"external script {attrs['src']}")
             if tag == "link":
@@ -216,15 +222,19 @@ class SiteStaticTests(unittest.TestCase):
             if tag in ("img", "source", "iframe", "video", "audio", "embed", "object"):
                 for key in ("src", "srcset", "data"):
                     value = str(attrs.get(key) or "")
-                    if tag == "iframe" and key == "src" and value.startswith(VIDEO_EMBED):
+                    if tag == "iframe" and key == "src" and value == VIDEO_EMBED:
                         embeds.append(value)
                         continue
                     if "://" in value or value.startswith("//"):
                         problems.append(f"<{tag} {key}={value!r}>")
-        css = "\n".join(collector.styles)
+        css = "\n".join(collector.styles + [str(attrs.get("style") or "") for _tag, attrs in collector.tags])
         if "@import" in css or "@font-face" in css:
             problems.append("CSS @import or @font-face")
-        problems += [f"CSS url({url})" for url in re.findall(r"url\(\s*['\"]?([^)'\"]+)", css) if "://" in url]
+        problems += [
+            f"CSS url({url})"
+            for url in re.findall(r"url\(\s*['\"]?([^)'\"]+)", css)
+            if "://" in url or url.startswith("//")
+        ]
         self.assertEqual(problems, [])
         self.assertEqual(len(embeds), 1, "the showcase video's player, embedded exactly once")
 
@@ -556,7 +566,7 @@ class SiteBrowserTests(unittest.TestCase):
                 return
             # Tests never touch the internet: the video's player is blocked too, but it is the one outside
             # request the page is allowed to make.
-            if not url.startswith(VIDEO_EMBED):
+            if url != VIDEO_EMBED:
                 foreign.append(url)
             route.abort()
 
