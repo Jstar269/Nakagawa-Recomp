@@ -2066,6 +2066,9 @@ typedef struct {
     size_t total_files;
     uint32_t visited_lbas[NK_ISO_STAGE_MAX_VISITED_DIRS];
     size_t visited_count;
+    /* Bytes of the duplicate-named members compared so far in this pass
+       (nk_iso_stage_extents_match), bounded by the image's size. */
+    uint64_t duplicate_bytes;
     /* Why a member could not be written when that is not the disc's fault:
        NK_ERROR_PATH_TOO_LONG when its host path is past the host's limit,
        NK_ERROR_IO when a host directory or file cannot be made, written or
@@ -2431,28 +2434,62 @@ static int nk_iso_stage_member_compare(const void *left, const void *right) {
     return a->ordinal < b->ordinal ? -1 : (a->ordinal > b->ordinal ? 1 : 0);
 }
 
-/* Compares the bytes of two file extents of one ISO. Returns 1 when they match, 0 when they
- * differ, and -1 when a read fails. */
-static int nk_iso_stage_extents_match(FILE *iso, const NkIsoStageMember *a,
-                                      const NkIsoStageMember *b) {
-    if (a->size != b->size) return 0;
+/* How many compared bytes pass between two calls of the progress callback. */
+#define NK_ISO_STAGE_COMPARE_POLL_BYTES (64u * 1024u)
+
+/* Whether two file members of one directory hold the same bytes, through *match. Members of
+ * different sizes differ and members that name one extent match, both without a read. Any other
+ * pair is read, so its size is first charged against the image's size: members whose extents do
+ * not overlap cannot total more than the image, and a disc past that is refused by name. The
+ * progress callback is polled before the read and every NK_ISO_STAGE_COMPARE_POLL_BYTES, under
+ * kept_path, the member the pair would be staged through. Returns NK_ERROR_IO when a read
+ * fails and NK_ERROR_CANCELLED when the callback stops the compare. */
+static NkResult nk_iso_stage_extents_match(NkIsoStageContext *stage, const char *kept_path,
+                                           const NkIsoStageMember *a,
+                                           const NkIsoStageMember *b, bool *match) {
+    *match = false;
+    if (a->size != b->size) return NK_OK;
+    if (a->lba == b->lba) {
+        *match = true;
+        return NK_OK;
+    }
+    if (b->size > stage->file_size - stage->duplicate_bytes) {
+        fprintf(stderr, "[STAGE_DUPLICATE_LIMIT] Members that share a host name with an earlier "
+                "member of their directory total more bytes than the disc image holds, so "
+                "their extents overlap. Nothing was written.\n");
+        return NK_ERROR_INVALID_ISO;
+    }
+    stage->duplicate_bytes += b->size;
     uint64_t left = (uint64_t)a->lba * SECTOR_SIZE;
     uint64_t right = (uint64_t)b->lba * SECTOR_SIZE;
     uint8_t left_buf[4096];
     uint8_t right_buf[4096];
     uint32_t remaining = a->size;
+    uint32_t until_poll = 0;
     while (remaining > 0) {
+        if (until_poll == 0) {
+            if (stage->progress &&
+                !stage->progress(kept_path, stage->bytes_complete, stage->bytes_total,
+                                 stage->files_complete, stage->total_files,
+                                 stage->progress_userdata)) {
+                stage->write_failure = NK_ERROR_CANCELLED;
+                return NK_ERROR_CANCELLED;
+            }
+            until_poll = NK_ISO_STAGE_COMPARE_POLL_BYTES;
+        }
         size_t chunk = remaining < sizeof(left_buf) ? (size_t)remaining : sizeof(left_buf);
-        if (nk_fseek64(iso, (int64_t)left, SEEK_SET) != 0 ||
-            fread(left_buf, 1, chunk, iso) != chunk ||
-            nk_fseek64(iso, (int64_t)right, SEEK_SET) != 0 ||
-            fread(right_buf, 1, chunk, iso) != chunk) return -1;
-        if (memcmp(left_buf, right_buf, chunk) != 0) return 0;
+        if (nk_fseek64(stage->iso, (int64_t)left, SEEK_SET) != 0 ||
+            fread(left_buf, 1, chunk, stage->iso) != chunk ||
+            nk_fseek64(stage->iso, (int64_t)right, SEEK_SET) != 0 ||
+            fread(right_buf, 1, chunk, stage->iso) != chunk) return NK_ERROR_IO;
+        if (memcmp(left_buf, right_buf, chunk) != 0) return NK_OK;
         left += chunk;
         right += chunk;
         remaining -= (uint32_t)chunk;
+        until_poll -= (uint32_t)chunk;
     }
-    return 1;
+    *match = true;
+    return NK_OK;
 }
 
 static const char *nk_iso_stage_collision_kind(const char *a, const char *b) {
@@ -2471,15 +2508,17 @@ typedef struct {
  * members that normalize alike share one host file. Such a group is refused before anything is
  * written, unless every later member is a file whose bytes equal the group's first member. Those
  * duplicates are staged once, through the first member. The check reads the directory before any
- * of its members is written and runs for every directory the walk enters, at every depth.
+ * of its members is written and runs for every directory the walk enters, at every depth; how much
+ * it may read, and where a cancel reaches it, is nk_iso_stage_extents_match's rule.
  * Diagnostics name the kind of collision only, never the members. */
-static NkResult nk_iso_stage_check_host_names(FILE *iso, uint64_t file_size, uint32_t lba,
+static NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
+                                              const char *relative_prefix, uint32_t lba,
                                               uint32_t size, NkIsoStageDrops *out) {
     out->drop = NULL;
     out->count = 0;
     NkIsoStageMemberList list;
     memset(&list, 0, sizeof(list));
-    if (!nk_iso_stage_directory_records(iso, file_size, lba, size,
+    if (!nk_iso_stage_directory_records(stage->iso, stage->file_size, lba, size,
                                         nk_iso_stage_member_add, &list)) {
         free(list.members);
         return list.out_of_memory ? NK_ERROR_OUT_OF_MEMORY : NK_ERROR_INVALID_ISO;
@@ -2501,6 +2540,14 @@ static NkResult nk_iso_stage_check_host_names(FILE *iso, uint64_t file_size, uin
             end++;
         }
         const NkIsoStageMember *first = &list.members[i];
+        char kept_path[NK_ISO_STAGE_MAX_PATH];
+        int kept_written = relative_prefix[0]
+            ? snprintf(kept_path, sizeof(kept_path), "%s/%s", relative_prefix, first->name)
+            : snprintf(kept_path, sizeof(kept_path), "%s", first->name);
+        /* The walk refuses a member whose path does not fit; until then it is reported under
+         * its directory. */
+        const char *kept = kept_written < 0 || (size_t)kept_written >= sizeof(kept_path)
+            ? relative_prefix : kept_path;
         for (size_t k = i + 1; result == NK_OK && k < end; k++) {
             const NkIsoStageMember *other = &list.members[k];
             const char *kind = nk_iso_stage_collision_kind(first->name, other->name);
@@ -2510,10 +2557,10 @@ static NkResult nk_iso_stage_check_host_names(FILE *iso, uint64_t file_size, uin
                 result = NK_ERROR_INVALID_ISO;
                 break;
             }
-            int match = nk_iso_stage_extents_match(iso, first, other);
-            if (match < 0) {
-                result = NK_ERROR_IO;
-            } else if (match == 0) {
+            bool match = false;
+            result = nk_iso_stage_extents_match(stage, kept, first, other, &match);
+            if (result != NK_OK) break;
+            if (!match) {
                 fprintf(stderr, "[STAGE_NAME_COLLISION] Two members of one directory would be "
                         "written to the same host file with different contents (%s). Nothing "
                         "was written.\n", kind);
@@ -2685,7 +2732,7 @@ static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
     if (stage->visited_count >= NK_ISO_STAGE_MAX_VISITED_DIRS) return NK_ERROR_INVALID_ISO;
     stage->visited_lbas[stage->visited_count++] = directory_lba;
     NkIsoStageDrops drops;
-    NkResult names = nk_iso_stage_check_host_names(stage->iso, stage->file_size,
+    NkResult names = nk_iso_stage_check_host_names(stage, walk->relative_prefix,
                                                    directory_lba, directory_size, &drops);
     if (names != NK_OK) return names;
     walk->drop = drops.drop;
@@ -2901,6 +2948,8 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
         return NK_ERROR_CANCELLED;
     }
 
+    /* The extract pass compares the same duplicates again, under the same bound. */
+    stage.duplicate_bytes = 0;
     for (size_t i = 0; i < loose_content_root_count && result == NK_OK; i++) {
         if (!content_found[i]) continue;
         NkIsoWalkContext extract_walk;

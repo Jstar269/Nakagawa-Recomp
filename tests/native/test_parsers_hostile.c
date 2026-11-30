@@ -2444,14 +2444,11 @@ typedef struct {
     const char *bytes;  /* content, one byte per character */
 } StageDataFile;
 
-/* A staging ISO: PSP_GAME/SYSDIR/EBOOT.BIN plus PSP_GAME/USRDIR/DATA holding the given files.
- * File i is written at LBA 23 + i, so byte-identical files never share an extent. */
-static void build_stage_data_iso_test(const char *path, const StageDataFile *files, size_t count) {
+/* The fixed part of a staging ISO, written into a zeroed image of at least 23 sectors: the volume
+ * descriptor, PSP_GAME/SYSDIR/EBOOT.BIN and PSP_GAME/USRDIR/DATA, whose one-sector directory is
+ * at LBA 22. Returns the offset in that directory where its first member record goes. */
+static size_t begin_stage_data_iso_test(uint8_t *image) {
     const size_t sector_size = 2048;
-    const size_t image_size = (23u + count + 1u) * sector_size;
-    uint8_t *image = (uint8_t *)calloc(image_size, 1);
-    assert(image != NULL);
-
     uint8_t *pvd = image + 16u * sector_size;
     pvd[0] = 1;
     memcpy(pvd + 1, "CD001", 5);
@@ -2491,7 +2488,18 @@ static void build_stage_data_iso_test(const char *path, const StageDataFile *fil
 
     used = 0;
     used = append_iso_record_test(data, used, dot, 1, 22, dir, true);
-    used = append_iso_record_test(data, used, dotdot, 1, 21, dir, true);
+    return append_iso_record_test(data, used, dotdot, 1, 21, dir, true);
+}
+
+/* A staging ISO: PSP_GAME/SYSDIR/EBOOT.BIN plus PSP_GAME/USRDIR/DATA holding the given files.
+ * File i is written at LBA 23 + i, so byte-identical files never share an extent. */
+static void build_stage_data_iso_test(const char *path, const StageDataFile *files, size_t count) {
+    const size_t sector_size = 2048;
+    const size_t image_size = (23u + count + 1u) * sector_size;
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    uint8_t *data = image + 22u * sector_size;
+    size_t used = begin_stage_data_iso_test(image);
     for (size_t i = 0; i < count; i++) {
         uint32_t lba = (uint32_t)(23u + i);
         size_t length = strlen(files[i].bytes);
@@ -2499,6 +2507,31 @@ static void build_stage_data_iso_test(const char *path, const StageDataFile *fil
                                       (uint8_t)strlen(files[i].name), lba, (uint32_t)length,
                                       false);
         memcpy(image + (size_t)lba * sector_size, files[i].bytes, length);
+    }
+    write_test_file(path, image, image_size);
+    free(image);
+}
+
+/* A staging ISO of image_sectors sectors whose USRDIR/DATA holds count members "A;1", "A;2", ...
+ * of size bytes each, which all stage as "A". Member i names LBA 23 + i * lba_step: a step of 0
+ * puts every name on one extent, and a step shorter than a member gives extents that overlap.
+ * Every byte from LBA 23 on is 'Z', so all the members hold the same bytes. */
+static void build_stage_duplicates_iso_test(const char *path, size_t image_sectors, size_t count,
+                                            uint32_t lba_step, uint32_t size) {
+    const size_t sector_size = 2048;
+    const size_t image_size = image_sectors * sector_size;
+    assert(count >= 1u && count <= 40u); /* the records fit the directory's one sector */
+    assert((23u + (count - 1u) * lba_step) * sector_size + size <= image_size);
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    memset(image + 23u * sector_size, 'Z', image_size - 23u * sector_size);
+    uint8_t *data = image + 22u * sector_size;
+    size_t used = begin_stage_data_iso_test(image);
+    for (size_t i = 0; i < count; i++) {
+        char name[16];
+        int length = snprintf(name, sizeof(name), "A;%u", (unsigned)(i + 1u));
+        used = append_iso_record_test(data, used, (const uint8_t *)name, (uint8_t)length,
+                                      (uint32_t)(23u + i * lba_step), size, false);
     }
     write_test_file(path, image, image_size);
     free(image);
@@ -2726,6 +2759,83 @@ static void test_iso_stage_collisions_by_content(const char *test_dir) {
         assert(!nk_platform_dir_exists(host_root));
     }
     printf("[HOSTILE_TEST] ISO staging keeps ';' names and resolves host name collisions by content.\n");
+}
+
+typedef struct {
+    char first_path[64];  /* the path of the first progress call */
+    size_t calls;
+    size_t total_files;
+    bool cancel_first;    /* stop the staging at the first call */
+} StageFirstCall;
+
+static bool stage_first_call_record(const char *relative_path, uint64_t bytes_complete,
+                                    uint64_t bytes_total, size_t files_complete,
+                                    size_t total_files, void *userdata) {
+    (void)bytes_complete; (void)bytes_total; (void)files_complete;
+    StageFirstCall *seen = (StageFirstCall *)userdata;
+    if (seen->calls++ == 0) {
+        snprintf(seen->first_path, sizeof(seen->first_path), "%s", relative_path);
+    }
+    seen->total_files = total_files;
+    return !seen->cancel_first;
+}
+
+/* Audit 2026-11-30 (#3418): every member that shared a host name with an earlier one was read
+ * and compared with it in full, on each of the two passes, with no call of the progress callback.
+ * Thousands of names for one large extent, or for extents that overlap, made first-time setup
+ * read terabytes, and Cancel had no effect. Names of one extent now match without a read, the
+ * bytes compared are bounded by the image's size, and a cancel reaches the compare. */
+static void test_iso_stage_bounds_duplicate_compares(const char *test_dir) {
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA" };
+    char iso_path[700], host_root[700], probe[800];
+    StageFirstCall seen;
+    snprintf(iso_path, sizeof(iso_path), "%s%cstage_duplicates.iso", test_dir, sep);
+
+    /* Forty names for one 64 KiB extent total far more than the 128 KiB image, and stage once:
+     * nothing is compared, so the first progress call is the EBOOT.BIN copy. */
+    build_stage_duplicates_iso_test(iso_path, 64, 40, 0, 65536);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_one_extent", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, stage_first_call_record, &seen) ==
+           NK_OK);
+    assert(strcmp(seen.first_path, "EBOOT.BIN") == 0);
+    assert(seen.total_files == 2);  /* EBOOT.BIN plus one copy of the member */
+    snprintf(probe, sizeof(probe), "%s%cDATA%cA", host_root, sep, sep);
+    assert(nk_platform_get_file_size(probe) == 65536);
+
+    /* Extents one sector apart overlap. Five 32 KiB members compare four duplicates, 131072
+     * bytes, which is the size of the image: the edge of the bound, staged once. */
+    build_stage_duplicates_iso_test(iso_path, 64, 5, 1, 32768);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_at_limit", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, stage_first_call_record, &seen) ==
+           NK_OK);
+    assert(seen.total_files == 2);
+    snprintf(probe, sizeof(probe), "%s%cDATA%cA", host_root, sep, sep);
+    assert(nk_platform_get_file_size(probe) == 32768);
+
+    /* A sixth member takes the compared bytes past the image's size: refused, nothing written. */
+    build_stage_duplicates_iso_test(iso_path, 64, 6, 1, 32768);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_past_limit", test_dir, sep);
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_ERROR_INVALID_ISO);
+    assert(!nk_platform_dir_exists(host_root));
+
+    /* A cancel reaches the compare. Two members at separate extents are compared before
+     * anything is written, under the path of the member that is kept. Staging all of USRDIR
+     * makes DATA a nested directory, so the cancel is reported from below the root too. */
+    const char *usrdir_root[] = { "." };
+    build_stage_duplicates_iso_test(iso_path, 64, 2, 16, 32768);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_cancelled", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    seen.cancel_first = true;
+    assert(nk_iso_extract_game(iso_path, host_root, usrdir_root, 1, stage_first_call_record,
+                               &seen) == NK_ERROR_CANCELLED);
+    assert(seen.calls == 1);
+    assert(strcmp(seen.first_path, "DATA/A") == 0);
+    assert(!nk_platform_dir_exists(host_root));
+    remove(iso_path);
+    printf("[HOSTILE_TEST] ISO staging bounds the compare of duplicate-named members.\n");
 }
 
 static void test_nk_json_utf8_encode(void) {
@@ -3456,6 +3566,7 @@ int main(void) {
     test_iso_stage_refuses_device_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
+    test_iso_stage_bounds_duplicate_compares(hostile_dir);
     test_iso_stage_write_failures_are_named(hostile_dir);
     test_iso_extract_file_matches_reader(hostile_dir);
     test_iso_stage_drops_separator_dot(hostile_dir);

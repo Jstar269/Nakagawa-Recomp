@@ -272,7 +272,11 @@ NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, co
 
 /* Progress callback used by the first-time setup staging route. The callback
  * is invoked while a selected file is copied and once more after that file is
- * closed successfully. Returning false aborts the walk with NK_ERROR_CANCELLED.
+ * closed successfully. It is also invoked, under the path of the file that is
+ * kept, while a later member of its directory that shares its host name is
+ * compared with it; on the first pass that is before anything is written, with
+ * the totals counted so far. Returning false aborts the walk with
+ * NK_ERROR_CANCELLED.
  * `bytes_complete` and `bytes_total` are cumulative across the selected
  * EBOOT.BIN and the configured loose-content roots found in the ISO. */
 typedef bool (*NkIsoProgressCallback)(const char *relative_path,
