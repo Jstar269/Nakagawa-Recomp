@@ -21,7 +21,8 @@ Dark picked on a light system. For each they check that
   button text on the accent included;
 - on phones, every control is at least 44 px tall, except links inside a sentence (the WCAG 2.5.8 inline
   exception);
-- every image loads and the page requests nothing outside its own site.
+- every image loads and the page requests nothing outside its own site except the showcase video's YouTube player
+  (``VIDEO_EMBED``), which the tests block like everything else outside the site: tests never touch the internet.
 
 Further tests drive the picker (it switches the whole page and is remembered), check that a remembered theme is in
 place before the first paint, that blocked storage falls back to Auto without errors, that reduced motion
@@ -87,6 +88,8 @@ EXCEPTIONS = (BAR, ".btn", '.theme button[aria-pressed="true"]', ".skip")
 # Content rules for this page: no hst-decomp mention, no "PSN download" wording, no
 # Hot Shots Tennis screenshot, and no review-draft text.
 FORBIDDEN = ("hst-decomp", "PSN", "hst-title-screen", "Draft for review")
+# The one thing the page loads from another site: the showcase video's player, embedded once in the opening section.
+VIDEO_EMBED = "https://www.youtube-nocookie.com/embed/"
 # A region's background must be clearly of its theme (WCAG relative luminance).
 LIGHT_MIN_LUMINANCE = 0.6
 DARK_MAX_LUMINANCE = 0.05
@@ -195,9 +198,10 @@ class SiteStaticTests(unittest.TestCase):
         self.assertTrue(anchors)
         self.assertEqual(sorted(anchors - collector.ids), [], "in-page links with no matching id")
 
-    def test_page_loads_nothing_from_another_host(self) -> None:
+    def test_page_loads_nothing_from_another_host_but_the_video(self) -> None:
         collector = _parsed()
         problems = []
+        embeds: list[str] = []
         for tag, attrs in collector.tags:
             if tag == "script" and attrs.get("src"):
                 problems.append(f"external script {attrs['src']}")
@@ -212,6 +216,9 @@ class SiteStaticTests(unittest.TestCase):
             if tag in ("img", "source", "iframe", "video", "audio", "embed", "object"):
                 for key in ("src", "srcset", "data"):
                     value = str(attrs.get(key) or "")
+                    if tag == "iframe" and key == "src" and value.startswith(VIDEO_EMBED):
+                        embeds.append(value)
+                        continue
                     if "://" in value or value.startswith("//"):
                         problems.append(f"<{tag} {key}={value!r}>")
         css = "\n".join(collector.styles)
@@ -219,6 +226,7 @@ class SiteStaticTests(unittest.TestCase):
             problems.append("CSS @import or @font-face")
         problems += [f"CSS url({url})" for url in re.findall(r"url\(\s*['\"]?([^)'\"]+)", css) if "://" in url]
         self.assertEqual(problems, [])
+        self.assertEqual(len(embeds), 1, "the showcase video's player, embedded exactly once")
 
     def test_theme_script_runs_before_any_style(self) -> None:
         collector = _parsed()
@@ -542,11 +550,15 @@ class SiteBrowserTests(unittest.TestCase):
         errors: list[str] = []
 
         def guard(route) -> None:
-            if route.request.url.startswith(self.origin + "/"):
+            url = route.request.url
+            if url.startswith(self.origin + "/"):
                 route.continue_()
-            else:
-                foreign.append(route.request.url)
-                route.abort()
+                return
+            # Tests never touch the internet: the video's player is blocked too, but it is the one outside
+            # request the page is allowed to make.
+            if not url.startswith(VIDEO_EMBED):
+                foreign.append(url)
+            route.abort()
 
         context.route("**/*", guard)
         if stored is not None:
@@ -742,29 +754,36 @@ class SiteBrowserTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_keyboard_focus_is_visible(self) -> None:
-        # Tab through the whole page in both themes; every stop must draw an outline of at least 2 px.
+        # Tab through the whole page in both themes; every stop must draw an outline of at least 2 px. The video's
+        # player is the exception: with focus inside a frame, Chromium matches neither :focus, :focus-visible nor a
+        # wrapper's :focus-within on the frame, so no page style can ring it, and the ring inside is the player's own.
+        # It must still be reached, exactly once.
         outline = r"""
           () => {
             let el = document.activeElement;
             if (!el || el === document.body) return null;
             const name = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + ' "' + (el.textContent || '').trim().slice(0, 30) + '"';
             const cs = getComputedStyle(el);
-            return { name, style: cs.outlineStyle, width: parseFloat(cs.outlineWidth) };
+            return { name, frame: el.tagName === 'IFRAME', style: cs.outlineStyle, width: parseFloat(cs.outlineWidth) };
           }
         """
         for viewport, scheme in ((PHONES[1], "dark"), (DESKTOP, "light")):
             with self.subTest(f"{viewport[0]}x{viewport[1]} {scheme}"):
                 page, _foreign, errors = self._open(viewport, scheme)
-                seen, problems = 0, []
+                seen, frames, problems = 0, 0, []
                 for _ in range(120):
                     page.keyboard.press("Tab")
                     stop = page.evaluate(outline)
                     if stop is None:
                         break
                     seen += 1
+                    if stop["frame"]:
+                        frames += 1
+                        continue
                     if stop["style"] == "none" or stop["width"] < 2:
                         problems.append(f"{stop['name']}: outline {stop['style']} {stop['width']}px")
                 self.assertGreater(seen, 10, "too few focus stops: is the page reachable by keyboard?")
+                self.assertEqual(frames, 1, "the video's player should be one keyboard stop")
                 self.assertEqual(problems, [])
                 self.assertEqual(errors, [])
 

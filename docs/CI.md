@@ -435,8 +435,8 @@ retail inputs, or hardware.
 are case-sensitive, so the lowercase address returns 404. The repository's Pages source is "GitHub
 Actions". The page is one static file with inline CSS and two small inline scripts (one applies a
 remembered theme before the first paint; the other is the theme picker, which keeps a choice in the
-visitor's own browser), and no web fonts, external scripts or third-party requests. It shows two
-launcher screenshots,
+visitor's own browser), and no web fonts or external scripts. The one thing it loads from another site is
+the showcase video's YouTube player, embedded in the opening section. It shows two launcher screenshots,
 `docs/media/launcher-library.png` and `docs/media/launcher-building.png`, with their notice, and link
 previews show the share card `docs/images/brand/og-card.png`. The artifact also carries the presentation
 clip `docs/media/hst-rally.mp4` for the README's link. The build job copies an explicit list of
