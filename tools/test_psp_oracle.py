@@ -528,11 +528,16 @@ SOLID_GUARD_REFUSED = {
     "a stride that is no power of two": _solid_guard(0x0017, slot0=(0, 0x04088000, 600, 3)),
     "a stride below the screen width": _solid_guard(0x0017, slot0=(0, 0x04088000, 256, 3)),
     "a stride above 2048": _solid_guard(0x0017, slot0=(0, 0x04088000, 4096, 0)),
+    # stride * 272 * 4 wraps to 0 in 32 bits for these two: only the 2048 bound refuses them.
+    "a stride of 2**31, whose span wraps": _solid_guard(0x0017, slot0=(0, 0x04088000, 0x80000000, 3)),
+    "a stride of 2**30, whose span wraps": _solid_guard(0x0017, slot0=(0, 0x04088000, 0x40000000, 3)),
     "an unknown pixel format": _solid_guard(0x0017, slot0=(0, 0x04088000, 512, 4)),
     "a buffer that runs past the end of EDRAM": _solid_guard(0x0017, slot0=(0, 0x04180000, 512, 3)),
     "the display mode read failed": _solid_guard(0x1107, mode=(0x80000103, 0xFFFFFFFF, 0, 0)),
     "a display mode other than the LCD's": _solid_guard(0x1107, mode=(0, 1, 480, 272)),
     "a display size other than 480 by 272": _solid_guard(0x2207, mode=(0, 0, 720, 480), slot0=_SOLID_CLEAR),
+    "a display 720 wide, 272 high": _solid_guard(0x1107, mode=(0, 0, 720, 272)),
+    "a display 480 wide, 480 high": _solid_guard(0x1107, mode=(0, 0, 480, 480)),
     "a busy GE": _solid_guard(0x111B, ge_state=1),
     "a GE state read that failed": _solid_guard(0x111B, ge_state=0x80000021),
     "an EDRAM of another size": _solid_guard(0x111E, size=0x00400000),
@@ -13796,7 +13801,7 @@ class GeSolidTriangleProbeHostTests(unittest.TestCase):
     write, the bounded draw wait, and a restore that counts only when it was checked.
 
     The mock draws its own pattern; no PSP value is involved. Review mutants these tests are
-    held to (NK-343-R01): a restore marked verified without its check, a scanout buffer at
+    held to (the review of #3157): a restore marked verified without its check, a scanout buffer at
     EDRAM offset 0 allowed, and a list queued although the cleared target did not read zero."""
 
     harness: ClassVar[Path]
