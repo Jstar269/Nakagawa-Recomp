@@ -9,7 +9,8 @@ licensing and provenance.
 - Never send proprietary game or firmware files, decrypted modules, extracted assets, oracle
   traces, raw memory/framebuffer dumps, credentials, private keys, private vulnerability reports,
   or embargoed material to any AI service other than the agent doing the authorized task in your
-  private workspace ([AGENTS.md](../AGENTS.md#hard-limits), "No private captures in public").
+  private workspace ([AGENTS.md](../AGENTS.md#hard-limits): the clause under the first two limits, and
+  Section 3).
 - Keep authorized game inputs local. When assistance is needed, provide the smallest sanitized
   source excerpt or diagnostic message that demonstrates the problem.
 - Remove usernames, absolute paths, account details, tokens, and unrelated log content before

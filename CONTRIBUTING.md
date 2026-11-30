@@ -497,7 +497,7 @@ is no longer used.
 
 - **Selecting.** A new dependency must be maintained, under a licence compatible with GPL-3.0-or-later, and
   worth more than writing the code; prefer the standard library and existing dependencies. Upstream code is
-  vendored only under [`AGENTS.md`](AGENTS.md) section 4 (pinned revision, `PROVENANCE.md`, licence kept).
+  vendored only under [Importing compatible source](#importing-compatible-source) (pinned revision, `PROVENANCE.md`, licence kept).
 - **Obtaining.** Python packages come from the hash-pinned
   [`tools/requirements-lock.txt`](tools/requirements-lock.txt) (`pip install --require-hashes`); the PSP
   toolchain from the release and SHA-256 pinned in

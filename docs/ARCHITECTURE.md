@@ -218,7 +218,7 @@ same text, from both. A change to the rule changes both and that table.
    (`_check_param_sfo_size`).
 
 The lookups the reader, the stager and the module walker make (`nk_iso_find_in_dir`,
-`_lookup_iso_file`) follow the looser rule that tests/test_iso_parity.py also keeps in step:
+`_lookup_iso_file`) follow the looser rule that `tools/test_iso_parity.py` also keeps in step:
 they read only the records of the wanted name and pass an outside record over where a caller
 asks for it. The scan above is stricter than they are on purpose: it decides what a disc is
 called and whether it is a disc at all.
