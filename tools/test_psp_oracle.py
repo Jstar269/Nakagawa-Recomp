@@ -15691,6 +15691,12 @@ class GeAaLineProbeTests(unittest.TestCase):
         # A record of the refuse flag that disagrees with its own result and address.
         self.assertIn("display-check records refuse=1, the rule gives 0",
                       problems(stream(_gal_stream(display=(0, 0, 1, 0, 1)))))
+        # Another eDRAM address (edram SKIP) skips every later record, as the probe does.
+        edram_skip = problems(stream(_gal_stream(display=(0, 0, 0, 0, 1), statuses={"edram": "SKIP"})))
+        self.assertIn("c-rd-h-draw is not SKIP after a refused display or eDRAM check", edram_skip)
+        self.assertNotIn("display-check is PASS, the rule gives SKIP", edram_skip)
+        self.assertEqual(problems(stream(_gal_stream(status="SKIP", display=(0, 0, 0, 0, 1),
+                                                     statuses={"display-check": "PASS"}))), ())
         # A busy GE skips even a null scanout.
         self.assertEqual(problems(stream(_gal_stream(status="SKIP", display=(0, 0, 0, 0, 0)))), ())
 
@@ -15698,19 +15704,23 @@ class GeAaLineProbeTests(unittest.TestCase):
         """The steep-line tables posted on #3325 (2026-11-30, boot 244): the measured hypothesis is
         the only one every pixel fits, the coverage model fits every alpha, and a changed sign,
         formula or tolerance does not."""
-        # (x, y, d, alpha read, nearest texel u read), the steep line, through mode.
-        steep = ((38, 6, +0.026, 122, 37), (38, 7, -0.291, 53, 39), (39, 8, +0.392, 28, 38),
-                 (39, 9, +0.074, 109, 38), (39, 10, -0.243, 65, 40), (40, 11, +0.440, 16, 39),
-                 (40, 12, +0.123, 97, 39), (40, 13, -0.195, 78, 41), (41, 14, +0.488, 4, 40),
-                 (41, 15, +0.171, 85, 40), (41, 16, -0.146, 90, 42), (41, 17, -0.463, 9, 42))
-        for x, y, d, _a, u in steep:
+        # The posted coverage table: (x, y, d, alpha read), the steep line, through mode.
+        steep = ((38, 6, +0.026, 122), (38, 7, -0.291, 53), (39, 8, +0.392, 28), (39, 9, +0.074, 109),
+                 (39, 10, -0.243, 65), (40, 11, +0.440, 16), (40, 12, +0.123, 97), (40, 13, -0.195, 78),
+                 (41, 14, +0.488, 4), (41, 15, +0.171, 85), (41, 16, -0.146, 90), (41, 17, -0.463, 9))
+        # The posted texel table: (x, y, nearest texel u read), the same line, 512-texel u texture.
+        posted_u = ((38, 6, 37), (38, 7, 39), (39, 8, 38), (39, 10, 40), (40, 11, 39), (40, 13, 41),
+                    (41, 14, 40), (41, 16, 42))
+        for x, y, d, _a in steep:
             with self.subTest(pixel=(x, y)):
                 x_major, model_d = parse_golden.ge_aa_line_minor("st", x, y)
                 self.assertFalse(x_major)
                 self.assertAlmostEqual(model_d, d, delta=0.0006)
+        for x, y, u in posted_u:
+            with self.subTest(texel=(x, y)):
                 self.assertEqual(parse_golden.ge_aa_line_measured_point("st", x, y), (u, y))
         stream = functools.partial(parse_campaign_probe_output, campaign_case=self.CASE)
-        coverage = {(x, y): 0xC3000000 | a * 0x010101 for x, y, _d, a, _u in steep}
+        coverage = {(x, y): 0xC3000000 | a * 0x010101 for x, y, _d, a in steep}
         fit = parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": coverage})), "c-rd-st")
         self.assertTrue(fit.fits)
         self.assertLessEqual(fit.worst, 1.0)
@@ -15718,6 +15728,12 @@ class GeAaLineProbeTests(unittest.TestCase):
         inverted = {pixel: 0xC3000000 | (255 - (raw & 0xFF)) * 0x010101 for pixel, raw in coverage.items()}
         self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": inverted})),
                                                               "c-rd-st").fits)
+        # A draw the GE never wrote (every pixel the pattern) does not fit.
+        self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream()), "c-rd-st").fits)
+        # Draws outside the model are refused: 0x25 off, and REPLACE RGBA (the texel alpha).
+        for outside in ("n-rd-st", "a-rgba-sh"):
+            with self.subTest(outside=outside), self.assertRaisesRegex(ProtocolError, "outside the coverage model"):
+                parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream()), outside)
         off_by_two = {pixel: 0xC3000000 | ((raw & 0xFF) + 2) * 0x010101 for pixel, raw in coverage.items()}
         self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": off_by_two})),
                                                               "c-rd-st").fits)
@@ -15726,17 +15742,18 @@ class GeAaLineProbeTests(unittest.TestCase):
             with self.subTest(draw=draw):
                 window = {pixel: 0xC3000000 | alpha * 0x010101 for pixel in _gal_line_pixels(draw)}
                 self.assertTrue(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({draw: window})), draw).fits)
-        # Texels: the steep line in through and transform mode, nearest; one texel off from any
-        # pre-run candidate, so only the measured rule fits.
+        # Texels: the posted rows of the steep line, in through and transform mode, nearest; one
+        # texel off from any pre-run candidate, so only the measured rule fits.
         for draw in ("t-u512-n-st", "xt-u512-n-st"):
             with self.subTest(draw=draw):
                 family = next(f for name, f, _g in parse_golden.GE_AA_LINE_DRAWS if name == draw)
-                window = {(x, y): _gal_sampled(family, u + 0.5) for x, y, _d, _a, u in steep}
+                window = {(x, y): _gal_sampled(family, u + 0.5) for x, y, u in posted_u}
                 result = parse_golden.ge_aa_line_texels(stream(_gal_stream({draw: window})), draw)
-                self.assertEqual((result.drawn, result.undecoded), (12, 0))
+                self.assertEqual((result.drawn, result.undecoded), (8, 0))
                 self.assertEqual(result.verdict, "measured")
-                self.assertEqual(result.fits["pixel"], 0)
-        # The 45-degree line read texel x - 1 at every pixel: y-major, one column across the line.
+                self.assertEqual(result.fits, {"uv": 0, "pixel": 0, "pixel512": 0, "screen512": 0, "measured": 8})
+        # Not in the posted tables: in the private capture the 45-degree line took its texel one
+        # column across the line (y-major), which is the rule with d = 0 moving -1.
         family = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-u512-n")
         window = {(x, y): _gal_sampled(family, x - 1 + 0.5) for x, y in _gal_line_pixels("t-u512-n-d45")}
         result = parse_golden.ge_aa_line_texels(stream(_gal_stream({"t-u512-n-d45": window})), "t-u512-n-d45")
@@ -15838,10 +15855,11 @@ def _gal_sampled(family: parse_golden.GeAaLineFamily, s: float) -> int:
 
 
 def _gal_stream(windows: dict[str, dict[tuple[int, int], int]] | None = None, status: str = "PASS",
-                display: tuple[int, int, int, int, int] = (0, 0, 0, 0, 1)) -> str:
+                display: tuple[int, int, int, int, int] = (0, 0, 0, 0, 1),
+                statuses: dict[str, str] | None = None) -> str:
     """A complete ge-aa-line stream: every window the CPU pattern, except the given pixels.
-    `display` is the display-check's (result, address, refuse flags, unused, GE idle); its status
-    follows `status`."""
+    `display` is the display-check's (result, address, refuse flags, unused, GE idle); every
+    record's status is `status` unless `statuses` names it."""
     spec, counts = CAMPAIGN_PROBE_CASES["ge-aa-line"]
     windows = windows or {}
     families = {draw: family for draw, family, _geom in parse_golden.GE_AA_LINE_DRAWS}
@@ -15862,7 +15880,7 @@ def _gal_stream(windows: dict[str, dict[tuple[int, int], int]] | None = None, st
             words = [rc, address, 512, 3, address & 0x1FFFFF, 0, flags, idle, 0]
         outs = " ".join(f"out{i}=0x{word:08x}" for i, word in enumerate(words))
         lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-GE-AALINE-001 case_id={case} "
-                     f"status={status} result=0x00000000 {outs}\n")
+                     f"status={(statuses or {}).get(case, status)} result=0x00000000 {outs}\n")
     lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-GE-AALINE-001 case_id=ge-aa-line-done "
                  f"status=PASS result=0x00000000 out0=0x{len(spec.semantic_cases):08x}\n")
     return "".join(lines)

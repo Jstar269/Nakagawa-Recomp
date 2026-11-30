@@ -3205,8 +3205,9 @@ def ge_aa_line_sample(family: GeAaLineFamily, rgba: tuple[int, int, int, int]) -
 
 
 def _gal_x_major(points: tuple[tuple[float, float], ...]) -> bool:
-    """Whether the geometry's first segment is x-major. A 45-degree segment is y-major: the
-    2026-11-30 PSP run read its texels one column across the line, not one row."""
+    """Whether the geometry's first segment is x-major. A 45-degree segment is y-major: in the
+    2026-11-30 PSP run's private capture its texels moved one column across the line, not one row
+    (the tables posted on #3325 do not show this)."""
 
     (ax, ay), (bx, by) = points[0], points[1]
     return abs(bx - ax) > abs(by - ay)
@@ -3345,9 +3346,14 @@ class GeAaLineCoverageFit:
 
 
 def ge_aa_line_coverage_fit(report: SequenceReport, draw: str) -> GeAaLineCoverageFit:
-    """Check a coverage readout draw (ge_aa_line_coverage) against the measured coverage model."""
+    """Check a coverage readout draw (ge_aa_line_coverage) against the measured coverage model.
+    Only an antialiased draw whose alpha is the coverage is in the model: a draw with 0x25 off, or
+    with REPLACE RGBA (the texel alpha replaces the coverage), is refused, not reported unfit. A
+    draw with no drawn pixel does not fit."""
 
-    _name, _family, geom = next(row for row in GE_AA_LINE_DRAWS if row[0] == draw)
+    _name, family, geom = next(row for row in GE_AA_LINE_DRAWS if row[0] == draw)
+    if not family.aa or family.tfunc == "rgba":
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw} is outside the coverage model")
     if geom == "strip":
         raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw}: the coverage model covers single segments")
     pixels = tuple((x, y, a, ge_aa_line_coverage_model(geom, x, y))
