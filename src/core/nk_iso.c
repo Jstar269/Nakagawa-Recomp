@@ -2123,8 +2123,13 @@ static bool nk_iso_stage_device_name(const uint8_t *name, size_t name_size) {
 
 static bool nk_iso_stage_component_valid(const uint8_t *name, size_t name_size) {
     if (!name || name_size == 0) return false;
-    if ((name_size == 1 && name[0] == '.') ||
-        (name_size == 2 && name[0] == '.' && name[1] == '.')) return false;
+    /* "." and ".." name a folder itself and its parent. Win32 drops a name's trailing dots and
+     * spaces, so there a name made only of dots and spaces (". ", ".. ", " ") names one of those
+     * two, or nothing. Such a name is refused on every host, as nk_zip.c and
+     * sr_vfs_is_safe_component refuse it. */
+    size_t kept = name_size;
+    while (kept > 0 && (name[kept - 1] == '.' || name[kept - 1] == ' ')) kept--;
+    if (kept == 0) return false;
     for (size_t i = 0; i < name_size; i++) {
         uint8_t value = name[i];
         if (value == 0 || value < 0x20u || value == 0x7fu ||
