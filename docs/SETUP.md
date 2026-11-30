@@ -1,7 +1,7 @@
-# Build and development setup
+# Setup: requirements, install and build
 
-Windows 11 x64 remains the supported desktop baseline. Linux also has a bounded,
-headless showcase route for the runtime. For an ISO/player workflow, start with
+Windows 11 x64 remains the supported desktop baseline. On Linux, a test route runs
+the two showcase demos without a screen. To play a game you own, start with
 [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md). For development, see
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) and
 [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md). The native player is the repository's only user interface.
@@ -14,7 +14,7 @@ Everything a new Windows machine needs, in one list. The versions are floors; th
 1. **Windows 11 x64** with a Vulkan-capable GPU and its current graphics driver. The player loads the
    driver's `vulkan-1.dll`.
 2. **PowerShell 7.6+** (`pwsh`), the shell you type commands into. Windows PowerShell 5.1 is not
-   supported for that.
+   supported as that shell.
 3. **MSYS2 UCRT64** with the packages in [section 1](#1-install-the-core-toolchain): GCC, GNU Make,
    SDL3, SDL3_ttf, and the Vulkan headers and loader.
 4. **CPython 3.15.x** (3.14.x is also accepted) on `PATH`. Read [PATH order](#path-order) before you install the Python tooling.
@@ -26,11 +26,11 @@ Everything a new Windows machine needs, in one list. The versions are floors; th
    locally; see [Encrypted executables](#encrypted-executables).
    Nothing in this repository ships or downloads a game; see [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md).
 
-For the two showcase demos only, add **WSL 2** with Ubuntu and **PSPDEV v20261101**; see
+Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261101**; see
 [Showcase demos on Windows](#showcase-demos-on-windows-wsl-2-and-pspdev).
 
-The player's **BUILD PACKAGE** can download pinned build tools on first use. A consent card lists each
-download first ([details](#player-build-package-prerequisites)).
+If the build tools are missing, the player's **BUILD PACKAGE** can download the exact versions it needs, after a
+consent card lists each download ([details](#player-build-package-prerequisites)).
 
 **Which PowerShell.** Type the PowerShell commands in this guide into PowerShell 7.6+ (`pwsh`). The
 build itself still calls the built-in Windows PowerShell 5.1 (`powershell.exe`) for one step,
@@ -52,6 +52,8 @@ Measured on a Windows 11 x64 PC building and running Hot Shots Tennis with the p
 | Processor | Any 64-bit x86 CPU | 4 or more cores |
 | Memory | 8 GB RAM | 16 GB RAM |
 | Free disk space | 5 GB | 10 GB or more, on an SSD |
+
+In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below are for the build.
 
 - **Memory.** Building a game is the heavy part. The translated game code is compiled in
   parts of about 4 MB of C each, and one compiler process peaked at about 530 MB on such a
@@ -79,7 +81,7 @@ Measured on a Windows 11 x64 PC building and running Hot Shots Tennis with the p
   one per logical processor, as far as memory allows. No speed runs more jobs than the free
   memory allows. The build screen names the speed, the job count and what limited it, and counts
   the parts as they finish; the build log names them too. When free memory, a single processor
-  or `NK_PACKAGE_JOBS` limits it to one job, the build screen says so and that the build will
+  or `NK_PACKAGE_JOBS` limits it to one job, the build screen says so and warns that the build will
   take longer. If Windows gives no memory reading, every speed runs two jobs (one on a PC with a
   single processor). If the PC does not report its processor count, every speed runs one job
   and the build screen says nothing about processors. A first build takes several minutes. To
@@ -314,7 +316,7 @@ program, holds nothing you create, so installing and removing it never touches y
 works) and start `bin\nakagawa_player.exe`. For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
 `python tools/stage_install.py --dest "<folder>" --start-menu-shortcut --desktop-shortcut` stages the same layout and writes
-both shortcuts with the player's taskbar identity, so the launcher and the games it starts share one taskbar
+both shortcuts with the player's taskbar identity, so the player and the games it starts share one taskbar
 button. The ZIP itself writes no shortcut. Staging checks the player build's `.player-identity-*` stamp against
 the commit exported into `source/` and stops with `INSTALL_PLAYER_SOURCE_MISMATCH` if the executable was built
 for another commit or an unfinished build; pass `--allow-player-source-mismatch` to downgrade that stop to a
@@ -324,7 +326,7 @@ warning (executables without a stamp warn and still stage).
 (for Steam Input, Big Picture or a handheld), exit Steam, open the game's page in the player, and choose
 **Add to Steam**. Choose the Steam account if more than one has signed in on this system, then **Add to Steam**
 again. The shortcut starts the player executable with `--launch-title=<disc ID>` from the player's own folder, which
-starts that game without the launcher window and waits for it to end, so Steam shows it as running. When two images in your
+starts that game without opening the player's window and waits for it to end, so Steam shows it as running. When two images in your
 library share a disc ID (a retail disc and its translation), the value also names the image, `<disc ID>:<SHA-1>`; a
 player started with `--user-data-root` passes that folder on too. Start Steam afterwards to find the game in your
 library; no restart is needed.
@@ -357,7 +359,7 @@ rather than silently overwritten unless explicitly replaced, and every written p
 picture cannot be written after the list changed, the list is put back and the failure is named; if the list cannot be
 put back, its saved copy is kept and named. Nakagawa never removes a shortcut or the pictures it copied.
 
-**Update.** A copy `Setup.exe` installed updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy, Check for updates unpacks the new version into a new folder next to the running one and leaves the old
+**Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy, **CHECK FOR UPDATES** unpacks the new version into a new folder next to the running one and leaves the old
 one. Your data is in the per-user folders below, so the new version finds it. Delete the old folder when you
 are done with it.
 
@@ -392,7 +394,7 @@ folder it moved, and those are yours to delete.
 
 The Windows ZIP is the only player release; there is no Linux player release ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 Wine or Proton is not a supported platform, and nothing in the project is changed to make it work. These
-steps are the smoke run from [#1876](https://github.com/Jstar269/nakagawa-recomp/issues/1876). It needs no game disc and
+steps are the test run recorded in [#1876](https://github.com/Jstar269/nakagawa-recomp/issues/1876). It needs no game disc and
 no network.
 
 1. Unpack `nakagawa-recomp-<version>-windows-x64.zip` into an empty folder and check the unpacked files
@@ -401,7 +403,7 @@ no network.
    and pick a Proton version). The first run used Wine 9.0 only; no minimum version is claimed.
 3. Optional, the one step that needs a disc: pick a folder of your own discs in the library and confirm the
    scan lists them. Without a disc, record this step as `NOT_RUN`.
-4. Run a showcase demo from **Test this PC** (they ship in `bin\demos\` and need no disc) and confirm it
+4. Run a showcase demo from **TEST THIS PC** (they ship in `bin\demos\` and need no disc) and confirm it
    draws and runs. The repository's `display-smoke` target needs the MSYS2 toolchain from a source checkout
    and is not part of the ZIP.
 
@@ -414,7 +416,7 @@ Known unknowns, each to be recorded by the first run rather than assumed:
   (`gcc.exe` and `mingw32-make.exe`). Whether that toolchain starts under Wine, and how long a build takes
   there, has not been measured.
 - **Audio and gamepads** depend on the Wine audio driver and on SDL3's gamepad support under Wine.
-- **Check for updates** does the same network request as on Windows, so it works only if the prefix has
+- **CHECK FOR UPDATES** does the same network request as on Windows, so it works only if the prefix has
   network access.
 
 Result of the first run (2026-11-02, [#1876](https://github.com/Jstar269/nakagawa-recomp/issues/1876)),
@@ -432,7 +434,7 @@ GPU, no audio device, no game disc.
 | The same fixture with `--gui` in a window, and with `--sched --gui` offscreen | `PASS` |
 | Scan a folder of real discs | `NOT_RUN` (no disc; the scan is not exercised by the synthetic route) |
 | BUILD PACKAGE with the bundled `prereqs/` toolchain | `NOT_RUN` (the local ZIP has no `prereqs/`) |
-| Audio, gamepad, Check for updates | `NOT_RUN` |
+| Audio, gamepad, **CHECK FOR UPDATES** | `NOT_RUN` |
 | Proton | `NOT_RUN` (not installed) |
 
 Wine printed `failed to open C:\windows\syswow64\rundll32.exe` once while creating the prefix, and every 64-bit program above ran regardless.
@@ -760,7 +762,9 @@ Decrypted guest modules in `<user data>/titles/<DISC_ID>/decrypted/` may be name
 
 The player decrypts the encrypted `EBOOT.BIN` and modules of the disc you added, locally, the way PPSSPP does, with the public game key tables in `src/core/nk_psp_builtin_keys.c` ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). It reads no key file and makes no network request. Each output is written beside its destination in the per-title folder above, checked as a PSP ELF32/MIPS program, then renamed into place; a file already there is never replaced. Nakagawa is built to refuse PSP system software: an updater archive (PSAR), a bare KIRK block (the boot loader's form), any module whose tag is in the refusal list (`nk_psp_firmware_tags`; the next paragraph gives the one exception), and, when read from the disc image, anything in the disc's own `PSP_GAME/SYSDIR/UPDATE` folder stop as `FIRMWARE_OUT_OF_SCOPE` before any key is read. `nk_decrypt` (built by `tools/nk_core/decrypt_tool.py`) runs the same boundary from the command line: `decrypt --in FILE` for a loose file, and `disc-member --iso IMAGE --member PATH` for a file of a disc image.
 
-The library modules a game ships on its own disc (`libfont.prx`, `psmf.prx`, `libpsmfplayer.prx`, `libccc.prx`, `libadler.prx` and Sony's other SDK libraries) are part of that game, and the player decrypts them like the game's other modules ([#3235](https://github.com/Jstar269/nakagawa-recomp/issues/3235)). Two of the tags they carry, `0x457B05F0` and `0x457B06F0`, are tags system software modules carry too (PPSSPP's table names their keys for versions 2.80 and 3.00), so the tag cannot tell a game's library from a firmware file. Where the file came from can, and the boundary establishes that itself: it reads the file out of your disc image by its path, and opens these two tags only for a file under `PSP_GAME/USRDIR` of an image that has a `PSP_GAME/PARAM.SFO` with a `DISC_ID`, when the file's header declares a user module (no kernel or VSH attribute, decrypt mode 4) and it is not inside a package. The same bytes as a loose file, in a package, under `PSP_GAME/SYSDIR`, or from anywhere else stop as `FIRMWARE_OUT_OF_SCOPE`; no option tells the boundary where a loose file came from. Every tag in the refusal list other than these two is refused from every source, a game disc included, and no key for the listed kernel, VSH, updater-archive, Media Engine or system-menu tags is carried. The refusal goes by the tag, the form and, for a disc image, the path, not by what a header declares: three tags of the 1.x and 2.x era that the game table carries (`0x00000000`, `0x02000000`, `0x4467415D`) are decrypted from any source whatever the header's attribute, and the `UPDATE` folder is refused only when the boundary reads it from the disc image, so a copy of a file from it handed over as a loose file is judged by its tag alone. A disc image carries no signature the player can check, so this is a rule about the source, not proof of it.
+In short: the library modules a game carries on its own disc are decrypted like the rest of the game, but only
+when the player reads them itself from that disc image's `PSP_GAME/USRDIR` folder; the same files from anywhere else
+are refused as system software. In detail: the library modules a game ships on its own disc (`libfont.prx`, `psmf.prx`, `libpsmfplayer.prx`, `libccc.prx`, `libadler.prx` and Sony's other SDK libraries) are part of that game, and the player decrypts them like the game's other modules ([#3235](https://github.com/Jstar269/nakagawa-recomp/issues/3235)). Two of the tags they carry, `0x457B05F0` and `0x457B06F0`, are tags system software modules carry too (PPSSPP's table names their keys for versions 2.80 and 3.00), so the tag cannot tell a game's library from a firmware file. Where the file came from can, and the boundary establishes that itself: it reads the file out of your disc image by its path, and opens these two tags only for a file under `PSP_GAME/USRDIR` of an image that has a `PSP_GAME/PARAM.SFO` with a `DISC_ID`, when the file's header declares a user module (no kernel or VSH attribute, decrypt mode 4) and it is not inside a package. The same bytes as a loose file, in a package, under `PSP_GAME/SYSDIR`, or from anywhere else stop as `FIRMWARE_OUT_OF_SCOPE`; no option tells the boundary where a loose file came from. Every tag in the refusal list other than these two is refused from every source, a game disc included, and no key for the listed kernel, VSH, updater-archive, Media Engine or system-menu tags is carried. The refusal goes by the tag, the form and, for a disc image, the path, not by what a header declares: three tags of the 1.x and 2.x era that the game table carries (`0x00000000`, `0x02000000`, `0x4467415D`) are decrypted from any source whatever the header's attribute, and the `UPDATE` folder is refused only when the boundary reads it from the disc image, so a copy of a file from it handed over as a loose file is judged by its tag alone. A disc image carries no signature the player can check, so this is a rule about the source, not proof of it.
 
 These two paragraphs are the boundary [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries) points to; they bind every change to the decryption code, its refusal list, its keys and how it establishes where a file came from. The refusal list holds the tags of the Media Engine image, the system-menu index, the updater files and the `flash0` modules it names, and every refusal comes before any decryption step.
 
@@ -776,8 +780,8 @@ A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG dis
 
 ### Compressed disc images
 
-The player also takes a compressed disc image: a `.cso` (CISO, versions 1 and 2), a `.zso` (ZISO) or a `.chd`
-made with `chdman createdvd`. It expands the image once, when you add it, into a plain `.iso` at
+The player also takes a compressed disc image: a `.cso` (versions 1 and 2), a `.zso` or a `.chd` made with
+`chdman createdvd`. It expands the image once, when you add it, into a plain `.iso` at
 `<user data>/discs/<DISC_ID>/<DISC_ID>.<identity>.<cso|zso|chd>.iso`, and every later step reads that `.iso`
 exactly as it reads one you added yourself. The identity is the SHA-256 of every byte of the compressed file (what
 `sha256sum` prints for it); the name carries its first 16 hexadecimal digits, or all 64 when another image already

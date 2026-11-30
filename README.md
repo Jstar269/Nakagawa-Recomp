@@ -94,8 +94,8 @@ states. Nakagawa is an experimental pre-release with one playable retail game.
 `bin\nakagawa_player.exe`. The library's **TEST THIS PC** row has two demos the project wrote, a rotating 3D cube
 and a small Breakout game, which need no game files.
 
-**To play a game you own:** drag its `.iso` into the player window, then press **BUILD PACKAGE** and **PLAY**. A
-first build takes several minutes. [Download](#download) has the steps and what you need.
+**To play a game you own:** drag its disc image (`.iso`, `.cso`, `.zso` or `.chd`), or the `EBOOT.PBP` of a PSN
+release, into the player window, then press **BUILD PACKAGE** and **PLAY**. A first build takes several minutes. [Download](#download) has the steps and what you need.
 
 **If you're stuck:** ask in [Help](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/help) on
 Discussions; [Getting help](#getting-help) says where each kind of question goes.
@@ -153,7 +153,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 
 | Approach | How the game runs | Which games | What you get |
 | :--- | :--- | :--- | :--- |
-| **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
+| **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games are untested or stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
 | Emulator such as PPSSPP | The game's code is translated or interpreted while it runs. | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. |
 
@@ -178,7 +178,7 @@ your own copy of its game.
 Windows 11, 64-bit. It includes the build tools, so there is nothing else to install.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
-2. Drag your game's `.iso` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
+2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
    on your PC, the way PPSSPP does, and refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
 3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
 
@@ -193,7 +193,7 @@ asks GitHub for a newer version when you select it and links to its release page
 You need:
 
 - Windows 11, 64-bit, with a graphics card that supports Vulkan.
-- 8 GB of RAM (16 GB recommended) and 5 GB of free disk space, ideally on an SSD
+- 8 GB of RAM (16 GB recommended) and 5 GB of free disk space (10 GB or more recommended), ideally on an SSD
   ([system requirements](docs/SETUP.md#system-requirements)).
 - Your own copy of the game as an uncompressed `.iso` disc image, or the `EBOOT.PBP` of a PSN release of a UMD game.
   The player also takes a compressed `.cso`, `.zso` or `.chd` image and expands it once, when you add it, into a
@@ -204,22 +204,22 @@ You need:
 
 | Game | Rating | Notes |
 | --- | --- | --- |
-| *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
-| PAC-MAN Championship Edition | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). The rest of the game hasn't been tried. |
-| *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a VFPU instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
+| *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file, which describes the game to Nakagawa, ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
+| *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). The rest of the game hasn't been tried. |
+| *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a vector maths (VFPU) instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
 | Fifteen more games, *LittleBigPlanet* among them | No tier | Seen to start or run, in the project's testing or in user reports, but not checked by the maintainer. Several reach menus or gameplay, most well below full speed. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) says how far each one gets. |
 | Any other PSP game | No tier | The player imports it and builds a package, and usually names anything that isn't supported; some games end without naming a cause. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
 | Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
 
-Ratings use the player's words. Hot Shots Tennis and the two showcase demos are rated from the player's own record;
+Ratings are the words the player shows. Hot Shots Tennis and the two showcase demos are rated from the player's own record;
 every other rating comes from the game's status in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md#status-words),
 which has the full detail for every game and every part of the PSP. To report how a game runs, post in
 [Compatibility reports](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
 
 ## How it works
 
-Nakagawa translates the game's MIPS code into C ahead of time and compiles it together with a runtime that stands in
-for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
+Nakagawa translates the game's machine code into C ahead of time and compiles it together with a runtime that stands
+in for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
 - Every game has two play modes. **Authentic** plays it as released and is the default. **Enhanced** adds options
   any game can turn on, such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
@@ -232,8 +232,8 @@ for the PSP's system software, graphics and sound. The player is written in C wi
   ([how to copy them](docs/SETUP.md#copying-the-fonts-from-your-psp)).
 - The player works offline, and every connection it can make is opt-in and off by default. In v0.0.3 those are
   fetching build tools when they aren't already present, and checking for a newer version when you ask; v0.0.3
-  doesn't download updates itself, and links to the release page instead. The development version on `main` adds more opt-in features, such as achievements, cover art, online play and a cheat
-  database download; [network use](docs/SETUP.md#network-use) lists each one, the host it reaches and when.
+  doesn't download updates itself, and links to the release page instead. The development version adds more opt-in
+  features, such as achievements, cover art, online play and a cheat database download; [network use](docs/SETUP.md#network-use) lists each one, the host it reaches and when.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#pipeline) describes the pipeline, and
 [`docs/CODE_TOUR.md`](docs/CODE_TOUR.md) follows one game through the code.
@@ -267,7 +267,7 @@ PSPDEV ([steps](docs/SETUP.md#showcase-demos-on-windows-wsl-2-and-pspdev)).
 
 <div align="center"><sub>Two project-written PSP programs, recompiled and running at the PSP's native 480×272. No commercial game is shown in these two demos, and none is included.</sub></div>
 
-## Matching decompilations
+## Matching decompilations (for contributors)
 
 [![hst-decomp code matched](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FJstar269%2Fhst-decomp%2Fmain%2Fdocs%2Fobjdiff-report.json&query=%24.measures.matched_code_percent&suffix=%25&label=hst-decomp%20code%20matched&color=2F6FD0)](https://github.com/Jstar269/hst-decomp)
 

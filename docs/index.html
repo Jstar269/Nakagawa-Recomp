@@ -41,7 +41,7 @@
     })();
   </script>
   <title>Nakagawa Recomp: play your PSP games as native Windows programs</title>
-  <meta name="description" content="Nakagawa Recomp translates the code of a PSP game you own into C ahead of time and compiles it into a native Windows program. Like an emulator, its runtime re-creates the PSP's system software, graphics and sound. Version 0.0.3 is an experimental pre-release for Windows 11. Hot Shots Tennis is playable, and most other games stop early.">
+  <meta name="description" content="Nakagawa Recomp translates the code of a PSP game you own into C ahead of time and compiles it into a native Windows program. Like an emulator, its runtime re-creates the PSP's system software, graphics and sound. Version 0.0.3 is an experimental pre-release for Windows 11. Hot Shots Tennis is playable, and most other games are untested or stop early.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#1c3d6e" media="(prefers-color-scheme: light)" data-scheme="light">
   <meta name="theme-color" content="#152c50" media="(prefers-color-scheme: dark)" data-scheme="dark">
@@ -242,7 +242,8 @@
           own copy.</p>
         <p class="status">v0.0.3 - Service Ace! is an experimental pre-release for Windows 11; Linux is
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/issues/306">in progress</a>. Hot
-          Shots Tennis is playable, in Authentic, Enhanced or Ace mode, and most other games stop early.</p>
+          Shots Tennis is playable, in Authentic, Enhanced or Ace mode, and most other games are untested or stop
+          early.</p>
         <div class="cta">
           <a class="btn" href="#download">Download v0.0.3</a>
           <a class="btn ghost" href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/COMPATIBILITY.md">See what works</a>
@@ -281,16 +282,16 @@
             </tr></tbody>
           </table>
         </div>
-        <p class="small">You need Windows 11, a Vulkan graphics card, 8 GB of memory, and 5 GB of free space.
-          The download includes the build tools and no retail game data. To try a retail game, use an image of your own
-          PSP disc.</p>
+        <p class="small">You need Windows 11, 64-bit, a Vulkan graphics card, 8 GB of memory (16 GB recommended) and
+          5 GB of free space (10 GB recommended). The download includes the build tools and no retail game data. To try
+          a game you own, add a disc image of your own disc.</p>
         <p class="small">v0.0.3 is a pre-release with one download, the portable ZIP
           <code>nakagawa-recomp-0.0.3-windows-x64.zip</code>. It has no installer; one is planned for v0.1.0.</p>
         <p class="small"><b>Try the bundled demos.</b> Extract the ZIP, open <code>bin\nakagawa_player.exe</code>,
           and choose <b>3D Showcase</b> or <b>Breakout Showcase</b> under <b>TEST THIS PC</b>.
           Both run without a PSP disc or game files.
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/discussions/3026">Tell us how the demos run on your PC</a>.</p>
-        <p class="small">Updating from v0.0.2: extract v0.0.3 into a new folder. It finds your library, saves and
+        <p class="small">Updating from v0.0.2 or v0.0.1: extract v0.0.3 into a new folder. It finds your library, saves and
           settings, and <b>Rebuild all</b> in the library rebuilds the games an older version built.</p>
         <p class="small">The download isn't code-signed, so Windows may warn you the first time.
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.0.3/docs/RELEASE_NOTES_v0.0.3.md#checking-your-download">How to check your download</a>.</p>
@@ -304,7 +305,7 @@
           <li><b>Ace mode for Hot Shots Tennis.</b> Ace is Enhanced plus the game's 60 FPS game logic: the game itself
             updates 60 times a second instead of 30. It is short of a steady 60: an earlier version of its package
             (14.0.0-pre1) measured 57 to 60 updates a second on a busy PC, with short dips.</li>
-          <li><b>LittleBigPlanet at 60, Experimental.</b> A 60 FPS game logic package for disc version 2.00 only. The
+          <li><b>LittleBigPlanet at 60, Experimental.</b> An Ace package with 60 FPS game logic, for disc version 2.00 only. The
             previous version of the package measured a median of 60 updates a second on a busy PC, with two scenes
             that run long. The game itself is rated Experimental: nothing past the start of its first level has been
             checked.</li>
@@ -335,7 +336,7 @@
           <li><div><h3>Build it</h3><p>Press <b>BUILD PACKAGE</b>. The player translates the game's code into C and compiles
             it into a Windows program. It takes a few minutes and needs no internet.</p></div></li>
           <li><div><h3>Play</h3><p>Press <b>PLAY</b> to start the game, as released in Authentic mode, or in Enhanced mode
-            with options such as Smooth motion and Widescreen. A game that has an enhancement package also offers Ace mode.
+            with options such as Smooth motion and Widescreen. A game that has an Ace package also offers Ace mode.
             When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
             always: some games end without naming a cause, and some keep running on a black screen.</p></div></li>
         </ol>
@@ -381,11 +382,11 @@
         <h2 id="shots-h">Screenshots</h2>
         <div class="strip" tabindex="0" role="region" aria-label="Screenshots, scroll sideways">
           <figure><img src="media/launcher-library.png" width="1440" height="900" loading="lazy" decoding="async"
-            alt="The Nakagawa launcher's library with two games added, Hot Shots Tennis: Get a Grip and LocoRoco, and a tile for adding a disc image."><figcaption>Your library</figcaption></figure>
+            alt="The Nakagawa player's library with two games added, Hot Shots Tennis: Get a Grip and LocoRoco, and a tile for adding a disc image."><figcaption>Your library</figcaption></figure>
           <figure><img src="media/launcher-building.png" width="1440" height="900" loading="lazy" decoding="async"
-            alt="The launcher building Hot Shots Tennis: Get a Grip. Preflight and Extract are done, Compile is at part 60 of 131, and Package comes last."><figcaption>Building a game</figcaption></figure>
+            alt="The player building Hot Shots Tennis: Get a Grip. Preflight and Extract are done, Compile is at part 60 of 131, and Package comes last."><figcaption>Building a game</figcaption></figure>
         </div>
-        <p class="small">Screenshots of the v0.0.1 launcher. The library shows the disc art of Hot Shots Tennis: Get a Grip and LocoRoco. Those games belong to their publishers and are shown only to identify them; this site contains no game data, and you need your own copy of a game to play it.</p>
+        <p class="small">Screenshots of the v0.0.1 player. The library shows the disc art of Hot Shots Tennis: Get a Grip and LocoRoco. Those games belong to their publishers and are shown only to identify them; this site contains no game data, and you need your own copy of a game to play it.</p>
       </div>
     </section>
 
