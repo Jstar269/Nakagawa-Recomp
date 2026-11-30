@@ -33,8 +33,8 @@ change.
 
 **Build and test.** Set up with [`docs/SETUP.md`](docs/SETUP.md) (Windows 11; mind the
 [`PATH` order](docs/SETUP.md#path-order)) or [`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md). Then run
-`mingw32-make contrib-check` (Linux: `make CC=gcc native-core-tests`, then `make contrib-check`) and
-`python -m unittest tools.test_<name>` for each module you touch. One native selftest:
+`mingw32-make contrib-check` (Linux: `make contrib-check`) and `python -m unittest tools.test_<name>` for each
+module you touch. One native selftest:
 `mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime CC=gcc hle-thread-selftest` (Linux:
 `make CC=gcc hle-thread-selftest`; more in [Quick recipes](docs/DEBUGGING.md#quick-recipes)). `contrib-check` is not
 hosted CI, and `SKIP` is not a pass ([results](CONTRIBUTING.md#the-fast-path-one-command)).
@@ -75,8 +75,8 @@ cited section has the rest of the rule.
 - Note overlap, new paths and their origin, whether a game or a PSP is needed, and the smallest proof.
 - Development network use is the default: `git fetch`, `gh`, public documentation and upstream repositories, and pushes
   as Section 8 allows. An explicit network restriction from the user overrides it, `git fetch` and `gh` included.
-- Without network access or permission, work from the last fetched `origin/main` and report `FETCH: NOT_RUN` with that
-  SHA.
+- Without network access or permission, work from the last fetched `origin/main`. Say in the report that the fetch was
+  not run, and give that base SHA.
 
 ## 2. Operating modes and autonomy
 
@@ -242,8 +242,8 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 - A merge of `main` preserves newer-main behavior, regenerates only the controls it requires, reruns the affected gates
   and freezes the exact head.
 - Every merge of `main` and every control refresh forces new hosted CI. Only a substantive correction needs a new
-  review, apart from a CI-change approval, which a merge withdraws
-  ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)).
+  review. A CI-change approval carries across a merge that leaves the CI-protected files unchanged; a merge that
+  changes one withdraws it ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)).
 - **Integration** is the maintainer's: only the maintainer integrates and lands pull requests. The integrator may merge
   `main` into a handed-off PR, resolve its generated-content conflicts and refresh its controls
   ([how](docs/CI.md#merging-regenerated-files)). Only a head whose full required hosted CI is green lands; green quick
