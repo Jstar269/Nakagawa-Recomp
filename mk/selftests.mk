@@ -1082,7 +1082,7 @@ asset-index-selftest:
 
 native-core-tests: asset-index-selftest
 
-# The targets below that build or run a binary linking the SDL3/Vulkan presenter ($(SDL3VK_SRCS))
+# These targets build or run a binary linking the SDL3/Vulkan presenter ($(SDL3VK_SRCS)), and they
 # create its window hidden (#3342): SR_WINDOW_HIDDEN=1, the same presenter, swapchain, input and
 # frame capture with a window that is never shown or raised (sdl3vk.c). Without it every run, and
 # every leg of a run, opened a window on the desktop of the machine running the gate. No cell needs

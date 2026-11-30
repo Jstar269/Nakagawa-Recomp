@@ -980,8 +980,8 @@ it takes counts as read by the route. `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not 
 window's keyboard and its frame capture without a visible window. The GPU selftest make targets
 (`HIDDEN_WINDOW_TARGETS` in `mk/selftests.mk`) run with it by default, so a gate run opens no window on
 the desktop; `make SR_WINDOW_HIDDEN=0 <target>`, or `SR_WINDOW_HIDDEN=0` in the environment, shows it.
-Under the offscreen presenter
-the overlay is not drawn. Without a configured script, the field stays open while the title continues.
+Under the offscreen presenter the overlay is not drawn. Without a configured script, the field
+stays open while the title continues.
 Windows uses its native input box when the presenter cannot draw the keyboard. On a host without
 that fallback, a live field stops the run at `osk-host-unavailable` without supplying an answer or
 changing the field's output. If SDL refuses the surface or renderer after opening a keyboard, the log
