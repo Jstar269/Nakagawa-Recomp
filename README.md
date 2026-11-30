@@ -84,10 +84,14 @@ Smooth motion and Widescreen. **Ace** mode is Enhanced plus a game's own 60 FPS 
 Tennis, and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose
 it, and Authentic and Enhanced are unchanged by it. *PAC-MAN Championship Edition* plays a stage, *Super Stardust
 Portable* plays its first planet in the development version (`main`), and fifteen more games have been seen to
-start or run. Other games are untested, or have had only a first launch with no input: in the maintainer's
-whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of the 692 verified retail disc images drew at
-least one frame that way ([how they were counted](docs/COMPATIBILITY.md#whole-library)). When a game needs
-something Nakagawa doesn't support, it stops and names what is missing.
+start or run. In an automated test of development builds in November 2026, 68 games besides Hot Shots Tennis
+and LittleBigPlanet reached gameplay, some of them listed below, though none of them is playable yet
+([how they were counted](docs/COMPATIBILITY.md#a-scripted-input-test-november-2026); the
+[showcase video](https://youtu.be/mddOVOH1U6g) shows 16). Other games are untested, or have had only a first
+launch with no input: in the maintainer's whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of
+the 692 verified retail disc images drew at least one frame that way
+([how they were counted](docs/COMPATIBILITY.md#whole-library)). When a game needs something Nakagawa doesn't
+support, it stops and names what is missing.
 
 **LittleBigPlanet** is Experimental, with no tier: on disc version 2.00, a private route reaches the first tutorial
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version

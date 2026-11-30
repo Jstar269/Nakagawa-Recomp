@@ -272,6 +272,23 @@ Where they stop, by named cause ([`FAILURE_CODES.md`](FAILURE_CODES.md)):
 
 <!-- compat-table:end -->
 
+### A scripted-input test, November 2026
+
+The table above has no scripted input yet. A separate automated test, the maintainer's frame-rate sweep of
+2026-11-28 and 29, ran development builds on their own games one after another under the Vulkan renderer, about
+two minutes each, with a script that presses START and then CROSS three times, one press a second, and judged how
+far each got from framebuffer snapshots. It is not the library build: it ran part of the library, its results were
+judged from those snapshots rather than written by `tools/compat_table.py`, and it counts nothing past reaching
+gameplay. Its sources were main `806208300` and, for its first rounds, main
+`fe28ec56d` with the change of [#3229](https://github.com/Jstar269/nakagawa-recomp/pull/3229) applied before it
+landed (as `fa171fb06`).
+
+By 2026-11-29 16:29 EST it had run 279 disc images and downloads, and 72 of them reached gameplay: 68 different
+games, as four are there twice (from two regions, or as a disc and a download). Of the 174 it ran on main
+`806208300`, 48 reached gameplay. Few of the 68 have been checked any further (the title table above lists
+those), none is playable yet, and about one in five of the 72 ran slowly. The test was still running, so its later counts are higher. The
+[showcase video](https://youtu.be/mddOVOH1U6g) shows 16 of the 68.
+
 ## Subsystem compatibility
 
 Each row comes from the maintained engineering contracts and the live GitHub issues. Where an API or feature isn't
