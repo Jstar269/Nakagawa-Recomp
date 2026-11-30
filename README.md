@@ -55,25 +55,28 @@ Windows program. It doesn't include any game.
 
 ## Why Nakagawa, when PPSSPP exists?
 
-[PPSSPP](https://github.com/hrydgard/ppsspp) is a great emulator, and Nakagawa adapts some of its code
-([credits](CREDITS.md)). Nakagawa takes a different route:
+Nakagawa began with its maintainer's childhood favorite, *Hot Shots Tennis: Get a Grip*. It never had a successor, and
+with the PS Vita store closing in July 2027
+([PlayStation Blog](https://blog.playstation.com/2026/07/01/an-update-on-playstation-store-for-ps3-and-ps-vita/)), the
+maintainer didn't want it lost.
 
-- **60 FPS game logic.** Ace mode updates the game's own logic 60 times a second instead of 30, with its timings
-  rescaled to keep the same speed: not in-between frames, not a cheat code. It ships for Hot Shots Tennis, short of a
-  steady 60, and as Experimental for LittleBigPlanet. Authentic and Enhanced are unchanged
+[PPSSPP](https://github.com/hrydgard/ppsspp) is a great emulator, and Nakagawa owes it a lot: parts of Nakagawa are
+adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a different route:
+
+- **A native Windows program per game.** The game's code is translated once, before you play, so a package can
+  change the game's own code when it is built.
+- **60 FPS game logic.** Ace, an opt-in mode, adds one such package: the game's own logic updates 60 times a second
+  instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It ships for Hot Shots
+  Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes are unchanged
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
-- **Widescreen for any game.** On a screen wider than 16:9, this Enhanced option shows more of the 3D scene; objects
+- **Ultrawide for any game.** On a screen wider than 16:9, the Widescreen option shows more of the 3D scene; objects
   a game skips off screen can pop in at the edges.
-- **A native Windows program per game**, started from the library, Steam or another
-  [front-end](docs/SETUP.md#start-a-game-from-another-launcher).
-- **Changes in the game's own code.** Ace is one: it rewrites parts of the game's code when the game is built. The
-  [matching decompilations](#matching-decompilations) of two games are groundwork for more fixes, mods and new
-  features.
 - **Open PSP research.** Project-written test programs measure a real PSP, and the
-  [measured results](docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize) are public
-  for anyone, emulator developers included.
-- **Offline by default, no telemetry** ([network use](docs/SETUP.md#network-use)), and free software
-  (GPL-3.0-or-later).
+  [measured results](docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize) are public,
+  for emulator developers too.
+
+Like PPSSPP, Nakagawa is free software (GPL-3.0-or-later). It works offline by default, with no telemetry
+([network use](docs/SETUP.md#network-use)).
 
 **When PPSSPP is the better choice:** to play most of the PSP library today, on PCs, phones and handhelds, with save
 states. Nakagawa is an experimental pre-release with one playable game.
