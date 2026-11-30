@@ -1029,7 +1029,7 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   presenter dropped is not counted), plus each in-between by its measured weight (next item). A scene whose
   in-betweens repeat the old frame reads `SMOOTH 30` at sixty presents a second.
 - **What an in-between moved.** Every in-between is measured against its two frames in its own command buffer
-  (`shaders/ace_measure.comp`), on a 480 x 272 grid of the picture, by the largest channel difference in 1/255.
+  (`src/rt/gpu_sdl3vk/shaders/ace_measure.comp`), on a 480 x 272 grid of the picture, by the largest channel difference in 1/255.
   A pixel is moving when the two real frames differ there by more than 40. Over the moving pixels the pass sums
   the in-between's distance to the old frame and to the new one. The phase is the old sum over both: 0 for a
   repeat of the old frame, one half when the changing content sits half-way, 1 for the new frame. The weight is
