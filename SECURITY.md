@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`main` and the latest release, v0.0.3, are supported. The project does not claim a release-grade security posture: treat arbitrary
+`main` and the latest release are supported (table below). The project does not claim a release-grade security posture: treat arbitrary
 PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in GitHub Issues.
 
 | Version | Supported | Status / Support Policy |
@@ -14,10 +14,8 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 
 ### Release policy
 
-Since the first experimental release, `v0.0.1`:
-
 - The `main` branch remains the primary supported development line.
-- Each release, `v0.0.3` included, is an experimental prerelease milestone, not an LTS or patch-supported line: fixes for security issues identified in a release land on `main` and flow into subsequent releases rather than receiving backported security point releases.
+- Each release so far is an experimental prerelease milestone, not an LTS or patch-supported line: fixes for security issues identified in a release land on `main` and flow into subsequent releases rather than receiving backported security point releases.
 - A release stops receiving security updates as soon as the next release is published; move to the newest
   release or to `main` to keep receiving fixes.
 
@@ -63,8 +61,8 @@ dependency alert links it, so users can audit the decision.
   maintainer's local credential store, never in the repository. Secret scanning with push protection and the
   publication audit block a committed secret.
 - **What exists.** Workflows use the per-run `GITHUB_TOKEN` (read-only by default; jobs request only the extra
-  scopes they need) and one fine-grained token used only by the provenance workflows, which never run
-  pull-request code.
+  scopes they need) and two fine-grained tokens: one for the provenance workflows and one read-only token for the
+  Trusted CI verdict. Neither runs pull-request code.
 - **Who can access them.** Only the maintainer (see [Governance and roles](CONTRIBUTING.md#governance-and-roles)).
 - **Rotation.** Tokens are created with an expiry of at most one year and rotated before it, and immediately
   when exposure is suspected or a person with access leaves.
@@ -80,6 +78,9 @@ In scope:
 - path traversal or unsafe filesystem access in the VFS, extraction and staging tools, the native
   player;
 - host-side hardware-runner and oracle tooling (`tools/psp_oracle/`) that talks to a connected device;
+- every network connection the player can make, as `docs/SETUP.md` "Network use" lists them: the build-tool
+  download, the update check and update download, RetroAchievements, cover art, Online play (the ad hoc relay and
+  its server list) and the cheat database download;
 - publication and provenance controls that could let private inputs, paths, keys, or traces reach the
   public tree, an export, or a CI log; and
 - GitHub Actions workflows, dependencies, and release-packaging issues directly affecting this
@@ -181,15 +182,16 @@ host digests; and provenance tools use Git's own object and commit IDs.
 Why the project's security requirements are met, in brief:
 
 - **Threat model.** The attacker controls the files a user feeds in (ISO, ELF/PRX, archives, saves, fonts) or tries
-  to slip a change into the repository or its supply chain. The project holds no user accounts, network services or
-  secrets of its own; a user's game files stay on their machine.
+  to slip a change into the repository or its supply chain. The project runs no user accounts or network services of its
+  own; a user's game files, and any sign-in token an opt-in feature keeps, stay on their machine.
 - **Trust boundaries.** (1) User files → the parsers in `src/core/`, `src/player/`, `src/rt/` and `tools/`.
   (2) Guest code → host memory, crossed only through HLE handlers that validate every guest pointer and size.
   (3) Contributions → `main`, crossed only through reviewed pull requests with required CI.
   (4) Private inputs → the public tree, crossed only through the publication and provenance gates.
-  (5) GitHub's answers to Check for updates → the player, crossed only when the user asks: a bounded parser that
-  accepts this repository's release pages and assets alone, HTTPS to three allowlisted GitHub hosts, and a
-  downloaded ZIP kept only if it matches the release's published SHA-256 (`docs/SETUP.md`, "Network use").
+  (5) The player's opt-in network features → the player, each crossed only after its own opt-in, with the hosts
+  and payloads in `docs/SETUP.md` "Network use". Check for updates also accepts only this repository's release
+  pages and assets, through a bounded parser and HTTPS to allowlisted GitHub hosts, and keeps a downloaded ZIP only
+  if it matches the release's published SHA-256.
 - **Secure design principles applied.** Fail closed: unsupported behaviour stops with a named reason instead of
   guessing. Complete mediation: every guest-to-host access is checked against the guest span. Least privilege:
   workflows default to read-only tokens and pin every action by commit. Economy of mechanism: one runtime,

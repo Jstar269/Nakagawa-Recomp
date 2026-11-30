@@ -41,4 +41,3 @@ Closes #
 ## Contribution rights
 
 - [ ] I wrote this change, or have the right to submit it, under the project's license (GPL-3.0-or-later). See [contribution rights](https://github.com/Jstar269/nakagawa-recomp/blob/main/docs/DCO_POLICY.md).
-- [ ] Optional: every commit has a `Signed-off-by:` line from its human author, added with `git commit -s` ([Developer Certificate of Origin 1.1](https://github.com/Jstar269/nakagawa-recomp/blob/main/docs/DCO_POLICY.md#3-how-to-sign-off-commits-optional)).

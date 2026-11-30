@@ -4072,6 +4072,22 @@
         "reset": "one approved launch; a busy GE or failed restore stops the session and requires owner requalification"
       },
       {
+        "id": "PSP-GE-AALINE-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 194 from tests/fixtures/psp_oracle/probe_ge_aa_line.c. Run once on a PSP-3000 on 2026-11-30 (UTC), boot 244, XMB context, with ge_aa_line.prx sha256 7a93d5eb01e3835a9ded6f3b0f302ed679a77e1ffa2f178402cdbe19bba6a7fb built from commit 90058a654: all 1714 records PASS and the results are on #3325. The probe changed after that run (the display rule of #3343) and the changed probe has not run on hardware; this row does not yet cite the run, so it stays NOT_RUN until a change records it.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_aa_line.c",
+        "prx": "ge_aa_line.prx",
+        "apis": ["sceGeEdramGetAddr", "sceGeEdramGetSize", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll", "sceKernelDelayThread", "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf"],
+        "diagnostic_case_ids": ["ge-aa-line"],
+        "case_ids": ["display-check", "edram", "c-*", "n-*", "xc-*", "t-*", "tn-*", "xt-*", "xtn-*", "a-*", "g-*", "gn-*", "gm-*", "gd0-*", "s-*", "st-*", "rep-*", "vram-restore", "ge-aa-line-done"],
+        "invariant": "#3325: first the display buffer and whether one is scanned out (any scanout or an unreadable display refuses, #3343) or the GE never idled, and the eDRAM size and address (when either is SKIP every later record is SKIP with its word count kept); then per draw in fixed order (36 families, 190 draws: coverage readouts, RAM-texture texel sources, texture-function alpha and the game's self-textured state with controls, then three repeats) the bounded wait outcome of the probe's own list with the state words the list wrote and the first two vertices, then the 16x16 window x 34..49, y 4..19 of a 512-wide 8888 or 5551 framebuffer at VRAM 0x110000 (plain uncached mirror), raw, after one antialiased or plain line or line strip over a position-encoding CPU pattern; finally whether the saved block was written back exactly.",
+        "issues": [3325],
+        "risk": "NOT low in XMB context: the 2026-11-30 launch faulted the XMB's own graphics thread (SCE_VSH_GRAPHICS in scePaf_Module, address-store exception on a pointer loaded from the fill pattern in VRAM row 29 of the block), which the runner's teardown check did not flag, and the console froze later and needed the owner's power cycle; the XMB keeps live data in this block, so the block is clear of its display buffers but not of its memory. The probe now draws only when sceDisplayGetFrameBuf reports no framebuffer (result >= 0 and a null address: standalone PSPLink in this project's game context, as PSP-CPU-TIMING-001 recorded), so it refuses the XMB itself; run it in a game context. Otherwise: ge-depth-bounds' display check, save, fill, restore, GE-context enqueue and bounded own-list wait, with one line or a five-vertex line strip per list: project-written through-mode and transform-mode lists into a probe-owned 0x30000-byte VRAM block at 0x110000 (clear of both XMB display buffers, 0x0 and 0x88000); the probe first reads the display buffer and the eDRAM address and skips every draw (SKIP records, nothing touched) if any framebuffer is scanned out, the display cannot be read or the eDRAM is not at 0x04000000, waits (bounded) for the GE to idle before saving the block, and writes it back after the last draw. The GE writes only colour rows 0..63 of the block (depth test and depth writes off) and reads textures from the probe's RAM and, for the self-texture draws, VRAM 0x110000..0x18ffff. The lists use no SIGNAL, JUMP, CALL or RET; a list that does not end by its deadline gets one sceGeBreak(1), and after a reset that leaves the GE busy every later draw is SKIP. No POWER RISK is known.",
+        "reset": "one PRX launch per boot, in a game context (not the XMB: see risk), with no network or radio use; soft reset before the next launch only after a read-only nkctl probe shows the launch finished with its done record; otherwise the owner power-cycles the console and nothing is retried on that boot"
+      },
+      {
         "id": "PSP-TRACE-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
