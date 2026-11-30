@@ -58,7 +58,7 @@ Windows program. It doesn't include any game.
 Nakagawa began with its maintainer's childhood favorite, *Hot Shots Tennis: Get a Grip*. It never had a successor, and
 with the PS Vita store closing in July 2027
 ([PlayStation Blog](https://blog.playstation.com/2026/07/01/an-update-on-playstation-store-for-ps3-and-ps-vita/)), the
-maintainer didn't want it lost.
+maintainer didn't want it lost. Nakagawa is about preserving games like it and keeping them improving.
 
 [PPSSPP](https://github.com/hrydgard/ppsspp) is a great emulator, and Nakagawa owes it a lot: parts of Nakagawa are
 adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a different route:
