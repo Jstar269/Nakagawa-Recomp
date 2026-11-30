@@ -3491,12 +3491,22 @@ static bool owner_rule_claims(const NkMemstickClaims *claims, const NkMemstickOw
     return false;
 }
 
+/* The PSP/SAVEDATA folders Bring In put on the active stick from one game's old folders. */
+typedef struct {
+    char **names;
+    size_t count;
+} OwnerBrought;
+
 static unsigned owner_rules(const NkMemstickSavePlan *plan, const NkMemstickOwnerGame *game,
-                            const NkMemstickClaims *claims, const NkMemstickOwnedUnit *unit,
-                            const NkMemstickPlanUnit *key) {
+                            const NkMemstickClaims *claims, const OwnerBrought *brought,
+                            const NkMemstickOwnedUnit *unit, const NkMemstickPlanUnit *key) {
     const bool savedata = ascii_equal_ignoring_case(key->parent, "PSP/SAVEDATA");
     unsigned rules = 0u;
     if (owner_rule_plan(plan, key, unit->kind, game)) rules |= NK_MEMSTICK_RULE_PLAN;
+    /* Rule (a) also covers a unit Bring In copied onto the stick from the game's old folder. */
+    if (savedata && unit->kind == NK_MEMSTICK_UNIT_TREE && brought &&
+        owner_has_name((const char *const *)brought->names, brought->count, key->name))
+        rules |= NK_MEMSTICK_RULE_PLAN;
     if (savedata && plan_disc_prefix(key->name, game->disc_id))
         rules |= NK_MEMSTICK_RULE_DISC_PREFIX;
     if (claims && owner_rule_claims(claims, unit, key, savedata)) rules |= NK_MEMSTICK_RULE_CLAIMS;
@@ -3582,11 +3592,90 @@ static NkMemstickOwnershipResult owner_read_claims(const NkMemstickPaths *paths,
     return NK_MEMSTICK_OWNERSHIP_OK;
 }
 
+static void owner_brought_free(OwnerBrought *brought) {
+    if (!brought) return;
+    claims_list_free(brought->names, brought->count);
+    memset(brought, 0, sizeof(*brought));
+}
+
+static bool owner_brought_add(OwnerBrought *brought, const char *name) {
+    if (owner_has_name((const char *const *)brought->names, brought->count, name)) return true;
+    /* The first move's own bound on a plan's units bounds the receipts too. */
+    if (brought->count >= NK_MEMSTICK_LAYOUT_MAX_BYTES / 70u) return false;
+    char *copy = copy_text(name);
+    char **grown = copy ? realloc(brought->names, (brought->count + 1u) * sizeof(*grown)) : NULL;
+    if (!grown) {
+        free(copy);
+        return false;
+    }
+    grown[brought->count++] = copy;
+    brought->names = grown;
+    return true;
+}
+
+/* A completion receipt's file name: 64 lowercase hex digits and ".json". */
+static bool owner_receipt_name(const char *name) {
+    if (strlen(name) != 69u || strcmp(name + 64, ".json") != 0) return false;
+    for (size_t i = 0; i < 64u; ++i) {
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+/* Rule (a), Bring In's half: every completion receipt under .nakagawa-migration/bring-in for
+   one of the game's old folders whose unit went onto the active stick (destination STAGE; KEEP
+   went to Kept copies, and DEDUPLICATE found the same bytes already there). A journal folder that
+   is not a plain folder, or a receipt that cannot be read or names another folder, refuses the
+   reading: it could hide an owner. Other entries (intent.json, a scratch folder) are skipped. */
+static NkMemstickOwnershipResult owner_read_brought(const NkMemstickPaths *paths,
+                                                    const NkMemstickOwnerGame *game,
+                                                    OwnerBrought *out, char *err,
+                                                    size_t err_size) {
+    for (size_t s = 0; s < game->slot_count; ++s) {
+        const char *slot = game->slots[s];
+        char directory[NK_MAX_PATH];
+        if (!bring_directory(paths, slot, false, directory)) {
+            layout_error(err, err_size, "MIGRATION_PLAN_UNREADABLE: the Bring In journal of %s",
+                         slot);
+            return NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE;
+        }
+        if (nk_platform_path_missing(directory)) continue;
+        UnitEntries entries = {0};
+        NkMemstickOwnershipResult result = NK_MEMSTICK_OWNERSHIP_OK;
+        if (!unit_read_entries(directory, &entries)) result = NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE;
+        for (size_t i = 0; result == NK_MEMSTICK_OWNERSHIP_OK && i < entries.count; ++i) {
+            if (entries.items[i].is_dir || !owner_receipt_name(entries.items[i].name)) continue;
+            char path[NK_MAX_PATH], expected[NK_MAX_PATH];
+            NkMemstickPlanUnit receipt;
+            if (!layout_join(directory, entries.items[i].name, path) ||
+                bring_read_record(path, &receipt) != NK_MEMSTICK_COLLISION_COPIED ||
+                !ascii_equal_ignoring_case(receipt.slot, slot) ||
+                !bring_receipt_path(directory, &receipt, expected) || strcmp(expected, path) != 0) {
+                result = NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE;
+            } else if (receipt.decision == NK_MEMSTICK_PLAN_STAGE &&
+                       !owner_brought_add(out, receipt.name)) {
+                result = NK_MEMSTICK_OWNERSHIP_IO;
+            }
+        }
+        unit_free_entries(&entries);
+        if (result != NK_MEMSTICK_OWNERSHIP_OK) {
+            layout_error(err, err_size, "%s: the Bring In journal of %s",
+                         result == NK_MEMSTICK_OWNERSHIP_IO ? "SAVES_OWNERSHIP_IO"
+                                                            : "MIGRATION_PLAN_UNREADABLE",
+                         slot);
+            return result;
+        }
+    }
+    return NK_MEMSTICK_OWNERSHIP_OK;
+}
+
 static NkMemstickOwnershipResult owner_classify(const NkMemstickSavePlan *plan,
                                                 const NkMemstickOwnerGame *games,
                                                 size_t game_count, size_t game,
                                                 const NkMemstickClaims *claims,
-                                                const bool *present, const OwnerUnits *units,
+                                                const bool *present, const OwnerBrought *brought,
+                                                const OwnerUnits *units,
                                                 NkMemstickGameUnits *out) {
     OwnerUnits mine = {0}, unclaimed = {0};
     NkMemstickPlanUnit key;
@@ -3598,7 +3687,7 @@ static NkMemstickOwnershipResult owner_classify(const NkMemstickSavePlan *plan,
         bool others = false;
         for (size_t g = 0; g < game_count; ++g) {
             unsigned found = owner_rules(plan, &games[g], present[g] ? &claims[g] : NULL,
-                                         &unit, &key);
+                                         &brought[g], &unit, &key);
             if (g == game) rules = found;
             else if (found) others = true;
         }
@@ -3678,18 +3767,22 @@ NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
     }
     NkMemstickClaims *claims = calloc(game_count, sizeof(*claims));
     bool *present = calloc(game_count, sizeof(*present));
+    OwnerBrought *brought = calloc(game_count, sizeof(*brought));
     OwnerUnits units = {0};
-    NkMemstickOwnershipResult result = claims && present ? NK_MEMSTICK_OWNERSHIP_OK
-                                                         : NK_MEMSTICK_OWNERSHIP_IO;
+    NkMemstickOwnershipResult result = claims && present && brought ? NK_MEMSTICK_OWNERSHIP_OK
+                                                                    : NK_MEMSTICK_OWNERSHIP_IO;
     if (result == NK_MEMSTICK_OWNERSHIP_OK)
         result = owner_read_claims(&paths, games, game_count, claims, present, err, err_size);
+    for (size_t i = 0; result == NK_MEMSTICK_OWNERSHIP_OK && i < game_count; ++i)
+        result = owner_read_brought(&paths, &games[i], &brought[i], err, err_size);
     if (result == NK_MEMSTICK_OWNERSHIP_OK) {
         result = owner_walk(paths.stick, "", &units);
         if (result != NK_MEMSTICK_OWNERSHIP_OK)
             layout_error(err, err_size, "%s", nk_memstick_ownership_result_code(result));
     }
     if (result == NK_MEMSTICK_OWNERSHIP_OK) {
-        result = owner_classify(&plan, games, game_count, game, claims, present, &units, out);
+        result = owner_classify(&plan, games, game_count, game, claims, present, brought,
+                                &units, out);
         if (result != NK_MEMSTICK_OWNERSHIP_OK) {
             nk_memstick_game_units_free(out);
             layout_error(err, err_size, "%s", nk_memstick_ownership_result_code(result));
@@ -3698,8 +3791,10 @@ NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
     if (result == NK_MEMSTICK_OWNERSHIP_IO && err && err_size && !err[0])
         layout_error(err, err_size, "SAVES_OWNERSHIP_IO");
     for (size_t i = 0; claims && i < game_count; ++i) nk_memstick_claims_free(&claims[i]);
+    for (size_t i = 0; brought && i < game_count; ++i) owner_brought_free(&brought[i]);
     free(claims);
     free(present);
+    free(brought);
     free(units.items);
     nk_memstick_save_plan_free(&plan);
     return result;

@@ -6836,12 +6836,12 @@ static void test_saves_back_up_restore_and_add(void) {
     write_text_file(pick_file, "PSF added save");
     removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     write_text_file(pick_file, "added bytes");
-    assert(player_app_add_save(app, 0, pick, false, "20261104-100500", added, sizeof(added),
+    assert(player_app_add_save(app, 0, pick, false, false, "20261104-100500", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_EXISTS);
     assert(strcmp(added, "SVB01883DATA00") == 0);
     assert(saves_test_has_text(data_bin, "original bytes"));
     assert(player_app_list_save_backups(app, 0, list, 8, &total) == 2u);
-    assert(player_app_add_save(app, 0, pick, true, "20261104-100500", added, sizeof(added),
+    assert(player_app_add_save(app, 0, pick, true, false, "20261104-100500", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(saves_test_has_text(data_bin, "added bytes"));
     assert(player_app_list_save_backups(app, 0, list, 8, &total) == 3u);
@@ -6852,7 +6852,7 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(remove(pick_file) == 0);
     removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
     assert(remove(pick_file) == 0);
-    assert(player_app_add_save(app, 0, pick, true, "20261104-100600", added, sizeof(added),
+    assert(player_app_add_save(app, 0, pick, true, false, "20261104-100600", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "PARAM.SFO") != NULL);
     assert(saves_test_has_text(data_bin, "added bytes"));
@@ -7047,7 +7047,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(saves_test_has_text(data_bin, "changed bytes"));
     assert(saves_test_entries_named(f.saves_root, "SVR01883-backup-20261105-100300") == 0u);
     assert(saves_test_entries_named(f.saves_root, restore_prefix) == 0u);
-    assert(player_app_add_save(app, 0, pick, true, "20261105-100400", added, sizeof(added),
+    assert(player_app_add_save(app, 0, pick, true, false, "20261105-100400", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "could not be backed up first") != NULL);
     assert(saves_test_has_text(data_bin, "changed bytes"));
@@ -7087,7 +7087,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     /* Add-replace refused at the last rename (the before-add backup, the save there aside,
        the copy in): the save there goes back. */
     player_saves_test_fail_rename(3u);
-    assert(player_app_add_save(app, 0, pick, true, "20261105-100700", added, sizeof(added),
+    assert(player_app_add_save(app, 0, pick, true, false, "20261105-100700", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "Nothing was changed") != NULL);
     assert(saves_test_has_text(data_bin, "changed bytes"));
@@ -7130,7 +7130,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
        syncs: the before-add backup's, the new copy's, then SAVEDATA's after the swap). With
        that last sync failing, the new save is in place and the old copy is still there. */
     player_saves_test_fail_sync_dir(3u);
-    assert(player_app_add_save(app, 0, pick, true, "20261105-100970", added, sizeof(added),
+    assert(player_app_add_save(app, 0, pick, true, false, "20261105-100970", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "the copy it replaced was kept") != NULL);
     assert(saves_test_has_text(data_bin, "added bytes"));
@@ -7145,6 +7145,535 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     free(app);
     printf("PASS: saves: no backup on the disk holding every entry, no change; refused renames "
            "undone; a failed unpack changes nothing\n");
+}
+#endif /* NK_SAVES_TEST_SEAMS */
+
+/* ---- Saves on the shared Memory Stick (#2744) ---- */
+
+/* root, then `relative` ('/' between its parts) with the host's separators. */
+static void stick_test_path(char *out, size_t size, const char *root, const char *relative) {
+    int n = snprintf(out, size, "%s%c%s", root, nk_platform_path_separator(), relative);
+    assert(n > 0 && (size_t)n < size);
+    for (char *c = out + strlen(root); *c; ++c) {
+        if (*c == '/') *c = nk_platform_path_separator();
+    }
+}
+
+static void stick_test_file(const char *root, const char *relative, const char *text) {
+    char path[NK_MAX_PATH * 3];
+    char folder[NK_MAX_PATH * 3];
+    char *cut;
+    stick_test_path(path, sizeof(path), root, relative);
+    snprintf(folder, sizeof(folder), "%s", path);
+    cut = strrchr(folder, nk_platform_path_separator());
+    assert(cut != NULL);
+    *cut = '\0';
+    assert(nk_platform_mkdir_p(folder));
+    write_text_file(path, text);
+}
+
+static bool stick_test_has_text(const char *root, const char *relative, const char *text) {
+    char path[NK_MAX_PATH * 3];
+    stick_test_path(path, sizeof(path), root, relative);
+    return saves_test_has_text(path, text);
+}
+
+static bool stick_test_missing(const char *root, const char *relative) {
+    char path[NK_MAX_PATH * 3];
+    stick_test_path(path, sizeof(path), root, relative);
+    return nk_platform_path_missing(path);
+}
+
+/* How many of the archive's entries begin with `prefix`. */
+static size_t stick_test_zip_count(const char *zip_path, const char *prefix) {
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    size_t found = 0u;
+    assert(nk_zip_reader_open_file(&reader, zip_path, &err) == NK_ZIP_OK);
+    for (size_t i = 0; i < nk_zip_reader_count(reader); ++i) {
+        NkZipEntryInfo info;
+        assert(nk_zip_reader_entry(reader, i, &info));
+        if (strncmp(info.name, prefix, strlen(prefix)) == 0) ++found;
+    }
+    nk_zip_reader_close(reader);
+    return found;
+}
+
+/* Whether the archive's entry `name` holds exactly `text`. */
+static bool stick_test_zip_text(const char *zip_path, const char *name, const char *text) {
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    bool same = false;
+    assert(nk_zip_reader_open_file(&reader, zip_path, &err) == NK_ZIP_OK);
+    for (size_t i = 0; i < nk_zip_reader_count(reader); ++i) {
+        NkZipEntryInfo info;
+        char data[128];
+        assert(nk_zip_reader_entry(reader, i, &info));
+        if (strcmp(info.name, name) != 0) continue;
+        if (info.size == strlen(text) && info.size < sizeof(data) &&
+            nk_zip_reader_read(reader, i, data, sizeof(data), &err) == NK_ZIP_OK) {
+            same = memcmp(data, text, (size_t)info.size) == 0;
+        }
+    }
+    nk_zip_reader_close(reader);
+    return same;
+}
+
+/* Up to four names in a folder that hold `text`. */
+typedef struct {
+    const char *text;
+    char names[4][NK_MAX_PATH];
+    size_t found;
+} StickTestFind;
+
+static bool stick_test_find_named(const char *name, bool is_dir, void *ctx) {
+    StickTestFind *find = (StickTestFind *)ctx;
+    (void)is_dir;
+    if (strstr(name, find->text) == NULL) return true;
+    if (find->found < 4u) snprintf(find->names[find->found], sizeof(find->names[0]), "%s", name);
+    ++find->found;
+    return true;
+}
+
+typedef struct {
+    RemovalFixture f;
+    PlayerApp *app;
+    NkMemstickPaths paths;
+    char other_old[NK_MAX_PATH * 2];   /* <saves>/RMV01305, the second game's old folder */
+    char backups[NK_MAX_PATH];
+    char own[48];                      /* PSP/SAVEDATA/<disc>DATA00 */
+    char own_new[48];                  /* PSP/SAVEDATA/<disc>DATA01, made later */
+} StickFixture;
+
+/* A synthetic READY shared stick made by the first move from two library games' old folders:
+   the title's own save (rule a and its disc ID), the second game's own save, a save both had
+   with the same bytes (SHARED), and, written after the move, a save no game owns. */
+static void stick_fixture_make(StickFixture *s, const char *disc) {
+    char error[512];
+    char file[NK_MAX_PATH * 3];
+    NkMemstickSavePlan plan;
+    NkFileLock lock;
+    const NkMemstickPlanInput inputs[] = {{"RMV01305", "RMV01305"}, {disc, disc}};
+    memset(s, 0, sizeof(*s));
+    removal_fixture_make(&s->f, disc);
+    s->app = removal_test_app(&s->f, disc);
+    assert(nk_memstick_layout_paths(s->f.saves_root, &s->paths));
+    assert(nk_platform_path_missing(s->paths.record) && nk_platform_path_missing(s->paths.stick));
+    assert(player_app_save_backup_folder(&s->app->games[0], s->backups, sizeof(s->backups)));
+    snprintf(s->own, sizeof(s->own), "PSP/SAVEDATA/%sDATA00", disc);
+    snprintf(s->own_new, sizeof(s->own_new), "PSP/SAVEDATA/%sDATA01", disc);
+    removal_test_path(file, sizeof(file), s->f.saves, "SAVE.BIN", NULL, NULL);
+    assert(nk_remove_utf8(file) == 0);
+    removal_test_path(s->other_old, sizeof(s->other_old), s->f.saves_root, "RMV01305", NULL, NULL);
+    snprintf(file, sizeof(file), "%s/PARAM.SFO", s->own);
+    stick_test_file(s->f.saves, file, "PSF own save");
+    snprintf(file, sizeof(file), "%s/DATA.BIN", s->own);
+    stick_test_file(s->f.saves, file, "own old");
+    stick_test_file(s->f.saves, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared");
+    stick_test_file(s->other_old, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's");
+    stick_test_file(s->other_old, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared");
+    assert(nk_memstick_plan_legacy(s->f.saves_root, inputs, 2u, NULL, 0u, &plan));
+    assert(nk_platform_file_lock_acquire(&lock, s->paths.lock, 0u));
+    assert(nk_memstick_prepare_shared(s->f.saves_root, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+    stick_test_file(s->paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's");
+}
+
+/* Leaves the profile with no shared layout, as later cases expect. */
+static void stick_fixture_free(StickFixture *s) {
+    (void)nk_platform_remove_tree(s->paths.stick, NULL);
+    (void)nk_platform_remove_tree(s->paths.migration, NULL);
+    (void)nk_platform_remove_tree(s->paths.kept_copies, NULL);
+    (void)nk_platform_remove_tree(s->paths.claims, NULL);
+    (void)nk_platform_remove_tree(s->paths.staging, NULL);
+    (void)nk_platform_remove_tree(s->other_old, NULL);
+    (void)nk_platform_remove_tree(s->f.saves, NULL);
+    (void)nk_remove_utf8(s->paths.record);
+    (void)nk_remove_utf8(s->paths.lock);
+    assert(nk_platform_path_missing(s->paths.record) && nk_platform_path_missing(s->paths.stick) &&
+           nk_platform_path_missing(s->paths.lock) && nk_platform_path_missing(s->paths.migration) &&
+           nk_platform_path_missing(s->paths.kept_copies));
+    remove(s->app->library.library_path);
+    free(s->app);
+    s->app = NULL;
+}
+
+/* A backup of `count` units of the tree at `root`, named as the title's backup at `stamp`. */
+static void stick_test_backup(const StickFixture *s, const char *root, const char *const *units,
+                              size_t count, const char *stamp, char *out, size_t out_size) {
+    char name[96];
+    NkZipError err;
+    size_t entries = 0u;
+    uint64_t bytes = 0u;
+    snprintf(name, sizeof(name), "%s-saves-%s.zip", s->app->games[0].disc_id, stamp);
+    removal_test_path(out, out_size, s->backups, name, NULL, NULL);
+    assert(nk_platform_mkdir_p(s->backups));
+    assert(nk_zip_write_paths(root, units, count, out, 0x5B7Du, 0u, &entries, &bytes, &err) ==
+           NK_ZIP_OK);
+}
+
+/* #2744: on a READY shared stick each Saves action works on the title's units there. Back up
+   holds exactly its units, named as on the stick; Restore writes its own and unclaimed units,
+   puts the ones it replaces in Kept copies and names what it leaves (another game's, a shared
+   one); Add a save asks before a name that is not the game's and refuses another game's or a
+   shared save; Open save folder gives the stick's PSP/SAVEDATA, whose units the card lists;
+   Remove with saves deletes only its own units. A held stick lock refuses each write at once.
+
+   Failing before: every action worked on <saves>/<DISC_ID>, the old folder, so the backup held
+   the old folder and the stick was never read or written. */
+static void test_saves_on_a_ready_shared_stick(void) {
+    StickFixture s;
+    PlayerApp *app;
+    PlayerSaveBackup list[16];
+    PlayerSaveUnit units[8];
+    PlayerSaveUnitSummary summary;
+    NkFileLock lock;
+    size_t total = 0u;
+    char error[NK_MAX_PATH * 2 + 512];
+    char backup[NK_MAX_PATH];
+    char crafted[NK_MAX_PATH * 2];
+    char kept[NK_MAX_PATH];
+    char added[72];
+    char folder[NK_MAX_PATH * 2];
+    char shared_folder[NK_MAX_PATH * 2];
+    char source[NK_MAX_PATH * 2];
+    char pick_root[NK_MAX_PATH * 2];
+    char pick[NK_MAX_PATH * 3];
+    char relative[96];
+    const char *code = NULL;
+    stick_fixture_make(&s, "SVS02744");
+    app = s.app;
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_SHARED_STICK && code == NULL);
+
+    /* Open save folder: the stick's PSP/SAVEDATA; the card lists the title's units there. */
+    assert(player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
+                                            sizeof(error)));
+    assert(player_app_shared_save_folder(shared_folder, sizeof(shared_folder)));
+    assert(strcmp(folder, shared_folder) == 0 && nk_platform_dir_exists(folder));
+    stick_test_path(shared_folder, sizeof(shared_folder), s.paths.stick, "PSP/SAVEDATA");
+    assert(strcmp(folder, shared_folder) == 0);
+    assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 2u);
+    assert(summary.place == PLAYER_SAVES_SHARED_STICK && summary.unit_count == 2u &&
+           summary.shared_count == 1u && summary.unclaimed_count == 1u &&
+           summary.problem[0] == '\0' && summary.bytes > summary.own_bytes &&
+           summary.own_bytes > 0u);
+    for (size_t i = 0; i < 2u; ++i) {
+        bool shared = strcmp(units[i].path, "PSP/SAVEDATA/SHARED01") == 0;
+        assert(shared || strcmp(units[i].path, s.own) == 0);
+        assert(units[i].shared == shared && units[i].bytes > 0u);
+    }
+    assert(player_app_list_save_units(app, 1, units, 8u, &summary) == 2u &&
+           summary.unit_count == 2u && summary.shared_count == 1u);
+
+    /* A held stick lock refuses a write at once, by name, and changes nothing. */
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    assert(player_app_back_up_saves(app, 0, "20261129-095900", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "STICK_IN_USE") != NULL && backup[0] == '\0');
+    assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
+    removal_test_path(pick_root, sizeof(pick_root), native_test_get_root(), "pick2744", NULL,
+                      NULL);
+    snprintf(relative, sizeof(relative), "SAVEDATA/%sDATA00/PARAM.SFO", "SVS02744");
+    stick_test_file(pick_root, relative, "PSF added save");
+    snprintf(relative, sizeof(relative), "SAVEDATA/%sDATA00/DATA.BIN", "SVS02744");
+    stick_test_file(pick_root, relative, "added own");
+    stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/SVS02744DATA00");
+    assert(player_app_add_save(app, 0, pick, true, true, "20261129-095900", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "STICK_IN_USE") != NULL);
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, "STICK_IN_USE") != NULL && app->game_count == 2);
+    nk_platform_file_lock_release(&lock);
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    assert(stick_test_has_text(s.paths.stick, relative, "own old"));
+
+    /* Back up: a ZIP of the title's units only (its own and the shared one), named as on the
+       stick, under the same name and folder as before, read back whole. */
+    assert(player_app_back_up_saves(app, 0, "20261129-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(native_test_path_within(backup, s.backups));
+    assert(strstr(backup, "SVS02744-saves-20261129-100000.zip") != NULL);
+    /* PSP/, PSP/SAVEDATA/, the own save's folder, its PARAM.SFO and DATA.BIN, SHARED01/ and
+       its DATA.BIN: every name a path on the stick. */
+    assert(saves_test_zip_names_under(backup, s.paths.stick) == 7u);
+    assert(stick_test_zip_count(backup, "PSP/SAVEDATA/SHARED01/") == 2u);
+    assert(stick_test_zip_count(backup, "PSP/SAVEDATA/RMV01305DATA00") == 0u);
+    assert(stick_test_zip_count(backup, "PSP/SAVEDATA/STRAY00001") == 0u);
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    assert(stick_test_zip_text(backup, relative, "own old"));
+
+    /* Restore a backup that holds the title's own save, a new one of its own, the shared save,
+       the other game's save and the unclaimed one. */
+    removal_test_path(source, sizeof(source), native_test_get_root(), "stick2744src", NULL,
+                      NULL);
+    {
+        const char *const parts[] = {s.own, s.own_new, "PSP/SAVEDATA/SHARED01",
+                                     "PSP/SAVEDATA/RMV01305DATA00", "PSP/SAVEDATA/STRAY00001"};
+        static const char *const texts[] = {"restored own", "restored new", "restored shared",
+                                            "restored other", "restored stray"};
+        for (size_t i = 0; i < 5u; ++i) {
+            snprintf(relative, sizeof(relative), "%s/DATA.BIN", parts[i]);
+            stick_test_file(source, relative, texts[i]);
+        }
+        stick_test_backup(&s, source, parts, 5u, "20261129-100100", crafted, sizeof(crafted));
+    }
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    stick_test_file(s.paths.stick, relative, "changed own");
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    assert(player_app_restore_saves(app, 0, crafted, "20261129-100150", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "STICK_IN_USE") != NULL && kept[0] == '\0');
+    nk_platform_file_lock_release(&lock);
+    assert(stick_test_has_text(s.paths.stick, relative, "changed own"));
+    error[0] = '\0';
+    assert(player_app_restore_saves(app, 0, crafted, "20261129-100200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, relative, "restored own"));
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own_new);
+    assert(stick_test_has_text(s.paths.stick, relative, "restored new"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN",
+                               "restored stray"));
+    /* It names what it left, and returns Kept copies' folder for this restore. */
+    assert(strstr(error, "PSP/SAVEDATA/SHARED01") != NULL &&
+           strstr(error, "PSP/SAVEDATA/RMV01305DATA00") != NULL &&
+           strstr(error, "STRAY00001") == NULL);
+    assert(kept[0] != '\0' && strstr(kept, "SVS02744-restore-20261129-100200") != NULL);
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    assert(stick_test_has_text(kept, relative, "changed own"));
+    assert(stick_test_has_text(kept, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
+    assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 3u);
+    assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_RESTORE &&
+           strcmp(list[0].stamp, "20261129-100200") == 0);
+    assert(stick_test_zip_text(list[0].path, relative, "changed own"));
+    assert(saves_test_entries_named(s.f.saves_root, ".SVS02744-restore-") == 0u);
+
+    /* Add a save: a name that is not the game's asks first, then goes in. */
+    stick_test_file(pick_root, "SAVEDATA/FOREIGN001/PARAM.SFO", "PSF foreign save");
+    stick_test_file(pick_root, "SAVEDATA/FOREIGN001/DATA.BIN", "foreign");
+    stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/FOREIGN001");
+    assert(player_app_add_save(app, 0, pick, false, false, "20261129-100300", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_ASK_NAME);
+    assert(strcmp(added, "FOREIGN001") == 0);
+    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/FOREIGN001"));
+    assert(player_app_add_save(app, 0, pick, false, true, "20261129-100300", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/FOREIGN001/DATA.BIN", "foreign"));
+    /* Another game's save of that name, and a shared one, are refused by name. */
+    stick_test_file(pick_root, "SAVEDATA/RMV01305DATA00/PARAM.SFO", "PSF other save");
+    stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/RMV01305DATA00");
+    assert(player_app_add_save(app, 0, pick, true, true, "20261129-100310", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "RMV01305DATA00") != NULL && strstr(error, "another game's") != NULL);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_test_file(pick_root, "SAVEDATA/SHARED01/PARAM.SFO", "PSF shared save");
+    stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/SHARED01");
+    assert(player_app_add_save(app, 0, pick, true, true, "20261129-100320", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "SHARED01") != NULL && strstr(error, "shared with another game") != NULL);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    /* Its own save: asks to replace, backs up first, and the replaced one goes to Kept copies. */
+    stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/SVS02744DATA00");
+    assert(player_app_add_save(app, 0, pick, false, false, "20261129-100400", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_EXISTS);
+    assert(player_app_add_save(app, 0, pick, true, false, "20261129-100400", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_DONE);
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    assert(stick_test_has_text(s.paths.stick, relative, "added own"));
+    removal_test_path(folder, sizeof(folder), s.paths.kept_copies, "SVS02744-add-20261129-100400",
+                      NULL, NULL);
+    assert(stick_test_has_text(folder, relative, "restored own"));
+    assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 4u);
+    assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_ADD);
+    assert(saves_test_entries_named(s.f.saves_root, ".SVS02744DATA00-add-") == 0u);
+
+    /* Remove with saves: a backup of its units first, then only its own units go; the shared
+       one, the other game's and the unclaimed ones stay, and the result says how many. */
+    assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 3u &&
+           summary.unit_count == 3u && summary.shared_count == 1u &&
+           summary.unclaimed_count == 2u);
+    assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(app->game_count == 1);
+    assert(stick_test_missing(s.paths.stick, s.own) && stick_test_missing(s.paths.stick, s.own_new));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN",
+                               "restored stray"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/FOREIGN001/DATA.BIN", "foreign"));
+    assert(strstr(app->library_notice, "1 of this game's") != NULL &&
+           strstr(app->library_notice, "2 saves that belong to no game") != NULL);
+    /* The stick's before-remove backup holds the three units the title had there. */
+    {
+        StickTestFind find;
+        size_t holding = 0u;
+        memset(&find, 0, sizeof(find));
+        find.text = "-before-remove";
+        assert(nk_platform_list_dir(s.backups, stick_test_find_named, &find));
+        assert(find.found >= 1u && find.found <= 4u);
+        for (size_t i = 0; i < find.found; ++i) {
+            char path[NK_MAX_PATH * 2];
+            removal_test_path(path, sizeof(path), s.backups, find.names[i], NULL, NULL);
+            if (stick_test_zip_count(path, "PSP/SAVEDATA/SHARED01/") == 0u) continue;
+            ++holding;
+            assert(stick_test_zip_count(path, "PSP/SAVEDATA/SHARED01/") == 2u);
+            assert(stick_test_zip_count(path, s.own) == 3u && stick_test_zip_count(path, s.own_new) == 2u);
+            assert(stick_test_zip_count(path, "PSP/SAVEDATA/FOREIGN001") == 0u &&
+                   stick_test_zip_count(path, "PSP/SAVEDATA/STRAY00001") == 0u);
+        }
+        assert(holding == 1u);
+    }
+    (void)nk_platform_remove_tree(pick_root, NULL);
+    (void)nk_platform_remove_tree(source, NULL);
+    stick_fixture_free(&s);
+    printf("PASS: saves on a READY shared stick: back up, restore, add, open and remove work on "
+           "the title's units, and a held stick lock refuses each write\n");
+}
+
+/* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
+   old folder, and Restore, Add a save and Remove with saves refuse by name; a damaged record
+   refuses every action by its code. */
+static void test_saves_refuse_while_the_stick_is_moving(void) {
+    RemovalFixture f;
+    PlayerApp *app;
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    PlayerSaveUnitSummary summary;
+    char error[NK_MAX_PATH * 2 + 512];
+    char backup[NK_MAX_PATH];
+    char kept[NK_MAX_PATH];
+    char added[72];
+    char folder[NK_MAX_PATH * 2];
+    char pick[NK_MAX_PATH * 2];
+    char pick_file[NK_MAX_PATH * 3];
+    const char *code = NULL;
+    removal_fixture_make(&f, "SVM02744");
+    app = removal_test_app(&f, "SVM02744");
+    saves_test_make_save(f.saves, "moving bytes");
+    assert(nk_memstick_layout_paths(f.saves_root, &paths));
+    /* No record yet (ABSENT): the existing per-disc folder is the Saves page's, as before. */
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_OLD_FOLDER && code == NULL);
+    assert(player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
+                                            sizeof(error)));
+    assert(strcmp(folder, f.saves) == 0);
+    assert(player_app_list_save_units(app, 0, NULL, 0u, &summary) == 0u &&
+           summary.place == PLAYER_SAVES_OLD_FOLDER);
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_MOVING, "test"));
+    assert(nk_memstick_layout_write(f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_MOVING);
+    assert(player_app_list_save_units(app, 0, NULL, 0u, &summary) == 0u &&
+           summary.place == PLAYER_SAVES_MOVING);
+
+    assert(player_app_back_up_saves(app, 0, "20261129-120000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(saves_test_zip_names_under(backup, f.saves) == 6u);
+    assert(player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
+                                            sizeof(error)));
+    assert(strcmp(folder, f.saves) == 0);
+    assert(player_app_restore_saves(app, 0, backup, "20261129-120100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "SAVES_NOT_MOVED: the saves are being moved to the shared Memory Stick") !=
+           NULL);
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickm2744", "SAVEDATA",
+                      "SVM02744DATA09");
+    assert(nk_platform_mkdir_p(pick));
+    removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
+    write_text_file(pick_file, "PSF moving save");
+    assert(player_app_add_save(app, 0, pick, false, false, "20261129-120200", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "SAVES_NOT_MOVED") != NULL);
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, "SAVES_NOT_MOVED") != NULL && app->game_count == 2);
+    assert(nk_platform_dir_exists(f.saves));
+
+    /* A damaged record: every action refuses by its code. */
+    write_text_file(paths.record, "{\"schema_version\": 1");
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_REFUSED && code != NULL);
+    assert(player_app_back_up_saves(app, 0, "20261129-120300", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, code) != NULL);
+    assert(!player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
+                                             sizeof(error)));
+    assert(strstr(error, code) != NULL);
+
+    assert(nk_remove_utf8(paths.record) == 0);
+    assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.stick) &&
+           nk_platform_path_missing(paths.lock));
+    (void)nk_platform_remove_tree(f.saves, NULL);
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickm2744", NULL, NULL);
+    (void)nk_platform_remove_tree(pick, NULL);
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: saves while the stick is moving: back up and open use the old folder, the "
+           "rest refuse with SAVES_NOT_MOVED; a damaged record refuses by its code\n");
+}
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* #2744: a restore onto the shared stick whose rename fails part way. A refused rename of a
+   unit stops the restore with the units before it restored and that one as it was; with the
+   renames failing from the one that puts a unit in place on (a crash between the two renames
+   leaves the same), the unit it replaces is whole in Kept copies and in the BEFORE_RESTORE
+   backup, and Restore returns that Kept copies folder. */
+static void test_saves_ready_stick_restore_stops_part_way(void) {
+    StickFixture s;
+    PlayerSaveBackup list[16];
+    size_t total = 0u;
+    char error[NK_MAX_PATH * 2 + 512];
+    char crafted[NK_MAX_PATH * 2];
+    char kept[NK_MAX_PATH];
+    char source[NK_MAX_PATH * 2];
+    char own_data[96];
+    char new_data[96];
+    stick_fixture_make(&s, "SVR02744");
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    snprintf(new_data, sizeof(new_data), "%s/DATA.BIN", s.own_new);
+    removal_test_path(source, sizeof(source), native_test_get_root(), "stickr2744src", NULL,
+                      NULL);
+    stick_test_file(source, own_data, "restored own");
+    stick_test_file(source, new_data, "restored new");
+    {
+        const char *const parts[] = {s.own, s.own_new};
+        stick_test_backup(&s, source, parts, 2u, "20261129-110000", crafted, sizeof(crafted));
+    }
+    stick_test_file(s.paths.stick, own_data, "changed own");
+
+    /* Renames: 1 the BEFORE_RESTORE backup's name, 2 the own save to Kept copies, 3 its copy
+       into place, 4 the new save into place. The fourth fails: the restore stops after one. */
+    player_saves_test_fail_rename(4u);
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110100", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    assert(strstr(error, "1 of the backup's 2 saves were restored") != NULL);
+    assert(stick_test_has_text(s.paths.stick, own_data, "restored own"));
+    assert(stick_test_missing(s.paths.stick, s.own_new));
+    assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 0u);
+    assert(kept[0] != '\0' && stick_test_has_text(kept, own_data, "changed own"));
+
+    /* From the third rename on every one fails, so the own save cannot go back either. */
+    stick_test_file(s.paths.stick, own_data, "changed again");
+    player_saves_test_fail_renames_from(3u);
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110200", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    assert(strstr(error, "could not be moved back") != NULL);
+    assert(stick_test_missing(s.paths.stick, s.own));
+    assert(kept[0] != '\0' && strstr(kept, "SVR02744-restore-20261129-110200") != NULL);
+    assert(stick_test_has_text(kept, own_data, "changed again"));
+    assert(player_app_list_save_backups(s.app, 0, list, 16u, &total) >= 2u);
+    assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_RESTORE &&
+           strcmp(list[0].stamp, "20261129-110200") == 0);
+    assert(stick_test_zip_text(list[0].path, own_data, "changed again"));
+    assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 0u);
+    (void)nk_platform_remove_tree(source, NULL);
+    stick_fixture_free(&s);
+    printf("PASS: saves: a restore onto the shared stick that stops part way leaves each unit "
+           "whole on the stick, or in Kept copies and the newest backup\n");
 }
 #endif /* NK_SAVES_TEST_SEAMS */
 
@@ -16766,6 +17295,11 @@ int main(int argc, char **argv) {
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_change_nothing_without_a_whole_backup();
+#endif
+    test_saves_on_a_ready_shared_stick();
+    test_saves_refuse_while_the_stick_is_moving();
+#if defined(NK_SAVES_TEST_SEAMS)
+    test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_single_instance_per_data_folder();
     test_build_identity_matches_the_python_digest();

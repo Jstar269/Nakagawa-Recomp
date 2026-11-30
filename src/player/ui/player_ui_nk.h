@@ -1625,8 +1625,12 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_NONE = 0,
     PLAYER_UI_SAVES_ASK_RESTORE,    /* Restore the backup in row ask_row? */
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
-    PLAYER_UI_SAVES_ASK_BRING_IN    /* Bring in the older player's save? */
+    PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
+    PLAYER_UI_SAVES_ASK_OTHER_NAME  /* Add the save ask_name, whose name is not this game's? */
 } PlayerUiSavesAsk;
+
+/* On a READY shared stick the card lists the game's saves there, a few at a time. */
+#define PLAYER_UI_SAVES_UNIT_CAP 4u
 
 typedef struct {
     const char *title;
@@ -1645,6 +1649,12 @@ typedef struct {
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
+    const char *const *units;   /* on a READY shared stick, the game's saves there, one line
+                                   each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
+    size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t units_more;          /* the game's saves there not listed */
+    const char *units_note;     /* how many saves there belong to no game, or NULL */
+    const char *units_problem;  /* why the game's saves there could not be told, or NULL */
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;
     const char *blocked;        /* why the saves can't change now, or NULL */

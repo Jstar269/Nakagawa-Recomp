@@ -4680,6 +4680,26 @@ static void test_memstick_ownership(const char *base) {
            NK_MEMSTICK_OWNERSHIP_OK);
     nk_memstick_game_units_free(&units);
 
+    /* Rule a counts Bring In too: a save the older player wrote after the move, brought in
+       from Alpha's old folder, is Alpha's by its receipt, though its name is no game's. */
+    owner_fixture_file(saves, "ULUS90001/PSP/SAVEDATA/LATER001/DATA.BIN", "alpha's later save");
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_savedata_bring_in_offer(saves, "ULUS90001", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "LATER001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    assert(nk_memstick_savedata_bring_in(saves, "ULUS90001", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_OWN && unit->rules == NK_MEMSTICK_RULE_PLAN);
+    assert(!owner_fixture_find(units.unclaimed, units.unclaimed_count, "PSP/SAVEDATA/LATER001"));
+    nk_memstick_game_units_free(&units);
+    assert(nk_memstick_read_game_units(saves, games, 3u, 1u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(!owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001"));
+    nk_memstick_game_units_free(&units);
+
     /* A stick that is not READY, and input the reader refuses. */
     memstick_fixture_path(path, base, "memstick-ownership-none");
     assert(nk_platform_mkdir_p(path));

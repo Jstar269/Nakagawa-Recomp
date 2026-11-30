@@ -10689,7 +10689,45 @@ static void test_saves_dialog(void) {
     CHECK(strstr(dump, "A save named ULUS99999DATA00 is already here. Replace it?") != NULL &&
               strstr(dump, "\"REPLACE\"") != NULL,
           "a save of the same name asks before it is replaced");
+    /* #2744: on the shared Memory Stick a save whose name is not the game's asks first. */
+    saves.ask = PLAYER_UI_SAVES_ASK_OTHER_NAME;
+    saves.ask_name = "FOREIGN001";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "FOREIGN001 does not start with this game's ID") != NULL &&
+              strstr(dump, "\"ADD ANYWAY\"") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
+          "a save named for another game asks before it goes on the shared stick, and holds the card");
+    action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
+    CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Add anyway confirms");
+    action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &saves);
+    CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "the question's Cancel cancels");
     saves.ask = PLAYER_UI_SAVES_ASK_NONE;
+    {
+        static const char *const unit_lines[] = {
+            "PSP/SAVEDATA/ULUS99999DATA00 \xC2\xB7 2.0 KB",
+            "PSP/SAVEDATA/SHARED01 \xC2\xB7 1.0 KB \xC2\xB7 shared with another game"
+        };
+        saves.units = unit_lines;
+        saves.unit_count = 2u;
+        saves.units_more = 3u;
+        saves.units_note = "The shared Memory Stick also holds 2 saves that belong to no game in "
+                           "your library.";
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "PSP/SAVEDATA/ULUS99999DATA00") != NULL &&
+                  strstr(dump, "shared with another game") != NULL &&
+                  strstr(dump, "and 3 more") != NULL &&
+                  strstr(dump, "2 saves that belong to no game") != NULL,
+              "on the shared stick the card lists the game's saves and counts the unclaimed ones");
+        saves.units = NULL;
+        saves.unit_count = 0u;
+        saves.units_more = 0u;
+        saves.units_note = NULL;
+    }
     saves.blocked = "Stop the game first: it uses its save folder while it runs.";
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_saves(ui, &saves);

@@ -1062,18 +1062,19 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     }
 }
 
-static bool player_ui_save_folder_path(const GameRecord *game,
-                                      char *out, size_t out_size) {
-    /* The folder nk_launch.c gives the game as its Memory Stick (#1883). */
-    return player_app_save_folder(game, out, out_size) && nk_platform_mkdir_p(out);
-}
-
 static void player_ui_open_save_folder(PlayerApp *app, size_t title_index) {
     char path[NK_MAX_PATH];
-    if (app == NULL || title_index >= (size_t)app->game_count ||
-        !player_ui_save_folder_path(&app->games[title_index],
-                                    path, sizeof(path))) {
+    char reason[NK_MAX_PATH + 160];
+    /* The title's old Memory Stick folder (#1883), or on a READY shared stick its
+       PSP/SAVEDATA (#2744): player_app_open_save_folder_path. */
+    if (app == NULL || title_index >= (size_t)app->game_count) return;
+    if (!player_app_open_save_folder_path(app, (int)title_index, path, sizeof(path), reason,
+                                          sizeof(reason))) {
         fprintf(stderr, "[PLAYER] The save folder could not be opened.\n");
+        player_app_set_error(app, "FOLDER_OPEN_FAILED", NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE),
+                             reason[0] != '\0' ? reason : NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR),
+                             NK_UI_STR(ADAPTER_RECOVERY_BACK),
+                             app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
         return;
     }
     if (!player_host_open_folder(path)) {

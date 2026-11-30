@@ -92,9 +92,15 @@
  *
  * The ownership reader says which units of a READY stick belong to which library game, by the
  * approved rules (#2744) and no others: (a) the first move's plan copied the unit from the game's
- * old folder, (b) a PSP/SAVEDATA name begins with the game's disc ID, (c) a PSP/SAVEDATA name
- * begins with one of the game names in the game's claims record, or the unit holds a path that
- * record lists, (d) a homebrew game's seed record lists the PSP/GAME folder. */
+ * old folder, or a Bring In receipt of one of the game's old folders says Bring In put that
+ * PSP/SAVEDATA folder on the stick, (b) a PSP/SAVEDATA name begins with the game's disc ID,
+ * (c) a PSP/SAVEDATA name begins with one of the game names in the game's claims record, or the
+ * unit holds a path that record lists, (d) a homebrew game's seed record lists the PSP/GAME
+ * folder.
+ *
+ * The Saves page works on a READY stick through this reader (player_state.h): Back up and
+ * Restore take a game's own and shared units, Remove deletes only its own, and every write holds
+ * the stick lock. */
 
 #ifndef NK_MEMSTICK_LAYOUT_H
 #define NK_MEMSTICK_LAYOUT_H
