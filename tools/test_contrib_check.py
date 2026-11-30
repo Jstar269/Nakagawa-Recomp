@@ -1115,6 +1115,38 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         separated = {f"tools.{name}" for group in data.separate for name in group}
         self.assertEqual(set(alone[0].modules), separated & set(modules))
 
+    def test_a_split_module_weighs_the_sum_of_its_class_weights(self) -> None:
+        """#3374 review: ``test_production_smoke`` is listed under ``split`` and has only
+        ``MODULE.CLASS`` weights.  Failing before: the gate looked up a module-level weight, found
+        none and used the 0.5 s default, so the module's limit fell from 6 times its measured
+        seconds to the 1800 s floor, and the lane planner packed it as a 0.5 s module."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        self.assertIn("test_production_smoke", data.split)
+        measured = sum(seconds for unit, seconds in data.weights.items()
+                       if unit.startswith("test_production_smoke."))
+        self.assertGreater(6 * measured, contrib_check.UNIT_MIN_TIMEOUT)
+        module = "tools.test_production_smoke"
+        self.assertAlmostEqual(contrib_check._module_weight(module, data), measured, places=2)
+        parallel, alone = contrib_check.plan_unit_batches([module], data, 1)
+        self.assertEqual(alone, ())
+        self.assertGreaterEqual(parallel[0].limits[0], 6 * measured,
+                                f"local limit {parallel[0].limits[0]} s for {measured} measured s")
+        # Beside two unmeasured modules it is the heavy one and takes a lane of its own.
+        light = ["tools.test_unmeasured_a", "tools.test_unmeasured_b"]
+        parallel, _alone = contrib_check.plan_unit_batches([module, *light], data, 2)
+        self.assertIn((module,), [lane.modules for lane in parallel], parallel)
+
+    def test_every_split_module_has_class_weights(self) -> None:
+        """A split module has no module-level weight, so with no ``MODULE.CLASS`` weight either the
+        gate would give it the default seconds and the floor limit, whatever it costs (#3374)."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        for name in data.split:
+            with self.subTest(module=name):
+                self.assertNotIn(name, data.weights)
+                classes = [unit for unit in data.weights
+                           if unit != name and contrib_check.ci_test_shards.unit_module(unit) == name]
+                self.assertTrue(classes, f"{name} is listed under split but has no MODULE.CLASS weight")
+
 
 class TestStrictCompileIncludePath(unittest.TestCase):
     """A `tests/native` unit may include a `src/player` header by bare name.
