@@ -1432,6 +1432,74 @@ int main(int argc, char **argv) {
         )
         self.assertEqual((copied / f"{extents[1]}.prx").read_bytes(), prx)
 
+    def _archive_of_prx_headers(self, sectors: int, header_sectors: tuple[int, ...] | range) -> bytes:
+        """A disc file of ``sectors`` sectors where each of ``header_sectors`` starts a PRX.
+
+        Every header names the file's last 40 bytes, one string-table section, as its
+        section table, so each image runs from its sector to the end of the file."""
+        size = sectors * 2048
+        archive = bytearray(size)
+        archive[-40:] = struct.pack("<10I", 0, 3, 0, 0, 84, 4, 0, 0, 1, 0)
+        for sector in header_sectors:
+            start = sector * 2048
+            prx = bytearray(self._build_prx_without_module_info())
+            struct.pack_into("<I", prx, 0x20, size - start - 40)
+            struct.pack_into("<HH", prx, 0x2E, 40, 1)
+            archive[start:start + len(prx)] = prx
+        return bytes(archive)
+
+    def test_prx_headers_in_every_sector_of_a_disc_file_are_refused_by_name(self) -> None:
+        # Each header claims everything up to the end of the file, and every claimed image
+        # was read in full: about 256 MiB for this 1 MiB file, growing with the square of
+        # its size (#3420). The scan adds the claims up and refuses the file once they
+        # total more than twice its size, before it reads the next image.
+        archive = self._archive_of_prx_headers(512, range(1, 512))
+        iso_file = self.temp_dir / "embedded-every-sector.iso"
+        create_test_iso_with_module_tree(
+            iso_file, {"PSP_GAME/USRDIR/package.rdp": archive}, disc_id="TEST00086",
+        )
+        requested = 0
+        read_extent = nk_cli._read_iso_extent
+
+        def counted(stream, file_size: int, lba: int, size: int, offset: int, count: int) -> bytes:
+            nonlocal requested
+            requested += count
+            return read_extent(stream, file_size, lba, size, offset, count)
+
+        with patch.object(nk_cli, "_read_iso_extent", counted), \
+                self.assertRaises(nk_cli.PackageBuildError) as refused:
+            nk_cli._discover_iso_module_candidates(iso_file, "EBOOT.BIN")
+        self.assertLessEqual(requested, 8 * len(archive))
+        self.assertRegex(
+            str(refused.exception),
+            r"DISC_EMBEDDED_MODULE_OVERLAP: .*PSP_GAME/USRDIR/package\.rdp claim images "
+            r"that total more than 2 times its 1048576 bytes",
+        )
+
+    def test_prx_images_totalling_twice_their_disc_file_are_still_declared(self) -> None:
+        # The edge of that refusal. In a six-sector file, the images that start at sectors
+        # 1, 2 and 3 and run to its end total exactly twice its size: all three are
+        # declared. One more header, in the last sector, takes the total past it.
+        sizes = [(6 - sector) * 2048 for sector in (1, 2, 3)]
+        self.assertEqual(sum(sizes), 2 * 6 * 2048)
+        at_the_limit = self.temp_dir / "embedded-at-the-limit.iso"
+        create_test_iso_with_module_tree(
+            at_the_limit,
+            {"PSP_GAME/USRDIR/package.rdp": self._archive_of_prx_headers(6, (1, 2, 3))},
+            disc_id="TEST00087",
+        )
+        candidates = nk_cli._discover_iso_module_candidates(at_the_limit, "EBOOT.BIN")
+        self.assertEqual([(c["kind"], c["entry"].size) for c in candidates],
+                         [("plain-elf", size) for size in sizes])
+        past_the_limit = self.temp_dir / "embedded-past-the-limit.iso"
+        create_test_iso_with_module_tree(
+            past_the_limit,
+            {"PSP_GAME/USRDIR/package.rdp": self._archive_of_prx_headers(6, (1, 2, 3, 5))},
+            disc_id="TEST00088",
+        )
+        with self.assertRaisesRegex(nk_cli.PackageBuildError, "DISC_EMBEDDED_MODULE_OVERLAP"):
+            nk_cli._discover_iso_module_candidates(past_the_limit, "EBOOT.BIN")
+
     def test_code_overlay_is_found_by_its_magic_and_declared_runtime_placed(self) -> None:
         # A game's own code overlays (MWo3) are found by their magic whatever their file
         # name, staged as they are, and declared runtime-placed so the build translates
