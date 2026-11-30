@@ -159,7 +159,7 @@ class TestRouting(unittest.TestCase):
     def test_a_readme_or_docs_image_change_selects_the_readme_image_tests(self) -> None:
         """Failing-before (#3351): README.md and docs/images/ route as documentation only, so a
         remote image added to the README selected no module and contrib-check missed it."""
-        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card.png"):
+        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card-2.png"):
             with self.subTest(path=path):
                 self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
         # The match has edges: other READMEs, other docs and a sibling directory do not select it.
