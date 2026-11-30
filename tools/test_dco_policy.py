@@ -32,6 +32,14 @@ class TestDCOPolicy(unittest.TestCase):
             "the template needs a right-to-submit checkbox under GPL-3.0-or-later",
         )
 
+    def test_pr_template_keeps_the_disclosure_boxes(self):
+        content = (ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+        boxes = [line.lower() for line in content.splitlines() if line.startswith("- [ ] ")]
+        for terms in (("third-party", "source", "license"), ("ai assistance", "disclosed")):
+            with self.subTest(box=terms[0]):
+                self.assertTrue(any(all(term in box for term in terms) for box in boxes),
+                                f"the template needs a {terms[0]} disclosure checkbox")
+
     def test_pr_template_links_are_absolute(self):
         # A pull request body resolves relative links against the repository root URL, not the
         # template's folder, so "../docs/X.md" opens a 404 page; template links must be absolute.
@@ -83,18 +91,19 @@ class TestGovernanceSurfaces(unittest.TestCase):
         )
         self.assertNotRegex(
             policy_text,
-            r"(?im)^[ \t-]*agents?\s+(?:may|can)\s+(?:create|edit|publish|delete).*\b(?:tag|release)",
+            r"(?im)^[ \t-]*(?:an? |the )?agents?\s+(?:may|can|are allowed to)\b.*\b(?:tags?|releases?)\b",
         )
 
     def test_ai_and_dco_guidance_never_instruct_a_history_rewrite(self):
         # The policy forbids stacked pull requests and rebasing or force-pushing a
-        # pushed branch. The AI and DCO guidance must never offer either as a route.
-        ai = (ROOT / "docs" / "AI_USAGE.md").read_text(encoding="utf-8")
-        dco = (ROOT / "docs" / "DCO_POLICY.md").read_text(encoding="utf-8")
-        for rel, text in (("docs/AI_USAGE.md", ai), ("docs/DCO_POLICY.md", dco)):
+        # pushed branch. The contributor, AI and DCO guidance must never offer either as a
+        # route, in a command or in words ("rebase it onto origin/main").
+        rewrite = re.compile(r"(?i)--force-with-lease|\bgit rebase\b|\brebase\b[^.\n]{0,40}\bonto\b")
+        for rel in ("CONTRIBUTING.md", "docs/AI_USAGE.md", "docs/DCO_POLICY.md"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
             with self.subTest(document=rel):
-                self.assertNotRegex(text, r"--force-with-lease|git rebase\b")
-        self.assertNotIn("make the stack explicit", ai)
+                self.assertNotRegex(text, rewrite)
+                self.assertNotIn("make the stack explicit", text)
 
     def test_documented_gate_paths_exist(self):
         for rel in (

@@ -78,8 +78,9 @@ In scope:
 - path traversal or unsafe filesystem access in the VFS, extraction and staging tools, the native
   player;
 - host-side hardware-runner and oracle tooling (`tools/psp_oracle/`) that talks to a connected device;
-- the player's opt-in network clients (update check, RetroAchievements, cover art, ad hoc relay;
-  `docs/SETUP.md` "Network use");
+- every network connection the player can make, as `docs/SETUP.md` "Network use" lists them: the build-tool
+  download, the update check and update download, RetroAchievements, cover art, Online play (the ad hoc relay and
+  its server list) and the cheat database download;
 - publication and provenance controls that could let private inputs, paths, keys, or traces reach the
   public tree, an export, or a CI log; and
 - GitHub Actions workflows, dependencies, and release-packaging issues directly affecting this

@@ -26,8 +26,11 @@ licensing and provenance.
 - Preserve SPDX identifiers, attribution, notices, and exact upstream hashes. Record any new
   third-party source or material AI-assisted translation in the pull request.
 - Provenance notes an AI helped write are engineering evidence, not legal conclusions.
-- Releases, merges, vulnerability disclosure and security settings follow `AGENTS.md` sections 3
-  and 10.
+- Do not let an automated tool disclose a vulnerability (a security advisory, or its details in an
+  issue, pull request or commit) without the maintainer's explicit review and authorization.
+  Security advisories are the maintainer's; report a vulnerability privately as
+  [SECURITY.md](../SECURITY.md) says.
+- Releases, merges and security settings follow `AGENTS.md` sections 3 and 10.
 
 ## Evidence and completion claims
 
@@ -38,10 +41,7 @@ AI-generated summaries must describe what the exact diff and tests actually prov
   visual evidence and release readiness as separate claims. Public CI and private title routes are different
   evidence classes. A private title run proves only its route; a white-box fixture is not a production syscall
   proof; software/Vulkan agreement is not a PSP hardware oracle.
-- Missing private or oracle inputs are `NOT_RUN`, `BLOCKED` or `SKIP`, never silent passes. A source/configuration
-  mission runs title or hardware routes only when required.
-- A mutation is evidence only when it generates, compiles, executes, and fails for the intended semantic reason;
-  build-only or in-place tracked-file mutations are not kills.
+- Missing private or oracle inputs are `NOT_RUN`, `BLOCKED` or `SKIP`, never silent passes.
 - Distinguish registered production-NID/entry execution from helper-level, white-box, model, and
   source-shape tests. Do not promote a weaker test category into a public-behavior claim.
 - A test that manually seeds a postcondition does not prove the production operation created that

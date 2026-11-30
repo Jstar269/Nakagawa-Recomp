@@ -5,12 +5,13 @@ The policy for AI agents and human contributors in this repository. Scoped instr
 a rule here. There is no nested `AGENTS.md` ([how tools read it](docs/AI_USAGE.md#how-each-tool-reads-these-rules)).
 Personal instruction files and tool settings stay untracked. The maintainer keeps the rules for their own agents and
 workspace outside this repository; those rules only add to this file and never relax it. A section this file says to
-read before a kind of change is part of this policy. Its rules bind that change.
+read before a kind of change is part of this policy, and its rules bind that change. If such a section disagrees with
+this file, this file wins and the difference is a bug to fix.
 
 **Who is who.** The *maintainer* owns the repository and decides. A *contributor* is anyone else who sends a change. *A
 contributor's agent* is an AI agent working for one, and *the person* is that contributor. *The maintainer's agents*
-are the maintainer's own AI agents. The *integrator* lands pull requests: the maintainer, or one of the maintainer's
-agents in a landing the maintainer authorized.
+are the maintainer's own AI agents. The *integrator* lands pull requests for the maintainer: the maintainer, or one of
+the maintainer's agents in a landing the maintainer authorized.
 
 ## Where to start
 
@@ -48,11 +49,11 @@ cited section has the rest of the rule.
   assets, decrypted modules, saves, or C generated from a retail game (all of `build/`). The same holds for
   console-bound values, console-unique or user keys, tokens, passwords and other credentials, and game-byte Ghidra
   databases. Game titles and disc IDs are not game data.
-- **No private captures in public** (Section 5). Private traces, captures, frame, memory or audio dumps, private logs
-  and anything showing a user name or local path stay in a private workspace. There an authorized task's own agent may
-  collect and examine them. Never commit or publish them; sending them anywhere else, an AI service included, is
-  disclosure (Section 3).
-- Curated presentation media are the one exception to the two limits above (Section 5).
+- **No private captures in public** (Section 5). Never commit or publish private traces, captures, frame, memory or
+  audio dumps, private logs, or anything showing a user name or local path.
+- Everything the two limits above name stays in a private workspace, where an authorized task's own agent may collect
+  and examine it. Sending it anywhere else, an AI service included, is disclosure (Section 3). Curated presentation
+  media are the one exception (Section 5).
 - **No firmware** and no firmware decryption; decrypting the user's own game locally is allowed (Section 5).
 - **No hidden failures or deliberate crashes** (Section 6): no loop caps, sleeps, forced returns, fake success, latch
   hacks, arbitrary state writes, invented assets or VFS aliases that hide missing behavior. No host crash to signal a
@@ -84,15 +85,17 @@ cited section has the rest of the rule.
   suffix. Leave other people's unmerged work alone.
 - By default, stop and report after a bounded implementation, its tests, or its pull request.
 - Honor existing claims. Open `good first issue` tasks are reserved for contributors. A maintainer's agent takes an
-  unclaimed one only when the maintainer names that task, or its line of a tracker, in the current turn.
-- **Approval.** An approval covers only the actions the maintainer names in the current turn. A yes to a list counts
-  only for a list in the message being answered, and only for the actions it named. Generic requests to finish, ship,
-  publish, integrate or do everything approve nothing and expand no mission authority.
+  unclaimed one only when the maintainer names that specific task in the current turn. For a tracker with several
+  tasks, the maintainer names the individual line.
+- **Approval.** An approval covers an action only when the maintainer names it, or says yes to a list in the message
+  being answered that named it. It covers the actions the maintainer accepted and nothing else. Generic requests to
+  finish, ship, publish, integrate or do everything approve nothing and expand no mission authority.
 
 ## 3. Human-only hard stops
 
-A contributor's agent never does any of the following. The maintainer's agents do one only with an approval
-(Section 2) that names that exact action, even under an autonomous integration mission.
+A contributor's agent never does any of the following. The maintainer's agents do one only with the maintainer's
+explicit approval (Section 2) in the current turn, even under an autonomous integration mission. A yes to a list
+counts only when the list named the exact action.
 
 - provenance attestation or legal clearance on a maintainer's behalf;
 - inventing a contributor identity, `Signed-off-by:`, DCO attestation, or source lineage;
@@ -119,8 +122,8 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
   changes and nothing more. A refresh after merging `main` is its own commit.
 - Never hand-edit `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` or `assets/public_source_profile.json`.
   Preserve SPDX, copyright, upstream and third-party notices.
-- End agent commits with one `Assisted-by: <tool> (<model>)` line per tool, never `Co-Authored-By:`
-  ([form](docs/AI_USAGE.md#disclosing-ai-help-in-commits)).
+- Every AI-assisted commit, an agent's included, ends with one `Assisted-by: <tool> (<model>)` line per tool, never
+  `Co-Authored-By:` ([form](docs/AI_USAGE.md#disclosing-ai-help-in-commits)).
 - Write implementation from specifications, public references and project-owned measurements. Never copy or
   line-by-line translate upstream source, except a GPL-3.0-or-later compatible import. Before vendoring or adapting
   one, read [Importing compatible source](CONTRIBUTING.md#importing-compatible-source). Incompatible licences stay out.
@@ -183,19 +186,24 @@ a path, or changing a byte-identical import, read
   Source correctness, publication readiness, private title acceptance, physical PSP correctness, visual evidence and
   release readiness are separate claims. Missing private or oracle inputs are `NOT_RUN`, `BLOCKED` or `SKIP`, never
   silent passes.
+- A source/configuration mission runs title or hardware routes only when required.
+- A mutation is evidence only when it generates, compiles, executes, and fails for the intended semantic reason;
+  build-only or in-place tracked-file mutations are not kills.
 
 ## 7. Current execution contract
 
 Before changing the interpreter, dispatch, codegen, resume at a PC, the `src/rt/recomp.h` ABI, the LLE flags or HLE
-argument reads, read [Current execution contract](docs/ARCHITECTURE.md#current-execution-contract) and re-check live
-source. Among its rules:
+argument reads, or adding emulator-derived (second-tier) behavior, read
+[Current execution contract](docs/ARCHITECTURE.md#current-execution-contract) and re-check live source. Among its
+rules:
 
 - the interpreter floor is not broadened without a new contract and test;
 - live `$ra` is never a resume descriptor;
 - `--state-resume` and the LLE flags are opt-in, and default output stays byte-identical;
 - HLE code never reads past the public signature;
-- an emulator-derived second-tier cell never fills an unknown NID or unowned dispatch, never enables save-data or flash
-  writes whose behavior is unmeasured, and never supplies behavior with no public reference.
+- an emulator-derived second-tier cell is allowed only under its conditions there. It never fills an unknown NID or
+  unowned dispatch, never enables save-data or flash writes whose behavior is unmeasured, and never supplies behavior
+  with no public reference.
 
 ## 8. Workspace, branch, and worktree lifecycle
 
@@ -211,11 +219,12 @@ source. Among its rules:
 `docs/CI.md`, `docs/SETUP.md`, and the live workflow define hosted behavior. Local gates are not hosted-CI evidence.
 Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 
-- Before the push, run `contrib-check`, then the focused gate of each changed surface's row in
+- Run `contrib-check`, then the focused gate of each changed surface's row in
   [The full gates](CONTRIBUTING.md#the-full-gates) and the full gates that apply. On Linux, use `make CC=gcc` for
   `mingw32-make`.
-- A publication, provenance, workflow or configuration change always runs its row's gates. These local gates are the
-  first evidence for a Python, native or Windows change.
+- A publication or provenance change always runs its row's gates. A workflow or configuration change runs its row's
+  gates, the full applicable hosted matrix on its own head included.
+- The focused local gates are the first evidence for a Python, native or Windows change: run them before the push.
 - Before the first push, check [Findings to pre-empt](.github/REVIEW.md#findings-to-pre-empt).
 - A change that touches native code (what hosted CI routes to the native gates) is also built in a Linux shell such as
   WSL first, because hosted Linux builds it with and without SDL3. A change hosted CI does not route there needs no
@@ -224,8 +233,8 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 ## 10. PR and integration authorization
 
 - Fill in the whole [template](.github/PULL_REQUEST_TEMPLATE.md), with the exact commands run, their results and the
-  checks not run; "CI is green" is not a result. Meet the
-  [professional-finish checks](.github/REVIEW.md#professional-finish).
+  checks not run; "CI is green" is not a result. The submitter confirms in it the right to submit under
+  GPL-3.0-or-later. Meet the [professional-finish checks](.github/REVIEW.md#professional-finish).
 - A pull request that finishes its issue says `Closes #123` in its body. `Tracks #123` is only for an issue that stays
   open after it lands, such as an umbrella, because it never closes the issue
   ([why the body](CONTRIBUTING.md#after-your-pull-request-lands)).
@@ -238,16 +247,20 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 - An author merges `main` only for a real conflict in content that is not generated, or when the maintainer or the
   integrator asks.
 - GitHub's `BEHIND` state, a `CI_DEFINITION_BEHIND` verdict and a conflict confined to generated content are no reason
-  to merge `main` ([what is generated](docs/CI.md#merging-regenerated-files)).
+  to merge `main`. Generated content is the three provenance controls (Section 4) and what
+  `python tools/regen_all.py --list` names; the outputs it marks skipped stay the author's.
+- Before merging `main`, or resolving a conflict in generated content, read
+  [Merging regenerated files](docs/CI.md#merging-regenerated-files).
 - A merge of `main` preserves newer-main behavior, regenerates only the controls it requires, reruns the affected gates
   and freezes the exact head.
 - Every merge of `main` and every control refresh forces new hosted CI. Only a substantive correction needs a new
   review. A CI-change approval carries across a merge that leaves the CI-protected files unchanged; a merge that
   changes one withdraws it ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)).
-- **Integration** is the maintainer's: only the maintainer integrates and lands pull requests. The integrator may merge
-  `main` into a handed-off PR, resolve its generated-content conflicts and refresh its controls
-  ([how](docs/CI.md#merging-regenerated-files)). Only a head whose full required hosted CI is green lands; green quick
-  checks alone never do. A failure in the PR's own change goes back to its author.
+- **Integration** is the maintainer's: only the maintainer integrates and lands pull requests, directly or through the
+  integrator in a landing they authorized. The integrator may merge `main` into a handed-off PR, resolve its
+  generated-content conflicts and refresh its controls. Only a head whose full required hosted CI is green lands; green
+  quick checks alone never do. A failure in the PR's own change goes back to its author; the integrator does not fix
+  the author's code.
 - Only a landing the maintainer authorizes merges a PR, enables auto-merge or closes other PRs. Nobody bypasses required
   checks. Answer every review thread, an advisory bot's included.
 

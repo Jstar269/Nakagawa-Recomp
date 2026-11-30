@@ -288,8 +288,8 @@ could leave a verdict standing that a withdrawn approval should have changed.
 
 The workflow re-triggers on `CI` alone. A run started when `OSV-Scanner` or `Dependency Review` finished could only
 re-post `pending`, and it held the head's concurrency group. Its verdict job skips (no runner) when the triggering
-run is a cancelled first attempt, whose head no pull request still has. Both are fail-closed: a skipped run leaves
-the head at `pending`, never `success`. If the current head's CI is cancelled, a re-run (attempt 2 or later) is
+run is a cancelled first attempt, which is usually a head a newer push superseded. Both are fail-closed: a
+skipped run leaves the head at `pending`, never `success`. If the current head's CI is cancelled, a re-run (attempt 2 or later) is
 judged as usual; if `OSV-Scanner`, `Dependency Review` or the provenance attestation finishes after `CI`, dispatch
 the verdict (see "Re-running" under [Trusted CI verdict](#trusted-ci-verdict)).
 
@@ -1767,13 +1767,12 @@ have their own route below.
 
 ## Merging regenerated files
 
-[`AGENTS.md` section 10](../AGENTS.md#10-pr-and-integration-authorization) sends anyone about to merge `main` here,
-and these rules bind that merge. Generated content means the three provenance controls and what
-`python tools/regen_all.py --list` names; the outputs it marks skipped stay the author's. The integrator merges
-`main` into a handed-off pull request, resolves its generated-content conflicts and refreshes its controls to produce a
-head hosted CI can test. It lands only a head, a landing batch's or the pull request's own, whose full required hosted
-CI is green. GitHub runs no CI on a conflicting pull request, so until then the evidence is the author's local gates.
-The integrator does not fix the author's code.
+[`AGENTS.md` section 10](../AGENTS.md#10-pr-and-integration-authorization) sends anyone about to merge `main`, or to
+resolve a conflict in generated content, here; it holds the rules, and this section the mechanics. The integrator may
+merge `main` into a handed-off pull request, resolve its generated-content conflicts and refresh its controls to
+produce a head hosted CI can test. It lands only a head, a landing batch's or the pull request's own, whose full
+required hosted CI is green. GitHub runs no CI on a conflicting pull request, so until then the evidence is the
+author's local gates.
 
 The files that `python tools/regen_all.py --list` names (`docs/HLE_COVERAGE.md`, `src/rt/hle_evidence.h`,
 `src/rt/nid_names.h`, `docs/RECOMP_HELPER_INVENTORY.md`, the HLE baseline and the census block in
