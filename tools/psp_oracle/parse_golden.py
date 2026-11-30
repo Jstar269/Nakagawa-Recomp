@@ -3204,18 +3204,56 @@ def ge_aa_line_sample(family: GeAaLineFamily, rgba: tuple[int, int, int, int]) -
     return position
 
 
+def _gal_x_major(points: tuple[tuple[float, float], ...]) -> bool:
+    """Whether the geometry's first segment is x-major. A 45-degree segment is y-major: the
+    2026-11-30 PSP run read its texels one column across the line, not one row."""
+
+    (ax, ay), (bx, by) = points[0], points[1]
+    return abs(bx - ax) > abs(by - ay)
+
+
 def _gal_line_point(points: tuple[tuple[float, float], ...], x: int, y: int) -> tuple[float, float]:
     """The point of the geometry's first segment level with pixel (x, y)'s centre along its
     major axis (y-major when |dx| <= |dy|)."""
 
     (ax, ay), (bx, by) = points[0], points[1]
     px, py = x + 0.5, y + 0.5
-    if abs(bx - ax) > abs(by - ay):
+    if _gal_x_major(points):
         t = (px - ax) / (bx - ax)
     else:
         t = (py - ay) / (by - ay)
     t = min(max(t, 0.0), 1.0)
     return ax + t * (bx - ax), ay + t * (by - ay)
+
+
+def ge_aa_line_minor(geom: str, x: int, y: int) -> tuple[bool, float]:
+    """(x-major, d): d is the signed minor-axis distance in pixels from pixel (x, y)'s centre to
+    the geometry's first segment, negative when the centre lies above (x-major) or left of
+    (y-major) the line."""
+
+    points = dict(GE_AA_LINE_GEOMS)[geom]
+    lx, ly = _gal_line_point(points, x, y)
+    x_major = _gal_x_major(points)
+    return x_major, (y + 0.5 - ly) if x_major else (x + 0.5 - lx)
+
+
+def ge_aa_line_measured_point(geom: str, x: int, y: int) -> tuple[int, int]:
+    """The drawing-space point an antialiased line pixel (x, y) took its texel from on the
+    2026-11-30 PSP-3000 run (#3325): the pixel's integer coordinate, not its centre, moved one
+    pixel across the line on the minor axis, +1 when its centre lies above or left of the line
+    (d < 0) and -1 when below, right of or exactly on it. In texels the point is P * size / 512
+    on both axes, at the texture's own filter."""
+
+    x_major, d = ge_aa_line_minor(geom, x, y)
+    step = 1 if d < 0 else -1
+    return (x, y + step) if x_major else (x + step, y)
+
+
+def ge_aa_line_coverage_model(geom: str, x: int, y: int) -> float:
+    """The coverage alpha the 2026-11-30 PSP-3000 run measured for an antialiased line pixel
+    (#3325): 128 - 256 * |d|, to within 1 (the GE's own sub-pixel stepping is not modelled)."""
+
+    return 128.0 - 256.0 * abs(ge_aa_line_minor(geom, x, y)[1])
 
 
 def ge_aa_line_predictions(family: GeAaLineFamily, geom: str, x: int, y: int) -> dict[str, float]:
@@ -3224,7 +3262,9 @@ def ge_aa_line_predictions(family: GeAaLineFamily, geom: str, x: int, y: int) ->
     "uv": the interpolated vertex UV; "pixel": the pixel's centre in texels of the texture's own
     size; "pixel512": the pixel's centre over 512, times the texture size (PPSSPP's
     antialiased-line model, without its direction term); "screen512": as "pixel512" but from the
-    screen position (drawing position plus the transform-mode offset 1792), clamped."""
+    screen position (drawing position plus the transform-mode offset 1792), clamped.
+    "measured": ge_aa_line_measured_point, the rule the 2026-11-30 PSP run found for an
+    antialiased line (the other four are the pre-run candidates; the run fitted none of them)."""
 
     width, height, vbase = GE_AA_LINE_TEXTURES[family.tex]
     points = dict(GE_AA_LINE_GEOMS)[geom]
@@ -3239,6 +3279,7 @@ def ge_aa_line_predictions(family: GeAaLineFamily, geom: str, x: int, y: int) ->
         "pixel": own,
         "pixel512": own * size / 512.0,
         "screen512": min((own + offset) * size / 512.0, size - 0.5),
+        "measured": ge_aa_line_measured_point(geom, x, y)[1 if along_v else 0] * size / 512.0,
     }
 
 
@@ -3264,7 +3305,7 @@ def ge_aa_line_texels(report: SequenceReport, draw: str) -> GeAaLineTexelVerdict
     _name, family, geom = next(row for row in GE_AA_LINE_DRAWS if row[0] == draw)
     if family.tex not in ("u512", "v512", "u256") or family.blend != "off" or family.fb != "8888":
         raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw} is not a RAM-texture texel draw")
-    names = ("uv", "pixel", "pixel512", "screen512")
+    names = ("uv", "pixel", "pixel512", "screen512", "measured")
     fits = dict.fromkeys(names, 0)
     residuals: dict[str, list[float]] = {name: [] for name in names}
     drawn = undecoded = 0
@@ -3293,10 +3334,54 @@ def ge_aa_line_texels(report: SequenceReport, draw: str) -> GeAaLineTexelVerdict
                                 {k: tuple(v) for k, v in residuals.items()}, verdict)
 
 
+@dataclass(frozen=True)
+class GeAaLineCoverageFit:
+    """A coverage readout draw against ge_aa_line_coverage_model."""
+
+    draw: str
+    pixels: tuple[tuple[int, int, int, float], ...]   # (x, y, alpha read, model alpha)
+    worst: float                                      # the largest |alpha read - model alpha|
+    fits: bool                                        # every drawn pixel within 1 of the model
+
+
+def ge_aa_line_coverage_fit(report: SequenceReport, draw: str) -> GeAaLineCoverageFit:
+    """Check a coverage readout draw (ge_aa_line_coverage) against the measured coverage model."""
+
+    _name, _family, geom = next(row for row in GE_AA_LINE_DRAWS if row[0] == draw)
+    if geom == "strip":
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw}: the coverage model covers single segments")
+    pixels = tuple((x, y, a, ge_aa_line_coverage_model(geom, x, y))
+                   for x, y, a in ge_aa_line_coverage(report, draw))
+    worst = max((abs(a - m) for _x, _y, a, m in pixels), default=0.0)
+    return GeAaLineCoverageFit(draw, pixels, worst, bool(pixels) and worst <= 1.0)
+
+
+def ge_aa_line_display_problems(report: SequenceReport) -> tuple[str, ...]:
+    """Whether the run's records follow the probe's display rule (#3343): `display-check` PASS
+    only for a null scanout (sceDisplayGetFrameBuf result >= 0, null address) with the GE idle,
+    and every draw, window and `vram-restore` record SKIP when it or `edram` is SKIP."""
+
+    problems: list[str] = []
+    rc, address, _w, _f, _off, _span, flags, idle, _polls = _gal_values(report, "display-check", 9)
+    rc_signed = rc - (1 << 32) if rc & 0x80000000 else rc
+    refuse = not (rc_signed >= 0 and address == 0)
+    if (flags & 1) != refuse:
+        problems.append(f"display-check records refuse={flags & 1}, the rule gives {int(refuse)}")
+    expected = "SKIP" if refuse or not idle else "PASS"
+    status = report.results["display-check"].status
+    if status != expected:
+        problems.append(f"display-check is {status}, the rule gives {expected}")
+    if expected == "SKIP" or report.results["edram"].status == "SKIP":
+        problems += [f"{case} is not SKIP after a refused display or eDRAM check"
+                     for case, _count in GE_AA_LINE_ROWS[2:] if report.results[case].status != "SKIP"]
+    return tuple(problems)
+
+
 def ge_aa_line_self_texels(report: SequenceReport, draw: str) -> tuple[tuple[int, int, int, int], ...]:
     """(x, y, u, v) for every drawn pixel of a blend-off nearest "self" draw: the framebuffer
-    texel (u, v) its colour names in the 5551 pattern. A pixel whose colour is not a pattern
-    texel (bilinear mixing, or no texel) is reported as u = v = -1."""
+    texel (u, v) its colour names in the 5551 pattern. The decode is total: the pattern's 15
+    colour bits name every (u, v) of u 0..511, v 0..63 exactly once, so every colour names one
+    texel (a colour mixed by bilinear filtering names one too; the decoder is for nearest draws)."""
 
     family = next(f for name, f, _g in GE_AA_LINE_DRAWS if name == draw)
     if family.tex != "self" or family.blend != "off" or family.lin or not family.mark:
@@ -3306,9 +3391,7 @@ def ge_aa_line_self_texels(report: SequenceReport, draw: str) -> tuple[tuple[int
         if not pixel.drawn:
             continue
         r, g, b, _a = pixel.rgba
-        u, v = r | ((b & 15) << 5), g | (((b >> 4) & 1) << 5)
-        known = (ge_aa_line_pattern("5551", u, v) & 0x7FFF) == (pixel.raw & 0x7FFF)
-        out.append((pixel.x, pixel.y, u if known else -1, v if known else -1))
+        out.append((pixel.x, pixel.y, r | ((b & 15) << 5), g | (((b >> 4) & 1) << 5)))
     return tuple(out)
 
 

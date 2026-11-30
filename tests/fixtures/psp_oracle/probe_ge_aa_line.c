@@ -30,8 +30,9 @@
 // Under nearest filtering R names the texel's column (u512, u256) or row (v512). Under bilinear
 // filtering between texels i and i + 1, G and B are the weights of the texels with bit 1 and
 // bit 0 set: together they give i mod 4 and the fraction to 1/255, and R gives i to within one,
-// so the sample position along that axis is read to a fraction of a texel. The "self" texture is the 5551 framebuffer itself (VRAM 0x04110000,
-// buffer width 512, 512x512, clamp), as the game binds it.
+// so the sample position along that axis is read to a fraction of a texel. The "self" texture
+// is the 5551 framebuffer itself (VRAM 0x04110000, buffer width 512, 512x512, clamp), as the
+// game binds it.
 //
 // Vertex UVs never equal the pixel position: in texels u = x + 128.25 and v = V - y (V is
 // 64.25 for the 64-row textures and the framebuffer, 32.25 for u256), so an interpolated-UV
@@ -53,7 +54,9 @@
 // the fragment's alpha in every channel (the PSP's blend product floor((2v + 1)(2f + 1) / 1024)
 // with v = 255 is f for f 0..255, PSP-GE-RASTER-001).
 //
-// Records: `display-check` (9 words, as ge-depth-bounds') and `edram` (2 words); when either is
+// Records: `display-check` (9 words: the sceDisplayGetFrameBuf result, address, width and
+// format, the address's VRAM offset, the display's byte span, refuse | overlap << 1, whether the
+// GE idled, the idle polls) and `edram` (2 words); when either is
 // SKIP every later record is SKIP with the same word count. Then per draw (family, then
 // geometry, in table order) `<family>-<geom>-draw` (46 words: qid, the probe's own list's last
 // peek, the whole GE's sceGeDrawSync(1), elapsed us, how the wait ended, the sceGeBreak(1)
@@ -66,9 +69,15 @@
 //
 // Safety: the lists use no SIGNAL, JUMP, CALL or RET; every GE wait is bounded and decided by
 // the probe's own list (sceGeBreak(1) only after its deadline; after a reset that leaves the GE
-// busy every later draw is SKIP); each list is queued with a GE context. The probe first reads
-// the display buffer and skips everything if it overlaps the block 0x110000..0x13ffff or the GE
-// does not idle; it saves the block, writes only that block (the GE writes only the colour
+// busy every later draw is SKIP); each list is queued with a GE context. The XMB keeps live
+// data in the block 0x110000..0x13ffff (#3343: the 2026-11-30 launch in XMB context faulted the
+// XMB's graphics thread on a word of the fill pattern, and the console froze later), so saving
+// and restoring the block does not make an XMB launch safe. The probe therefore draws only when
+// sceDisplayGetFrameBuf reports no framebuffer (result >= 0 and a null address: standalone
+// PSPLink after a soft reset, this project's game context, as PSP-CPU-TIMING-001 recorded) and
+// the GE idles and the eDRAM is at 0x04000000; any scanout, an unreadable display, a busy GE or
+// another eDRAM address makes every later record SKIP. It saves the block, writes only that
+// block (the GE writes only the colour
 // rows 0..63; depth test and depth writes stay off), its own RAM and its host0 log, and
 // restores the block at the end. GE reads (textures) stay in the probe's RAM and, for the
 // 512x512 5551 "self" texture, in VRAM 0x110000..0x18ffff; every UV and pixel position the
@@ -725,11 +734,15 @@ static int hle_run(void)
     const uint32_t span = known ? (uint32_t)width * 272u * (format == 3 ? 4u : 2u) : 0u;
     const int in_vram = (address & 0x0f800000u) == 0x04000000u;
     const uint32_t offset = address & 0x001fffffu;
-    const int overlap = !known || (in_vram && offset < GAL_FB_OFFSET + GAL_BLOCK_BYTES &&
-                                   offset + span > GAL_FB_OFFSET);
+    /* Diagnostic only: whether a scanned-out display would overlap the block. */
+    const int overlap = known && in_vram && offset < GAL_FB_OFFSET + GAL_BLOCK_BYTES &&
+                        offset + span > GAL_FB_OFFSET;
+    /* #3343: draw only when no framebuffer is scanned out (result >= 0, null address); any
+       scanout (the XMB keeps live data in the block) or an unreadable display refuses. */
+    const int refuse = !(fb_rc >= 0 && top == NULL);
     int ge_idle = 0;
     uint32_t idle_polls = 0u;
-    for (unsigned i = 0; !overlap && i < GAL_WAIT_POLLS; i++) {
+    for (unsigned i = 0; !refuse && i < GAL_WAIT_POLLS; i++) {
         if (sceGeDrawSync(1) == PSP_GE_LIST_DONE) {
             ge_idle = 1;
             break;
@@ -738,14 +751,15 @@ static int hle_run(void)
         sceKernelDelayThread(GAL_WAIT_POLL_US);
     }
     const uint32_t check[9] = {(uint32_t)fb_rc, address, (uint32_t)width, (uint32_t)format,
-                               offset, span, (uint32_t)overlap, (uint32_t)ge_idle, idle_polls};
-    hle_record("display-check", overlap || !ge_idle ? "SKIP" : "PASS", address, check, 9);
+                               offset, span, (uint32_t)(refuse | (overlap << 1)), (uint32_t)ge_idle,
+                               idle_polls};
+    hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", address, check, 9);
     const uint32_t vram = (uint32_t)(uintptr_t)sceGeEdramGetAddr();
     const uint32_t edram[2] = {sceGeEdramGetSize(), vram};
     /* The block is addressed from 0x04000000: a different eDRAM address skips every draw. */
     const int vram_known = (vram & 0x3fffffffu) == 0x04000000u;
     hle_record("edram", vram_known ? "PASS" : "SKIP", edram[0], edram, 2);
-    if (overlap || !ge_idle || !vram_known) {
+    if (refuse || !ge_idle || !vram_known) {
         gal_skip_from(0u, 0u, address);
         memset(s_gal_out, 0, sizeof(s_gal_out));
         hle_record("vram-restore", "SKIP", address, s_gal_out, 2);

@@ -7,6 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 from datetime import datetime, timedelta
 import ast
+import functools
 import hashlib
 import io
 import json
@@ -15338,7 +15339,9 @@ class GeDepthBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
 
 class GeAaLineProbeTests(unittest.TestCase):
     """CASE=ge-aa-line (194, PSP-GE-AALINE-001) in probe_ge_aa_line.c: #3325's antialiased-line
-    cells. The source, its registration, the stream shape and the host decoders; no PSP run yet."""
+    cells. The source, its registration, the stream shape and the host decoders, including the
+    rules the 2026-11-30 PSP-3000 run (boot 244, XMB context, commit 90058a654) measured, checked
+    against the numbers posted on #3325. The manifest row does not cite that run yet (NOT_RUN)."""
 
     CASE = "ge-aa-line"
     TEST_ID = "PSP-GE-AALINE-001"
@@ -15497,6 +15500,7 @@ class GeAaLineProbeTests(unittest.TestCase):
         self.assertLess(run.index("gal_draw(f, &gal_geoms[k])"), run.index("s_gal_vram[i] = s_gal_save[i];"))
         self.assertIn("offset < GAL_FB_OFFSET + GAL_BLOCK_BYTES && offset + span > GAL_FB_OFFSET",
                       " ".join(run.split()))
+        self._assert_safety_edges(run, draw=self.bodies["gal_draw"], build=self.bodies["gal_build"])
         # A list or vertex buffer that would overflow is never queued.
         self.assertIn("if (s_gal_n >= GAL_LIST_WORDS) {\n        s_gal_overflow = 1;", self.bodies["gal_w"])
         self.assertIn("if (g->n > GAL_VTX_MAX) {\n        s_gal_overflow = 1;", self.bodies["gal_vertices"])
@@ -15576,9 +15580,9 @@ class GeAaLineProbeTests(unittest.TestCase):
     def test_texel_verdict_names_the_hypothesis_the_pixels_were_made_from(self) -> None:
         cases = (
             ("t-u512-n-sh", "uv", "uv"),
-            ("t-u512-n-sh", "pixel", "pixel+pixel512+screen512"),
+            ("t-u512-n-sh", "pixel", "pixel+pixel512+screen512+measured"),
             ("t-u256-n-sh", "pixel", "pixel"),
-            ("t-u256-n-sh", "pixel512", "pixel512+screen512"),
+            ("t-u256-n-sh", "pixel512", "pixel512+screen512+measured"),
             ("t-u512-l-rev", "uv", "uv"),
             ("t-u512-l-rev", "pixel", "pixel+pixel512+screen512"),
             ("t-v512-l-v", "uv", "uv"),
@@ -15640,6 +15644,160 @@ class GeAaLineProbeTests(unittest.TestCase):
         self.assertEqual(parse_golden.ge_aa_line_repeat_problems(
             parse_campaign_probe_output(_gal_stream(changed), self.CASE)), ("rep-g-sh differs from g-sh",))
 
+    def _assert_safety_edges(self, run: str, *, draw: str, build: str) -> None:
+        """The probe's skip, restore, wedge and flush edges, each as the one statement that holds it
+        (a mutation of any of them fails here)."""
+        flat = " ".join(run.split())
+        # #3343: draw only for a null scanout; any scanout or an unreadable display refuses.
+        self.assertIn("const int refuse = !(fb_rc >= 0 && top == NULL);", flat)
+        self.assertIn("for (unsigned i = 0; !refuse && i < GAL_WAIT_POLLS; i++) {", flat)
+        self.assertIn('hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", address, check, 9);', flat)
+        self.assertIn("(uint32_t)(refuse | (overlap << 1))", flat)
+        self.assertIn("const int vram_known = (vram & 0x3fffffffu) == 0x04000000u;", flat)
+        self.assertIn("if (refuse || !ge_idle || !vram_known) { gal_skip_from(0u, 0u, address);", flat)
+        self.assertIn('hle_record("vram-restore", "SKIP", address, s_gal_out, 2); return 1; }', flat)
+        self.assertIn("mismatches += s_gal_vram[i] != s_gal_save[i];", flat)
+        self.assertIn('hle_record("vram-restore", mismatches == 0u ? "PASS" : "FAIL", 0, restore, 2);', flat)
+        # A GE still busy after the reset stops every later draw, and the block is still restored.
+        self.assertIn("for (uint32_t i = 0; !wedged && i < GAL_FAMILY_COUNT; i++) {", flat)
+        self.assertIn("if (gal_draw(f, &gal_geoms[k])) {", flat)
+        self.assertIn("wedged = 1; gal_skip_from(i, k + 1u, GAL_SKIP_WEDGED); break; }", " ".join(_c_code(run).split()))
+        self.assertIn("wedged = draw_state != PSP_GE_LIST_DONE;", draw)
+        self.assertTrue(draw.rstrip().endswith("return wedged;\n}"))
+        self.assertLess(flat.index("gal_draw(f, &gal_geoms[k])"), flat.index('hle_step("vram-restore");'))
+        # Every textured list flushes the texture cache after the CPU's fill (the self texture is the
+        # framebuffer the CPU just wrote).
+        tex = build[build.index("if (f->tex != GAL_T_NONE) {"):build.index("gal_w(0x12, ")]
+        self.assertIn("gal_w(0xcb, 0);", tex)
+        self.assertLess(tex.index("gal_w(0xa0, "), tex.index("gal_w(0xcb, 0);"))
+
+    def test_display_rule_pins_a_null_scanout_and_refuses_any_other(self) -> None:
+        """#3343: the run's records follow the display rule: PASS only for result >= 0 with a null
+        address and the GE idle, and then nothing else is SKIP for the display; an XMB scanout, an
+        unreadable display or a busy GE makes every later record SKIP."""
+        problems = parse_golden.ge_aa_line_display_problems
+        stream = functools.partial(parse_campaign_probe_output, campaign_case=self.CASE)
+        # Game context: standalone PSPLink reports result 0 and no framebuffer.
+        self.assertEqual(problems(stream(_gal_stream(display=(0, 0, 0, 0, 1)))), ())
+        # The XMB's scanout at VRAM 0x04000000, or an unreadable display: refused, all SKIP.
+        for rc, address in ((0, 0x04000000), (0x80000107, 0), (0x80000107, 0x04000000)):
+            with self.subTest(rc=hex(rc), address=hex(address)):
+                refused = stream(_gal_stream(status="SKIP", display=(rc, address, 1, 0, 0)))
+                self.assertEqual(problems(refused), ())
+                drawn = problems(stream(_gal_stream(display=(rc, address, 1, 0, 1))))
+                self.assertIn("display-check is PASS, the rule gives SKIP", drawn)
+                self.assertIn("c-rd-h-draw is not SKIP after a refused display or eDRAM check", drawn)
+                self.assertIn("vram-restore is not SKIP after a refused display or eDRAM check", drawn)
+        # A record of the refuse flag that disagrees with its own result and address.
+        self.assertIn("display-check records refuse=1, the rule gives 0",
+                      problems(stream(_gal_stream(display=(0, 0, 1, 0, 1)))))
+        # A busy GE skips even a null scanout.
+        self.assertEqual(problems(stream(_gal_stream(status="SKIP", display=(0, 0, 0, 0, 0)))), ())
+
+    def test_published_tables_reproduce_the_posted_verdicts(self) -> None:
+        """The steep-line tables posted on #3325 (2026-11-30, boot 244): the measured hypothesis is
+        the only one every pixel fits, the coverage model fits every alpha, and a changed sign,
+        formula or tolerance does not."""
+        # (x, y, d, alpha read, nearest texel u read), the steep line, through mode.
+        steep = ((38, 6, +0.026, 122, 37), (38, 7, -0.291, 53, 39), (39, 8, +0.392, 28, 38),
+                 (39, 9, +0.074, 109, 38), (39, 10, -0.243, 65, 40), (40, 11, +0.440, 16, 39),
+                 (40, 12, +0.123, 97, 39), (40, 13, -0.195, 78, 41), (41, 14, +0.488, 4, 40),
+                 (41, 15, +0.171, 85, 40), (41, 16, -0.146, 90, 42), (41, 17, -0.463, 9, 42))
+        for x, y, d, _a, u in steep:
+            with self.subTest(pixel=(x, y)):
+                x_major, model_d = parse_golden.ge_aa_line_minor("st", x, y)
+                self.assertFalse(x_major)
+                self.assertAlmostEqual(model_d, d, delta=0.0006)
+                self.assertEqual(parse_golden.ge_aa_line_measured_point("st", x, y), (u, y))
+        stream = functools.partial(parse_campaign_probe_output, campaign_case=self.CASE)
+        coverage = {(x, y): 0xC3000000 | a * 0x010101 for x, y, _d, a, _u in steep}
+        fit = parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": coverage})), "c-rd-st")
+        self.assertTrue(fit.fits)
+        self.assertLessEqual(fit.worst, 1.0)
+        self.assertEqual(len(fit.pixels), 12)
+        inverted = {pixel: 0xC3000000 | (255 - (raw & 0xFF)) * 0x010101 for pixel, raw in coverage.items()}
+        self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": inverted})),
+                                                              "c-rd-st").fits)
+        off_by_two = {pixel: 0xC3000000 | ((raw & 0xFF) + 2) * 0x010101 for pixel, raw in coverage.items()}
+        self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": off_by_two})),
+                                                              "c-rd-st").fits)
+        # The horizontal line at y = 12.3125 read 80 at every pixel, the 45-degree line 128.
+        for draw, alpha in (("c-rd-h", 80), ("c-rd-d45", 128)):
+            with self.subTest(draw=draw):
+                window = {pixel: 0xC3000000 | alpha * 0x010101 for pixel in _gal_line_pixels(draw)}
+                self.assertTrue(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({draw: window})), draw).fits)
+        # Texels: the steep line in through and transform mode, nearest; one texel off from any
+        # pre-run candidate, so only the measured rule fits.
+        for draw in ("t-u512-n-st", "xt-u512-n-st"):
+            with self.subTest(draw=draw):
+                family = next(f for name, f, _g in parse_golden.GE_AA_LINE_DRAWS if name == draw)
+                window = {(x, y): _gal_sampled(family, u + 0.5) for x, y, _d, _a, u in steep}
+                result = parse_golden.ge_aa_line_texels(stream(_gal_stream({draw: window})), draw)
+                self.assertEqual((result.drawn, result.undecoded), (12, 0))
+                self.assertEqual(result.verdict, "measured")
+                self.assertEqual(result.fits["pixel"], 0)
+        # The 45-degree line read texel x - 1 at every pixel: y-major, one column across the line.
+        family = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-u512-n")
+        window = {(x, y): _gal_sampled(family, x - 1 + 0.5) for x, y in _gal_line_pixels("t-u512-n-d45")}
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({"t-u512-n-d45": window})), "t-u512-n-d45")
+        self.assertEqual(result.verdict, "measured")
+        # The horizontal line, bilinear, on the 64-row v texture: v = 1.375 = (12 - 1) * 64 / 512.
+        family = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-v512-l")
+        window = {pixel: _gal_sampled(family, 1.375) for pixel in _gal_line_pixels("t-v512-l-h")}
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({"t-v512-l-h": window})), "t-v512-l-h")
+        self.assertEqual(result.verdict, "measured")
+
+    def test_decoder_edges(self) -> None:
+        """Each decoder edge a wrong rule would cross: a partly fitting window, an unfit bilinear
+        pixel, an undrawn pixel that changed, a self texel past row 31 and a repeat that differs
+        only in the lower half of its window."""
+        stream = functools.partial(parse_campaign_probe_output, campaign_case=self.CASE)
+        # A verdict needs every pixel: half from the UVs and half from the pixel fits neither.
+        draw = "t-u512-n-sh"
+        _name, family, geom = next(row for row in parse_golden.GE_AA_LINE_DRAWS if row[0] == draw)
+        window = {}
+        for i, (x, y) in enumerate(_gal_line_pixels(draw)):
+            made_from = "uv" if i % 2 else "pixel"
+            window[(x, y)] = _gal_sampled(family, parse_golden.ge_aa_line_predictions(family, geom, x, y)[made_from])
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({draw: window})), draw)
+        self.assertEqual(result.verdict, "NONE")
+        self.assertTrue(0 < result.fits["uv"] < result.drawn)
+        # A bilinear pixel whose weight channels fit no texel pair is undecoded, not guessed.
+        bilinear = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-u512-l")
+        self.assertIsNone(parse_golden.ge_aa_line_sample(bilinear, (37, 128, 0, 0xC3)))
+        pixels = _gal_line_pixels("t-u512-l-h")
+        window = {pixel: _gal_sampled(bilinear, pixel[0]) for pixel in pixels}
+        window[pixels[0]] = 0xC3000000 | (128 << 8) | 37
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({"t-u512-l-h": window})), "t-u512-l-h")
+        self.assertEqual(result.undecoded, 1)
+        self.assertEqual(result.verdict, "measured")
+        # "Drawn" is the stencil marker, not a changed colour: a changed pixel without the marker is
+        # neither drawn nor read as coverage.
+        draw = "c-rd-sh"
+        line = _gal_line_pixels(draw)
+        window = {pixel: 0xC3000000 | 80 * 0x010101 for pixel in line}
+        window[(40, 4)] = 0x5A102030
+        report = stream(_gal_stream({draw: window}))
+        stray = next(p for p in parse_golden.ge_aa_line_pixels(report, draw) if (p.x, p.y) == (40, 4))
+        self.assertTrue(stray.changed)
+        self.assertIs(stray.drawn, False)
+        self.assertEqual(len(parse_golden.ge_aa_line_coverage(report, draw)), len(line))
+        # A self texel's v uses bit 5 of its colour (the b channel's bit 4).
+        draw = "s-off-n-h"
+        texel = parse_golden.ge_aa_line_pattern("5551", 300, 40) & 0x7FFF
+        report = stream(_gal_stream({draw: {(36, 12): texel}}))
+        self.assertEqual(parse_golden.ge_aa_line_self_texels(report, draw)[0], (36, 12, 300, 40))
+        # A repeat compared on the whole window: a difference in its last rows counts.
+        changed = {"rep-g-sh": {(40, 18): 0x1}}
+        self.assertEqual(parse_golden.ge_aa_line_repeat_problems(stream(_gal_stream(changed))),
+                         ("rep-g-sh differs from g-sh",))
+        # The texel decoder's blend-off premise: every registered RAM-texture family draws without
+        # blending, so a blended texel read never reaches it (its premise check is otherwise dead).
+        for family in parse_golden.GE_AA_LINE_FAMILIES:
+            if family.tex in ("u512", "v512", "u256"):
+                with self.subTest(family=family.name):
+                    self.assertEqual((family.blend, family.fb), ("off", "8888"))
+
 
 def _gal_line_pixels(draw: str) -> list[tuple[int, int]]:
     """One pixel per major-axis step of the draw's first segment (a stand-in raster for the
@@ -15679,8 +15837,11 @@ def _gal_sampled(family: parse_golden.GeAaLineFamily, s: float) -> int:
     return channels[0] | (channels[1] << 8) | (channels[2] << 16) | 0xC3000000
 
 
-def _gal_stream(windows: dict[str, dict[tuple[int, int], int]] | None = None, status: str = "PASS") -> str:
-    """A complete ge-aa-line stream: every window the CPU pattern, except the given pixels."""
+def _gal_stream(windows: dict[str, dict[tuple[int, int], int]] | None = None, status: str = "PASS",
+                display: tuple[int, int, int, int, int] = (0, 0, 0, 0, 1)) -> str:
+    """A complete ge-aa-line stream: every window the CPU pattern, except the given pixels.
+    `display` is the display-check's (result, address, refuse flags, unused, GE idle); its status
+    follows `status`."""
     spec, counts = CAMPAIGN_PROBE_CASES["ge-aa-line"]
     windows = windows or {}
     families = {draw: family for draw, family, _geom in parse_golden.GE_AA_LINE_DRAWS}
@@ -15696,6 +15857,9 @@ def _gal_stream(windows: dict[str, dict[tuple[int, int], int]] | None = None, st
             for i in range(counts[case]):
                 x, y = x0 + i % side, y0 + 2 * k + i // side
                 words[i] = windows.get(draw, {}).get((x, y), parse_golden.ge_aa_line_pattern(fb, x, y))
+        if case == "display-check":
+            rc, address, flags, _unused, idle = display
+            words = [rc, address, 512, 3, address & 0x1FFFFF, 0, flags, idle, 0]
         outs = " ".join(f"out{i}=0x{word:08x}" for i, word in enumerate(words))
         lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-GE-AALINE-001 case_id={case} "
                      f"status={status} result=0x00000000 {outs}\n")
