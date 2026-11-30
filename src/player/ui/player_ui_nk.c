@@ -3824,6 +3824,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         ? "" : player->status_text[index];
     /* The package card's text follows the package, not the primary action
        (#1297): a ready package stays ready while its game runs. */
+    out->saves_move_active = starting && app->launch_pending && app->stick_move_active;
+    out->saves_move_cancelling = out->saves_move_active && app->stick_move_cancel_requested;
+    out->saves_move_done = out->saves_move_active ? (unsigned long)app->stick_move_done : 0ul;
+    out->saves_move_total = out->saves_move_active ? (unsigned long)app->stick_move_total : 0ul;
     if (starting) {
         out->package_state = PLAYER_UI_PACKAGE_STARTING;
     } else if (running) {

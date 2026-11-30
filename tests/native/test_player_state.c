@@ -807,6 +807,7 @@ typedef struct {
     char ace[256];      /* SR_ACE */
     char logic_60[16];
     char acceptance_frames[16];
+    char claims[1024];  /* SR_SAVES_CLAIMS, "<unset>" when the launch named none (#2744) */
     bool marker_present;
     bool valid;
 } RepeatLaunchReport;
@@ -840,6 +841,8 @@ static RepeatLaunchReport read_repeat_launch_report(const char *path) {
             copy_report_value(report.ace, sizeof(report.ace), line + 4);
         } else if (strncmp(line, "LOGIC_60=", 9) == 0) {
             copy_report_value(report.logic_60, sizeof(report.logic_60), line + 9);
+        } else if (strncmp(line, "CLAIMS=", 7) == 0) {
+            copy_report_value(report.claims, sizeof(report.claims), line + 7);
         } else if (strncmp(line, "ACCEPTANCE_FRAMES=", 18) == 0) {
             copy_report_value(report.acceptance_frames, sizeof(report.acceptance_frames), line + 18);
         } else if (strcmp(line, "MARKER_PRESENT=1") == 0) {
@@ -2038,9 +2041,11 @@ static int repeat_launch_child_mode(void) {
         const char *ace = getenv("SR_ACE");
         const char *logic_60 = getenv("SR_EXPERIMENTAL_60HZ");
         const char *acceptance_frames = getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES");
-        ok = ok && fprintf(report, "\nACE=%s\nLOGIC_60=%s\nACCEPTANCE_FRAMES=%s\n",
+        const char *claims = getenv("SR_SAVES_CLAIMS");
+        ok = ok && fprintf(report, "\nACE=%s\nLOGIC_60=%s\nACCEPTANCE_FRAMES=%s\nCLAIMS=%s\n",
                            ace ? ace : "<unset>", logic_60 ? logic_60 : "<unset>",
-                           acceptance_frames ? acceptance_frames : "<unset>") >= 0;
+                           acceptance_frames ? acceptance_frames : "<unset>",
+                           claims && *claims ? claims : "<unset>") >= 0;
     }
     if (fclose(report) != 0) ok = 0;
     if (!ok) return 4;
@@ -2126,6 +2131,16 @@ static int repeat_launch_child_mode(void) {
         ok = fputs("run\n", save) >= 0;
         if (fclose(save) != 0) ok = 0;
         if (!ok) return 5;
+    }
+    /* A runtime that ends abnormally (#2744: the stick lock still goes back). */
+    const char *abort_run = getenv("NK_REPEAT_LAUNCH_ABORT");
+    if (abort_run && strcmp(abort_run, "1") == 0) {
+#if defined(_WIN32) || defined(_WIN64)
+        TerminateProcess(GetCurrentProcess(), 0xC0000005u);
+#else
+        (void)raise(SIGKILL);
+#endif
+        return 99;
     }
     const char *hold_open = getenv("NK_REPEAT_LAUNCH_HOLD_OPEN");
     if (hold_open && strcmp(hold_open, "1") == 0) {
@@ -17098,86 +17113,473 @@ static void test_achievement_badge_cache(void) {
            "files go PASS\n");
 }
 
-/* #2744, first half: the storage for one shared Memory Stick is in the tree, and no launch uses
-   it. A package launch with no SR_MEMSTICK still gets <saves>/<DISC_ID>, the folder the Saves
-   page works on (Back up, Restore, Add a save, Open folder, Remove), whatever the layout record
-   says, and preparing a launch makes none of the shared layout. This fails when the launch root
-   moves to the shared stick before the Saves page does. */
-static void assert_package_launch_root_is_the_saves_page_folder(const GameRecord *game,
-                                                                 const char *runtime_root) {
-    static const char *const cases[] = {"no layout record", "a MOVING record",
-                                        "a READY record and its stick"};
+/* ---- #2744 stage 3: the shared Memory Stick in a real package launch ----
+ *
+ * One isolated profile, a package of the catalog's synthetic title and this program as its
+ * runtime (repeat_launch_child_mode). The old per-game folders are made here; every step goes
+ * through nk_launch_start or player_app_launch_game, the production path. */
+
+static void memstick_stock_game(const char *root, NkGameEntry *game) {
     const char sep = nk_platform_path_separator();
-    char saves[NK_MAX_PATH], expected[NK_MAX_PATH + MAX_DISC_ID_LEN + 2];
-    NkMemstickPaths paths;
-    bool had_memstick_env;
-    char *old_memstick_env = capture_environment_value("SR_MEMSTICK", &had_memstick_env);
-    set_environment_value("SR_MEMSTICK", "");
-    assert(game && game->disc_id[0]);
+    NkTitleEntrySnapshot title = {0};
+    assert(nk_title_catalog_find_by_id("synthetic-allegrex-v1", &title));
+    memset(game, 0, sizeof(*game));
+    snprintf(game->disc_id, sizeof(game->disc_id), "%s", title.entry.primary_disc_id);
+    nk_title_catalog_snapshot_release(&title);
+    snprintf(game->title_name, sizeof(game->title_name), "Stock Stick Fixture");
+    snprintf(game->title_id, sizeof(game->title_id), "synthetic-allegrex-v1");
+    snprintf(game->selected_executable, sizeof(game->selected_executable), "EBOOT.BIN");
+    snprintf(game->iso_path, sizeof(game->iso_path), "%s%cgame.iso", root, sep);
+    game->status = NK_STATUS_IDENTIFIED;
+}
+
+/* A second player process on the same profile: its start is refused at once, by name. */
+static int memstick_stock_contender(const char *root) {
+    char saves[NK_MAX_PATH];
+    assert(nk_platform_resolve_path(NK_PATH_SAVES, saves, sizeof(saves)));
+    assert(native_test_path_within(saves, root));
+    NkGameEntry game;
+    memstick_stock_game(root, &game);
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+    NkLaunchSession session;
+    assert(nk_launch_prepare_session(&session, &game, root) == NK_OK);
+    time_t started = time(NULL);
+    NkResult result = nk_launch_start(&session);
+    if (result == NK_OK) nk_launch_stop(&session);
+    assert(result != NK_OK && strstr(session.last_error, "STICK_IN_USE: Stock Stick Fixture"));
+    assert(time(NULL) - started < 5);
+    assert(!session.shared_stick_lock.held);
+    return 0;
+}
+
+static void memstick_pause(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(25);
+#else
+    const struct timespec delay = { 0, 25000000L };
+    (void)nanosleep(&delay, NULL);
+#endif
+}
+
+static size_t s_stick_move_cancel_at;
+static size_t s_stick_move_calls;
+static size_t s_stick_move_first_done;
+static size_t s_stick_move_last_done;
+static size_t s_stick_move_last_total;
+
+/* The test seam for the start card's Cancel: false once `s_stick_move_cancel_at` groups are
+   done (0 never cancels). */
+static bool memstick_stock_move_step(void *context, size_t done, size_t total) {
+    (void)context;
+    if (s_stick_move_calls++ == 0u) s_stick_move_first_done = done;
+    s_stick_move_last_done = done;
+    s_stick_move_last_total = total;
+    return !(s_stick_move_cancel_at && done >= s_stick_move_cancel_at);
+}
+
+static void memstick_stock_steps(size_t cancel_at) {
+    s_stick_move_cancel_at = cancel_at;
+    s_stick_move_calls = s_stick_move_first_done = 0u;
+    s_stick_move_last_done = s_stick_move_last_total = 0u;
+}
+
+/* The old folders' files, which no step may change. */
+typedef struct {
+    char path[NK_MAX_PATH + 96];
+    char sha[65];
+} MemstickOldFile;
+
+static void memstick_old_file(MemstickOldFile *file, const char *folder, const char *relative,
+                              const char *text) {
+    const char sep = nk_platform_path_separator();
+    char parent[NK_MAX_PATH + 96];
+    snprintf(file->path, sizeof(file->path), "%s%c%s", folder, sep, relative);
+    for (char *at = file->path + strlen(folder) + 1u; *at; ++at) {
+        if (*at == '/') *at = sep;
+    }
+    snprintf(parent, sizeof(parent), "%s", file->path);
+    *strrchr(parent, sep) = '\0';
+    assert(nk_platform_mkdir_p(parent));
+    write_text_file(file->path, text);
+    fixture_sha_file(file->path, file->sha);
+}
+
+static void memstick_old_files_unchanged(const MemstickOldFile *files, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        char now[65];
+        fixture_sha_file(files[i].path, now);
+        assert(strcmp(now, files[i].sha) == 0);
+    }
+}
+
+static bool memstick_staged(const NkMemstickPaths *paths, const char *relative) {
+    char path[NK_MAX_PATH + 96];
+    const char sep = nk_platform_path_separator();
+    snprintf(path, sizeof(path), "%s%c%s", paths->staging, sep, relative);
+    for (char *at = path + strlen(paths->staging) + 1u; *at; ++at) {
+        if (*at == '/') *at = sep;
+    }
+    return !nk_platform_path_missing(path);
+}
+
+static void memstick_stock_prepare(NkLaunchSession *session, const NkGameEntry *game,
+                                   const char *root) {
+    NkResult prepared = nk_launch_prepare_session(session, game, root);
+    if (prepared != NK_OK) fprintf(stderr, "stock prepare: %s\n", session->last_error);
+    assert(prepared == NK_OK && session->package_launch);
+    snprintf(session->stick_written_by, sizeof(session->stick_written_by), "test-player");
+    session->stick_move_step = memstick_stock_move_step;
+}
+
+static void test_memstick_stock_entry(const char *self) {
+    native_test_create_root("memstick-stock-entry");
+    native_test_isolate_user_data_roots();
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    char report[NK_MAX_PATH], data[NK_MAX_PATH], saves[NK_MAX_PATH];
+    snprintf(report, sizeof(report), "%s%creport.txt", root, sep);
+    snprintf(data, sizeof(data), "%s%ctests%cfixtures%cprofile_zero", root, sep, sep, sep);
+    assert(nk_platform_mkdir_p(data));
+    NkGameEntry game;
+    memstick_stock_game(root, &game);
+    write_iso_with_fixture_eboot(game.iso_path, NULL, 0u, 0u);
+    char media[256];
+    snprintf(media, sizeof(media), "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    write_runtime_package_fixture_with_source_media(
+        root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, media);
+
     assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
-    assert(native_test_path_within(saves, native_test_get_root()));
+    assert(native_test_path_within(saves, root));
+    NkMemstickPaths paths;
     assert(nk_memstick_layout_paths(saves, &paths));
-    snprintf(expected, sizeof(expected), "%s%c%s", saves, sep, game->disc_id);
-    assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.stick));
 
-    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        if (i != 0u) {
-            NkMemstickLayout layout;
-            assert(nk_memstick_layout_init(&layout, i == 1u ? NK_MEMSTICK_STATE_MOVING
-                                                            : NK_MEMSTICK_STATE_READY, "test"));
-            assert(nk_memstick_layout_write(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
-            nk_memstick_layout_free(&layout);
-            if (i == 2u) assert(nk_platform_mkdir_p(paths.stick));
-        }
-        NkLaunchSession session;
-        NkResult prepared = nk_launch_prepare_session(&session, game, runtime_root);
-        if (prepared != NK_OK) {
-            fprintf(stderr, "default launch root, %s: prepare failed: %s\n", cases[i],
-                    session.last_error);
-        }
-        assert(prepared == NK_OK && session.package_launch);
+    /* The old folders: this game's own, with three saves, and a retired game's loose file.
+       Four groups: LOOSE.BIN, then the three saves. */
+    char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32], left[NK_MAX_PATH + 32];
+    char other[NK_MAX_PATH + 32];
+    snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
+    snprintf(retired, sizeof(retired), "%s%cTEST01234", saves, sep);
+    snprintf(left, sizeof(left), "%s%cTEST09999", saves, sep);
+    snprintf(other, sizeof(other), "%s%cTEST05555", saves, sep);
+    char save1[64], save2[64], save3[64];
+    snprintf(save1, sizeof(save1), "PSP/SAVEDATA/%sSAVE01/DATA.BIN", game.disc_id);
+    snprintf(save2, sizeof(save2), "PSP/SAVEDATA/%sSAVE02/DATA.BIN", game.disc_id);
+    snprintf(save3, sizeof(save3), "PSP/SAVEDATA/%sSAVE03/DATA.BIN", game.disc_id);
+    MemstickOldFile old[4];
+    memstick_old_file(&old[0], own, save1, "first save");
+    memstick_old_file(&old[1], own, save2, "second save");
+    memstick_old_file(&old[2], own, save3, "third save");
+    memstick_old_file(&old[3], retired, "LOOSE.BIN", "retired game's loose save");
+    /* A plain file where an old folder would be: the move cannot read it as one. */
+    write_text_file(left, "not a folder");
 
-        /* The Saves page's folder is <saves>/<DISC_ID>, and the launch root is that folder. */
-        char folder[NK_MAX_PATH], folder_real[NK_MAX_PATH], launch_real[NK_MAX_PATH];
-        assert(player_app_save_folder(game, folder, sizeof(folder)));
-        assert(strcmp(folder, expected) == 0);
-        /* Preparing the launch made its root; a folder that does not exist is compared as named. */
-        if (!nk_platform_real_path(folder, folder_real, sizeof(folder_real))) {
-            snprintf(folder_real, sizeof(folder_real), "%s", folder);
-        }
-        if (!nk_platform_real_path(session.memstick_root, launch_real, sizeof(launch_real))) {
-            snprintf(launch_real, sizeof(launch_real), "%s", session.memstick_root);
-        }
-        if (strcmp(launch_real, folder_real) != 0) {
-            fprintf(stderr, "default launch root, %s: the launch uses %s, the Saves page %s\n",
-                    cases[i], launch_real, folder_real);
-        }
-        assert(strcmp(launch_real, folder_real) == 0);
-        nk_launch_stop(&session);
+    native_test_set_env("SR_MEMSTICK", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", report);
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+    native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
 
-        /* Preparing a launch makes nothing of the shared layout. */
-        if (i == 0u) {
-            assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.stick));
-        }
-        assert(nk_platform_path_missing(paths.staging) &&
-               nk_platform_path_missing(paths.migration) &&
-               nk_platform_path_missing(paths.kept_copies) &&
-               nk_platform_path_missing(paths.lock) && nk_platform_path_missing(paths.claims));
+    /* The switch: a package launch with no SR_MEMSTICK uses <saves>/Memory Stick, and
+       preparing it makes nothing. */
+    NkLaunchSession first, second;
+    memstick_stock_prepare(&first, &game, root);
+    assert(strcmp(first.memstick_root, paths.stick) == 0 &&
+           strcmp(first.shared_stick_saves, paths.saves) == 0);
+    assert(nk_platform_path_missing(paths.stick) && nk_platform_path_missing(paths.record) &&
+           nk_platform_path_missing(paths.lock));
+
+    /* A newer layout record is refused by name before anything is made. */
+    write_text_file(paths.record, "{\"schema_version\":2}\n");
+    assert(nk_launch_start(&first) != NK_OK && strstr(first.last_error, "SAVES_LAYOUT_NEWER"));
+    assert(run_log_contains(paths.record, "\"schema_version\":2"));
+    assert(nk_platform_path_missing(paths.lock) && nk_platform_path_missing(report));
+    assert(nk_remove_utf8(paths.record) == 0);
+
+    /* "Start without these saves", through the player: the card names the folder that cannot
+       be read and offers to start without it. No path reaches the card. */
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_runtime_root(app, root);
+    snprintf(app->player_version, sizeof(app->player_version), "test-player");
+    assert(!player_app_launch_game(app, 0));
+    assert(strcmp(app->last_error.error_code, "SAVES_NOT_MOVED") == 0);
+    assert(strcmp(app->last_error.leave_out_saves, "TEST09999") == 0);
+    assert(strstr(app->last_error.message, "TEST09999") && !strstr(app->last_error.message, saves));
+    assert(app->last_error.retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES);
+    assert(strcmp(player_error_retry_label(&app->last_error),
+                  NK_UI_STR(ERROR_SAVES_START_WITHOUT)) == 0);
+    assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.migration));
+    assert(!app->launch_session.shared_stick_lock.held);
+
+    /* The user chooses it while another folder stops reading: the chosen one is recorded and
+       not asked again, the new one is named alone. */
+    write_text_file(other, "also not a folder");
+    assert(player_app_retry_from_error(app));
+    assert(app->request_launch && strcmp(app->launch_leave_out_saves, "TEST09999") == 0);
+    app->request_launch = false;
+    assert(!player_app_launch_game(app, 0));
+    assert(strcmp(app->last_error.error_code, "SAVES_NOT_MOVED") == 0);
+    assert(strcmp(app->last_error.leave_out_saves, "TEST05555") == 0);
+    assert(!app->launch_leave_out_saves[0]);
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, "TEST09999");
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING && !strcmp(layout.written_by, "test-player"));
+    assert(source && source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+    nk_memstick_layout_free(&layout);
+    assert(run_log_contains(left, "not a folder"));
+
+    /* Changed, the left-out folder is asked about again, with the other one. */
+    write_text_file(left, "not a folder, and changed");
+    assert(!player_app_launch_game(app, 0));
+    assert(strcmp(app->last_error.leave_out_saves, "TEST05555\nTEST09999") == 0);
+    assert(nk_remove_utf8(other) == 0);
+
+    /* Cancel mid-copy, on the start card's seam: after the first group. The old folders are
+       byte-identical, the layout stays MOVING, and only whole groups are on the staged stick
+       and counted as done. */
+    memstick_stock_prepare(&first, &game, root);
+    snprintf(first.stick_leave_out, sizeof(first.stick_leave_out), "TEST09999");
+    memstick_stock_steps(1u);
+    assert(nk_launch_start(&first) != NK_OK);
+    assert(strcmp(first.last_error, "SAVES_MOVE_CANCELLED") == 0);
+    assert(!first.is_running && !first.shared_stick_lock.held && nk_platform_path_missing(report));
+    assert(s_stick_move_first_done == 0u && s_stick_move_last_done == 1u &&
+           s_stick_move_last_total == 4u);
+    size_t done = 0u, total = 0u;
+    assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+           NK_MEMSTICK_COLLISION_COPIED && done == 1u && total == 4u);
+    assert(memstick_staged(&paths, "LOOSE.BIN"));
+    char staged1[96], staged2[96], staged3[96];
+    snprintf(staged1, sizeof(staged1), "PSP/SAVEDATA/%sSAVE01", game.disc_id);
+    snprintf(staged2, sizeof(staged2), "PSP/SAVEDATA/%sSAVE02", game.disc_id);
+    snprintf(staged3, sizeof(staged3), "PSP/SAVEDATA/%sSAVE03", game.disc_id);
+    assert(!memstick_staged(&paths, staged1) && !memstick_staged(&paths, staged2) &&
+           !memstick_staged(&paths, staged3));
+    assert(nk_platform_path_missing(paths.stick));
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING);
+    nk_memstick_layout_free(&layout);
+    memstick_old_files_unchanged(old, 4u);
+
+    /* A crash between a group's copy and its progress commit: the copy is there and the log
+       still says one group. */
+    {
+        char progress_file[NK_MAX_PATH + 64];
+        snprintf(progress_file, sizeof(progress_file), "%s%cpsp-savedata%cprogress.json",
+                 paths.migration, sep, sep);
+        char *before = read_text_file(progress_file);
+        assert(before);
+        NkFileLock lock;
+        assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+        bool complete = true;
+        assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+               NK_MEMSTICK_COLLISION_COPIED && !complete);
+        write_text_file(progress_file, before);
+        nk_platform_file_lock_release(&lock);
+        free(before);
+        assert(memstick_staged(&paths, staged1));
+        assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+               NK_MEMSTICK_COLLISION_COPIED && done == 1u && total == 4u);
     }
 
-    /* Leave the profile as it was found: later cases start with no layout record. */
-    assert(nk_remove_utf8(paths.record) == 0);
-    assert(nk_platform_remove_empty_dir(paths.stick));
-    assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.record_temp) &&
-           nk_platform_path_missing(paths.stick));
-    restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
-    free(old_memstick_env);
-    printf("[PLAYER_STATE_TEST] a package launch's default root is the Saves page's "
-           "<saves>/<DISC_ID>, with no layout record, MOVING and READY PASS\n");
+    /* The next start resumes from the log, verifies the unfinished group, finishes, promotes the
+       stick and starts the game on it with the game's claims record named. */
+    memstick_stock_prepare(&first, &game, root);
+    memstick_stock_steps(0u);
+    NkResult started = nk_launch_start(&first);
+    if (started != NK_OK) fprintf(stderr, "stock start refused: %s\n", first.last_error);
+    assert(started == NK_OK && first.shared_stick_lock.held);
+    assert(s_stick_move_first_done == 1u && s_stick_move_last_total == 4u);
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_READY);
+    source = nk_memstick_layout_find_source(&layout, "TEST09999");
+    assert(source && source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+    nk_memstick_layout_free(&layout);
+    {
+        char moved[NK_MAX_PATH + 256];
+        snprintf(moved, sizeof(moved), "%s%c%s%cDATA.BIN", paths.stick, sep, staged3, sep);
+        for (char *at = moved + strlen(paths.stick) + 1u; *at; ++at) {
+            if (*at == '/') *at = sep;
+        }
+        assert(run_log_contains(moved, "third save"));
+        snprintf(moved, sizeof(moved), "%s%cLOOSE.BIN", paths.stick, sep);
+        assert(run_log_contains(moved, "retired game's loose save"));
+    }
+    memstick_old_files_unchanged(old, 4u);
+    assert(run_log_contains(left, "not a folder, and changed"));
+    for (int i = 0; i < 200 && nk_platform_path_missing(report); ++i) memstick_pause();
+    RepeatLaunchReport observed = read_repeat_launch_report(report);
+    char claims[NK_MAX_PATH];
+    assert(nk_memstick_claims_file(saves, game.disc_id, claims));
+    assert(observed.valid && strcmp(observed.memstick, paths.stick) == 0);
+    assert(strcmp(observed.claims, claims) == 0);
+
+    /* Two launches contending: the second is refused at once, with the first game's title, in
+       this process and in another one. Never a wait. */
+    memstick_stock_prepare(&second, &game, root);
+    time_t asked = time(NULL);
+    assert(nk_launch_start(&second) != NK_OK);
+    assert(time(NULL) - asked < 5);
+    assert(strstr(second.last_error, "STICK_IN_USE: Stock Stick Fixture"));
+    assert(!second.is_running && !second.shared_stick_lock.held);
+    assert(nk_launch_is_running(&first));
+    {
+        const char *contender_args[] = {self, "--memstick-stock-contender", root, NULL};
+        char contender_log[NK_MAX_PATH + 32];
+        snprintf(contender_log, sizeof(contender_log), "%s%ccontender.log", root, sep);
+        NkProcessHandle contender;
+        assert(nk_platform_spawn_process(self, contender_args, NULL, NULL, contender_log,
+                                         &contender));
+        int contender_exit = nk_platform_wait_process(&contender, 30000);
+        nk_platform_close_process(&contender);
+        if (contender_exit) {
+            char *detail = read_text_file(contender_log);
+            fprintf(stderr, "contender exit %d\n%s", contender_exit, detail ? detail : "");
+            free(detail);
+        }
+        assert(contender_exit == 0);
+    }
+
+    /* SR_MEMSTICK still wins: the caller's own stick takes no lock and no claims record. */
+    {
+        char forced[NK_MAX_PATH + 32];
+        snprintf(forced, sizeof(forced), "%s%cseparate-stick", root, sep);
+        assert(nk_platform_mkdir_p(forced));
+        native_test_set_env("SR_MEMSTICK", forced);
+        NkLaunchSession redirected;
+        memstick_stock_prepare(&redirected, &game, root);
+        assert(!redirected.shared_stick_saves[0] && strstr(redirected.memstick_root, "separate-stick"));
+        native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+        assert(remove(report) == 0);
+        assert(nk_launch_start(&redirected) == NK_OK && !redirected.shared_stick_lock.held);
+        assert(nk_launch_wait(&redirected, 10000) == 0);
+        nk_launch_stop(&redirected);
+        observed = read_repeat_launch_report(report);
+        assert(observed.valid && strstr(observed.memstick, "separate-stick") &&
+               strcmp(observed.claims, "<unset>") == 0);
+        native_test_set_env("SR_MEMSTICK", "");
+        native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+        /* A bad value is still refused: a file is no writable folder. */
+        native_test_set_env("SR_MEMSTICK", game.iso_path);
+        assert(nk_launch_prepare_session(&redirected, &game, root) != NK_OK);
+        native_test_set_env("SR_MEMSTICK", "");
+    }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* POSIX: the runtime holds its own reference, so the stick stays held while it lives even
+       after the launcher drops its own. */
+    nk_platform_file_lock_drop(&first.shared_stick_lock);
+    assert(nk_launch_start(&second) != NK_OK);
+    assert(strstr(second.last_error, "STICK_IN_USE: Stock Stick Fixture"));
+#endif
+    nk_launch_stop(&first);
+    assert(!first.shared_stick_lock.held);
+
+    /* After a stop the next start takes the stick, and gives it back when the game ends. */
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+    assert(nk_launch_start(&second) == NK_OK && second.shared_stick_lock.held);
+    assert(nk_launch_wait(&second, 10000) == 0 && !second.shared_stick_lock.held);
+    nk_launch_stop(&second);
+
+    /* A child that ends abnormally: nk_launch_wait_status and nk_launch_is_running each see it
+       and give the stick back, so a new start takes it. */
+    native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "1");
+    memstick_stock_prepare(&first, &game, root);
+    assert(nk_launch_start(&first) == NK_OK && first.shared_stick_lock.held);
+    bool timed_out = true;
+    int crashed = nk_launch_wait_status(&first, 10000, &timed_out);
+    assert(!timed_out && crashed != 0 && !first.shared_stick_lock.held);
+    nk_launch_stop(&first);
+    memstick_stock_prepare(&first, &game, root);
+    assert(nk_launch_start(&first) == NK_OK && first.shared_stick_lock.held);
+    for (int i = 0; i < 400 && nk_launch_is_running(&first); ++i) memstick_pause();
+    assert(!first.is_running && !first.shared_stick_lock.held);
+    nk_launch_stop(&first);
+    native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
+    {
+        NkFileLock lock;
+        assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+        nk_platform_file_lock_release(&lock);
+    }
+
+    /* The joint behaviour on a READY stick: the package launch root and the Saves page are both
+       the shared stick, and the old per-disc folder is unchanged and still readable. */
+    {
+        char folder[NK_MAX_PATH], error[256], expected[NK_MAX_PATH + 32];
+        assert(player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
+                                                sizeof(error)));
+        snprintf(expected, sizeof(expected), "%s%cPSP%cSAVEDATA", paths.stick, sep, sep);
+        assert(strcmp(folder, expected) == 0);
+        assert(remove(report) == 0);
+        assert(player_app_launch_game(app, 0));
+        assert(strcmp(app->launch_session.memstick_root, paths.stick) == 0);
+        assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+        assert(!app->launch_session.shared_stick_lock.held);
+        nk_launch_stop(&app->launch_session);
+        app->is_game_running = false;
+        observed = read_repeat_launch_report(report);
+        assert(observed.valid && strcmp(observed.memstick, paths.stick) == 0 &&
+               strcmp(observed.claims, claims) == 0);
+        memstick_old_files_unchanged(old, 4u);
+        assert(run_log_contains(old[0].path, "first save"));
+    }
+
+    /* Start without these saves is reversible: once the left-out folder holds a save that can
+       be read, Bring In offers it. */
+    {
+        assert(nk_remove_utf8(left) == 0);
+        MemstickOldFile late;
+        memstick_old_file(&late, left, "PSP/SAVEDATA/LEFT00001/DATA.BIN", "left out at first");
+        NkMemstickPlanUnit offer;
+        assert(nk_memstick_savedata_bring_in_offer(saves, "TEST09999", &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!strcmp(offer.name, "LEFT00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    }
+    free(app);
+    native_test_assert_real_config_untouched();
+    puts("[PLAYER_STATE_TEST] STOCK SHARED STICK ENTRY PASSED");
+}
+
+/* Runs the stage-3 launch test in its own process, so its profile isolation stays its own. */
+static void run_memstick_stock_entry(const char *self) {
+    const char sep = nk_platform_path_separator();
+    char cache_dir[NK_MAX_PATH], log[NK_MAX_PATH + 64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_dir, sizeof(cache_dir)));
+    assert(nk_platform_mkdir_p(cache_dir));
+    snprintf(log, sizeof(log), "%s%cmemstick-stock-entry.log", cache_dir, sep);
+    const char *args[] = {self, "--memstick-stock-entry", NULL};
+    NkProcessHandle child;
+    assert(nk_platform_spawn_process(self, args, NULL, NULL, log, &child));
+    int code = nk_platform_wait_process(&child, 300000);
+    nk_platform_close_process(&child);
+    char *detail = read_text_file(log);
+    if (code != 0 || !detail || !strstr(detail, "STOCK SHARED STICK ENTRY PASSED")) {
+        fprintf(stderr, "memstick stock entry exit %d\n%s", code, detail ? detail : "");
+    }
+    assert(code == 0 && detail && strstr(detail, "STOCK SHARED STICK ENTRY PASSED"));
+    free(detail);
+    (void)remove(log);
+    printf("[PLAYER_STATE_TEST] the shared stick in a package launch: switch, lock, first move "
+           "with cancel and resume, start without saves, contention and crash release PASS\n");
 }
 
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 3 && strcmp(argv[1], "--memstick-stock-contender") == 0) {
+        return memstick_stock_contender(argv[2]);
+    }
+    if (argc == 2 && strcmp(argv[1], "--memstick-stock-entry") == 0) {
+        char self[NK_MAX_PATH];
+        assert(nk_platform_get_executable_path(self, sizeof(self)));
+        test_memstick_stock_entry(self);
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
         return repeat_launch_child_mode();
     }
@@ -22472,18 +22874,18 @@ int main(int argc, char **argv) {
 
         char memstick1[NK_MAX_PATH];
         memstick1[0] = '\0';
-        char slot_sentinel[NK_MAX_PATH + 64];
+        char slot_sentinel[NK_MAX_PATH + 96];
         slot_sentinel[0] = '\0';
 
-        /* Before anything here makes a save folder: the default root itself (#2744). */
-        assert_package_launch_root_is_the_saves_page_folder(&rep->games[0], user_root);
+        /* The shared stick in a package launch, in its own process and profile (#2744). */
+        run_memstick_stock_entry(self_path);
 
-        /* The per-disc save slot is created here, inside this run's temporary
-           root, as the pre-existing state the repeat contract starts from. A
-           sentinel file in it must still exist after the second launch. Launch
-           1 must observe an empty save root, so this fixture's own marker is
-           cleared first. Resolving the session here is the same preparation
-           the launch path performs. */
+        /* A package launch uses the shared stick (#2744). The game's old per-disc folder is
+           made here, inside this run's temporary root, as the pre-existing state the repeat
+           contract starts from: the first launch moves its sentinel onto the stick, and the
+           folder itself must still hold it after the second launch. Launch 1 must observe no
+           marker of this fixture, so a stale one is cleared first. Resolving the session here
+           is the same preparation the launch path performs. */
         {
             NkLaunchSession probe;
             NkResult probe_result = nk_launch_prepare_session(
@@ -22496,9 +22898,24 @@ int main(int argc, char **argv) {
             assert(probe.memstick_root[0] != '\0');
             snprintf(memstick1, sizeof(memstick1), "%s", probe.memstick_root);
             nk_launch_stop(&probe);
-            assert(nk_platform_mkdir_p(memstick1));
+            assert(probe.shared_stick_saves[0]);
+            char sentinel_store[NK_MAX_PATH + 64];
+            NkMemstickLayout stick_layout;
+            NkMemstickLayoutResult stick_state = nk_memstick_layout_read(
+                probe.shared_stick_saves, &stick_layout, NULL, 0u);
+            if (stick_state == NK_MEMSTICK_LAYOUT_OK) {
+                /* An earlier case left the stick READY: the sentinel starts on it. */
+                assert(stick_layout.state == NK_MEMSTICK_STATE_READY);
+                snprintf(sentinel_store, sizeof(sentinel_store), "%s", memstick1);
+            } else {
+                assert(stick_state == NK_MEMSTICK_LAYOUT_ABSENT);
+                snprintf(sentinel_store, sizeof(sentinel_store), "%s%c%s",
+                         probe.shared_stick_saves, sep, disc_id);
+                assert(nk_platform_mkdir_p(sentinel_store));
+            }
+            nk_memstick_layout_free(&stick_layout);
             snprintf(slot_sentinel, sizeof(slot_sentinel), "%s%cpre_existing_slot.txt",
-                     memstick1, sep);
+                     sentinel_store, sep);
             write_text_file(slot_sentinel, "pre-existing per-disc savedata\n");
             char stale_marker[1200];
             snprintf(stale_marker, sizeof(stale_marker), "%s%cf511_repeat.marker",
@@ -23242,6 +23659,8 @@ int main(int argc, char **argv) {
             assert(false);
         }
         snprintf(memstick2, sizeof(memstick2), "%s", rep->launch_session.memstick_root);
+        /* One stick for every package launch (#2744). */
+        assert(strcmp(memstick1, memstick2) == 0);
         rep->launch_time_ms = 43000;
         assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
         assert(player_app_monitor_game_session(rep, 44000));
@@ -23832,13 +24251,7 @@ int main(int argc, char **argv) {
         snprintf(marker_path, sizeof(marker_path), "%s%cf511_repeat.marker",
                  memstick1, sep);
         remove(marker_path);
-        /* Only removed when this test created it and it is now empty; a
-           pre-existing per-disc save slot is left alone. */
-        test_rmdir(memstick1);
-        snprintf(marker_path, sizeof(marker_path), "%s%cf511_repeat.marker",
-                 memstick2, sep);
-        remove(marker_path);
-        test_rmdir(memstick2);
+        /* The shared stick and the old per-disc folder stay in this run's profile (#2744). */
         remove(run_log2);
         {
             /* The second title's package, as the fixture wrote it. */

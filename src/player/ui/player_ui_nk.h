@@ -161,7 +161,8 @@ typedef enum {
     PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS, /* the title page's font note: Get fonts from my PSP,
                                              which opens Settings > PSP fonts and looks for a PSP */
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
-    PLAYER_UI_ACTION_OPEN_LOVE_ALL      /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_CANCEL_SAVES_MOVE  /* the start card's Cancel while the saves move (#2744) */
 } PlayerUiActionKind;
 
 /* What a build queue control asks for (PLAYER_UI_ACTION_QUEUE). main.c runs
@@ -378,6 +379,14 @@ typedef struct {
        the setting is off, the disc is unmatched, or no box art is cached yet. Last,
        so positional fixture lists stay explicit without shifting fields. */
     const struct NkUiImage *cover;
+    /* While this title's start moves the old save folders to the shared Memory Stick (#2744):
+       the start card shows the saves copied of all and offers Cancel, which stops after the
+       save being copied (saves_move_cancelling once asked). Last, so positional fixture lists
+       stay valid. */
+    bool saves_move_active;
+    bool saves_move_cancelling;
+    unsigned long saves_move_done;
+    unsigned long saves_move_total;
 } PlayerUiTitle;
 
 typedef struct {

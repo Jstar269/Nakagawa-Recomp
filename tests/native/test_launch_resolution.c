@@ -4392,6 +4392,121 @@ static NkMemstickClaimsResult claims_fixture_lists(const char *game_names, const
 
 /* The claims record's reader against hostile text, and its writer's refusal to replace a
    record it cannot read (#2744). */
+/* #2744 "Start without these saves": an old folder the user left out stays out of the first
+   move while it is unchanged, comes back into the plan when it changes, is never touched, and
+   Bring In offers its saves once the stick is READY. Failing before: nothing could record the
+   choice, so one unreadable folder refused every plan; and the stock planner and a frozen
+   plan's rescans would disagree about a left-out folder. */
+static void test_memstick_leave_out_by_choice(const char *base) {
+    puts("[LAUNCH_TEST] Start without these saves: left-by-choice folders and Bring In");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], file[NK_MAX_PATH], left[NK_MAX_PATH];
+    char error[512];
+    memstick_fixture_path(saves, base, "memstick-leave-out");
+    memstick_fixture_path(path, saves, "TEST02101/PSP/SAVEDATA/ALPHA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "DATA.BIN");
+    write_file_utf8(file, "moved save");
+    /* A plain file where an old stick folder would be: the plan cannot read it as one. */
+    memstick_fixture_path(left, saves, "TEST09999");
+    write_file_utf8(left, "not a folder");
+
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    bool named = false;
+    for (size_t i = 0; i < plan.source_count; ++i) {
+        if (!strcmp(plan.sources[i].slot, "TEST09999"))
+            named = plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
+    }
+    assert(named);
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE"));
+    nk_memstick_save_plan_free(&plan);
+
+    /* The choice is recorded with the folder's fingerprint; the folder is not touched. */
+    const char *const slots[] = {"TEST09999"};
+    assert(nk_memstick_leave_out_sources(saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test",
+                                         error, sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, "TEST09999");
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING && source &&
+           source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE &&
+           !strcmp(source->record, ".nakagawa-migration/left-by-choice/TEST09999.json") &&
+           !strcmp(source->reason, "MIGRATION_SOURCE_UNREADABLE"));
+    nk_memstick_layout_free(&layout);
+    assert_file_text(left, "not a folder");
+
+    /* Unchanged, it is left out of the next plan: no question again. */
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    for (size_t i = 0; i < plan.source_count; ++i)
+        assert(strcmp(plan.sources[i].slot, "TEST09999") != 0);
+    nk_memstick_save_plan_free(&plan);
+
+    /* Changed, it is planned again, and refused again while it still cannot be read. */
+    write_file_utf8(left, "not a folder, and longer now");
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    named = false;
+    for (size_t i = 0; i < plan.source_count; ++i) {
+        if (!strcmp(plan.sources[i].slot, "TEST09999"))
+            named = plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
+    }
+    assert(named);
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_memstick_leave_out_sources(saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test",
+                                         error, sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+
+    /* The move runs without it, in steps, and the stick is READY with the choice kept. */
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    size_t done = 9u, total = 9u;
+    assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+           NK_MEMSTICK_COLLISION_COPIED && done == 0u && total == 1u);
+    /* A frozen plan's choice cannot change. */
+    assert(nk_memstick_leave_out_sources(saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test",
+                                         error, sizeof(error)) == NK_MEMSTICK_LAYOUT_INVALID);
+    /* Its rescans still leave the folder out, even after it changes again. */
+    write_file_utf8(left, "changed while the move runs");
+    bool complete = false;
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) == NK_MEMSTICK_COLLISION_COPIED &&
+           complete);
+    assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+           NK_MEMSTICK_COLLISION_COPIED && done == 1u && total == 1u);
+    assert(nk_memstick_prepare_shared(saves, NULL, NULL, error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    source = nk_memstick_layout_find_source(&layout, "TEST09999");
+    assert(layout.state == NK_MEMSTICK_STATE_READY && source &&
+           source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+    assert(nk_memstick_layout_find_source(&layout, "TEST02101")->status ==
+           NK_MEMSTICK_SOURCE_MOVED);
+    nk_memstick_layout_free(&layout);
+    assert_file_text(left, "changed while the move runs");
+
+    /* Reversible: once the folder holds a save that can be read, Bring In offers it. */
+    assert(nk_remove_utf8(left) == 0);
+    memstick_fixture_path(path, left, "PSP/SAVEDATA/LEFT00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "DATA.BIN");
+    write_file_utf8(file, "left out, then brought in");
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_savedata_bring_in_offer(saves, "TEST09999", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "LEFT00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    assert(nk_memstick_savedata_bring_in(saves, "TEST09999", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/LEFT00001/DATA.BIN");
+    assert_file_text(path, "left out, then brought in");
+    assert_file_text(file, "left out, then brought in");
+}
+
 static void test_memstick_claims_record(const char *base) {
     puts("[LAUNCH_TEST] The saves claims record refuses hostile text and keeps what it cannot read");
     /* A valid record round-trips; members a version-1 reader does not know are skipped. */
@@ -5611,6 +5726,7 @@ int main(int argc, char **argv) {
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
+    test_memstick_leave_out_by_choice(base);
     test_memstick_claims_record(base);
     test_memstick_ownership(base);
     test_memstick_first_move_refuses_an_unjournalled_stick(base);

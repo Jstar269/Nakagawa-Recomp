@@ -5803,6 +5803,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.about_launch = false;
     app->last_error.launch_package[0] = '\0';
     app->last_error.launch_runtime_source[0] = '\0';
+    app->last_error.leave_out_saves[0] = '\0';
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
                        app->last_error.title);
@@ -6001,6 +6002,9 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
     {"LAUNCH_DETAILS_UNAVAILABLE", "Game not started"},
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
+    {"STICK_IN_USE", NK_UI_STR(ERROR_STICK_IN_USE_BADGE)},
+    {"HOMEBREW_FOLDER_TAKEN", NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_BADGE)},
+    {"SAVES_NOT_MOVED", NK_UI_STR(ERROR_SAVES_NOT_MOVED_BADGE)},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
     {"PACKAGE_REBUILD_NOT_INCOMPATIBLE", "Rebuild not needed"},
     {"LIBRARY_WRITE_FAILED", "Library not saved"},
@@ -6068,6 +6072,8 @@ const char *player_error_retry_label(const ErrorState *error) {
         case PLAYER_ERROR_RETRY_BUILD: return "Try again";
         case PLAYER_ERROR_RETRY_DELETE_KEPT: return "Delete kept copy";
         case PLAYER_ERROR_RETRY_WITHOUT_PACK: return "Play without the pack";
+        case PLAYER_ERROR_RETRY_WITHOUT_SAVES:
+            return error->leave_out_saves[0] ? NK_UI_STR(ERROR_SAVES_START_WITHOUT) : NULL;
         case PLAYER_ERROR_RETRY_NONE:
         default: return NULL;
     }
@@ -6086,9 +6092,10 @@ bool player_app_retry_from_error(PlayerApp *app) {
     if (index < 0) return false;
     PlayerErrorRetry retry = app->last_error.retry;
     player_dev_log_add(app, "error", "%s: %s for %s", app->last_error.error_code,
-                       retry == PLAYER_ERROR_RETRY_RESTART_GAME   ? "restart"
-                       : retry == PLAYER_ERROR_RETRY_WITHOUT_PACK ? "play without the texture pack"
-                                                                  : "build again",
+                       retry == PLAYER_ERROR_RETRY_RESTART_GAME    ? "restart"
+                       : retry == PLAYER_ERROR_RETRY_WITHOUT_PACK  ? "play without the texture pack"
+                       : retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES ? "start without the named saves"
+                                                                   : "build again",
                        app->last_error.subject_disc_id);
     app->selected_game_index = index;
     player_app_set_view(app, VIEW_LIBRARY);
@@ -6101,6 +6108,21 @@ bool player_app_retry_from_error(PlayerApp *app) {
         player_app_request_launch(app, index);
         if (app->request_launch && app->request_launch_index == index)
             memcpy(app->launch_without_pack, key, sizeof(app->launch_without_pack));
+        return true;
+    }
+    if (retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES) {
+        /* The user chose it on the card that named the folders: this launch records exactly
+           those as left-by-choice before it plans the first move again (#2744). */
+        char key[PLAYER_DISC_ID_KEY_LEN];
+        if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
+        char folders[sizeof(app->launch_leave_out_saves)];
+        snprintf(folders, sizeof(folders), "%s", app->last_error.leave_out_saves);
+        player_app_request_launch(app, index);
+        if (app->request_launch && app->request_launch_index == index) {
+            memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
+            snprintf(app->launch_leave_out_saves, sizeof(app->launch_leave_out_saves), "%s",
+                     folders);
+        }
         return true;
     }
     if (retry == PLAYER_ERROR_RETRY_RESTART_GAME) {
@@ -6966,6 +6988,15 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     const bool without_pack = have_key && app->launch_without_pack[0] &&
                               strcmp(app->launch_without_pack, game_key) == 0;
     app->launch_without_pack[0] = '\0';
+    /* "Start without these saves" also covers this launch only. */
+    if (have_key && app->launch_leave_out_key[0] &&
+        strcmp(app->launch_leave_out_key, game_key) == 0) {
+        snprintf(work->stick_leave_out, sizeof(work->stick_leave_out), "%s",
+                 app->launch_leave_out_saves);
+    }
+    app->launch_leave_out_key[0] = '\0';
+    app->launch_leave_out_saves[0] = '\0';
+    snprintf(work->stick_written_by, sizeof(work->stick_written_by), "%s", app->player_version);
     if (app->headless_accept_presented_frames == 0u &&
         player_app_title_60hz_blocked(app, game_index)) {
         /* 60 FPS game logic is on and its package is gone: the original game
@@ -7187,11 +7218,101 @@ void player_launch_work_run(PlayerLaunchWork *work) {
 
     printf("[PLAYER] Spawning runtime: %s (ISO: %s)\n", session->executable_path, session->iso_path);
 
+    /* The shared stick's first move runs inside the start, on this worker (#2744). */
+    snprintf(session->stick_written_by, sizeof(session->stick_written_by), "%s",
+             work->stick_written_by);
+    snprintf(session->stick_leave_out, sizeof(session->stick_leave_out), "%s",
+             work->stick_leave_out);
+    session->stick_move_step = work->stick_move_step;
+    session->stick_move_context = work->stick_move_context;
     work->result = nk_launch_start(session);
+    session->stick_move_step = NULL;
+    session->stick_move_context = NULL;
     if (work->result != NK_OK) {
         printf("[PLAYER] Runtime process spawn failed: %s\n", session->last_error);
         work->failed_step = PLAYER_LAUNCH_STEP_START;
     }
+}
+
+static bool player_launch_code_is(const char *reason, const char *code) {
+    size_t length = strlen(code);
+    return strncmp(reason, code, length) == 0 && (reason[length] == '\0' || reason[length] == ':');
+}
+
+/* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
+   named reason in the details. None names a path: saves paths stay out of the card, stdout
+   and stderr. Cancel of the first move goes back to the library with no card. */
+static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWork *work) {
+    const char *reason = app->launch_session.last_error;
+    if (player_launch_code_is(reason, "SAVES_MOVE_CANCELLED")) {
+        player_dev_log_add(app, "launch", "%s: the first move of the saves was cancelled; the "
+                           "next start carries on", work->game.disc_id);
+        player_app_set_view(app, VIEW_LIBRARY);
+        return true;
+    }
+    if (player_launch_code_is(reason, "STICK_IN_USE")) {
+        char message[512];
+        const char *holder = reason[sizeof("STICK_IN_USE") - 1u] == ':'
+            ? reason + sizeof("STICK_IN_USE: ") - 1u : "";
+        if (holder[0]) {
+            snprintf(message, sizeof(message), NK_UI_STR(ERROR_STICK_IN_USE_MESSAGE_FORMAT),
+                     holder);
+        } else {
+            snprintf(message, sizeof(message), "%s", NK_UI_STR(ERROR_STICK_IN_USE_MESSAGE));
+        }
+        player_app_set_error(app, "STICK_IN_USE", NK_UI_STR(ERROR_STICK_IN_USE_TITLE), message,
+                             "Back to library", VIEW_LIBRARY);
+        player_set_boundary_text(app, "STICK_IN_USE");
+        return true;
+    }
+    if (player_launch_code_is(reason, "HOMEBREW_FOLDER_TAKEN")) {
+        player_app_set_error(app, "HOMEBREW_FOLDER_TAKEN",
+                             NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_TITLE),
+                             NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_MESSAGE), "Back to library",
+                             VIEW_LIBRARY);
+        player_set_boundary_text(app, reason);
+        return true;
+    }
+    if (!player_launch_code_is(reason, "SAVES_NOT_MOVED") &&
+        strncmp(reason, "SAVES_LAYOUT_", sizeof("SAVES_LAYOUT_") - 1u) != 0 &&
+        strncmp(reason, "MIGRATION_", sizeof("MIGRATION_") - 1u) != 0) return false;
+    const char *folders = app->launch_session.stick_move_folders;
+    char message[1536];
+    if (folders[0]) {
+        char named[sizeof(app->launch_session.stick_move_folders) * 2u];
+        size_t used = 0u;
+        for (const char *line = folders; *line && used + 1u < sizeof(named);) {
+            size_t span = strcspn(line, "\n");
+            int n = snprintf(named + used, sizeof(named) - used, "%s%.*s", used ? ", " : "",
+                             (int)span, line);
+            if (n < 0 || (size_t)n >= sizeof(named) - used) break;
+            used += (size_t)n;
+            line += span;
+            if (*line) ++line;
+        }
+        named[used] = '\0';
+        snprintf(message, sizeof(message),
+                 strstr(reason, "MIGRATION_SOURCE_CHANGING")
+                     ? NK_UI_STR(ERROR_SAVES_CHANGING_FORMAT)
+                     : NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT), named);
+    } else {
+        snprintf(message, sizeof(message), "%s", NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE));
+    }
+    player_app_set_error(app, "SAVES_NOT_MOVED", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE), message,
+                         "Back to library", VIEW_LIBRARY);
+    player_set_boundary_text(app, reason);
+    app->last_error.about_launch = true;
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (folders[0] && player_disc_id_key(work->game.disc_id, key)) {
+        snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+                 work->game.disc_id);
+        snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+                 work->game.iso_path);
+        snprintf(app->last_error.leave_out_saves, sizeof(app->last_error.leave_out_saves), "%s",
+                 folders);
+        app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_SAVES;
+    }
+    return true;
 }
 
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
@@ -7223,6 +7344,10 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     /* From here the prepared session is the app's, started or not, as it was
        when the launch prepared app->launch_session in place. */
     app->launch_session = work->session;
+    /* The app's copy holds the stick lock now; the work's is never released. */
+    memset(&work->session.shared_stick_lock, 0, sizeof(work->session.shared_stick_lock));
+    app->stick_move_active = false;
+    app->stick_move_cancel_requested = false;
     if (work->failed_step == PLAYER_LAUNCH_STEP_PREPARE) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
         const char *err_code = "RUNTIME_NOT_FOUND";
@@ -7249,6 +7374,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
+        if (player_app_stick_start_failure(app, work)) return false;
         /* Windows Security or a policy refused the game's program: say so, and
            name what Windows reported, instead of a generic launch failure. */
         NkSpawnBlockReport block;

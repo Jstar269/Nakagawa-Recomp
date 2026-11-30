@@ -668,8 +668,11 @@ typedef enum {
     PLAYER_ERROR_RETRY_DELETE_KEPT,   /* "Delete kept copy": delete what the import of the
                                          program subject_disc_id kept after it left the
                                          library (player_app_delete_kept_homebrew) */
-    PLAYER_ERROR_RETRY_WITHOUT_PACK   /* "Play without the pack": launch subject_disc_id once with
+    PLAYER_ERROR_RETRY_WITHOUT_PACK,  /* "Play without the pack": launch subject_disc_id once with
                                          its texture pack left out; the stored choice is kept */
+    PLAYER_ERROR_RETRY_WITHOUT_SAVES  /* "Start without these saves" (#2744): launch
+                                         subject_disc_id again, leaving the old save folders the
+                                         card names (leave_out_saves) out of the first move */
 } PlayerErrorRetry;
 
 typedef struct {
@@ -705,6 +708,9 @@ typedef struct {
     bool about_launch;
     char launch_package[96];  /* the report's Package line: "ready, identity <12 hex>" */
     char launch_runtime_source[192];  /* as PlayerRuntimePackageCacheEntry.runtime_source */
+    /* The old save folders a SAVES_NOT_MOVED card names, one per line, for its "Start without
+       these saves"; "" for any other card. Folder names only, never a path. */
+    char leave_out_saves[1024];
 } ErrorState;
 
 typedef enum {
@@ -1240,6 +1246,21 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    /* "Start without these saves" (#2744), armed by the SAVES_NOT_MOVED card with its
+       request_launch and taken by that launch alone, like launch_without_pack: the game's key
+       and the old folders the user chose to leave out of the first move, one per line. */
+    char launch_leave_out_key[PLAYER_DISC_ID_KEY_LEN];
+    char launch_leave_out_saves[1024];
+    /* The player's version, recorded in the shared stick's layout record when a launch writes
+       it first (set by the event loop at start). */
+    char player_version[32];
+    /* The first move of the old save folders to the shared stick, while a launch runs it
+       (#2744): the start card shows the groups copied of all, and Cancel asks the launch to
+       stop after the group it copies (the event loop passes the request on). */
+    bool stick_move_active;
+    size_t stick_move_done;
+    size_t stick_move_total;
+    bool stick_move_cancel_requested;
     /* The pack of the title whose Enhanced page is open, read when the page opens or the pack
        changes (player_app_title_pack_info), so the page never scans a folder each frame. */
     char texpack_page_key[PLAYER_DISC_ID_KEY_LEN];
@@ -2540,6 +2561,13 @@ typedef struct {
     char data_root_reason[1024];
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
+    /* The shared stick's first move (#2744): the player's version for the layout record, the
+       folders "Start without these saves" leaves out, and the step the worker calls between
+       groups (progress, and false to cancel). Copied into the session before it starts. */
+    char stick_written_by[64];
+    char stick_leave_out[1024];
+    bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
+    void *stick_move_context;
     NkLaunchSession session;
 } PlayerLaunchWork;
 

@@ -1068,6 +1068,11 @@ void nk_platform_file_lock_release(NkFileLock *lock) {
     lock->held = false;
 }
 
+/* Nothing inherits the handle here: dropping it releases the lock. */
+void nk_platform_file_lock_drop(NkFileLock *lock) {
+    nk_platform_file_lock_release(lock);
+}
+
 /* FNV-1a over the name as Windows compares paths: ASCII case folded, '/' read as '\\', and
    trailing separators dropped. */
 static unsigned long long single_instance_hash(const char *name) {
@@ -1585,6 +1590,17 @@ bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPrior
     *out = priority_class == BELOW_NORMAL_PRIORITY_CLASS || priority_class == IDLE_PRIORITY_CLASS
         ? NK_PROCESS_PRIORITY_LOW : NK_PROCESS_PRIORITY_NORMAL;
     return true;
+}
+
+/* The launcher's LockFileEx handle holds the stick; the child runs in its kill-on-close job, so
+   a launcher that ends takes the game and the lock with it. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
+                                     output_log_path, out_process);
 }
 
 bool nk_platform_spawn_process_at_priority(

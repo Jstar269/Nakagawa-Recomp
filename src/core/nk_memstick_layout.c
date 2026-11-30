@@ -112,6 +112,7 @@ bool nk_memstick_layout_paths(const char *saves_root, NkMemstickPaths *out) {
               layout_join(out->saves, NK_MEMSTICK_MIGRATION_NAME, out->migration) &&
               layout_join(out->saves, NK_MEMSTICK_KEPT_COPIES_NAME, out->kept_copies) &&
               layout_join(out->saves, NK_MEMSTICK_LOCK_NAME, out->lock) &&
+              layout_join(out->saves, NK_MEMSTICK_OWNER_NAME, out->owner) &&
               layout_join(out->saves, NK_MEMSTICK_CLAIMS_NAME, out->claims);
     if (!ok) memset(out, 0, sizeof(*out));
     return ok;
@@ -147,7 +148,7 @@ bool nk_memstick_layout_is_reserved_name(const char *name) {
     static const char *const reserved[] = {
         NK_MEMSTICK_STICK_NAME, NK_MEMSTICK_STAGING_NAME, NK_MEMSTICK_RECORD_NAME,
         NK_MEMSTICK_RECORD_TEMP_NAME, NK_MEMSTICK_MIGRATION_NAME, NK_MEMSTICK_KEPT_COPIES_NAME,
-        NK_MEMSTICK_LOCK_NAME, NK_MEMSTICK_CLAIMS_NAME};
+        NK_MEMSTICK_LOCK_NAME, NK_MEMSTICK_OWNER_NAME, NK_MEMSTICK_CLAIMS_NAME};
     if (!name) return false;
     for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i) {
         if (ascii_equal_ignoring_case(name, reserved[i])) return true;
@@ -2031,16 +2032,110 @@ bool nk_memstick_plan_legacy(const char *saves_root, const NkMemstickPlanInput *
     return plan_legacy_impl(saves_root, inputs, input_count, homebrew, homebrew_count, true, out);
 }
 
+/* ---- "Start without these saves": folders the user left out of the first move ---- */
+
+#define LEAVE_OUT_DIRECTORY "left-by-choice"
+#define LEAVE_OUT_RECORD_MAX 4096u
+
+static void move_digest_hex(const uint8_t bytes[32], char hex[65]);
+static NkMemstickCollisionResult move_read(const char *path, size_t bound,
+                                            unsigned char **bytes, size_t *length);
+
+/* The record a left-by-choice folder keeps: its name and its fingerprint now. That is the tree
+   digest the planner itself computes; "absent"; or, for an entry that cannot be read as a
+   folder, "unreadable" with its size and write time when they can be read (a plain file in a
+   folder's place), so a change to it still shows. */
+static LayoutText leave_record_text(const char *saves, const char *slot) {
+    char path[NK_MAX_PATH], mark[96];
+    snprintf(mark, sizeof(mark), "unreadable");
+    if (layout_join(saves, slot, path)) {
+        uint8_t digest[32];
+        UnitWriteTime latest;
+        FILE *file;
+        if (nk_platform_path_missing(path)) {
+            snprintf(mark, sizeof(mark), "absent");
+        } else if (unit_plain_directory(path) &&
+                   unit_tree_fingerprint(path, NULL, digest, &latest)) {
+            move_digest_hex(digest, mark);
+        } else if ((file = nk_platform_open_regular_file(path)) != NULL) {
+            NkFileWriteTime written;
+            int64_t size = nk_platform_get_file_size(path);
+            if (size >= 0 && nk_platform_file_write_time(file, &written)) {
+                snprintf(mark, sizeof(mark), "unreadable:%lld:%lld.%09ld", (long long)size,
+                         (long long)written.seconds, (long)written.nanoseconds);
+            }
+            (void)fclose(file);
+        }
+    }
+    LayoutText text = {0};
+    text_literal(&text, "{\"schema_version\":1,\"slot\":");
+    text_string(&text, slot);
+    text_literal(&text, ",\"fingerprint\":");
+    text_string(&text, mark);
+    text_literal(&text, "}\n");
+    return text;
+}
+
+/* <migration>/left-by-choice, the slot's record in it, and the record's name in the layout. */
+static bool leave_record_paths(const NkMemstickPaths *paths, const char *slot,
+                               char directory[NK_MAX_PATH], char file[NK_MAX_PATH],
+                               char relative[NK_MAX_PATH]) {
+    char name[NK_MAX_PATH];
+    int n = snprintf(name, NK_MAX_PATH, "%s.json", slot);
+    int r = snprintf(relative, NK_MAX_PATH, "%s%s/%s", MIGRATION_PREFIX, LEAVE_OUT_DIRECTORY, name);
+    return n > 0 && n < NK_MAX_PATH && r > 0 && r < NK_MAX_PATH &&
+           layout_join(paths->migration, LEAVE_OUT_DIRECTORY, directory) &&
+           layout_join(directory, name, file);
+}
+
+/* The layout's left-by-choice entry for `slot` (any ASCII case), or NULL. */
+static const NkMemstickSource *leave_source(const NkMemstickLayout *layout, const char *slot) {
+    for (size_t i = 0; layout && i < layout->source_count; ++i) {
+        const NkMemstickSource *source = &layout->sources[i];
+        if (source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE &&
+            ascii_equal_ignoring_case(source->slot, slot)) return source;
+    }
+    return NULL;
+}
+
+/* Whether the folder is as it was when the user left it out. */
+static bool leave_still_matches(const NkMemstickPaths *paths, const NkMemstickSource *source) {
+    char directory[NK_MAX_PATH], file[NK_MAX_PATH], relative[NK_MAX_PATH];
+    if (!leave_record_paths(paths, source->slot, directory, file, relative) ||
+        strcmp(relative, source->record) != 0) return false;
+    unsigned char *bytes;
+    size_t length;
+    bool same = false;
+    if (move_read(file, LEAVE_OUT_RECORD_MAX, &bytes, &length) == NK_MEMSTICK_COLLISION_COPIED) {
+        LayoutText now = leave_record_text(paths->saves, source->slot);
+        same = !now.failed && now.length == length && !memcmp(now.bytes, bytes, length);
+        free(now.bytes);
+    }
+    free(bytes);
+    return same;
+}
+
 typedef struct {
     NkMemstickPlanInput *inputs;
     size_t count;
     bool failed;
+    /* Left-by-choice folders: the layout record, and whether this is a frozen plan's rescan,
+       which leaves out every one it was not given, whatever its fingerprint. */
+    const NkMemstickLayout *layout;
+    const NkMemstickPaths *paths;
+    bool rescan;
 } StockSlots;
+
+static bool stock_left_out(const StockSlots *slots, const char *name) {
+    const NkMemstickSource *source = leave_source(slots->layout, name);
+    return source && (slots->rescan || leave_still_matches(slots->paths, source));
+}
 
 static bool stock_known_slot(StockSlots *slots, const char *name, bool disc_owner) {
     for (size_t i = 0; i < slots->count; ++i) {
         if (ascii_equal_ignoring_case(slots->inputs[i].slot, name)) return true;
     }
+    if (stock_left_out(slots, name)) return true;
     if (slots->count == NK_MEMSTICK_LAYOUT_MAX_SOURCES) return false;
     size_t length = strlen(name) + 1u;
     char *copy = malloc(length);
@@ -2079,35 +2174,52 @@ static bool stock_discover_skipped_slot(const char *name, void *opaque) {
     return stock_discover_slot(name, false, opaque);
 }
 
-bool nk_memstick_plan_stock_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
-                                   size_t input_count, const NkMemstickHomebrewOwner *homebrew,
-                                   size_t homebrew_count, NkMemstickSavePlan *out) {
+static bool stock_plan_impl(const char *saves_root, const NkMemstickPlanInput *inputs,
+                            size_t input_count, const NkMemstickHomebrewOwner *homebrew,
+                            size_t homebrew_count, bool rescan, NkMemstickSavePlan *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     /* The inputs may already fill the limit: a rescan passes a plan's own sources back in.
        A name that would be one more is refused where it is added. */
     if (!saves_root || input_count > NK_MEMSTICK_LAYOUT_MAX_SOURCES ||
         (input_count && !inputs)) return false;
-    StockSlots slots = {calloc(NK_MEMSTICK_LAYOUT_MAX_SOURCES, sizeof(*slots.inputs)), 0u, false};
-    if (!slots.inputs) return false;
-    if (input_count) memcpy(slots.inputs, inputs, input_count * sizeof(*inputs));
-    slots.count = input_count;
     for (size_t i = 0; i < input_count; ++i) {
-        if (!slot_valid(inputs[i].slot)) {
-            free(slots.inputs);
-            return false;
-        }
+        if (!slot_valid(inputs[i].slot)) return false;
     }
-    bool ok = stock_known_slot(&slots, "unidentified", false) &&
-              nk_platform_list_dir_report_skipped(saves_root, stock_discover_slot,
-                                                  stock_discover_skipped_slot, &slots) &&
-              !slots.failed &&
-              nk_memstick_plan_legacy(saves_root, slots.inputs, slots.count,
-                                       homebrew, homebrew_count, out);
-    for (size_t i = input_count; i < slots.count; ++i) free((char *)slots.inputs[i].slot);
+    char saves[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    const bool have_paths = nk_platform_real_path(saves_root, saves, sizeof(saves)) &&
+                            nk_memstick_layout_paths(saves, &paths);
+    const bool have_layout = have_paths &&
+        nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK;
+    StockSlots slots = {calloc(NK_MEMSTICK_LAYOUT_MAX_SOURCES, sizeof(*slots.inputs)), 0u, false,
+                        have_layout ? &layout : NULL, &paths, rescan};
+    bool ok = slots.inputs != NULL;
+    /* A rescan keeps every slot its frozen plan names. A new plan leaves out a given slot the
+       user left out, while that folder is unchanged. */
+    for (size_t i = 0; ok && i < input_count; ++i) {
+        if (!rescan && stock_left_out(&slots, inputs[i].slot)) continue;
+        slots.inputs[slots.count++] = inputs[i];
+    }
+    const size_t given = slots.count;
+    ok = ok && stock_known_slot(&slots, "unidentified", false) &&
+         nk_platform_list_dir_report_skipped(saves_root, stock_discover_slot,
+                                             stock_discover_skipped_slot, &slots) &&
+         !slots.failed &&
+         nk_memstick_plan_legacy(saves_root, slots.inputs, slots.count,
+                                  homebrew, homebrew_count, out);
+    for (size_t i = given; slots.inputs && i < slots.count; ++i) free((char *)slots.inputs[i].slot);
     free(slots.inputs);
+    if (have_layout) nk_memstick_layout_free(&layout);
     if (ok) out->includes_stock_discovery = true;
     return ok;
+}
+
+bool nk_memstick_plan_stock_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
+                                   size_t input_count, const NkMemstickHomebrewOwner *homebrew,
+                                   size_t homebrew_count, NkMemstickSavePlan *out) {
+    return stock_plan_impl(saves_root, inputs, input_count, homebrew, homebrew_count, false, out);
 }
 
 static bool plan_unit_source(const NkMemstickPaths *paths, const NkMemstickPlanUnit *row,
@@ -2509,8 +2621,7 @@ static NkMemstickCollisionResult move_match_inventory_with_stick(const NkMemstic
     }
     NkMemstickSavePlan current;
     bool scanned = plan->includes_stock_discovery
-        ? nk_memstick_plan_stock_legacy(paths->saves, inputs, plan->source_count,
-                                       NULL, 0u, &current)
+        ? stock_plan_impl(paths->saves, inputs, plan->source_count, NULL, 0u, true, &current)
         : plan_legacy_impl(paths->saves, inputs, plan->source_count, NULL, 0u,
                            plan->complete_legacy_scope, &current);
     free(inputs);
@@ -2871,10 +2982,10 @@ static bool move_preflight_space(const NkMemstickPaths *paths, const NkMemstickS
     return true;
 }
 
-NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
-                                                   const NkMemstickSavePlan *initial,
-                                                   const char *written_by,
-                                                   char *err, size_t err_size) {
+static NkMemstickSharedResult shared_prepare(const char *saves_root,
+                                             const NkMemstickSavePlan *initial,
+                                             const char *written_by, bool promote,
+                                             char *err, size_t err_size) {
     char saves[NK_MAX_PATH];
     NkMemstickPaths paths;
     if (err && err_size) err[0] = '\0';
@@ -2938,6 +3049,8 @@ NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
     if (journal == NK_MEMSTICK_COLLISION_COPIED) {
         if (layout.schema_version != NK_MEMSTICK_LAYOUT_SCHEMA_VERSION || !plan.complete_legacy_scope)
             layout_error(err, err_size, "MIGRATION_JOURNAL_DAMAGED");
+        else if (!promote && nk_platform_path_missing(paths.stick))
+            result = NK_MEMSTICK_SHARED_MOVING;
         else if (move_promote(&paths, &plan, directory, hash, &layout, err, err_size))
             result = NK_MEMSTICK_SHARED_READY;
     } else if (result == NK_MEMSTICK_SHARED_REFUSED && (!err || !err_size || !err[0])) {
@@ -2945,6 +3058,113 @@ NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
     }
 done:
     nk_memstick_save_plan_free(&plan);
+    nk_memstick_layout_free(&layout);
+    return result;
+}
+
+NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
+                                                   const NkMemstickSavePlan *initial,
+                                                   const char *written_by,
+                                                   char *err, size_t err_size) {
+    return shared_prepare(saves_root, initial, written_by, true, err, err_size);
+}
+
+NkMemstickSharedResult nk_memstick_open_shared(const char *saves_root,
+                                                const NkMemstickSavePlan *initial,
+                                                const char *written_by,
+                                                char *err, size_t err_size) {
+    return shared_prepare(saves_root, initial, written_by, false, err, err_size);
+}
+
+NkMemstickCollisionResult nk_memstick_savedata_move_progress(const char *saves_root,
+                                                             size_t *groups_done,
+                                                             size_t *groups_total) {
+    if (!groups_done || !groups_total) return NK_MEMSTICK_COLLISION_INVALID;
+    *groups_done = *groups_total = 0u;
+    char saves[NK_MAX_PATH], directory[NK_MAX_PATH], checkpoint[NK_MAX_PATH], hash[65];
+    NkMemstickPaths paths;
+    if (!saves_root || !nk_platform_real_path(saves_root, saves, sizeof(saves)) ||
+        !nk_memstick_layout_paths(saves, &paths))
+        return NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
+    NkMemstickSavePlan plan = {0};
+    NkMemstickCollisionResult result = move_load_plan(&paths, directory, &plan, hash);
+    size_t next = 0u;
+    if (result == NK_MEMSTICK_COLLISION_COPIED)
+        result = layout_join(directory, SAVEDATA_MOVE_PROGRESS, checkpoint)
+            ? move_read_progress(checkpoint, hash, &plan, &next) : NK_MEMSTICK_COLLISION_IO;
+    if (result == NK_MEMSTICK_COLLISION_COPIED) {
+        for (size_t i = 0; i < plan.unit_count; ++i) {
+            if (plan.units[i].decision != NK_MEMSTICK_PLAN_STAGE) continue;
+            ++*groups_total;
+            if (i < next) ++*groups_done;
+        }
+    }
+    nk_memstick_save_plan_free(&plan);
+    return result;
+}
+
+NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
+                                                     const char *const *slots, size_t count,
+                                                     const char *reason, const char *written_by,
+                                                     char *err, size_t err_size) {
+    if (err && err_size) err[0] = '\0';
+    char saves[NK_MAX_PATH], journal[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    if (!saves_root || !nk_platform_real_path(saves_root, saves, sizeof(saves)) ||
+        !nk_memstick_layout_paths(saves, &paths) ||
+        !layout_join(paths.migration, SAVEDATA_MOVE_JOURNAL, journal)) {
+        layout_error(err, err_size, "SAVES_LAYOUT_IO");
+        return NK_MEMSTICK_LAYOUT_IO;
+    }
+    if (!count || !slots || !reason || !reason_valid(reason)) {
+        layout_error(err, err_size, "SAVES_LAYOUT_INVALID: no folder or no named reason");
+        return NK_MEMSTICK_LAYOUT_INVALID;
+    }
+    /* The plan is frozen once its journal exists: what it leaves out is decided. */
+    if (!nk_platform_path_missing(journal) || !nk_platform_path_missing(paths.stick) ||
+        !nk_platform_path_missing(paths.staging)) {
+        layout_error(err, err_size, "SAVES_LAYOUT_INVALID: the first move has already begun");
+        return NK_MEMSTICK_LAYOUT_INVALID;
+    }
+    NkMemstickLayout layout;
+    NkMemstickLayoutResult result = nk_memstick_layout_read(saves, &layout, err, err_size);
+    if (result == NK_MEMSTICK_LAYOUT_ABSENT) {
+        if (err && err_size) err[0] = '\0';
+        if (!written_by || !nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_MOVING, written_by)) {
+            layout_error(err, err_size, "SAVES_LAYOUT_INVALID: written_by");
+            return NK_MEMSTICK_LAYOUT_INVALID;
+        }
+        result = NK_MEMSTICK_LAYOUT_OK;
+    } else if (result != NK_MEMSTICK_LAYOUT_OK) {
+        return result;
+    } else if (layout.state != NK_MEMSTICK_STATE_MOVING) {
+        nk_memstick_layout_free(&layout);
+        layout_error(err, err_size, "SAVES_LAYOUT_INVALID: the stick is already in place");
+        return NK_MEMSTICK_LAYOUT_INVALID;
+    }
+    char directory[NK_MAX_PATH], file[NK_MAX_PATH], relative[NK_MAX_PATH];
+    for (size_t i = 0; result == NK_MEMSTICK_LAYOUT_OK && i < count; ++i) {
+        if (!slots[i] || !slot_valid(slots[i]) ||
+            !leave_record_paths(&paths, slots[i], directory, file, relative)) {
+            layout_error(err, err_size, "SAVES_LAYOUT_INVALID: a folder name the record cannot hold");
+            result = NK_MEMSTICK_LAYOUT_INVALID;
+            break;
+        }
+        LayoutText text = leave_record_text(saves, slots[i]);
+        bool written = !text.failed &&
+                       unit_ensure_layout_directory(saves, paths.migration) &&
+                       unit_ensure_layout_directory(paths.migration, directory) &&
+                       move_write(directory, file, &text, true) == NK_MEMSTICK_COLLISION_COPIED;
+        free(text.bytes);
+        if (!written) {
+            layout_error(err, err_size, "SAVES_LAYOUT_IO: the left-out folder's record");
+            result = NK_MEMSTICK_LAYOUT_IO;
+            break;
+        }
+        result = nk_memstick_layout_put_source(&layout, slots[i], NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE,
+                                               relative, reason, err, err_size);
+    }
+    if (result == NK_MEMSTICK_LAYOUT_OK) result = nk_memstick_layout_write(saves, &layout, err, err_size);
     nk_memstick_layout_free(&layout);
     return result;
 }
