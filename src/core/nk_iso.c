@@ -824,6 +824,10 @@ NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
             !is_directory || size == 0) {
             return NK_ISO_MODULE_WALK_INVALID_TREE;
         }
+        /* A module root that names a directory above it is a cycle before it is listed. */
+        if (lba == context.path_lbas[0] || lba == context.path_lbas[1]) {
+            return NK_ISO_MODULE_WALK_INVALID_TREE;
+        }
         context.directories_visited++;
         if (context.directories_visited > NK_ISO_MODULE_TREE_MAX_DIRECTORIES) {
             return NK_ISO_MODULE_WALK_DIRECTORY_LIMIT;

@@ -1960,7 +1960,7 @@ static void test_iso_walk_module_tree(const char *test_dir) {
             uint8_t *records = WALK_SECTOR(image, 19u + sector);
             off = sector == 0 ? walk_dot_records(records, 19, 18) : 0;
             for (uint32_t i = 0; i < 52u; i++, files++) {
-                char name[8];
+                char name[16];
                 snprintf(name, sizeof(name), "F%03u", (unsigned)files);
                 off = append_iso_record_test(records, off, (const uint8_t *)name, 4, 21, 0,
                                              false);
@@ -2024,15 +2024,17 @@ static void test_iso_walk_module_tree(const char *test_dir) {
         }
     }
 
-    /* 17. A cycle through the directories above the module root: a record two levels below
-     * USRDIR that names the disc root, and one three levels below it that names PSP_GAME. A
-     * record that names its own directory with another size is the same cycle. The file in
-     * front of each closing record is reported once: the cycle is not entered. */
+    /* 17. A cycle through the directories above the module root: a record three levels below
+     * USRDIR that names the disc root, and one that names PSP_GAME. From there the walk would
+     * not come back to a directory below the module root before the depth bound, so only the
+     * root's and PSP_GAME's own places on the path refuse them. A record that names its own
+     * directory with another size is the same cycle. The file in front of each closing record
+     * is reported once: the cycle is not entered. */
     printf("[HOSTILE_TEST] Walk subtest 17: cycles through the root, PSP_GAME and a resized self\n");
     fflush(stdout);
     {
         static const struct { uint32_t levels; uint32_t target_lba; uint32_t target_size; } loops[] = {
-            { 2, 17, WALK_SECTOR_SIZE },       /* USRDIR/C1/C2/LOOP -> the disc root */
+            { 3, 17, WALK_SECTOR_SIZE },       /* USRDIR/C1/C2/C3/LOOP -> the disc root */
             { 3, 18, WALK_SECTOR_SIZE },       /* USRDIR/C1/C2/C3/LOOP -> PSP_GAME */
             { 0, 19, 2u * WALK_SECTOR_SIZE },  /* USRDIR/LOOP -> USRDIR, with twice its size */
         };
@@ -2043,7 +2045,7 @@ static void test_iso_walk_module_tree(const char *test_dir) {
                 uint32_t lba = 19u + level;
                 off = walk_dot_records(WALK_SECTOR(image, lba), lba, lba - 1u);
                 if (level < loops[i].levels) {
-                    char name[8];
+                    char name[16];
                     snprintf(name, sizeof(name), "C%u", (unsigned)(level + 1u));
                     append_iso_record_test(WALK_SECTOR(image, lba), off, (const uint8_t *)name, 2,
                                            lba + 1u, WALK_SECTOR_SIZE, true);
@@ -2119,6 +2121,24 @@ static void test_iso_walk_module_tree(const char *test_dir) {
         assert(ctx.count == 0);
         free(image);
     }
+
+    /* 21. A module root whose own record names PSP_GAME is refused before it is listed: the
+     * file ahead of the USRDIR record in that directory is not reported as a member. */
+    printf("[HOSTILE_TEST] Walk subtest 21: a module root that names PSP_GAME\n"); fflush(stdout);
+    image = walk_image_new();
+    off = walk_dot_records(WALK_SECTOR(image, 17), 17, 17);
+    append_iso_record_test(WALK_SECTOR(image, 17), off, (const uint8_t *)"PSP_GAME", 8,
+                           18, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 18), 18, 17);
+    off = append_iso_record_test(WALK_SECTOR(image, 18), off, (const uint8_t *)"EARLY.PRX;1", 11,
+                                 22, 4, false);
+    append_iso_record_test(WALK_SECTOR(image, 18), off, (const uint8_t *)"USRDIR", 6,
+                           18, WALK_SECTOR_SIZE, true);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_root_names_psp_game.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+    assert(ctx.count == 0);
+    free(image);
 
     printf("[HOSTILE_TEST] nk_iso_reader_walk_module_tree tests PASSED!\n");
     fflush(stdout);
