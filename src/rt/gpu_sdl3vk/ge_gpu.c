@@ -7040,15 +7040,17 @@ static int tex_alpha_used(const GeState *g) {
 /* Whether this draw binds entry `e`'s chain: a transformed draw (through-mode HUDs, menus and
  * text keep level 0, as texture filtering's rule has it) that filters linearly when minified,
  * without the color test, and whose texture alpha, if it has any, is used. A color-tested draw
- * with a linear filter is drawn by the software renderer (color_test_colour_inexact), so the
- * color test rule only keeps that true if the GPU path ever takes such a draw: the test keys on
- * the guest's own texels. Rechecked at each bind for a render target that has since met the
- * texture. */
+ * with a linear filter is drawn on the GPU (#3283) and keys on the guest's own texels, the ones
+ * ge.c reads at level 0 (psp.frag ct_bilinear): a smoothed chain's texels would pass or fail the
+ * test at other pixels, so such a draw keeps level 0 (gpu-mips-mutant 5). Rechecked at each bind
+ * for a render target that has since met the texture. */
 static int tex_hm_applies(const TexEnt *e) {
     if (e->hm_levels < 2u || (e->hm_made && !e->hm_set) || s_tex_noscale || (s_ge->vtype & (1u << 23)) ||
         !(tex_filter_variant(s_ge->tex_filter) & 2u))
         return 0;
+#if SR_GPU_MIPS_MUTANT != 5
     if (color_test_active(s_ge)) return 0;
+#endif
     /* The alpha test keeps or drops each fragment by the sampled alpha, and the chain's alpha is a
      * plain mean: a far cut-out (foliage, a fence) would thin out or fill in, and the depth and
      * stencil it writes with it. Such a draw keeps level 0, so coverage is the game's own. */
@@ -8253,6 +8255,12 @@ static void build_state(int persp, int sprite, Batch *b) {
     }
     b->pc.cfg[1] = (int32_t)(((!clear && g->atest_enable) ? (g->atest & 0xFFFFFFu) : 1u /* ALWAYS */) |
                              (lodcfg << 24));
+    /* The color test's exact filter (psp.frag ct_bilinear) clamps or wraps each texel index as
+     * ge.c does: the U and V clamp bits ride in cfg.y bits 24-25, which only F_LODFRAG (never on
+     * under the color test, as mip levels keep it on ge.c) and a direct bind (below, the same
+     * bits) otherwise use. */
+    if ((flags & F_CTEST) && textured && !(flags & F_LODFRAG))
+        b->pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1)) << 24);
     b->pc.cfg[2] = (int32_t)g->minz;
     b->pc.cfg[3] = (int32_t)g->maxz;
     b->pc.texenv[0] = (float)(g->tex_env & 0xFF) / 255.0f;
@@ -8444,6 +8452,7 @@ typedef struct {
     int stencil_enable; uint32_t stencil_test, stencil_op;
     int fog_enable; uint32_t fog_color;
     uint32_t fbfmt;
+    uint32_t fbw;   /* build_state bounds the scissor by the stride (#2193) */
     int dither_enable; int8_t dith[4][4];
     int logic_op_enable; uint32_t logic_op;   /* BL_LOGIC (#3285) */
     int persp, sprite;
@@ -8483,6 +8492,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->stencil_test = g->stencil_test; o->stencil_op = g->stencil_op;
     o->fog_enable = g->fog_enable; o->fog_color = g->fog_color;
     o->fbfmt = g->fbfmt;
+    o->fbw = g->fbw;
     o->dither_enable = g->dither_enable;
     memcpy(o->dith, g->dith, sizeof(o->dith));
 #if SR_GPU_LOGIC_MUTANT != 7
@@ -8770,10 +8780,18 @@ static int interlock_orders(const Batch *b) {
     return s_dst_interlock && s_cur && s_cur->rmw_set && s_cur->fb_rmw && !rmw_refuses(b);
 }
 
+/* Set when ge.c is handed a primitive (software_fallback_handover), cleared when the GPU queues
+ * one (append): ge.c drew the last primitive, into the colour buffer at `fbp`. */
+static struct {
+    int on;
+    uint32_t fbp;
+} s_soft_last;
+
 static void append(Batch *b, uint32_t first, uint32_t count) {
     if (__builtin_expect(s_wing_dst != NULL, 0)) { append_wing(b, first, count); return; }
     if (s_cpu_profile) s_cpu_profile_stats.append_calls++;
     if (b->sw <= 0 || count == 0) return;
+    s_soft_last.on = 0;
     sr_vram_mark_renderer_pending();
     if (g_ace_on && s_cur) ace_note_target_draw(s_cur->fba);
     if ((((uint32_t)b->pc.cfg[0] >> 8) & F_SHBLEND) && sr_perf_enabled)
@@ -8921,12 +8939,14 @@ static int gpu_state_unsupported_reason(void) {
     return -1;
 }
 
-/* psp.frag runs the color test on the colour it stores, which equals ge.c's only where that colour
- * is not computed in floating point: a flat or per-pixel colour, no interpolated fog factor, and
- * either no texture or a nearest-sampled texel passed through unchanged (REPLACE, or DECAL without
- * texture alpha) with no mip levels. Elsewhere (a Gouraud-interpolated triangle colour, fog in
- * transform mode, a modulated, blended or added texel, or a filtered one) the two can differ by 1,
- * and the colour key turns that into a pixel kept or dropped, so such draws stay on ge.c.
+/* psp.frag runs the color test on the colour ge.c's would be: under the test it computes the
+ * texture function in integers as ge.c shade() does, and, where TEXFILTER is linear both ways,
+ * filters the texel as ge.c sample_level_f does, in integers from the four texels (#3283). Three
+ * inputs it cannot reproduce exactly stay on ge.c: a Gouraud-interpolated triangle colour (ge.c
+ * interpolates it in its own float arithmetic and truncates), the fog factor of transform mode
+ * (interpolated the same way), and a filter ge.c chooses per pixel: mip levels, or one TEXFILTER
+ * field linear and the other nearest, which ge.c picks between by the texel footprint. The colour
+ * key turns a colour 1 away into a pixel kept or dropped, so those draws stay on ge.c.
  * `interp`: the primitive's vertex colours differ, so Gouraud shading interpolates them (a
  * triangle: tri_colours_vary; T&L, whose colours the vertex shader computes: always);
  * `persp`: transform mode. */
@@ -8936,11 +8956,24 @@ static int color_test_colour_inexact(int interp, int persp) {
     if (interp && g->shade_gouraud) return 1;
     if (persp && g->fog_enable) return 1;
     if (g->tex_enable && g->tex_addr) {
-        const uint32_t tf = g->tex_func & 7u;
-        if (ge_tex_mip_active(g) || tex_filter_variant(g->tex_filter) != 0u) return 1;
-        if (!(tf == 3u || (tf == 1u && !(g->tex_func & 0x100u)))) return 1;
+        if (ge_tex_mip_active(g)) return 1;
+        const unsigned filter = tex_filter_variant(g->tex_filter);
+        if (filter == 1u || filter == 2u) return 1;
     }
     return 0;
+}
+
+/* Whether a primitive under the color test goes to ge.c: one whose colour psp.frag cannot
+ * reproduce (color_test_colour_inexact), and also one it can while ge.c drew the last primitive
+ * into the same colour buffer. ge.c draws that one exactly too, and handing the target back to
+ * the GPU for it would cost a readback at the next inexact one: a mesh whose flat triangles
+ * (exact) and Gouraud ones (not) alternate, or exact sprites between inexact draws, would
+ * otherwise hand the target back and forth, one readback per switch. A primitive the GPU draws
+ * ends the run, so a run of exact draws stays on the GPU. */
+static int color_test_soft(int interp, int persp) {
+    if (!color_test_active(s_ge)) return 0;
+    if (color_test_colour_inexact(interp, persp)) return 1;
+    return s_soft_last.on && s_soft_last.fbp == s_ge->fbp;
 }
 
 /* Do a triangle's vertex colours differ? One whose three vertices carry one colour is flat under
@@ -9005,6 +9038,8 @@ static int software_fallback_handover(int reason) {
         return software_fallback_refused("ge.c's depth buffer could not take the current depth surface");
     if (d && !depth_to_cpu(d))
         return software_fallback_refused("the GPU's depth could not be read back into ge.c's depth buffer");
+    s_soft_last.fbp = s_ge->fbp;
+    s_soft_last.on = 1;
     return 1;
 }
 
@@ -9262,10 +9297,14 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
     Batch b;
-    /* Under the color test the verdict depends on this triangle's vertex colours, so the cached
-     * state serves only a triangle the test can take on the GPU. */
-    const int soft_ctest = __builtin_expect(s_ge->color_test_enable != 0, 0) &&
-                           color_test_colour_inexact(tri_colours_vary(A, B, C), persp);
+    /* Under the color test the verdict depends on this triangle's vertex colours (and on where the
+     * last primitive went: color_test_soft), so the cached state serves only a triangle the test
+     * can take on the GPU. A wing primitive is dropped rather than handed to ge.c (wing_state), so
+     * it is judged by exactness alone. */
+    const int ctest_on = __builtin_expect(s_ge->color_test_enable != 0, 0);
+    const int vary = ctest_on && tri_colours_vary(A, B, C);
+    const int soft_ctest = ctest_on && (s_wing_dst ? color_test_colour_inexact(vary, persp)
+                                                   : color_test_soft(vary, persp));
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest, &b)) return cpu_profile_hook_leave(1);
     } else if (!soft_ctest && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
@@ -9397,7 +9436,7 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     }
     cpu_profile_hook_enter();
     const int fb = fallback_hook_result(software_fallback_begin_counted(
-        color_test_colour_inexact(1, 1) ? GEGPU_FALLBACK_COLOR_TEST : -1, 0));
+        color_test_soft(1, 1) ? GEGPU_FALLBACK_COLOR_TEST : -1, 0));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     static int nocull = -1;
     if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
@@ -9452,7 +9491,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 1, color_test_colour_inexact(0, persp), &b)) return cpu_profile_hook_leave(1);
     } else {
-        const int fb = fallback_hook_result(software_fallback_begin(color_test_colour_inexact(0, persp)
+        const int fb = fallback_hook_result(software_fallback_begin(color_test_soft(0, persp)
                                                                     ? GEGPU_FALLBACK_COLOR_TEST : -1));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         state_get(persp, 1, &b);

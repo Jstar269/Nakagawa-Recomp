@@ -1789,8 +1789,8 @@ native-core-tests: tex-mips-selftest tex-mips-mutant
 # device, read at device resolution (tex_mips_gpu_selftest.inc): a minified single-level CLUT texture
 # samples the chain, the level of detail follows the render scale (level 0 alone, pixel for pixel,
 # from 2x), a second palette gets its own chain, a rewrite rebuilds it, contents seen before take
-# their cached chain, a colour-keyed edge takes no key colour, through-mode and alpha-unused draws
-# keep level 0, and a color-tested draw stays with the software renderer. It runs at render scales
+# their cached chain, a colour-keyed edge takes no key colour, through-mode, alpha-unused and
+# color-tested draws keep level 0 (the color-tested one on the GPU, no fallback). It runs at render scales
 # 4, 2 and 1, with 16x texture filtering, and once with mips off, where the minified cell must show
 # level 0's aliasing and no chain may exist. Exit 77 (SKIP) without Vulkan.
 GPU_MIPS_LINE := v1;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off
@@ -1814,14 +1814,15 @@ gpu-mips-selftest: shader-verify $(RT_GE_O)
 # order that aborted a title in the Vulkan loader once a submit had closed s_cmd), 2 builds the chain
 # at every decode instead of at the first bind it applies to (both the deferred cell), 3 gives an
 # entry chain levels with the key off (the key-off cell, in a run without mips), 4 keys the budget
-# window on host presents instead of guest flips (the budget-tx cell).
+# window on host presents instead of guest flips (the budget-tx cell), 5 lets a color-tested draw bind
+# a chain (the gates cell).
 gpu-mips-mutant: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for n in 1 2 3 4; do \
+	@for n in 1 2 3 4 5; do \
 		args='--scale 4'; \
 		case $$n in 1) want='Invalid commandBuffer';; 2) want='want no build for the through-mode draw (BAD)';; \
 			3) want='[key off]: the image has chain levels'; args="--scale 4 --ace $(GPU_MIPS_LINE);af=0";; \
-			4) want='gpu mips selftest [budget-texels]:';; esac; rc=0; \
+			4) want='gpu mips selftest [budget-texels]:';; 5) want='color test BAD';; esac; rc=0; \
 		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_MIPS_SELFTEST -DSR_GPU_MIPS_MUTANT=$$n \
 			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
 			-o $(BUILD_DIR)/gpu_mips_mutant_$$n.exe \
