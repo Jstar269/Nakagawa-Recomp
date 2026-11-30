@@ -837,9 +837,10 @@ class GpuSelftestHiddenWindowTests(unittest.TestCase):
         for dropped in ("gpu-capture-selftest", "gpu-texscale-selftest", "ge-first-bad-draw-selftest"):
             with self.subTest(dropped=dropped):
                 self.assertIn(dropped, listed)
-                kept = " ".join(t for t in listed if t != dropped)
-                regressed = re.sub(rf"(?m)^{HIDDEN_WINDOW_LIST} :=(?:.*\\\n)*.*$",
-                                   lambda _: f"{HIDDEN_WINDOW_LIST} := {kept}", self.makefile, count=1)
+                span = re.search(rf"(?m)^{HIDDEN_WINDOW_LIST} :=(?:.*\\\n)*.*$", self.makefile)
+                assert span is not None
+                definition = f"{HIDDEN_WINDOW_LIST} := " + " ".join(t for t in listed if t != dropped)
+                regressed = self.makefile[:span.start()] + definition + self.makefile[span.end():]
                 missing = _hidden_window_targets(regressed) - set(_listed_hidden_window_targets(regressed))
                 self.assertEqual(missing, {dropped})
 
@@ -874,7 +875,7 @@ class GpuSelftestHiddenWindowTests(unittest.TestCase):
                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                seen = re.findall(r"child SR_WINDOW_HIDDEN=\[([^\]]*)\]", proc.stdout)
+                seen: list[str] = re.findall(r"child SR_WINDOW_HIDDEN=\[([^\]]*)\]", proc.stdout)
                 self.assertEqual(len(seen), 1, proc.stdout + proc.stderr)
                 return seen[0]
 
