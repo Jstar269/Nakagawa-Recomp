@@ -7477,7 +7477,8 @@ static int coherence_run_fallback_reasons(void) {
      * any pixel, or mip levels, stays on ge.c. The footprint decides the pick: the through-mode
      * line, 8 pixels long, steps 0.5 texel per pixel (magnified) or 3 (minified); the transform-mode
      * line is magnified at its first pixel and minified at its last (rw from 1 to 1/8, u/rw from 0
-     * to 16). A modulated texel under the colour test is psp.frag's inexact colour. */
+     * to 16). Under the colour test a line keeps REPLACE on the GPU and a modulated texel on ge.c
+     * (line_tex_forced: no line list tests another function under it). */
     struct { const char *what; uint32_t tflt, tfunc; int mips, ctest, persp; float du, rw1; int want; } lt[] = {
         {"line nearest", 0x000u, 3u, 0, 0, 0, 4.0f, 1.0f, -1},
         {"line both linear", 0x101u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE},

@@ -9757,6 +9757,14 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
             if (minified ? min_lin : mag_lin) return GEGPU_FALLBACK_LINE;
         }
     }
+    /* Under the color test a textured line keeps the texture functions whose texel reaches the
+     * test unchanged, REPLACE and DECAL without texture alpha: the line lists test no other
+     * function under it, so the integer texture functions psp.frag runs for triangles and
+     * sprites (#3283) wait for a line cell of their own. */
+    if (color_test_active(g)) {
+        const uint32_t tf = g->tex_func & 7u;
+        if (!(tf == 3u || (tf == 1u && !(g->tex_func & 0x100u)))) return GEGPU_FALLBACK_COLOR_TEST;
+    }
     return color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
 }
 
