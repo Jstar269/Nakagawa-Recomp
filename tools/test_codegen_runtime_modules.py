@@ -646,6 +646,71 @@ class RuntimeModuleBoundaries(unittest.TestCase):
         self.assertRegex(out.read_text(encoding="ascii"),
                          r'"code overlay cannot be translated: MWo3 header sizes do not add up')
 
+    def test_code_overlay_translates_post_data_constructors(self):
+        # Some MWo3 overlays place their constructors after .data, right before the init
+        # array. The span from the lowest post-data constructor to init_lo must be
+        # executable code, translated and placed in the dispatch table, while the data
+        # before it stays non-code.
+        data, entry, ctors, data_lo, init_lo, _memsz = post_data_ctor_code_overlay()
+        elf = Elf(data)
+        ranges = exec_ranges(elf)
+        self.assertTrue(in_ranges(entry, ranges))
+        for ctor in ctors:
+            self.assertTrue(in_ranges(ctor, ranges), f"constructor 0x{ctor:08x} must be executable")
+        self.assertFalse(in_ranges(data_lo, ranges), "data before constructors must not be executable")
+        self.assertFalse(in_ranges(init_lo, ranges), "init array itself must not be executable")
+
+        path = self.root / "PostDataCtor.ovl"
+        path.write_bytes(data)
+        out = self.root / "out" / "g_recomp.c"
+        out.parent.mkdir()
+        status, _out, err = run_codegen([
+            str(self.main), str(out), "--base=0x08940000", f"--extra-elf={path}@runtime"])
+        self.assertEqual(status, 0, err)
+        main_c = out.read_text(encoding="ascii")
+        prefix = f"l{codegen.fnv1a64(data):016x}"
+        library = (out.parent / f"nk_lib_{codegen.fnv1a64(data):016x}.c").read_text(encoding="ascii")
+        self.assertIn(f"void {prefix}_{entry:08x}(CpuState *s)", library)
+        self.assertIn(f"{{ 0x{ctors[0]:08x}u, 0x{init_lo:08x}u }},", main_c,
+                      "post-data constructor span must be registered as executable")
+        for ctor in ctors:
+            self.assertIn(f"void {prefix}_{ctor:08x}(CpuState *s)", library)
+            self.assertRegex(main_c, rf"\{{ 0x{ctor:08x}u, \d+u, {prefix}_{ctor:08x} \}},",
+                             "each post-data constructor must be in the dispatch table")
+
+    def test_code_overlay_refuses_init_array_entry_outside_code(self):
+        # An init-array entry that is non-zero and does not point (word-aligned) into
+        # .text or the post-data constructor span before init_lo is refused at analysis
+        # time rather than turning into a runtime dispatch miss.
+        data, _entry, ctors, _data_lo, init_lo, _memsz = post_data_ctor_code_overlay()
+        init_off = init_lo - OVERLAY_LINK
+        bad_targets = [
+            ("header", OVERLAY_LINK),
+            ("init_array", init_lo),
+            ("trailing_data", init_lo + 12),
+            ("outside_overlay", 0x09000000),
+            ("unaligned_ctor", ctors[0] + 2),
+        ]
+        for label, bad_addr in bad_targets:
+            with self.subTest(label=label, bad_addr=hex(bad_addr)):
+                mutated = bytearray(data)
+                struct.pack_into("<I", mutated, init_off, bad_addr)
+                with self.assertRaisesRegex(ValueError, "MWo3 init array entry"):
+                    analyzer.check_code_overlay(bytes(mutated))
+
+        # Verify codegen surfaces the refusal as a named descriptor.
+        mutated = bytearray(data)
+        struct.pack_into("<I", mutated, init_off, 0x09000000)
+        path = self.root / "BadInit.ovl"
+        path.write_bytes(bytes(mutated))
+        out = self.root / "out" / "g_recomp.c"
+        out.parent.mkdir()
+        status, _out, err = run_codegen([
+            str(self.main), str(out), "--base=0x08940000", f"--extra-elf={path}@runtime"])
+        self.assertEqual(status, 0, err)
+        self.assertRegex(out.read_text(encoding="ascii"),
+                         r'"code overlay cannot be translated: MWo3 init array entry 0x09000000')
+
 
     def test_each_module_entry_is_walked_once(self):
         # The body and its translated-word count come from one control-flow walk. A
@@ -1207,6 +1272,35 @@ def basic_code_overlay():
                          data_lo, data_lo + 4) + b"Title.ovl".ljust(0x20, b"\0")
     image = header + text + data
     return image, entry, ctor, len(image) + 0x10
+
+
+def post_data_ctor_code_overlay():
+    """An MWo3 code overlay whose constructors live after .data, right before .init_array.
+
+    Layout: 0x40 header, 0x10 primary text (one entry function), 8 bytes of data,
+    0x18 bytes of post-data constructors (two functions, listed out of order in the
+    init array with a null sentinel), 12 bytes of init_array, 4 bytes of trailing data,
+    and 0x10 bytes of bss. Returns (bytes, entry, [ctor1, ctor2], data_lo, init_lo, memsz)."""
+    entry = OVERLAY_LINK + 0x40
+    text_words = [0x27BDFFF0, 0x03E00008, 0x27BD0010, 0x00000000]  # addiu sp,-16; jr ra; addiu sp,16
+    text = b"".join(struct.pack("<I", w) for w in text_words)
+    data_lo = OVERLAY_LINK + 0x40 + len(text)
+    lead_data = struct.pack("<II", 0x11223344, 0x55667788)
+    ctor1 = data_lo + len(lead_data)
+    ctor2 = ctor1 + 12
+    ctor_words = [
+        0x24020009, 0x03E00008, 0x00000000,  # addiu v0,zero,9; jr ra; nop
+        0x2402000B, 0x03E00008, 0x00000000,  # addiu v0,zero,11; jr ra; nop
+    ]
+    ctor_code = b"".join(struct.pack("<I", w) for w in ctor_words)
+    init_lo = ctor1 + len(ctor_code)
+    init_array = struct.pack("<III", ctor2, 0, ctor1)
+    trailing_data = struct.pack("<I", 0xAABBCCDD)
+    data = lead_data + ctor_code + init_array + trailing_data
+    header = struct.pack("<4s7I", b"MWo3", 1, OVERLAY_LINK, len(text), len(data), 0x10,
+                         init_lo, init_lo + len(init_array)) + b"PostData.ovl".ljust(0x20, b"\0")
+    image = header + text + data
+    return image, entry, [ctor1, ctor2], data_lo, init_lo, len(image) + 0x10
 
 
 FIXED_LINK = 0x08B00000
