@@ -352,13 +352,31 @@ def code_overlay_layout(data):
     return layout
 
 
+def code_overlay_constructor_lo(data, layout):
+    """Where an MWo3 overlay's code after the data starts: its init_lo when there is none.
+
+    Some overlays keep the constructors their init array lists after the data, right
+    before the array, so the code runs from the lowest such constructor to the array.
+    Every entry must name a word in the text or that span; any other target is refused
+    by name here, not left to miss at dispatch. ValueError if one is invalid."""
+    ctor_lo = layout.init_lo
+    for slot in range(layout.init_lo, layout.init_hi, 4):
+        target, = struct.unpack_from("<I", data, slot - layout.load)
+        if target & 3 or not layout.text_lo <= target < layout.init_lo:
+            raise ValueError(f"MWo3 invalid init-array target 0x{target:08x} at 0x{slot:08x}")
+        if target >= layout.data_lo:
+            ctor_lo = min(ctor_lo, target)
+    return ctor_lo
+
+
 def code_overlay_elf(data):
     """A fixed-address ELF32 image of an MWo3 overlay, for the analyzer and code generator.
 
     One PT_LOAD maps the whole file at its load address (bss included), and the sections
     name the text, data, init array and bss, so the analysis treats the overlay exactly as
-    it treats a fixed-address module: the text is the only code, and the init array and
-    data pointer tables seed functions. Nothing is relocated.
+    it treats a fixed-address module. When the init array names constructors beyond the
+    declared text, a second .text section runs from the lowest such address to the init
+    array. The init array and data pointer tables seed functions. Nothing is relocated.
 
     A fixed-address ELF overlay (ELF type 0xFFA8) becomes the same kind of image, with its
     one segment named .text: nothing in the file separates its code from its data, so the
@@ -372,10 +390,16 @@ def code_overlay_elf(data):
             sections.append((b".bss", 8, 0x3, load + filesz, None, memsz - filesz))
         return _fixed_address_elf(load, segment, memsz, sections)
     layout = code_overlay_layout(data)
+    ctor_lo = code_overlay_constructor_lo(data, layout)
     sections = [(b".text", 1, 0x6, layout.text_lo, CODE_OVERLAY_HEADER_BYTES, layout.text_size)]
-    if layout.data_size:
-        sections.append((b".data", 1, 0x3, layout.data_lo, layout.data_lo - layout.load,
-                         layout.data_size))
+    data_spans = [(layout.data_lo, layout.file_end)]
+    if ctor_lo < layout.init_lo:
+        sections.append((b".text", 1, 0x6, ctor_lo, ctor_lo - layout.load,
+                         layout.init_lo - ctor_lo))
+        data_spans = [(layout.data_lo, ctor_lo), (layout.init_lo, layout.file_end)]
+    for lo, hi in data_spans:
+        if lo < hi:
+            sections.append((b".data", 1, 0x3, lo, lo - layout.load, hi - lo))
     if layout.init_hi > layout.init_lo:
         sections.append((b".init_array", 14, 0x3, layout.init_lo, layout.init_lo - layout.load,
                          layout.init_hi - layout.init_lo))

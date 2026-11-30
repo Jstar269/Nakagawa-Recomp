@@ -5937,7 +5937,11 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
             layout = code_overlay_layout(data)
             module.overlay_check_len = layout.check_bytes
             module.overlay_check_fnv1a64 = fnv1a64(data[:layout.check_bytes])
-        data = code_overlay_elf(data)
+        try:
+            data = code_overlay_elf(data)
+        except ValueError as exc:
+            module.unsupported_reason = f"code overlay cannot be translated: {exc}"
+            return module
     try:
         relocations = prx_reloc_model.model_relocations(data, name)
     except prx_reloc_model.RelocationModelError as exc:
