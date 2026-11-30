@@ -3,9 +3,10 @@
 The policy for AI agents and human contributors in this repository. Scoped instruction files (`CLAUDE.md`,
 `.github/copilot-instructions.md`, `.github/instructions/c-generated.instructions.md`) may add guidance but never
 weaken a rule here; there is no nested `AGENTS.md`
-([how tools read this file](docs/AI_USAGE.md#how-each-tool-reads-these-rules)). Personal instruction files and tool settings stay
-untracked. The maintainer keeps the rules for their own agents and workspace outside this repository; those rules
-only add to this file and never relax it.
+([how tools read this file](docs/AI_USAGE.md#how-each-tool-reads-these-rules)). Personal instruction files and tool
+settings stay untracked. The maintainer keeps the rules for their own agents and workspace outside this repository;
+those rules only add to this file and never relax it. Where this file says to read a linked section before a kind
+of change, that section's rules are part of this policy and bind that change.
 
 ## Where to start
 
@@ -63,11 +64,11 @@ the cited section has the full rule.
   agent's topic branch on `origin` (Section 8).
 - Its [template](.github/PULL_REQUEST_TEMPLATE.md) is filled in: the issue, what was wrong and what each change
   does, scope, uncertainty, private-input and hardware status, blockers, and the exact commands run with results
-  and the checks not run. "CI is green" is not a result; a local pass is not hosted CI.
+  and the checks not run. "CI is green" is not a result.
 - A pull request that finishes its issue says `Closes #123` in its body. `Tracks #123` is only for an issue that
-  stays open after the pull request lands, such as an umbrella. The keyword
-  goes in the body: GitHub closes the issue when a pull request that lands alone is merged, and the integrator
-  closes it when the pull request lands in a batch, which leaves the pull request closed rather than merged.
+  stays open after the pull request lands, such as an umbrella. The keyword goes in the body: GitHub closes the
+  issue when a pull request that lands alone is merged, and the integrator closes it when the pull request lands
+  in a batch, which leaves the pull request closed rather than merged.
 - Every AI-assisted commit ends with its `Assisted-by:` line (Section 4). The submitter confirms in the template
   the right to submit under GPL-3.0-or-later. A DCO sign-off is optional and only the person adds it
   ([DCO policy](docs/DCO_POLICY.md)); the agent never does.
@@ -177,21 +178,17 @@ swaps, cables) are the person's, never simulated or assumed, and the device writ
   at most, with the game's sound) of a title running in Nakagawa, each checked for personal data and noting that
   the game belongs to its publisher, no game data is in the repository, and users need their own copy. Raw
   captures stay private.
-- **Decryption and firmware**, as in PPSSPP ([details](docs/SETUP.md)): a user's own game is decrypted locally into
-  the private per-title folder and stays there. Key literals live only in `src/core/nk_psp_builtin_keys.c`.
-  Console-bound values (fuse ID, secure-install ID, licence files) come only from the user and are never
-  committed. The project ships no firmware or firmware-only key and never decrypts firmware, even privately. The
-  boundary refuses PSP system software before any decryption step: updater PSAR archives and the IPL's bare
-  KIRK form by form, the tags on its refusal list (those of the Media Engine image, the system-menu index,
-  updater files and the `flash0` module tags that list names) by tag, and a disc's `PSP_GAME/SYSDIR/UPDATE`
-  folder by path, when it reads from that image; it carries no key for the kernel, VSH, updater, Media Engine
-  or system-menu tags on its refusal list ([how](docs/SETUP.md#encrypted-executables)). A library module a
-  game ships on its own disc is part of that
-  game, even under a tag a firmware module also carries: the boundary opens it only when it reads it itself
-  from `PSP_GAME/USRDIR` of the user's game disc image, and refuses as firmware the same bytes from any other
-  source and anything it is asked to read from that image's `PSP_GAME/SYSDIR/UPDATE` folder; a disc image
-  carries no signature the boundary can check, so this is a rule about the source, not proof of it. A user's
-  plain `flash0` files (such as fonts) stay local, never committed, packaged or uploaded.
+- **Decryption and firmware**, as in PPSSPP: a user's own game is decrypted locally into the private per-title
+  folder and stays there. Key literals live only in `src/core/nk_psp_builtin_keys.c`. Console-bound values (fuse
+  ID, secure-install ID, licence files) come only from the user and are never committed. The project ships no
+  firmware or firmware-only key and never decrypts firmware, even privately: before any decryption step the
+  boundary refuses PSP system software by form, by tag and by a disc's `PSP_GAME/SYSDIR/UPDATE` path, and it
+  carries no key for the kernel, VSH, updater, Media Engine or system-menu tags on its refusal list. A library
+  module a game ships on its own disc is part of that game, even under a tag a firmware module also carries; the
+  boundary opens it only when it reads it itself from `PSP_GAME/USRDIR` of the user's game disc image. Before
+  changing the decryption boundary, its refusal list, its keys or how it establishes where a file came from, read
+  [Encrypted executables](docs/SETUP.md#encrypted-executables). A user's plain `flash0` files (such as fonts) stay
+  local, never committed, packaged or uploaded.
 - Treat `place_game_here/`, `logs/`, `memstick/`, `keys/`, `oracle/`, `fs/`, `build/`, and local third-party
   material as sensitive. Never run `git clean -fdx` where inputs exist.
 - Public CI and private title routes are different evidence classes. Missing private or oracle inputs are
@@ -273,9 +270,8 @@ evidence; report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 - Ready means finished, not approved. A correction after Ready is pushed to the same PR, which stays Ready: the new
   head needs its hosted checks passing again for its tier and, when the correction is substantive (resolving a real
   conflict in content that is not generated included), a fresh review of that head; a PR already handed to
-  integration is taken back until then. A clean merge
-  of `main`, or one whose conflicts are only generated content, by the author or the integrator, is not a
-  substantive correction.
+  integration is taken back until then. A clean merge of `main`, or one whose conflicts are only generated
+  content, by the author or the integrator, is not a substantive correction.
 - Group related work in one PR, unrelated changes in separate PRs; never stack PRs.
 - An author merges `main` only for a real conflict in content that is not generated, or when the maintainer or the
   integrator asks; not for GitHub's `BEHIND` state, a `CI_DEFINITION_BEHIND` verdict, or a conflict confined to
