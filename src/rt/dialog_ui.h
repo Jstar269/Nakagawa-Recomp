@@ -5,8 +5,17 @@
  * runtime shows one, the message dialog's cancel rule, and the savedata list chooser.
  *
  * The message dialog's state machine is msgdialog_overlay.c, imported from pataport
- * (src/rt/PROVENANCE.md). This file is project-authored and adds what that import does not
- * carry:
+ * (src/rt/PROVENANCE.md). This file adds what that import does not carry.
+ *
+ * Adapted in part from pataport (https://github.com/AlessioGiacobbe/pataport,
+ * GPL-3.0-or-later), revision 8c47d59a93d52e25e4611635311ae8b0e7428bd5,
+ * src/rt/msgdialog_overlay.h by Danilo Civati and Alessio Giacobbe: the shape and the names
+ * of the instance API (reset, open, press, pad) and of the session API (open request, poll,
+ * abandon, active, view), and the rule that the held pad state outlives a request. Modified
+ * for Nakagawa Recomp, November 2026: the save list, its questions, the policy and the
+ * cancel rule are new here.
+ *
+ * It adds:
  *
  *   - the policy (dialog_ui_wanted): a dialog waits on a person only when one is at a visible
  *     window. A hidden window (SR_WINDOW_HIDDEN), a headless presenter and an automated run

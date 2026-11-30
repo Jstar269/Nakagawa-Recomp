@@ -7,6 +7,12 @@
  * cursor on No), one press per pad sample, the message dialog that refuses Circle, and the
  * session the HLE dialogs poll. Pure C with no window, no SDL and no game data, so it runs on
  * every host. Synthetic rows only.
+ *
+ * Adapted in part from pataport (https://github.com/AlessioGiacobbe/pataport,
+ * GPL-3.0-or-later), revision 8c47d59a93d52e25e4611635311ae8b0e7428bd5,
+ * tests/native/msgdialog_overlay_selftest.c by Danilo Civati: the CHECK macro, the check and
+ * failure counters and the units() helper. Modified for Nakagawa Recomp, November 2026: every
+ * case is new here.
  */
 #include "dialog_ui.h"
 

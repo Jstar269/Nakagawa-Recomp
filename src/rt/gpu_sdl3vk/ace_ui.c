@@ -575,7 +575,7 @@ static float dialog_panel_width(float logical_w) {
 
 /* The message dialog: an optional heading (the save a question is about), the message wrapped
  * to at most ACE_UI_DIALOG_LINES lines, OK alone or Yes and No with the cursor's highlighted,
- * and the controls. An error dialog shows its code, as the console's does. */
+ * and the controls. An error dialog shows its code. */
 static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverlay *d,
                           const char *head, float logical_w, int high_contrast) {
     const float panel_w = dialog_panel_width(logical_w);

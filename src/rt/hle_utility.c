@@ -460,8 +460,8 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         size = s_dlg_param_size;
         generation = s_dlg_generation;
     } else if (s_dlg_status == 2 && s_dlg_list_waiting) {
-        /* The list a person is choosing from keeps the dialog RUNNING, as a PSP's does; each
-         * Update polls the choice (#3389). */
+        /* The list a person is choosing from keeps the dialog RUNNING; each Update polls the
+         * choice (#3389). */
         param = s_dlg_param;
         size = s_dlg_param_size;
         generation = s_dlg_generation;
@@ -629,10 +629,12 @@ static uint32_t msg_dialog_default_answer(uint32_t param) {
 }
 
 /* The message as UTF-16 units for the in-window dialog (msgdialog_overlay.h). PSPSDK
- * psputility_msgdialog.h: `char message[512]` at +0x3c, UTF-8, so the field is [+0x3c, +0x23c)
- * and a message with no terminator ends at the field's end, never in the options word after it
- * (pataport 8c47d59a set the same bound for its own reader). A byte sequence that is not UTF-8,
- * or that the field's end cuts short, reads as U+FFFD. `max` units with the terminator. */
+ * psputility_msgdialog.h declares `char message[512]` between errorValue (+0x38) and options
+ * (+0x23c), so the field is [+0x3c, +0x23c) and a message with no terminator ends at the
+ * field's end, never in the options word after it (the bound is pataport 8c47d59a's, set there
+ * for its own reader). Reading the bytes as UTF-8 is a project choice, UNMEASURED on a PSP: the
+ * SDK says only `char`. A byte sequence that is not UTF-8, or that the field's end cuts short,
+ * reads as U+FFFD. `max` units with the terminator. */
 #define MSG_DIALOG_MESSAGE_AT    0x3cu
 #define MSG_DIALOG_MESSAGE_BYTES 0x200u
 static void msg_dialog_read_message(uint32_t param, uint16_t *out, int max) {
@@ -668,7 +670,11 @@ static void msg_dialog_read_message(uint32_t param, uint16_t *out, int max) {
 
 /* Open the in-window dialog for this message. Returns 1 when a person can now answer it. The
  * block is the size InitStart proved: a V1 block has no options word, so it is an OK dialog.
- * PSPSDK MODE_ERROR is 0 (+0x34), and the error dialog shows its code (+0x38).
+ * PSPSDK psputility_msgdialog.h: mode at +0x34 with PSP_UTILITY_MSGDIALOG_MODE_ERROR 0, and
+ * errorValue at +0x38; showing the code as "Game error 0x..." is a project choice (what a PSP
+ * shows for an error code is UNMEASURED). Which button Circle answers is the overlay's choice
+ * too (msgdialog_overlay.c, from pataport: No on a yes/no dialog, nothing on an OK dialog),
+ * UNMEASURED on a PSP; the SDK also names a BACK answer (3) that this model never writes.
  *
  * Option bit 0x80 on a V3 block takes Circle away, so the person must choose a button.
  * PPSSPP-derived, not PSP-measured: PPSSPP 9e430c9729d2c0db6aeb0563d662a6f2c5a7a209,
@@ -727,8 +733,11 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         generation = d->generation;
         kind = d->kind;
     } else if (d->status == 2 && d->kind == UTILITY_MSG && !d->work_done) {
-        /* A message dialog the window shows stays RUNNING until the person answers, as a PSP
-         * dialog does; each Update polls the answer (#3389; the flow is pataport's). */
+        /* A message dialog the window shows stays RUNNING until the person answers; each
+         * Update polls the answer (#3389; the flow is adapted from pataport 8c47d59a). On a
+         * PSP a visible message dialog reports status 2 until it ends (pspautotests
+         * tests/utility/msgdialog/abort.expected); how long that is with nobody pressing is
+         * the person's doing, not a measured count. */
         param = d->param;
         param_size = d->param_size;
         generation = d->generation;
@@ -822,7 +831,8 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
     d->status = 4;                       /* NONE on the next vblank (utility_slot_settle_locked) */
     s_utility_step_vcount = sr_display_vcount();
     dialog_unlock();
-    /* Nobody is left to answer a request that is still open: a late answer is discarded. */
+    /* Nobody is left to answer a request that is still open: a late answer is discarded (as
+     * pataport 8c47d59a closes it here and on Abort). */
     if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
     return 0;
 }

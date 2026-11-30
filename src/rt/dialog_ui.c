@@ -3,6 +3,14 @@
 /*
  * dialog_ui.c - when a system dialog waits on a person, the save list chooser and the session
  * that routes input to the open dialog (contract in dialog_ui.h). Pure C: no window, no SDL.
+ *
+ * Adapted in part from pataport (https://github.com/AlessioGiacobbe/pataport,
+ * GPL-3.0-or-later), revision 8c47d59a93d52e25e4611635311ae8b0e7428bd5,
+ * src/rt/msgdialog_overlay.c by Danilo Civati and Alessio Giacobbe: the instance and session
+ * structure (reset, open, press, pad; a session returned to idle with its held pad state
+ * kept), and savelist_overlay_pad's button table and rising-edge line, which follow
+ * msgdialog_overlay_pad. Modified for Nakagawa Recomp, November 2026: the list's rows, cursor
+ * and questions, one press per pad sample, the policy and the cancel rule are new here.
  */
 #include "dialog_ui.h"
 
