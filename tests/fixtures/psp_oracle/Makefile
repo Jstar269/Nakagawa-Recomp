@@ -173,6 +173,8 @@ else ifeq ($(CASE),registry-readonly)
 CASE_ID = 66
 else ifeq ($(CASE),kernel-misc)
 CASE_ID = 67
+else ifeq ($(CASE),sysclock-null)
+CASE_ID = 195
 else ifeq ($(CASE),vfpu-compare)
 CASE_ID = 68
 else ifeq ($(CASE),vfpu-transcendental-corpus)
