@@ -41,7 +41,11 @@
 //
 // Geometry (drawing coordinates, in sixteenths of a pixel so no float-to-subpixel rounding is
 // in question): h, v, sh (shallow), st (steep), d45, rev (sh reversed) and strip (a five-vertex
-// line strip), all inside the 16x16 read-back window x 34..49, y 4..19. Through-mode cells give
+// line strip); for #3340's end-pixel rule py14, py13, py15, px14, ny2, nx2 and pyb (lines whose last
+// major-axis pixel is their end vertex's own pixel, by direction and end fraction; pyb's first pixel
+// centre lies before its start), strip-r (strip reversed) and strip2; and for #3325 the short
+// lines s1..s9, the short-segment strips sk1 and sk2, and the zero-length s0, last. All lie inside the
+// 16x16 read-back window x 34..49, y 4..19. Through-mode cells give
 // these positions as they are (offset 0). Transform-mode cells use identity world, view and
 // projection matrices, the viewport scale 256 and centre 2048 in x and y and the screen offset
 // 1792 in both, so the vertex x = (X - 256) / 256 lands at drawing X exactly, z = 0, w = 1.
@@ -180,7 +184,7 @@ enum { GAL_B_OFF, GAL_B_RD, GAL_B_SA, GAL_B_FIX };
 #define GAL_G_STRIP 0x40u
 #define GAL_G_LINES 0x3fu
 /* #3340: lines whose last major pixel is their end vertex's own pixel, by
-   direction and end fraction, one whose first pixel centre lies before its start, and three strips. */
+   direction and end fraction, one whose first pixel centre lies before its start, and two strips. */
 #define GAL_G_RULE 0xff80u
 /* #3325: short lines and strips of short segments (the game's lines are mostly under
    3 px), a zero-length line last. */

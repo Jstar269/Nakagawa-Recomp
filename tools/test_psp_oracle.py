@@ -15474,6 +15474,18 @@ class GeAaLineProbeTests(unittest.TestCase):
                 "GAL_G_LINES": ("h", "v", "sh", "st", "d45", "rev"),
                 "GAL_G_RULE": ("py14", "py13", "py15", "px14", "ny2", "nx2", "pyb", "strip-r", "strip2"),
                 "GAL_G_SHORT": ("s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "sk1", "sk2", "s0")}
+        # Each mask's value is the set of its geometries' indices in the registry, so a mask that names the
+        # right geometries but holds the wrong bits (the probe would draw what the registry does not expect)
+        # fails here.
+        index = {name: k for k, (name, _points) in enumerate(parse_golden.GE_AA_LINE_GEOMS)}
+        defined = dict(re.findall(r"#define (GAL_G_\w+) 0x([0-9a-f]+)u", self.section))
+        self.assertEqual(set(defined), set(bits))
+        self.assertEqual(sum(1 << k for k in index.values()) & ~int(defined["GAL_G_LINES"], 16)
+                         & ~int(defined["GAL_G_STRIP"], 16) & ~int(defined["GAL_G_RULE"], 16)
+                         & ~int(defined["GAL_G_SHORT"], 16), 0)
+        for mask, names in bits.items():
+            with self.subTest(mask=mask):
+                self.assertEqual(int(defined[mask], 16), sum(1 << index[name] for name in names))
         rows = []
         for body in re.findall(r'\{("[\w-]+",[^{}]*)\}', " ".join(families.group(1).split())):
             fields = [field.strip() for field in body.split(",")]
