@@ -341,6 +341,21 @@ shards are (one lane per 300 measured seconds at most). The modules that change 
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
 
+What the Python step does not stop or catch:
+
+- On Linux and macOS a process that leaves its module's process group (`setsid`) keeps running, and a
+  module stopped at its limit is still reported with "its processes were stopped". If the gate itself
+  is killed with `SIGKILL`, the module running then is not stopped either.
+- On Windows a module's processes cannot leave its job object: a test that starts a process with
+  `CREATE_BREAKAWAY_FROM_JOB` gets `PermissionError`.
+- The `OK` rule reads `unittest`'s output. A line that begins `Ran N tests in`, printed after the `OK`
+  line, fails a module that passed; a test that prints a summary and `OK` of its own and then ends its
+  process with `os._exit(0)` passes.
+- Known from the code, not seen in a run: restoring a `SIGTERM` or `SIGBREAK` handler that was
+  installed outside Python raises `TypeError`; a failure to stop a module's processes when the module
+  ends normally is not reported; and on Linux and macOS that stop signals the module's process group
+  after its first process has exited, so it could in principle reach a new group that reused the id.
+
 It is a local pre-push helper with its own smaller gate set — not a representation of the hosted
 matrix, and not evidence that a pull request is ready to merge. A green `contrib-check` does **not**
 stand in for:
