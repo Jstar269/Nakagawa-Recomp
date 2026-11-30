@@ -291,7 +291,7 @@ preset that sets it), sets the preset back to **Custom**, which uses your settin
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter and Crisp system text), **Motion** (Smooth motion and Frame
+Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
 pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
 readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling and Soft
 shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
