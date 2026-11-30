@@ -10563,6 +10563,9 @@ bool player_path_is_pbp_package(const char *path) {
     FILE *file;
     bool pbp;
     if (path == NULL || path[0] == '\0') return false;
+    /* A path that names a Windows device is not opened to look (#3337): it is no package,
+       and the disc inspector refuses it by name (DISC_PATH_IS_DEVICE). */
+    if (nk_platform_path_is_device(path)) return false;
     file = nk_fopen_utf8(path, "rb");
     if (file == NULL) return false;
     pbp = fread(magic, 1, sizeof(magic), file) == sizeof(magic) &&
@@ -12555,6 +12558,11 @@ static void player_build_compatibility_preflight_for_game(
     /* What the disc's program input is (#308): counted below, as the EXECUTABLE
        and GUEST_MODULES checks look at each program file. */
     PlayerInputReport *input = &preflight->input;
+    /* A disc image path that names a Windows device is never read (#3337): nothing below
+       opens it (the build identity, the decryption of the disc's EBOOT.BIN, the module
+       scan), and the disc step names why. */
+    const bool device_path = nk_platform_path_is_device(game->iso_path);
+    if (device_path) disc_readable = false;
     bool input_unsupported = !disc_readable;
 
     if (game->is_experimental) {
@@ -12564,7 +12572,15 @@ static void player_build_compatibility_preflight_for_game(
                              issues, 1);
     }
 
-    if (!disc_readable) {
+    if (device_path) {
+        player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
+                             "DISC_PATH_IS_DEVICE: the disc image path names a Windows device, "
+                             "not a file, so the disc was not read.",
+                             NULL, 0);
+        player_preflight_set_plain(preflight,
+            "This game's disc image path names a Windows device, not a file. Add the "
+            "disc again from its .iso file.");
+    } else if (!disc_readable) {
         player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
                              "Disc metadata could not be read safely; PARAM.SFO and executables were not trusted.",
                              NULL, 0);
@@ -12596,8 +12612,15 @@ static void player_build_compatibility_preflight_for_game(
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));
         const char *decrypt_status = "";
         char decrypt_detail[320] = "";
-        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && disc_readable &&
-            game->iso_path[0]) {
+        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
+            /* Never opened (#3337): the result of a disc that cannot be read, with why. */
+            decrypt_status = "IO_FAILURE";
+            (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
+                                      "DISC_PATH_IS_DEVICE: the disc image path names a "
+                                      "Windows device, not a file",
+                                      NK_SHARED_TEXT_COPY_TRUNCATE);
+        } else if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && disc_readable &&
+                   game->iso_path[0]) {
             /* No EBOOT.elf yet: decrypt the disc's own with the built-in
              * tables (#295). A copy the user put there is never replaced. */
             decrypt_status = player_decrypt_disc_eboot(game->iso_path, decrypted_dir,

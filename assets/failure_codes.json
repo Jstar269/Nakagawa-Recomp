@@ -218,6 +218,13 @@
         "player"
       ]
     },
+    "DISC_PATH_IS_DEVICE": {
+      "stage": "inspect",
+      "in": [
+        "disc",
+        "player"
+      ]
+    },
     "EXECUTABLE_UNSUPPORTED": {
       "stage": "inspect",
       "in": [
