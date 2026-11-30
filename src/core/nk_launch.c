@@ -1122,6 +1122,17 @@ NkRuntimePackageStatus nk_launch_validate_runtime_package(
         return NK_RUNTIME_PACKAGE_INCOMPATIBLE;
     }
     const char *source_iso_path = game->is_showcase_package ? NULL : game->iso_path;
+    if (source_iso_path && !memchr(game->iso_path, '\0', sizeof(game->iso_path))) {
+        if (reason && reason_size) snprintf(reason, reason_size,
+            "Source disc image path is not NUL-terminated within its native field.");
+        return NK_RUNTIME_PACKAGE_INCOMPATIBLE;
+    }
+    if (source_iso_path && nk_platform_path_is_device(source_iso_path)) {
+        if (reason && reason_size) snprintf(reason, reason_size,
+            "Source disc image path names a Windows device, not a file: %s",
+            source_iso_path);
+        return NK_RUNTIME_PACKAGE_INCOMPATIBLE;
+    }
     return nk_title_manifest_validate_aot_package(
         user_data_root, game->disc_id, game->enhancement_package_id, game->title_id,
         game->is_experimental,
@@ -1296,6 +1307,17 @@ NkResult nk_launch_prepare_session_with_declarations(
         snprintf(session->last_error, sizeof(session->last_error),
                  "selected_executable is not NUL-terminated within its native field.");
         return NK_ERROR_INVALID_EXECUTABLE;
+    }
+    if (!memchr(game->iso_path, '\0', sizeof(game->iso_path))) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "iso_path is not NUL-terminated within its native field.");
+        return NK_ERROR_INVALID_ISO;
+    }
+    if (nk_platform_path_is_device(game->iso_path)) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "Game source ISO path names a Windows device, not a file: %.*s",
+                 (int)(sizeof(session->last_error) - 64u), game->iso_path);
+        return NK_ERROR_INVALID_ISO;
     }
 
     char default_root[NK_MAX_PATH];
@@ -1581,6 +1603,14 @@ NkResult nk_launch_prepare_session_with_declarations(
         char forced[NK_MAX_PATH * 2];
         int forced_state = nk_platform_env_utf8("SR_MEMSTICK", forced, sizeof(forced));
         if (forced_state < 0 || (forced_state > 0 && forced[0])) {
+            if (forced_state > 0 && nk_platform_path_is_device(forced)) {
+                /* Checked before any probe file is written through it. */
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "SR_MEMSTICK names a Windows device, not a folder; refusing to "
+                         "fall back to the default save location.");
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
                                            sizeof(session->memstick_root))) {
@@ -1693,6 +1723,17 @@ NkResult nk_launch_start(NkLaunchSession *session) {
         if (nk_launch_is_running(session)) {
             return NK_ERROR_ALREADY_EXISTS;
         }
+    }
+    if (!memchr(session->iso_path, '\0', sizeof(session->iso_path))) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "iso_path is not NUL-terminated within its native field.");
+        return NK_ERROR_INVALID_ISO;
+    }
+    if (nk_platform_path_is_device(session->iso_path)) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "Game source ISO path names a Windows device, not a file: %.*s",
+                 (int)(sizeof(session->last_error) - 64u), session->iso_path);
+        return NK_ERROR_INVALID_ISO;
     }
 
     /* Revalidate the package and current source media immediately before spawn
