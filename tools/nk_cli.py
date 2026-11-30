@@ -939,7 +939,7 @@ def _iso_embedded_module_candidates(
                         claimed += size or 0
                         if claimed > _EMBEDDED_CLAIM_FACTOR * entry.size:
                             raise PackageBuildError(
-                                "DISC_EMBEDDED_MODULE_OVERLAP: PRX headers inside disc file "
+                                "DISC_MODULE_EMBEDDED_OVERLAP: PRX headers inside disc file "
                                 f"{'/'.join(directory + (entry.name,))} claim images that total "
                                 f"more than {_EMBEDDED_CLAIM_FACTOR} times its {entry.size} "
                                 "bytes, so they overlap; such a file isn't supported yet."
