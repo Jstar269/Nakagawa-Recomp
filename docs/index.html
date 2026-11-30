@@ -16,6 +16,8 @@
   badge; the first row's button is filled and older rows' buttons are outlined. Under the table, "What's new"
   is a short list for the newest release: it says nothing the release notes do not, with the same caveats. A row gives its date and size
   twice: in their own cells, and in the version cell's meta line, which replaces those two columns on a phone.
+  After "How it works", "Why Nakagawa, when PPSSPP exists?" gives the reasons to choose Nakagawa and when PPSSPP is
+  the better choice, in step with the README's section of that name (the site names no decompilation project).
 
   Theme: every colour is a custom property on :root. The light set is the default; the dark set applies under
   prefers-color-scheme: dark unless the visitor picked Light, and whenever they picked Dark. Every section and the
@@ -178,7 +180,7 @@
     /* The showcase video: YouTube's player, 16:9, the column's full width. */
     .video { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 8px; margin-top: 28px; }
 
-    /* What's new: a short list, in the same measure as a paragraph. */
+    /* What's new and Why Nakagawa: a short list, in the same measure as a paragraph. */
     ul.new { margin: 0; padding-left: 1.25em; max-width: 64ch; display: grid; gap: 10px; }
     ul.new li { text-wrap: pretty; }
 
@@ -333,6 +335,34 @@
             with options such as Smooth motion and Widescreen. A game that has an enhancement package also offers Ace mode. If
             it needs something Nakagawa can't do yet, it stops and tells you what's missing.</p></div></li>
         </ol>
+      </div>
+    </section>
+
+    <section aria-labelledby="why-h">
+      <div class="in">
+        <h2 id="why-h">Why Nakagawa, when PPSSPP exists?</h2>
+        <p>PPSSPP is a great emulator, and Nakagawa adapts some of its code
+          (<a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/CREDITS.md">credits</a>). Nakagawa takes a
+          different route:</p>
+        <ul class="new">
+          <li><b>60 FPS game logic.</b> Ace mode updates the game's own logic 60 times a second instead of 30, with its
+            timings rescaled to keep the same speed: not in-between frames, not a cheat code. It ships for Hot Shots
+            Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. Authentic and Enhanced are
+            unchanged.</li>
+          <li><b>Widescreen for any game.</b> On a screen wider than 16:9, this Enhanced option shows more of the 3D
+            scene; objects a game skips off screen can pop in at the edges.</li>
+          <li><b>A native Windows program per game</b>, started from the library, Steam or another front-end.</li>
+          <li><b>Changes in the game's own code.</b> Ace is one: a package that rewrites parts of the game's code when
+            it is built. The same kind of package can carry other fixes and changes.</li>
+          <li><b>Open PSP research.</b> Project-written test programs measure a real PSP, and the
+            <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize">measured results</a>
+            are public for anyone, emulator developers included.</li>
+          <li><b>Offline by default, no telemetry</b>
+            (<a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/SETUP.md#network-use">network use</a>),
+            and free software under the GNU GPL, version 3 or later.</li>
+        </ul>
+        <p class="small"><b>When PPSSPP is the better choice:</b> to play most of the PSP library today, on PCs, phones
+          and handhelds, with save states. Nakagawa is an experimental pre-release with one playable game.</p>
       </div>
     </section>
 
