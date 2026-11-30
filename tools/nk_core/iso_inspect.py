@@ -2205,10 +2205,10 @@ def walk_disc_module_entries(
                         "DISC_MODULE_TREE_INVALID: module directory "
                         f"{'/'.join(root)} could not be listed safely: {cause}"
                     ) from cause
-                ancestors = (root_lba, psp_game.lba)
-                refuse_cycle(root, root_entry.lba, ancestors)
+                root_ancestors = (root_lba, psp_game.lba)
+                refuse_cycle(root, root_entry.lba, root_ancestors)
                 discovered += 1
-                directories.append((root, 0, root_entry.lba, root_entry.size, ancestors))
+                directories.append((root, 0, root_entry.lba, root_entry.size, root_ancestors))
 
         while directories:
             directory, depth, lba, size, ancestors = directories.popleft()
