@@ -205,8 +205,11 @@ class SiteStaticTests(unittest.TestCase):
         problems = []
         embeds: list[str] = []
         for tag, attrs in collector.tags:
-            if "srcdoc" in attrs:
-                problems.append(f"<{tag} srcdoc>")
+            # srcdoc would replace the player, sandbox would break it for visitors (the tests block it, so they
+            # can't see that), and ping sends a request to another host when a link is followed.
+            for key in ("srcdoc", "sandbox", "ping"):
+                if key in attrs:
+                    problems.append(f"<{tag} {key}>")
             if tag == "iframe" and attrs.get("src") == VIDEO_EMBED and not str(attrs.get("title") or "").strip():
                 problems.append("the video's <iframe> has no title")
             if tag == "script" and attrs.get("src"):
