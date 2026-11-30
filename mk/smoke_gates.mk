@@ -160,7 +160,8 @@ display-smoke-anime4k:
 
 # display-smoke-quit closes the window while the long guest still runs: the quit must stop the
 # scheduler and end through the driver's teardown with exit 0 (#1377). It needs a display, so it
-# is not part of any aggregate gate either. SR_VIDEO=gdi runs it on the GDI fallback.
+# is not part of any aggregate gate either. SR_VIDEO=gdi runs it on the GDI fallback. The window
+# is made hidden and must not be visible (#3347); SR_WINDOW_HIDDEN=0 shows it and checks that it is.
 display-smoke-quit:
 	$(MAKE) display-smoke DISPLAY_SMOKE_BUILD_FRAMES=$(DISPLAY_SMOKE_DEMO_FRAMES)
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) quit --build-dir $(DISPLAY_SMOKE_DIR)

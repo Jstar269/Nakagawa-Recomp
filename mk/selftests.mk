@@ -173,7 +173,8 @@ videorec-selftest:
 # osk-text-entry-selftest - the on-screen keyboard's text entry (src/rt/osk_text_entry.c)
 # with a fake native input box: a poll never waits for the person, the box runs off the
 # polling thread, answers are handed over once, an abandoned box is closed whether or not it
-# exists yet, and the offscreen presenter opens no box. Windows uses a real, never-shown
+# exists yet, and neither the offscreen presenter nor a hidden window that draws no keyboard
+# (SR_WINDOW_HIDDEN, #3347) opens a box. Windows uses a real, never-shown
 # window for the abandon cases; other hosts check the no-box path. No game data.
 native-core-tests: osk-text-entry-selftest
 osk-text-entry-selftest:
@@ -1081,6 +1082,39 @@ asset-index-selftest:
 	$(BUILD_DIR)/asset_index_selftest.exe
 
 native-core-tests: asset-index-selftest
+
+# These targets build or run a binary linking the SDL3/Vulkan presenter ($(SDL3VK_SRCS)), and they
+# create its window hidden (#3342): SR_WINDOW_HIDDEN=1, the same presenter, swapchain, input and
+# frame capture with a window that is never shown or raised (sdl3vk.c). Without it every run, and
+# every leg of a run, opened a window on the desktop of the machine running the gate. No cell needs
+# the window on screen: surface loss, minimise and present pacing run through their own seams.
+# `make SR_WINDOW_HIDDEN=0 <target>`, or SR_WINDOW_HIDDEN=0 in the environment, shows the window.
+# tools/test_build_truth.py checks that every such target is listed here.
+HIDDEN_WINDOW_TARGETS := \
+	ge-first-bad-draw-selftest \
+	ge-replay \
+	gpu-ace-selftest \
+	gpu-capture-selftest \
+	gpu-coherence-pcache-mutant \
+	gpu-coherence-selftest \
+	gpu-coherence-selftest-movie-mutant \
+	gpu-coherence-selftest-snapbar-mutants \
+	gpu-coherence-twin-mutants \
+	gpu-dst-read-mutants \
+	gpu-glyph-mutant \
+	gpu-glyph-selftest \
+	gpu-line-mutants \
+	gpu-logic-op-mutants \
+	gpu-mips-mutant \
+	gpu-mips-selftest \
+	gpu-selftest-status \
+	gpu-snapsync-selftest \
+	gpu-stencil-once-mutants \
+	gpu-texrepl-mutant \
+	gpu-texscale-mutant \
+	gpu-texscale-selftest \
+	vram-view-identity-selftest
+$(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 
 # gpu-coherence-selftest — Vulkan-backed production-path regression for CPU writes that
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target

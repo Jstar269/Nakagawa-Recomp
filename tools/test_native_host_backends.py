@@ -659,6 +659,26 @@ class NativeHostExitSourceTests(unittest.TestCase):
                            driver.index("if (sched_run(entry, s.r[4], s.r[5]) != 0)"),
                            "the driver must tear down after the scheduler returns")
 
+    def test_gdi_window_is_hidden_when_sr_window_hidden_asks(self) -> None:
+        """#3347: the GDI fallback window honours SR_WINDOW_HIDDEN as the SDL3/Vulkan presenter
+        does (sdl3vk.c), so a headless route on it opens no window on the desktop. No native
+        harness opens a GDI window, so the contract is pinned in gui_init's source: the same
+        reading of the variable, and WS_VISIBLE only when it does not ask for a hidden window.
+        display-smoke-quit checks the visibility of the window a real run made."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        gdi = init[init.index("#ifdef _WIN32\n    WNDCLASSA wc = {0};"):init.index("if (!s_hwnd) {")]
+        sdl = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        rule = 'hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0'
+        self.assertIn(f"s_window_hidden = {rule};", sdl, "the SDL3/Vulkan presenter's reading moved")
+        self.assertIn('const char *hidden_env = getenv("SR_WINDOW_HIDDEN");', gdi)
+        self.assertIn(f"const bool window_hidden = {rule};", gdi)
+        create = gdi[gdi.index("s_hwnd = CreateWindowA("):]
+        self.assertIn("WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE)", create)
+        self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
+        for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
+            self.assertNotIn(call, gui, f"{call} could show a window made hidden")
+
     def test_presenter_claims_and_choices_match_what_happened(self) -> None:
         """Three presenter paths no native harness reaches (gui.c's gui_init, pause overlay and
         release are outside gui-present-selftest), pinned in the source (audit 2026-11-17).
