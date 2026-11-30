@@ -657,6 +657,11 @@ jobs:
       - name: Run the documentation lint tests
         run: python -m unittest tools.test_lint_docs
 
+      - name: Run the README image tests
+        # README.md and docs/images/ route as documentation only, so no other job runs
+        # this on a quick run; the full run reaches it through the Python shards.
+        run: python -m unittest tools.test_readme_images
+
       - name: Check 32-bit format specifier portability across portable core
         # libc6-dev-i386 supplies the 32-bit C library headers for the syntax-only
         # -m32 build (tools/format_portability_check.py); the native job installs

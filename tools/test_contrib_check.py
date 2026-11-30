@@ -156,6 +156,14 @@ class TestRouting(unittest.TestCase):
         # Path(__file__).resolve().parent / "README.md" is tools/README.md.
         self.assertIn("tools.test_lint_docs", contrib_check.python_test_modules(["tools/README.md"]))
 
+    def test_a_readme_or_docs_image_change_selects_the_readme_image_tests(self) -> None:
+        """Failing-before (#3351): README.md and docs/images/ route as documentation only, so a
+        remote image added to the README selected no module and contrib-check missed it."""
+        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card.png"):
+            with self.subTest(path=path):
+                self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
+        self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules(["docs/SETUP.md"]))
+
     def test_synthetic_root_selects_the_readers_of_a_tools_data_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)

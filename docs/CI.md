@@ -335,7 +335,8 @@ unchanged: `allow_substantive` still narrows it there, and `CI required` still r
 would otherwise leave to the landing batch, each of which the full tier runs inside a longer job
 (a change to a file `tools/regen_all.py` regenerates routes the Python tooling job, so a full run
 of a documentation-only change still checks it):
-`python -m unittest tools.test_lint_docs`, `python tools/format_portability_check.py`,
+`python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images` (README.md and
+`docs/images/` route as documentation only), `python tools/format_portability_check.py`,
 `python tools/regen_all.py --check`, and the tools mypy baseline (`tools/mypy_baseline.py --scope
 issue-1391`, then without `--scope`, with the Python tooling job's pinned install).
 

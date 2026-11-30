@@ -403,6 +403,16 @@ SHARED_TOOL_TESTS = {
     "tests/fixtures/cosim/mutate.py": ("tools.test_cosim_mutation_gate_outcome",),
 }
 
+#: Documents and media a test module checks that hosted CI routes as documentation only
+#: (``ci_paths._is_docs``), so no module named after them is selected.  A change under one
+#: of these paths selects the module on a local run, and the hosted quick checks run it too
+#: (``quick_checks`` in ``.github/workflows/ci.yml``).  Entries are exact paths or ``dir/``
+#: prefixes.
+DOC_TESTS = {
+    "README.md": ("tools.test_readme_images",),
+    "docs/images/": ("tools.test_readme_images",),
+}
+
 #: Source trees whose files may be read, compiled, or mutated directly by a
 #: ``tools/test_*.py`` module.
 SOURCE_TEST_ROOTS = ("src/", "tests/native/")
@@ -869,6 +879,9 @@ def python_test_modules(paths: list[str]) -> list[str]:
         name = PurePosixPath(path).name
         # A shared or differently named module outside tools/ still selects its tests.
         modules.update(SHARED_TOOL_TESTS.get(path, ()))
+        for doc, doc_modules in DOC_TESTS.items():
+            if path == doc or (doc.endswith("/") and path.startswith(doc)):
+                modules.update(doc_modules)
         if not path.startswith("tools/") or not name.endswith(".py"):
             continue
         if name.startswith("test_"):

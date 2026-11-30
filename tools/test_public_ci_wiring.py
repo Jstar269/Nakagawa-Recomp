@@ -5480,6 +5480,7 @@ class TwoTierInvariantTests(CiRunHarness):
         for command in (
             "python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt",
             "python -m unittest tools.test_lint_docs",
+            "python -m unittest tools.test_readme_images",
             "python tools/format_portability_check.py",
             'python tools/regen_all.py --check --base "${BASE_SHA}"',
             "python tools/mypy_baseline.py --scope issue-1391",
