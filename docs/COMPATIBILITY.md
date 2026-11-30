@@ -284,11 +284,11 @@ main `fe28ec56d` plus the first version of the change in
 [#3229](https://github.com/Jstar269/nakagawa-recomp/pull/3229), which landed revised as `fa171fb06`.
 
 By 2026-11-29 16:29 EST it had run 279 disc images and downloads, and 72 of them reached gameplay: 68 different
-games, as four are there twice (from two regions, or as a disc and a download). Of the 174 it ran on main
-`806208300`, 48 reached gameplay, and of the 105 it ran on `97c99e8bc`, 24 did. Few of the 68 have been checked any
-further (the title table above lists those), none is playable yet, and about one in five of the 72 ran slowly. The
-test was still running, so its later counts are higher. The [showcase video](https://youtu.be/mddOVOH1U6g) shows 16
-of the 68.
+games, as four are there twice (from two regions, or as a disc and a download). Of the 174 results from main
+`806208300`, 48 are gameplay, and of the 105 from `97c99e8bc`, 24 (some titles first run on `97c99e8bc` were run
+again on main, and only the later result counts). Few of the 68 have been checked any further (the title table above
+lists those), none is playable yet, and about one in five of the 72 ran slowly. The test was still running, so its
+later counts are higher. The [showcase video](https://youtu.be/mddOVOH1U6g) shows 16 of the 68.
 
 ## Subsystem compatibility
 
