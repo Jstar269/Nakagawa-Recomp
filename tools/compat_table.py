@@ -101,6 +101,9 @@ NO_CAUSE = "NONE"
 # Plain words beside the causes a reader would otherwise misread.
 CAUSE_NOTES = {
     "LAUNCH_TIMEOUT": "still running when its first launch ended",
+    "GUEST_EXIT_REQUESTED": "the game asked to exit after presenting frames",
+    "GUEST_THREADS_ENDED": "every game thread ended after presenting frames",
+    "GUEST_THREADS_ASLEEP": "every remaining game thread went to sleep with nothing left to wake it",
 }
 # A datafile version is published only in one of these shapes (Redump's is a date and time);
 # anything else in that free-text field is left out.

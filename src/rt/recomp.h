@@ -3198,8 +3198,11 @@ static inline SrResumeStatus sched_resume_describe(uint32_t uid, SrResumeFrame *
     return sr_resume_describe(stack, s_cpu, frames, capacity, count, detail, detail_cap);
 }
 /* Run from the entry thread. 0 when the scheduler loop ends; SCHED_RUN_NO_ENTRY_THREAD when the
- * entry (module_start) thread could not be created and no guest thread ran. */
+ * entry (module_start) thread could not be created and no guest thread ran;
+ * SCHED_RUN_GUEST_DEADLOCK when it ended because a guest thread waits and nothing the runtime
+ * runs can wake one (GUEST_DEADLOCK, #3382), which the driver ends with a failure status. */
 #define SCHED_RUN_NO_ENTRY_THREAD 1
+#define SCHED_RUN_GUEST_DEADLOCK  2
 int      sched_run(uint32_t entry, uint32_t arglen, uint32_t argp);
 
 /* PSP callback ABI: SceKernelCallbackFunction(int count, int arg, void *common).

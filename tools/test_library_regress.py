@@ -110,6 +110,18 @@ class LadderTests(unittest.TestCase):
         self.assertEqual(library_regress.END_RANK["stalled"], library_regress.END_RANK["hang"])
         self.assertEqual(self.place(built(5), frames=3)["end"], "running")  # type: ignore[index]
 
+    def test_a_named_clean_end_places_as_the_older_unnamed_one(self) -> None:
+        """#3382: a newer run names a clean exit after frames; an older run left it NONE with a
+        passing launch. The same frames are the same place on the ladder."""
+        for frames in (1, 59, 60, 900):
+            older = built(frames, "NONE", status="PASS")
+            older["launch"]["exit_classification"] = "EXITED_ZERO"
+            for failure in ("GUEST_EXIT_REQUESTED", "GUEST_THREADS_ENDED", "GUEST_THREADS_ASLEEP"):
+                with self.subTest(frames=frames, failure=failure):
+                    newer = built(frames, failure)
+                    newer["launch"]["exit_classification"] = "EXITED_ZERO"
+                    self.assertEqual(self.place(newer), self.place(older))
+
     def test_a_frame_count_without_presentation_evidence_is_no_frame(self) -> None:
         place = self.place(built(80, presentation="NO_FRAME_SUBMISSIONS"))
         assert place is not None

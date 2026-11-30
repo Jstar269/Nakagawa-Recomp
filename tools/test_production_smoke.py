@@ -3063,6 +3063,94 @@ class TestSanitizedBringup(unittest.TestCase):
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
 
+    _CLEAN_END_FRAMES = (
+        "BOOT_EVENT phase=window_ready backend=offscreen\n"
+        "BOOT_EVENT phase=frame_present backend=offscreen frame=1\n"
+        "HOST_PRESENT_SUBMITTED f=1 buf=0x04000000 fmt=3 stride=512\n"
+    )
+
+    def test_a_clean_exit_after_frames_is_named_by_how_it_ended(self):
+        """#3382: a run that presented frames and exited with status 0 says why, from the
+        runtime's own line, instead of passing with no cause named."""
+        cases = (
+            ("GAMELOG: Guest requested exit (sceKernelExitGame()) uid=0x111 ra=0x08800010 "
+             "pc=0x08800020 sp=0x09fbfac0\n", "GUEST_EXIT_REQUESTED", "the game asked to exit"),
+            ("GUEST_THREADS_ENDED: every guest thread has ended; nothing is left to run\n",
+             "GUEST_THREADS_ENDED", "every one of the game's threads ended"),
+            ("GUEST_THREADS_ASLEEP: 1 guest thread(s) sleep and nothing left can wake one; "
+             "nothing is left to run\n", "GUEST_THREADS_ASLEEP", "went to sleep"),
+        )
+        for index, (line, code, words) in enumerate(cases):
+            with self.subTest(code=code):
+                status, report = self._run_case(case_name=f"clean-end-{index}",
+                                                launch_output=self._CLEAN_END_FRAMES + line)
+                self.assertEqual(status, 1)
+                self.assertEqual(report["failure_class"], code)
+                self.assertEqual(report["exit_classification"], "EXITED_ZERO")
+                self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
+                self.assertEqual(report["presentation"]["status"], "FRAME_SUBMITTED")
+                self.assertEqual(report["issue_numbers"], [308])
+                summary = nk_cli._bringup_human_summary(report)
+                self.assertIn(words, summary)
+                self.assertNotRegex(summary, r"#[0-9]+")
+                nk_cli.validate_bringup_report(report)
+        # A clean exit after frames that names none of these still passes.
+        status, report = self._run_case(case_name="clean-end-plain",
+                                        launch_output=self._CLEAN_END_FRAMES)
+        self.assertEqual((status, report["failure_class"]), (0, "NONE"))
+        # Before the display was set up, the earlier boundary keeps its name.
+        status, report = self._run_case(
+            case_name="clean-end-before-display",
+            launch_output="GUEST_THREADS_ENDED: every guest thread has ended; nothing is left to run\n",
+            flight_events=[{"class": "hle", "kind": 1, "arg0": 0x446D8DE6}],
+        )
+        self.assertEqual(report["failure_class"], "EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP")
+
+    def test_a_guest_deadlock_is_a_named_runtime_stop(self):
+        """#3382: the scheduler's GUEST_DEADLOCK ends the run with a failure status and is read
+        through the named-stop grammar, after frames or before any."""
+        line = ("GUEST_DEADLOCK: 2 guest thread(s) wait and nothing the runtime runs can wake one; "
+                "the run stops here (#3382)\n"
+                "--- threads (2) cur=-1 tick=7 ---\n")
+        for index, output in enumerate((self._CLEAN_END_FRAMES + line, line)):
+            with self.subTest(frames=index == 0):
+                status, report = self._run_case(case_name=f"deadlock-{index}", launch_code=12,
+                                                launch_output=output)
+                self.assertEqual(status, 1)
+                self.assertEqual(report["failure_class"], "RUNTIME_SEMANTIC_BOUNDARY")
+                self.assertEqual(report["runtime_boundary"], "GUEST_DEADLOCK")
+                self.assertEqual(report["exit_classification"], "EXITED_NONZERO")
+                summary = nk_cli._bringup_human_summary(report)
+                self.assertIn("the game deadlocked", summary)
+                self.assertNotIn("not supported yet", summary)
+                nk_cli.validate_bringup_report(report)
+
+    def test_the_scheduler_end_lines_are_the_ones_the_bringup_reads(self):
+        """The runtime's own format strings (src/rt/sched.c), rendered, are what the bring-up
+        names: a change to either side that breaks the other fails here."""
+        source = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
+        rendered: dict[str, list[str]] = {}
+        for match in re.finditer(r'fprintf\(stderr,\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', source):
+            text = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1)))
+            tag = text.split(":", 1)[0]
+            if tag not in {"GUEST_DEADLOCK", "GUEST_THREADS_ENDED", "GUEST_THREADS_ASLEEP"}:
+                continue
+            text = text.replace("\\n", "\n")
+            text = re.sub(r"%[-0-9.]*[dus]",
+                          lambda conversion: "live" if conversion.group().endswith("s") else "2",
+                          text)
+            rendered.setdefault(tag, []).append(text)
+        self.assertEqual({tag: len(lines) for tag, lines in rendered.items()},
+                         {"GUEST_DEADLOCK": 2, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
+        for text in rendered["GUEST_DEADLOCK"]:
+            self.assertEqual(nk_cli.runtime_stop(text), ("BOUNDARY", "GUEST_DEADLOCK"), text)
+        self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ENDED"][0]), "ended")
+        self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ASLEEP"][0]), "asleep")
+        for tag in ("GUEST_THREADS_ENDED", "GUEST_THREADS_ASLEEP"):
+            self.assertIsNone(nk_cli.runtime_stop(rendered[tag][0]), tag)
+        exit_game = (ROOT / "src" / "rt" / "hle_kernel_module.c").read_text(encoding="utf-8")
+        self.assertIn('"GAMELOG: Guest requested exit (sceKernelExitGame()) uid=', exit_game)
+
     def test_zero_exit_after_hle_before_framebuffer_setup_is_a_named_boundary(self):
         status, report = self._run_case(
             flight_events=[{"class": "hle", "kind": 1, "arg0": 0x446D8DE6}],
