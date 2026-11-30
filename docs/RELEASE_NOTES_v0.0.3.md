@@ -19,7 +19,8 @@ that does the same. Enhanced mode gains parts for any game (supersampling, full 
 more), and the player gains a build queue, a screenshot key, fast forward, Add to Steam and a disc check that works
 without importing anything. Fixes follow three user reports (Sonic Rivals, PaRappa the Rapper and Warship Gunner 2
 Portable), and the kernel, file, save-data, graphics and sound behaviour follows a real PSP in more places. As before, when a game needs
-something Nakagawa doesn't support, it stops and says what is missing.
+something Nakagawa doesn't support, it usually stops and names the missing piece, but not always: some games end
+without naming a cause, and some keep running on a black screen.
 
 ## What's new
 
