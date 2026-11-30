@@ -2072,7 +2072,8 @@ typedef struct {
     /* Why a member could not be written when that is not the disc's fault:
        NK_ERROR_PATH_TOO_LONG when its host path is past the host's limit,
        NK_ERROR_IO when a host directory or file cannot be made, written or
-       closed, NK_ERROR_CANCELLED when the progress callback stopped the copy.
+       closed, NK_ERROR_CANCELLED when the progress callback stopped the copy
+       or the compare of duplicate-named members.
        Nested directory walks share this context, so the reason reaches
        nk_iso_extract_game from any depth. */
     NkResult write_failure;
@@ -2439,8 +2440,9 @@ static int nk_iso_stage_member_compare(const void *left, const void *right) {
 
 /* Whether two file members of one directory hold the same bytes, through *match. Members of
  * different sizes differ and members that name one extent match, both without a read. Any other
- * pair is read, so its size is first charged against the image's size: members whose extents do
- * not overlap cannot total more than the image, and a disc past that is refused by name. The
+ * pair is read, so its size is first charged against the image's size: the members of
+ * directories that are each staged once, at extents that do not overlap, cannot total more than
+ * the image, and a disc past that is refused by name. The
  * progress callback is polled before the read and every NK_ISO_STAGE_COMPARE_POLL_BYTES, under
  * kept_path, the member the pair would be staged through. Returns NK_ERROR_IO when a read
  * fails and NK_ERROR_CANCELLED when the callback stops the compare. */
@@ -2455,8 +2457,9 @@ static NkResult nk_iso_stage_extents_match(NkIsoStageContext *stage, const char 
     }
     if (b->size > stage->file_size - stage->duplicate_bytes) {
         fprintf(stderr, "[STAGE_DUPLICATE_LIMIT] Members that share a host name with an earlier "
-                "member of their directory total more bytes than the disc image holds, so "
-                "their extents overlap. Nothing was written.\n");
+                "member of their directory total more bytes than the disc image holds: "
+                "extents overlap, or a directory is staged more than once. Nothing was "
+                "written.\n");
         return NK_ERROR_INVALID_ISO;
     }
     stage->duplicate_bytes += b->size;
@@ -2486,7 +2489,7 @@ static NkResult nk_iso_stage_extents_match(NkIsoStageContext *stage, const char 
         left += chunk;
         right += chunk;
         remaining -= (uint32_t)chunk;
-        until_poll -= (uint32_t)chunk;
+        until_poll -= chunk < until_poll ? (uint32_t)chunk : until_poll;
     }
     *match = true;
     return NK_OK;
