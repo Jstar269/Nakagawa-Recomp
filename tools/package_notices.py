@@ -25,7 +25,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, NamedTuple
 
 # Python's embeddable distribution, which the release ZIP bundles for BUILD PACKAGE, never puts the
 # script's own folder on sys.path (its ._pth file wins). tools/copy_build_assets.ps1 runs this script at
@@ -204,6 +204,33 @@ def _system_dll_patterns_for(repo_root_path: str) -> tuple[re.Pattern[str], ...]
 
 def system_dll_patterns(repo_root: Path = ROOT) -> tuple[re.Pattern[str], ...]:
     return _system_dll_patterns_for(str(repo_root.resolve()))
+
+
+@lru_cache(maxsize=16)
+def _host_library_patterns_for(repo_root_path: str) -> tuple[re.Pattern[str], ...]:
+    inventory = load_component_inventory(Path(repo_root_path) / COMPONENTS_IDENTITY)
+    patterns = inventory["native"].get("host_library_patterns")
+    if not isinstance(patterns, list) or not all(isinstance(item, str) and item for item in patterns):
+        raise PackageRouteError(
+            "PACKAGE_LICENSE_RECORD_MISSING",
+            f"LICENSE_RECORD_SOURCE_INCOMPLETE: {COMPONENTS_IDENTITY} declares no native.host_library_patterns "
+            "list for the Linux shared libraries the host provides",
+        )
+    return tuple(re.compile(pattern) for pattern in patterns)
+
+
+def host_library_patterns(repo_root: Path = ROOT) -> tuple[re.Pattern[str], ...]:
+    return _host_library_patterns_for(str(repo_root.resolve()))
+
+
+def is_host_library(name: str) -> bool:
+    """Whether an ELF ``DT_NEEDED`` name is a shared library the Linux host provides.
+
+    These (the C library family and its loader, the GCC runtime, the Vulkan loader) are
+    never staged beside the player: ``native.host_library_patterns`` in the inventory.
+    ELF names are case-sensitive, so the patterns are too.
+    """
+    return any(pattern.fullmatch(name.strip()) is not None for pattern in host_library_patterns())
 
 
 def __getattr__(name: str) -> Any:
@@ -487,8 +514,175 @@ def parse_pe_imports(binary_path: Path) -> list[str]:
         raise _pe_import_failure(binary_path, "PE structure is truncated") from exc
 
 
+#: The four bytes every ELF file starts with.
+ELF_MAGIC = b"\x7fELF"
+
+_PT_LOAD = 1
+_PT_DYNAMIC = 2
+_PN_XNUM = 0xFFFF
+_DT_NULL = 0
+_DT_NEEDED = 1
+_DT_STRTAB = 5
+_DT_STRSZ = 10
+_DT_SONAME = 14
+
+
+class ElfDynamic(NamedTuple):
+    """The dynamic-linking identity of an ELF file: its ``DT_SONAME`` and ``DT_NEEDED`` names."""
+
+    soname: str | None
+    needed: tuple[str, ...]
+
+
+def _elf_failure(binary_path: Path, code: str, detail: str) -> PackageRouteError:
+    return PackageRouteError(
+        "PACKAGE_BUILD_FAILED",
+        f"{code}: cannot read the ELF dynamic section of {binary_path.name}: {detail}",
+    )
+
+
+def is_elf_file(path: Path) -> bool:
+    """Whether ``path`` is a readable file that starts with the ELF magic."""
+    try:
+        with path.open("rb") as stream:
+            return stream.read(4) == ELF_MAGIC
+    except OSError:
+        return False
+
+
+def parse_elf_dynamic(binary_path: Path) -> ElfDynamic:
+    """Read ``DT_SONAME`` and ``DT_NEEDED`` from an ELF file's ``PT_DYNAMIC`` segment.
+
+    Handles ELF32 and ELF64 in either byte order. ``DT_STRTAB`` holds an address, so it is
+    mapped to a file offset through the ``PT_LOAD`` segment that file-backs it. A file with
+    no ``PT_DYNAMIC`` (a static executable) has no soname and needs nothing. A truncated file
+    raises ``ELF_TRUNCATED`` and a structurally invalid one ``ELF_MALFORMED``, never an empty
+    answer that would read as "needs no library".
+    """
+    try:
+        data = binary_path.read_bytes()
+    except OSError as exc:
+        raise _elf_failure(binary_path, "ELF_UNREADABLE", f"file read failed ({type(exc).__name__})") from exc
+    if len(data) < 16:
+        raise _elf_failure(binary_path, "ELF_TRUNCATED", "the identification bytes are cut short")
+    if data[:4] != ELF_MAGIC:
+        raise _elf_failure(binary_path, "ELF_MALFORMED", "the file does not start with the ELF magic")
+    elf_class, elf_data = data[4], data[5]
+    if elf_class not in (1, 2):
+        raise _elf_failure(binary_path, "ELF_MALFORMED", f"unknown ELF class {elf_class}")
+    if elf_data not in (1, 2):
+        raise _elf_failure(binary_path, "ELF_MALFORMED", f"unknown ELF data encoding {elf_data}")
+    is64 = elf_class == 2
+    order = "<" if elf_data == 1 else ">"
+    word = "Q" if is64 else "I"
+    try:
+        if is64:
+            header_size, min_phentsize, dyn_size = 64, 56, 16
+            (phoff,) = struct.unpack_from(order + "Q", data, 32)
+            phentsize, phnum = struct.unpack_from(order + "HH", data, 54)
+        else:
+            header_size, min_phentsize, dyn_size = 52, 32, 8
+            (phoff,) = struct.unpack_from(order + "I", data, 28)
+            phentsize, phnum = struct.unpack_from(order + "HH", data, 42)
+    except struct.error as exc:
+        raise _elf_failure(binary_path, "ELF_TRUNCATED", "the ELF header is cut short") from exc
+    if len(data) < header_size:
+        raise _elf_failure(binary_path, "ELF_TRUNCATED", "the ELF header is cut short")
+    if phnum == _PN_XNUM:
+        raise _elf_failure(binary_path, "ELF_MALFORMED", "extended program-header numbering is not supported")
+    if phnum and phentsize < min_phentsize:
+        raise _elf_failure(binary_path, "ELF_MALFORMED", f"program-header entry size {phentsize} is too small")
+    if phnum and phoff + phnum * phentsize > len(data):
+        raise _elf_failure(binary_path, "ELF_TRUNCATED", "the program-header table extends past the end of the file")
+
+    loads: list[tuple[int, int, int]] = []  # (vaddr, offset, filesz)
+    dynamic: tuple[int, int] | None = None
+    for index in range(phnum):
+        base = phoff + index * phentsize
+        if is64:
+            p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz = struct.unpack_from(order + "IIQQQQ", data, base)
+        else:
+            p_type, p_offset, p_vaddr, _paddr, p_filesz = struct.unpack_from(order + "IIIII", data, base)
+        if p_type == _PT_LOAD:
+            if p_offset + p_filesz > len(data):
+                raise _elf_failure(binary_path, "ELF_TRUNCATED", "a PT_LOAD segment extends past the end of the file")
+            loads.append((p_vaddr, p_offset, p_filesz))
+        elif p_type == _PT_DYNAMIC:
+            if dynamic is not None:
+                raise _elf_failure(binary_path, "ELF_MALFORMED", "the file has more than one PT_DYNAMIC segment")
+            dynamic = (p_offset, p_filesz)
+    if dynamic is None:
+        return ElfDynamic(None, ())
+
+    dyn_offset, dyn_filesz = dynamic
+    if dyn_offset + dyn_filesz > len(data):
+        raise _elf_failure(binary_path, "ELF_TRUNCATED", "the PT_DYNAMIC segment extends past the end of the file")
+    needed_offsets: list[int] = []
+    soname_offset: int | None = None
+    strtab_addr: int | None = None
+    strsz: int | None = None
+    terminated = False
+    for index in range(dyn_filesz // dyn_size):
+        d_tag, d_val = struct.unpack_from(order + ("q" if is64 else "i") + word, data, dyn_offset + index * dyn_size)
+        if d_tag == _DT_NULL:
+            terminated = True
+            break
+        if d_tag == _DT_NEEDED:
+            needed_offsets.append(d_val)
+        elif d_tag == _DT_SONAME:
+            soname_offset = d_val
+        elif d_tag == _DT_STRTAB:
+            strtab_addr = d_val
+        elif d_tag == _DT_STRSZ:
+            strsz = d_val
+    if not terminated:
+        raise _elf_failure(binary_path, "ELF_MALFORMED", "the dynamic section has no DT_NULL terminator")
+    if not needed_offsets and soname_offset is None:
+        return ElfDynamic(None, ())
+    if strtab_addr is None:
+        raise _elf_failure(binary_path, "ELF_MALFORMED", "DT_NEEDED or DT_SONAME is present without DT_STRTAB")
+
+    strtab: tuple[int, int] | None = None  # (file offset, file-backed bytes available)
+    for vaddr, offset, filesz in loads:
+        if vaddr <= strtab_addr < vaddr + filesz:
+            delta = strtab_addr - vaddr
+            strtab = (offset + delta, filesz - delta)
+            break
+    if strtab is None:
+        raise _elf_failure(binary_path, "ELF_MALFORMED", "DT_STRTAB is not file-backed by a PT_LOAD segment")
+    strtab_offset, available = strtab
+    table_size = available if strsz is None else strsz
+    if table_size > available:
+        raise _elf_failure(binary_path, "ELF_MALFORMED", "DT_STRSZ runs past the PT_LOAD segment that holds the string table")
+    table = data[strtab_offset:strtab_offset + table_size]
+
+    def name_at(offset: int) -> str:
+        if offset >= len(table):
+            raise _elf_failure(binary_path, "ELF_MALFORMED", "a dynamic name lies outside the string table")
+        end = table.find(b"\0", offset)
+        if end == -1:
+            raise _elf_failure(binary_path, "ELF_MALFORMED", "a dynamic name is not NUL-terminated")
+        try:
+            text = table[offset:end].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise _elf_failure(binary_path, "ELF_MALFORMED", "a dynamic name is not ASCII") from exc
+        if not text:
+            raise _elf_failure(binary_path, "ELF_MALFORMED", "a dynamic name is empty")
+        return text
+
+    soname = name_at(soname_offset) if soname_offset is not None else None
+    return ElfDynamic(soname, tuple(name_at(offset) for offset in needed_offsets))
+
+
 def get_binary_imports(binary_path: Path, toolchain_root: Path | None = None) -> list[str]:
-    """Deterministically enumerate DLL names imported by a PE binary using objdump -p or PE fallback."""
+    """Deterministically enumerate the libraries a binary imports.
+
+    An ELF file (``\\x7fELF``) is read by :func:`parse_elf_dynamic` and answers its
+    ``DT_NEEDED`` names. Anything else is read as PE: the DLL names of its import table,
+    through ``objdump -p`` or the pure-Python PE fallback.
+    """
+    if is_elf_file(binary_path):
+        return sorted(set(parse_elf_dynamic(binary_path).needed))
     objdump = shutil.which("objdump")
     if not objdump and toolchain_root:
         candidate = toolchain_root / "bin" / "objdump.exe"
@@ -875,6 +1069,32 @@ def _copyright_notices(record: dict[str, Any], label: str) -> list[str]:
     return list(notices)
 
 
+#: A shared object's file name: ``libSDL3.so``, ``libSDL3.so.0``, ``libSDL3.so.0.4.20``.
+_SHARED_OBJECT_NAME = re.compile(r".+\.so(?:\.[0-9]+)*")
+
+
+def _is_package_binary(path: Path) -> bool:
+    """A file the notices must cover: a PE ``.exe``/``.dll``, an ELF shared object, or an
+    extensionless ELF executable (``bin/nakagawa_player`` on Linux)."""
+    if path.suffix.lower() in {".exe", ".dll"} or _SHARED_OBJECT_NAME.fullmatch(path.name):
+        return True
+    return not path.suffix and is_elf_file(path)
+
+
+def _is_package_executable(path: Path) -> bool:
+    """Whether a package binary is the project's own executable rather than a library.
+
+    A ``.exe`` is; a ``.dll`` or ``*.so*`` name is not; an extensionless ELF file is an
+    executable when it has no ``DT_SONAME``.
+    """
+    suffix = path.suffix.lower()
+    if suffix == ".exe":
+        return True
+    if suffix == ".dll" or _SHARED_OBJECT_NAME.fullmatch(path.name):
+        return False
+    return parse_elf_dynamic(path).soname is None
+
+
 def generate_package_notices(
     package_dir: Path,
     *,
@@ -892,11 +1112,12 @@ def generate_package_notices(
     if toolchain_root is None:
         toolchain_root = resolve_toolchain_root()
 
-    # Discover all bundled binaries (.exe and .dll)
+    # Discover all bundled binaries: PE (.exe and .dll) and ELF (shared objects by name,
+    # executables by content).
     binaries: list[Path] = sorted(
         [
             p for p in package_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in {".exe", ".dll"}
+            if p.is_file() and _is_package_binary(p)
         ],
         key=lambda p: p.name.lower(),
     )
@@ -906,7 +1127,7 @@ def generate_package_notices(
         bin_dir = toolchain_root / "bin"
         if bin_dir.is_dir():
             staged_names = packaged_dll_names()
-            for binary in list(binaries):
+            for binary in [p for p in binaries if p.suffix.lower() in {".exe", ".dll"}]:
                 imports = get_binary_imports(binary, toolchain_root)
                 for imp in imports:
                     imp_lower = imp.lower()
@@ -1002,7 +1223,7 @@ def generate_package_notices(
         bin_name = binary.name
         bin_lower = bin_name.lower()
 
-        if binary.suffix.lower() == ".exe":
+        if _is_package_executable(binary):
             # Recompiled executable: governed by the project license recorded for
             # the package output, and by the LGPL relink obligations above.
             runtime_record = inventory["native"].get("project_output")

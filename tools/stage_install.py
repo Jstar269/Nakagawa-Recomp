@@ -9,8 +9,11 @@ The install uses the release layout the player already searches
 
     <dest>/bin/nakagawa_player.exe   the built player, its runtime DLL closure,
                                      licence notices and UI fonts (on Linux the
-                                     player is ``bin/nakagawa_player``, with no
-                                     DLL closure: the system libraries apply)
+                                     player is ``bin/nakagawa_player``, beside
+                                     ``libSDL3.so.0``, ``libSDL3_ttf.so.0`` and
+                                     their non-host closure, which its ``$ORIGIN``
+                                     run path finds; the C library, the GCC
+                                     runtime and the Vulkan loader stay the host's)
     <dest>/source/                   the committed source tree (``git archive``),
                                      which carries tools/nk_cli.py, the Makefile
                                      and assets/prereq_manifest.json, so BUILD
@@ -54,9 +57,13 @@ not have written is skipped, so an edited marker cannot make it delete another f
 exception is a ``.lnk`` (a ``--shortcut`` of your own name) that starts this install's player. A
 folder with no marker is refused. ``--dry-run`` lists what would go.
 
-The Windows install's ``bin/`` also carries ``runtime-manifest.json``
+The install's ``bin/`` also carries ``runtime-manifest.json``
 (``tools/stage_runtime_dlls.py``): the size, SHA-256 and imports of the player
-and every DLL beside it, the identity contract the portable ZIP shares.
+and every DLL (on Linux, every shared library) beside it, the identity contract
+the portable ZIP shares. On Linux the libraries resolve from the
+``SDL3_SO``/``SDL3_TTF_SO`` overrides or the build's pkg-config ``libdir`` and the
+usual library folders; a library that resolves to no file or has no licence record
+fails the staging by name.
 
 ``--portable-zip`` writes the release's portable ZIP from an already staged
 folder (``docs/PREVIEW_RELEASE.md``) so the same commit and inputs give the same
@@ -112,6 +119,7 @@ if str(ROOT / "tools") not in sys.path:
 import make_app_icon  # noqa: E402
 from nk_core.package_cache import sha256_file  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
+import package_notices  # noqa: E402
 import publish_audit  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
 
@@ -400,18 +408,16 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
             runtime_stage = "STAGED"
         else:
-            # No DLL closure (the system loader resolves shared libraries), but the player
-            # still needs its UI fonts, the launcher music and the Redump list beside it,
-            # as `make player` stages them on every host.
+            # The ELF closure (#306): libSDL3.so.0 and libSDL3_ttf.so.0 beside the player,
+            # whose run path is $ORIGIN, so the install starts on a machine without SDL3.
+            # The UI fonts, the launcher music and the Redump list go with them, the
+            # licence notices and the runtime manifest last.
             try:
-                staged = [
-                    *stage_runtime_dlls.stage_ui_font_assets(bin_dir, repo_root=repo),
-                    *stage_runtime_dlls.stage_launcher_music(bin_dir, repo_root=repo),
-                    *stage_runtime_dlls.stage_redump_list(bin_dir, repo_root=repo),
-                ]
-            except stage_runtime_dlls.StageError as exc:
+                staged = stage_runtime_dlls.stage_linux_runtime_libraries(
+                    bin_dir, include_ui_fonts=True, repo_root=repo, runtime_manifest=True)
+            except (stage_runtime_dlls.StageError, package_notices.PackageRouteError) as exc:
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
-            runtime_stage = "SKIPPED_NOT_PE"
+            runtime_stage = "STAGED"
         commit = export_source(repo, stage / "source", commit)
         (stage / "nakagawa.ico").write_bytes(app_icon())
         record = {

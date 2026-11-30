@@ -28,9 +28,11 @@ TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import package_notices  # noqa: E402
 import stage_install  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+from test_package_notices import synthetic_elf  # noqa: E402
 
 
 def _windows_path(path: Path) -> str:
@@ -571,8 +573,52 @@ class AppIdentityTests(unittest.TestCase):
         self.assertGreaterEqual(value.count("."), 1)
 
 
+def _add_notice_sources(repo: Path) -> None:
+    """The licence texts and project notices the notice bundle reads from ``repo``, so a Linux install of the
+    fixture repository writes the same THIRD_PARTY_NOTICES as one of this checkout."""
+    native = package_notices.load_component_inventory()["native"]
+    records = [*native["dlls"].values(), *native.get("linked_components", []),
+               *native.get("host_resolved_components", []), native["project_output"]]
+    names = {entry["file"] for record in records for entry in record.get("license_texts", [])}
+    for relative in sorted(names | set(package_notices.PROJECT_NOTICE_FILES)):
+        destination = repo / relative
+        if destination.exists():
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(str(stage_install.ROOT / relative), str(destination))
+
+
+class LinuxLibrarySearchTests(unittest.TestCase):
+    def test_linux_search_follows_pkg_config_then_the_library_folders(self):
+        answers = {("pkg-config", "--variable=libdir", "sdl3"): "/opt/sdl/lib",
+                   ("pkg-config", "--variable=libdir", "sdl3-ttf"): "/opt/sdl/lib",
+                   ("gcc", "-print-multiarch"): "aarch64-linux-gnu"}
+        dirs = stage_runtime_dlls.default_linux_search_dirs(lambda command: answers.get(tuple(command), ""))
+        self.assertEqual([d.as_posix() for d in dirs],
+                         ["/opt/sdl/lib", "/usr/local/lib", "/usr/local/lib64", "/usr/lib/aarch64-linux-gnu",
+                          "/usr/lib64", "/usr/lib"])
+        dirs = stage_runtime_dlls.default_linux_search_dirs(lambda command: "")
+        self.assertEqual([d.as_posix() for d in dirs],
+                         ["/usr/local/lib", "/usr/local/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib64",
+                          "/usr/lib"])
+
+
+def _symlink_or_copy(target: Path, link: Path) -> bool:
+    """``link`` -> ``target`` as a symbolic link, or a copy where the host cannot make one; True for a link."""
+    try:
+        os.symlink(target.name, link)
+        return True
+    except (OSError, NotImplementedError):
+        shutil.copyfile(target, link)
+        return False
+
+
 class LinuxInstallTests(unittest.TestCase):
-    """The Linux branch, exercised on any host by patching the platform flag."""
+    """The Linux branch, exercised on any host by patching the platform flag.
+
+    The libraries are synthetic ELF files (no compiler) in a folder the stager is pointed at, so the host's
+    own SDL3 never feeds them.
+    """
 
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory()
@@ -580,16 +626,32 @@ class LinuxInstallTests(unittest.TestCase):
         self.root = Path(self._temp.name)
         self.repo = _fixture_repo(self.root)
         _add_player_assets(self.repo)
+        _add_notice_sources(self.repo)
         self.player = self.root / "nakagawa_player"
-        self.player.write_bytes(b"player")
+        self.player.write_bytes(synthetic_elf(needed=("libSDL3.so.0", "libm.so.6", "libc.so.6")))
+        # The library folder as an SDL3 install lays it out: the soname is a link to the versioned file.
+        self.libs = self.root / "lib"
+        self.libs.mkdir()
+        self.sdl3_bytes = synthetic_elf(soname="libSDL3.so.0", needed=("libm.so.6", "libc.so.6"))
+        (self.libs / "libSDL3.so.0.4.20").write_bytes(self.sdl3_bytes)
+        self.sdl3_is_link = _symlink_or_copy(self.libs / "libSDL3.so.0.4.20", self.libs / "libSDL3.so.0")
+        self.write_ttf(("libSDL3.so.0", "libm.so.6", "libgcc_s.so.1", "libc.so.6"))
         # A space in the data home exercises quoting of every path the entry holds.
         self.data = self.root / "xdg data"
+        environment = {key: value for key, value in os.environ.items() if key not in ("SDL3_SO", "SDL3_TTF_SO")}
+        environment["XDG_DATA_HOME"] = str(self.data)
         for patcher in (
             mock.patch.object(stage_install, "IS_WINDOWS", False),
-            mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.data)}),
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(stage_runtime_dlls, "default_linux_search_dirs", return_value=[self.libs]),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def write_ttf(self, needed: tuple[str, ...], soname: str = "libSDL3_ttf.so.0") -> bytes:
+        data = synthetic_elf(soname=soname, needed=needed)
+        (self.libs / "libSDL3_ttf.so.0").write_bytes(data)
+        return data
 
     def test_default_player_follows_the_host(self):
         self.assertEqual(stage_install.default_player_path(False).name, "nakagawa_player")
@@ -617,15 +679,118 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["integration"],
                          [str(first), str(second)])
 
-    def test_linux_stage_skips_the_pe_runtime(self):
+    def test_linux_stage_puts_the_sdl3_libraries_beside_the_player(self):
+        """#306: bin/ holds libSDL3.so.0 and libSDL3_ttf.so.0, which the player's $ORIGIN run path finds, as
+        regular files under their sonames, with their notices and a runtime manifest; the host's libraries stay
+        the host's."""
         dest = self.root / "install"
         record = stage_install.stage_install(dest, self.player, repo=self.repo)
-        self.assertEqual(record["runtime_stage"], "SKIPPED_NOT_PE")
-        self.assertFalse([name for name in record["runtime_files"] if name.lower().endswith(".dll")])
+        bin_dir = dest / "bin"
+        self.assertEqual(record["runtime_stage"], "STAGED")
         self.assertEqual(record["player"], "bin/nakagawa_player")
-        self.assertTrue((dest / "bin" / "nakagawa_player").is_file())
-        self.assertEqual(sorted(p.name for p in (dest / "bin").iterdir()), ["assets", "nakagawa_player"])
+        self.assertIn("libSDL3.so.0", record["runtime_files"])
+        self.assertIn("libSDL3_ttf.so.0", record["runtime_files"])
+        self.assertFalse([name for name in record["runtime_files"] if name.lower().endswith(".dll")])
+        for name in ("libSDL3.so.0", "libSDL3_ttf.so.0"):
+            with self.subTest(library=name):
+                self.assertTrue((bin_dir / name).is_file())
+                self.assertFalse((bin_dir / name).is_symlink())
+        # The soname link was followed: the staged file holds the versioned file's bytes. (A host that cannot
+        # make a link stages a copy, so the link case runs on Linux and on Windows with links enabled.)
+        self.assertEqual((self.libs / "libSDL3.so.0").is_symlink(), self.sdl3_is_link)
+        self.assertEqual((bin_dir / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+        for host in ("libc.so.6", "libm.so.6", "libgcc_s.so.1"):
+            self.assertFalse((bin_dir / host).exists(), host)
+        self.assertEqual(
+            sorted(p.name for p in bin_dir.iterdir() if not p.name.startswith(("THIRD_PARTY_NOTICES", "assets"))),
+            ["CREDITS.md", "NOTICE.md", "RELINK.md", "SOURCE.txt", "libSDL3.so.0", "libSDL3_ttf.so.0",
+             "nakagawa_player", "runtime-manifest.json"])
+        manifest = stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        kinds = {entry["path"]: (entry["kind"], entry["imports"]) for entry in manifest["files"]}
+        self.assertEqual(kinds, {
+            "libSDL3.so.0": ("runtime-library", ["libc.so.6", "libm.so.6"]),
+            "libSDL3_ttf.so.0": ("runtime-library", ["libc.so.6", "libgcc_s.so.1", "libm.so.6", "libSDL3.so.0"]),
+            "nakagawa_player": ("executable", ["libc.so.6", "libm.so.6", "libSDL3.so.0"]),
+        })
+        self.assertEqual(manifest["host_libraries"], ["libc.so.6", "libgcc_s.so.1", "libm.so.6"])
+        index = json.loads((bin_dir / "THIRD_PARTY_NOTICES" / "index.json").read_text(encoding="utf-8"))
+        licensed = {component.get("binary") for component in index["components"]}
+        self.assertLessEqual({"nakagawa_player", "libSDL3.so.0", "libSDL3_ttf.so.0"}, licensed)
         self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
+
+    def test_linux_stage_takes_the_soname_overrides(self):
+        """SDL3_SO and SDL3_TTF_SO name the exact files (the SDL3_DLL pattern); each is staged under its soname."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "libSDL3.so.0.4.20").write_bytes(self.sdl3_bytes)
+        ttf = synthetic_elf(soname="libSDL3_ttf.so.0", needed=("libSDL3.so.0", "libc.so.6"))
+        (elsewhere / "libSDL3_ttf.so.0.2.2").write_bytes(ttf)
+        with mock.patch.dict(os.environ, {"SDL3_SO": str(elsewhere / "libSDL3.so.0.4.20"),
+                                          "SDL3_TTF_SO": str(elsewhere / "libSDL3_ttf.so.0.2.2")}), \
+                mock.patch.object(stage_runtime_dlls, "default_linux_search_dirs", return_value=[]):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+        bin_dir = self.root / "install" / "bin"
+        self.assertEqual((bin_dir / "libSDL3_ttf.so.0").read_bytes(), ttf)
+        self.assertEqual((bin_dir / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
+        self.assertFalse(list(bin_dir.glob("*.so.0.*")))
+
+    def test_linux_stage_fails_closed_on_a_library_that_resolves_to_no_file(self):
+        self.write_ttf(("libSDL3.so.0", "libnkfixture-absent.so.9", "libc.so.6"))
+        dest = self.root / "install"
+        with self.assertRaisesRegex(
+                stage_install.InstallError,
+                r"INSTALL_RUNTIME_STAGE_FAILED: RUNTIME_LIBRARY_UNRESOLVED: "
+                r"libnkfixture-absent\.so\.9 \(needed by libSDL3_ttf\.so\.0\)"):
+            stage_install.stage_install(dest, self.player, repo=self.repo)
+        self.assertFalse((dest / "bin").exists())
+
+    def test_linux_stage_refuses_a_library_with_no_licence_record(self):
+        (self.libs / "libnkfixture.so.1").write_bytes(synthetic_elf(soname="libnkfixture.so.1"))
+        self.write_ttf(("libSDL3.so.0", "libnkfixture.so.1"))
+        with self.assertRaisesRegex(
+                stage_install.InstallError,
+                r"RUNTIME_LIBRARY_LICENCE_RECORD_MISSING: libnkfixture\.so\.1 \(needed by libSDL3_ttf\.so\.0\)"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    def test_linux_stage_refuses_a_file_whose_soname_is_not_its_name(self):
+        self.write_ttf(("libSDL3.so.0",), soname="libSDL3_ttf.so.1")
+        with self.assertRaisesRegex(stage_install.InstallError, r"RUNTIME_LIBRARY_SONAME_MISMATCH: .*'libSDL3_ttf\.so\.1'"):
+            stage_install.stage_install(self.root / "install", self.player, repo=self.repo)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "an ELF loader runs only on Linux")
+    def test_the_staged_player_starts_with_only_its_origin(self):
+        """Compile a library with the libSDL3.so.0 soname and an executable whose run path is $ORIGIN, stage
+        them, and run the staged executable through the loader with its cache off, so only bin/ can supply
+        the library."""
+        loader = Path("/lib64/ld-linux-x86-64.so.2")
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is not on PATH")
+        if not loader.is_file():
+            self.skipTest("needs the x86-64 loader /lib64/ld-linux-x86-64.so.2")
+        build = self.root / "build"
+        build.mkdir()
+        (build / "sdl.c").write_text("int nk_fixture_sdl(void) { return 42; }\n", encoding="utf-8")
+        (build / "main.c").write_text(
+            "#include <stdio.h>\nint nk_fixture_sdl(void);\n"
+            "int main(void) { printf(\"fixture %d\\n\", nk_fixture_sdl()); return 0; }\n", encoding="utf-8")
+        library = build / "libSDL3.so.0.4.20"
+        subprocess.run([gcc, "-shared", "-fPIC", "-Wl,-soname,libSDL3.so.0", "-o", str(library),
+                        str(build / "sdl.c")], check=True, capture_output=True)
+        os.symlink(library.name, build / "libSDL3.so.0")
+        player = build / "nakagawa_player"
+        subprocess.run([gcc, "-o", str(player), str(build / "main.c"), str(build / "libSDL3.so.0"),
+                        "-Wl,-rpath,$ORIGIN", "-Wl,--enable-new-dtags"], check=True, capture_output=True)
+        dest = self.root / "install"
+        with mock.patch.object(stage_runtime_dlls, "default_linux_search_dirs", return_value=[build]):
+            stage_install.stage_install(dest, player, repo=self.repo, stage_dlls=lambda target: (
+                stage_runtime_dlls.stage_linux_runtime_libraries(
+                    target, roots=["libSDL3.so.0"], include_ui_fonts=True, repo_root=self.repo,
+                    runtime_manifest=True)))
+        result = subprocess.run([str(loader), "--inhibit-cache", str(dest / "bin" / "nakagawa_player")],
+                                capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "")})
+        self.assertEqual((result.returncode, result.stdout), (0, "fixture 42\n"), result.stderr)
+        stage_runtime_dlls.verify_runtime_manifest(dest / "bin")
 
     def test_linux_install_carries_the_launcher_fonts_music_and_redump_list(self):
         """The player reads its UI fonts from beside itself; without them the launcher is unavailable."""
