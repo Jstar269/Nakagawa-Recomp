@@ -501,21 +501,29 @@ def _iter_log_pieces(path: Path) -> Iterator[tuple[str, str, bool, bool, int, in
 def _find_piece_matches(
     pattern: re.Pattern[str],
     piece: str,
+    carry_len: int,
     is_final: bool,
     carry_limit: int,
+    resume: dict[re.Pattern[str], int],
 ) -> Iterator[re.Match[str]]:
     """Yield each match in *piece* once across the pieces of one line.
 
     The last ``carry_limit`` characters of a piece that is not the line's final piece begin the
     next piece. A match that starts there is left to the next piece, where the rest of its row
     follows it: judged here it could end early (an optional ``queued=... lead_ms=...`` tail cut by
-    the piece boundary) and then match again, whole, in the carried text. Every match that starts
-    in a piece's carried text was left there by the piece before, so it is judged here.
+    the piece boundary) and then match again, whole, in the carried text. So is a match that runs
+    to the end of the piece, whose last number the boundary may have cut. A match judged here can
+    still end inside the carried text (the lazy ``AUDIOSTAT_DRIFT`` runs from a row with no tail to
+    the next row's tail), so *resume* keeps, per pattern, where in the next piece the last judged
+    match ended, and the next piece searches from there, as a read of the whole line would.
     """
+    start = resume.get(pattern, 0) if carry_len else 0
+    resume[pattern] = 0
     defer_from = len(piece) - carry_limit if not is_final and carry_limit > 0 else len(piece) + 1
-    for match in pattern.finditer(piece):
-        if match.start() >= defer_from:
+    for match in pattern.finditer(piece, start):
+        if match.start() >= defer_from or (not is_final and match.end() == len(piece)):
             continue
+        resume[pattern] = max(0, match.end() - defer_from)
         yield match
 
 
@@ -534,13 +542,16 @@ def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> No
     windows: list[tuple[str, ...]] = []
     drift_readings: list[tuple[str, str]] = []
 
-    for piece, line_head, is_first, is_final, _carry_len, carry_limit in _iter_log_pieces(path):
+    resume: dict[re.Pattern[str], int] = {}
+    for piece, line_head, is_first, is_final, carry_len, carry_limit in _iter_log_pieces(path):
         matched_fatal = [p for p in FATAL_PATTERNS if p in piece]
         if matched_fatal:
             fatal_hits.add(line_head)
             fatal_kinds.update(matched_fatal)
         if route_ok is None:
-            for match in _find_piece_matches(ROUTE_OK, piece, is_final, carry_limit):
+            for match in _find_piece_matches(
+                ROUTE_OK, piece, carry_len, is_final, carry_limit, resume
+            ):
                 route_ok = match
                 break
         if is_first:
@@ -558,31 +569,31 @@ def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> No
             host.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_HOST, piece, is_final, carry_limit
+                    AUDIOSTAT_HOST, piece, carry_len, is_final, carry_limit, resume
                 )
             )
             pushes.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_PUSH, piece, is_final, carry_limit
+                    AUDIOSTAT_PUSH, piece, carry_len, is_final, carry_limit, resume
                 )
             )
             callbacks.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_CB, piece, is_final, carry_limit
+                    AUDIOSTAT_CB, piece, carry_len, is_final, carry_limit, resume
                 )
             )
             windows.extend(
                 match.groups("")
                 for match in _find_piece_matches(
-                    AUDIOSTAT_WIN, piece, is_final, carry_limit
+                    AUDIOSTAT_WIN, piece, carry_len, is_final, carry_limit, resume
                 )
             )
             drift_readings.extend(
                 (match.group(1), match.group(2))
                 for match in _find_piece_matches(
-                    AUDIOSTAT_DRIFT, piece, is_final, carry_limit
+                    AUDIOSTAT_DRIFT, piece, carry_len, is_final, carry_limit, resume
                 )
             )
 

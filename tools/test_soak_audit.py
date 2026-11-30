@@ -645,6 +645,118 @@ class SoakAuditTests(unittest.TestCase):
         self.assertIn("SOAK_CHECK: route SKIP no route program in this run", out)
         self.assertIn("SOAK_CHECK: compat_patches SKIP", out)
 
+    _HOST_NO_TAIL = ("AUDIOSTAT_HOST: state=playing driver=wasapi pushed=100 underruns=0 overruns=0 "
+                     "backpressure=0 peak_q=256")
+
+    def test_overlong_line_drift_match_ending_in_carried_text_counts_once(self) -> None:
+        """FAILING-BEFORE PROOF (#3376 review): the lazy AUDIOSTAT_DRIFT match from a tail-less
+        HOST row before the carried text ran on to the tail of a WIN row inside it, and the WIN
+        row matched again in the next piece, so the drift detail said samples=2 for one reading."""
+        lead = "x" * 3781
+        row = self._HOST_NO_TAIL + " " + self._WIN_BASE + self._WIN_TAIL
+        win_start = len(lead) + len(self._HOST_NO_TAIL) + 1
+        self.assertGreaterEqual(win_start, self._PIECE - self._CARRY)  # WIN starts in the carried text
+        log = self._write("drift_into_carry.log", lead + row + ("y" * 300) + "\n")
+        code, out = self._run("--stderr", log, "--audio")
+        self.assertIn("SOAK_CHECK: audio_drift PASS samples=1 lead_start_ms=40", out)
+        self.assertIn("windows=1 duty_mean=50.0%", out)
+
+    def _render_in_process(self, log: Path, max_line_chars: int, carry_chars: int = 256) -> str:
+        import argparse
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT / "tools"))
+        import soak_audit
+
+        ns = argparse.Namespace(
+            perf=None, proc=None, stderr=str(log),
+            min_presenting=0.95, max_stall_s=20.0, min_hz=59.5, cadence_tail_s=30,
+            max_growth_pct=20.0, warmup_s=3, max_underruns=0, max_drift_ms=500,
+            max_drift_net_ms=250, audio=True, compat_counts_only=False, json=False,
+        )
+        with mock.patch.object(soak_audit, "MAX_LINE_CHARS", max_line_chars, create=True), \
+                mock.patch.object(soak_audit, "LINE_CARRY_CHARS", carry_chars, create=True):
+            return soak_audit.audit(ns).render()
+
+    def test_piece_reads_of_every_size_match_whole_line_reads(self) -> None:
+        """Reading a line in pieces gives the same report as reading it whole, for every pattern
+        the reader counts, with a piece boundary at every character offset of the marker rows."""
+        rows = " ".join((
+            self._HOST_NO_TAIL,
+            self._WIN_BASE + self._WIN_TAIL,
+            self._HOST_NO_TAIL + " queued=96 lead_ms=30",
+            "AUDIOSTAT_PUSH: ch=0 calls=10 nonzero_calls=10 frames=640 peak=64 clamps=0 dropped=0 snaps=0",
+            "AUDIOSTAT_CB: calls=10 frames=640 nonzero_frames=640 silent_frames=0 peak=64 put_fail=0 play=1",
+            "AUDIOSTAT_LEAD: window=1 queued=64 lead_ms=20",
+            self._WIN_BASE.replace("vbl=600", "vbl=1200"),
+            "ROUTE_OK: 5 steps completed by vblank 5489",
+        ))
+        lead = "x" * 400
+        log = Path(self._write(
+            "pieces.log",
+            "ROUTE: start\nCOMPAT_PATCH_REPORT: fired=0 none\n" + lead + rows + ("y" * 300) + "\n",
+        ))
+        whole = self._render_in_process(log, 1 << 20)
+        whole_groups = self._groups_in_pieces(log, 1 << 20)
+        self.assertIn("samples=3 lead_start_ms=40", whole)
+        self.assertIn("windows=2", whole)
+        self.assertIn("route PASS steps=5", whole)
+        # The first boundary falls after max_line_chars + 1 characters of the line.
+        first, last = len(lead) - 2, len(lead) + len(rows) + 2
+        for max_line_chars in range(first - 1, last):
+            with self.subTest(max_line_chars=max_line_chars):
+                self.assertEqual(self._render_in_process(log, max_line_chars), whole)
+                self.assertEqual(self._groups_in_pieces(log, max_line_chars), whole_groups)
+
+    def _groups_in_pieces(self, log: Path, max_line_chars: int,
+                          carry_chars: int = 256) -> dict[str, list[tuple[str, ...]]]:
+        """Every unanchored pattern's matches, with their groups, as the piece reader judges them."""
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT / "tools"))
+        import soak_audit
+
+        patterns = (soak_audit.ROUTE_OK, soak_audit.AUDIOSTAT_HOST, soak_audit.AUDIOSTAT_PUSH,
+                    soak_audit.AUDIOSTAT_CB, soak_audit.AUDIOSTAT_WIN, soak_audit.AUDIOSTAT_DRIFT)
+        found: dict[str, list[tuple[str, ...]]] = {p.pattern: [] for p in patterns}
+        resume: dict = {}
+        with mock.patch.object(soak_audit, "MAX_LINE_CHARS", max_line_chars, create=True), \
+                mock.patch.object(soak_audit, "LINE_CARRY_CHARS", carry_chars, create=True):
+            for piece, _head, _first, is_final, carry_len, carry_limit in \
+                    soak_audit._iter_log_pieces(log):
+                for pattern in patterns:
+                    found[pattern.pattern].extend(
+                        match.groups("") for match in soak_audit._find_piece_matches(
+                            pattern, piece, carry_len, is_final, carry_limit, resume))
+        return found
+
+    def test_overlong_line_row_at_the_carry_start_is_judged_in_the_next_piece(self) -> None:
+        """A row that starts exactly where the carried text begins belongs to the next piece, and
+        one that starts a character earlier to this one; each is judged once, with its whole tail.
+        The first row is longer than the carried text here, so judged a piece early it would lose
+        its queued=... lead_ms=... tail."""
+        row = self._WIN_BASE + self._WIN_TAIL
+        max_line_chars = 600
+        piece = max_line_chars + 1
+        short_carry = len(self._WIN_BASE) + 5
+        self.assertLess(short_carry, len(row))
+        at_carry = Path(self._write(
+            "at_carry.log", "x" * (piece - short_carry) + row + ("y" * 200) + "\n"))
+        whole = self._groups_in_pieces(at_carry, 1 << 20)
+        self.assertEqual(whole[self._win_pattern()], [("600", "100", "100", "50", "5000", "128", "40")])
+        self.assertEqual(self._groups_in_pieces(at_carry, max_line_chars, short_carry), whole)
+        before_carry = Path(self._write(
+            "before_carry.log", "x" * (piece - self._CARRY - 1) + row + ("y" * 200) + "\n"))
+        whole = self._groups_in_pieces(before_carry, 1 << 20)
+        self.assertEqual(len(whole[self._win_pattern()]), 1)
+        self.assertEqual(self._groups_in_pieces(before_carry, max_line_chars), whole)
+
+    @staticmethod
+    def _win_pattern() -> str:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import soak_audit
+
+        return soak_audit.AUDIOSTAT_WIN.pattern
 
 if __name__ == "__main__":
     unittest.main()
