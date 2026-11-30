@@ -96,14 +96,16 @@ NK_HOMEBREW_RUNTIME_REQUIRED=1 SDL_VIDEODRIVER=x11 PYTHON="$(command -v python)"
 
 Use a supported Python and select the intended Vulkan ICD when several devices are installed. The test imports
 the sample, validates the built package, and requires 120 accepted presents with a moving textured cube on the
-expected background. A fresh profile must refuse the same PBP bytes under the wrong filename. The table below
-shows the results recorded in the versioned corpus manifest; the CI log gives the result for each tested head.
+expected background. A fresh profile must refuse the same PBP bytes under the wrong filename.
 
-| Program | PSPSDK sample | Smoke checks | Recorded result |
+All three guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
+([build record in PR #2957](https://github.com/Jstar269/nakagawa-recomp/pull/2957)).
+
+| Program | PSPSDK sample | Smoke checks | Recorded runtime result |
 | :--- | :--- | :--- | :--- |
-| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | unmeasured |
-| `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
-| `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
+| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | Passed in hosted Linux CI at `8027a094c`. The smoke test required 120 accepted presents with moving textured geometry ([CI job for PR #2957](https://github.com/Jstar269/nakagawa-recomp/actions/runs/45262935674/job/138021471023#step:50:1)). |
+| `controller-basic` | `controller/basic` | first_frame, scripted_input | A local player run at `753fa4bb` showed the expected neutral and held-Cross glyphs, with 159 accepted presents through VBlank 160 in each case ([controller run in PR #2997](https://github.com/Jstar269/nakagawa-recomp/pull/2997)). Hosted sample smoke is pending. |
+| `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | Unmeasured. |
 
 ## Title compatibility
 
