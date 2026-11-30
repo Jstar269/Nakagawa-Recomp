@@ -4282,7 +4282,7 @@ static void test_player_config_and_break_while_playing(void) {
         for (int round = 0; round < 400 && finished_at < 0; round++) {
             uint32_t before = pts;
             pictures += pc_play_round(AV_PLAYER, &pts);
-            if (pictures > AV_PICTURES && pts < before) restarted = 1;
+            if (pts < before) restarted = 1;   /* display times only fall when the stream starts over */
             if (pc_status(AV_PLAYER) == AV_STATUS_FINISHED) finished_at = round;
         }
         if (loop == 0u) {
@@ -6477,7 +6477,7 @@ static void test_mpeg_es_buffers_and_size_queries(void) {
         ES_DESC = 0x08600000u, ES_DATA = 0x08610000u, ES_AU = 0x08620000u, ES_OUT = 0x08621000u,
         ES_HDR = 0x08622000u, ES_STALE = 0x08623000u, ES_ATRAC = 0x08624000u,
     };
-    const uint32_t unmapped = 0x0bfffff0u;
+    const uint32_t unmapped = 0x0c000000u;   /* past guest RAM, as test_player_get_psmf_info uses it */
     mpeg_finish();
     sr_hle_test_register_mpeg_es_handlers();
     MEM_W32(ES_DESC, 0u);
