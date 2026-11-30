@@ -2626,12 +2626,17 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 - **When it cannot be drawn.** A run that cannot make the in-game UI (no UI fonts, no SDL3_ttf, a Vulkan object that
   cannot be made) prints `RENDER_NOTICE: fallback=<name> is not shown over the picture: the in-game UI is
   unavailable (<reason>)` and reports nothing hidden at a later pause, and a GDI window too small for one line
-  prints that the notice could not be drawn. A
+  prints that the notice could not be drawn. On the Vulkan presenter, the first present after start whose UI pass
+  was handed the notice and drew nothing (its pass, targets or vertex data could not be made) prints, once,
+  `RENDER_NOTICE: fallback=<name> could not be drawn over the picture after start: the in-game UI pass drew
+  nothing; the render_path boot event still names it`; later presents still try to draw it. A
   host with neither presenter has no window to draw on and reports `window_unavailable`. A run that shows it
   prints `RENDER_NOTICE: fallback=<name> is shown over the picture until hidden`, and
   `RENDER_NOTICE: hidden for the rest of this run` when the person hides it.
 - **Tests.** `gui-present-selftest` checks the words, when the notice shows, that the person's pause request hides
-  it through the input path every present runs and that the pad going away does not, and, on Windows, the GDI frame:
+  it through the input path every present runs and that the pad going away does not, that a present whose UI pass
+  drew nothing says so once by name while one that drew it says nothing (the rule the UI pass calls, not a failing
+  Vulkan pass), and, on Windows, the GDI frame:
   byte for byte the earlier `StretchDIBits` call with nothing to say or after hiding, and only the band differing
   while it shows, at six window sizes. `ace-ui-selftest` lays the chip out at thirteen window sizes and display
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
