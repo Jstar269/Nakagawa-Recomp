@@ -419,8 +419,8 @@ rehearsal build on 2026-11-14, with the same pinned tools; the release page has 
 
 ## Known issues
 
-- **Hot Shots Tennis at 60 FPS is short of a steady 60.** Measured at 57 to 60 updates a second on a busy PC, with
-  short dips; a `SLOWED` line in the log names a stretch under 57 ([#1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732)).
+- **Hot Shots Tennis at 60 FPS is short of a steady 60.** An earlier version of its package (14.0.0-pre1) measured
+  57 to 60 updates a second on a busy PC, with short dips; a `SLOWED` line in the log names a stretch under 57 ([#1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732)).
 - **LittleBigPlanet's 60 FPS package is Experimental**, and for disc version 2.00 only. Two scenes run long,
   gadgets and mechanisms other than the emitter are not surveyed, and the camera follow and the music fade are not
   rescaled ([#1931](https://github.com/Jstar269/Nakagawa-Recomp/issues/1931)).
@@ -438,8 +438,10 @@ rehearsal build on 2026-11-14, with the same pinned tools; the release page has 
   comparison runs are not complete; they are off by default for that reason.
 - **Movie timing.** The number of decoded movie pictures and the audio offset are not fully matched to a PSP
   ([#279](https://github.com/Jstar269/Nakagawa-Recomp/issues/279)).
-- **Most other games stop early.** Each one names the missing piece; typical causes are unsupported system calls
-  and interpreter rejections. A game that keeps drawing a black screen can be stopped with **STOP GAME**.
+- **Most other games stop early.** When a game needs something Nakagawa doesn't support, it usually stops and names
+  the missing piece, but not always: some games end without naming a cause, and some keep running on a black
+  screen, which **STOP GAME** ends. Typical named causes are unsupported system calls and interpreter
+  rejections.
 - **No online or ad hoc play.** No call a game makes opens a network connection. `sceNetInit` and `sceNetTerm`
   succeed with no network, the wireless switch and address answer from the console profile, and the ad hoc
   control library answers as a console with nobody in range ([#2549](https://github.com/Jstar269/Nakagawa-Recomp/pull/2549)). Its join, game-mode and name-lookup calls,

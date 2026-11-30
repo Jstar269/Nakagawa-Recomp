@@ -10,11 +10,13 @@
 
 **Play PSP games you own as native Windows programs: add your disc image, build it, play.**
 
-Not an emulator: each game becomes a native program. Opt-in extras include Widescreen for any game, which shows more
-of the 3D scene on an ultrawide screen, and 60 FPS game logic (Ace) for Hot Shots Tennis, with an Experimental Ace
-package for LittleBigPlanet.
+Nakagawa translates a game's code into C ahead of time and compiles it into a native Windows program. Like an
+emulator, its runtime re-creates the PSP's system software, graphics and sound, and a small interpreter runs any code
+that wasn't translated. Opt-in extras include Widescreen, which shows more of a game's 3D scene on an ultrawide
+screen, and 60 FPS game logic (Ace) for Hot Shots Tennis, with an Experimental Ace package for LittleBigPlanet.
 
-Experimental pre-release: one game is playable so far. [See what works](docs/COMPATIBILITY.md).
+Experimental pre-release: one retail game is playable so far, besides two demos the project wrote.
+[See what works](docs/COMPATIBILITY.md).
 
 **[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.3) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Compatibility](docs/COMPATIBILITY.md) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
@@ -36,21 +38,26 @@ Windows program. It doesn't include any game.
 
 - **No game data in this repository.** There are no game files, no code generated from a game, no keys tied to a
   console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
-  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software: it
-  refuses those files by tag, by form and, in a disc image, by path, and carries no key for the kernel, VSH,
-  updater, Media Engine or system-menu tags on its refusal list ([how](docs/SETUP.md#encrypted-executables)).
+  decryption tables PPSSPP also ships ([credits](CREDITS.md)). Nakagawa is built to refuse PSP system software.
+  The development version (`main`) refuses those files by tag, by form and, in a disc image, by path, and since
+  2026-11-19 carries no key for the kernel, VSH, updater, Media Engine or system-menu tags on its refusal list
+  ([how](docs/SETUP.md#encrypted-executables)). The v0.0.3 download predates that change: it still carries
+  PPSSPP's keys for the kernel and VSH module tags.
 - **You bring your own copy.** You add a disc image of a game you own. Nakagawa decrypts and recompiles it on your
   own computer, and nothing uploads your game, its decrypted files, the program built from it or your saves, or
   shares anything built from it.
 - **Offline by default, with no telemetry.** The player connects to the internet only for a feature you turn on, and
   [Network use](docs/SETUP.md#network-use) lists each one with the host it reaches. (The opt-in achievements
-  feature, when you turn it on, sends RetroAchievements a hash that identifies the game, as that page explains.)
+  feature, when you turn it on, sends RetroAchievements your user name and sign-in token, your password once at
+  sign-in, the game's hash, your unlocks, the game's Rich Presence text every two minutes, and the Nakagawa and
+  operating system versions, as that page explains.)
 - **Released games.** Nakagawa works from the compiled program on your disc and needs no game's source code. The
   games it is developed and tested with are released PSP games, along with test programs the project wrote and public
   PSPSDK sample programs.
 - **Free software, made with AI help.** Nakagawa is licensed GPL-3.0-or-later
-  ([license and lineage](#license-and-lineage)). It is built with the help of AI coding tools. Every commit they
-  helped with names them in an `Assisted-by:` line, and the project's rules require a person to understand and
+  ([license and lineage](#license-and-lineage)). It is built with the help of AI coding tools. Every commit since
+  2026-10-31 carries an `Assisted-by:` line naming the AI tools that helped with it; earlier commits name them in an
+  `Assisted-by:` or `Co-Authored-By:` line, or not at all. The project's rules require a person to understand and
   verify that work ([AI use](docs/AI_USAGE.md)).
 
 ## Start here
@@ -91,9 +98,11 @@ among them, though none of them is playable yet
 ([how they were counted](docs/COMPATIBILITY.md#a-scripted-input-test-november-2026); the
 [showcase video](https://youtu.be/mddOVOH1U6g) shows 16). Other games are untested, or have had only a first
 launch with no input: in the maintainer's whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of
-the 692 verified retail disc images drew at least one frame that way
-([how they were counted](docs/COMPATIBILITY.md#whole-library)). When a game needs something Nakagawa doesn't
-support, it stops and names what is missing.
+the 692 verified retail disc images drew at least one frame that way. Of all 755 images in that build, 261 ended at
+a named missing piece, 389 were still running when their time ran out, and for 105 the report names no missing
+piece ([how they were counted](docs/COMPATIBILITY.md#whole-library)). When a game needs something Nakagawa doesn't
+support, it usually stops and names the missing piece, but not always: some games end without naming a cause, and
+some keep running on a black screen.
 
 **LittleBigPlanet** is Experimental, with no tier: on disc version 2.00, a private route reaches the first tutorial
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
@@ -110,18 +119,32 @@ runtime and the player and smoke-tests them without a display, but interactive p
 ## How it differs
 
 Nakagawa Recomp is a static recompiler for the PlayStation Portable. It translates a game's MIPS code into C once,
-before you play, and compiles it into a native Windows program. It isn't an emulator. You supply the game from your
-own disc: Nakagawa includes no games, game data, firmware or system fonts.
+before you play, and compiles it into a native Windows program. Like an emulator, its runtime re-creates the PSP's
+system software, graphics and sound, and a small interpreter runs any code that wasn't translated. You supply the
+game from your own disc: Nakagawa includes no games, game data, firmware or system fonts.
 
 | Approach | How the game runs | Which games | What you get |
 | :--- | :--- | :--- | :--- |
-| **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, and the player names anything it doesn't support. One game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
+| **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
 | Emulator such as PPSSPP | The game's code is translated or interpreted while it runs. | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. |
 
 If you only want to play PSP games today, an emulator such as [PPSSPP](https://github.com/hrydgard/ppsspp) runs far
 more of them, and Nakagawa adapts some of its code ([credits](CREDITS.md)). Nakagawa is for running a game you own as
 a native program.
+
+## Built with Nakagawa
+
+Other people's projects build on Nakagawa. Each is its own project, with its own authors and status, and each needs
+your own copy of its game.
+
+- [Persona PSP for Nintendo Switch](https://github.com/Sezero75/persona-psp-switch-port): an unofficial Switch
+  homebrew port of the US PSP version of *Shin Megami Tensei: Persona*, linked with Nakagawa's runtime and a Switch
+  backend.
+- [Pataport](https://github.com/AlessioGiacobbe/pataport): a fork of Nakagawa tuned for *Patapon 3*, which its README
+  says plays at 60 fps on macOS (Apple Silicon).
+- [Lord of Apocalypse Recompiled](https://github.com/Khagatai/Lord-of-Apocalypse-Recompiled): an experimental Windows
+  port of the Japanese *Lord of Apocalypse* with an English translation, using Nakagawa as its framework.
 
 ## Download
 
@@ -155,11 +178,11 @@ You need:
 
 | Game | Rating | Notes |
 | --- | --- | --- |
-| *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file ships with Nakagawa. On the reference PC, a 2026-10-27 measurement of current main ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) ran at about 29.5 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
+| *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
 | PAC-MAN Championship Edition | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). The rest of the game hasn't been tried. |
 | *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a VFPU instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
 | Fifteen more games, *LittleBigPlanet* among them | No tier | Seen to start or run, in the project's testing or in user reports, but not checked by the maintainer. Several reach menus or gameplay, most well below full speed. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) says how far each one gets. |
-| Any other PSP game | No tier | The player imports it, builds a package and names anything that isn't supported. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
+| Any other PSP game | No tier | The player imports it and builds a package. When it needs something that isn't supported, it usually stops and names it. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
 | Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
 
 Ratings use the player's words. Hot Shots Tennis and the two showcase demos are rated from the player's own record;
@@ -173,16 +196,17 @@ Nakagawa translates the game's MIPS code into C ahead of time and compiles it to
 for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
 - Every game has two play modes. **Authentic** plays it as released and is the default. **Enhanced** adds options
-  that work for any game, such as texture filtering, Smooth motion, Widescreen and sharper enlarging with AMD FSR 1,
-  and each one can be turned off.
-- When a game needs something that isn't supported yet, the player stops and names the missing piece.
+  any game can turn on, such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
+  scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
+- When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
+  always: some games end without naming a cause, and some keep running on a black screen.
 - No games, firmware or Sony system fonts ship here, and no game data is ever downloaded. Games show the project's
   own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import the fonts from
   your own PSP in Settings > **PSP FONTS**, or with `python tools/nk_cli.py fonts import <folder>`
   ([how to copy them](docs/SETUP.md#copying-the-fonts-from-your-psp)).
 - The player works offline, and every connection it can make is opt-in and off by default. In v0.0.3 those are
-  fetching build tools when they aren't already present, and checking for and downloading updates when you ask. The
-  development version on `main` adds more opt-in features, such as achievements, cover art, online play and a cheat
+  fetching build tools when they aren't already present, and checking for a newer version when you ask; v0.0.3
+  doesn't download updates itself, and links to the release page instead. The development version on `main` adds more opt-in features, such as achievements, cover art, online play and a cheat
   database download; [network use](docs/SETUP.md#network-use) lists each one, the host it reaches and when.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#pipeline) describes the pipeline, and
@@ -299,7 +323,8 @@ Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are tradema
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc
 locally with the public game key tables PPSSPP ships; it never downloads games, and it is built to refuse PSP system
-software ([how](docs/SETUP.md#encrypted-executables)).
+software ([how](docs/SETUP.md#encrypted-executables)). The v0.0.3 download still carries PPSSPP's keys for the
+kernel and VSH module tags; the development version has none since 2026-11-19.
 
 Rights holders with a concern about anything here can contact the maintainer privately through
 [GitHub private reporting](https://github.com/Jstar269/Nakagawa-Recomp/security/advisories/new) or the contact on

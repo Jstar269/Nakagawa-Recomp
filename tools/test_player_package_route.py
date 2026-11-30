@@ -662,7 +662,7 @@ class TestReleaseDocumentation(unittest.TestCase):
         # row for any other game says where those games stand today and cites #308 itself.
         other_games = [line for line in readme.splitlines() if line.startswith("| Any other PSP game |")]
         self.assertEqual(len(other_games), 1, "README.md needs exactly one 'Any other PSP game' row")
-        self.assertIn("names anything that isn't supported", other_games[0])
+        self.assertIn("usually stops and names it", other_games[0])
         self.assertIn("Most are untested or have had only a first launch with no input", other_games[0])
         self.assertIn("/issues/308)", other_games[0])
         self.assertNotIn("in the works", readme.lower())
