@@ -3594,6 +3594,15 @@ _register_campaign_probe(
     "vcodec-words", "PSP-VCODEC-001", VCODEC_WORDS_ROWS,
     fail_optional_fields={"vc-csc-struct": {"result"}},
 )
+_register_campaign_probe(
+    "sysclock-more", "PSP-KERNEL-SYSCLOCK-002", {cell: 4 for cell in ('ptr-nsec-0', 'ptr-nsec-1', 'ptr-nsec-999999', 'ptr-nsec-1000000', 'ptr-nsec-ffffffff', 'wide-nsec-0', 'wide-nsec-1', 'wide-nsec-999999', 'wide-nsec-1000000', 'wide-nsec-ffffffff', 'ptr-nusec-0', 'ptr-nusec-1', 'ptr-nusec-999999', 'ptr-nusec-1000000', 'ptr-nusec-ffffffff', 'ptr-nusec-2pow32', 'ptr-nusec-hibit', 'ptr-nusec-allones', 'wide-nusec-0', 'wide-nusec-1', 'wide-nusec-999999', 'wide-nusec-1000000', 'wide-nusec-ffffffff', 'wide-nusec-2pow32', 'wide-nusec-hibit', 'wide-nusec-allones')},
+)
+_register_campaign_probe(
+    "sysclock-risk", "PSP-KERNEL-SYSCLOCK-002", {cell: 4 for cell in ('ptr-nsec-2pow32', 'wide-nsec-2pow32', 'ptr-nsec-hibit', 'wide-nsec-hibit', 'ptr-nsec-allones', 'wide-nsec-allones', 'ptr-both-null', 'wide-both-null', 'ptr-null-clock')},
+)
+_register_campaign_probe(
+    "ms-free", "PSP-MS-FREE-001", {"ms0-2425818": 9, "fatms0-2425818": 9, "mscmhc0-2025806": 1},
+)
 
 # ge-weight (157, probe_ge_sample.c): the #343 weighted-vertex cells. Per cell of the gw_cells
 # table, in order: one `-draw` record (10 words: the GE wait outcome, the list length, the vertex

@@ -162,6 +162,9 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_MIX 155
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
+#define PSP_ORACLE_CASE_SYSCLOCK_MORE 196
+#define PSP_ORACLE_CASE_SYSCLOCK_RISK 197
+#define PSP_ORACLE_CASE_MS_FREE 198
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_MODEL_PROFILE
 #include <kubridge.h>
@@ -411,6 +414,12 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_mix_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE
+#define PROBE_HOST0_LOG "host0:/sysclock_more_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_RISK
+#define PROBE_HOST0_LOG "host0:/sysclock_risk_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_MS_FREE
+#define PROBE_HOST0_LOG "host0:/ms_free_log.txt"
 #endif
 
 /* Durable line writer: every record, step marker and the metadata line goes
@@ -13159,6 +13168,137 @@ static void run_sas_mix(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_RISK
+/* #3429 follow-up (#3472's review): sceKernelSysClock2USec (pointer form) and sceKernelSysClock2USecWide
+   with one NULL output over more clocks. sysclock-more (196): a NULL seconds output with clocks below 2^32
+   (0, 1, 999999, 1000000, 4294967295) and a NULL microseconds output with those and 2^32, bit 63 set and all
+   ones. sysclock-risk (197), POWER RISK, each call after a step marker, in this order: a NULL seconds
+   output with clocks of 2^32, bit 63 set and all ones; both outputs NULL; then a NULL clock pointer, last.
+   Each record: result = the call's return; out0/out1 = the clock's low/high words (0/0 for the NULL clock);
+   out2/out3 = the seconds and microseconds outputs after the call, preset to 0xA5A5A5A5, and 0 in a slot
+   passed as NULL. */
+#define SCM_FILL 0xA5A5A5A5u
+struct scm_cell {
+    const char *name;
+    uint32_t lo, hi;
+    uint8_t wide, null_sec, null_usec, null_clock;
+};
+
+static void scm_run(int emulated, const struct scm_cell *c, int stepped)
+{
+    unsigned int sec = SCM_FILL, usec = SCM_FILL;
+    int rc;
+    if (stepped) {
+        probe_step(emulated, "sysclock", c->name);
+    }
+    if (c->wide) {
+        const SceInt64 clock = (SceInt64)(((uint64_t)c->hi << 32) | c->lo);
+        rc = sceKernelSysClock2USecWide(clock, c->null_sec ? NULL : &sec, c->null_usec ? NULL : &usec);
+    } else {
+        SceKernelSysClock clock;
+        clock.low = c->lo;
+        clock.hi = c->hi;
+        rc = sceKernelSysClock2USec(c->null_clock ? NULL : &clock, c->null_sec ? NULL : &sec,
+                                    c->null_usec ? NULL : &usec);
+    }
+    const uint32_t out[4] = {c->null_clock ? 0u : c->lo, c->null_clock ? 0u : c->hi,
+                             c->null_sec ? 0u : sec, c->null_usec ? 0u : usec};
+    emit_record_extended(emulated, "PSP-KERNEL-SYSCLOCK-002", c->name, "PASS", (uint32_t)rc, out, 4);
+}
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE
+static const struct scm_cell scm_cells[] = {
+    {"ptr-nsec-0", 0u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-1", 1u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-999999", 999999u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-1000000", 1000000u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-ffffffff", 0xffffffffu, 0u, 0, 1, 0, 0},
+    {"wide-nsec-0", 0u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-1", 1u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-999999", 999999u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-1000000", 1000000u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-ffffffff", 0xffffffffu, 0u, 1, 1, 0, 0},
+    {"ptr-nusec-0", 0u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-1", 1u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-999999", 999999u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-1000000", 1000000u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-ffffffff", 0xffffffffu, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-2pow32", 0u, 1u, 0, 0, 1, 0},
+    {"ptr-nusec-hibit", 1u, 0x80000000u, 0, 0, 1, 0},
+    {"ptr-nusec-allones", 0xffffffffu, 0xffffffffu, 0, 0, 1, 0},
+    {"wide-nusec-0", 0u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-1", 1u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-999999", 999999u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-1000000", 1000000u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-ffffffff", 0xffffffffu, 0u, 1, 0, 1, 0},
+    {"wide-nusec-2pow32", 0u, 1u, 1, 0, 1, 0},
+    {"wide-nusec-hibit", 1u, 0x80000000u, 1, 0, 1, 0},
+    {"wide-nusec-allones", 0xffffffffu, 0xffffffffu, 1, 0, 1, 0},
+};
+#define SCM_DONE "sysclock-more-done"
+#define SCM_STEPPED 0
+#else
+static const struct scm_cell scm_cells[] = {
+    {"ptr-nsec-2pow32", 0u, 1u, 0, 1, 0, 0},
+    {"wide-nsec-2pow32", 0u, 1u, 1, 1, 0, 0},
+    {"ptr-nsec-hibit", 1u, 0x80000000u, 0, 1, 0, 0},
+    {"wide-nsec-hibit", 1u, 0x80000000u, 1, 1, 0, 0},
+    {"ptr-nsec-allones", 0xffffffffu, 0xffffffffu, 0, 1, 0, 0},
+    {"wide-nsec-allones", 0xffffffffu, 0xffffffffu, 1, 1, 0, 0},
+    {"ptr-both-null", 1234567890u, 0u, 0, 1, 1, 0},
+    {"wide-both-null", 1234567890u, 0u, 1, 1, 1, 0},
+    {"ptr-null-clock", 0u, 0u, 0, 0, 0, 1},
+};
+#define SCM_DONE "sysclock-risk-done"
+#define SCM_STEPPED 1
+#endif
+
+static void run_sysclock_more(int emulated)
+{
+    const uint32_t n = (uint32_t)(sizeof(scm_cells) / sizeof(scm_cells[0]));
+    for (uint32_t i = 0; i < n; i++) {
+        scm_run(emulated, &scm_cells[i], SCM_STEPPED);
+    }
+    emit_record_extended(emulated, "PSP-KERNEL-SYSCLOCK-002", SCM_DONE, "PASS", 0, &n, 1);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_MS_FREE
+/* #3363: what the Memory Stick reports for its size and free space. devctl 0x02425818 (the call
+   sceUtility and games use) on ms0: and fatms0:, each record: result = the devctl return; out0..out4 =
+   the five words it fills (maxClusters, freeClusters, maxSectors, sectorSize, sectorCount), preset to
+   0xA5A5A5A5; out5/out6 = free bytes low/high and out7/out8 = total bytes low/high, from clusters times
+   sectorSize times sectorCount. Then devctl 0x02025806 (stick inserted) on mscmhc0:, one output word.
+   Read-only: nothing is written to the stick. */
+static void msf_cell(int emulated, const char *name, const char *dev)
+{
+    uint32_t info[5];
+    for (uint32_t i = 0; i < 5u; i++) {
+        info[i] = 0xA5A5A5A5u;
+    }
+    uint32_t *pinfo = info;
+    const int rc = sceIoDevctl(dev, 0x02425818, &pinfo, sizeof(pinfo), NULL, 0);
+    const uint64_t unit = (uint64_t)info[3] * info[4];
+    const uint64_t free_b = (uint64_t)info[1] * unit;
+    const uint64_t total_b = (uint64_t)info[0] * unit;
+    const uint32_t out[9] = {info[0], info[1], info[2], info[3], info[4], (uint32_t)free_b,
+                             (uint32_t)(free_b >> 32), (uint32_t)total_b, (uint32_t)(total_b >> 32)};
+    emit_record_extended(emulated, "PSP-MS-FREE-001", name, "PASS", (uint32_t)rc, out, 9);
+}
+
+static void run_ms_free(int emulated)
+{
+    msf_cell(emulated, "ms0-2425818", "ms0:");
+    msf_cell(emulated, "fatms0-2425818", "fatms0:");
+    uint32_t inserted = 0xA5A5A5A5u;
+    const int rc = sceIoDevctl("mscmhc0:", 0x02025806, NULL, 0, &inserted, sizeof(inserted));
+    const uint32_t out[1] = {inserted};
+    emit_record_extended(emulated, "PSP-MS-FREE-001", "mscmhc0-2025806", "PASS", (uint32_t)rc, out, 1);
+    const uint32_t done = 3u;
+    emit_record_extended(emulated, "PSP-MS-FREE-001", "ms-free-done", "PASS", 0, &done, 1);
+}
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #include <psputility_avmodules.h>
 /* #286 (W-LLE-1): the words the firmware's own Media Engine boundary writes, so hle_videocodec.c can
@@ -15234,6 +15374,10 @@ int main(int argc, char *argv[]) {
     run_sas_mix(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_RISK
+    run_sysclock_more(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_MS_FREE
+    run_ms_free(emulated);
 #else
     const uint32_t sum = nakagawa_psp_oracle_sum_u32(100);
     snprintf(line, sizeof(line),

@@ -428,6 +428,12 @@ CASE_ID = 155
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
 CASE_ID = 160
+else ifeq ($(CASE),sysclock-more)
+CASE_ID = 196
+else ifeq ($(CASE),sysclock-risk)
+CASE_ID = 197
+else ifeq ($(CASE),ms-free)
+CASE_ID = 198
 # 118: the #303 DMAC transfer-time and busy-channel cells (probe_dmac_timing.c).
 else ifeq ($(CASE),dma-timing)
 CASE_ID = 118
