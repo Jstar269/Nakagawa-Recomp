@@ -4688,8 +4688,11 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  * (each strip segment takes the single-segment rule). Rounding to the nearest unit is this file's
  * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
  * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
- * alpha flat shading picks. How the GE rounds a transformed vertex to the 1/16 grid for a line is
- * not measured either (nearest here). An immediate-mode line (VAP, ge_imm_draw) takes
+ * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
+ * or transform mode, is rounded to the nearest 1/16 (line_aa_grid). Every published vertex lies on
+ * the grid, so the measurement cannot tell that rule from another, and it differs from the
+ * triangle snap (floor(x * 16 + 0.375) in raster_tri and wide_tri, itself taken from PPSSPP, not
+ * from a PSP measurement). An immediate-mode line (VAP, ge_imm_draw) takes
  * antialiasing from 0x25 like any other: VAP's own antialias flag is not applied, and how the PSP
  * combines the two is not measured.
  *
@@ -4744,7 +4747,8 @@ static void line_aa_texel(int x, int y, int xmajor, float dist, float *u, float 
 #endif
 }
 
-/* A line coordinate on the GE's 1/16-pixel grid. */
+/* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: this file's choice,
+ * which the measurement cannot distinguish (see the rule above), not the triangle snap's +0.375. */
 static long long line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
 
 /* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through
