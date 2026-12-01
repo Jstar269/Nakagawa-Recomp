@@ -4410,6 +4410,57 @@ class TestSanitizedBringup(unittest.TestCase):
                          {"state": "PRESENTING", "frame_window_seconds": 10.0,
                           "seconds_since_last_frame": 0.1})
 
+    _TIME_LIMIT_FRAME_LINES = (
+        "BOOT_EVENT phase=frame_present backend=offscreen frame={n}\n"
+        "HOST_PRESENT_SUBMITTED f={n} buf=0x04000000 fmt=3 stride=512\n"
+    )
+
+    @staticmethod
+    def _time_limit_stall(vblanks: int, import_name: str, repeats: int) -> str:
+        return ("BOOT_EVENT phase=stalled observation=no_new_flip "
+                f"no_frame_vblanks={vblanks} seconds=10 ready=0 delay=1 wait=0 spin=0 running=1 "
+                f"busy_uid=0x111 busy_pri=32 busy_import={import_name} "
+                f"busy_import_ret=0x80010086 busy_repeats={repeats}\n")
+
+    def test_a_time_limit_record_starts_after_the_last_of_several_frames(self):
+        """The game presented, stalled, recovered and presented again: the stall before the
+        second frame is not the reason the launch ran out of time."""
+        first, second = (self._TIME_LIMIT_FRAME_LINES.format(n=n) for n in (1, 2))
+        recovered_stall = (
+            "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: sceIoReadAsync on raw device 'umd0:' "
+            "is not supported yet (0x80010086)\n"
+            + self._time_limit_stall(600, "sceIoPollAsync", 812)
+        )
+        record = nk_cli.bringup_time_limit_record(
+            first + recovered_stall + second, 12.0, 10.0, True)
+        self.assertEqual(record["state"], "NO_NEW_FRAMES")
+        self.assertIsNone(record["refusal_since_last_frame"])
+        self.assertIsNone(record["watchdog"])
+        # The same stall after the second frame is the reason.
+        record = nk_cli.bringup_time_limit_record(
+            first + second + recovered_stall, 12.0, 10.0, True)
+        self.assertEqual(record["refusal_since_last_frame"], "IO_RAW_DEVICE_OPERATION")
+        self.assertEqual(record["watchdog"]["busy_import"], "sceIoPollAsync")
+
+    def test_a_time_limit_record_names_the_last_refusal_and_watchdog_record(self):
+        """Several refusals and watchdog records came after the last frame: the record names the
+        latest of each, the state the game was in when the time limit stopped it."""
+        output = (
+            self._TIME_LIMIT_FRAME_LINES.format(n=1)
+            + "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: sceIoReadAsync on raw device 'umd0:' "
+              "is not supported yet (0x80010086)\n"
+            + self._time_limit_stall(600, "sceIoPollAsync", 812)
+            + "HLE: controlled refusal: sceUtilityLoadNetModule (NID 0x1579a159) "
+              "returned 0x80110103;\n"
+            + self._time_limit_stall(1200, "sceKernelDelayThread", 1624)
+        )
+        record = nk_cli.bringup_time_limit_record(output, 12.0, 10.0, True)
+        self.assertEqual(record["state"], "NO_NEW_FRAMES")
+        self.assertEqual(record["refusal_since_last_frame"], "sceUtilityLoadNetModule")
+        self.assertEqual(record["watchdog"]["no_frame_vblanks"], 1200)
+        self.assertEqual(record["watchdog"]["busy_import"], "sceKernelDelayThread")
+        self.assertEqual(record["watchdog"]["busy_repeats"], 1624)
+
     def test_a_named_runtime_stop_is_its_own_failure_and_names_the_boundary(self):
         cases = (
             ("SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH: linked call at 0x08800000 resumed at "
