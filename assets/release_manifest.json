@@ -11,7 +11,7 @@
     "python": "Python 3.15.x",
     "vulkan_sdk": "Vulkan SDK 1.4.363.1",
     "glslc": "glslc from Vulkan SDK",
-    "sdl": "SDL3 3.4.20"
+    "sdl": "SDL3 3.4.22"
   },
   "lockfiles": {
     "python": "tools/requirements-lock.txt"
@@ -123,7 +123,7 @@
       "name": "SDL3",
       "license": "Zlib",
       "origin": "https://github.com/libsdl-org/SDL",
-      "revision": "reference_environment sdl3-3.4.20",
+      "revision": "reference_environment sdl3-3.4.22",
       "notice_path": "NOTICE.md",
       "evidence_path": "assets/release_manifest.json",
       "disposition": "external_optional_dependency; audio_backend_excluded"

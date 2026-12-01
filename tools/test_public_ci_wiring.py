@@ -395,7 +395,7 @@ class PublicCiWiringTests(unittest.TestCase):
         lock = json.loads((ROOT / "assets" / "upstream" / "pspdev.lock.json").read_text(encoding="utf-8"))
         evidence = json.loads((ROOT / "assets" / "upstream" / "pspdev.evidence.json").read_text(encoding="utf-8"))
         self.assertIn("Build pinned SDL3 for headless Linux runtime", ci)
-        self.assertIn("f00dc919ca35b9756316e86c4777392de442f9b2", ci)
+        self.assertIn("4efb4a0d95e8187a77f2574d197e6843e483c5bf", ci)
         self.assertIn("libvulkan-dev", ci)
         self.assertIn("SDL_UNIX_CONSOLE_BUILD=ON", ci)
         self.assertIn("pspdev.lock.json", ci)
@@ -873,8 +873,8 @@ class PublicCiWiringTests(unittest.TestCase):
             'XDG_STATE_HOME="$RUNNER_TEMP/player-smoke-state"',
         ):
             self.assertIn(assignment, invocation)
-        self.assertIn("SDL3_VERSION=3.4.20", native_tools)
-        self.assertIn("SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2", native_tools)
+        self.assertIn("SDL3_VERSION=3.4.22", native_tools)
+        self.assertIn("SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf", native_tools)
 
         required_start = ci.index("  ci_required:\n")
         required_job = ci[required_start:]
