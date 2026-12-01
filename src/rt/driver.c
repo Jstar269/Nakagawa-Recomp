@@ -854,7 +854,7 @@ have_image:;
         /* Without the scheduler an HLE stop (an unsupported import in hle.c, among others)
          * longjmps to g_hle_jmp; arm it here, so the stop returns to main and the trace
          * closes and the results report. */
-        if (setjmp(g_hle_jmp) == 0) {
+        if (sr_setjmp(g_hle_jmp) == 0) {
             dispatch_from_host(&s, entry);
         } else {
             /* The jump discarded every nested native body's C frames: drop the parallel AOT

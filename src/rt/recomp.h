@@ -3266,6 +3266,22 @@ static inline uint32_t sr_callback_dispatch_one(CpuState *cpu, uint32_t entry, i
 void sr_unimplemented(uint32_t pc, const char *reason);
 
 #include <setjmp.h>
+/* The runtime arms its own non-local exits (g_hle_jmp, a guest thread's unwind point, the sweep
+ * and snapshot stops) with sr_setjmp, never with setjmp. They cross only this project's C frames,
+ * which have nothing to unwind, so longjmp only has to restore the saved registers and jump.
+ * On x86-64 MinGW, setjmp() records the calling frame, and longjmp() then walks the stack with
+ * the Windows unwinder (RtlUnwindEx) on its way back. A function that calls setjmp keeps its frame
+ * pointer at the top of its frame, GCC records where such a function saved a nonvolatile XMM
+ * register as an offset from the stack pointer, and the unwinder applies that offset to the frame
+ * pointer: it reads the register from above the frame. With the frame close to the top of its
+ * stack the read leaves the stack, and the process dies with an access violation instead of
+ * reaching the setjmp (#3320: about one driver run in sixteen, by where Windows put the initial
+ * stack pointer). A null frame asks longjmp for no unwinding, as on every other host. */
+#if defined(__MINGW32__) && defined(__x86_64__)
+#define sr_setjmp(buffer) _setjmp((buffer), NULL)
+#else
+#define sr_setjmp(buffer) setjmp(buffer)
+#endif
 extern jmp_buf g_hle_jmp;
 
 /* ---- register conflict resolution ---- */

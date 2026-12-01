@@ -5,6 +5,7 @@
 
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -289,6 +290,31 @@ static void make_base_elf(uint8_t *elf, size_t size) {{
     wr32(elf, 24, 0x08000010u); /* entry */
 }}
 
+#ifdef _WIN32
+/* #3320: one driver run on a thread of its own, so driver_main's frame lies at the top of a
+ * stack. `placed` is set once the thread has checked that nothing readable lies above that
+ * stack: a read that leaves the stack upward then faults instead of finding other memory. */
+typedef struct StackTopRun {{
+    char *image;
+    int placed;
+    int result;
+}} StackTopRun;
+static DWORD WINAPI stack_top_thread(LPVOID param) {{
+    StackTopRun *run = (StackTopRun *)param;
+    const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
+    MEMORY_BASIC_INFORMATION above;
+    if (VirtualQuery(tib->StackBase, &above, sizeof(above)) == 0) return 0;
+    if (above.State == MEM_COMMIT && !(above.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
+    run->placed = 1;
+    char *argv_fake[] = {{
+        "driver", "--image", run->image, "0x08000000", "0x08000010", "none", "none",
+        "--expect-u32=0x08000020:0x12345678"
+    }};
+    run->result = driver_main(8, argv_fake);
+    return 0;
+}}
+#endif
+
 int main(int argc, char **argv) {{
     if (argc < 2) return 90;
     const char *mode = argv[1];
@@ -511,6 +537,41 @@ int main(int argc, char **argv) {{
             return 127;
         }}
         return result;
+    }}
+
+    if (strcmp(mode, "image_unregistered_nid_stack_top") == 0) {{
+        /* #3320: image_unregistered_nid with driver_main's frame at the top of a thread stack
+         * that has nothing readable above it. On x86-64 MinGW a longjmp that unwinds reads a
+         * saved XMM register from above the frame that called setjmp (recomp.h, sr_setjmp):
+         * from this frame the read leaves the stack, and the run dies with an access violation
+         * instead of ending with status 7. The main thread's frame gets that close to the top
+         * of its stack only in about one process in sixteen. */
+        if (argc < 3) return 130;
+#ifdef _WIN32
+        g_unregistered_nid_stop = 1;
+        for (int attempt = 0; attempt < 16; attempt++) {{
+            StackTopRun run = {{ argv[2], 0, 0 }};
+            HANDLE thread = CreateThread(NULL, 0, stack_top_thread, &run, 0, NULL);
+            if (!thread) return 131;
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+            if (run.placed) {{
+                if (g_nested_release_all_calls != 1u) {{
+                    fprintf(stderr, "nested frames reclaimed %u times, expected 1\\n",
+                            g_nested_release_all_calls);
+                    return 127;
+                }}
+                return run.result;
+            }}
+            /* Readable memory lies right above that stack. Keep the range the next stack
+             * would take again, so that the next thread's stack lands somewhere else. */
+            if (!VirtualAlloc(NULL, 0x400000u, MEM_RESERVE, PAGE_NOACCESS)) return 132;
+        }}
+        fprintf(stderr, "STACK_TOP_NOT_PLACED: every thread stack had readable memory above it\\n");
+        return 133;
+#else
+        return 134;   /* the test runs this mode on Windows only */
+#endif
     }}
 
     if (strcmp(mode, "image_entry_ra") == 0) {{
@@ -828,6 +889,19 @@ int main(int argc, char **argv) {{
             self.assertIn("status=PASS", unregistered.stderr)
             self.assertIn("HLE_BOUNDARY_STOP", unregistered.stderr)
 
+            # #3320: the same stop taken with driver_main's frame at the top of its stack and no
+            # memory above it. Before sr_setjmp (recomp.h) the driver's longjmp went through the
+            # Windows unwinder, which read above that frame: this run died with 0xC0000005 every
+            # time, and the run above did in about one process in sixteen.
+            if sys.platform == "win32":
+                stack_top = subprocess.run(
+                    [str(exe), "image_unregistered_nid_stack_top", str(sample_img)],
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(stack_top.returncode, 7, stack_top.stderr + stack_top.stdout)
+                self.assertIn("done (hit_hle=1)", stack_top.stderr)
+                self.assertIn("HLE_BOUNDARY_STOP", stack_top.stderr)
+
             for refusal in ("reset", "boot", "sched_run"):
                 with self.subTest(loadexec_refusal=refusal):
                     refusal_env = os.environ.copy()
@@ -970,6 +1044,38 @@ int main(int argc, char **argv) {{
                 env=quiet_env,
             )
             self.assertEqual(quiet.returncode, 2, quiet.stderr + quiet.stdout)
+
+
+class TestRuntimeSetjmp(unittest.TestCase):
+    """#3320: the runtime arms its own longjmp targets with sr_setjmp (recomp.h) only."""
+
+    def test_runtime_sources_arm_longjmp_targets_with_sr_setjmp(self):
+        recomp_h = (RT_DIR / "recomp.h").read_text(encoding="utf-8")
+        # x86-64 MinGW: a null frame, so longjmp restores the registers and never unwinds.
+        self.assertIn(
+            "#if defined(__MINGW32__) && defined(__x86_64__)\n"
+            "#define sr_setjmp(buffer) _setjmp((buffer), NULL)\n"
+            "#else\n"
+            "#define sr_setjmp(buffer) setjmp(buffer)\n"
+            "#endif\n",
+            recomp_h,
+        )
+        comment = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+        direct_call = re.compile(r"(?<![A-Za-z0-9_])_?setjmp\s*\(")
+        offenders = []
+        for path in sorted(RT_DIR.glob("*.[ch]")):
+            # Comments become spaces, so the line numbers stay those of the file.
+            code = comment.sub(lambda found: re.sub(r"[^\n]", " ", found.group()),
+                               path.read_text(encoding="utf-8"))
+            for number, line in enumerate(code.splitlines(), 1):
+                if line.startswith("#define sr_setjmp("):
+                    continue
+                if direct_call.search(line):
+                    offenders.append(f"{path.name}:{number}: {line.strip()}")
+        self.assertEqual(
+            offenders, [],
+            "src/rt calls setjmp directly; use sr_setjmp (recomp.h), which asks for no unwinding",
+        )
 
 
 if __name__ == "__main__":
