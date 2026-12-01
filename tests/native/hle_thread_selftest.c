@@ -73943,14 +73943,13 @@ static int run_texdump_stop_child(const char *arg) {
         sr_display_advance_vcount(1u);
         (void)display_set(0x04000000u, 512, 3, 1);
         sr_vblank_tick();
-    } else if (strcmp(route, "gamedata") == 0) {
-        /* #3387: a title starts the gamedata install dialog, as a game installing its disc data
-         * does, polls it to RUNNING and makes the Update that would start the install. The
-         * parent prepared the Memory Stick (test_gamedata_install_update_stops_by_name). */
+    } else if (strcmp(route, "gamedata") == 0 || strcmp(route, "gamedata-update") == 0) {
+        /* #3387: let a vblank end INIT, then exercise both GetStatus-first and Update-first
+         * polling. The parent prepared the Memory Stick. */
         char ms[MAX_PATH], events[MAX_PATH];
         const char *root = colon + 1;
-        if (snprintf(ms, sizeof(ms), "%s/texdump_stop_gamedata_ms", root) >= (int)sizeof(ms) ||
-            snprintf(events, sizeof(events), "%s/texdump_stop_gamedata.events", root) >=
+        if (snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
+            snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
                 (int)sizeof(events))
             return 96;
         hle_test_setenv("SR_MEMSTICK", ms);
@@ -73959,7 +73958,10 @@ static int run_texdump_stop_child(const char *arg) {
         CpuState cpu;
         utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
         if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u ||
-            utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u ||
+            utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u)
+            return 95;
+        /* utility_status delivered the vblank. Only the GetStatus-first route polls again. */
+        if (strcmp(route, "gamedata") == 0 &&
             utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u)
             return 95;
         /* InitStart cleared the result word; any later write by the dialog replaces this. */
@@ -74130,16 +74132,16 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
  * start the install stops the run by name (status 7) on the production NID path: the guest never
  * gets an answer, the block's result word is never written, the Memory Stick is byte for byte as
  * it was, and the named line and the semantic-boundary event appear once each. */
-static void test_gamedata_install_update_stops_by_name(const char *self) {
+static void test_gamedata_install_update_stops_by_name(const char *self, const char *route) {
     static char text[65536], before[8192], after[8192];
     char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
         log[MAX_PATH], leftover[MAX_PATH];
     if (!hle_scratch_root(root, sizeof(root)) ||
-        snprintf(ms, sizeof(ms), "%s/texdump_stop_gamedata_ms", root) >= (int)sizeof(ms) ||
+        snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
         snprintf(marker, sizeof(marker), "%s/MARKER.BIN", ms) >= (int)sizeof(marker) ||
-        snprintf(events, sizeof(events), "%s/texdump_stop_gamedata.events", root) >=
+        snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
             (int)sizeof(events) ||
-        !texdump_stop_paths(probe, log, sizeof(probe), root, "gamedata")) {
+        !texdump_stop_paths(probe, log, sizeof(probe), root, route)) {
         expect(0, "gamedata install stop: the selftest knows its scratch root");
         return;
     }
@@ -74158,7 +74160,7 @@ static void test_gamedata_install_update_stops_by_name(const char *self) {
     before[0] = after[0] = '\0';
     gamedata_tree_snapshot(ms, "ms0:", before, sizeof(before));
 
-    const int status = run_end_child(self, root, "gamedata", text, sizeof(text));
+    const int status = run_end_child(self, root, route, text, sizeof(text));
     gamedata_tree_snapshot(ms, "ms0:", after, sizeof(after));
     char probed[256], logged[1024];
     (void)run_end_read_file(probe, probed, sizeof(probed));
@@ -74947,7 +74949,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_registry_full_is_named(argc > 0 ? argv[0] : NULL);
     test_watchdog_stop_runs_the_run_end(argc > 0 ? argv[0] : NULL);
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
-    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL);
+    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata");
+    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata-update");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();
