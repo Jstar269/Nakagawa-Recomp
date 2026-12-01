@@ -2902,10 +2902,10 @@ static void test_library_card_status_text(void) {
 
     /* Staged assets keep their count, and say why the runtime is still missing. */
     player_library_status_text(false, false, false, true, 12, NULL, out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12") == 0);
+    assert(strcmp(out, "Game files copied: 12") == 0);
     player_library_status_text(false, false, false, true, 12,
                                "Runtime package is missing.", out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12. Runtime package is missing") == 0);
+    assert(strcmp(out, "Game files copied: 12. Runtime package is missing") == 0);
 
     /* A small buffer is never overrun. */
     char tiny[8];
@@ -4143,9 +4143,9 @@ static void test_dropped_files_are_queued_and_summarised(void) {
 static void test_platform_cards_name_this_platform(void) {
     char message[1024];
     player_launcher_unavailable_message(
-        "The next UI needs the SDL_Renderer and SDL3_ttf build dependencies.", true,
+        "The launcher needs the SDL_Renderer and SDL3_ttf build dependencies.", true,
         message, sizeof(message));
-    assert(strstr(message, "can't open its launcher: The next UI needs") != NULL);
+    assert(strstr(message, "can't open its launcher: The launcher needs") != NULL);
     assert(strstr(message, "dependencies..") == NULL);
     assert(strstr(message, "compiled without the SDL_Renderer and SDL3_ttf support") != NULL);
     assert(strstr(message, "build the player again") != NULL);
@@ -5024,7 +5024,7 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
     (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
-    assert(strcmp(text, "The build queue is paused. 2 games wait.") == 0);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0);
     {
         PlayerApp *resumed = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(resumed != NULL);
@@ -11849,7 +11849,8 @@ static void test_play_mode_shadow_settings(void) {
     const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_SHADOW);
     assert(info && strcmp(info->key, "shadow") == 0 && strcmp(info->name, "Soft shadows") == 0 &&
            info->fresh == 0 && strstr(info->sentence, "Ace only") != NULL &&
-           strstr(info->sentence, "Changes what the frame shows") != NULL);
+           strstr(info->sentence, "Softens shadow edges") != NULL &&
+           strstr(info->sentence, "Save pictures show it too.") != NULL);
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_SHADOW, 1), "On") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_SHADOW, 0), "Off") == 0);
     player_app_settings_init_default(&app->settings);
@@ -12537,9 +12538,10 @@ static void test_ssaa_guard(void) {
     }
     assert(strcmp(PLAYER_SSAA_WARNING, "About 16 times the graphics work at this resolution; may stutter. "
                                        "Runs at 2x; pick 4x anyway.") == 0);
-    /* As long as the longest sentence a row has (Finer patches'), so it keeps to two lines. */
-    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
-    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
+    /* No longer than the longest sentence a Picture row has (32-bit depth's), so it takes no more
+       lines than a row already does. */
+    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
+    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
 
     /* A file from before the guard: the library at 4x, the Resolution row at 4x. One title has 4x
        anyway, one its own plain 4x, one is Ace, one Authentic; TEST96100 follows the library. */
@@ -12752,9 +12754,9 @@ static void test_play_mode_texscale_settings(void) {
     assert(s2->fresh == 0 && s2->value_count == 2 && strcmp(s2->key, "smart2d") == 0 &&
            strcmp(s2->name, "Smart 2D filter") == 0);
     assert(strstr(xs->sentence, "xBRZ") != NULL && strstr(xs->sentence, "GPU memory") != NULL &&
-           strstr(xs->sentence, "game receives changed pictures") != NULL);
+           strstr(xs->sentence, "Save pictures show it too.") != NULL);
     assert(strstr(s2->sentence, "blocky") != NULL &&
-           strstr(s2->sentence, "game receives changed pictures") != NULL);
+           strstr(s2->sentence, "Save pictures show it too.") != NULL);
     for (int f = 2; f <= ACE_TEXSCALE_MAX; f++) {
         char label[8];
         snprintf(label, sizeof(label), "%dx", f);
@@ -12969,7 +12971,7 @@ static void test_play_mode_depth_settings(void) {
     assert(depth->fresh == 0 && depth->value_count == 2 && strcmp(depth->key, "depth") == 0 &&
            strcmp(depth->name, "32-bit depth") == 0 && !depth->ace_only);
     assert(strstr(depth->sentence, "flicker") != NULL && strstr(depth->sentence, "GPU memory") != NULL &&
-           strstr(depth->sentence, "game receives changed pictures") != NULL);
+           strstr(depth->sentence, "Save pictures show it too.") != NULL);
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 1), "On") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 0), "Off") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 32), "Off") == 0);
@@ -13210,7 +13212,7 @@ static void test_play_mode_tess_settings(void) {
     player_app_settings_init_default(&app->settings);
     assert(app->settings.enhanced.part[PLAYER_PART_TESS] == 0);
     assert(player_enhanced_part(PLAYER_PART_TESS)->fresh == 0);
-    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence, "alters GE timing") != NULL);
+    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence, "Slower.") != NULL);
     app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++) {
         player_app_apply_graphics_preset(app, preset);
@@ -14202,9 +14204,8 @@ static void test_play_mode_upscale_settings(void) {
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 1), "FSR 1") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 0), "Off") == 0);
     /* The row says which outputs FSR 1 changes, and which stay untouched (#2122). */
-    assert(strstr(info->sentence, "AMD FSR 1 sharpens display and recordings") != NULL &&
-           strstr(info->sentence, "game memory") != NULL &&
-           strstr(info->sentence, "screenshots do not change") != NULL);
+    assert(strstr(info->sentence, "AMD FSR 1 sharpens what you see and record") != NULL &&
+           strstr(info->sentence, "Screenshots and save pictures don't change") != NULL);
 
     PlayerSettings fresh;
     player_app_settings_init_default(&fresh);
@@ -14314,7 +14315,7 @@ static void test_play_mode_texpack_settings(void) {
     PlayerPlayResolved r;
     const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_TEXPACK);
     assert(info && strcmp(info->key, "texpack") == 0 && info->fresh == 0 && info->value_count == 2);
-    assert(strstr(info->sentence, "The game receives changed pictures.") != NULL);
+    assert(strstr(info->sentence, "Save pictures show it too.") != NULL);
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++)
         assert(player_graphics_preset_row(preset)->part[PLAYER_PART_TEXPACK] == -1);
 
@@ -20687,7 +20688,7 @@ int main(int argc, char **argv) {
             player_app_achievements_card_not_now(s_app2);
             assert(s_app2->active_view == VIEW_ONLINE_SETTINGS);
             assert(!s_app2->settings.achievements_enabled);
-            assert(strcmp(s_app2->achievements_status, "RetroAchievements was not enabled.") == 0);
+            assert(strcmp(s_app2->achievements_status, "RetroAchievements was not turned on.") == 0);
 
             assert(player_app_open_achievements_card(s_app2));
             assert(player_app_achievements_card_agree(s_app2));

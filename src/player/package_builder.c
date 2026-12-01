@@ -1516,7 +1516,7 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
     if (!bootstrap_remove_tree(path)) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Some downloaded tools could not be removed. Close applications using them, then retry.");
+            "Some downloaded tools could not be removed. Close any program that is using them, then try again.");
         return false;
     }
     return true;
