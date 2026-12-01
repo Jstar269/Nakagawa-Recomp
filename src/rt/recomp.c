@@ -39,7 +39,6 @@
 #include "nested_frames.h"
 #include "dispatch_table.h"   /* guest code-address table + primitives (issue #45) */
 #include "guest_interp.h"     /* executable-span interpreter floor (issue #116) */
-#include "title_config.h"     /* generic title-binding accessors; no title identity here */
 #include "strbuf.h"
 #include "flight_recorder.h"
 
@@ -2998,36 +2997,6 @@ static int dispatch_try_with_boundary(
     if (s_displog < 0) s_displog = getenv("SR_DISPLOG") ? 1 : 0;
     if (s_displog)
         fprintf(stderr, "DISPATCH 0x%08" PRIx32 " from 0x%08" PRIx32 " (ra=0x%08" PRIx32 ")\n", target, s->pc, s->r[31]);
-
-    /* Configured dispatch aliases.
-     *
-     * A computed call can land on an address codegen never registered separately -- a
-     * tail call entering a callee past its prologue, for instance -- while the callee's
-     * real entry IS registered. Where a title's configuration names that pair, enter the
-     * registered body instead of falling through to a miss.
-     *
-     * This invents no behavior: it runs an ordinary registered function, and if the
-     * aliased body is not registered either, the call falls through to the normal miss
-     * path unchanged. An unconfigured build has no aliases, so every such address stays
-     * an ordinary miss. Placed after the exact-hook loop so runtime policy hooks keep
-     * before the lookup fixups so an aliased target reaches the same code the direct
-     * target would. */
-    {
-        uint32_t alias_target = 0u;
-        if (sr_title_config_dispatch_alias(target, &alias_target)) {
-            RecompFn aliased = sr_lookup(alias_target);
-            if (aliased) {
-                /* The aliased body is a registered body like any other: when the guest
-                 * has overwritten its bytes, run the live ones (TD-27, as below). */
-                if (sr_stale_block_is_stale(alias_target)) {
-                    sr_perf_interp_set_reason(SR_PERF_INTERP_STALE_BLOCK);
-                    return dispatch_run_interp(s, alias_target, call_boundary, drain);
-                }
-                dispatch_call_aot(aliased, s, alias_target, call_boundary, drain);
-                return dispatch_after_aot(s, call_boundary, drain);
-            }
-        }
-    }
 
     RecompFn fn = sr_lookup(target);
     /* PSP relocation base fallback: game vtable/data contain absolute code addresses

@@ -2,9 +2,9 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 /*
- * Executable isolation tests for the typed dispatch binding that title
- * configuration owns: DISPATCH ALIASES. The retired forced-completion site is checked
- * as ordinary dispatch-miss traffic in every build.
+ * Executable isolation tests for dispatch(): every target is treated by the generic
+ * rules alone, whatever address it is. The retired title bindings (a dispatch alias and
+ * two forced-completion sites) are checked as ordinary dispatch-miss traffic.
  *
  * Standalone host executable, no game inputs required. The harness #includes recomp.c
  * and drives the real production dispatch core. The executable-span case enters the
@@ -13,21 +13,20 @@
  * entry are test-specific (a synthetic CpuState, synthetic registered bodies), so this
  * is production-helper/white-box evidence, tier 2.
  *
- * The same source is built once per title configuration by the Makefile matrix:
+ * The source is built against the generic title configuration only. dispatch() reads no
+ * title configuration since #363 removed the dispatch-alias collection, so a build
+ * against a title fixture would behave exactly as this one and prove nothing;
+ * test_selftest_is_built_generic refuses such a build by name. A change that gives
+ * recomp.c a title-configuration read again must bring the generic/fixture-a/fixture-b
+ * matrix back with a test of that binding (tools/test_title_runtime_config.py,
+ * DispatchReadsNoTitleConfiguration, fails until it does).
  *
- *   generic    -- no title configuration; the collection is empty
- *   fixture-a  -- assets/titles/pspdev-phase5.json
- *   fixture-b  -- assets/titles/synthetic.json  (a DISJOINT synthetic address family)
- *
- * Almost every assertion is derived from sr_title_config() at run time rather than
- * hardcoded, so one source proves "only what THIS build configures acts, and nothing
- * else does" for all three builds. The one deliberate exception is the retired-binding
- * test: the guest addresses generic dispatch hardcoded before this configuration path
- * existed. No configuration here declares them, so every build must treat them as
- * ordinary traffic -- that is the zero-collision claim, and it can only be stated by
- * naming the numbers. They appear HERE, in a test that proves they are inert, and
- * nowhere in generic runtime code; tools/test_title_runtime_config.py enforces both
- * halves of that sentence.
+ * The retired-binding test names the guest addresses generic dispatch hardcoded before
+ * title configuration existed. Nothing declares them any more, so they must be ordinary
+ * traffic -- that is the zero-collision claim, and it can only be stated by naming the
+ * numbers. They appear HERE, in a test that proves they are inert, and nowhere in
+ * generic runtime code; tools/test_title_runtime_config.py enforces both halves of that
+ * sentence.
  *
  * dispatch() writes diagnostics to stderr on the miss and null-call paths. That output
  * is expected; the exit code is the result.
@@ -35,6 +34,7 @@
 
 #include "sr_coro.h"
 #include "recomp.c"   /* white-box: the real dispatch() and its hook tables */
+#include "title_config.h"   /* this harness names its build's configuration; recomp.c reads none */
 
 /* No GE renderer is linked by this dispatch-only harness. */
 volatile int g_sr_vram_read_pending;
@@ -223,15 +223,17 @@ static void synthetic_callee_clobbers_saved_gprs(CpuState *s) {
     s->r[30] = 0xcccc0030u;
 }
 
-static unsigned g_alias_fatal_body_calls;
-static unsigned g_alias_fatal_body_fallthroughs;
+#define FATAL_AOT_TARGET 0x00680000u
 
-static void synthetic_alias_fatal_body(CpuState *s) {
-    g_alias_fatal_body_calls++;
+static unsigned g_fatal_body_calls;
+static unsigned g_fatal_body_fallthroughs;
+
+static void synthetic_fatal_body(CpuState *s) {
+    g_fatal_body_calls++;
     if (sr_cpu_raise_exception(s, SR_EXC_SYS, s->pc, s->pc,
                                0u, 0u, 0u) < 0)
         return;
-    g_alias_fatal_body_fallthroughs++;
+    g_fatal_body_fallthroughs++;
 }
 
 static void own_synthetic_aot_word(uint32_t address) {
@@ -1952,29 +1954,21 @@ static void test_host_stack_exhaustion_is_a_named_boundary(const char *self_path
 
 /* ---- the retired numbers: inert in every configuration ----------------------------- */
 
-/* Guest addresses that generic dispatch hardcoded before this path existed. None of the
- * three matrix configurations declares any of them, so every matrix build must treat
- * them as ordinary traffic.
- *
- * Each probe is skipped when the configuration under test genuinely DECLARES that
- * binding, so this source stays correct for a configuration that legitimately owns these
- * addresses -- the title they came from. Under that configuration the binding is instead
- * asserted by test_configured_aliases_redirect, which is the right
- * claim to make there. What must never happen is a build that applies one of them
- * WITHOUT declaring it, and that is what the checks below rule out. */
+/* Guest addresses that generic dispatch hardcoded before title configuration existed,
+ * and that a title manifest then declared until #363 retired each binding. No manifest
+ * can declare one now, so every build must treat them as ordinary traffic. */
 static void test_retired_bindings_are_inert(void) {
     const uint32_t retired_alias_from = 0x00030950u;
     const uint32_t retired_alias_to   = 0x00030948u;
 
-    if (!sr_title_config_dispatch_alias(retired_alias_from, NULL)) {
-        /* Register the body the retired alias used to redirect INTO. If this build still
-         * carried that redirect, this body would run. */
+    {
+        /* Register the body the retired alias used to redirect INTO. If dispatch still
+         * carried a redirect, this body would run. */
         own_synthetic_aot_word(retired_alias_to);
         sr_register(retired_alias_to, synthetic_body);
         Probe p = probe(retired_alias_from, PROBE_PC, PROBE_RA);
-        CHECK(!p.body_ran, "retired tail-call alias 0x%08x still redirects into 0x%08x "
-              "in configuration \"%s\", which does not declare it",
-              retired_alias_from, retired_alias_to, sr_title_config()->source_id);
+        CHECK(!p.body_ran, "retired tail-call alias 0x%08x still redirects into 0x%08x",
+              retired_alias_from, retired_alias_to);
         CHECK(generic_outcome(p, retired_alias_from),
               "retired alias source 0x%08x is not an ordinary dispatch miss "
               "(v0=0x%08x pc=0x%08x)", retired_alias_from, p.v0, p.pc);
@@ -2059,121 +2053,47 @@ static void test_diagnostic_exact_hooks_never_consume(void) {
     }
 }
 
-/* ---- aliases: exactly what this build configures, and nothing else ------------------ */
+/* ---- a fatal transfer raised by an AOT body survives dispatch ----------------------- */
 
-static void test_configured_aliases_redirect(void) {
-    const SrTitleRuntimeConfig *cfg = sr_title_config();
-    for (unsigned i = 0; i < cfg->dispatch_alias_count; i++) {
-        uint32_t from = cfg->dispatch_aliases[i].from;
-        uint32_t to = cfg->dispatch_aliases[i].to;
-
-        /* Unregistered destination: an alias must not fabricate a call. */
-        Probe p = probe(from, PROBE_PC, PROBE_RA);
-        CHECK(!p.body_ran, "alias 0x%08x invented a call with no body at 0x%08x", from, to);
-        CHECK(generic_outcome(p, from), "alias 0x%08x with an unregistered destination is "
-              "not an ordinary miss (v0=0x%08x pc=0x%08x)", from, p.v0, p.pc);
-
-        /* Registered destination: the alias source must enter that body. */
-        own_synthetic_aot_word(to);
-        sr_register(to, synthetic_body);
-        p = probe(from, PROBE_PC, PROBE_RA);
-        CHECK(p.body_ran, "alias 0x%08x did not enter the body registered at 0x%08x", from, to);
-
-        /* A fatal LLE transfer raised by the aliased AOT body must not be
-         * converted to a successful handoff by the alias fast path. */
-        sr_cpu_lle_set_vectors(0x09000000u, 0x09000000u, 0x09000000u);
-        sr_register(to, synthetic_alias_fatal_body);
-        CpuState fatal_state;
-        memset(&fatal_state, 0, sizeof fatal_state);
-        fatal_state.pc = PROBE_PC;
-        fatal_state.r[31] = PROBE_RA;
-        g_alias_fatal_body_calls = 0u;
-        g_alias_fatal_body_fallthroughs = 0u;
-        int fatal_result = dispatch_call_try(&fatal_state, from, PROBE_RA);
-        CHECK(fatal_result == SR_GUEST_INTERP_FLOW_FATAL,
-              "alias 0x%08x swallowed fatal AOT flow (result=%d)",
-              from, fatal_result);
-        CHECK(g_alias_fatal_body_calls == 1u &&
-                  g_alias_fatal_body_fallthroughs == 0u,
-              "fatal aliased body did not transfer exactly once "
-              "(calls=%u fallthroughs=%u)",
-              g_alias_fatal_body_calls, g_alias_fatal_body_fallthroughs);
-        CHECK(fatal_state.flow_kind == SR_FLOW_FATAL &&
-                  fatal_state.flow_target == 0x09000000u,
-              "alias dispatch changed fatal flow (kind=%u target=0x%08x)",
-              fatal_state.flow_kind, fatal_state.flow_target);
-        sr_cpu_lle_reset_config();
-
-        /* The accessor agrees with what dispatch did. */
-        uint32_t resolved = 0u;
-        CHECK(sr_title_config_dispatch_alias(from, &resolved) && resolved == to,
-              "accessor disagrees with dispatch for alias 0x%08x", from);
-
-        /* Off-by-one in either direction is a different address, not this alias. A
-         * configured source is always 4-byte aligned, so neither neighbour can be one. */
-        for (int delta = -1; delta <= 1; delta += 2) {
-            uint32_t near_addr = (uint32_t)((int64_t)from + delta);
-            CHECK(!sr_title_config_dispatch_alias(near_addr, NULL),
-                  "alias matching is not exact: 0x%08x resolved as a neighbour of 0x%08x",
-                  near_addr, from);
-            Probe q = probe(near_addr, PROBE_PC, PROBE_RA);
-            CHECK(!q.body_ran, "0x%08x redirected as if it were the alias source 0x%08x",
-                  near_addr, from);
-        }
-    }
+/* A fatal LLE transfer raised by a registered AOT body must not be converted to a
+ * successful handoff by the dispatch call path. */
+static void test_fatal_aot_flow_survives_dispatch(void) {
+    own_synthetic_aot_word(FATAL_AOT_TARGET);
+    sr_cpu_lle_set_vectors(0x09000000u, 0x09000000u, 0x09000000u);
+    sr_register(FATAL_AOT_TARGET, synthetic_fatal_body);
+    CpuState fatal_state;
+    memset(&fatal_state, 0, sizeof fatal_state);
+    fatal_state.pc = PROBE_PC;
+    fatal_state.r[31] = PROBE_RA;
+    g_fatal_body_calls = 0u;
+    g_fatal_body_fallthroughs = 0u;
+    int fatal_result = dispatch_call_try(&fatal_state, FATAL_AOT_TARGET, PROBE_RA);
+    CHECK(fatal_result == SR_GUEST_INTERP_FLOW_FATAL,
+          "dispatch to 0x%08x swallowed fatal AOT flow (result=%d)",
+          FATAL_AOT_TARGET, fatal_result);
+    CHECK(g_fatal_body_calls == 1u && g_fatal_body_fallthroughs == 0u,
+          "fatal AOT body did not transfer exactly once (calls=%u fallthroughs=%u)",
+          g_fatal_body_calls, g_fatal_body_fallthroughs);
+    CHECK(fatal_state.flow_kind == SR_FLOW_FATAL &&
+              fatal_state.flow_target == 0x09000000u,
+          "dispatch changed fatal flow (kind=%u target=0x%08x)",
+          fatal_state.flow_kind, fatal_state.flow_target);
+    sr_cpu_lle_reset_config();
 }
 
-/* Alias sources declared by the public fixtures. A build must redirect only the sources
- * ITS OWN configuration declares; the rest are another title's business. */
-static const uint32_t FOREIGN_ALIAS_SOURCES[] = {
-    0x08805100u,              /* assets/titles/pspdev-phase5.json */
-    0x08806100u, 0x08806104u, /* assets/titles/synthetic.json */
-};
+/* ---- this harness is built against the generic configuration ------------------------ */
 
-static int declared_alias_source(uint32_t addr) {
+/* dispatch() reads no title configuration (#363), so this source is built against the
+ * generic configuration only: built against a title fixture it would pass while proving
+ * nothing about that title. If recomp.c gains a title-configuration read, restore the
+ * fixture builds in mk/selftests.mk together with a test of that binding, and re-aim
+ * this check. */
+static void test_selftest_is_built_generic(void) {
     const SrTitleRuntimeConfig *cfg = sr_title_config();
-    for (unsigned i = 0; i < cfg->dispatch_alias_count; i++)
-        if (cfg->dispatch_aliases[i].from == addr) return 1;
-    return 0;
-}
-
-static void test_foreign_aliases_do_not_redirect(void) {
-    for (size_t i = 0; i < sizeof FOREIGN_ALIAS_SOURCES / sizeof FOREIGN_ALIAS_SOURCES[0]; i++) {
-        uint32_t from = FOREIGN_ALIAS_SOURCES[i];
-        if (declared_alias_source(from)) continue;   /* this build's own; covered above */
-        CHECK(!sr_title_config_dispatch_alias(from, NULL),
-              "another title's alias source 0x%08x resolved in configuration \"%s\"",
-              from, sr_title_config()->source_id);
-        Probe p = probe(from, PROBE_PC, PROBE_RA);
-        CHECK(!p.body_ran, "another title's alias source 0x%08x redirected in "
-              "configuration \"%s\"", from, sr_title_config()->source_id);
-        CHECK(generic_outcome(p, from), "another title's alias source 0x%08x is not an "
-              "ordinary miss (v0=0x%08x pc=0x%08x)", from, p.v0, p.pc);
-    }
-}
-
-/* ---- the generic build inherits nothing -------------------------------------------- */
-
-static void test_generic_build_configures_no_collection(void) {
-    const SrTitleRuntimeConfig *cfg = sr_title_config();
-    if (strcmp(cfg->source_id, "none") != 0) return;   /* not the generic build */
-    CHECK(cfg->dispatch_alias_count == 0u,
-          "the generic configuration declares %u dispatch alias(es)", cfg->dispatch_alias_count);
-    CHECK((cfg->valid & SR_TITLE_CFG_DISPATCH_ALIASES) == 0u,
-          "the generic configuration set a collection validity bit (valid=0x%x)", cfg->valid);
-    CHECK(!sr_title_config_dispatch_alias(0u, NULL) &&
-          !sr_title_config_dispatch_alias(UINT32_MAX, NULL),
-          "an unconfigured build resolved a dispatch alias");
-}
-
-/* A configured build must declare at least one alias, or the matrix would be asserting
- * emptiness three times over and prove nothing about the configured path. */
-static void test_configured_build_declares_aliases(void) {
-    const SrTitleRuntimeConfig *cfg = sr_title_config();
-    if (strcmp(cfg->source_id, "none") == 0) return;
-    CHECK(cfg->dispatch_alias_count > 0u,
-          "configuration \"%s\" declares no dispatch alias; the fixture is not exercising "
-          "the configured path", cfg->source_id);
+    CHECK(strcmp(cfg->source_id, "none") == 0 && cfg->valid == 0u,
+          "built against title configuration \"%s\" (valid=0x%x); dispatch() reads no "
+          "title configuration, so only the generic build means anything here",
+          cfg->source_id, cfg->valid);
 }
 
 /* ---- TD-27 stale dispatch redirect ------------------------------------------------
@@ -2319,69 +2239,24 @@ static void set_env_var(const char *name, const char *value) {
 #endif
 }
 
-/* ---- a configured alias honours the TD-27 stale redirect ---------------------------
+/* ---- direct dispatch honours the TD-27 stale redirect with the gate armed -----------
  *
- * Runs in a child started with SR_STALE_DETECT=1 (the gate is read once per process).
- * The alias destination owns a registered AOT body and codegen-shaped stale records for
- * its original words; after the guest overwrites a word and the invalidate-time check
- * fires, a dispatch through the alias SOURCE must run the new bytes through the
- * interpreter exactly as a direct dispatch to the destination does, never the AOT body
- * translated from the old ones. The gate-on direction of the direct-dispatch test above
- * runs here too. Returns 0 when every check holds. */
-static int run_stale_alias_child(void) {
+ * Runs in a child started with SR_STALE_DETECT=1 (the gate is read once per process):
+ * the gate-on direction of the direct-dispatch test above. Returns 0 when every check
+ * holds. */
+static int run_stale_gate_child(void) {
     if (!sr_stale_enabled()) {
-        fprintf(stderr, "stale alias child: SR_STALE_DETECT did not arm the gate\n");
+        fprintf(stderr, "stale gate child: SR_STALE_DETECT did not arm the gate\n");
         return 2;
     }
     test_stale_hook_redirects_to_interpreter();
-
-    const SrTitleRuntimeConfig *cfg = sr_title_config();
-    if (cfg->dispatch_alias_count == 0u) return g_failures ? 1 : 0;
-    const uint32_t from = cfg->dispatch_aliases[0].from;
-    const uint32_t to = cfg->dispatch_aliases[0].to;
-    const uint32_t resume = to + 0x0cu;
-    const uint32_t orig_words[3] = {
-        STALE_ADDIU_V0(STALE_ORIG_IMM), 0x03e00008u, 0x00000000u,
-    };
-    uint32_t bad = 0u, exp = 0u, act = 0u;
-
-    sr_stale_reset();
-    sr_exec_span_reset();
-    for (uint32_t i = 0; i < 3u; i++) MEM_W32(to + 4u * i, orig_words[i]);
-    sr_stale_register_word(to, orig_words[0]);
-    sr_stale_register_block(to, 3u, sr_stale_fnv1a(orig_words, 3u));
-    CHECK(sr_exec_span_register(to, resume), "alias destination span registration failed");
-    sr_register(to, stale_aot_body);
-
-    MEM_W32(to, STALE_ADDIU_V0(STALE_NEW_IMM));
-    CHECK(sr_stale_check_range(to, 12u, stale_test_mem_read, NULL, &bad, &exp, &act) == 1 &&
-              sr_stale_block_is_stale(to) == 1,
-          "the overwritten alias destination 0x%08x did not read as stale", to);
-
-    CpuState s;
-    memset(&s, 0, sizeof s);
-    s.pc = PROBE_PC;
-    s.r[29] = 0x00400000u;
-    s.r[31] = resume;
-    s.r[2] = 0xdeadbeefu;
-    g_stale_aot_hits = 0;
-    int rc = dispatch_call_try(&s, from, resume);
-    CHECK(rc == SR_GUEST_INTERP_CALL_RETURN && g_stale_aot_hits == 0,
-          "alias 0x%08x -> 0x%08x entered the stale AOT body (rc=%d hits=%d)",
-          from, to, rc, g_stale_aot_hits);
-    CHECK(s.r[2] == STALE_NEW_IMM && s.pc == resume,
-          "alias 0x%08x did not follow the destination's NEW bytes (v0=0x%08x pc=0x%08x)",
-          from, s.r[2], s.pc);
-
-    sr_stale_reset();
-    sr_exec_span_reset();
     return g_failures ? 1 : 0;
 }
 
-static void test_configured_alias_honours_stale_redirect(const char *self_path) {
-    int status = run_dispatch_child(self_path, "--stale-alias-child");
-    CHECK(status == 0, "a configured alias or direct dispatch ignored the stale redirect "
-          "with SR_STALE_DETECT=1 (child status=%d)", status);
+static void test_dispatch_honours_stale_redirect_with_the_gate_armed(const char *self_path) {
+    int status = run_dispatch_child(self_path, "--stale-gate-child");
+    CHECK(status == 0, "direct dispatch ignored the stale redirect with SR_STALE_DETECT=1 "
+          "(child status=%d)", status);
 }
 
 /* ---- named stops end the run with status 1, never a host crash ----------------------
@@ -3163,7 +3038,7 @@ static void test_host_entries_return_through_the_host_return_address(const char 
 
 int main(int argc, char **argv) {
     /* The stale-code gate is read once per process, so its child arms it first. */
-    if (argc == 2 && strcmp(argv[1], "--stale-alias-child") == 0)
+    if (argc == 2 && strcmp(argv[1], "--stale-gate-child") == 0)
         set_env_var("SR_STALE_DETECT", "1");
     sr_mem_init();
     /* `--watch ADDR:LEN` arms SR_WATCH for this run (and the children it starts), so
@@ -3209,8 +3084,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--host-tail-return-child") == 0)
         return run_host_tail_return_child();
-    if (argc == 2 && strcmp(argv[1], "--stale-alias-child") == 0)
-        return run_stale_alias_child();
+    if (argc == 2 && strcmp(argv[1], "--stale-gate-child") == 0)
+        return run_stale_gate_child();
     if (argc == 2 && strcmp(argv[1], "--trace-window-child") == 0)
         return run_trace_window_child(argv[0]);
     if (argc == 2 && strcmp(argv[1], "--trace-cap-child") == 0)
@@ -3239,12 +3114,9 @@ int main(int argc, char **argv) {
     }
 
     const SrTitleRuntimeConfig *cfg = sr_title_config();
-    fprintf(stderr, "dispatch-isolation-selftest: configuration \"%s\" "
-            "(%u alias(es))\n",
-            cfg->source_id, cfg->dispatch_alias_count);
+    fprintf(stderr, "dispatch-isolation-selftest: configuration \"%s\"\n", cfg->source_id);
 
-    test_generic_build_configures_no_collection();
-    test_configured_build_declares_aliases();
+    test_selftest_is_built_generic();
     test_store_watch_is_armed_when_requested();
     test_valid_aot_miss_executes_guest_bytes();
     test_aot_store_watch_synthetic_guest();
@@ -3270,10 +3142,9 @@ int main(int argc, char **argv) {
     test_late_import_retirement_is_visible_after_warm_dispatch();
     test_historical_target_shapes_fail_closed();
     test_diagnostic_exact_hooks_never_consume();
-    test_configured_aliases_redirect();
-    test_foreign_aliases_do_not_redirect();
+    test_fatal_aot_flow_survives_dispatch();
     test_stale_hook_redirects_to_interpreter();
-    test_configured_alias_honours_stale_redirect(argv[0]);
+    test_dispatch_honours_stale_redirect_with_the_gate_armed(argv[0]);
     test_named_stops_exit_instead_of_crashing(argv[0]);
     test_trace_window_records_only_in_window_instructions(argv[0]);
     test_trace_step_limit_closes_the_trace(argv[0]);

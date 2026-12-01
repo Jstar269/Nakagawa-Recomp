@@ -37,17 +37,7 @@
     "schema_version": 1,
     "fallback_entry": 150995180,
     "worker_thread_entry": 151003136,
-    "launcher_thread_entry": 151007232,
-    "dispatch_aliases": [
-      {
-        "from": 151126016,
-        "to": 151134208
-      },
-      {
-        "from": 151130112,
-        "to": 151138304
-      }
-    ]
+    "launcher_thread_entry": 151007232
   },
   "runtime_contract": {
     "schema_version": 1,

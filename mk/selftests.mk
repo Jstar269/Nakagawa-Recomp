@@ -1046,27 +1046,25 @@ nkstate-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 		src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c -lm
 	$(BUILD_DIR)/nkstate_selftest.exe
 
-# dispatch-isolation-selftest — executable proof that the TYPED dispatch binding a
-# title configuration owns (dispatch aliases) acts only where that configuration names
-# it. No game inputs needed; tests/native/dispatch_isolation_selftest.c
+# dispatch-isolation-selftest — executable proof that dispatch() treats every target by
+# the generic rules alone. No game inputs needed; tests/native/dispatch_isolation_selftest.c
 # #includes recomp.c and drives the real dispatch() entry point, asserting its observable
 # effect on CpuState.
 #
-# Same three-configuration matrix as sched-selftest, and for the same reason: the SAME
-# dispatch source is built against a generic, a fixture-A and a fixture-B configuration,
-# so a binding that leaked back into generic dispatch fails at least one of the three.
-# The two fixtures carry deliberately DISJOINT synthetic address families, so neither can
-# satisfy the other's expectations by coincidence. Exit code 0 = all invariants hold.
-DISPATCH_ISO_CONFIGS := generic fixture-a fixture-b
+# One configuration, the generic one. Until #363 removed the dispatch-alias collection this
+# was the same generic/fixture-a/fixture-b matrix as sched-selftest, because dispatch()
+# read a title binding. It reads none now, so a build against a title fixture would behave
+# exactly as the generic build and prove nothing; the selftest refuses such a build by name.
+# tools/test_title_runtime_config.py (DispatchReadsNoTitleConfiguration) fails when recomp.c
+# reads title configuration again: that change brings the fixture builds back, with a test
+# of its binding. Exit code 0 = all invariants hold.
+DISPATCH_ISO_CONFIGS := generic
 DISPATCH_ISO_MANIFEST_generic :=
-DISPATCH_ISO_MANIFEST_fixture-a := assets/titles/pspdev-phase5.json
-DISPATCH_ISO_MANIFEST_fixture-b := assets/titles/synthetic.json
 
 dispatch-isolation-selftest:
 	@$(foreach cfg,$(DISPATCH_ISO_CONFIGS),$(MAKE) --no-print-directory dispatch-isolation-selftest-one DISPATCH_ISO_CONFIG=$(cfg)$(NEWLINE)	)
 
-# One configuration of the matrix. The generated header lands in its own directory so the
-# three builds cannot share one.
+# One configuration. The generated header lands in a directory named for it.
 DISPATCH_ISO_CONFIG ?= generic
 DISPATCH_ISO_DIR := $(BUILD_DIR)/title-config/$(DISPATCH_ISO_CONFIG)
 DISPATCH_ISO_MANIFEST := $(DISPATCH_ISO_MANIFEST_$(DISPATCH_ISO_CONFIG))
