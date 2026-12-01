@@ -2112,7 +2112,8 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
     reset_sched();
     s_ntcb = 3;
     s_tcb[0].state = TH_WAIT_OBJ; s_tcb[0].sleeping = 1;
-    s_tcb[1].state = TH_WAIT_OBJ; s_tcb[1].wait_obj = END_OBJECT;
+    s_tcb[0].uid = s_tcb[0].wait_obj = 1u;
+    s_tcb[1].state = TH_WAIT_OBJ; s_tcb[1].wait_obj = END_OBJECT; s_tcb[1].uid = 2u;
     s_tcb[2].state = TH_DORMANT;
     end = sched_classify_end();
     expect(end.kind == SCHED_END_DEADLOCK && end.waiting == 2 && end.asleep == 1,
@@ -2123,11 +2124,43 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
            "a wait for another thread's end is not a sleep");
     s_tcb[1].join_waiting = 0;
     end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.asleep == 1,
+           "a sleeping callback blocked on another object is not a sleep");
+    s_tcb[1].wait_obj = s_tcb[1].uid;
+    end = sched_classify_end();
     expect(end.kind == SCHED_END_THREADS_ASLEEP && end.asleep == 2, "two sleepers are asleep");
     s_tcb[0].state = TH_DORMANT; s_tcb[1].state = TH_DORMANT;
     end = sched_classify_end();
     expect(end.kind == SCHED_END_THREADS_ENDED && end.waiting == 0, "nothing waiting has ended");
     reset_sched();
+}
+
+static void test_deadlock_records_the_boot_event(void) {
+    const char *path = "sched_selftest_deadlock.events";
+    const char *prior = getenv("SR_BOOT_EVENT_FILE");
+    char *saved = NULL;
+    if (prior) {
+        saved = malloc(strlen(prior) + 1u);
+        expect(saved != NULL, "save the boot-event environment for the scheduler test");
+        if (!saved) return;
+        strcpy(saved, prior);
+    }
+    remove(path);
+    pause_test_set_env("SR_BOOT_EVENT_FILE", path);
+    const int rc = run_to_end(end_blocks_body);
+    pause_test_set_env("SR_BOOT_EVENT_FILE", saved);
+    free(saved);
+
+    char line[128] = {0};
+    FILE *events = fopen(path, "rb");
+    if (events) {
+        (void)fgets(line, sizeof(line), events);
+        fclose(events);
+    }
+    expect(rc == SCHED_RUN_GUEST_DEADLOCK &&
+               strcmp(line, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=guest-deadlock issue=3382\n") == 0,
+           "the scheduler deadlock records the semantic-boundary boot event");
+    remove(path);
 }
 
 static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
@@ -7596,6 +7629,7 @@ int main(int argc, char **argv) {
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
     test_a_run_nothing_can_wake_names_how_it_ends();
+    test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();

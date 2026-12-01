@@ -2779,7 +2779,7 @@ static SchedEndState sched_classify_end(void) {
         const TCB *t = &s_tcb[i];
         if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ) continue;
         end.waiting++;
-        if (t->state == TH_WAIT_OBJ && t->sleeping && !t->join_waiting) end.asleep++;
+        if (t->state == TH_WAIT_OBJ && t->sleeping && t->wait_obj == t->uid) end.asleep++;
     }
     if (end.waiting > 0)
         end.kind = end.asleep == end.waiting ? SCHED_END_THREADS_ASLEEP : SCHED_END_DEADLOCK;
