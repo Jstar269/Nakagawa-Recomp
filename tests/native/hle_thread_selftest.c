@@ -2018,7 +2018,10 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     MEM_W32(SYNTH_LIBFONT_READY_WORD, 0u);
     FILE *capture = NULL;
     int saved_fd = -1;
-    char captured[4096];
+    /* The window holds one start that runs libfont's module_start (SR_REAL_MODULE_START=1
+     * below): a direct call runs it on a guest thread through the scheduler, whose run ends
+     * with its dump of the whole thread table (#3359). */
+    static char captured[65536];
     int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     expect(capturing, "libfont gate: stderr capture for the unavailable-start boundary");
     expect(uid_off != 0u, "libfont gate: a third libfont handle is registered");
@@ -62941,7 +62944,7 @@ static void test_real_module_start_lifecycle(void) {
                s_synth_start_info.stackSize == 0x40000u &&
                (s_synth_start_info.attr & 0x80000000u) != 0u,
            "gate on: module_start runs on its own SceModmgrStart thread, priority 0x20, "
-           "0x40000-byte stack, user mode (PSP-MODULE-START-001)");
+           "0x40000-byte stack (PSP-MODULE-START-001), user mode (uOFW)");
     expect(s_synth_start_gp == 0x0aabbccdu,
            "gate on: module_start thread runs with the module's $gp");
     {
@@ -63278,13 +63281,25 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
  * MODULE_MGR_BUSY instead of running module_start beside the first. A module_start that ends
  * its thread with sceKernelExitThread ends only that thread: the caller goes on, and the
  * status is the exit status.
+ * A module_start that ends with sceKernelExitDeleteThread has ended too: the status is the
+ * join's result, as uOFW _StartModule takes it from sceKernelWaitThreadEnd and ignores
+ * sceKernelDeleteThread's result (uOFW-read, not PSP-measured). A NULL argument block with a
+ * length starts module_start with no argument, as uOFW checks the block only when argp is
+ * not NULL; an option priority outside 8..0x77 is sceKernelCreateThread's ILLEGAL_PRIORITY
+ * and no module_start runs (both uOFW-read).
  * MUTANT: drop the sched_wait_permitted() refusal in module_entry_thread_invoke -- the start
  *   thread starts and runs module_start once dispatch resumes. MUTANT: restore the previous
  *   state when the start thread is still running -- the second StartModule runs module_start
- *   again. MUTANT: run module_start as a nested call -- its ExitThread ends the caller. */
+ *   again. MUTANT: run module_start as a nested call -- its ExitThread ends the caller.
+ *   MUTANT: read the status of a self-deleted thread from the thread -- the start fails and
+ *   the second StartModule runs module_start again. MUTANT: refuse a NULL block with a
+ *   length -- module_start never runs. MUTANT: drop the priority check -- module_start runs
+ *   at 0x78. */
 #define STARTJOIN_CALLER_ENTRY 0x089a0500u
 #define STARTJOIN_RELEASE_START 0x089a0140u
 #define STARTJOIN_EXIT_START 0x089a0180u
+#define STARTJOIN_EXIT_DELETE_START 0x089a01c0u
+#define STARTJOIN_OPTION_ADDR 0x089a0300u
 static uint32_t s_startjoin_uid, s_startjoin_caller, s_startjoin_rc[2];
 static int s_startjoin_dispatch, s_startjoin_caller_done;
 static uint32_t s_startjoin_release_calls, s_startjoin_exit_calls;
@@ -63330,6 +63345,14 @@ static void startjoin_exit_start_fn(CpuState *s) {
     s->r[2] = 0x66u;
 }
 
+/* module_start ends and deletes its own thread with sceKernelExitDeleteThread(0x77). */
+static void startjoin_exit_delete_start_fn(CpuState *s) {
+    s_startjoin_exit_calls++;
+    s->r[4] = 0x77u;
+    (void)sr_syscall(s, 0x809ce29bu);   /* sceKernelExitDeleteThread */
+    s->r[2] = 0x66u;
+}
+
 static void test_module_start_thread_join_boundaries(void) {
     reset_fixture();
     sr_hle_init();
@@ -63340,6 +63363,7 @@ static void test_module_start_thread_join_boundaries(void) {
     sr_test_register_guest_fn(SYNTH_MOD_STOP, synth_module_stop_fn);
     sr_test_register_guest_fn(STARTJOIN_RELEASE_START, startjoin_release_start_fn);
     sr_test_register_guest_fn(STARTJOIN_EXIT_START, startjoin_exit_start_fn);
+    sr_test_register_guest_fn(STARTJOIN_EXIT_DELETE_START, startjoin_exit_delete_start_fn);
     sr_test_register_guest_fn(STARTJOIN_CALLER_ENTRY, startjoin_caller_body);
     s_synth_start_calls = 0;
     s_startjoin_release_calls = 0;
@@ -63384,6 +63408,59 @@ static void test_module_start_thread_join_boundaries(void) {
            "not the caller's");
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x55u,
            "start join: the status is the start thread's exit status");
+
+    s_startjoin_uid = sr_hle_test_register_module("startjoin_exit_delete.prx",
+                                                  STARTJOIN_EXIT_DELETE_START, SYNTH_MOD_STOP);
+    s_startjoin_exit_calls = 0;
+    s_startjoin_caller_done = 0;
+    s_startjoin_rc[0] = s_startjoin_rc[1] = 0xFFFFFFFFu;
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
+    sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
+    expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
+               s_startjoin_rc[0] == 0u &&
+               s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED &&
+               MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x77u,
+           "start join: a module_start that calls sceKernelExitDeleteThread starts the module "
+           "once, with its exit status (uOFW)");
+
+    /* A NULL block with a length, from a direct call. */
+    s_startjoin_uid = sr_hle_test_register_module("startjoin_null_block.prx", SYNTH_MOD_START,
+                                                  SYNTH_MOD_STOP);
+    unsigned starts_before = s_synth_start_calls;
+    s_synth_start_a1 = 0xFFFFFFFFu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = s_startjoin_uid;
+    cpu.r[5] = 4u;
+    cpu.r[6] = 0u;
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u && s_synth_start_calls == starts_before + 1u &&
+               s_synth_start_a1 == 0u,
+           "start join: a NULL argument block with a length starts module_start with no "
+           "argument (uOFW)");
+
+    /* An option priority outside 8..0x77 starts nothing; the module stays loaded. */
+    s_startjoin_uid = sr_hle_test_register_module("startjoin_priority.prx", SYNTH_MOD_START,
+                                                  SYNTH_MOD_STOP);
+    const uint32_t bad_priorities[2] = {0x07u, 0x78u};
+    for (unsigned i = 0; i < 2u; i++) {
+        MEM_W32(STARTJOIN_OPTION_ADDR, 20u);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 4u, 0u);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 8u, 0u);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 12u, bad_priorities[i]);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 16u, 0u);
+        starts_before = s_synth_start_calls;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = s_startjoin_uid;
+        cpu.r[8] = STARTJOIN_OPTION_ADDR;
+        expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_KERNEL_ERROR_ILLEGAL_PRIORITY &&
+                   s_synth_start_calls == starts_before,
+               "start join: an option priority outside 8..0x77 is ILLEGAL_PRIORITY and runs no "
+               "module_start (uOFW)");
+    }
+    starts_before = s_synth_start_calls;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = s_startjoin_uid;
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u && s_synth_start_calls == starts_before + 1u,
+           "start join: the module the priority refused is still loaded and starts afterwards");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();

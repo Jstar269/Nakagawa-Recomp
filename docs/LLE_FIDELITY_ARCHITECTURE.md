@@ -116,12 +116,16 @@ ahead of time without a load address and laid out only when the game loads it
   `arglen`/`argp` block on its stack; the caller waits for that thread, the runtime
   deletes it when the entry returns, and the status word is its exit status (#3359).
   The start thread is named `SceModmgrStart` and runs at priority 0x20 with a
-  0x40000-byte stack in user mode, as PSP-MODULE-START-001 measures, unless the
-  module declares a `module_start_thread_parameter` or the caller passes a
-  `SceKernelSMOption` (uOFW `modulemgr.c`, `_PrologueModule`); a declaration outside
-  the placed image refuses the load. The stop thread uses the synthetic scheduler
-  defaults unless the caller's option says otherwise. An option asking for another
-  partition fails closed. Stop keeps the image and export authority loaded. Unload
+  0x40000-byte stack, as PSP-MODULE-START-001 measures, unless the module declares a
+  `module_start_thread_parameter` or the caller passes a `SceKernelSMOption`; it runs
+  in user mode. Those overrides and the attribute rule are read from uOFW
+  (`modulemgr.c`, `_PrologueModule`), not measured. A declaration outside the placed
+  image refuses the load. The stop thread uses the synthetic scheduler defaults unless
+  the caller's option says otherwise. An option asking for another partition fails
+  closed, and a priority outside 8..0x77 is refused with `ILLEGAL_PRIORITY`, as
+  `sceKernelCreateThread` refuses it. A NULL argument block with a length starts the
+  entry with no argument, and an entry that ends with `sceKernelExitDeleteThread` has
+  ended: its exit status is the status word (uOFW, not measured). Stop keeps the image and export authority loaded. Unload
   unbinds dispatch/fetch authority and stale code, unlinks exports and imports, and
   frees the image. PSP-3000 measurement #1106
   shows module-owned waiters and kernel objects can survive unload, so they remain

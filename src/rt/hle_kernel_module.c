@@ -389,8 +389,20 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
                         "thread or %s entry; refusing inline execution\n", k->tag, k->kind);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
-    if (arglen != 0u && (!argp || !sr_guest_span_readable(argp, arglen)))
+    /* uOFW start-stopModule.c checks the block only when argp is not NULL; a NULL block with
+     * a length starts the thread with no argument, as sched_start_thread models it. */
+    if (argp != 0u && arglen != 0u && !sr_guest_span_readable(argp, arglen))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    /* The module manager creates the entry thread with sceKernelCreateThread (uOFW
+     * modulemgr.c, _PrologueModule and _StopModule), whose user-thread priority range is
+     * 8..0x77; a priority outside it is that call's error and no entry runs. uOFW-read, not
+     * PSP-measured for the module manager. */
+    if (thread.priority < 0x08 || thread.priority > 0x77) {
+        fprintf(stderr, "PRX_MODULE_%s_THREAD_PRIORITY: %s thread priority 0x%x is outside "
+                        "8..0x77; refusing with ILLEGAL_PRIORITY\n", k->tag, k->kind,
+                (unsigned)thread.priority);
+        return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
+    }
     /* With dispatch or interrupts suspended the join below cannot wait. Refuse before the entry
      * thread exists, or the entry would run later behind a module still reported in its old
      * state. The result is the wait's own; the PSP's return here is unmeasured. */
@@ -425,7 +437,15 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
      * the entry thread still runs is read from its state, never from that status: the entry
      * may return any value, NOT_DORMANT (0x800201A4) among them. */
     SrThreadInfo entry_info;
-    if (sched_thread_info(thread_uid, &entry_info) == 0 && !sched_is_dormant(thread_uid)) {
+    if (sched_thread_info(thread_uid, &entry_info) != 0) {
+        /* The entry thread is gone: it ended with sceKernelExitDeleteThread. It has ended, and
+         * its status is the join's result, as uOFW _StartModule takes it from
+         * sceKernelWaitThreadEnd and ignores sceKernelDeleteThread's result. uOFW-read, not
+         * PSP-measured. */
+        if (status_out) *status_out = join_rc;
+        return 0u;
+    }
+    if (!sched_is_dormant(thread_uid)) {
         *running_out = 1;
         fprintf(stderr, "PRX_MODULE_%s_THREAD_JOIN_INTERRUPTED: the join on %s thread "
                         "uid=0x%x ended with 0x%08x while %s still runs; the module "
@@ -2311,6 +2331,19 @@ int sr_hle_test_set_fixed_module_image(uint32_t uid, uint32_t base, uint32_t end
 }
 #endif
 
+/* Whether sceKernelStartModule may run this module's module_start under the
+ * SR_REAL_MODULE_START gate (module_start_policy). A guest-placed module is the game's own
+ * code laid out by the guest allocator: its module_start runs by default, as libfont's does,
+ * unless host HLE implements one of its exports -- then the host keeps serving them and the
+ * guest init is bypassed like every other host-served module's. An export of a library the
+ * guest owns (guest_module_owns_library) never makes its module host-served. */
+static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy policy) {
+    int guest_owned_start = module_path_is(mod->path, "libfont.prx") ||
+                            (mod->runtime_placed && mod->code && !mod->host_served);
+    return policy == MODULE_START_ALLOW_ALL ||
+           (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
+}
+
 static uint32_t h_StartModule(CpuState *s) {
     uint32_t uid = A0;
     uint32_t arglen = A1;
@@ -2360,14 +2393,7 @@ static uint32_t h_StartModule(CpuState *s) {
 
     int is_libfont = module_path_is(path, "libfont.prx");
     ModuleStartPolicy policy = module_start_policy();
-    /* A guest-placed module is the game's own code laid out by the guest allocator: its
-     * module_start runs by default, as libfont's does, unless host HLE implements one of
-     * its exports -- then the host keeps serving them and the guest init is bypassed
-     * like every other host-served module's. An export of a library the guest owns
-     * (guest_module_owns_library) never makes its module host-served. */
-    int guest_owned_start = is_libfont || (mod->runtime_placed && mod->code && !mod->host_served);
-    int allow_entry = policy == MODULE_START_ALLOW_ALL ||
-                      (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
+    int allow_entry = module_start_entry_allowed(mod, policy);
     /* A libfont module under the kill switch does not return here: startup is
      * unavailable, so it reaches the fail-closed startup boundary below. */
     int refuse_unavailable_libfont = policy == MODULE_START_NONE && is_libfont;
@@ -2480,6 +2506,13 @@ uint32_t sr_hle_test_load_module_by_id(CpuState *s) { return h_LoadModuleByID(s)
 /* Through sr_syscall, which runs a direct test call on a guest thread: module_start runs on a
  * thread of its own, which only a guest thread can join. */
 uint32_t sr_hle_test_start_module(CpuState *s) { return sr_syscall(s, 0x50f0c1ecu); }
+/* A StartModule of this uid creates a start thread: the gate lets its translated
+ * module_start run. Only such a call needs a guest thread to join from. */
+int sr_hle_test_start_runs_entry(uint32_t uid) {
+    const LoadedModule *mod = find_loaded_module(uid);
+    return mod && mod->module_start != 0u && sr_lookup(mod->module_start) != NULL &&
+           module_start_entry_allowed(mod, module_start_policy());
+}
 uint32_t sr_hle_test_unload_module(CpuState *s) { return h_UnloadModule_Trace(s); }
 /* Forget the program a test LoadExec booted, so the boot path decides again. */
 void sr_hle_test_loadexec_program_reset(void) {

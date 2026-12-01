@@ -3495,12 +3495,9 @@ static void hle_test_scheduled_call_body(CpuState *s) {
     s->r[2] = s_hle_test_scheduled_result;
 }
 
-/* A StartModule of this uid has a translated module_start, which runs on a thread of its
- * own that only a guest thread can join (#3359). */
-static int hle_test_start_runs_entry(uint32_t uid) {
-    const LoadedModule *mod = find_loaded_module(uid);
-    return mod && mod->module_start != 0u && sr_lookup(mod->module_start) != NULL;
-}
+/* A StartModule of this uid runs its module_start on a thread of its own, which only a
+ * guest thread can join (#3359; hle_kernel_module.c). */
+int sr_hle_test_start_runs_entry(uint32_t uid);
 
 static uint32_t hle_test_run_on_guest_thread(CpuState *s, uint32_t nid) {
     s_hle_test_scheduled_nid = nid;
@@ -4710,10 +4707,12 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     /* Direct white-box calls have no current TCB. Route module stop/self-stop
      * through the production handlers inside the real scheduler; nested calls
      * from that guest thread take the ordinary dispatch path below. A start is
-     * routed only when it has a translated module_start to run on a thread: the
-     * flight-recorder tests start modules with no start entry as plain imports. */
+     * routed only when it will run a module_start on a thread of its own: every
+     * other start (no entry, or the SR_REAL_MODULE_START gate keeps it off) stays a
+     * plain import call, as the flight-recorder and libfont-gate tests record it,
+     * with no scheduler run and so no end-of-run thread dump. */
     if ((nid == NID_SCE_KERNEL_STOP_MODULE || nid == NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE ||
-         (nid == NID_SCE_KERNEL_START_MODULE && hle_test_start_runs_entry(s->r[4]))) &&
+         (nid == NID_SCE_KERNEL_START_MODULE && sr_hle_test_start_runs_entry(s->r[4]))) &&
         !sched_guest_thread_running())
         return hle_test_run_on_guest_thread(s, nid);
 #endif
