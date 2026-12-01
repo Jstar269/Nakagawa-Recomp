@@ -99,7 +99,7 @@ $(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctr
 	$(LITE_ARM)-gcc $(LITE_ARCH) -specs=sync-cp15dmb.specs \
 		-Wl,-T,"$(LITE_SCRIPT)",-d,--emit-relocs,--use-blx,--gc-sections \
 		-Wl,--require-defined=__sync_synchronize_cp15dmb,-Map,"$(@:.elf=.map)" \
-		-Wl,--wrap=exit,--wrap=_Exit,--wrap=ge_run_list_until \
+		-Wl,--wrap=exit,--wrap=_Exit,--wrap=ge_run_list_until,--wrap=mappableInit \
 		"$(LITE_CRT0)" $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a -lm -o "$@"
 
 # Check the merged ELF, which also carries the ISA of extracted SDK members.
@@ -125,13 +125,14 @@ lite-3ds-image: $(LITE_ELF) $(GAME_ELF) lite-3ds-abi
 	test -n "$$start" && test -n "$$end"; \
 	image=$$(( (end - start + 4095) / 4096 * 4096 )); \
 	guest=$$(( 32 * 1048576 + 2 * 1048576 + 16384 )); \
-	stacks=$$(( $(LITE_STACK_BYTES) + 3 * ($(LITE_STACK_BYTES) + 65536 + 4096) )); \
+	stacks=$$(( $(LITE_STACK_BYTES) + 3 * ($(LITE_STACK_BYTES) + 4096) )); \
+	guards=$$(( 4 * 65536 )); \
 	workers=$$(( 2 * 80 * 1024 )); \
 	linear=$$(( 32 * 1048576 )); \
 	input=$$(wc -c < "$(GAME_ELF)"); \
 	free=$$((124 * 1048576 - image - guest - stacks - workers - linear - input)); \
-	printf 'gu-cube size budget (bytes)\n  application ceiling: %u\n  page-rounded native image: %u\n  guest backing: %u\n  main + three guarded guest stacks with alignment: %u\n  two SDL scheduler worker stacks: %u\n  libctru linear heap including framebuffers: %u\n  temporary guest ELF: %u\n  remaining for other host allocations: %d\n' \
-		130023424 "$$image" "$$guest" "$$stacks" "$$workers" "$$linear" "$$input" "$$free"; \
+	printf 'gu-cube size budget (bytes)\n  application ceiling: %u\n  page-rounded native image: %u\n  guest backing: %u\n  main + three guest stack backings with alignment: %u\n  four unmapped stack guard bands (virtual only): %u\n  two SDL scheduler worker stacks: %u\n  libctru linear heap including framebuffers: %u\n  temporary guest ELF: %u\n  remaining for other host allocations: %d\n' \
+		130023424 "$$image" "$$guest" "$$stacks" "$$guards" "$$workers" "$$linear" "$$input" "$$free"; \
 	test "$$free" -gt 0 || { echo 'LITE_MEMORY_BUDGET_EXCEEDED' >&2; exit 1; }
 
 $(LITE_SMDH): $(LITE_CTRU)/default_icon.png mk/lite_3ds.mk | lite-3ds-image

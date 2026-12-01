@@ -381,6 +381,7 @@ int sr_coro_thread_stack_calls_switch(void) { return 0; }
 #include <3ds/os.h>
 #include <3ds/result.h>
 #include <3ds/svc.h>
+#include <3ds/synchronization.h>
 #include <malloc.h>
 #else
 #if !defined(SR_CORO_ASM)
@@ -564,12 +565,12 @@ struct SrCoro {
 #endif
     void     *stack;       /* usable low end: the guard band lies directly below it */
     size_t    stack_size;  /* usable bytes */
-    void     *map;         /* the whole mapping, guard band included (created coroutines) */
+    void     *map;         /* mapping base, or private backing on 3DS */
     size_t    map_size;
 #if defined(__3DS__)
-    void     *guard_alias;
     size_t    observed_peak;
     struct SrCoro *next;
+    struct SrCoro *slot_next;
 #endif
     int       is_main;
 };
@@ -593,8 +594,27 @@ static _Thread_local int s_on_main_call;
 #define SR_CTR_MAIN_CALL_HEADROOM ((size_t)128u << 10)
 #define SR_CTR_PAGE_BYTES 0x1000u
 #define SR_CTR_STACK_PATTERN 0xabu
+#define SR_CTR_STACK_ARENA_BEGIN (OS_MAP_AREA_BEGIN + (OS_MAP_AREA_END - OS_MAP_AREA_BEGIN) / 2u)
 _Static_assert(SR_CORO_STACK_GUARD_BYTES % SR_CTR_PAGE_BYTES == 0, "guard must span whole pages");
 _Static_assert(SR_GUEST_CORO_STACK_SIZE > SR_CTR_MAIN_CALL_HEADROOM, "guest stack must fit the dispatch unwind margin");
+
+/* This process-wide list includes the unmapped pages as part of each slot.
+ * The kernel map alone cannot distinguish a live guard from vacant space. */
+static LightLock s_stack_arena_lock = 1;
+static SrCoro *s_stack_slots;
+static int s_stack_arena_ready;
+
+void __real_mappableInit(uint32_t addr_min, uint32_t addr_max);
+void __wrap_mappableInit(uint32_t addr_min, uint32_t addr_max) {
+    /* libctru calls this before initializing services. Give its allocators
+     * the lower half and keep the upper half exclusive for coroutine slots. */
+    LightLock_Lock(&s_stack_arena_lock);
+    if (!s_stack_arena_ready && addr_min == OS_MAP_AREA_BEGIN && addr_max == OS_MAP_AREA_END) {
+        __real_mappableInit(addr_min, SR_CTR_STACK_ARENA_BEGIN);
+        s_stack_arena_ready = 1;
+    }
+    LightLock_Unlock(&s_stack_arena_lock);
+}
 
 static int ctr_check_span(uintptr_t first, size_t bytes, uint32_t permissions, MemState state) {
     if (bytes && bytes - 1u > UINTPTR_MAX - first) return 0;
@@ -624,24 +644,66 @@ static int ctr_check_span(uintptr_t first, size_t bytes, uint32_t permissions, M
 }
 
 static void ctr_release_stack(SrCoro *c) {
-    if (c->guard_alias) {
-        uint32_t out;
-        uintptr_t alias = (uintptr_t)c->guard_alias, source = (uintptr_t)c->map;
-        size_t guard = SR_CORO_STACK_GUARD_BYTES;
-        Result rc = svcControlMemory(&out, alias, source, guard, MEMOP_UNMAP, MEMPERM_READWRITE);
-        /* libctru also documents zero as the unmapping permission. Retry only
-         * if the unsuccessful call left our original mirror intact. */
-        if (R_FAILED(rc) && ctr_check_span(source, guard, 0, MEMSTATE_ALIASED) &&
-            ctr_check_span(alias, guard, MEMPERM_READWRITE, MEMSTATE_ALIAS))
-            rc = svcControlMemory(&out, alias, source, guard, MEMOP_UNMAP, 0);
-        if (R_FAILED(rc) || !ctr_check_span((uintptr_t)c->map, SR_CORO_STACK_GUARD_BYTES,
-                                            MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
-            fprintf(stderr, "LITE_STACK_GUARD_UNMAP_FAILED rc=0x%08lx\n", (unsigned long)rc);
-            exit(EXIT_FAILURE);
-        }
-        mappableFree(c->guard_alias);
+    LightLock_Lock(&s_stack_arena_lock);
+    SrCoro **link = &s_stack_slots;
+    while (*link && *link != c) link = &(*link)->slot_next;
+    if (!*link) {
+        LightLock_Unlock(&s_stack_arena_lock);
+        fprintf(stderr, "LITE_STACK_SLOT_NOT_OWNED\n");
+        exit(EXIT_FAILURE);
     }
+    uint32_t out;
+    uintptr_t alias = (uintptr_t)c->stack, backing = (uintptr_t)c->map;
+    Result rc = svcControlMemory(&out, alias, backing, c->map_size, MEMOP_UNMAP, 0);
+    /* Retry with the original permissions only if the mirror is still intact. */
+    if (R_FAILED(rc) && ctr_check_span(alias, c->map_size, MEMPERM_READWRITE, MEMSTATE_ALIAS))
+        rc = svcControlMemory(&out, alias, backing, c->map_size, MEMOP_UNMAP, MEMPERM_READWRITE);
+    if (R_FAILED(rc) || !ctr_check_span(alias, c->map_size, 0, MEMSTATE_FREE) ||
+        !ctr_check_span(backing, c->map_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
+        LightLock_Unlock(&s_stack_arena_lock);
+        fprintf(stderr, "LITE_STACK_GUARD_UNMAP_FAILED rc=0x%08lx\n", (unsigned long)rc);
+        exit(EXIT_FAILURE);
+    }
+    *link = c->slot_next;
+    LightLock_Unlock(&s_stack_arena_lock);
     free(c->map);
+}
+
+static int ctr_map_stack(SrCoro *c) {
+    if (!s_stack_arena_ready) {
+        fprintf(stderr, "LITE_STACK_ARENA_UNAVAILABLE\n");
+        return 0;
+    }
+    const size_t guard = SR_CORO_STACK_GUARD_BYTES;
+    size_t slot_size = guard + c->map_size;
+    uintptr_t slot = SR_CTR_STACK_ARENA_BEGIN;
+    SrCoro **link = &s_stack_slots;
+    while (*link) {
+        uintptr_t next_stack = (uintptr_t)(*link)->stack;
+        if (next_stack - guard - slot >= slot_size) break;
+        slot = next_stack + (*link)->map_size;
+        link = &(*link)->slot_next;
+    }
+    if (slot_size > OS_MAP_AREA_END - slot ||
+        !ctr_check_span(slot, slot_size, 0, MEMSTATE_FREE)) {
+        fprintf(stderr, "LITE_STACK_GUARD_ADDRESS_UNAVAILABLE\n");
+        return 0;
+    }
+    uint32_t out;
+    uintptr_t alias = slot + guard;
+    Result rc = svcControlMemory(&out, alias, (uintptr_t)c->map,
+                                 c->map_size, MEMOP_MAP, MEMPERM_READWRITE);
+    if (R_FAILED(rc)) {
+        fprintf(stderr, "LITE_STACK_GUARD_MAPPING_UNAVAILABLE rc=0x%08lx\n", (unsigned long)rc);
+        if (!ctr_check_span(slot, slot_size, 0, MEMSTATE_FREE) ||
+            !ctr_check_span((uintptr_t)c->map, c->map_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE))
+            return -1;
+        return 0;
+    }
+    c->stack = (void *)alias;
+    c->slot_next = *link;
+    *link = c;
+    return 1;
 }
 
 static int ctr_allocate_stack(SrCoro *c) {
@@ -650,43 +712,39 @@ static int ctr_allocate_stack(SrCoro *c) {
         fprintf(stderr, "LITE_STACK_SIZE_INVALID bytes=%zu\n", c->stack_size);
         return 0;
     }
-    c->map_size = (guard + c->stack_size + SR_CTR_PAGE_BYTES - 1u) & ~(SR_CTR_PAGE_BYTES - 1u);
+    c->map_size = (c->stack_size + SR_CTR_PAGE_BYTES - 1u) & ~((size_t)SR_CTR_PAGE_BYTES - 1u);
     c->map = memalign(SR_CTR_PAGE_BYTES, c->map_size);
     if (!c->map) {
         fprintf(stderr, "LITE_STACK_ALLOCATION_FAILED bytes=%zu\n", c->map_size);
         return 0;
     }
-    /* MAP takes previously unaliased RW regular-heap pages. While the alias
-     * lives the original lower band must have no access. Verify the reported
-     * state of every region before a single guest frame can run here. */
-    void *alias = mappableAlloc(guard);
-    uint32_t out;
-    if (!alias || !ctr_check_span((uintptr_t)c->map, c->map_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
-        fprintf(stderr, "%s\n", alias ? "LITE_STACK_BACKING_PERMISSIONS_UNAVAILABLE" :
-                                      "LITE_STACK_GUARD_ADDRESS_UNAVAILABLE");
+    if (!ctr_check_span((uintptr_t)c->map, c->map_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
+        fprintf(stderr, "LITE_STACK_BACKING_PERMISSIONS_UNAVAILABLE\n");
         free(c->map);
         return 0;
     }
-    Result rc = svcControlMemory(&out, (uintptr_t)alias, (uintptr_t)c->map,
-                                 guard, MEMOP_MAP, MEMPERM_READWRITE);
-    if (R_FAILED(rc)) {
-        fprintf(stderr, "LITE_STACK_GUARD_MAPPING_UNAVAILABLE rc=0x%08lx\n", (unsigned long)rc);
+    LightLock_Lock(&s_stack_arena_lock);
+    int mapped = ctr_map_stack(c);
+    LightLock_Unlock(&s_stack_arena_lock);
+    if (mapped < 0) {
+        fprintf(stderr, "LITE_STACK_GUARD_MAP_STATE_UNCERTAIN\n");
+        exit(EXIT_FAILURE);
+    }
+    if (!mapped) {
         free(c->map);
         return 0;
     }
-    /* MAP targets the specified virtual address. The descriptor queries
-     * establish the result even when the SVC's auxiliary output is unused. */
-    c->guard_alias = alias;
-    int alias_ok = ctr_check_span((uintptr_t)alias, guard, MEMPERM_READWRITE, MEMSTATE_ALIAS);
-    int guard_ok = ctr_check_span((uintptr_t)c->map, guard, 0, MEMSTATE_ALIASED);
-    int stack_ok = ctr_check_span((uintptr_t)c->map + guard, c->stack_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE);
-    if (!alias_ok || !guard_ok || !stack_ok) {
-        fprintf(stderr, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE alias_ok=%d guard_ok=%d stack_ok=%d\n",
-                alias_ok, guard_ok, stack_ok);
+    /* The mirror is the live stack, with an unmapped guard immediately below.
+     * The original malloc storage stays outside this arena and is not used. */
+    uintptr_t alias = (uintptr_t)c->stack;
+    int guard_ok = ctr_check_span(alias - guard, guard, 0, MEMSTATE_FREE);
+    int stack_ok = ctr_check_span(alias, c->map_size, MEMPERM_READWRITE, MEMSTATE_ALIAS);
+    if (!guard_ok || !stack_ok) {
+        fprintf(stderr, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE guard_ok=%d stack_ok=%d\n",
+                guard_ok, stack_ok);
         ctr_release_stack(c);
         return 0;
     }
-    c->stack = (unsigned char *)c->map + guard;
     memset(c->stack, SR_CTR_STACK_PATTERN, c->stack_size);
     return 1;
 }

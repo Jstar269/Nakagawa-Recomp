@@ -774,7 +774,9 @@ class LiteCoroutineGuardTests(unittest.TestCase):
             self.skipTest("C compiler unavailable")
         source = (ROOT / "src/rt/sr_coro.c").read_text(encoding="utf-8")
         helpers = "\n".join(_function_body(source, head) for head in (
+            "void __wrap_mappableInit(",
             "static int ctr_check_span(", "static void ctr_release_stack(",
+            "static int ctr_map_stack(",
             "static int ctr_allocate_stack(", "static size_t ctr_observe_peak(",
         ))
         harness = r"""
@@ -786,67 +788,165 @@ class LiteCoroutineGuardTests(unittest.TestCase):
 
 enum { SR_CTR_PAGE_BYTES = 4096, SR_CTR_STACK_PATTERN = 0xab, MEMPERM_READWRITE = 3 };
 enum { MEMOP_MAP, MEMOP_UNMAP };
-typedef enum { MEMSTATE_PRIVATE, MEMSTATE_ALIAS, MEMSTATE_ALIASED } MemState;
+typedef enum { MEMSTATE_FREE, MEMSTATE_PRIVATE, MEMSTATE_ALIAS, MEMSTATE_ALIASED } MemState;
 typedef struct { uintptr_t base_addr; size_t size; uint32_t perm; MemState state; } MemInfo;
 typedef int PageInfo;
 typedef int Result;
 #define R_FAILED(x) ((x) < 0)
-struct SrCoro { void *map, *stack, *guard_alias; size_t map_size, stack_size, observed_peak; };
+struct SrCoro { void *map, *stack; SrCoro *slot_next; size_t map_size, stack_size, observed_peak; };
 static size_t s_guest_min_free = SIZE_MAX;
 static unsigned long s_guest_observations;
-static unsigned char storage[SR_CORO_STACK_GUARD_BYTES + SR_CTR_PAGE_BYTES];
-static uintptr_t alias = 0x10000000u;
-static int mapped, released, defect;
-static void *memalign(size_t alignment, size_t bytes) {
-    return alignment == SR_CTR_PAGE_BYTES && bytes == sizeof storage ? storage : NULL;
+
+enum { MAX_BACKINGS = 4, MAX_STACK_BYTES = 2 * SR_CTR_PAGE_BYTES };
+enum { ARENA_HALF = (MAX_BACKINGS + 1) * (SR_CORO_STACK_GUARD_BYTES + MAX_STACK_BYTES) };
+static _Alignas(SR_CTR_PAGE_BYTES) unsigned char arena[2 * ARENA_HALF];
+static _Alignas(SR_CTR_PAGE_BYTES) unsigned char storage[MAX_BACKINGS][MAX_STACK_BYTES];
+#define OS_MAP_AREA_BEGIN ((uintptr_t)arena)
+#define OS_MAP_AREA_END (OS_MAP_AREA_BEGIN + sizeof arena)
+#define SR_CTR_STACK_ARENA_BEGIN (OS_MAP_AREA_BEGIN + (OS_MAP_AREA_END - OS_MAP_AREA_BEGIN) / 2u)
+static SrCoro *s_stack_slots;
+static int s_stack_arena_lock = 1, s_stack_arena_ready;
+static int defect, released, maps, allocator_inits;
+static struct { size_t bytes; uintptr_t alias; } backings[MAX_BACKINGS];
+
+static void LightLock_Lock(int *lock) { if (*lock != 1) exit(20); *lock = 0; }
+static void LightLock_Unlock(int *lock) { if (*lock != 0) exit(21); *lock = 1; }
+static void __real_mappableInit(uintptr_t min, uintptr_t max) {
+    if (min != OS_MAP_AREA_BEGIN || max != SR_CTR_STACK_ARENA_BEGIN || s_stack_arena_lock) exit(22);
+    ++allocator_inits;
 }
-static void release_bytes(void *p) { if (p != storage || mapped) exit(7); ++released; }
+static void *memalign(size_t alignment, size_t bytes) {
+    if (alignment != SR_CTR_PAGE_BYTES || !bytes || bytes > MAX_STACK_BYTES ||
+        bytes % SR_CTR_PAGE_BYTES) return NULL;
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        if (backings[i].bytes) continue;
+        backings[i].bytes = bytes;
+        return storage[i];
+    }
+    return NULL;
+}
+static void release_bytes(void *p) {
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        if (p != storage[i] || !backings[i].bytes || backings[i].alias) continue;
+        backings[i].bytes = 0;
+        ++released;
+        return;
+    }
+    exit(7);
+}
 #define free release_bytes
-static void *mappableAlloc(size_t n) { return n == SR_CORO_STACK_GUARD_BYTES ? (void *)alias : NULL; }
-static void mappableFree(void *p) { if ((uintptr_t)p != alias || mapped) exit(8); }
 static Result svcControlMemory(uint32_t *out, uintptr_t dst, uintptr_t src, size_t n, int op, int perm) {
-    if (dst != alias || src != (uintptr_t)storage || n != SR_CORO_STACK_GUARD_BYTES) return -1;
-    if (op == MEMOP_MAP && (mapped || perm != MEMPERM_READWRITE || defect == 1)) return -1;
-    if (op == MEMOP_UNMAP && (!mapped || defect == 4 || (defect == 6 && perm != 0))) return -1;
-    *out = defect == 5 && op == MEMOP_MAP ? 0 : (uint32_t)dst;
-    mapped = op == MEMOP_MAP;
-    return 0;
+    if (s_stack_arena_lock || dst < SR_CTR_STACK_ARENA_BEGIN + SR_CORO_STACK_GUARD_BYTES ||
+        dst + n > OS_MAP_AREA_END || dst % SR_CTR_PAGE_BYTES) exit(23);
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        if (src != (uintptr_t)storage[i] || n != backings[i].bytes) continue;
+        if (op == MEMOP_MAP) {
+            if (backings[i].alias || perm != MEMPERM_READWRITE || defect == 1) return -1;
+            backings[i].alias = dst;
+            ++maps;
+            if (defect == 14) return -1;
+        } else {
+            if (backings[i].alias != dst || defect == 4 || (defect == 6 && perm != MEMPERM_READWRITE))
+                return -1;
+            if (defect != 13) backings[i].alias = 0;
+        }
+        *out = defect == 5 && op == MEMOP_MAP ? 0 : (uint32_t)dst;
+        return 0;
+    }
+    exit(24);
 }
 static Result svcQueryMemory(MemInfo *info, PageInfo *page, uintptr_t p) {
     (void)page;
-    size_t offset = p - (uintptr_t)storage;
-    if (p >= alias && p - alias < SR_CORO_STACK_GUARD_BYTES && mapped) {
-        *info = (MemInfo){alias, SR_CORO_STACK_GUARD_BYTES, MEMPERM_READWRITE, MEMSTATE_ALIAS};
-        return 0;
+    uintptr_t query_page = p & ~((uintptr_t)SR_CTR_PAGE_BYTES - 1u);
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        uintptr_t alias = backings[i].alias;
+        size_t bytes = backings[i].bytes;
+        if (p - (uintptr_t)storage[i] < bytes) {
+            /* Source descriptors can retain RW after MAP. The usable stack is elsewhere. */
+            MemState state = alias ? MEMSTATE_ALIASED : MEMSTATE_PRIVATE;
+            if (defect == 3) state = MEMSTATE_ALIAS;
+            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, MEMPERM_READWRITE, state};
+            return 0;
+        }
+        if (alias && p - alias < bytes) {
+            uint32_t perm = defect == 8 && p - alias >= bytes - SR_CTR_PAGE_BYTES
+                ? 0 : MEMPERM_READWRITE;
+            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, perm, MEMSTATE_ALIAS};
+            return 0;
+        }
+        if (alias && defect == 2 && query_page == alias - SR_CTR_PAGE_BYTES) {
+            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, MEMPERM_READWRITE, MEMSTATE_PRIVATE};
+            return 0;
+        }
     }
-    if (offset >= sizeof storage) return -1;
-    /* Return one page at a time, including a single unprotected last guard page. */
-    info->base_addr = (uintptr_t)storage + (offset / SR_CTR_PAGE_BYTES) * SR_CTR_PAGE_BYTES;
-    info->size = SR_CTR_PAGE_BYTES;
-    info->perm = MEMPERM_READWRITE;
-    info->state = MEMSTATE_PRIVATE;
-    if (defect == 3 && offset >= SR_CORO_STACK_GUARD_BYTES) info->state = MEMSTATE_ALIAS;
-    if (mapped && offset < SR_CORO_STACK_GUARD_BYTES) {
-        info->state = MEMSTATE_ALIASED;
-        if (!(defect == 2 && offset == SR_CORO_STACK_GUARD_BYTES - SR_CTR_PAGE_BYTES)) info->perm = 0;
+    if (p - OS_MAP_AREA_BEGIN >= sizeof arena) return -1;
+    if (defect == 7 && query_page == SR_CTR_STACK_ARENA_BEGIN + SR_CORO_STACK_GUARD_BYTES - SR_CTR_PAGE_BYTES) {
+        *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, MEMPERM_READWRITE, MEMSTATE_PRIVATE};
+    } else {
+        *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, 0, MEMSTATE_FREE};
     }
     return 0;
 }
 """
+        # The harness's synthetic addresses are actual pointers, including on 64-bit hosts.
+        helpers = helpers.replace(
+            "void __wrap_mappableInit(uint32_t addr_min, uint32_t addr_max)",
+            "void __wrap_mappableInit(uintptr_t addr_min, uintptr_t addr_max)",
+        )
         main = r"""
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     defect = atoi(argv[1]);
-    SrCoro c = {0};
-    c.stack_size = SR_CTR_PAGE_BYTES;
+    if (defect != 9) {
+        __wrap_mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+        __wrap_mappableInit(OS_MAP_AREA_BEGIN, UINTPTR_MAX);
+        __wrap_mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+        if (allocator_inits != 1) return 11;
+    }
+    SrCoro c = {.stack_size = MAX_STACK_BYTES - 16};
+    if (defect == 11) {
+        c.stack_size = 0;
+        if (ctr_allocate_stack(&c) || maps || released || backings[0].bytes) return 15;
+        return 0;
+    }
     if (ctr_allocate_stack(&c)) {
-        if (defect == 1 || defect == 2 || defect == 3) return 3;
-        if (c.stack != storage + SR_CORO_STACK_GUARD_BYTES || !mapped) return 5;
+        if (defect && defect != 4 && defect != 5 && defect != 6 &&
+            defect != 10 && defect != 12 && defect != 13) return 3;
+        if ((uintptr_t)c.stack != SR_CTR_STACK_ARENA_BEGIN + SR_CORO_STACK_GUARD_BYTES ||
+            c.map != storage[0] || c.map_size != MAX_STACK_BYTES || maps != 1) return 5;
         ((uint8_t *)c.stack)[c.stack_size - 192] = 0;
         if (ctr_observe_peak(&c) != 192 || s_guest_min_free != c.stack_size - 192) return 6;
+        if (defect == 10) {
+            SrCoro left = {.stack_size = SR_CTR_PAGE_BYTES};
+            SrCoro hole = {.stack_size = SR_CTR_PAGE_BYTES};
+            SrCoro right = {.stack_size = SR_CTR_PAGE_BYTES};
+            if (!ctr_allocate_stack(&left) || !ctr_allocate_stack(&hole) || !ctr_allocate_stack(&right))
+                return 12;
+            void *retired_stack = hole.stack;
+            ctr_release_stack(&hole);
+            /* A larger replacement fits only when accounting for the right
+             * coroutine's inaccessible guard as occupied address space. */
+            SrCoro larger = {.stack_size = MAX_STACK_BYTES};
+            if (!ctr_allocate_stack(&larger) ||
+                (uintptr_t)larger.stack != (uintptr_t)right.stack + right.map_size + SR_CORO_STACK_GUARD_BYTES)
+                return 13;
+            ctr_release_stack(&larger);
+            SrCoro same = {.stack_size = SR_CTR_PAGE_BYTES};
+            if (!ctr_allocate_stack(&same) || same.stack != retired_stack) return 14;
+            ctr_release_stack(&same);
+            ctr_release_stack(&right);
+            ctr_release_stack(&left);
+        }
+        if (defect == 12) {
+            SrCoro impostor = c;
+            ctr_release_stack(&impostor);
+            return 16;
+        }
         ctr_release_stack(&c);
-    } else if (!defect || defect >= 4) return 9;
-    return released == 1 && !mapped ? 0 : 10;
+    } else if (!defect || defect == 4 || defect == 5 || defect == 6 ||
+               defect == 10 || defect >= 12) return 9;
+    int expected_maps = defect == 10 ? 6 : (defect != 1 && defect != 3 && defect != 7 && defect != 9);
+    return released == (defect == 10 ? 6 : 1) && maps == expected_maps && !s_stack_slots ? 0 : 10;
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -863,6 +963,12 @@ int main(int argc, char **argv) {
                 (2, 0, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE"),
                 (3, 0, "LITE_STACK_BACKING_PERMISSIONS_UNAVAILABLE"),
                 (4, 1, "LITE_STACK_GUARD_UNMAP_FAILED"), (5, 0, ""), (6, 0, ""),
+                (7, 0, "LITE_STACK_GUARD_ADDRESS_UNAVAILABLE"),
+                (8, 0, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE"),
+                (9, 0, "LITE_STACK_ARENA_UNAVAILABLE"), (10, 0, ""),
+                (11, 0, "LITE_STACK_SIZE_INVALID"), (12, 1, "LITE_STACK_SLOT_NOT_OWNED"),
+                (13, 1, "LITE_STACK_GUARD_UNMAP_FAILED"),
+                (14, 1, "LITE_STACK_GUARD_MAP_STATE_UNCERTAIN"),
             ):
                 with self.subTest(defect=defect):
                     run = subprocess.run([str(exe), str(defect)], capture_output=True, text=True)
