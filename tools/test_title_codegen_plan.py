@@ -1057,7 +1057,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
             self.assertEqual(title_codegen_plan._analysis_base(
                 {"name": "fixed.prx", "load_address": 0x08C00000}, prx), 0x08C00000)
 
-    def test_package_analysis_reports_a_refused_overlay_and_continues(self) -> None:
+    def test_package_refuses_a_required_overlay_and_records_an_optional_refusal(self) -> None:
         manifest = copy.deepcopy(self.synthetic)
         manifest["modules"] = [
             {"name": name, "required": True, "role": "guest-prx", "placement": "runtime"}
@@ -1077,10 +1077,22 @@ class TitleCodegenPlanTests(unittest.TestCase):
             main.write_bytes(executable)
             (root / "Bad.ovl").write_bytes(refused)
             (root / "Good.ovl").write_bytes(overlay)
+
+            output = root / "package"
+            with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+                title_codegen_plan.build_package(
+                    manifest, manifest_path=self.synthetic_path, game_elf=main, output_dir=output,
+                    module_dir=root,
+                )
+            self.assertEqual(caught.exception.code, "PACKAGE_OVERLAY_REFUSED")
+            self.assertEqual(str(caught.exception), f"Bad.ovl: {reason}")
+            self.assertFalse((output / "package.json").exists())
+
+            manifest["modules"][0].update(required=False, role="optional-guest-prx")
             log = io.StringIO()
             with contextlib.redirect_stdout(log):
                 sources, _summary, _imports, diagnostics = title_codegen_plan._make_input_images(
-                    manifest, main, root, None, set()
+                    manifest, main, root, None, {"Bad.ovl"}
                 )
 
         self.assertEqual([source["name"] for source in sources], ["executable", "Good.ovl"])

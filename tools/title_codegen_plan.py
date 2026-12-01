@@ -1497,6 +1497,7 @@ def _make_input_images(
                 "path": path,
                 "base": _analysis_base(module, path),
                 "module_name": module["name"],
+                "required": module["required"],
             })
 
         registry = build_hle_manifest()
@@ -1521,6 +1522,8 @@ def _make_input_images(
                     raise
                 name = source["name"]
                 reason = f"code overlay cannot be translated: {exc}"
+                if source["required"]:
+                    raise PackageRouteError("PACKAGE_OVERLAY_REFUSED", f"{name}: {reason}") from exc
                 diagnostics.append({"module": name, "message": reason})
                 print(f"PACKAGE_OVERLAY_REFUSED: {name}: {reason}", flush=True)
                 continue  # The Make plan still passes the overlay to codegen.

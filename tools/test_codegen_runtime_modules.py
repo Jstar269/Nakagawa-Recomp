@@ -653,7 +653,13 @@ class RuntimeModuleBoundaries(unittest.TestCase):
             self.assertIn(f"    {{ 0x{target:08x}u, 3u, {symbol} }},", dispatch)
             self.assertIn(f"void {symbol}(CpuState *s) {{", library)
         init_lo = ctor + 24
-        self.assertEqual(exec_ranges(Elf(data)), [(entry, entry + 0x20), (ctor, init_lo)])
+        elf = Elf(data)
+        self.assertEqual(exec_ranges(elf), [(entry, entry + 0x20), (ctor, init_lo)])
+        self.assertEqual(
+            [(section["addr"], section["addr"] + section["size"])
+             for section in elf.sections if section["nm"] == ".data"],
+            [(entry + 0x20, ctor), (init_lo, OVERLAY_LINK + len(data))],
+        )
         spans = registration.split("static const SrModuleSpan sr_m0_spans[] = {\n", 1)[1]
         spans = spans.split("\n};", 1)[0]
         self.assertIn(f"    {{ 0x{ctor:08x}u, 0x{init_lo:08x}u }},", spans)
@@ -678,8 +684,8 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                 struct.pack_into("<I", image, last_entry - OVERLAY_LINK, target)
                 image = bytes(image)
                 reason = f"MWo3 invalid init-array target 0x{target:08x} at 0x{last_entry:08x}"
-                # The disc scan accepts the sound header. The package keeps building and
-                # records the analysis refusal by module name.
+                # The disc scan accepts the sound header. Package analysis names the
+                # refusal and stops the build if the module is required.
                 analyzer.check_code_overlay(image)
                 with self.assertRaisesRegex(ValueError, re.escape(reason)):
                     Elf(image)
