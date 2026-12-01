@@ -9432,7 +9432,7 @@ class TestFormatVersion2(unittest.TestCase):
         pkg["rng_policy"]["mode"] = "subtick_30hz"
         self._refused(pkg, "version 1's 'subtick_30hz' is 'subtick'")
         # The reverse: a version 1 package takes no version 2 name and no version 2 field.
-        v1 = {
+        v1: dict[str, Any] = {
             "schema_version": 1, "id": "syn.v1", "display_name": "Synthetic", "version": "1.0.0",
             "category": "timing_frame_presentation", "target_title_id": "synthetic-v1", "capabilities": ["count_x2"],
             "game_version": "1.00", "executable_sha256": "1" * 64,
