@@ -1233,10 +1233,11 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # eviction drain, and submit-fail injects a failed queue submit, after which the backend records
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
-# Three legs run under the Khronos validation layer with synchronization validation on
+# Selected legs run under the Khronos validation layer with synchronization validation on
 # (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
 # read back while draws that bind its image are queued), and the dst-read and logic-op cells on the
-# snapshot path with the native twin (the selftest reads the twin's depth there). A machine without
+# snapshot path with the native twin (the selftest reads the twin's depth there), plus sampling
+# a finished target in rtt-depth-alias and snapshot rtt-palette. A machine without
 # the layer prints a SKIP line for each. The whole target runs under the layer, and fails the same
 # way, when SR_VULKAN_VALIDATION=1 is set for it (docs/DEBUGGING.md).
 GPU_COHERENCE_BIN := $(BUILD_DIR)/gpu_coherence_selftest.exe
@@ -1315,6 +1316,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --scale 4 --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 2 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --twin native --scale 4 --case points

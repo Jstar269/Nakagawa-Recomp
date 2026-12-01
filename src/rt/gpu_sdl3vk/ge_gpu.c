@@ -11145,6 +11145,16 @@ static int gegpu_init_parts(void) {
     VkRenderPassCreateInfo rpc = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
     rpc.attachmentCount = 2; rpc.pAttachments = at;
     rpc.subpassCount = 1; rpc.pSubpasses = &sub;
+    /* The final colour layout transition must be visible to a later pass sampling
+     * this target, even when it already has the descriptor's read-only layout. */
+    VkSubpassDependency sampled = {
+        .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+    };
+    rpc.dependencyCount = 1; rpc.pDependencies = &sampled;
     VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
     /* The interlock path (#2109, sdl3vk.h): the depth-only pass of the RMW runs, the same depth
      * attachment and no colour. The snapshot path creates nothing here. */
@@ -11155,6 +11165,7 @@ static int gegpu_init_parts(void) {
         zsub.colorAttachmentCount = 0; zsub.pColorAttachments = NULL;
         zsub.pDepthStencilAttachment = &zref0;
         VkRenderPassCreateInfo zrpc = rpc;
+        zrpc.dependencyCount = 0; zrpc.pDependencies = NULL;
         zrpc.attachmentCount = 1; zrpc.pAttachments = &at[1]; zrpc.pSubpasses = &zsub;
         VKC(vkCreateRenderPass(s_dev, &zrpc, NULL, &s_rp_rmw));
     }

@@ -2668,7 +2668,7 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   layer reported N error(s)`, and a clean leg prints `PASS validation`. The whole target takes several times as
   long this way, so check one cell first: `build/<game>/gpu_coherence_selftest.exe --validation --case
   rtt-vram-view` turns both switches on itself (`--scale`, `--twin` and `--dst-read` pick the configuration, as
-  in the recipe in `mk/selftests.mk`). The plain target already runs three legs with `--validation`; on a machine
+  in the recipe in `mk/selftests.mk`). The plain target already runs selected legs with `--validation`; on a machine
   without the layer each prints a `SKIP` line. The layer checks the calls the run makes on the device it runs
   on: a clean run is evidence for those paths, not for every driver.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run
