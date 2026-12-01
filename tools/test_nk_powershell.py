@@ -146,6 +146,11 @@ class ModuleAnalysisCacheIsolationTests(unittest.TestCase):
 
     # Exercises Windows PowerShell 5.1's real AnalysisCacheData..cctor and Serialize()
     # without waiting out QueueSerialization()'s 13-second background Task.Delay.
+    # The script names no cmdlet: a command lookup (Write-Output, say) against the test's
+    # fresh, empty cache makes 5.1 analyse every module under Program Files before it reaches
+    # System32, about 1 s here but 15-28 s per run on the hosted image and once past 60 s
+    # (#3469). The bare `$loc` writes the same line without a lookup; the location and
+    # Serialize() under test are unchanged.
     _FLUSH_CACHE_SCRIPT = (
         "$t = [System.Management.Automation.PSObject].Assembly.GetType("
         "'System.Management.Automation.AnalysisCacheData'); "
@@ -155,7 +160,7 @@ class ModuleAnalysisCacheIsolationTests(unittest.TestCase):
         "$loc = $t.GetField('cacheStoreLocation', [Reflection.BindingFlags]'Static,NonPublic').GetValue($null); "
         "$t.GetMethod('Serialize', [Reflection.BindingFlags]'Instance,NonPublic')"
         ".Invoke($cd, @($loc)); "
-        "Write-Output $loc"
+        "$loc"
     )
 
     @staticmethod
@@ -199,6 +204,7 @@ class ModuleAnalysisCacheIsolationTests(unittest.TestCase):
             cache_path = Path(proc.stdout.strip())
             self.assertTrue(cache_path.is_absolute(), proc.stdout)
             self.assertTrue(cache_path.is_relative_to(local_appdata), proc.stdout)
+            self.assertTrue(cache_path.is_file(), f"Serialize() wrote no cache file at {cache_path}")
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell 5.1 module analysis cache is Windows-only")
     def test_stage_install_run_powershell_anchors_cache_outside_cwd(self) -> None:
@@ -231,6 +237,8 @@ class ModuleAnalysisCacheIsolationTests(unittest.TestCase):
                     f"cacheStoreLocation={proc.stdout.strip()!r}",
                 )
                 self.assertTrue(Path(proc.stdout.strip()).is_absolute(), proc.stdout)
+                self.assertTrue(Path(proc.stdout.strip()).is_file(),
+                                f"Serialize() wrote no cache file ({label}): {proc.stdout.strip()!r}")
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell 5.1 module analysis cache is Windows-only")
     def test_powershell_env_unit_cases(self) -> None:

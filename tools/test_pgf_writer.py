@@ -633,7 +633,8 @@ class GlyphSetInputBoundsTests(unittest.TestCase):
                     return RecordingHandle(cast(BinaryIO, handle))
                 return handle
 
-            with mock.patch.object(pgf_writer, "MAX_GLYPH_SET_JSON_BYTES", exact), \
+            # create=True: a reader without the limit fails on its unbounded read below, not on this patch.
+            with mock.patch.object(pgf_writer, "MAX_GLYPH_SET_JSON_BYTES", exact, create=True), \
                     mock.patch.object(Path, "open", wrapped_open), \
                     contextlib.redirect_stdout(io.StringIO()):
                 rc = pgf_writer._main([str(out_ok), str(glyph_set)])
@@ -643,7 +644,7 @@ class GlyphSetInputBoundsTests(unittest.TestCase):
 
             requested.clear()
             err = io.StringIO()
-            with mock.patch.object(pgf_writer, "MAX_GLYPH_SET_JSON_BYTES", exact - 1), \
+            with mock.patch.object(pgf_writer, "MAX_GLYPH_SET_JSON_BYTES", exact - 1, create=True), \
                     mock.patch.object(Path, "open", wrapped_open), \
                     contextlib.redirect_stderr(err):
                 rc = pgf_writer._main([str(out_over), str(glyph_set)])

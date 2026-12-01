@@ -33,6 +33,7 @@
  */
 
 #include "hle_internal.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "nk_nickname.h" /* the owner_name default: SR_NICKNAME or the neutral one */
@@ -2186,6 +2187,7 @@ uint32_t sreg_persist(const char *caller) {
     char *path;
     uint32_t rc = 0;
     if (!s_sreg_dirty) return 0;
+    sr_savestate_user_write("registry-flush");
     path = sreg_overlay_path();
     if (!path) {
         fprintf(stderr, "%s: no per-user data directory resolves for the registry overlay; set "
@@ -2997,7 +2999,7 @@ void utility_dialogs_reset_locked(void) {
         d->result = 0u;
         d->generation++;
         d->status = 0;
-        d->work_started = d->work_done = d->aborted = 0u;
+        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0u;
     }
     s_utility_slot = UTILITY_SLOT_NONE;
 }
@@ -3468,7 +3470,9 @@ extern void f_322f8868(CpuState *s);
 uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity);
 
 #ifdef SR_HLE_THREAD_SELFTEST
-/* The module-stop NIDs sr_syscall routes onto a guest thread for direct test calls. */
+/* The module start and stop NIDs sr_syscall routes onto a guest thread for direct test calls:
+ * each runs its module entry on a thread of its own and joins it (#3359). */
+#define NID_SCE_KERNEL_START_MODULE 0x50f0c1ecu
 #define NID_SCE_KERNEL_STOP_MODULE 0xd1ff982au
 #define NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE 0xd675ebb8u
 uint32_t sr_hle_test_stop_module(CpuState *s) { return sr_syscall(s, NID_SCE_KERNEL_STOP_MODULE); }
@@ -3492,6 +3496,10 @@ static void hle_test_scheduled_call_body(CpuState *s) {
     s_hle_test_scheduled_result = sr_syscall(s, s_hle_test_scheduled_nid);
     s->r[2] = s_hle_test_scheduled_result;
 }
+
+/* A StartModule of this uid runs its module_start on a thread of its own, which only a
+ * guest thread can join (#3359; hle_kernel_module.c). */
+int sr_hle_test_start_runs_entry(uint32_t uid);
 
 static uint32_t hle_test_run_on_guest_thread(CpuState *s, uint32_t nid) {
     s_hle_test_scheduled_nid = nid;
@@ -4700,8 +4708,13 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
 #ifdef SR_HLE_THREAD_SELFTEST
     /* Direct white-box calls have no current TCB. Route module stop/self-stop
      * through the production handlers inside the real scheduler; nested calls
-     * from that guest thread take the ordinary dispatch path below. */
-    if ((nid == NID_SCE_KERNEL_STOP_MODULE || nid == NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE) &&
+     * from that guest thread take the ordinary dispatch path below. A start is
+     * routed only when it will run a module_start on a thread of its own: every
+     * other start (no entry, or the SR_REAL_MODULE_START gate keeps it off) stays a
+     * plain import call, as the flight-recorder and libfont-gate tests record it,
+     * with no scheduler run and so no end-of-run thread dump. */
+    if ((nid == NID_SCE_KERNEL_STOP_MODULE || nid == NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE ||
+         (nid == NID_SCE_KERNEL_START_MODULE && sr_hle_test_start_runs_entry(s->r[4]))) &&
         !sched_guest_thread_running())
         return hle_test_run_on_guest_thread(s, nid);
 #endif

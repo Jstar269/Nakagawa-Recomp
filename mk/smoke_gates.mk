@@ -97,6 +97,7 @@ display-smoke-run: display-smoke
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) vramdump --build-dir $(DISPLAY_SMOKE_DIR)
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) flight --build-dir $(DISPLAY_SMOKE_DIR)
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) cheats-relocated --build-dir $(DISPLAY_SMOKE_DIR)
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) savestate --build-dir $(DISPLAY_SMOKE_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt -DSR_VIDEOREC_SELFTEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		-o $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe tests/native/videorec_selftest.c src/rt/videorec.c
 	$(MAKE) DISPLAY_SMOKE_DIR="$(DISPLAY_SMOKE_RECORD_DIR)" DISPLAY_SMOKE_LAYOUT_FLAGS=--double-buffer display-smoke
@@ -160,7 +161,8 @@ display-smoke-anime4k:
 
 # display-smoke-quit closes the window while the long guest still runs: the quit must stop the
 # scheduler and end through the driver's teardown with exit 0 (#1377). It needs a display, so it
-# is not part of any aggregate gate either. SR_VIDEO=gdi runs it on the GDI fallback.
+# is not part of any aggregate gate either. SR_VIDEO=gdi runs it on the GDI fallback. The window
+# is made hidden and must not be visible (#3347); SR_WINDOW_HIDDEN=0 shows it and checks that it is.
 display-smoke-quit:
 	$(MAKE) display-smoke DISPLAY_SMOKE_BUILD_FRAMES=$(DISPLAY_SMOKE_DEMO_FRAMES)
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) quit --build-dir $(DISPLAY_SMOKE_DIR)

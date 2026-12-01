@@ -129,8 +129,8 @@ a target and what isn't built yet.
   maintained records; each marks unbuilt behavior inline, so CURRENT does not mean
   the target pipeline exists.
 - [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md) — scope, packaging and qualification
-  guide for each release. Creating a tag or release is a
-  maintainer-only action (`AGENTS.md` section 3), and no agent may perform it.
+  guide for each release. Creating a tag or release needs the maintainer's
+  explicit authorization in the current turn (`AGENTS.md` section 3).
 - [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md) — the notes of the
   v0.0.3 release, the latest. `main` is the development version, `0.1.0-dev`, toward v0.1.0.
 - [`RELEASE_NOTES_v0.0.2.md`](RELEASE_NOTES_v0.0.2.md) — the notes of the

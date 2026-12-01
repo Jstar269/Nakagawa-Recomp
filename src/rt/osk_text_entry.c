@@ -131,6 +131,13 @@ static void entry_reap_worker(void) {
     s_worker = NULL;
 }
 
+/* SR_WINDOW_HIDDEN, read as gui.c and sdl3vk.c read it: the presenter's window was made hidden
+ * for a headless route (#3347). */
+static int osk_text_entry_window_hidden(void) {
+    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
+}
+
 static int osk_text_entry_poll_live(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int cap,
                                     uint32_t input_type) {
     if (!out || cap < 2) return 0;
@@ -140,6 +147,20 @@ static int osk_text_entry_poll_live(const wchar_t *desc, const wchar_t *initial,
      * input_type is enforced only by that in-window keyboard; the native input box below takes
      * no input type and accepts any text. */
     if (sr_osk_overlay_host()) return sr_osk_overlay_poll(desc, initial, out, cap, input_type);
+    /* A hidden window that draws no keyboard (the GDI window under SR_WINDOW_HIDDEN): the
+     * native box would be the one window on the desktop, a modal dialog nobody on a headless
+     * route answers. As under the offscreen presenter, the field stays open. */
+    if (osk_text_entry_window_hidden()) {
+        static int s_reported;
+        if (!s_reported) {
+            s_reported = 1;
+            fprintf(stderr, "osk: no person can answer the keyboard while the window is hidden "
+                            "(SR_WINDOW_HIDDEN) and draws none; it stays open while the title "
+                            "keeps running (an automated route answers it with SR_OSK_SCRIPT or "
+                            "SR_OSK_TEXT)\n");
+        }
+        return SR_OSK_TEXT_PENDING;
+    }
     switch (entry_state()) {
     case ENTRY_OPEN:
         return SR_OSK_TEXT_PENDING;

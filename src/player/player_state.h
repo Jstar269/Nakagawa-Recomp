@@ -372,6 +372,10 @@ typedef enum {
     PLAYER_PART_SMART2D,       /* the smart 2D filter (#1273, sections 10.10 and 11.3.3): 0 off, 1 on.
                                   Guest-visible; off in a fresh file and in every preset. Appended; the
                                   line carries smart2d=on after texscale, before cull, only when on */
+    PLAYER_PART_DEPTH,         /* the 32-bit host depth buffer (#2051, sections 10.20 and 11.3.12): 0 off
+                                  (the PSP's 16 bits), 1 on. Guest-visible; off in a fresh file and in
+                                  every preset. Appended; the line carries depth=32 after load, before
+                                  ssaa, in either tier, only when on */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -2331,6 +2335,8 @@ void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
  * catalog entry declares a dead zone (stick_counts > 0); a missing stick is off.
  * ";load=fast" follows only for Ace and ";load=auto" for Enhanced or Ace. A missing load is off.
  * nk_launch exports Automatic separately as SR_ACE_LOAD_AUTO and the rest of the line as SR_ACE.
+ * ";depth=32" follows load, before ssaa, with the 32-bit depth part on, in either tier; a missing
+ * depth is the PSP's 16 bits.
  * ";ssaa=2" or ";ssaa=4" follows with the Supersampling part on, in either tier: the resolved
  * factor, so plain 4x at a render scale of 3x or 4x writes ";ssaa=2" (player_ssaa_factor).
  * ";peak=limit" follows ssaa, before texpack, with the Unclipped sound part on, in either tier;

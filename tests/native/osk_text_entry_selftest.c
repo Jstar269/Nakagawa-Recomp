@@ -18,6 +18,8 @@
  *     until the abandoned box is gone;
  *   - under the offscreen presenter nobody can answer: the request stays pending and no box
  *     is ever opened;
+ *   - with a hidden window that draws no keyboard (SR_WINDOW_HIDDEN, #3347) the same: no box
+ *     is ever opened and the request stays pending; SR_WINDOW_HIDDEN=0 opens it again;
  *   - on a host without a native box the field is answered cancelled at once.
  * No game data; no visible window. Exit 0 = every check passed.
  */
@@ -317,17 +319,56 @@ static void test_overlay_host_answers_in_the_window(void) {
     sr_osk_overlay_set_host(0);
 }
 
+/* A hidden window that draws no keyboard (the GDI window under SR_WINDOW_HIDDEN, #3347): the
+ * native box would be the one window on the desktop, so it is never opened and the request
+ * stays pending, as under the offscreen presenter. A hidden window that draws the keyboard
+ * still answers in the window, and SR_WINDOW_HIDDEN=0 opens the box again. */
+static void test_hidden_window_opens_no_box(void) {
+    wchar_t out[16];
+    LONG before = s_box_calls;
+    const char *hidden_values[] = {"1", "yes"};
+    for (int v = 0; v < 2; v++) {
+        set_env("SR_WINDOW_HIDDEN", hidden_values[v]);
+        reset_box(0, 0);
+        for (int i = 0; i < 20; i++)
+            check(poll_once(out, 16) == SR_OSK_TEXT_PENDING,
+                  "with a hidden window that draws no keyboard the request stays pending");
+        /* A box would start on the worker; give it the time it needs before looking. */
+        check(WaitForSingleObject(s_box_entered, 300) == WAIT_TIMEOUT && s_box_calls == before,
+              "with a hidden window no native box is ever opened");
+        SetEvent(s_person_go);   /* a box opened by mistake is answered and leaves */
+        sr_osk_text_entry_abandon();
+    }
+    sr_osk_overlay_set_host(1);
+    check(sr_osk_text_entry_poll(L"Enter name.", L"old", out, 16, 0) == SR_OSK_TEXT_PENDING,
+          "a hidden window that draws the keyboard opens the request in the window");
+    sr_osk_overlay_key(OSK_KEY_CONFIRM);
+    check(sr_osk_text_entry_poll(L"Enter name.", L"old", out, 16, 0) == 1 && wcscmp(out, L"old") == 0,
+          "the hidden window's keyboard answers the request");
+    sr_osk_text_entry_abandon();
+    sr_osk_overlay_set_host(0);
+    check(s_box_calls == before, "a hidden window that draws the keyboard shows no box");
+    set_env("SR_WINDOW_HIDDEN", "0");
+    reset_box(1, 0);
+    SetEvent(s_person_go);
+    check(poll_until_answered(out, 16) == 1 && s_box_calls == before + 1 && wcscmp(out, L"ACE") == 0,
+          "SR_WINDOW_HIDDEN=0 opens the native box again");
+    set_env("SR_WINDOW_HIDDEN", NULL);
+}
+
 int main(void) {
     s_box_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
     s_person_go = CreateEventW(NULL, TRUE, FALSE, NULL);
     s_window_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     s_box_left = CreateEventW(NULL, TRUE, FALSE, NULL);
     set_env("SR_VIDEO", NULL);
+    set_env("SR_WINDOW_HIDDEN", NULL);   /* a caller's hidden default would close every box cell */
     test_poll_never_waits_for_the_person();
     test_cancel_and_capacity();
     test_abandon_closes_the_box();
     test_offscreen_presenter_has_no_person();
     test_overlay_host_answers_in_the_window();
+    test_hidden_window_opens_no_box();
     printf("osk_text_entry_selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }
@@ -349,6 +390,7 @@ int sr_osk_input(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int 
 int main(void) {
     wchar_t out[16];
     set_env("SR_VIDEO", NULL);
+    set_env("SR_WINDOW_HIDDEN", NULL);
     wcscpy(out, L"old");
     check(sr_osk_text_entry_poll(L"Enter name.", L"old", out, 16, 0) == SR_OSK_TEXT_UNAVAILABLE,
           "without a native box the host reports unavailability");
@@ -377,6 +419,12 @@ int main(void) {
           "the person's overlay cancellation remains distinct and leaves the buffer untouched");
     sr_osk_text_entry_abandon();
     sr_osk_overlay_set_host(0);
+    /* A hidden window changes nothing here: this host has no box to keep off the desktop. */
+    set_env("SR_WINDOW_HIDDEN", "1");
+    check(sr_osk_text_entry_poll(L"Enter name.", L"old", out, 16, 0) == SR_OSK_TEXT_UNAVAILABLE &&
+              s_box_calls == 2,
+          "with a hidden window this host still reports unavailability at once");
+    set_env("SR_WINDOW_HIDDEN", NULL);
     printf("osk_text_entry_selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }

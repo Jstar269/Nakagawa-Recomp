@@ -714,16 +714,17 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
     if (PLAYER_UI_TEST_BUILD) {
         player_ui_test_report_quit_dialog(&dialog);
         if (!player_ui_test_messagebox_fails()) {
-            dialog_shown = SDL_ShowMessageBox(&dialog, &button_id);
+            dialog_shown = player_host_show_message_box(&dialog, &button_id);
         }
     } else {
         /* The box is owned by the launcher window: bring that to the front first,
-           or the box opens behind the running game's window. */
-        if (window != NULL) {
+           or the box opens behind the running game's window. No box opens under
+           SR_WINDOW_HIDDEN, so nothing is brought forward then. */
+        if (window != NULL && !player_host_dialogs_hidden()) {
             (void)SDL_RestoreWindow(window);
             (void)SDL_RaiseWindow(window);
         }
-        dialog_shown = SDL_ShowMessageBox(&dialog, &button_id);
+        dialog_shown = player_host_show_message_box(&dialog, &button_id);
     }
     if (!dialog_shown) {
         player_app_note_close_confirmation_failure(app);
@@ -5027,9 +5028,9 @@ static bool player_apply_user_data_root(int argc, char *argv[]) {
         if (nk_portable_apply(&portable) == NK_PORTABLE_REFUSED) {
             fprintf(stderr, "[PLAYER] %s\n", portable.message);
             /* A double-clicked player has no console to print to. */
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                           "Nakagawa Recomp can't start in portable mode",
-                                           portable.message, NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                                "Nakagawa Recomp can't start in portable mode",
+                                                portable.message, NULL);
             return false;
         }
     }
@@ -6883,12 +6884,13 @@ static int player_parse_command_line(PlayerRun *run, int argc, char *argv[]) {
    headless launches and UI tests run beside a launcher on purpose and are left alone. */
 /* A --launch-title start that cannot go on (#2152). A Steam shortcut started this process,
    which has no console to read: the reason goes to the log and to a message box. Headless
-   runs and UI tests only log it. */
+   runs and UI tests only log it, and SR_WINDOW_HIDDEN keeps the box off the desktop. */
 static void player_launch_title_refused(const PlayerRun *run, const char *message) {
     fprintf(stderr, "[PLAYER] --launch-title: %s\n", message);
     if (run->app.launch_headless || player_ui_test_active(&run->ui_test)) return;
-    (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                   "Nakagawa Recomp could not start the game", message, NULL);
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                        "Nakagawa Recomp could not start the game", message,
+                                        NULL);
 }
 
 static int player_claim_single_instance(PlayerRun *run) {
@@ -7826,8 +7828,8 @@ static int player_open_window(PlayerRun *run) {
         fprintf(stderr, "[PLAYER] LAUNCHER_UNAVAILABLE: %s\n", message);
         if (run->interactive_window) {
             SDL_HideWindow(run->window);
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                           "Nakagawa Recomp can't start", message, NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                                "Nakagawa Recomp can't start", message, NULL);
         }
         SDL_DestroyRenderer(run->renderer);
         SDL_DestroyWindow(run->window);
@@ -8674,8 +8676,10 @@ static int player_shutdown(PlayerRun *run) {
         if (start_copy && !player_start_fresh_copy()) {
             fprintf(stderr, "[PLAYER] Factory reset is done, but a new copy of the player could "
                             "not be started (%s). Start it again to set it up.\n", SDL_GetError());
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Factory reset is done",
-                                           "Start Nakagawa Recomp again to set it up.", NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_INFORMATION,
+                                                "Factory reset is done",
+                                                "Start Nakagawa Recomp again to set it up.",
+                                                NULL);
         }
     }
     SDL_Quit();

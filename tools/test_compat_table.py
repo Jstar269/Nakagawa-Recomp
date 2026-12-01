@@ -109,6 +109,33 @@ class TierRuleTests(unittest.TestCase):
                                                 "source_commit": COMMIT[:12], "decrypt": None,
                                                 "discs": 5}])
 
+    def test_a_time_limit_end_says_whether_the_game_was_still_presenting(self) -> None:
+        """#3382: a game still presenting at the limit and one that stopped are separate rows,
+        each in plain words, never one 'still running' bucket."""
+        sample = manifest([
+            record("TEST71011", "Amber Gate", "BUILT", frames=40,
+                   failure="LAUNCH_TIMEOUT_PRESENTING"),
+            record("TEST71012", "Amber Gate Two", "BUILT", frames=40,
+                   failure="LAUNCH_TIMEOUT_PRESENTING"),
+            record("TEST71013", "Still Pond", "BUILT", frames=2,
+                   failure="LAUNCH_TIMEOUT_NO_NEW_FRAMES"),
+            record("TEST71014", "Still Pond Two", "BUILT", frames=0,
+                   failure="LAUNCH_TIMEOUT_NO_NEW_FRAMES"),
+        ])
+        summary = compat_table.summarize(sample)
+        causes = {(row["tier"], row["cause"]): row["discs"] for row in summary["causes"]}
+        self.assertEqual(causes, {
+            (compat_table.DRAWS_FRAMES, "LAUNCH_TIMEOUT_PRESENTING"): 2,
+            (compat_table.DRAWS_FRAMES, "LAUNCH_TIMEOUT_NO_NEW_FRAMES"): 1,
+            (compat_table.NO_FRAME, "LAUNCH_TIMEOUT_NO_NEW_FRAMES"): 1,
+        })
+        text = compat_table.render_markdown(summary, "2026-11-30")
+        self.assertIn("`LAUNCH_TIMEOUT_PRESENTING` (still presenting new frames when its first "
+                      "launch's time limit ended it) | 2 |", text)
+        self.assertIn("`LAUNCH_TIMEOUT_NO_NEW_FRAMES` (no new frame in the last 10 s of its first "
+                      "launch; the report names what the game's threads were waiting on) | 1 |", text)
+        compat_table.check_public(text, sample)
+
     def test_higher_tiers_say_not_measured_and_settings_are_named(self) -> None:
         block = compat_table.render_markdown(compat_table.summarize(SAMPLE), "2026-10-31")
         self.assertIn("| Reaches menus | not measured |", block)

@@ -769,13 +769,13 @@ line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, 
 `ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
 launch with that part on, `;load=fast`, `;shadow=soft` and `;cull=on` only for an Ace launch with that part on,
+`;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
 `;ssaa=2` or `;ssaa=4` for an Enhanced or Ace launch with supersampling on (the factor after section 10.21's 4x
 guard), `;peak=limit` for an Enhanced or Ace
 launch with the Unclipped sound part on, `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
-Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes `depth`
-(section 11.3.12)
-or `glyphs` (section 11.3.5) yet: a line that carries one is written by hand. A line writes
+Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
+`glyphs` (section 11.3.5) yet: a line that carries it is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
 `texscale` and then `smart2d` after `shadow`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
@@ -1029,7 +1029,7 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   presenter dropped is not counted), plus each in-between by its measured weight (next item). A scene whose
   in-betweens repeat the old frame reads `SMOOTH 30` at sixty presents a second.
 - **What an in-between moved.** Every in-between is measured against its two frames in its own command buffer
-  (`shaders/ace_measure.comp`), on a 480 x 272 grid of the picture, by the largest channel difference in 1/255.
+  (`src/rt/gpu_sdl3vk/shaders/ace_measure.comp`), on a 480 x 272 grid of the picture, by the largest channel difference in 1/255.
   A pixel is moving when the two real frames differ there by more than 40. Over the moving pixels the pass sums
   the in-between's distance to the old frame and to the new one. The phase is the old sum over both: 0 for a
   repeat of the old frame, one half when the changing content sits half-way, 1 for the new frame. The weight is
@@ -1164,7 +1164,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -1216,7 +1216,9 @@ checks supersampling (`"ssaa"`: `2`, `4` or `off`) and its place on the launch l
 checks smooth far textures (`"mips"`: `on` or `off`) and the `mips=on` it adds to the launch line;
 `test_play_mode_texscale_settings` checks texture scaling and the smart 2D filter (`"texscale"`: `2` to `6` or `off`;
 `"smart2d"`: `on` or `off`), their place on the launch line, and that the runtime's parser reads the player's values
-back from the line a session is configured with.
+back from the line a session is configured with; `test_play_mode_depth_settings` checks 32-bit depth (`"depth"`: `32`
+or `off`), the `depth=32` it adds to the launch line after `load` and before `ssaa`, and that the runtime's parser
+reads it back.
 
 ### 10.10. Texture Scaling and the Smart 2D Filter
 
@@ -2183,8 +2185,8 @@ code is `src/rt/gpu_sdl3vk/tex_mips.h` (the chain) and the `tex_hm_*` functions 
   would thin out under a high reference or fill in under a low one, and the depth and stencil it writes would
   follow; with level 0 its coverage stays the game's own. A draw that maps texels 1:1 onto guest pixels (the smart
   2D test of section 10.10), or a sprite that magnifies its texture, is never minified at any render scale, so it
-  binds level 0 too, and sharp game text (10.13) and the smart 2D filter take it as they do with the part off. A colour-tested draw with a linear filter is drawn by the software
-  renderer, as with the part off, so it never samples a chain (the colour test keys on the game's own texels). Each
+  binds level 0 too, and sharp game text (10.13) and the smart 2D filter take it as they do with the part off. A colour-tested draw with a linear filter is drawn on the GPU
+  and keeps level 0, as with the part off, so it never samples a chain (the colour test keys on the game's own texels). Each
   rule is rechecked at every bind, and the exit stamp counts the binds each rule kept at level 0.
 - **How a level is built.** After the palette lookup, from the RGBA8 texels the renderer uploads as level 0, which
   it never changes. Each texel of the next level is the mean of a 2x2 block of the level above in linear light (the
@@ -2251,8 +2253,8 @@ code is `src/rt/gpu_sdl3vk/tex_mips.h` (the chain) and the `tex_hm_*` functions 
     binds level 0 until the next, which guest flips that no host present follows still open; new contents at the
     address in three frames in a row keep level 0 at the third,
     while it streams contents the cache holds bind their chain, contents refused once build when they come back
-    and contents new again keep level 0, and the address held still builds again; a colour-keyed edge blended over black takes no key colour; through-mode and
-    alpha-unused draws keep level 0, and a colour-tested draw stays with the software renderer; the chain bytes
+    and contents new again keep level 0, and the address held still builds again; a colour-keyed edge blended over black takes no key colour; through-mode,
+    alpha-unused and colour-tested draws keep level 0, the colour-tested one drawn on the GPU; the chain bytes
     are 1365 texels an entry. It runs at render
     scales 4, 2 and 1, with 16x texture filtering, and with the part off, where the minified draw must show level
     0's aliasing and no entry may have a chain, and the key-off cell requires the draw the renderer made before
@@ -2280,8 +2282,10 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
 
 - **Setting.** The `depth` key of the `SR_ACE` launch line (section 10.1): `depth=32`, or `depth=off`, the same as no
   key. It is an Enhanced part and needs no `tier=ace`. The renderer reads it once when it starts; there is no
-  environment variable for it. The player has no setting for it yet, so no launcher writes the key (section
-  11.3.12).
+  environment variable for it. The player's part is **32-bit depth** (`"depth"`: `32` or `off`, section 10.9) on the
+  Picture tab of Settings > Enhanced and of each game's own page, so the library and each title can turn it on or
+  off. It is off in a fresh settings file and in every graphics preset, and the launcher writes `depth=32` for an
+  Enhanced or Ace launch with it on.
 - **The buffer.** The depth attachment is `D32_SFLOAT` on the scale the 16-bit buffer uses: a draw at 16-bit depth z
   stores z / 65535 (`psp.vert`, `psp_tnl.vert`), now without rounding it to a step. A device that cannot render to and
   copy that format keeps `D16_UNORM`, and one `ACE_MODE: depth unavailable (...)` line says so. The host twin (section
@@ -2626,12 +2630,17 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 - **When it cannot be drawn.** A run that cannot make the in-game UI (no UI fonts, no SDL3_ttf, a Vulkan object that
   cannot be made) prints `RENDER_NOTICE: fallback=<name> is not shown over the picture: the in-game UI is
   unavailable (<reason>)` and reports nothing hidden at a later pause, and a GDI window too small for one line
-  prints that the notice could not be drawn. A
+  prints that the notice could not be drawn. On the Vulkan presenter, the first present after start whose UI pass
+  was handed the notice and drew nothing (its pass, targets or vertex data could not be made) prints, once,
+  `RENDER_NOTICE: fallback=<name> could not be drawn over the picture after start: the in-game UI pass drew
+  nothing; the render_path boot event still names it`; later presents still try to draw it. A
   host with neither presenter has no window to draw on and reports `window_unavailable`. A run that shows it
   prints `RENDER_NOTICE: fallback=<name> is shown over the picture until hidden`, and
   `RENDER_NOTICE: hidden for the rest of this run` when the person hides it.
 - **Tests.** `gui-present-selftest` checks the words, when the notice shows, that the person's pause request hides
-  it through the input path every present runs and that the pad going away does not, and, on Windows, the GDI frame:
+  it through the input path every present runs and that the pad going away does not, that a present whose UI pass
+  drew nothing says so once by name while one that drew it says nothing (the rule the UI pass calls, not a failing
+  Vulkan pass), and, on Windows, the GDI frame:
   byte for byte the earlier `StretchDIBits` call with nothing to say or after hiding, and only the band differing
   while it shows, at six window sizes. `ace-ui-selftest` lays the chip out at thirteen window sizes and display
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
@@ -3801,8 +3810,8 @@ The feature of section 10.20 (#2051). How it tests is described there; this entr
 
 - **Status: guest-visible, not admitted under section 11.2.** Each present commits the frame it shows to guest VRAM,
   so a frame whose z-fighting the key removed is the frame the guest keeps. Its key and this entry are in place
-  (section 11.2, items 3 and 6). The library and per-title settings of item 2 are not: the player does not write the
-  key yet. The runs of item 4 do not exist.
+  (section 11.2, items 3 and 6), and so are the library and per-title settings of item 2: the player's **32-bit
+  depth** part (section 10.20), off by default, whose launches carry the key. The runs of item 4 do not exist.
 - **Key and off switch.** `depth=32` or `depth=off` on the launch line (section 10.1), an optional key; a line with
   any other value is refused, and the run is Authentic. `depth=off` and a line without the key are off. An authentic
   run has no line, so it never has the 32-bit buffer.

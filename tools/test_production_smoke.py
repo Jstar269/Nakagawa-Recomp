@@ -2281,7 +2281,9 @@ class TestPresenterContract(unittest.TestCase):
              "Vulkan-window-without-UI cheats evidence omits"),
             (gdi_ok, vk_ok + gdi_refusal, True, 1, "Vulkan-window-without-UI cheats evidence contains"),
         )
-        with tempfile.TemporaryDirectory(prefix="display-smoke-windowed-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="display-smoke-windowed-") as temp_dir, \
+                mock.patch.dict(os.environ):
+            os.environ.pop("SR_WINDOW_HIDDEN", None)
             build_dir = Path(temp_dir)
             self._cheats_route_build_dir(build_dir, gen.BASE0_ARTIFACT_STEM)
             for gdi, vulkan, win32, want, said in cases:
@@ -2307,12 +2309,155 @@ class TestPresenterContract(unittest.TestCase):
                 self.assertEqual([env.get("SR_VIDEO") for env in envs],
                                  (["gdi"] if win32 else []) + ([] if gdi_failed else [None]))
                 self.assertTrue(all(env["SR_CHEATS"] == "1" for env in envs))
+                # Neither window is shown on the desktop of the machine running the gate (#3347).
+                self.assertEqual([env.get("SR_WINDOW_HIDDEN") for env in envs], ["1"] * len(envs))
                 if not gdi_failed:
                     vk_env = envs[-1]
                     self.assertEqual(vk_env["SR_WINDOW_HIDDEN"], "1")
                     self.assertNotIn("SDL_VIDEO_DRIVER", vk_env)
                     # The empty UI folder is the run's own and is gone after it.
                     self.assertFalse(Path(vk_env["SR_UI_ROOT"]).exists())
+
+    #: The caller's SR_WINDOW_HIDDEN (None: unset) and the value a windowed display-smoke run gets.
+    #: An empty value is a shown window, as sdl3vk.c, gui.c and the make default read it.
+    WINDOW_HIDDEN_CASES = ((None, "1"), ("1", "1"), ("yes", "1"), ("0", "0"), ("", "0"))
+
+    def test_windowed_cheats_runs_hide_their_window_unless_asked(self):
+        """#3347: the GDI and Vulkan cheats runs make their window hidden; SR_WINDOW_HIDDEN=0 from
+        the caller, and only that, shows it."""
+        gen = display_generator
+        kept = self._expect_lines(gen.cheats_base0_expectations(1, False))
+        refusal = "CHEATS: refused: the window cannot show the cheats marker ("
+        counts = "CHEATS: cheats-windowed.ini: 1 on, 2 refused, 0 off, 0 for other discs\n"
+        gdi_out = ("BOOT_EVENT phase=window_ready backend=gdi\n" + counts + refusal
+                   + "the GDI window has no in-game UI), and cheats are not applied without it\n" + kept)
+        vk_out = ("BOOT_EVENT phase=window_ready backend=vulkan\n" + counts + refusal
+                  + "no font), and cheats are not applied without it\n" + kept)
+        for caller, want in self.WINDOW_HIDDEN_CASES:
+            with self.subTest(caller=caller), mock.patch.dict(os.environ), \
+                    tempfile.TemporaryDirectory(prefix="display-smoke-hidden-") as temp_dir:
+                os.environ.pop("SR_WINDOW_HIDDEN", None)
+                if caller is not None:
+                    os.environ["SR_WINDOW_HIDDEN"] = caller
+                build_dir = Path(temp_dir)
+                self._cheats_route_build_dir(build_dir, gen.BASE0_ARTIFACT_STEM)
+                envs = []
+
+                def fake_run(command, envs=envs, **kwargs):
+                    env = dict(kwargs["env"])
+                    envs.append(env)
+                    out = gdi_out if env.get("SR_VIDEO") == "gdi" else vk_out
+                    return subprocess.CompletedProcess(command, 0, "", out)
+
+                with mock.patch.object(gen.subprocess, "run", side_effect=fake_run), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(gen.cheats_windowed(build_dir, win32=True), 0)
+                self.assertEqual([(env.get("SR_VIDEO"), env.get("SR_WINDOW_HIDDEN")) for env in envs],
+                                 [("gdi", want), (None, want)])
+
+    def test_mapped_recorder_control_hides_its_window_unless_asked(self):
+        """#3347: the mapped recorder control (videorec --in-place --mapped) runs the default
+        windowed presenter with its window hidden; SR_WINDOW_HIDDEN=0 from the caller shows it."""
+        gen = display_generator
+        for caller, want in self.WINDOW_HIDDEN_CASES:
+            with self.subTest(caller=caller), mock.patch.dict(os.environ), \
+                    tempfile.TemporaryDirectory(prefix="display-smoke-mapped-") as temp_dir:
+                os.environ.pop("SR_WINDOW_HIDDEN", None)
+                if caller is not None:
+                    os.environ["SR_WINDOW_HIDDEN"] = caller
+                build_dir = Path(temp_dir)
+                (build_dir / "fixture").mkdir()
+                (build_dir / "fixture" / "manifest.json").write_text('{"frames": 2}\n', encoding="ascii")
+                fake_ffmpeg = build_dir / "videorec_fake_ffmpeg.exe"
+                fake_ffmpeg.write_bytes(b"encoder")
+                seen = []
+
+                def stop_at_first_run(*args, seen=seen, **kwargs):
+                    seen.append(dict(kwargs["extra_env"]))
+                    raise RuntimeError("stop after the first run")
+
+                with mock.patch.object(gen, "run", side_effect=stop_at_first_run), \
+                        self.assertRaisesRegex(RuntimeError, "stop after the first run"):
+                    gen.videorec_smoke(build_dir, fake_ffmpeg, in_place=True, mapped=True)
+                self.assertEqual(seen[0].get("SR_WINDOW_HIDDEN"), want)
+                self.assertIsNone(seen[0]["SR_VIDEO"])
+
+    def test_quit_route_closes_the_programs_own_window(self):
+        """#3347: the window the quit route closes, from (class, visible) in enumeration order.
+        A visible one wins; among hidden ones a presenter's class (SDL_app, psp_recomp) wins over
+        a driver's helper listed before it; without either the first window is closed."""
+        choose = display_generator._window_to_close
+        hidden_vulkan = [("temp_d3d_window_7", False), ("SDL_app", False), ("IME", False), ("IME", False)]
+        self.assertEqual(choose(hidden_vulkan), 1, "a hidden Vulkan run's own window")
+        self.assertEqual(choose([("psp_recomp", False), ("IME", False)]), 0, "a hidden GDI run's own window")
+        self.assertEqual(choose([("IME", False), ("psp_recomp", False)]), 1)
+        self.assertEqual(choose([("temp_d3d_window_7", False), ("SDL_app", False), ("Player", True)]), 2,
+                         "a visible window wins over a hidden presenter window")
+        self.assertEqual(choose([("SDL_app", True), ("Other", True)]), 0, "the first visible window")
+        self.assertEqual(choose([("temp_d3d_window_7", False), ("IME", False)]), 0,
+                         "without a presenter's class, the first window")
+        with self.assertRaises(ValueError):
+            choose([])
+
+    def test_quit_route_hides_its_window_and_checks_it(self):
+        """#3347: run_quit gives the runtime SR_WINDOW_HIDDEN as the other windowed routes do, and
+        fails when the window it closed was shown although hidden was asked, or the other way."""
+        gen = display_generator
+        for caller, want in self.WINDOW_HIDDEN_CASES:
+            for shown in (False, True):
+                with self.subTest(caller=caller, shown=shown), mock.patch.dict(os.environ), \
+                        tempfile.TemporaryDirectory(prefix="display-smoke-quit-") as temp_dir:
+                    os.environ.pop("SR_WINDOW_HIDDEN", None)
+                    if caller is not None:
+                        os.environ["SR_WINDOW_HIDDEN"] = caller
+                    build_dir = Path(temp_dir)
+                    (build_dir / "fixture").mkdir()
+                    (build_dir / "fixture" / "manifest.json").write_text('{"frames": 1800}\n', encoding="ascii")
+                    envs: list[dict[str, str]] = []
+
+                    class FakeRuntime:
+                        pid = 4242
+                        started = envs   # the child environment of each start
+
+                        def __init__(self, command, *, env, stdout, stderr, **kwargs):
+                            self.started.append(dict(env))
+                            Path(env["SR_BOOT_EVENT_FILE"]).write_text(
+                                "BOOT_EVENT phase=window_ready backend=vulkan\n"
+                                "BOOT_EVENT phase=first_frame\nBOOT_EVENT phase=quit_requested\n",
+                                encoding="utf-8")
+                            stderr.write("SR_QUIT: the run stops at the scheduler's next boundary\n")
+                            stdout.write("done (hit_hle=0)\n")
+                            self.returncode = None
+
+                        def poll(self):
+                            return self.returncode
+
+                        def wait(self, timeout=None):
+                            self.returncode = 0
+                            return 0
+
+                        def kill(self):
+                            self.returncode = -9
+
+                    failure: str | None = None
+                    result: int | None = None
+                    with mock.patch.object(gen.subprocess, "Popen", FakeRuntime), \
+                            mock.patch.object(gen, "_request_player_window_close", return_value=shown), \
+                            contextlib.redirect_stdout(io.StringIO()) as out, \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        try:
+                            result = gen.run_quit(build_dir, win32=True)
+                        except Exception as error:   # the environment is checked first, below
+                            failure = f"{type(error).__name__}: {error}"
+                    self.assertEqual([env.get("SR_WINDOW_HIDDEN") for env in envs], [want])
+                    if shown == (want == "0"):
+                        self.assertIsNone(failure)
+                        self.assertEqual(result, 0)
+                        self.assertIn("DISPLAY_SMOKE_QUIT status=PASS exit=0", out.getvalue())
+                    else:
+                        self.assertIsNotNone(failure, "a window in the wrong state was accepted")
+                        self.assertIn(f"RuntimeError: the runtime's window was {'shown' if shown else 'hidden'}",
+                                      str(failure))
 
     def test_display_smoke_run_ends_with_the_base_zero_cheats_route(self):
         makefile = read_makefile(ROOT)
@@ -2389,6 +2534,7 @@ class TestSanitizedBringup(unittest.TestCase):
         flight_events=None, flight_dropped=0, instruction_trace=False,
         unsupported_opcodes=None, analyzer_error=None, launch_bytes=None,
         package_document=None, package_executable=True, case_name=None,
+        launch_script=None, launch_timeout=1,
     ):
         case_root = self.root / (case_name or failure or "success")
         report_path = case_root / "bringup.json"
@@ -2396,7 +2542,7 @@ class TestSanitizedBringup(unittest.TestCase):
             iso=str(self.iso),
             work_dir=str(case_root / "work"),
             report=str(report_path),
-            launch_timeout=1,
+            launch_timeout=launch_timeout,
             instruction_trace=instruction_trace,
             private_sweep_import_report=str(case_root / "work" / "sweep-imports.json"),
         )
@@ -2408,11 +2554,13 @@ class TestSanitizedBringup(unittest.TestCase):
             def __init__(self, output):
                 self.returncode = launch_code
                 self.output = output
+                # The bring-up reads the output as it arrives: all of it is there at once.
+                self.stdout = io.StringIO(output)
 
-            def communicate(self, timeout=None):
+            def wait(self, timeout=None):
                 if timeout is not None and globals_timeout:
                     raise subprocess.TimeoutExpired("synthetic-runtime", timeout)
-                return self.output, None
+                return self.returncode
 
             def kill(self):
                 self.returncode = -9
@@ -2470,6 +2618,10 @@ class TestSanitizedBringup(unittest.TestCase):
                      f"import sys; sys.stdout.buffer.write({launch_bytes!r})"],
                     **kwargs,
                 )
+            if launch_script is not None:
+                # A real child that prints as a runtime does, over time, until it ends or
+                # the launch's time limit stops it.
+                return real_popen([sys.executable, "-c", launch_script], **kwargs)
             output = launch_output
             if not output and launch_code == 0:
                 output = (
@@ -3008,12 +3160,15 @@ class TestSanitizedBringup(unittest.TestCase):
         class FakeProcess:
             returncode = 0
 
-            def communicate(self, timeout=None):
-                return (
+            def __init__(self):
+                self.stdout = io.StringIO(
                     "BOOT_EVENT phase=window_ready backend=offscreen\n"
                     "BOOT_EVENT phase=frame_present backend=offscreen frame=1\n"
                     "HOST_PRESENT_SUBMITTED f=1 buf=0x04000000 fmt=3 stride=512\n"
-                ), None
+                )
+
+            def wait(self, timeout=None):
+                return self.returncode
 
         def fake_package_build(build_args, stage_observer=None):
             self.last_build_module_dir = build_args.module_dir
@@ -4014,7 +4169,11 @@ class TestSanitizedBringup(unittest.TestCase):
                 status, report = self._run_case(
                     case_name=f"timeout-kind-{index}", timeout=True, launch_output=output)
                 self.assertNotEqual(status, 0)
-                self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT")
+                # No frame at all: the limit stopped a game that never presented (#3382).
+                self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
+                self.assertEqual(report["time_limit"]["state"], "NO_NEW_FRAMES")
+                self.assertIsNone(report["time_limit"]["seconds_since_last_frame"])
+                self.assertEqual(report["time_limit"]["refusal_since_last_frame"], boundary)
                 self.assertEqual(report["exit_classification"], "TIMED_OUT")
                 self.assertEqual(report["runtime_output_kind"], kind)
                 self.assertEqual(report["runtime_boundary"], boundary)
@@ -4067,7 +4226,8 @@ class TestSanitizedBringup(unittest.TestCase):
     def test_launch_timeout_is_a_bounded_reported_exit(self):
         status, report = self._run_case(timeout=True)
         self.assertNotEqual(status, 0)
-        self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT")
+        # Its one frame arrived at once, well inside the window (#3382).
+        self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_PRESENTING")
         self.assertEqual(report["exit_classification"], "TIMED_OUT")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
 
@@ -4087,7 +4247,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 status, report = self._run_case(
                     f"timeout-{index}", timeout=True, launch_output=window + frames + cut)
                 self.assertNotEqual(status, 0)
-                self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT")
+                self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_PRESENTING")
                 self.assertEqual(report["presentation"]["status"], "FRAME_SUBMITTED")
                 self.assertEqual(report["presentation"]["frame_submissions"], 3)
                 nk_cli.validate_bringup_report(report)
@@ -4097,6 +4257,209 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertFalse(nk_cli.set_bringup_presentation(
             report, window + frames + "BOOT_EVENT phase=frame_present backend=offscreen frame=4\n"))
         self.assertEqual(report["presentation"]["frame_submissions"], 0)
+
+    # A runtime's frame lines, as a child process prints them (src/rt/gui.c, hle_display.c).
+    _TIME_LIMIT_FRAMES = (
+        "import sys, time\n"
+        "def frame(n):\n"
+        "    print('BOOT_EVENT phase=frame_present backend=offscreen frame=%d' % n)\n"
+        "    print('HOST_PRESENT_SUBMITTED f=%d buf=0x04000000 fmt=3 stride=512' % n)\n"
+        "    sys.stdout.flush()\n"
+        "print('BOOT_EVENT phase=window_ready backend=offscreen', flush=True)\n"
+    )
+
+    def test_a_launch_its_time_limit_stops_while_presenting_is_named_so(self):
+        """#3382: a game still presenting new frames at the limit is not a hang. The frames
+        reach the bring-up over host time, as a runtime's do."""
+        script = self._TIME_LIMIT_FRAMES + (
+            "n = 0\n"
+            "while True:\n"
+            "    n += 1\n"
+            "    frame(n)\n"
+            "    time.sleep(0.05)\n"
+        )
+        status, report = self._run_case(case_name="time-limit-presenting",
+                                        launch_script=script, launch_timeout=3)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(report["exit_classification"], "TIMED_OUT")
+        self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_PRESENTING")
+        self.assertEqual(report["presentation"]["status"], "FRAME_SUBMITTED")
+        self.assertGreater(report["presentation"]["frame_submissions"], 1)
+        record = report["time_limit"]
+        self.assertEqual(record["state"], "PRESENTING")
+        self.assertEqual(record["frame_window_seconds"], 1.5)
+        self.assertLessEqual(record["seconds_since_last_frame"], 1.5)
+        self.assertNotIn("watchdog", record)
+        nk_cli.validate_bringup_report(report)
+        summary = nk_cli._bringup_human_summary(report)
+        self.assertIn("still presenting new frames", summary)
+
+    def test_a_launch_that_stopped_presenting_names_what_its_threads_waited_on(self):
+        """#3382: frames stop, the runtime refuses a call and prints its no-new-frame watchdog
+        record, and the limit comes later. The report names the refusal and each thread's
+        wait, never the game's own object names."""
+        rows = (
+            "  uid=0x110 entry=0x08804000 pc=0x08804000 DORMANT    pri=32 wait_obj=0x0 wake=0 "
+            "why=- in=- cb=0 wakeups=0 join=0x0 susp=0 deleted=0",
+            "  uid=0x111 entry=0x088040bc pc=0x0880fbf4 WAIT_DELAY pri=32 wait_obj=0x0 "
+            "wake=20085556 why=delay in=82236us cb=1 wakeups=0 join=0x0 susp=0 deleted=0",
+            "    uid=0x111 waits in sceKernelDelayThreadCB; last import sceIoPollAsync -> "
+            "0x80010086 (x1)",
+            "  uid=0x118 entry=0x089d2048 pc=0x089c7b48 WAIT_OBJ   pri=24 wait_obj=0x117 "
+            "wake=18446744073709551615 why=object in=INF cb=1 wakeups=0 join=0x0 susp=0 deleted=0",
+            "    uid=0x118 waits on semaphore 0x117 'PrivateSemaName; x' count=0 max=1 in "
+            "sceKernelWaitSema; last import sceKernelSignalSema -> 0x00000000 (x3)",
+        )
+        stalled = (
+            "frame(1)\n"
+            "frame(2)\n"
+            "print('HLE: controlled refusal: sceUtilityLoadNetModule (NID 0x1579a159) returned "
+            "0x80110001; in the works (#341)')\n"
+            "print('WATCHDOG: no new frame presented for 600 vblanks (~10s) - neutral "
+            "NO-NEW-FLIP observation, not by itself a hang/stall verdict')\n"
+            "print('BOOT_EVENT phase=stalled observation=no_new_flip no_frame_vblanks=600 "
+            "seconds=10 ready=0 delay=1 wait=1 spin=0 running=0')\n"
+            "print('WATCHDOG_DISPLAY: calls=2 immediate=2 latched=0 rejected=0')\n"
+            "print('--- threads (3) cur=-1 tick=99 ---')\n"
+            + "".join(f"print({row!r})\n" for row in rows)
+            + "print('WATCHDOG_MPEG: put=0 getavc=0 avcdec=0 nodata=0')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+        status, report = self._run_case(case_name="time-limit-stalled",
+                                        launch_script=self._TIME_LIMIT_FRAMES + stalled,
+                                        launch_timeout=3)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
+        self.assertEqual(report["presentation"]["frame_submissions"], 2)
+        record = report["time_limit"]
+        self.assertEqual(record["state"], "NO_NEW_FRAMES")
+        self.assertGreater(record["seconds_since_last_frame"], record["frame_window_seconds"])
+        self.assertEqual(record["refusal_since_last_frame"], "sceUtilityLoadNetModule")
+        self.assertEqual(record["watchdog"], {
+            "no_frame_vblanks": 600, "ready": 0, "delay": 1, "wait": 1, "spin": 0,
+            "running": 0, "busy_import": None, "busy_import_result": None, "busy_repeats": None,
+        })
+        threads = {thread["uid"]: thread for thread in record["threads"]}
+        self.assertEqual(sorted(threads), ["0x110", "0x111", "0x118"])
+        self.assertEqual(threads["0x111"], {
+            "uid": "0x111", "state": "WAIT_DELAY", "why": "delay", "wait_forever": False,
+            "waits_on": None, "blocked_in": "sceKernelDelayThreadCB",
+            "last_import": "sceIoPollAsync", "last_import_result": "0x80010086",
+            "last_import_repeats": 1,
+        })
+        self.assertEqual(threads["0x118"], {
+            "uid": "0x118", "state": "WAIT_OBJ", "why": "object", "wait_forever": True,
+            "waits_on": "semaphore", "blocked_in": "sceKernelWaitSema",
+            "last_import": "sceKernelSignalSema", "last_import_result": "0x00000000",
+            "last_import_repeats": 3,
+        })
+        self.assertEqual(threads["0x110"]["why"], "-")
+        self.assertEqual(record["threads_omitted"], 0)
+        self.assertNotIn("PrivateSemaName", json.dumps(report))
+        nk_cli.validate_bringup_report(report)
+        summary = nk_cli._bringup_human_summary(report)
+        self.assertIn("refused sceUtilityLoadNetModule", summary)
+        self.assertIn("0x118 object on a semaphore in sceKernelWaitSema", summary)
+        self.assertNotIn("PrivateSemaName", summary)
+
+    def test_a_guest_that_stops_without_a_watchdog_record_is_timed_by_the_host(self):
+        """#3382: a guest that stops returning to the scheduler stops the VBLANKs the runtime's
+        watchdog counts, so it prints no record. Host time still says the frames stopped."""
+        script = self._TIME_LIMIT_FRAMES + "frame(1)\nframe(2)\ntime.sleep(60)\n"
+        status, report = self._run_case(case_name="time-limit-silent",
+                                        launch_script=script, launch_timeout=3)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
+        record = report["time_limit"]
+        self.assertGreater(record["seconds_since_last_frame"], record["frame_window_seconds"])
+        self.assertIsNone(record["watchdog"])
+        self.assertEqual(record["threads"], [])
+        self.assertIsNone(record["refusal_since_last_frame"])
+        nk_cli.validate_bringup_report(report)
+        self.assertIn("printed no watchdog record", nk_cli._bringup_human_summary(report))
+
+    def test_a_time_limit_record_reads_only_what_came_after_the_last_frame(self):
+        """A watchdog record and a refusal from a stall the game recovered from are not the
+        reason for a later one; a record that never presented reads the whole output."""
+        frame = ("BOOT_EVENT phase=frame_present backend=offscreen frame=1\n"
+                 "HOST_PRESENT_SUBMITTED f=1 buf=0x04000000 fmt=3 stride=512\n")
+        old_stall = (
+            "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: sceIoReadAsync on raw device 'umd0:' "
+            "is not supported yet (0x80010086)\n"
+            "BOOT_EVENT phase=stalled observation=no_new_flip no_frame_vblanks=600 seconds=10 "
+            "ready=0 delay=1 wait=0 spin=0 running=1 busy_uid=0x111 busy_pri=32 "
+            "busy_import=sceIoPollAsync busy_import_ret=0x80010086 busy_repeats=812\n"
+        )
+        record = nk_cli.bringup_time_limit_record(old_stall + frame, 12.0, 10.0, True)
+        self.assertEqual(record["state"], "NO_NEW_FRAMES")
+        self.assertIsNone(record["refusal_since_last_frame"])
+        self.assertIsNone(record["watchdog"])
+        record = nk_cli.bringup_time_limit_record(old_stall, None, 10.0, False)
+        self.assertEqual(record["refusal_since_last_frame"], "IO_RAW_DEVICE_OPERATION")
+        self.assertEqual(record["watchdog"]["busy_import"], "sceIoPollAsync")
+        self.assertEqual(record["watchdog"]["busy_import_result"], "0x80010086")
+        self.assertEqual(record["watchdog"]["busy_repeats"], 812)
+        self.assertEqual(record["watchdog"]["running"], 1)
+        self.assertIn("kept calling sceIoPollAsync, 812 time(s) in a row",
+                      nk_cli._time_limit_stall_words(record))
+        # A recent frame whose pairing the presentation check refused is not presenting.
+        self.assertEqual(nk_cli.bringup_time_limit_record(frame, 0.1, 10.0, False)["state"],
+                         "NO_NEW_FRAMES")
+        self.assertEqual(nk_cli.bringup_time_limit_record(frame, 0.1, 10.0, True),
+                         {"state": "PRESENTING", "frame_window_seconds": 10.0,
+                          "seconds_since_last_frame": 0.1})
+
+    _TIME_LIMIT_FRAME_LINES = (
+        "BOOT_EVENT phase=frame_present backend=offscreen frame={n}\n"
+        "HOST_PRESENT_SUBMITTED f={n} buf=0x04000000 fmt=3 stride=512\n"
+    )
+
+    @staticmethod
+    def _time_limit_stall(vblanks: int, import_name: str, repeats: int) -> str:
+        return ("BOOT_EVENT phase=stalled observation=no_new_flip "
+                f"no_frame_vblanks={vblanks} seconds=10 ready=0 delay=1 wait=0 spin=0 running=1 "
+                f"busy_uid=0x111 busy_pri=32 busy_import={import_name} "
+                f"busy_import_ret=0x80010086 busy_repeats={repeats}\n")
+
+    def test_a_time_limit_record_starts_after_the_last_of_several_frames(self):
+        """The game presented, stalled, recovered and presented again: the stall before the
+        second frame is not the reason the launch ran out of time."""
+        first, second = (self._TIME_LIMIT_FRAME_LINES.format(n=n) for n in (1, 2))
+        recovered_stall = (
+            "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: sceIoReadAsync on raw device 'umd0:' "
+            "is not supported yet (0x80010086)\n"
+            + self._time_limit_stall(600, "sceIoPollAsync", 812)
+        )
+        record = nk_cli.bringup_time_limit_record(
+            first + recovered_stall + second, 12.0, 10.0, True)
+        self.assertEqual(record["state"], "NO_NEW_FRAMES")
+        self.assertIsNone(record["refusal_since_last_frame"])
+        self.assertIsNone(record["watchdog"])
+        # The same stall after the second frame is the reason.
+        record = nk_cli.bringup_time_limit_record(
+            first + second + recovered_stall, 12.0, 10.0, True)
+        self.assertEqual(record["refusal_since_last_frame"], "IO_RAW_DEVICE_OPERATION")
+        self.assertEqual(record["watchdog"]["busy_import"], "sceIoPollAsync")
+
+    def test_a_time_limit_record_names_the_last_refusal_and_watchdog_record(self):
+        """Several refusals and watchdog records came after the last frame: the record names the
+        latest of each, the state the game was in when the time limit stopped it."""
+        output = (
+            self._TIME_LIMIT_FRAME_LINES.format(n=1)
+            + "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: sceIoReadAsync on raw device 'umd0:' "
+              "is not supported yet (0x80010086)\n"
+            + self._time_limit_stall(600, "sceIoPollAsync", 812)
+            + "HLE: controlled refusal: sceUtilityLoadNetModule (NID 0x1579a159) "
+              "returned 0x80110103;\n"
+            + self._time_limit_stall(1200, "sceKernelDelayThread", 1624)
+        )
+        record = nk_cli.bringup_time_limit_record(output, 12.0, 10.0, True)
+        self.assertEqual(record["state"], "NO_NEW_FRAMES")
+        self.assertEqual(record["refusal_since_last_frame"], "sceUtilityLoadNetModule")
+        self.assertEqual(record["watchdog"]["no_frame_vblanks"], 1200)
+        self.assertEqual(record["watchdog"]["busy_import"], "sceKernelDelayThread")
+        self.assertEqual(record["watchdog"]["busy_repeats"], 1624)
 
     def test_a_named_runtime_stop_is_its_own_failure_and_names_the_boundary(self):
         cases = (
@@ -4252,9 +4615,10 @@ class TestBringupCaptureRounds(unittest.TestCase):
             def __init__(self, returncode, output):
                 self.returncode = returncode
                 self.output = output
+                self.stdout = io.StringIO(output)
 
-            def communicate(self, timeout=None):
-                return self.output, None
+            def wait(self, timeout=None):
+                return self.returncode
 
             def kill(self):
                 self.returncode = -9

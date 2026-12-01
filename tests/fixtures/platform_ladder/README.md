@@ -54,8 +54,10 @@ malformed fixture instructions were the cause.
 `GUEST_MODULE_PLACED` records in load order (C at A's first base, A reloaded
 elsewhere), exactly one `GUEST_MODULE_LOAD_NO_MEMORY` for the overlay that cannot
 fit, and four `GUEST_MODULE_UNLOADED` records. Each overlay's module_start returns
-0 (stay resident) and its module_stop reports through its argument block, so the
-fixture never depends on what firmware does with any other start or stop status.
+0 (stay resident). Its module_start and module_stop each report through an address
+their argument block holds, because each entry runs on a thread of its own that gets a
+copy of the block, so the fixture never depends on what firmware does with any other
+start or stop status.
 
 ## Provenance
 

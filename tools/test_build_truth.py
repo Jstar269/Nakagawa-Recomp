@@ -709,6 +709,185 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         self.assertFalse(_supplies_capture(policy_only[1][1]))
 
 
+#: The list of make targets whose runs create the presenter's window hidden, and the
+#: target-specific line in mk/selftests.mk that gives them the default (#3342).
+HIDDEN_WINDOW_LIST = "HIDDEN_WINDOW_TARGETS"
+HIDDEN_WINDOW_DEFAULT = "$(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1"
+_RULE_HEAD = re.compile(r"^(?P<targets>[^\s#=:][^=:]*?)\s*:(?![:=])(?P<prereqs>[^=]*)$")
+_CONDITIONAL = re.compile(r"^(?:ifeq|ifneq|ifdef|ifndef|else|endif)\b")
+_LINK_OUTPUT = re.compile(r"(?:^|\s)-o\s+\"?([^\s\";]+)")
+
+
+def _make_rules(logical: list[tuple[int, str]]) -> list[tuple[int, list[str], str, str]]:
+    """Every explicit rule: (line, targets, prerequisites, recipe).
+
+    A rule head is a line that does not start with a tab and has one colon with no assignment
+    after it, so `X := a:b` and `target: VAR = value` are not rules. Its recipe is every
+    following tab-indented line, through conditionals, up to the next line that is neither
+    indented nor blank.
+    """
+    rules: list[tuple[int, list[str], str, str]] = []
+    current: tuple[int, list[str], str, list[str]] | None = None
+    for number, text in logical:
+        if text.startswith("\t"):
+            if current is not None:
+                current[3].append(text)
+            continue
+        if not text.strip() or (current is not None and _CONDITIONAL.match(text)):
+            continue
+        if current is not None:
+            rules.append((current[0], current[1], current[2], "\n".join(current[3])))
+            current = None
+        head, _, inline = text.partition(";")
+        match = _RULE_HEAD.match(head)
+        if match:
+            current = (number, match.group("targets").split(), match.group("prereqs"),
+                       [inline] if inline else [])
+    if current is not None:
+        rules.append((current[0], current[1], current[2], "\n".join(current[3])))
+    return rules
+
+
+def _binary_path(word: str) -> bool:
+    """True for a `-o` word that names one binary: a path or a make variable, not `$@` or `$$bin`."""
+    return not word.startswith("$$") and "$@" not in word and (
+        "/" in word or re.fullmatch(r"\$\([A-Za-z0-9_]+\)", word) is not None)
+
+
+def _hidden_window_targets(makefile: str) -> set[str]:
+    """The named make targets that build or run a binary linking the SDL3/Vulkan presenter.
+
+    A rule links the presenter when its recipe, its variables expanded, names `$(SDL3VK_SRCS)`
+    or names sdl3vk.c itself. A named target needs the hidden-window default when it links the
+    presenter, or when its prerequisites or recipe name what such a rule makes: its target (a
+    binary variable such as `$(GPU_COHERENCE_BIN)`, or a named target such as `ge-replay`) or
+    a binary it writes with `-o`. The runtime's own sources (RT_SRCS) list sdl3vk.c without
+    the bundle; a title or player run picks its presenter and window per route, so those runs
+    are not counted here.
+    """
+    variables = _make_variables(makefile)
+    rules = _make_rules(_logical_lines(makefile))
+
+    def links(recipe: str) -> bool:
+        return SDL3VK_VAR in _expanded(recipe, variables) or SDL3VK_C in recipe
+
+    outputs: set[str] = set()
+    named_linkers: set[str] = set()
+    for _, targets, _, recipe in rules:
+        if not links(recipe):
+            continue
+        for target in targets:
+            if re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*", target):
+                named_linkers.add(target)
+            elif _binary_path(target):
+                outputs.add(target)
+        outputs.update(word for word in _LINK_OUTPUT.findall(recipe) if _binary_path(word))
+    found: set[str] = set()
+    for _, targets, prereqs, recipe in rules:
+        named = [t for t in targets if re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*", t)]
+        if not named:
+            continue
+        seen = _expanded(prereqs + " " + recipe, variables)
+        if (links(recipe) or any(output in seen for output in outputs)
+                or named_linkers.intersection(prereqs.split())):
+            found.update(named)
+    return found
+
+
+def _listed_hidden_window_targets(makefile: str) -> list[str]:
+    """The words of HIDDEN_WINDOW_TARGETS, which must have exactly one definition."""
+    values = _make_variables(makefile).get(HIDDEN_WINDOW_LIST, [])
+    if len(values) != 1:
+        raise AssertionError(f"{HIDDEN_WINDOW_LIST} must be defined once, found {len(values)}")
+    return values[0].split()
+
+
+class GpuSelftestHiddenWindowTests(unittest.TestCase):
+    """A GPU selftest run creates the presenter's window hidden unless asked otherwise (#3342).
+
+    Every run of a binary that links the presenter opened a visible window on the desktop of
+    the machine running the gate, many times a day. sdl3vk.c creates the same window hidden
+    under SR_WINDOW_HIDDEN=1, so the make targets that run those binaries default to it, and
+    `make SR_WINDOW_HIDDEN=0 <target>` or the variable in the environment still shows it.
+    """
+
+    def setUp(self) -> None:
+        self.makefile = read_makefile(ROOT)
+
+    def test_every_presenter_target_gets_the_hidden_default(self) -> None:
+        found = _hidden_window_targets(self.makefile)
+        listed = _listed_hidden_window_targets(self.makefile)
+        self.assertEqual(len(listed), len(set(listed)), f"{HIDDEN_WINDOW_LIST} names a target twice")
+        self.assertIn("gpu-coherence-selftest", found, "the scan no longer sees the coherence selftest")
+        self.assertIn("gpu-selftest-status", found, "the scan no longer sees through GPU_SELFTEST_PREREQS")
+        self.assertEqual(
+            sorted(found - set(listed)), [],
+            f"these targets run the SDL3/Vulkan presenter but are not in {HIDDEN_WINDOW_LIST}, "
+            "so each run opens a visible window (mk/selftests.mk)")
+        self.assertEqual(
+            sorted(set(listed) - found), [],
+            f"{HIDDEN_WINDOW_LIST} names targets that do not run the presenter (renamed or removed?)")
+        lines = [text.strip() for _, text in _logical_lines(self.makefile)]
+        self.assertEqual(lines.count(HIDDEN_WINDOW_DEFAULT), 1,
+                         f"mk/selftests.mk must apply the default once: {HIDDEN_WINDOW_DEFAULT}")
+
+    def test_the_scan_sees_a_target_dropped_from_the_list(self) -> None:
+        """Failing-before proof: a presenter target missing from the list is reported."""
+        listed = _listed_hidden_window_targets(self.makefile)
+        for dropped in ("gpu-capture-selftest", "gpu-texscale-selftest", "ge-first-bad-draw-selftest"):
+            with self.subTest(dropped=dropped):
+                self.assertIn(dropped, listed)
+                span = re.search(rf"(?m)^{HIDDEN_WINDOW_LIST} :=(?:.*\\\n)*.*$", self.makefile)
+                assert span is not None
+                definition = f"{HIDDEN_WINDOW_LIST} := " + " ".join(t for t in listed if t != dropped)
+                regressed = self.makefile[:span.start()] + definition + self.makefile[span.end():]
+                missing = _hidden_window_targets(regressed) - set(_listed_hidden_window_targets(regressed))
+                self.assertEqual(missing, {dropped})
+
+    def test_the_real_recipe_hands_its_child_the_default(self) -> None:
+        """Drive gpu-selftest-status with a synthetic child (no Vulkan needed): it sees
+        SR_WINDOW_HIDDEN=1 by default, 0 when the command line or the environment says 0, and a
+        target outside the list sees no default at all."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("GNU Make is required for the behavioural check")
+        with tempfile.TemporaryDirectory(prefix="hidden_window_") as tmp:
+            work = Path(tmp)
+            child = work / "window_child.sh"
+            child.write_text('#!/bin/sh\necho "child SR_WINDOW_HIDDEN=[${SR_WINDOW_HIDDEN-unset}]"\n',
+                             encoding="utf-8", newline="\n")
+            child.chmod(0o755)
+            # A parent make's command line (MAKEFLAGS) or the caller's own setting would decide
+            # the value; the default is what is under test.
+            base_env = {k: v for k, v in os.environ.items()
+                        if k.upper() not in ("SR_WINDOW_HIDDEN", "MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+
+            def run(goal: str, *args: str, env_value: str | None = None) -> str:
+                env = dict(base_env)
+                if env_value is not None:
+                    env["SR_WINDOW_HIDDEN"] = env_value
+                proc = subprocess.run(
+                    [make, "--no-print-directory",
+                     "--eval", 'hidden-window-probe: ; @echo "child SR_WINDOW_HIDDEN=[$${SR_WINDOW_HIDDEN-unset}]"',
+                     goal, f"GPU_SELFTEST_BINS={child.as_posix()}", "GPU_SELFTEST_PREREQS=",
+                     f"BUILD_ROOT={(work / 'build').as_posix()}",
+                     f"BUILD_DIR={(work / 'build').as_posix()}", *args],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                seen: list[str] = re.findall(r"child SR_WINDOW_HIDDEN=\[([^\]]*)\]", proc.stdout)
+                self.assertEqual(len(seen), 1, proc.stdout + proc.stderr)
+                return seen[0]
+
+            self.assertEqual(run("gpu-selftest-status"), "1", "the GPU selftest's window is not hidden by default")
+            self.assertEqual(run("gpu-selftest-status", "SR_WINDOW_HIDDEN=0"), "0",
+                             "make SR_WINDOW_HIDDEN=0 did not show the window")
+            self.assertEqual(run("gpu-selftest-status", env_value="0"), "0",
+                             "SR_WINDOW_HIDDEN=0 in the environment did not show the window")
+            self.assertEqual(run("hidden-window-probe"), "unset",
+                             "the hidden default leaked to a target outside the list (a player run)")
+
+
 class FlightRecorderLinkDependencyTests(unittest.TestCase):
     """The synthetic media selftest includes mpeg.c, which inherits the
     production recorder declarations through recomp.h. The Makefile adds

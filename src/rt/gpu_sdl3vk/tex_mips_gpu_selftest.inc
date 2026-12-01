@@ -35,9 +35,9 @@
  *    level 0 until the address holds still, when the next draw builds.
  *  - key-edge: opaque red beside the colour key (entry 2, magenta, alpha 0), blended by source
  *    alpha over black: no device pixel takes any blue, at the edge or anywhere.
- *  - gates: a through-mode draw and a draw whose texture function ignores the alpha of a
- *    texture that has some bind level 0 alone, and a color-tested draw stays with the software
- *    renderer, which has no chain.
+ *  - gates: a through-mode draw, a color-tested draw (drawn on the GPU with no fallback, #3283)
+ *    and a draw whose texture function ignores the alpha of a texture that has some bind level 0
+ *    alone.
  *  - movie (#2111): a decoded picture drawn as a transformed, linearly filtered, minified quad over
  *    the whole frame is a movie frame, with the chain bound (mips on) or level 0 (mips off).
  * With mips off (`--ace` with a line that has no mips) the run checks the other side: no chain
@@ -569,8 +569,10 @@ int gegpu_mips_selftest(void) {
         hm_state(3u | (1u << 8), 0, 0);
         const int g1 = hm_quad(140, 5, 64.0f, 1) && !s_tex_bound_hm;                /* through mode */
         const unsigned long long fb0 = s_replay_stats.fallback_prims;
-        hm_state(3u | (1u << 8), 0, 1);                                             /* color test */
-        const int g2 = !hm_quad(150, 5, 64.0f, 0) && s_replay_stats.fallback_prims > fb0 &&
+        /* color test: drawn on the GPU (#3283), at level 0, since the test keys on the guest's own
+         * texels and a chain's would key other ones (tex_hm_applies) */
+        hm_state(3u | (1u << 8), 0, 1);
+        const int g2 = hm_quad(150, 5, 64.0f, 0) && !s_tex_bound_hm && s_replay_stats.fallback_prims == fb0 &&
                        s_hm_stats.bound == bound0;
         hm_fill(2);
         hm_state(3u, 1, 0);                                                         /* RGB: alpha unused */
@@ -582,8 +584,8 @@ int gegpu_mips_selftest(void) {
                     (unsigned long long)(s_replay_stats.fallback_prims - fb0));
             ok = 0;
         } else {
-            printf("gpu mips selftest: PASS gates      through mode and unused alpha keep level 0, color test "
-                   "stays in software\n");
+            printf("gpu mips selftest: PASS gates      through mode, the color test (on the GPU, no fallback) "
+                   "and unused alpha keep level 0\n");
         }
     }
 

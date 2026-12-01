@@ -29,7 +29,7 @@ than a lenient pass.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import re
@@ -1571,6 +1571,12 @@ _register_campaign_probe(
      "global-profiler": 2, "vtimer-basic": 13, "display-basic": 4,
      "impose-basic": 5},
 )
+_register_campaign_probe(
+    "sysclock-null", "PSP-KERNEL-SYSCLOCK-001",
+    {cell: 4 for cell in (
+        "ptr-1234567890", "ptr-2pow32", "ptr-hibit", "ptr-allones", "wide-2pow32", "wide-hibit",
+        "wide-allones", "ptr-alias", "ptr-null-usec", "ptr-null-sec", "wide-null-usec", "wide-null-sec")},
+)
 # vfpu-compare: 15 operand pairs for each of vscmp.s, vsge.s and vslt.s, emitted
 # op-major (every vscmp.s cell, then vsge.s, then vslt.s), each with three
 # words: the model word, then the two operands. PASS means the compare wrote its
@@ -2956,6 +2962,487 @@ _register_campaign_probe(
     "ge-depth-bounds", "PSP-GE-RASTER-004", GE_DEPTH_BOUNDS_ROWS,
 )
 
+# ge-aa-line (194, probe_ge_aa_line.c): #3325's antialiased-line cells. First `display-check`
+# (9 words, as ge-depth-bounds') and `edram` (2 words); when either is SKIP every later record
+# is SKIP with the same word count. Then per draw of GE_AA_LINE_DRAWS (family, then geometry,
+# in the C tables' order) `<draw>-draw` (46 words: the bounded wait outcome, the last word the
+# list wrote for each command of GE_AA_LINE_STATE_CMDS, vertex 0's and 1's u, v, x, y float bits,
+# the vertex colour and the window origin) and `<draw>-w0`..`-w7` (32 words: rows 2k and 2k + 1
+# of the 16x16 window x 34..49, y 4..19, raw). After the last draw `vram-restore` (2 words). The
+# decoders below read those records; they assert the stream's shape, never a PSP result.
+GE_AA_LINE_CASE = "ge-aa-line"
+GE_AA_LINE_TEST = "PSP-GE-AALINE-001"
+GE_AA_LINE_DRAW_WORDS = 46
+GE_AA_LINE_WINDOW_WORDS = 32
+GE_AA_LINE_WINDOW_RECORDS = 8
+GE_AA_LINE_WINDOW = (34, 4, 16)   # x0, y0, side
+GE_AA_LINE_STATE_CMDS = (0x12, 0x04, 0x25, 0xD2, 0x1E, 0xC3, 0xC6, 0xC9, 0x21, 0xDF, 0xE0, 0xE1,
+                         0x22, 0xDB, 0x20, 0xE2, 0xE3, 0xE4, 0xE5, 0x24, 0xDC, 0xDD, 0xA0, 0xA8,
+                         0xB8, 0x50, 0x4C, 0x4D)
+GE_AA_LINE_MARK8888 = 0xC3
+# Drawing-coordinate vertices of each geometry (gal_geoms).
+GE_AA_LINE_GEOMS: tuple[tuple[str, tuple[tuple[float, float], ...]], ...] = (
+    ("h", ((36.25, 12.3125), (47.75, 12.3125))),
+    ("v", ((40.6875, 6.25), (40.6875, 17.75))),
+    ("sh", ((36.125, 9.5625), (47.6875, 13.375))),
+    ("st", ((38.375, 6.1875), (42.0625, 17.8125))),
+    ("d45", ((36.3125, 6.3125), (47.3125, 17.3125))),
+    ("rev", ((47.6875, 13.375), (36.125, 9.5625))),
+    ("strip", ((36.5, 16.25), (40.25, 7.5), (44.75, 15.875), (47.5, 6.75), (38.0625, 11.4375))),
+    ("py14", ((40.3125, 6.25), (41.3125, 15.875))),
+    ("py13", ((38.3125, 6.25), (39.3125, 16.8125))),
+    ("py15", ((42.3125, 5.25), (43.3125, 17.9375))),
+    ("px14", ((36.25, 10.3125), (46.875, 11.3125))),
+    ("ny2", ((44.3125, 17.75), (45.3125, 7.125))),
+    ("nx2", ((47.75, 14.3125), (38.125, 15.3125))),
+    ("pyb", ((37.3125, 6.75), (38.3125, 13.25))),
+    ("strip-r", ((38.0625, 11.4375), (47.5, 6.75), (44.75, 15.875), (40.25, 7.5), (36.5, 16.25))),
+    ("strip2", ((36.25, 6.25), (39.3125, 15.875), (47.875, 17.3125), (44.3125, 7.125))),
+    ("s1", ((40.3125, 10.3125), (40.5625, 10.4375))),
+    ("s2", ((40.3125, 10.3125), (40.8125, 10.5))),
+    ("s3", ((40.3125, 10.3125), (41.0625, 10.625))),
+    ("s4", ((40.3125, 10.3125), (41.3125, 10.5625))),
+    ("s5", ((40.6875, 10.3125), (42.1875, 10.75))),
+    ("s6", ((40.4375, 10.4375), (42.4375, 11.1875))),
+    ("s7", ((40.125, 10.125), (42.625, 11.375))),
+    ("s8", ((40.3125, 10.3125), (40.6875, 11.5625))),
+    ("s9", ((40.6875, 11.5625), (40.3125, 10.3125))),
+    ("sk1", ((36.25, 12.25), (37.75, 12.875), (39.0625, 11.6875), (40.5, 12.5), (41.25, 13.875))),
+    ("sk2", ((44.25, 8.25), (44.8125, 8.5), (45.25, 8.9375), (45.5, 9.625), (45.9375, 10.0))),
+    ("s0", ((40.3125, 10.3125), (40.3125, 10.3125))),
+)
+_GAL_SHORT = tuple(name for name, _p in GE_AA_LINE_GEOMS[16:])
+_GAL_RULE = ("py14", "py13", "py15", "px14", "ny2", "nx2", "pyb", "strip-r", "strip2")
+_GAL_LINES = ("h", "v", "sh", "st", "d45", "rev")
+# Texture name: (width, height, the UV mapping's v base). u = x + 128.25 and v = base - y.
+GE_AA_LINE_TEXTURES = {"u512": (512, 64, 64.25), "v512": (512, 64, 64.25),
+                       "u256": (256, 32, 32.25), "white": (8, 8, 0.0), "self": (512, 512, 64.25)}
+
+
+@dataclass(frozen=True)
+class GeAaLineFamily:
+    """One row of gal_families in probe_ge_aa_line.c."""
+
+    name: str
+    xf: bool          # transform mode (else through mode)
+    fb: str           # "8888" or "5551"
+    tex: str          # "none" or a GE_AA_LINE_TEXTURES name
+    lin: bool         # bilinear filtering
+    tfunc: str        # "rgb" (REPLACE, RGB), "rgba" (REPLACE, RGBA), "mod" (MODULATE, RGBA)
+    blend: str        # "off", "rd" (SRC_ALPHA, FIX 0), "sa" (SRC_ALPHA, 1 - SRC_ALPHA), "fix"
+    aa: bool
+    va: int           # vertex alpha (the vertex colour is white)
+    atest: bool       # alpha test GREATER 0
+    dither: bool
+    mark: bool        # the stencil marker
+    geoms: tuple[str, ...]
+
+
+def _gal(name: str, xf: int, fb: str, tex: str, lin: int, tfunc: str, blend: str, aa: int, va: int,
+         atest: int, dither: int, mark: int, geoms: tuple[str, ...] = _GAL_LINES) -> GeAaLineFamily:
+    return GeAaLineFamily(name, bool(xf), fb, tex, bool(lin), tfunc, blend, bool(aa), va,
+                          bool(atest), bool(dither), bool(mark), geoms)
+
+
+GE_AA_LINE_FAMILIES = (
+    _gal("c-rd", 0, "8888", "none", 0, "rgb", "rd", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip", *_GAL_RULE, *_GAL_SHORT)),
+    _gal("c-rd-a64", 0, "8888", "none", 0, "rgb", "rd", 1, 64, 0, 0, 1),
+    _gal("c-rd-a0", 0, "8888", "none", 0, "rgb", "rd", 1, 0, 0, 0, 1),
+    _gal("c-off", 0, "8888", "none", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("c-sa", 0, "8888", "none", 0, "rgb", "sa", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip", *_GAL_RULE, *_GAL_SHORT)),
+    _gal("c-fix", 0, "8888", "none", 0, "rgb", "fix", 1, 255, 0, 0, 1),
+    _gal("n-rd", 0, "8888", "none", 0, "rgb", "rd", 0, 255, 0, 0, 1, (*_GAL_LINES, "strip")),
+    _gal("n-sa", 0, "8888", "none", 0, "rgb", "sa", 0, 255, 0, 0, 1),
+    _gal("c-rd-gt", 0, "8888", "none", 0, "rgb", "rd", 1, 255, 1, 0, 1),
+    _gal("xc-rd", 1, "8888", "none", 0, "rgb", "rd", 1, 255, 0, 0, 1),
+    _gal("c-sa-5551", 0, "5551", "none", 0, "rgb", "sa", 1, 255, 0, 0, 1),
+    _gal("t-u512-n", 0, "8888", "u512", 0, "rgb", "off", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip")),
+    _gal("t-u512-l", 0, "8888", "u512", 1, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("t-v512-n", 0, "8888", "v512", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("t-v512-l", 0, "8888", "v512", 1, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("tn-u512-n", 0, "8888", "u512", 0, "rgb", "off", 0, 255, 0, 0, 1),
+    _gal("t-u256-n", 0, "8888", "u256", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("t-u256-l", 0, "8888", "u256", 1, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("xt-u512-n", 1, "8888", "u512", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("xt-u512-l", 1, "8888", "u512", 1, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("xt-v512-l", 1, "8888", "v512", 1, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("xtn-u512-n", 1, "8888", "u512", 0, "rgb", "off", 0, 255, 0, 0, 1),
+    _gal("xt-u256-l", 1, "8888", "u256", 1, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("a-rgba", 0, "8888", "white", 0, "rgba", "rd", 1, 255, 0, 0, 1, ("sh", "d45")),
+    _gal("a-rgb", 0, "8888", "white", 0, "rgb", "rd", 1, 255, 0, 0, 1, ("sh", "d45")),
+    _gal("a-mod", 0, "8888", "white", 0, "mod", "rd", 1, 255, 0, 0, 1, ("sh", "d45")),
+    _gal("g", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 1, 0, (*_GAL_LINES, "strip")),
+    _gal("gn", 1, "5551", "self", 0, "rgb", "sa", 0, 255, 1, 1, 0),
+    _gal("gm", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 1, 1, (*_GAL_LINES, "strip")),
+    _gal("gd0", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 0, 0),
+    _gal("s-off-n", 1, "5551", "self", 0, "rgb", "off", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip")),
+    _gal("s-off-l", 1, "5551", "self", 1, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("st-off-n", 0, "5551", "self", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("n-sa-a64", 0, "8888", "none", 0, "rgb", "sa", 0, 64, 0, 0, 1, ("strip", *_GAL_RULE, *_GAL_SHORT)),
+    _gal("rep-c-rd", 0, "8888", "none", 0, "rgb", "rd", 1, 255, 0, 0, 1, ("sh",)),
+    _gal("rep-t-u512-l", 0, "8888", "u512", 1, "rgb", "off", 1, 255, 0, 0, 1, ("d45",)),
+    _gal("rep-g", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 1, 0, ("sh",)),
+)
+# Each repeat family and the family it repeats.
+GE_AA_LINE_REPEATS = {"rep-c-rd": "c-rd", "rep-t-u512-l": "t-u512-l", "rep-g": "g"}
+GE_AA_LINE_DRAWS: tuple[tuple[str, GeAaLineFamily, str], ...] = tuple(
+    (f"{family.name}-{geom}", family, geom)
+    for family in GE_AA_LINE_FAMILIES
+    for geom, _points in GE_AA_LINE_GEOMS if geom in family.geoms
+)
+GE_AA_LINE_ROWS: tuple[tuple[str, int], ...] = (
+    ("display-check", 9), ("edram", 2),
+    *(row for draw, _family, _geom in GE_AA_LINE_DRAWS
+      for row in ((f"{draw}-draw", GE_AA_LINE_DRAW_WORDS),
+                  *((f"{draw}-w{k}", GE_AA_LINE_WINDOW_WORDS)
+                    for k in range(GE_AA_LINE_WINDOW_RECORDS)))),
+    ("vram-restore", 2),
+)
+_register_campaign_probe(GE_AA_LINE_CASE, GE_AA_LINE_TEST, GE_AA_LINE_ROWS)
+
+
+def ge_aa_line_pattern(fb: str, x: int, y: int) -> int:
+    """The raw pixel the CPU fills (x, y) with before every draw (rows 0..63)."""
+
+    if fb == "8888":
+        return 0x5A3C0000 | ((0xA0 + y) << 8) | ((2 * x + 1) & 0xFF)
+    b = ((x >> 5) & 15) | (((y >> 5) & 1) << 4)
+    return 0x8000 | (b << 10) | ((y & 31) << 5) | (x & 31)
+
+
+def ge_aa_line_texel(tex: str, u: int, v: int) -> int:
+    """The raw texel (u, v) of texture `tex` (the 5551 pattern for "self")."""
+
+    if tex == "self":
+        return ge_aa_line_pattern("5551", u, v)
+    if tex == "white":
+        return 0xFFFFFFFF
+    axis = v if tex == "v512" else u
+    return (0xFF000000 | (0xFF0000 if axis & 1 else 0) | (0xFF00 if axis & 2 else 0)
+            | (axis & 0xFF))
+
+
+def _gal_values(report: SequenceReport, case: str, count: int) -> tuple[int, ...]:
+    record = report.results.get(case)
+    if record is None:
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: no {case} record")
+    values = dict(record.values)
+    return tuple(int(values[f"out{i}"], 16) for i in range(count))
+
+
+def ge_aa_line_window(report: SequenceReport, draw: str) -> tuple[tuple[int, ...], ...]:
+    """The 16x16 window of `draw`, row by row (raw pixels; 5551 zero-extended)."""
+
+    side = GE_AA_LINE_WINDOW[2]
+    words: list[int] = []
+    for k in range(GE_AA_LINE_WINDOW_RECORDS):
+        words.extend(_gal_values(report, f"{draw}-w{k}", GE_AA_LINE_WINDOW_WORDS))
+    return tuple(tuple(words[row * side:(row + 1) * side]) for row in range(side))
+
+
+def _gal_channels(fb: str, raw: int) -> tuple[int, int, int, int]:
+    if fb == "8888":
+        return raw & 0xFF, (raw >> 8) & 0xFF, (raw >> 16) & 0xFF, (raw >> 24) & 0xFF
+    return raw & 31, (raw >> 5) & 31, (raw >> 10) & 31, (raw >> 15) & 1
+
+
+@dataclass(frozen=True)
+class GeAaLinePixel:
+    """One window pixel of a draw: its position, raw value and channels (8 bits, or 5 and 1)."""
+
+    x: int
+    y: int
+    raw: int
+    rgba: tuple[int, int, int, int]
+    changed: bool           # differs from the pattern the CPU filled
+    drawn: bool | None      # the stencil marker says the GE wrote it; None without the marker
+
+
+def ge_aa_line_pixels(report: SequenceReport, draw: str) -> tuple[GeAaLinePixel, ...]:
+    """Every pixel of `draw`'s window, decoded against its family's pattern and marker."""
+
+    family = next(f for name, f, _g in GE_AA_LINE_DRAWS if name == draw)
+    x0, y0, _side = GE_AA_LINE_WINDOW
+    pixels: list[GeAaLinePixel] = []
+    for dy, row in enumerate(ge_aa_line_window(report, draw)):
+        for dx, raw in enumerate(row):
+            x, y = x0 + dx, y0 + dy
+            rgba = _gal_channels(family.fb, raw)
+            drawn: bool | None = None
+            if family.mark:
+                drawn = rgba[3] == (GE_AA_LINE_MARK8888 if family.fb == "8888" else 0)
+            pixels.append(GeAaLinePixel(x, y, raw, rgba, raw != ge_aa_line_pattern(family.fb, x, y),
+                                        drawn))
+    return tuple(pixels)
+
+
+def ge_aa_line_coverage(report: SequenceReport, draw: str) -> tuple[tuple[int, int, int], ...]:
+    """(x, y, alpha) of every drawn pixel of a coverage-readout draw (blend "rd", 8888).
+
+    The readout writes the fragment alpha in every channel, so a drawn pixel whose R, G and B
+    differ is a ProtocolError (the readout's premise failed), never a guessed alpha."""
+
+    family = next(f for name, f, _g in GE_AA_LINE_DRAWS if name == draw)
+    if family.blend != "rd" or family.fb != "8888" or not family.mark:
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw} is not a coverage readout")
+    out: list[tuple[int, int, int]] = []
+    for pixel in ge_aa_line_pixels(report, draw):
+        if not pixel.drawn:
+            continue
+        r, g, b, _a = pixel.rgba
+        if not r == g == b:
+            raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw} pixel ({pixel.x}, {pixel.y}) reads "
+                                f"0x{pixel.raw:08x}, not a grey readout")
+        out.append((pixel.x, pixel.y, r))
+    return tuple(out)
+
+
+def ge_aa_line_sample(family: GeAaLineFamily, rgba: tuple[int, int, int, int]) -> float | None:
+    """The sample position along the texture's axis (u for u512 and u256, v for v512), in texels
+    with texel i covering [i, i + 1), decoded from one 8888 pixel of a RAM-texture draw.
+
+    Nearest: the texel's centre. Bilinear between texels i and i + 1 at fraction f: i + 0.5 + f,
+    where B and G are the weights of the texels with bit 0 and bit 1 set (so they give i mod 4
+    and f) and R gives i to within one. None when the channels fit no texel pair."""
+
+    r, g, b, _a = rgba
+    if not family.lin:
+        if (g, b) != ((0xFF if r & 2 else 0), (0xFF if r & 1 else 0)):
+            return None
+        return r + 0.5
+    # Per residue m of i: the least-squares f from the two weight channels, the fit's error,
+    # and the texel i with residue m nearest to R - f (R is i + f rounded or truncated).
+    fits: list[tuple[float, float, float]] = []   # (error, distance of i from R - f, position)
+    for m in range(4):
+        b0, b1 = m & 1, (m + 1) & 1
+        g0, g1 = (m >> 1) & 1, ((m + 1) >> 1) & 1
+        num = (b - 255 * b0) * 255 * (b1 - b0) + (g - 255 * g0) * 255 * (g1 - g0)
+        den = (255 * (b1 - b0)) ** 2 + (255 * (g1 - g0)) ** 2
+        f = min(max(num / den, 0.0), 1.0)
+        err = (b - 255 * (b0 + (b1 - b0) * f)) ** 2 + (g - 255 * (g0 + (g1 - g0) * f)) ** 2
+        base = round(r - f)
+        i = min((base + d for d in range(-2, 3) if (base + d) % 4 == m),
+                key=lambda c: abs(c - (r - f)))
+        fits.append((err, abs(i - (r - f)), i + 0.5 + f))
+    least = min(fit[0] for fit in fits)
+    if least > 2 * 16 ** 2:
+        return None
+    # Residues the weights cannot tell apart (f = 1/2 between 01|10 and 11|00) are told apart
+    # by R: the fit whose texel lies nearest to R - f.
+    _err, _distance, position = min((fit for fit in fits if fit[0] <= least + 2 * 3 ** 2),
+                                    key=lambda fit: (fit[1], fit[0]))
+    return position
+
+
+def _gal_x_major(points: tuple[tuple[float, float], ...]) -> bool:
+    """Whether the geometry's first segment is x-major. A 45-degree segment is y-major: in the
+    2026-11-30 PSP run's private capture its texels moved one column across the line, not one row
+    (the tables posted on #3325 do not show this)."""
+
+    (ax, ay), (bx, by) = points[0], points[1]
+    return abs(bx - ax) > abs(by - ay)
+
+
+def _gal_line_point(points: tuple[tuple[float, float], ...], x: int, y: int) -> tuple[float, float]:
+    """The point of the geometry's first segment level with pixel (x, y)'s centre along its
+    major axis (y-major when |dx| <= |dy|)."""
+
+    (ax, ay), (bx, by) = points[0], points[1]
+    px, py = x + 0.5, y + 0.5
+    if _gal_x_major(points):
+        t = (px - ax) / (bx - ax)
+    else:
+        t = (py - ay) / (by - ay)
+    t = min(max(t, 0.0), 1.0)
+    return ax + t * (bx - ax), ay + t * (by - ay)
+
+
+def ge_aa_line_minor(geom: str, x: int, y: int) -> tuple[bool, float]:
+    """(x-major, d): d is the signed minor-axis distance in pixels from pixel (x, y)'s centre to
+    the geometry's first segment, negative when the centre lies above (x-major) or left of
+    (y-major) the line."""
+
+    points = dict(GE_AA_LINE_GEOMS)[geom]
+    lx, ly = _gal_line_point(points, x, y)
+    x_major = _gal_x_major(points)
+    return x_major, (y + 0.5 - ly) if x_major else (x + 0.5 - lx)
+
+
+def ge_aa_line_measured_point(geom: str, x: int, y: int) -> tuple[int, int]:
+    """The drawing-space point an antialiased line pixel (x, y) took its texel from on the
+    2026-11-30 PSP-3000 run (#3325): the pixel's integer coordinate, not its centre, moved one
+    pixel across the line on the minor axis, +1 when its centre lies above or left of the line
+    (d < 0) and -1 when below, right of or exactly on it. In texels the point is P * size / 512
+    on both axes, at the texture's own filter."""
+
+    x_major, d = ge_aa_line_minor(geom, x, y)
+    step = 1 if d < 0 else -1
+    return (x, y + step) if x_major else (x + step, y)
+
+
+def ge_aa_line_coverage_model(geom: str, x: int, y: int) -> float:
+    """The coverage alpha the 2026-11-30 PSP-3000 run measured for an antialiased line pixel
+    (#3325): 128 - 256 * |d|, to within 1 (the GE's own sub-pixel stepping is not modelled)."""
+
+    return 128.0 - 256.0 * abs(ge_aa_line_minor(geom, x, y)[1])
+
+
+def ge_aa_line_predictions(family: GeAaLineFamily, geom: str, x: int, y: int) -> dict[str, float]:
+    """The sample position each hypothesis predicts for pixel (x, y) along the texture's axis.
+
+    "uv": the interpolated vertex UV; "pixel": the pixel's centre in texels of the texture's own
+    size; "pixel512": the pixel's centre over 512, times the texture size (PPSSPP's
+    antialiased-line model, without its direction term); "screen512": as "pixel512" but from the
+    screen position (drawing position plus the transform-mode offset 1792), clamped.
+    "measured": ge_aa_line_measured_point, the rule the 2026-11-30 PSP run found for an
+    antialiased line (the other four are the pre-run candidates; the run fitted none of them)."""
+
+    width, height, vbase = GE_AA_LINE_TEXTURES[family.tex]
+    points = dict(GE_AA_LINE_GEOMS)[geom]
+    lx, ly = _gal_line_point(points, x, y)
+    along_v = family.tex == "v512"
+    size = height if along_v else width
+    own = y + 0.5 if along_v else x + 0.5
+    uv = vbase - ly if along_v else lx + 128.25
+    offset = 1792.0 if family.xf else 0.0
+    return {
+        "uv": uv,
+        "pixel": own,
+        "pixel512": own * size / 512.0,
+        "screen512": min((own + offset) * size / 512.0, size - 0.5),
+        "measured": ge_aa_line_measured_point(geom, x, y)[1 if along_v else 0] * size / 512.0,
+    }
+
+
+@dataclass(frozen=True)
+class GeAaLineTexelVerdict:
+    """Which hypothesis every drawn pixel of a RAM-texture draw fits."""
+
+    draw: str
+    drawn: int                      # pixels the marker says the GE wrote
+    undecoded: int                  # drawn pixels whose channels fit no texel pair
+    fits: dict[str, int]            # hypothesis -> drawn pixels within tolerance
+    residuals: dict[str, tuple[float, ...]]   # hypothesis -> measured minus predicted, per pixel
+    verdict: str                    # the hypotheses every decoded pixel fits, joined by "+", or "NONE"
+
+
+def ge_aa_line_texels(report: SequenceReport, draw: str) -> GeAaLineTexelVerdict:
+    """Classify a RAM-texture draw (u512, v512 or u256) by where its texels come from.
+
+    Nearest: a hypothesis fits a pixel when its predicted position lies in the texel read.
+    Bilinear: when it lies within 1/16 texel (plus the 1/255 weight step) of the decoded
+    position."""
+
+    _name, family, geom = next(row for row in GE_AA_LINE_DRAWS if row[0] == draw)
+    if family.tex not in ("u512", "v512", "u256") or family.blend != "off" or family.fb != "8888":
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw} is not a RAM-texture texel draw")
+    names = ("uv", "pixel", "pixel512", "screen512", "measured")
+    fits = dict.fromkeys(names, 0)
+    residuals: dict[str, list[float]] = {name: [] for name in names}
+    drawn = undecoded = 0
+    for pixel in ge_aa_line_pixels(report, draw):
+        if not pixel.drawn:
+            continue
+        drawn += 1
+        measured = ge_aa_line_sample(family, pixel.rgba)
+        if measured is None:
+            undecoded += 1
+            continue
+        for name, predicted in ge_aa_line_predictions(family, geom, pixel.x, pixel.y).items():
+            if family.tex != "v512":
+                predicted = predicted % 256 if predicted >= 256 else predicted
+            residual = measured - predicted
+            residuals[name].append(residual)
+            if family.lin:
+                ok = abs(residual) <= 1 / 16 + 1 / 255
+            else:
+                ok = int(measured) == int(predicted // 1)
+            fits[name] += ok
+    decoded = drawn - undecoded
+    winners = [name for name in names if decoded and fits[name] == decoded]
+    verdict = "+".join(winners) if winners else "NONE"
+    return GeAaLineTexelVerdict(draw, drawn, undecoded, fits,
+                                {k: tuple(v) for k, v in residuals.items()}, verdict)
+
+
+@dataclass(frozen=True)
+class GeAaLineCoverageFit:
+    """A coverage readout draw against ge_aa_line_coverage_model."""
+
+    draw: str
+    pixels: tuple[tuple[int, int, int, float], ...]   # (x, y, alpha read, model alpha)
+    worst: float                                      # the largest |alpha read - model alpha|
+    fits: bool                                        # every drawn pixel within 1 of the model
+
+
+def ge_aa_line_coverage_fit(report: SequenceReport, draw: str) -> GeAaLineCoverageFit:
+    """Check a coverage readout draw (ge_aa_line_coverage) against the measured coverage model.
+    Only an antialiased draw whose alpha is the coverage is in the model: a draw with 0x25 off, or
+    with REPLACE RGBA (the texel alpha replaces the coverage), is refused, not reported unfit. A
+    draw with no drawn pixel does not fit."""
+
+    _name, family, geom = next(row for row in GE_AA_LINE_DRAWS if row[0] == draw)
+    if not family.aa or family.tfunc == "rgba":
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw} is outside the coverage model")
+    if geom == "strip":
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw}: the coverage model covers single segments")
+    pixels = tuple((x, y, a, ge_aa_line_coverage_model(geom, x, y))
+                   for x, y, a in ge_aa_line_coverage(report, draw))
+    worst = max((abs(a - m) for _x, _y, a, m in pixels), default=0.0)
+    return GeAaLineCoverageFit(draw, pixels, worst, bool(pixels) and worst <= 1.0)
+
+
+def ge_aa_line_display_problems(report: SequenceReport) -> tuple[str, ...]:
+    """Whether the run's records follow the probe's display rule (#3343): `display-check` PASS
+    only for a null scanout (sceDisplayGetFrameBuf result >= 0, null address) with the GE idle,
+    and every draw, window and `vram-restore` record SKIP when it or `edram` is SKIP."""
+
+    problems: list[str] = []
+    rc, address, _w, _f, _off, _span, flags, idle, _polls = _gal_values(report, "display-check", 9)
+    rc_signed = rc - (1 << 32) if rc & 0x80000000 else rc
+    refuse = not (rc_signed >= 0 and address == 0)
+    if (flags & 1) != refuse:
+        problems.append(f"display-check records refuse={flags & 1}, the rule gives {int(refuse)}")
+    expected = "SKIP" if refuse or not idle else "PASS"
+    status = report.results["display-check"].status
+    if status != expected:
+        problems.append(f"display-check is {status}, the rule gives {expected}")
+    if expected == "SKIP" or report.results["edram"].status == "SKIP":
+        problems += [f"{case} is not SKIP after a refused display or eDRAM check"
+                     for case, _count in GE_AA_LINE_ROWS[2:] if report.results[case].status != "SKIP"]
+    return tuple(problems)
+
+
+def ge_aa_line_self_texels(report: SequenceReport, draw: str) -> tuple[tuple[int, int, int, int], ...]:
+    """(x, y, u, v) for every drawn pixel of a blend-off nearest "self" draw: the framebuffer
+    texel (u, v) its colour names in the 5551 pattern. The decode is total: the pattern's 15
+    colour bits name every (u, v) of u 0..511, v 0..63 exactly once, so every colour names one
+    texel (a colour mixed by bilinear filtering names one too; the decoder is for nearest draws)."""
+
+    family = next(f for name, f, _g in GE_AA_LINE_DRAWS if name == draw)
+    if family.tex != "self" or family.blend != "off" or family.lin or not family.mark:
+        raise ProtocolError(f"{GE_AA_LINE_TEST}: {draw} is not a nearest self-texture draw")
+    out: list[tuple[int, int, int, int]] = []
+    for pixel in ge_aa_line_pixels(report, draw):
+        if not pixel.drawn:
+            continue
+        r, g, b, _a = pixel.rgba
+        out.append((pixel.x, pixel.y, r | ((b & 15) << 5), g | (((b >> 4) & 1) << 5)))
+    return tuple(out)
+
+
+def ge_aa_line_repeat_problems(report: SequenceReport) -> tuple[str, ...]:
+    """The repeated draws whose window differs from the original draw's window."""
+
+    problems: list[str] = []
+    for draw, family, geom in GE_AA_LINE_DRAWS:
+        original = GE_AA_LINE_REPEATS.get(family.name)
+        if original is None:
+            continue
+        if ge_aa_line_window(report, draw) != ge_aa_line_window(report, f"{original}-{geom}"):
+            problems.append(f"{draw} differs from {original}-{geom}")
+    return tuple(problems)
+
 # ge-mip (126, probe_ge_sample.c): the #1373 GE level-of-detail cells. The cells are the gm_cells
 # table of the block probe_ge_sample.c shares with tests/native/hle_thread_selftest.c, in order, with
 # the ge-raster record shape: one `-draw` record (9 words) and one record per window row.
@@ -3163,10 +3650,54 @@ _register_campaign_probe(
 
 _register_campaign_probe(
     GE_SOLID_TRIANGLE_CASE, GE_SOLID_TRIANGLE_TEST,
-    ((f"{GE_SOLID_TRIANGLE_CASE}-input", 16), (f"{GE_SOLID_TRIANGLE_CASE}-guard", 4),
+    ((f"{GE_SOLID_TRIANGLE_CASE}-guard", 16), (f"{GE_SOLID_TRIANGLE_CASE}-input", 16),
      (f"{GE_SOLID_TRIANGLE_CASE}-draw", 4), (f"{GE_SOLID_TRIANGLE_CASE}-restore", 2),
      *((f"{GE_SOLID_TRIANGLE_CASE}-r{row}", 16) for row in range(16))),
 )
+
+# The `-guard` record of solid-triangle-8888-v1, written before the probe decides: the fifteen
+# words it read (sceGeEdramGetSize, sceGeEdramGetAddr, sceGeDrawSync(1); sceDisplayGetMode's
+# result, mode, width and height; then sceDisplayGetFrameBuf's result, address, stride and
+# format for the immediate and for the next-frame slot) and its verdict word. Verdict bits 0-3
+# are the four conditions (EDRAM size, EDRAM base, GE idle, scanout clear of EDRAM [0,1024));
+# the probe draws only when all four are set. Bit 4 says the display mode is the LCD at
+# 480 by 272; bits 8-11 and 12-15 are the two slots' classes. The functions below are the
+# probe's solid_slot_class and solid_guard_verdict again; tools/test_psp_oracle.py runs the
+# probe's own text on the host and holds the two to one decision table.
+GE_SOLID_GUARD_WORDS = 16
+GE_SOLID_GUARD_ALL = 0xF
+(GE_SOLID_SLOT_UNKNOWN, GE_SOLID_SLOT_ABSENT, GE_SOLID_SLOT_DISJOINT,
+ GE_SOLID_SLOT_OVERLAP) = range(4)
+
+
+def ge_solid_triangle_slot_class(result: int, address: int, stride: int, pixel_format: int) -> int:
+    """Class of one scanout slot: unknown, no framebuffer, clear of the target, or over it."""
+    if result != 0:
+        return GE_SOLID_SLOT_UNKNOWN
+    if address == 0:
+        return GE_SOLID_SLOT_ABSENT
+    physical = address & 0xBFFFFFFF
+    if (not 0x04000000 <= physical < 0x04200000 or not 480 <= stride <= 2048
+            or stride & (stride - 1) or pixel_format > 3):
+        return GE_SOLID_SLOT_UNKNOWN
+    offset = physical - 0x04000000
+    if stride * 272 * (4 if pixel_format == 3 else 2) > 0x00200000 - offset:
+        return GE_SOLID_SLOT_UNKNOWN
+    return GE_SOLID_SLOT_DISJOINT if offset >= 1024 else GE_SOLID_SLOT_OVERLAP
+
+
+def ge_solid_triangle_guard_verdict(words: Sequence[int]) -> int:
+    """The verdict word that follows from the fifteen values of a `-guard` record."""
+    if len(words) != GE_SOLID_GUARD_WORDS - 1 or any(not 0 <= word <= 0xffffffff for word in words):
+        raise ProtocolError(f"{GE_SOLID_TRIANGLE_CASE}: a guard record has fifteen packed values")
+    size, base, ge_state, mode_result, mode, width, height = words[:7]
+    slot0 = ge_solid_triangle_slot_class(*words[7:11])
+    slot1 = ge_solid_triangle_slot_class(*words[11:15])
+    mode_known = (mode_result, mode, width, height) == (0, 0, 480, 272)
+    scanout = mode_known and slot0 == slot1 and slot0 in (GE_SOLID_SLOT_ABSENT,
+                                                           GE_SOLID_SLOT_DISJOINT)
+    return (int(size == 0x00200000) | int(base == 0x04000000) << 1 | int(ge_state == 0) << 2
+            | int(scanout) << 3 | int(mode_known) << 4 | slot0 << 8 | slot1 << 12)
 
 
 def ge_solid_triangle_readback(sequence: SequenceReport) -> bytes:
@@ -3185,8 +3716,13 @@ def ge_solid_triangle_readback(sequence: SequenceReport) -> bytes:
 
     if record("input", 16) != ge_solid_triangle_input_words():
         raise ProtocolError(f"{GE_SOLID_TRIANGLE_CASE}: declaration or GE prestate digest differs")
-    if record("guard", 4) != (480, 272, 0x200000, 2):
-        raise ProtocolError(f"{GE_SOLID_TRIANGLE_CASE}: scanout guard was not satisfied")
+    guard = record("guard", GE_SOLID_GUARD_WORDS)
+    if guard[-1] != ge_solid_triangle_guard_verdict(guard[:-1]):
+        raise ProtocolError(
+            f"{GE_SOLID_TRIANGLE_CASE}: guard verdict does not follow from its values")
+    if guard[-1] & GE_SOLID_GUARD_ALL != GE_SOLID_GUARD_ALL:
+        raise ProtocolError(
+            f"{GE_SOLID_TRIANGLE_CASE}: EDRAM, GE or scanout guard was not satisfied")
     qid, list_state, draw_state, initial_nonzero = record("draw", 4)
     if initial_nonzero != 0:
         raise ProtocolError(f"{GE_SOLID_TRIANGLE_CASE}: initial framebuffer was not zero")

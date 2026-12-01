@@ -1532,9 +1532,11 @@ static size_t walk_dot_records(uint8_t *dir, uint32_t self_lba, uint32_t parent_
                                   parent_lba, WALK_SECTOR_SIZE, true);
 }
 
-/* Writes the image to its own file, opens it, and runs the module walk. */
-static NkIsoModuleWalkStatus walk_image(const char *test_dir, const char *name,
-                                        const uint8_t *image, TestWalkCtx *ctx) {
+/* Writes the image to its own file, opens it, and runs the module walk. The directory bytes
+ * the walk read come back through directory_bytes when it is not NULL. */
+static NkIsoModuleWalkStatus walk_image_counted(const char *test_dir, const char *name,
+                                                const uint8_t *image, TestWalkCtx *ctx,
+                                                uint64_t *directory_bytes) {
     char path[600];
     snprintf(path, sizeof(path), "%s%c%s", test_dir,
              nk_platform_path_separator(), name);
@@ -1543,8 +1545,35 @@ static NkIsoModuleWalkStatus walk_image(const char *test_dir, const char *name,
     assert(reader != NULL);
     NkIsoModuleWalkStatus status =
         nk_iso_reader_walk_module_tree(reader, test_module_walk_cb, ctx);
+    if (directory_bytes) *directory_bytes = nk_iso_reader_directory_bytes_read(reader);
     nk_iso_reader_close(reader);
     return status;
+}
+
+static NkIsoModuleWalkStatus walk_image(const char *test_dir, const char *name,
+                                        const uint8_t *image, TestWalkCtx *ctx) {
+    return walk_image_counted(test_dir, name, image, ctx, NULL);
+}
+
+/* The root and PSP_GAME of a walk fixture whose USRDIR is the directory of usrdir_size bytes
+ * at LBA 19. root_sibling and game_sibling, when not NULL, name a file record that follows
+ * PSP_GAME in the root and USRDIR in PSP_GAME. */
+static void walk_usrdir_parents(uint8_t *image, uint32_t usrdir_size, const char *root_sibling,
+                                const char *game_sibling) {
+    size_t off = walk_dot_records(WALK_SECTOR(image, 17), 17, 17);
+    off = append_iso_record_test(WALK_SECTOR(image, 17), off, (const uint8_t *)"PSP_GAME", 8,
+                                 18, WALK_SECTOR_SIZE, true);
+    if (root_sibling) {
+        append_iso_record_test(WALK_SECTOR(image, 17), off, (const uint8_t *)root_sibling,
+                               (uint8_t)strlen(root_sibling), 26, 4, false);
+    }
+    off = walk_dot_records(WALK_SECTOR(image, 18), 18, 17);
+    off = append_iso_record_test(WALK_SECTOR(image, 18), off, (const uint8_t *)"USRDIR", 6,
+                                 19, usrdir_size, true);
+    if (game_sibling) {
+        append_iso_record_test(WALK_SECTOR(image, 18), off, (const uint8_t *)game_sibling,
+                               (uint8_t)strlen(game_sibling), 26, 4, false);
+    }
 }
 
 static void test_iso_walk_module_tree(const char *test_dir) {
@@ -1887,6 +1916,228 @@ static void test_iso_walk_module_tree(const char *test_dir) {
     memset(&ctx, 0, sizeof(ctx));
     status = walk_image(test_dir, "walk_invalid_tree.iso", image, &ctx);
     assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+    free(image);
+
+    /* 13. Two directory records of one name. A path names the first record of its name, so
+     * the walk lists that directory for each of the two records, as a lookup of the member
+     * paths it reports resolves them. */
+    printf("[HOSTILE_TEST] Walk subtest 13: two directories of one name\n"); fflush(stdout);
+    image = walk_image_new();
+    walk_usrdir_parents(image, WALK_SECTOR_SIZE, NULL, NULL);
+    off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+    off = append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"DUP", 3,
+                                 20, WALK_SECTOR_SIZE, true);
+    append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"DUP", 3,
+                           21, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 20), 20, 19);
+    append_iso_record_test(WALK_SECTOR(image, 20), off, (const uint8_t *)"FIRST.PRX;1", 11,
+                           22, 4, false);
+    off = walk_dot_records(WALK_SECTOR(image, 21), 21, 19);
+    append_iso_record_test(WALK_SECTOR(image, 21), off, (const uint8_t *)"SECOND.PRX;1", 12,
+                           23, 4, false);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_same_name.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_OK);
+    assert(ctx.count == 2);
+    assert(strcmp(ctx.paths[0], "PSP_GAME/USRDIR/DUP/FIRST.PRX") == 0);
+    assert(strcmp(ctx.paths[1], "PSP_GAME/USRDIR/DUP/FIRST.PRX") == 0);
+    free(image);
+
+    /* 14. Issue #3416: a directory record that names its own directory. The walk listed a
+     * directory by index, reading it again for every record, and followed the record to the
+     * depth limit: 104 files were reported five times over and the cost grew with the square
+     * of the record count. Now USRDIR's two sectors are read once, its files are reported
+     * once, and the record that closes the cycle refuses the tree. The directory reads are at
+     * most the root for the PSP_GAME check and again for each of the two lookups, PSP_GAME for
+     * the root check and for the USRDIR lookup, and USRDIR itself. */
+    printf("[HOSTILE_TEST] Walk subtest 14: a directory that names itself\n"); fflush(stdout);
+    {
+        uint64_t directory_bytes = 0;
+        size_t files = 0;
+        image = walk_image_new();
+        walk_usrdir_parents(image, 2u * WALK_SECTOR_SIZE, NULL, NULL);
+        for (uint32_t sector = 0; sector < 2u; sector++) {
+            uint8_t *records = WALK_SECTOR(image, 19u + sector);
+            off = sector == 0 ? walk_dot_records(records, 19, 18) : 0;
+            for (uint32_t i = 0; i < 52u; i++, files++) {
+                char name[16];
+                snprintf(name, sizeof(name), "F%03u", (unsigned)files);
+                off = append_iso_record_test(records, off, (const uint8_t *)name, 4, 21, 0,
+                                             false);
+            }
+            if (sector == 1u) {
+                append_iso_record_test(records, off, (const uint8_t *)"LOOP", 4, 19,
+                                       2u * WALK_SECTOR_SIZE, true);
+            }
+        }
+        memset(&ctx, 0, sizeof(ctx));
+        status = walk_image_counted(test_dir, "walk_self_cycle.iso", image, &ctx,
+                                    &directory_bytes);
+        assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+        assert(ctx.count == files);
+        assert(directory_bytes != 0 &&
+               directory_bytes <= 5u * WALK_SECTOR_SIZE + 2u * WALK_SECTOR_SIZE);
+        free(image);
+    }
+
+    /* 15. A cycle through a directory further up: USRDIR/SUB holds a record for USRDIR. */
+    printf("[HOSTILE_TEST] Walk subtest 15: a directory that names one above it\n");
+    fflush(stdout);
+    image = walk_image_new();
+    walk_usrdir_parents(image, WALK_SECTOR_SIZE, NULL, NULL);
+    off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+    append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"SUB", 3,
+                           20, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 20), 20, 19);
+    off = append_iso_record_test(WALK_SECTOR(image, 20), off, (const uint8_t *)"IN.PRX;1", 8,
+                                 22, 4, false);
+    append_iso_record_test(WALK_SECTOR(image, 20), off, (const uint8_t *)"UP", 2,
+                           19, WALK_SECTOR_SIZE, true);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_cycle_above.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+    assert(ctx.count == 1);
+    assert(strcmp(ctx.paths[0], "PSP_GAME/USRDIR/SUB/IN.PRX") == 0);
+    free(image);
+
+    /* 16. A member whose name holds a path separator or a NUL would be reported under a path
+     * that names something else, so the tree is refused when the walk reaches it; the member
+     * before it has been reported by then. */
+    printf("[HOSTILE_TEST] Walk subtest 16: member names that are not one path component\n");
+    fflush(stdout);
+    {
+        static const char *const bad_names[] = { "A/B.PRX", "A\\B.PRX", "A\0B.PRX" };
+        for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
+            image = walk_image_new();
+            walk_usrdir_parents(image, WALK_SECTOR_SIZE, NULL, NULL);
+            off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+            off = append_iso_record_test(WALK_SECTOR(image, 19), off,
+                                         (const uint8_t *)"GOOD.PRX;1", 10, 22, 4, false);
+            append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)bad_names[i],
+                                   7, 23, 4, false);
+            memset(&ctx, 0, sizeof(ctx));
+            status = walk_image(test_dir, "walk_bad_member_name.iso", image, &ctx);
+            assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+            assert(ctx.count == 1);
+            assert(strcmp(ctx.paths[0], "PSP_GAME/USRDIR/GOOD.PRX") == 0);
+            free(image);
+        }
+    }
+
+    /* 17. A cycle through the directories above the module root: a record three levels below
+     * USRDIR that names the disc root, and one that names PSP_GAME. From there the walk would
+     * not come back to a directory below the module root before the depth bound, so only the
+     * root's and PSP_GAME's own places on the path refuse them. A record that names its own
+     * directory with another size is the same cycle. The file in front of each closing record
+     * is reported once: the cycle is not entered. */
+    printf("[HOSTILE_TEST] Walk subtest 17: cycles through the root, PSP_GAME and a resized self\n");
+    fflush(stdout);
+    {
+        static const struct { uint32_t levels; uint32_t target_lba; uint32_t target_size; } loops[] = {
+            { 3, 17, WALK_SECTOR_SIZE },       /* USRDIR/C1/C2/C3/LOOP -> the disc root */
+            { 3, 18, WALK_SECTOR_SIZE },       /* USRDIR/C1/C2/C3/LOOP -> PSP_GAME */
+            { 0, 19, 2u * WALK_SECTOR_SIZE },  /* USRDIR/LOOP -> USRDIR, with twice its size */
+        };
+        for (size_t i = 0; i < sizeof(loops) / sizeof(loops[0]); i++) {
+            image = walk_image_new();
+            walk_usrdir_parents(image, WALK_SECTOR_SIZE, NULL, NULL);
+            for (uint32_t level = 0; level <= loops[i].levels; level++) {
+                uint32_t lba = 19u + level;
+                off = walk_dot_records(WALK_SECTOR(image, lba), lba, lba - 1u);
+                if (level < loops[i].levels) {
+                    char name[16];
+                    snprintf(name, sizeof(name), "C%u", (unsigned)(level + 1u));
+                    append_iso_record_test(WALK_SECTOR(image, lba), off, (const uint8_t *)name, 2,
+                                           lba + 1u, WALK_SECTOR_SIZE, true);
+                } else {
+                    off = append_iso_record_test(WALK_SECTOR(image, lba), off,
+                                                 (const uint8_t *)"ONE.PRX;1", 9, 26, 4, false);
+                    append_iso_record_test(WALK_SECTOR(image, lba), off, (const uint8_t *)"LOOP", 4,
+                                           loops[i].target_lba, loops[i].target_size, true);
+                }
+            }
+            memset(&ctx, 0, sizeof(ctx));
+            status = walk_image(test_dir, "walk_cycle_above_root.iso", image, &ctx);
+            assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+            assert(ctx.count == 1);
+            free(image);
+        }
+    }
+
+    /* 18. A child directory that cannot be listed refuses the tree there: the file and the
+     * good directory that follow it are not reported. */
+    printf("[HOSTILE_TEST] Walk subtest 18: a damaged child directory stops the walk\n");
+    fflush(stdout);
+    image = walk_image_new();
+    walk_usrdir_parents(image, WALK_SECTOR_SIZE, NULL, NULL);
+    off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+    off = append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"BAD", 3,
+                                 20, WALK_SECTOR_SIZE, true);
+    off = append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"LATER.PRX;1", 11,
+                                 22, 4, false);
+    append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"GOOD", 4,
+                           21, WALK_SECTOR_SIZE, true);
+    WALK_SECTOR(image, 20)[0] = 5; /* a record shorter than a directory record can be */
+    off = walk_dot_records(WALK_SECTOR(image, 21), 21, 19);
+    append_iso_record_test(WALK_SECTOR(image, 21), off, (const uint8_t *)"IN.PRX;1", 8, 22, 4, false);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_damaged_child.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+    assert(ctx.count == 0);
+    free(image);
+
+    /* 19. A file record and a directory record of one name, the file first. The file is
+     * reported; the directory's path names the file, so it cannot be listed and the tree is
+     * refused. */
+    printf("[HOSTILE_TEST] Walk subtest 19: a file and a directory of one name\n"); fflush(stdout);
+    image = walk_image_new();
+    walk_usrdir_parents(image, WALK_SECTOR_SIZE, NULL, NULL);
+    off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+    off = append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"X", 1, 22, 4, false);
+    append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"X", 1,
+                           20, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 20), 20, 19);
+    append_iso_record_test(WALK_SECTOR(image, 20), off, (const uint8_t *)"IN.PRX;1", 8, 22, 4, false);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_file_then_directory.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+    assert(ctx.count == 1);
+    assert(strcmp(ctx.paths[0], "PSP_GAME/USRDIR/X") == 0);
+    free(image);
+
+    /* 20. The records beside PSP_GAME and beside the module roots are checked like any
+     * listed record: a name that holds a path separator refuses the tree. */
+    printf("[HOSTILE_TEST] Walk subtest 20: bad names beside PSP_GAME and USRDIR\n"); fflush(stdout);
+    for (int beside_usrdir = 0; beside_usrdir < 2; beside_usrdir++) {
+        image = walk_image_new();
+        walk_usrdir_parents(image, WALK_SECTOR_SIZE, beside_usrdir ? NULL : "A/B",
+                            beside_usrdir ? "A\\B" : NULL);
+        off = walk_dot_records(WALK_SECTOR(image, 19), 19, 18);
+        append_iso_record_test(WALK_SECTOR(image, 19), off, (const uint8_t *)"IN.PRX;1", 8,
+                               22, 4, false);
+        memset(&ctx, 0, sizeof(ctx));
+        status = walk_image(test_dir, "walk_bad_sibling_name.iso", image, &ctx);
+        assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+        assert(ctx.count == 0);
+        free(image);
+    }
+
+    /* 21. A module root whose own record names PSP_GAME is refused before it is listed: the
+     * file ahead of the USRDIR record in that directory is not reported as a member. */
+    printf("[HOSTILE_TEST] Walk subtest 21: a module root that names PSP_GAME\n"); fflush(stdout);
+    image = walk_image_new();
+    off = walk_dot_records(WALK_SECTOR(image, 17), 17, 17);
+    append_iso_record_test(WALK_SECTOR(image, 17), off, (const uint8_t *)"PSP_GAME", 8,
+                           18, WALK_SECTOR_SIZE, true);
+    off = walk_dot_records(WALK_SECTOR(image, 18), 18, 17);
+    off = append_iso_record_test(WALK_SECTOR(image, 18), off, (const uint8_t *)"EARLY.PRX;1", 11,
+                                 22, 4, false);
+    append_iso_record_test(WALK_SECTOR(image, 18), off, (const uint8_t *)"USRDIR", 6,
+                           18, WALK_SECTOR_SIZE, true);
+    memset(&ctx, 0, sizeof(ctx));
+    status = walk_image(test_dir, "walk_root_names_psp_game.iso", image, &ctx);
+    assert(status == NK_ISO_MODULE_WALK_INVALID_TREE);
+    assert(ctx.count == 0);
     free(image);
 
     printf("[HOSTILE_TEST] nk_iso_reader_walk_module_tree tests PASSED!\n");
@@ -2438,20 +2689,63 @@ static void test_iso_stage_refuses_device_names(const char *test_dir) {
     printf("[HOSTILE_TEST] ISO staging refuses Windows device member names.\n");
 }
 
+/* Issue #3273: "." and ".." name a folder itself and its parent. Win32 drops a name's trailing
+ * dots and spaces, so there a member made only of dots and spaces (". ", ".. ", " ") names one
+ * of those two, or nothing. Such a member is refused on every host while the disc is counted,
+ * before anything is written, as nk_zip.c and sr_vfs_is_safe_component refuse it. */
+static void test_iso_stage_refuses_dot_space_names(const char *test_dir) {
+    static const struct {
+        const char *member;
+        bool is_dir;
+    } refused[] = {
+        { ". ", true },        /* the folder itself on Win32 */
+        { ".. ", true },       /* its parent on Win32 */
+        { " ", true },         /* nothing on Win32 */
+        { ". ;1", false },     /* a file, ;version removed */
+        { ". .;1", false },    /* one separator dot dropped: ". " */
+        { "...", true },
+    };
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA" };
+    char host_root[700], probe[800], tag[32];
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(tag, sizeof(tag), "dot_space_%u", (unsigned)i);
+        stage_one(test_dir, tag, refused[i].member, refused[i].is_dir, NULL, NULL, roots,
+                  NK_ERROR_INVALID_ISO, host_root, sizeof(host_root));
+        /* Refused while counting: the staging root was never created. */
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* Controls: names that begin with dots or hold a space but keep other characters stage
+     * normally, file and directory alike. */
+    static const char *const allowed[] = { "..X.BIN;1", ".A;1", "A B.BIN;1" };
+    static const char *const allowed_host[] = { "..X.BIN", ".A", "A B.BIN" };
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        snprintf(tag, sizeof(tag), "dot_space_ok_%u", (unsigned)i);
+        stage_one(test_dir, tag, allowed[i], false, NULL, NULL, roots, NK_OK, host_root,
+                  sizeof(host_root));
+        snprintf(probe, sizeof(probe), "%s%cDATA%c%s", host_root, sep, sep, allowed_host[i]);
+        assert(nk_platform_get_file_size(probe) == 7);
+    }
+    stage_one(test_dir, "dot_space_ok_dir", ".D", true, NULL, NULL, roots, NK_OK, host_root,
+              sizeof(host_root));
+    snprintf(probe, sizeof(probe), "%s%cDATA%c.D%cX.BIN", host_root, sep, sep, sep);
+    assert(nk_platform_get_file_size(probe) == 7);
+    printf("[HOSTILE_TEST] ISO staging refuses member names made only of dots and spaces.\n");
+}
+
 /* One file of the USRDIR/DATA directory of a staging ISO. Every file has its own extent. */
 typedef struct {
     const char *name;   /* ISO identifier, for example "A;1.BIN" */
     const char *bytes;  /* content, one byte per character */
 } StageDataFile;
 
-/* A staging ISO: PSP_GAME/SYSDIR/EBOOT.BIN plus PSP_GAME/USRDIR/DATA holding the given files.
- * File i is written at LBA 23 + i, so byte-identical files never share an extent. */
-static void build_stage_data_iso_test(const char *path, const StageDataFile *files, size_t count) {
+/* The fixed part of a staging ISO, written into a zeroed image of at least 23 sectors: the volume
+ * descriptor, PSP_GAME/SYSDIR/EBOOT.BIN and PSP_GAME/USRDIR/DATA, whose one-sector directory is
+ * at LBA 22. Returns the offset in that directory where its first member record goes, and
+ * through usrdir_used, when it is not NULL, the offset where USRDIR's next record goes. */
+static size_t begin_stage_data_iso_test(uint8_t *image, size_t *usrdir_used) {
     const size_t sector_size = 2048;
-    const size_t image_size = (23u + count + 1u) * sector_size;
-    uint8_t *image = (uint8_t *)calloc(image_size, 1);
-    assert(image != NULL);
-
     uint8_t *pvd = image + 16u * sector_size;
     pvd[0] = 1;
     memcpy(pvd + 1, "CD001", 5);
@@ -2487,11 +2781,23 @@ static void build_stage_data_iso_test(const char *path, const StageDataFile *fil
     used = 0;
     used = append_iso_record_test(usrdir, used, dot, 1, 21, dir, true);
     used = append_iso_record_test(usrdir, used, dotdot, 1, 18, dir, true);
-    append_iso_record_test(usrdir, used, (const uint8_t *)"DATA", 4, 22, dir, true);
+    used = append_iso_record_test(usrdir, used, (const uint8_t *)"DATA", 4, 22, dir, true);
+    if (usrdir_used) *usrdir_used = used;
 
     used = 0;
     used = append_iso_record_test(data, used, dot, 1, 22, dir, true);
-    used = append_iso_record_test(data, used, dotdot, 1, 21, dir, true);
+    return append_iso_record_test(data, used, dotdot, 1, 21, dir, true);
+}
+
+/* A staging ISO: PSP_GAME/SYSDIR/EBOOT.BIN plus PSP_GAME/USRDIR/DATA holding the given files.
+ * File i is written at LBA 23 + i, so byte-identical files never share an extent. */
+static void build_stage_data_iso_test(const char *path, const StageDataFile *files, size_t count) {
+    const size_t sector_size = 2048;
+    const size_t image_size = (23u + count + 1u) * sector_size;
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    uint8_t *data = image + 22u * sector_size;
+    size_t used = begin_stage_data_iso_test(image, NULL);
     for (size_t i = 0; i < count; i++) {
         uint32_t lba = (uint32_t)(23u + i);
         size_t length = strlen(files[i].bytes);
@@ -2499,6 +2805,51 @@ static void build_stage_data_iso_test(const char *path, const StageDataFile *fil
                                       (uint8_t)strlen(files[i].name), lba, (uint32_t)length,
                                       false);
         memcpy(image + (size_t)lba * sector_size, files[i].bytes, length);
+    }
+    write_test_file(path, image, image_size);
+    free(image);
+}
+
+/* A staging ISO whose members "A;1", "A;2", ... all stage as "A" and hold the same bytes: every
+ * byte from LBA 23 on is 'Z'. Member i names LBA 23 + i * lba_step: a step of 0 puts every name
+ * on one extent, and a step shorter than a member gives extents that overlap. */
+typedef struct {
+    size_t image_sectors;
+    size_t count;        /* members, at most 40 so their records fit one sector */
+    uint32_t lba_step;
+    uint32_t size;       /* bytes of each member */
+    uint32_t last_size;  /* bytes of the last member when it differs, else 0 */
+    size_t aliases;      /* further USRDIR records "D2", "D3", ... that name DATA's extent */
+    bool in_usrdir;      /* the members are USRDIR's own records, not DATA's */
+} StageDuplicates;
+
+static void build_stage_duplicates_iso_test(const char *path, const StageDuplicates *shape) {
+    const size_t sector_size = 2048;
+    const size_t image_size = shape->image_sectors * sector_size;
+    assert(shape->count >= 1u && shape->count <= 40u);
+    assert((23u + (shape->count - 1u) * shape->lba_step) * sector_size + shape->size <=
+           image_size);
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    memset(image + 23u * sector_size, 'Z', image_size - 23u * sector_size);
+    size_t usrdir_used = 0;
+    size_t data_used = begin_stage_data_iso_test(image, &usrdir_used);
+    uint8_t *usrdir = image + 21u * sector_size;
+    for (size_t i = 0; i < shape->aliases; i++) {
+        char name[16];
+        int length = snprintf(name, sizeof(name), "D%u", (unsigned)(i + 2u));
+        usrdir_used = append_iso_record_test(usrdir, usrdir_used, (const uint8_t *)name,
+                                             (uint8_t)length, 22, (uint32_t)sector_size, true);
+    }
+    uint8_t *directory = shape->in_usrdir ? usrdir : image + 22u * sector_size;
+    size_t used = shape->in_usrdir ? usrdir_used : data_used;
+    for (size_t i = 0; i < shape->count; i++) {
+        char name[16];
+        int length = snprintf(name, sizeof(name), "A;%u", (unsigned)(i + 1u));
+        uint32_t size = i + 1u == shape->count && shape->last_size ? shape->last_size
+                                                                   : shape->size;
+        used = append_iso_record_test(directory, used, (const uint8_t *)name, (uint8_t)length,
+                                      (uint32_t)(23u + i * shape->lba_step), size, false);
     }
     write_test_file(path, image, image_size);
     free(image);
@@ -2726,6 +3077,138 @@ static void test_iso_stage_collisions_by_content(const char *test_dir) {
         assert(!nk_platform_dir_exists(host_root));
     }
     printf("[HOSTILE_TEST] ISO staging keeps ';' names and resolves host name collisions by content.\n");
+}
+
+typedef struct {
+    char first_path[64];        /* the path of the first progress call */
+    size_t calls;
+    size_t calls_before_eboot;  /* calls before the EBOOT.BIN copy: those of the first pass */
+    bool eboot_seen;
+    size_t total_files;
+    bool cancel_first;          /* stop the staging at the first call */
+} StageFirstCall;
+
+static bool stage_first_call_record(const char *relative_path, uint64_t bytes_complete,
+                                    uint64_t bytes_total, size_t files_complete,
+                                    size_t total_files, void *userdata) {
+    (void)bytes_complete; (void)bytes_total; (void)files_complete;
+    StageFirstCall *seen = (StageFirstCall *)userdata;
+    if (seen->calls++ == 0) {
+        snprintf(seen->first_path, sizeof(seen->first_path), "%s", relative_path);
+    }
+    if (strcmp(relative_path, "EBOOT.BIN") == 0) seen->eboot_seen = true;
+    if (!seen->eboot_seen) seen->calls_before_eboot++;
+    seen->total_files = total_files;
+    return !seen->cancel_first;
+}
+
+/* Audit 2026-11-30 (#3418): every member that shared a host name with an earlier one was read
+ * and compared with it in full, on each of the two passes, with no call of the progress callback.
+ * Thousands of names for one large extent, or for extents that overlap, made first-time setup
+ * read terabytes, and Cancel had no effect. Names of one extent now match without a read, the
+ * bytes compared are bounded by the image's size, and a cancel reaches the compare. */
+static void test_iso_stage_bounds_duplicate_compares(const char *test_dir) {
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA", "D2", "D3", "D4", "D5" };
+    const char *usrdir_root[] = { "." };
+    char iso_path[700], host_root[700], probe[800];
+    StageFirstCall seen;
+    snprintf(iso_path, sizeof(iso_path), "%s%cstage_duplicates.iso", test_dir, sep);
+
+    /* Forty names for one 64 KiB extent total far more than the 128 KiB image, and stage once:
+     * nothing is compared, so the first progress call is the EBOOT.BIN copy. */
+    StageDuplicates one_extent = { .image_sectors = 64, .count = 40, .size = 65536 };
+    build_stage_duplicates_iso_test(iso_path, &one_extent);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_one_extent", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, stage_first_call_record, &seen) ==
+           NK_OK);
+    assert(strcmp(seen.first_path, "EBOOT.BIN") == 0);
+    assert(seen.total_files == 2);  /* EBOOT.BIN plus one copy of the member */
+    snprintf(probe, sizeof(probe), "%s%cDATA%cA", host_root, sep, sep);
+    assert(nk_platform_get_file_size(probe) == 65536);
+
+    /* Two names for one LBA with different sizes are different contents: refused. */
+    StageDuplicates one_lba = { .image_sectors = 64, .count = 2, .size = 65536,
+                                .last_size = 32768 };
+    build_stage_duplicates_iso_test(iso_path, &one_lba);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_one_lba", test_dir, sep);
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_ERROR_INVALID_ISO);
+    assert(!nk_platform_dir_exists(host_root));
+
+    /* Extents one sector apart overlap. Five 32 KiB members compare four duplicates, 131072
+     * bytes, which is the size of the image: the edge of the bound, staged once. */
+    StageDuplicates overlapping = { .image_sectors = 64, .count = 5, .lba_step = 1,
+                                    .size = 32768 };
+    build_stage_duplicates_iso_test(iso_path, &overlapping);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_at_limit", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, stage_first_call_record, &seen) ==
+           NK_OK);
+    assert(seen.total_files == 2);
+    snprintf(probe, sizeof(probe), "%s%cDATA%cA", host_root, sep, sep);
+    assert(nk_platform_get_file_size(probe) == 32768);
+
+    /* A sixth member takes the compared bytes past the image's size: refused, nothing written. */
+    overlapping.count = 6;
+    build_stage_duplicates_iso_test(iso_path, &overlapping);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_past_limit", test_dir, sep);
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_ERROR_INVALID_ISO);
+    assert(!nk_platform_dir_exists(host_root));
+
+    /* The bound is one pass's, not one directory's. Two 32 KiB members at separate extents sit
+     * in a directory that five USRDIR records name. Staged through four of them, the compared
+     * bytes reach the image's size; through the fifth as well, they pass it. */
+    StageDuplicates shared = { .image_sectors = 64, .count = 2, .lba_step = 16, .size = 32768,
+                               .aliases = 4 };
+    build_stage_duplicates_iso_test(iso_path, &shared);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_four_roots", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 4, stage_first_call_record, &seen) ==
+           NK_OK);
+    assert(seen.total_files == 5);  /* EBOOT.BIN plus one copy of the member under each root */
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_five_roots", test_dir, sep);
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 5, NULL, NULL) == NK_ERROR_INVALID_ISO);
+    assert(!nk_platform_dir_exists(host_root));
+
+    /* The compare calls the progress callback before the read and every 64 KiB: four times for
+     * a 200 KiB pair on the first pass, before EBOOT.BIN is copied. */
+    StageDuplicates long_pair = { .image_sectors = 224, .count = 2, .lba_step = 100,
+                                  .size = 204800 };
+    build_stage_duplicates_iso_test(iso_path, &long_pair);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_polled", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, stage_first_call_record, &seen) ==
+           NK_OK);
+    assert(seen.calls_before_eboot == 4);
+
+    /* A cancel reaches the compare. Two members at separate extents are compared before
+     * anything is written, under the path of the member that is kept. Staging all of USRDIR
+     * makes DATA a nested directory, so the cancel is reported from below the root too. */
+    StageDuplicates separate = { .image_sectors = 64, .count = 2, .lba_step = 16,
+                                 .size = 32768 };
+    build_stage_duplicates_iso_test(iso_path, &separate);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_cancelled", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    seen.cancel_first = true;
+    assert(nk_iso_extract_game(iso_path, host_root, usrdir_root, 1, stage_first_call_record,
+                               &seen) == NK_ERROR_CANCELLED);
+    assert(seen.calls == 1);
+    assert(strcmp(seen.first_path, "DATA/A") == 0);
+    assert(!nk_platform_dir_exists(host_root));
+
+    /* Members at the top of the staged root are reported under their bare name. */
+    separate.in_usrdir = true;
+    build_stage_duplicates_iso_test(iso_path, &separate);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_dup_cancelled_top", test_dir, sep);
+    memset(&seen, 0, sizeof(seen));
+    seen.cancel_first = true;
+    assert(nk_iso_extract_game(iso_path, host_root, usrdir_root, 1, stage_first_call_record,
+                               &seen) == NK_ERROR_CANCELLED);
+    assert(strcmp(seen.first_path, "A") == 0);
+    assert(!nk_platform_dir_exists(host_root));
+    remove(iso_path);
+    printf("[HOSTILE_TEST] ISO staging bounds the compare of duplicate-named members.\n");
 }
 
 static void test_nk_json_utf8_encode(void) {
@@ -3454,8 +3937,10 @@ int main(void) {
     test_iso_inspect_root_extent_matches_reader(hostile_dir);
     test_iso_inspect_uses_reader_name_rules(hostile_dir);
     test_iso_stage_refuses_device_names(hostile_dir);
+    test_iso_stage_refuses_dot_space_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
+    test_iso_stage_bounds_duplicate_compares(hostile_dir);
     test_iso_stage_write_failures_are_named(hostile_dir);
     test_iso_extract_file_matches_reader(hostile_dir);
     test_iso_stage_drops_separator_dot(hostile_dir);

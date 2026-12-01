@@ -173,6 +173,8 @@ else ifeq ($(CASE),registry-readonly)
 CASE_ID = 66
 else ifeq ($(CASE),kernel-misc)
 CASE_ID = 67
+else ifeq ($(CASE),sysclock-null)
+CASE_ID = 195
 else ifeq ($(CASE),vfpu-compare)
 CASE_ID = 68
 else ifeq ($(CASE),vfpu-transcendental-corpus)
@@ -313,6 +315,10 @@ CASE_ID = 188
 # through depth tests at columns inside the depth buffer.
 else ifeq ($(CASE),ge-depth-bounds)
 CASE_ID = 192
+# 194: #3325's antialiased-line cells (probe_ge_aa_line.c, PSP-GE-AALINE-001): the coverage alpha
+# of an antialiased line pixel and where an antialiased textured line takes its texel from.
+else ifeq ($(CASE),ge-aa-line)
+CASE_ID = 194
 else ifeq ($(CASE),llsc-link)
 CASE_ID = 69
 else ifeq ($(CASE),fpu-cc)
@@ -857,6 +863,11 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),ge-depth-bounds)
 TARGET = $(BUILD_DIR)/ge_depth_bounds
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE antialiased-line cells: their own source with the same writer, ThreadManForUser
+# block and module lifecycle as the GE sample-point cells, case 194.
+else ifeq ($(CASE),ge-aa-line)
+TARGET = $(BUILD_DIR)/ge_aa_line
+OBJS = $(BUILD_DIR)/probe_ge_aa_line.o $(BUILD_DIR)/threadman_user_imports.o
 # The instruction trace: its own source, the single-step trampoline and the fixtures
 # header, with the same writer, ThreadManForUser block and module lifecycle as the HLE
 # issue cells.
@@ -1216,6 +1227,10 @@ endif
 ifneq ($(filter $(BUILD_DIR)/probe_ge_sample.o,$(OBJS)),)
 PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
 endif
+# And the GE antialiased-line cells (probe_ge_aa_line.c).
+ifneq ($(filter $(BUILD_DIR)/probe_ge_aa_line.o,$(OBJS)),)
+PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
+endif
 # And the kernel semantics cells (probe_kernel_semantics.c).
 ifneq ($(filter $(BUILD_DIR)/probe_kernel_semantics.o,$(OBJS)),)
 PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
@@ -1311,6 +1326,9 @@ $(BUILD_DIR)/probe_hle_issues.o: probe_hle_issues.c hle_vfpu_cells.h probe_hle_h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/probe_ge_sample.o: probe_ge_sample.c probe_hle_harness.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/probe_ge_aa_line.o: probe_ge_aa_line.c probe_hle_harness.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 ifeq ($(CASE),solid-triangle-8888-v1)

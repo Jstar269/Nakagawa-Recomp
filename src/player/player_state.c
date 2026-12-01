@@ -1326,6 +1326,7 @@ static const char *const k_part_upscale_words[] = {"fsr1", "off"};
 static const int k_part_texscale_values[] = {2, 3, 4, 5, 6, 0};
 static const char *const k_part_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
 static const char *const k_part_texscale_words[] = {"2", "3", "4", "5", "6", "off"};
+static const char *const k_part_depth_words[] = {"32", "off"};
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -1424,6 +1425,14 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"smart2d", "Smart 2D filter",
      "Sharp HUD art above 1x, but blocky soft text. The game receives changed pictures.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
+    /* A guest-visible item (contract 11.3.12): every present commits the frame, whose colour
+       changes where two surfaces lie within one 16-bit depth step, to guest VRAM; the depth bytes
+       stay the PSP's. Off by default and in no preset until its "nothing worse" runs exist (11.2
+       item 4), with its own off switch in the library and each title (item 2). On, the line
+       carries depth=32 (10.20). */
+    {"depth", "32-bit depth",
+     "Less flicker where far surfaces meet. Uses GPU memory; the game receives changed pictures.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_depth_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -2826,7 +2835,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
-   reach the guest and stay off by default, 11.3.3): those stay the library's and each game's own
+   reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
+   stays off by default, 11.3.12): those stay the library's and each game's own
    (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
@@ -2834,7 +2844,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(FILTERING, -1) X(TEXT, (text)) X(READOUT, -1) X(NOTICE, -1) X(WIDE, -1) X(SMOOTH, -1) \
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
-    X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1)
+    X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -3873,11 +3883,11 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         /* The upscaler travels as SR_PRESENT_UPSCALE (player_play_present_upscale), which the
            launcher exports for every session; the runtime's SR_ACE line has no such key. Stick,
-           load, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in the Ace
-           line's own order (src/rt/ace.c), whatever the enum's. */
+           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in
+           the Ace line's own order (src/rt/ace.c), whatever the enum's. */
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
-            p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_SHADOW ||
-            p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
+            p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
+            p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
             p == PLAYER_PART_CULL) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
@@ -3905,6 +3915,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         if (!launch_line_append(out, cap, &used, ";load=%s", enhanced_part_word(PLAYER_PART_LOAD, load))) {
             return false;
         }
+    }
+    /* 32-bit depth is an Enhanced part (contract 10.20, 11.3.12): a missing depth is the PSP's 16
+       bits, so either tier carries depth=32 only when the part is on, after load and before ssaa,
+       as ace_format writes it. */
+    if (play->part[PLAYER_PART_DEPTH] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_DEPTH)) return false;
     }
     /* Supersampling is an Enhanced part (contract 10.21): Enhanced and Ace carry it when it is on. */
     if (play->part[PLAYER_PART_SSAA] == 2 || play->part[PLAYER_PART_SSAA] == 4) {
