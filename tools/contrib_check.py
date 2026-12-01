@@ -159,6 +159,10 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         # intr_conformance.h IcProbe rows omit the trailing `skip` field on purpose.
         warnings=("-Wno-missing-field-initializers",),
     ),
+    "tests/native/nkstate_selftest.c": StrictUnit(
+        recipes=("nkstate-selftest",),
+        defines=("NK_NKSTATE_TEST_SEAMS",),
+    ),
     "tests/native/sched_selftest.c": StrictUnit(
         recipes=("sched-selftest-one",),
         defines=("SR_SCHED_LIVENESS_TEST",),

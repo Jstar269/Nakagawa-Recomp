@@ -1974,6 +1974,13 @@ class TestStrictCompileOnUnchangedMain(unittest.TestCase):
     """
 
     SOURCES = (
+        "tests/fixtures/audio_resampler_bench/audio_resampler_bench.c",
+        "tests/native/code_capture_selftest.c",
+        "tests/native/dispatch_isolation_selftest.c",
+        "tests/native/domain_mode_selftest.c",
+        "tests/native/ge_patch_tess_selftest.c",
+        "tests/native/nkstate_selftest.c",
+        "tests/native/videocodec_selftest.c",
         "tests/native/hle_thread_selftest.c",
         "tests/native/sched_selftest.c",
         "src/player/ui/player_ui_nk.c",
