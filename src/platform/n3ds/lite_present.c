@@ -109,7 +109,11 @@ void gui_analog(uint8_t *lx, uint8_t *ly) {
  * only while the public API reports a pending screen configuration. */
 static int lite_wait_for_display(void) {
     while (gspIsPresentPending(GSP_SCREEN_TOP)) {
-        if (!aptMainLoop()) { lite_quit("LITE_APT_EXIT", LITE_OS_QUIT); return 0; }
+        if (!aptMainLoop()) {
+            fprintf(stderr, "LITE_FB_SKIP reason=apt_closed_during_present\n");
+            lite_quit("LITE_APT_EXIT", LITE_OS_QUIT);
+            return 0;
+        }
         gspWaitForVBlank();
     }
     return 1;
