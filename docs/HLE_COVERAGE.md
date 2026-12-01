@@ -26,9 +26,9 @@ Classes are listed strongest first. A path takes the first class whose source na
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 192 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 396 | 187 |
-| `unverified` | 68 | 22 |
-| total | 720 | 374 |
+| `synthetic` | 402 | 187 |
+| `unverified` | 67 | 22 |
+| total | 725 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -323,6 +323,7 @@ a title that translates none has generated code unchanged.
 | `0x50f0c1ec` | `sceKernelStartModule` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0x50f61d8a` | `sceKernelFreeMemoryBlock` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x52089ca1` | `sceKernelGetThreadStackFreeSize` | kernel_thread | `synthetic` | HLE selftest dispatch |
+| `0x52de1b97` | `sceNetAdhocDiscoverUpdate` | network | `synthetic` | HLE selftest dispatch |
 | `0x52df196c` | `strlen` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x53b00e9a` | `sceKernelSetVTimerHandlerWide` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0x542ad630` | `sceKernelSetVTimerTime` | kernel_time | `synthetic` | HLE selftest dispatch |
@@ -498,7 +499,9 @@ a title that translates none has generated code unchanged.
 | `0x92e41280` | `sceRegOpenRegistry` | system | `synthetic` | HLE selftest dispatch |
 | `0x93440b11` | `sceWlanDevIsPowerOn` | network | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x93ef3843` | `sceNetAdhocMatchingStart` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
+| `0x941b3877` | `sceNetAdhocDiscoverInitStart` | network | `synthetic` | HLE selftest dispatch |
 | `0x94416130` | `sceKernelGetThreadmanIdList` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x944ddbc6` | `sceNetAdhocDiscoverGetStatus` | network | `synthetic` | HLE selftest dispatch |
 | `0x946963f3` | `sceUtilityGameSharingGetStatus` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x94aa61ee` | `sceKernelGetThreadCurrentPriority` | kernel_thread | `unverified` | no recorded evidence |
 | `0x95a84ee5` | `scePsmfPlayerStart` | mpeg | `synthetic` | HLE selftest dispatch |
@@ -539,12 +542,14 @@ a title that translates none has generated code unchanged.
 | `0xa12a0514` | `sceIoSetAsyncCallback` | io | `unverified` | no recorded evidence |
 | `0xa1336091` | `sceNpDrmSetLicenseeKey` | npdrm | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xa14f40b2` | `sceKernelVolatileMemTryLock` | kernel_memory | `synthetic` | HLE selftest dispatch |
+| `0xa2246614` | `sceNetAdhocDiscoverTerm` | network | `synthetic` | HLE selftest dispatch |
 | `0xa232cbe6` | `__sceSasSetTrianglarWave` | audio | `unverified` | no recorded evidence |
 | `0xa291f107` | `sceKernelMaxFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa2bba8be` | `sceAtracGetSoundSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xa2f0564e` | `sceVideocodecStop` | videocodec | `unverified` | no recorded evidence |
 | `0xa3589d81` | `__sceSasCore` | audio | `synthetic` | HLE selftest dispatch |
 | `0xa3d81169` | `scePsmfPlayerChangePlayMode` | mpeg | `ppsspp-derived` | handler comment names PPSSPP |
+| `0xa423a21b` | `sceNetAdhocDiscoverRequestSuspend` | network | `synthetic` | HLE selftest dispatch |
 | `0xa4fc06a4` | `sceGeSetCallback` | ge | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa554a158` | `sceAtracGetBitrate` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xa569e425` | `sceKernelVolatileMemUnlock` | kernel_memory | `synthetic` | HLE selftest dispatch |
@@ -768,7 +773,7 @@ a title that translates none has generated code unchanged.
 | `0xf77d77cb` | `sceKernelSetCompilerVersion` | kernel_memory | `synthetic` | registry evidence `tools/test_sdkver_c.py` |
 | `0xf78ba90a` | `sceKernelStderr` | kernel_utils | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xf79472d7` | `sceNetAdhocMatchingSendData` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
-| `0xf7d13214` | `sceNetAdhocDiscoverStop` | network | `unverified` | no recorded evidence |
+| `0xf7d13214` | `sceNetAdhocDiscoverStop` | network | `synthetic` | HLE selftest dispatch |
 | `0xf7d8d092` | `sceUtilityUnloadAvModule` | utility | `synthetic` | HLE selftest dispatch |
 | `0xf8170fbe` | `sceKernelDeleteMutex` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xf88155f6` | `sceUtilityNetconfShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
