@@ -3753,9 +3753,8 @@ void sr_begin_impl(CpuState *s, uint32_t pc, uint32_t op) {
 void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size) {
     if (!s_fp) return;
     /* Every emitted step -- import stubs included -- pairs sr_begin with sr_end,
-     * so consume the admission bit here rather than leaving it set for a stray sr_end. */
+     * and sr_begin_impl resets s_trace_admitted on entry. */
     if (sr_trace_window_armed() && !s_trace_admitted) return;
-    s_trace_admitted = 0;
     char line[4096];
     size_t n = 0;
     n = sr_buf_append(line, sizeof(line), n, "%llu pc=0x%08" PRIx32 " op=0x%08" PRIx32,
