@@ -1461,6 +1461,42 @@ def _imports_no_source_exports(rows: list[dict[str, Any]],
     return [row for row in rows if (row["library"], row["nid"]) not in exported]
 
 
+#: Most distinct unsupported imports build-report.json lists. A row is about 180 bytes (250
+#: with a long import name) and ten structural nodes, so this keeps the member under 2 MB and
+#: 82,000 nodes, inside the package reader's 4 MiB and 262,144-node ceilings
+#: (package_cache.MAX_BUILD_REPORT_JSON_*) with room for every other member. Distinct imports are bounded by the PSP's NID space,
+#: not by the title; the cap is the stated bound, and ``coverage`` counts what it left out.
+MAX_REPORT_IMPORT_ROWS = 8192
+
+
+def _fold_unsupported_imports(
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """The bounded ``unsupported.imports`` list of build-report.json, and the distinct count.
+
+    ``_make_input_images`` returns one row per module that imports a function. A game of
+    dozens of modules imports the same few thousand NIDs from each, so the row count grows
+    with modules times NIDs while the information (which functions the runtime lacks) grows
+    with the NIDs alone (#3362: 139,543 rows, 2,427 distinct, 26 MB). The report keeps one
+    row per distinct library, NID, name and classification, with ``module_count`` (how many
+    modules import it) in place of the per-module ``module`` field, sorted for a
+    deterministic report and cut at MAX_REPORT_IMPORT_ROWS. The second value is the distinct
+    count before the cut.
+    """
+    folded: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    modules: dict[tuple[str, str, str, str], set[str]] = {}
+    for row in rows:
+        key = (row["library"], row["nid"], row["name"] or "", row["classification"])
+        if key not in folded:
+            folded[key] = {name: value for name, value in row.items() if name != "module"}
+            modules[key] = set()
+        modules[key].add(row["module"])
+    listed = []
+    for key in sorted(folded)[:MAX_REPORT_IMPORT_ROWS]:
+        listed.append({**folded[key], "module_count": len(modules[key])})
+    return listed, len(folded)
+
+
 def _make_input_images(
     manifest: dict[str, Any],
     executable_path: Path,
@@ -2747,8 +2783,10 @@ def build_package(
             "make": {"command": make_display_name, "identity": make_identity},
             "compiler": {"command": cc_display_name, "identity": cc_identity},
         }
+        # One row per distinct import, not per importing module (#3362).
+        report_imports, distinct_imports = _fold_unsupported_imports(unsupported_imports)
         unsupported = {
-            "imports": unsupported_imports,
+            "imports": report_imports,
             "instructions": unsupported_instructions,
             "regions": unsupported_regions,
         }
@@ -2767,6 +2805,8 @@ def build_package(
             "aot_resume_entries": aot_resumes,
             "fallback_entries": len(unsupported_regions),
             "unsupported_import_count": len(unsupported_imports),
+            "unsupported_import_distinct_count": distinct_imports,
+            "unsupported_import_rows_omitted": distinct_imports - len(report_imports),
             "unsupported_instruction_count": len(unsupported_instructions),
             "unsupported_region_count": len(unsupported_regions),
             "static": _read_static_coverage(build_workspace / f"{selected_name}_recomp_coverage.json"),
