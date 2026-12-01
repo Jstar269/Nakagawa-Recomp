@@ -290,8 +290,8 @@ cleanly: the null-call policy hook is `v0 = 0, pc = ra`, and an ordinary miss is
 `v0 = 0, pc = pc + 8`. It asserts that the addresses generic dispatch used to hardcode,
 the retired alias and forced-completion sites included, are ordinary traffic.
 
-It builds the generic configuration only. `dispatch()` reads no title configuration since
-#363 deleted the alias collection, so a build against a title fixture would behave exactly
+It builds the generic configuration only. `dispatch()` reads no title configuration
+since #363 deleted the alias collection, so a build against a title fixture would behave exactly
 as the generic build and prove nothing; the selftest refuses such a build by name.
 `DispatchReadsNoTitleConfiguration` in `tools/test_title_runtime_config.py` fails when
 `src/rt/recomp.c` reads title configuration again. That change must bring back the
