@@ -852,7 +852,9 @@ The schema aid `assets/enhancement_package.schema.json` describes both versions:
 `$defs/version_1` or `$defs/version_2`. The second holds the names, limits and field rules above that a JSON Schema
 can state; rules that compare two places in a file (a site's interval ids, a boundary on a rewritten word, the fit of
 a `gate_phase` to its ratio) are the validator's alone. The validator is the authority, and a test keeps the aid's
-names equal to its own.
+names, numeric limits and text rules aligned in the hosted Python tests without optional dependencies.
+The whole-document check that the aid accepts validator-approved examples needs a Draft 2020-12 engine to
+evaluate references and conditional rules. It runs when the optional `jsonschema` package is installed.
 
 Two private files may sit beside a package and are never a package: `<disc_id>-60hz.candidates.json` (sites a tool
 proposed) and `<disc_id>-60hz.evidence.json` (the author's evidence for each site). Each takes the package's own file

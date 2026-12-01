@@ -10099,6 +10099,25 @@ class TestFormatVersion2(unittest.TestCase):
             del cell_schema["properties"]["transform"]
         self.assertEqual(csv_file, v1_file)
 
+        # Check numeric limits without an optional JSON Schema engine.
+        csv_props = defs["csv_file"]["properties"]
+        csv_cells = csv_props["cells"]["items"]["properties"]
+        for field, keyword, limit in (
+            (by_variable["properties"]["offset"], "maximum", ep.V2_SELECTOR_OFFSET_MAX),
+            (binary["properties"]["path"], "maxLength", ep.DATA_FILE_PATH_MAX),
+            (cell["properties"]["count"], "maximum", ep.V2_BINARY_COUNT_MAX),
+            (csv_props["path"], "maxLength", ep.DATA_FILE_PATH_MAX),
+            (csv_props["header_row"], "maximum", ep.CSV_HEADER_ROW_MAX),
+            (csv_props["first_data_row"], "maximum", ep.CSV_FIRST_DATA_ROW_MAX),
+            (csv_cells["column_index"], "maximum", ep.CSV_COLUMN_INDEX_MAX),
+            (csv_cells["rows"]["items"], "maximum", ep.CSV_ROW_INDEX_MAX),
+        ):
+            self.assertEqual(field[keyword], limit)
+        stock_rule = next(rule for rule in site["allOf"]
+                          if "stock_values" in rule.get("then", {}).get("properties", {}))
+        self.assertEqual(stock_rule["then"]["properties"]["stock_values"]["items"]["maximum"],
+                         ep.V2_STOCK_INTERVAL_MAX)
+
         # A note and the description: the same text rule as the validator's, on both sides of each limit.
         note = defs["note"]
         self.assertEqual((note["minLength"], note["maxLength"]), (1, ep.V2_NOTE_MAX))
@@ -10106,10 +10125,11 @@ class TestFormatVersion2(unittest.TestCase):
         # A JSON Schema pattern is an ECMA-262 one, where "$" is the end of the text and nothing
         # else; Python's "$" also matches before a final newline, so it is read here as "\Z".
         self.assertTrue(note["pattern"].endswith("$"))
+        self.assertNotIn(r"\s", note["pattern"])  # ECMA-262 and Python disagree on this shorthand.
         pattern = re.compile(note["pattern"][:-1] + r"\Z")
         for text in ("A label.", "x", "two words", "café label", "x" * 160, "x" * 161, "", " padded",
                      "padded ", "tab\there", "line\nbreak", "ends\n", "\x7f", "a\x7fb", " nbsp", "nbsp ",
-                     "a b", "\x00", " "):
+                     "a b", "\x00", " ", "\ufeffnote", "note\ufeff", "a\ufeffb", "\ufeff", "\u0085note"):
             with self.subTest(text=text):
                 towers = self._towers()
                 towers["sites"][0]["note"] = text
@@ -10120,6 +10140,22 @@ class TestFormatVersion2(unittest.TestCase):
                     accepted = False
                 in_aid = bool(pattern.search(text)) and note["minLength"] <= len(text) <= note["maxLength"]
                 self.assertEqual(in_aid, accepted)
+
+    def test_v2_description_text_matches_the_aid(self) -> None:
+        description = schema_aid(2)["properties"]["description"]
+        pattern = re.compile(description["pattern"].removesuffix("$") + r"\Z")
+        for text in ("\ufeffdescription", "description\ufeff", "\u0085description",
+                     "description ", "line\nbreak", "", "d" * 1024, "d" * 1025):
+            with self.subTest(text=text):
+                package = self._towers()
+                package["description"] = text
+                accepted = True
+                try:
+                    validate_package(package)
+                except EnhancementPackageError:
+                    accepted = False
+                self.assertEqual(accepted, bool(pattern.fullmatch(text))
+                                 and description["minLength"] <= len(text) <= description["maxLength"])
 
     def test_schema_aid_accepts_what_the_validator_accepts(self) -> None:
         """Checked with a JSON Schema validator: the aid is never stricter than the validator, and

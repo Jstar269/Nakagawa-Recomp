@@ -1251,7 +1251,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                     "data file")
         _check_id(entry["id"], f"{path}.id", seen_ids, "data file")
         file_path = entry["path"]
-        if not isinstance(file_path, str) or len(file_path) > 255 or not DATA_FILE_PATH_RE.match(file_path):
+        if not isinstance(file_path, str) or len(file_path) > DATA_FILE_PATH_MAX or not DATA_FILE_PATH_RE.match(file_path):
             fail(f"{path}.path", f"path {file_path!r} must be a relative disc path of plain names separated by '/'")
         digest = entry["sha256"]
         if not isinstance(digest, str) or not SHA256_HEX_RE.match(digest):
@@ -1262,8 +1262,8 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
         seen_files.add(key)
         if entry["format"] not in DATA_FILE_FORMATS:
             fail(f"{path}.format", f"Unknown data file format {entry['format']!r}; must be one of {sorted(DATA_FILE_FORMATS)}")
-        header_row = _check_int(entry["header_row"], f"{path}.header_row", 0, 255)
-        first_data_row = _check_int(entry["first_data_row"], f"{path}.first_data_row", 1, 256)
+        header_row = _check_int(entry["header_row"], f"{path}.header_row", 0, CSV_HEADER_ROW_MAX)
+        first_data_row = _check_int(entry["first_data_row"], f"{path}.first_data_row", 1, CSV_FIRST_DATA_ROW_MAX)
         if first_data_row <= header_row:
             fail(f"{path}.first_data_row", "first_data_row must come after header_row")
         cells = entry["cells"]
@@ -1282,7 +1282,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                     fail(f"{cpath}.column",
                          f"column {column!r} must be an ASCII header name matching {CSV_COLUMN_RE.pattern}")
             else:
-                column = _check_int(cell["column_index"], f"{cpath}.column_index", 0, 255)
+                column = _check_int(cell["column_index"], f"{cpath}.column_index", 0, CSV_COLUMN_INDEX_MAX)
             transform = cell["transform"]
             if not isinstance(transform, str) or transform not in DATA_TRANSFORMS:
                 fail(f"{cpath}.transform",
@@ -1296,7 +1296,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                 if not isinstance(rows, list) or not rows:
                     fail(f"{cpath}.rows", "rows must be a non-empty array of data-row indexes")
                 for ridx, row in enumerate(rows):
-                    _check_int(row, f"{cpath}.rows[{ridx}]", 0, 65535)
+                    _check_int(row, f"{cpath}.rows[{ridx}]", 0, CSV_ROW_INDEX_MAX)
                 if len(set(rows)) != len(rows):
                     fail(f"{cpath}.rows", "rows must not repeat")
             wanted = set(cell["rows"]) if "rows" in cell else None
@@ -1323,6 +1323,13 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
 SCHEMA_VERSION_2 = 2
 SUPPORTED_SCHEMA_VERSIONS = (SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION_2)
 V2_TARGET_INTERVAL = 1
+DATA_FILE_PATH_MAX = 255
+CSV_HEADER_ROW_MAX = 255
+CSV_FIRST_DATA_ROW_MAX = 256
+CSV_COLUMN_INDEX_MAX = 255
+CSV_ROW_INDEX_MAX = 65535
+V2_BINARY_COUNT_MAX = 256
+V2_SELECTOR_OFFSET_MAX = 1048576
 V2_STOCK_INTERVAL_MAX = 8
 V2_INTERVALS_MAX = 8
 V2_NOTE_MAX = 160
@@ -1540,7 +1547,7 @@ def _validate_logic_v2(logic: Any) -> tuple[dict[str, int], Any, set[tuple[str, 
                 fail("logic.selector.type", f"selector type must be one of {list(V2_SELECTOR_TYPES)}, "
                                             f"got {selector['type']!r}")
             size = DATA_TYPES[selector["type"]][0]
-            if _check_int(selector["offset"], "logic.selector.offset", 0, 1 << 20) % size:
+            if _check_int(selector["offset"], "logic.selector.offset", 0, V2_SELECTOR_OFFSET_MAX) % size:
                 fail("logic.selector.offset", f"offset {selector['offset']} is not aligned to its {size}-byte type")
     words: set[tuple[str, int]] = set()
     if "boundary" in logic:
@@ -1820,7 +1827,7 @@ def _validate_binary_data_file_v2(entry: dict[str, Any], path: str, *, rng_unmod
     _check_keys(entry, path, V2_BINARY_FILE_KEYS, ("id", "path", "sha256", "format", "cells"), "binary data file")
     _check_id(entry["id"], f"{path}.id", set(), "data file")
     file_path = entry["path"]
-    if not isinstance(file_path, str) or len(file_path) > 255 or not DATA_FILE_PATH_RE.match(file_path):
+    if not isinstance(file_path, str) or len(file_path) > DATA_FILE_PATH_MAX or not DATA_FILE_PATH_RE.match(file_path):
         fail(f"{path}.path", f"path {file_path!r} must be a relative disc path of plain names separated by '/'")
     if not isinstance(entry["sha256"], str) or not SHA256_HEX_RE.match(entry["sha256"]):
         fail(f"{path}.sha256", "sha256 must be a 64-character lowercase hex SHA-256 digest")
@@ -1838,7 +1845,7 @@ def _validate_binary_data_file_v2(entry: dict[str, Any], path: str, *, rng_unmod
         offset = _check_int(cell["offset"], f"{cpath}.offset", 0, V2_BINARY_OFFSET_MAX)
         if offset % size:
             fail(f"{cpath}.offset", f"offset {offset} is not aligned to its {size}-byte type")
-        count = _check_int(cell.setdefault("count", 1), f"{cpath}.count", 1, 256)
+        count = _check_int(cell.setdefault("count", 1), f"{cpath}.count", 1, V2_BINARY_COUNT_MAX)
         _cell_transform_v2(cell, cpath, rng_unmodified=rng_unmodified)
         lo, hi = offset, offset + size * count
         if any(lo < other_hi and other_lo < hi for other_lo, other_hi in spans):
