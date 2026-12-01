@@ -3122,6 +3122,8 @@ class TestSanitizedBringup(unittest.TestCase):
         native_stager=None,
         package_build=None,
         data_root: Path | None = None,
+        decrypt_with_disc_check: bool = False,
+        printed: list[str] | None = None,
     ):
         work_dir = work_root / "work"
         report_path = work_root / "bringup.json"
@@ -3149,6 +3151,8 @@ class TestSanitizedBringup(unittest.TestCase):
         )
         if data_root is not None:
             args.user_data_root = str(data_root)
+        if decrypt_with_disc_check:
+            args.decrypt_with_disc_check = True
 
         class FakeProcess:
             returncode = 0
@@ -3159,6 +3163,15 @@ class TestSanitizedBringup(unittest.TestCase):
                     "BOOT_EVENT phase=frame_present backend=offscreen frame=1\n"
                     "HOST_PRESENT_SUBMITTED f=1 buf=0x04000000 fmt=3 stride=512\n"
                 ), None
+
+        real_run, real_popen = subprocess.run, subprocess.Popen
+
+        def run_only_the_decryption_boundary(command, *run_args, **run_kwargs):
+            # The disc check's engine is the real one; every other child stays synthetic.
+            if Path(str(command[0])).stem == "nk_decrypt":
+                with mock.patch.object(subprocess, "Popen", real_popen):
+                    return real_run(command, *run_args, **run_kwargs)
+            return completed
 
         def fake_package_build(build_args, stage_observer=None):
             self.last_build_module_dir = build_args.module_dir
@@ -3222,9 +3235,14 @@ class TestSanitizedBringup(unittest.TestCase):
                     nk_cli, "_find_public_manifest",
                     return_value=(self.root / "synthetic-manifest.json", catalog_manifest),
                 ))
-            stack.enter_context(mock.patch.object(
-                nk_cli.subprocess, "run", return_value=completed
-            ))
+            if decrypt_with_disc_check:
+                stack.enter_context(mock.patch.object(
+                    nk_cli.subprocess, "run", side_effect=run_only_the_decryption_boundary
+                ))
+            else:
+                stack.enter_context(mock.patch.object(
+                    nk_cli.subprocess, "run", return_value=completed
+                ))
             stack.enter_context(mock.patch.object(
                 nk_cli.subprocess, "Popen", side_effect=fake_popen
             ))
@@ -3240,10 +3258,12 @@ class TestSanitizedBringup(unittest.TestCase):
                 stack.enter_context(mock.patch.object(
                     nk_cli, "NativeTitleStager", side_effect=native_stager
                 ))
-            with mock.patch("builtins.print"):
-                return nk_cli.cmd_bringup(args), json.loads(
-                    report_path.read_text(encoding="utf-8")
-                )
+            with mock.patch("builtins.print") as print_mock:
+                status = nk_cli.cmd_bringup(args)
+            if printed is not None:
+                printed.extend(" ".join(str(part) for part in call.args)
+                               for call in print_mock.call_args_list)
+            return status, json.loads(report_path.read_text(encoding="utf-8"))
 
     def test_multi_module_iso_modules_are_placed_by_the_guest_allocator(self):
         work_root = self.root / "multi-module-case"
@@ -3437,6 +3457,99 @@ class TestSanitizedBringup(unittest.TestCase):
         )
         self.assertEqual(report["stages"]["inspect"]["status"], "PASS", report)
         self.assertNotEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED", report)
+
+    def _sealed_disc(self, work_root: Path, *, eboot_tag: int | None = None):
+        """A synthetic disc whose program and one module are sealed for the built-in table.
+
+        Returns the image, the plain program and the plain module. The sealing recipe is
+        read at run time from the public table (test_psp_decrypt.seal_with_builtin_table);
+        no sealed bytes are stored. ``eboot_tag`` makes the program claim another tag.
+        """
+        from test_psp_decrypt import CC, seal_with_builtin_table
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        nk_cli.decrypt_tool.find_or_build_tool(nk_cli.ROOT)
+        work_root.mkdir(parents=True)
+        program = bytes(build_synthetic_iso_elf())
+        module = bytes(build_synthetic_decrypted_prx())
+        sealed_program = (seal_with_builtin_table(program) if eboot_tag is None
+                          else seal_with_builtin_table(program, header_tag=eboot_tag))
+        iso_path = work_root / "sealed.iso"
+        create_test_iso_with_modules(
+            iso_path, sealed_program,
+            sysdir_modules={"sealed.prx": seal_with_builtin_table(module)},
+            usrdir_modules={"plain.elf": module},
+            disc_id="ULUS99998", title="Synthetic Sealed Disc",
+        )
+        return iso_path, program, module
+
+    def test_bringup_disc_check_decrypts_the_disc_and_continues(self):
+        """--decrypt-with-disc-check runs the player's disc check, then the bring-up goes on.
+
+        Failing before: bring-up had no disc check, so an encrypted disc stopped at inspect
+        with advice to open it in the player first, which a launcher driving nk_cli had to
+        reimplement. The engine here is the real nk_decrypt; only the package build and the
+        launch are synthetic."""
+        iso_path, program, module = self._sealed_disc(self.root / "disc-check-case")
+        disc_folder = sorted(path.name for path in iso_path.parent.iterdir())
+
+        status, report = self._run_module_fixture(iso_path, self.root / "disc-check-off")
+        self.assertEqual(status, 1)
+        self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
+        self.assertIn("--decrypt-with-disc-check", nk_cli._bringup_human_summary(report))
+
+        printed: list[str] = []
+        work_root = self.root / "disc-check-on"
+        status, report = self._run_module_fixture(
+            iso_path, work_root, decrypt_with_disc_check=True, printed=printed,
+        )
+        self.assertEqual(status, 0, (report, printed))
+        self.assertEqual(report["reached_stage"], "launch")
+        self.assertEqual(report["failure_class"], "NONE")
+        self.assertEqual(report["counts"]["encrypted_modules"], 1)
+        # The decrypted files are in this run's own per-title folder and nowhere else.
+        decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program)
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        self.assertEqual(sorted(path.name for path in decrypted.iterdir()),
+                         ["EBOOT.elf", "sealed.prx"])
+        self.assertEqual(self.last_build_module_files["sealed.prx"], module)
+        self.assertEqual(sorted(path.name for path in iso_path.parent.iterdir()), disc_folder)
+        self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.", printed)
+        nk_cli.validate_bringup_report(report)
+        # The command line reaches that route by the documented flag, and only by it.
+        command = ["nk_cli.py", "bringup", str(iso_path), "--work-dir", str(work_root),
+                   "--report", str(work_root / "bringup.json")]
+        for extra, expected in ((["--decrypt-with-disc-check"], True), ([], False)):
+            with mock.patch.object(sys, "argv", command + extra), \
+                    mock.patch.object(nk_cli, "cmd_bringup", return_value=0) as bringup:
+                self.assertEqual(nk_cli.main(), 0)
+            self.assertIs(bringup.call_args.args[0].decrypt_with_disc_check, expected)
+
+    def test_bringup_disc_check_names_a_refusal_and_stops_at_the_boundary(self):
+        """A file the decryption boundary refuses stays encrypted and is named.
+
+        The program claims a system-software tag, so the boundary refuses it as
+        FIRMWARE_OUT_OF_SCOPE before any key is read; the bring-up then stops at its own
+        boundary for an encrypted program and decrypts nothing itself."""
+        iso_path, _program, module = self._sealed_disc(
+            self.root / "disc-check-refusal-case", eboot_tag=0x380290F0)
+        printed: list[str] = []
+        work_root = self.root / "disc-check-refusal"
+        status, report = self._run_module_fixture(
+            iso_path, work_root, decrypt_with_disc_check=True, printed=printed,
+        )
+        self.assertEqual(status, 1, (report, printed))
+        self.assertEqual(report["reached_stage"], "inspect")
+        self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
+        refusals = [line for line in printed if line.startswith("The disc check did not decrypt")]
+        self.assertEqual(len(refusals), 1, printed)
+        self.assertIn("EBOOT.elf [FIRMWARE_OUT_OF_SCOPE]", refusals[0])
+        self.assertIn("The disc check decrypted 1 of 2 encrypted file(s) on this disc.", printed)
+        decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual(sorted(path.name for path in decrypted.iterdir()), ["sealed.prx"])
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        nk_cli.validate_bringup_report(report)
 
     def test_cfw_loader_uses_user_original_and_excludes_patch_module(self):
         work_root = self.root / "cfw-loader-original-case"

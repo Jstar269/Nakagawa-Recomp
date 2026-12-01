@@ -547,7 +547,11 @@ python tools/nk_doctor.py --scope build
 ```
 
 For the Vulkan SDK, discovery is explicit and fail-closed: `-VulkanSdk` wins first, then
-`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. A usable
+`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. With none
+of those, the MSYS2 UCRT64 `vulkan-headers` and `vulkan-loader` packages of
+[section 1](#1-install-the-core-toolchain) are used, from the first usable prefix among a `ucrt64\bin`
+already on `PATH`, `MSYS_PATH` and `C:\msys64\ucrt64`. An explicit path or `VULKAN_SDK` that is not
+usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
@@ -610,7 +614,8 @@ developer's machine layout. The conventions in force are:
 - `C:\msys64\ucrt64\bin` — the MSYS2 UCRT64 install root used above. Tools accept
   an explicit location first (`-MsysPath`, `MSYS_PATH`, or a `gcc` already on
   `PATH`) and otherwise assume this default install.
-- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`.
+- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`; the
+  MSYS2 UCRT64 prefix above is tried after it.
 - `C:\Windows` — the Windows system directory, used only when `WINDIR` is unset
   (system font discovery).
 
@@ -756,7 +761,7 @@ Git history.
 ### Per-title decrypted input folder (standalone player and CLI)
 
 For the standalone player (`nakagawa_player.exe`) and `tools/nk_cli.py`:
-When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (the command-line tools decrypt nothing themselves):
+When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (those two decrypt nothing themselves). `nk_cli bringup --decrypt-with-disc-check` runs the same disc check first, with the same engine and the same refusals, into that folder of the data folder the bring-up builds into; a file the check refuses is named and stays encrypted:
 
 ```text
 <user data>/titles/<DISC_ID>/decrypted/
