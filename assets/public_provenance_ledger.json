@@ -72,6 +72,25 @@
       }
     },
     {
+      "path": ".devcontainer/Dockerfile",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "contributor-onboarding-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": ".devcontainer/devcontainer.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".editorconfig",
       "classification": "reviewed_configuration",
       "evidence": {
@@ -104,6 +123,14 @@
       }
     },
     {
+      "path": ".github/ISSUE_TEMPLATE/ace_mode_proposal.yml",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
       "classification": "reviewed_configuration",
       "evidence": {
@@ -121,6 +148,14 @@
     },
     {
       "path": ".github/ISSUE_TEMPLATE/feature_request.yml",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/game_report.yml",
       "classification": "reviewed_configuration",
       "evidence": {
         "source": "configuration review",
