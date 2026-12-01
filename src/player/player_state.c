@@ -1436,7 +1436,8 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
        item 4), with its own off switch in the library and each title (item 2). On, the line
        carries depth=32 (10.20). */
     {"depth", "32-bit depth",
-     "Less flicker where far surfaces meet. Uses GPU memory; the game receives changed pictures.",
+     "Far surfaces that nearly touch flicker less, but details drawn flat on a surface can "
+     "speckle. Uses more GPU memory. Save pictures show it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_depth_words, 0, false},
 };
 

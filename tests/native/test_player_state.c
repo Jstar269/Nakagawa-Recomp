@@ -12970,7 +12970,7 @@ static void test_play_mode_depth_settings(void) {
     assert(depth->fresh == 0 && depth->value_count == 2 && strcmp(depth->key, "depth") == 0 &&
            strcmp(depth->name, "32-bit depth") == 0 && !depth->ace_only);
     assert(strstr(depth->sentence, "flicker") != NULL && strstr(depth->sentence, "GPU memory") != NULL &&
-           strstr(depth->sentence, "game receives changed pictures") != NULL);
+           strstr(depth->sentence, "Save pictures show it too.") != NULL);
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 1), "On") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 0), "Off") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 32), "Off") == 0);
