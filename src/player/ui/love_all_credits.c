@@ -34,7 +34,7 @@ const LoveAllCredit g_love_all_credits[] = {
     {LOVE_ALL_ENTRY, "PPSSPP MP3 low-level decode",
      NULL},
     {LOVE_ALL_ENTRY, "pataport",
-     "Alessio Giacobbe (AlessioGiacobbe), Danilo Civati (CDanilo25) and the pataport contributors"},
+     "Alessio Giacobbe (AlessioGiacobbe) and the pataport contributors"},
     {LOVE_ALL_ENTRY, "JPCSP",
      "the jpcsp authors"},
     {LOVE_ALL_ENTRY, "uOFW",

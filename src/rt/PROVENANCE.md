@@ -320,11 +320,13 @@ Created in this repository. The code moved out of a sal063-lineage file, so the 
 
 [pataport](https://github.com/AlessioGiacobbe/pataport) is a port built on Nakagawa Recomp, licensed
 GPL-3.0-or-later (its `LICENSE`, its README badge and the SPDX line of each file below). Nothing here has sal063
-or PPSSPP lineage. The dialog was written in pataport by Danilo Civati (CDanilo25; commit
+or PPSSPP lineage. Authors, from pataport's history at the pin: Danilo Civati (CDanilo25) alone wrote the three
+imported files and the changes to `gui.c`, `hle_route.c`, `recomp.h`, `sched.c` and the `Makefile` (commit
 `ca70c962263fb37ad25649112a7a5fa1e0c0d3c8`, 2026-11-04, "msgdialog: draw the PSP message dialog in the game
-window", whose message carries `Assisted-by: ZCode (GLM-5.3-Flash)`). The pin for everything below is
-`8c47d59a93d52e25e4611635311ae8b0e7428bd5` (Alessio Giacobbe, AlessioGiacobbe: "msgdialog: read the message only
-within its 512-byte field"). The imported files' headers read "Copyright (C) 2026 the Nakagawa Recomp authors", as
+window", whose message carries `Assisted-by: ZCode (GLM-5.3-Flash)`, the only commit that touches those three
+files); in `hle_utility.c` the dialog flow is his and the 512-byte bound on the message is Alessio Giacobbe's
+(AlessioGiacobbe; commit `8c47d59a93d52e25e4611635311ae8b0e7428bd5`, "msgdialog: read the message only within its
+512-byte field"). pataport is Alessio Giacobbe's repository. The pin for everything below is `8c47d59a`. The imported files' headers read "Copyright (C) 2026 the Nakagawa Recomp authors", as
 upstream wrote them; the notices are kept unchanged, and this manifest and `CREDITS.md` record that the files are
 pataport's work.
 
@@ -335,8 +337,8 @@ pataport's work.
 | `msgdialog_overlay.c` | imported byte-identical | `src/rt/msgdialog_overlay.c` | `7ec30b125f1064d09ed608a8f0bcd1974d09ae37` | `786f1d2772fd4fe33ce06668785890beca6ebda088e7b1e34c287353ae378cce` |
 | `msgdialog_overlay.h` | imported byte-identical | `src/rt/msgdialog_overlay.h` | `1ffeae84e38e74e252f3bf7ae5dd6304ef0788a4` | `92b813023cd02c9a97e41978f92c2cc47401ab29ddf8c4215dd621b803b7a8fd` |
 | `../../tests/native/msgdialog_overlay_selftest.c` | imported byte-identical | `tests/native/msgdialog_overlay_selftest.c` | `bd468542d78560ff465bf743c8dc9922dcbc8b6f` | `767f5967ba99fbc0c51556e4d7ce5b26cd3f6bdf6285bf8b8b915e887f4c6745` |
-| `dialog_ui.c` | adapted + LOCAL DELTA: a new file. From upstream: the instance and session structure (reset, open, press, pad; a session returned to idle with its held pad state kept) and `savelist_overlay_pad`'s button table and rising-edge line, which follow `msgdialog_overlay_pad`. New here: the save list's rows, cursor and questions, one press per pad sample, the policy (`dialog_ui_wanted`) and the cancel rule. Its header carries the modification note. | `src/rt/msgdialog_overlay.c` | `7ec30b125f1064d09ed608a8f0bcd1974d09ae37` | not pinned: the file changes with the project |
-| `dialog_ui.h` | adapted + LOCAL DELTA: a new file. From upstream: the shape and names of the instance API and the session API (open request, poll, abandon, active, view) and the held-pad rule. New here: every save-list type and rule. Its header carries the modification note. | `src/rt/msgdialog_overlay.h` | `1ffeae84e38e74e252f3bf7ae5dd6304ef0788a4` | not pinned: the file changes with the project |
+| `dialog_ui.c` | adapted + LOCAL DELTA: a new file. From upstream: the instance and session structure (reset, open, press, pad; a session returned to idle with its held pad state kept) and `savelist_overlay_pad`'s button table and rising-edge line, which follow `msgdialog_overlay_pad`. New here: the save list's rows, cursor and questions, one press per pad sample and the cancel rule. Its header carries the modification note. | `src/rt/msgdialog_overlay.c` | `7ec30b125f1064d09ed608a8f0bcd1974d09ae37` | not pinned: the file changes with the project |
+| `dialog_ui.h` | adapted + LOCAL DELTA: a new file. From upstream: the shape and names of the instance API and the session API (open request, poll, abandon, active, view) and the held-pad rule. New here: every save-list type and rule, and the policy (`dialog_ui_wanted`). Its header carries the modification note. | `src/rt/msgdialog_overlay.h` | `1ffeae84e38e74e252f3bf7ae5dd6304ef0788a4` | not pinned: the file changes with the project |
 | `../../tests/native/dialog_ui_selftest.c` | adapted + LOCAL DELTA: a new file. From upstream: the `CHECK` macro, the check and failure counters and the `units()` helper. New here: every case. Its header carries the modification note. | `tests/native/msgdialog_overlay_selftest.c` | `bd468542d78560ff465bf743c8dc9922dcbc8b6f` | not pinned: the file changes with the project |
 
 ### Hunks adapted into existing files
@@ -347,12 +349,12 @@ here only.
 
 | File | Kind | Upstream file | What is adapted |
 | --- | --- | --- | --- |
-| `hle_utility.c` | adapted hunks | `src/rt/hle_utility.c` | In `utility_dialog_update`, the `msg_poll` flow: a message dialog the window shows stays RUNNING and each Update polls the answer. Closing an open request on Abort and ShutdownStart. The shape of `msg_dialog_open_session`. The message's bound to its field `[+0x3c, +0x23c)`. Not taken: upstream's UTF-16 message reader and its scripted answers (`SR_MSGDIALOG_SCRIPT`, `SR_MSGDIALOG_TEXT`); the reader here is new. |
-| `hle_route.c` | adapted hunk | `src/rt/hle_route.c` | In `sr_ctrl_sample`: the open dialog takes the pad beside the keyboard, and a sample it took counts as read. |
-| `gui.c` | adapted hunks | `src/rt/gui.c` | In `sr_gui_feed_keyboard`, the key-routing switch (arrows, Enter, Esc, typed X and Z) and the text claim; in `gui_pause_busy_reason`, the refusal line. Not taken: upstream's CPU-path painting. |
-| `recomp.h` | copied line | `src/rt/recomp.h` | `SR_PAUSE_REFUSED_DIALOG` in `SrPauseVerdict`. |
-| `sched.c` | copied lines | `src/rt/sched.c` | The `"dialog"` reason name and the pass-through of `SR_PAUSE_REFUSED_DIALOG`. |
-| `../../mk/selftests.mk` | adapted hunk | `Makefile` | The `msgdialog-overlay-selftest` target: its recipe and its comment. |
+| `hle_utility.c` | copied and adapted hunks | `src/rt/hle_utility.c` | Copied, calls renamed (Danilo Civati): in `utility_dialog_update`, the `msg_poll` branch and the poll block under it, by which a message dialog the window shows stays RUNNING and each Update polls the answer. Adapted (Danilo Civati): closing an open request on Abort and ShutdownStart, and the shape of `msg_dialog_open_session`. Adapted (Alessio Giacobbe): the message's bound to its field `[+0x3c, +0x23c)`. Not taken: upstream's UTF-16 message reader and its scripted answers (`SR_MSGDIALOG_SCRIPT`, `SR_MSGDIALOG_TEXT`); the reader here is new. |
+| `hle_route.c` | adapted hunk | `src/rt/hle_route.c` | Danilo Civati: in `sr_ctrl_sample`, the open dialog takes the pad beside the keyboard, and a sample it took counts as read. |
+| `gui.c` | copied and adapted hunks | `src/rt/gui.c` | Copied, calls renamed (Danilo Civati): in `sr_gui_feed_keyboard`, the dialog's key-routing switch (arrows, Enter, Esc, typed X and Z). Adapted (Danilo Civati): the text claim, and the refusal line in `gui_pause_busy_reason`. Not taken: upstream's CPU-path painting. |
+| `recomp.h` | copied line | `src/rt/recomp.h` | Danilo Civati: `SR_PAUSE_REFUSED_DIALOG` in `SrPauseVerdict`. |
+| `sched.c` | copied lines | `src/rt/sched.c` | Danilo Civati: the `"dialog"` reason name and the pass-through of `SR_PAUSE_REFUSED_DIALOG`. |
+| `../../mk/selftests.mk` | adapted hunk | `Makefile` | Danilo Civati: the `msgdialog-overlay-selftest` target, its recipe and its comment. |
 
 Not imported: pataport's painter (`src/rt/msgdialog_overlay_paint.c`, `.h`) and its selftest, which were not read
 for this work. The dialog is drawn by the in-game UI pass instead (`gpu_sdl3vk/ace_ui.c`, written against this
@@ -372,6 +374,7 @@ project.
 | The 572, 580 and 708-byte block versions; a visible dialog reports status 2 until it ends; Abort | Recorded on a PSP by pspautotests (`tests/utility/dialog/sizes.expected`, `tests/utility/msgdialog/abort.expected`), as `hle_utility.c` already cites |
 | The dialog waits for a person instead of answering at once | A project choice for an interactive window; the answer given at once stays for every run nobody watches |
 | The message bytes are read as UTF-8 | A project choice, UNMEASURED: the SDK says only `char` |
+| A list whose parameter block or `saveNameList` the game rewrites while it is open finishes cancelled; a list dialog with no `saveNameList` shows `saveName`'s save as its one row | A project choice, UNMEASURED: what a PSP does in either case is not known |
 | Circle answers No on a yes/no dialog and does nothing on an OK dialog; an error dialog shows `Game error 0x...` | A project choice taken with the pataport import, UNMEASURED; the SDK also names a BACK answer (3) that is never written |
 | Option bit `0x80` on a 708-byte block takes Circle away | PPSSPP alone: a second-tier cell, PPSSPP-derived, not PSP-measured (below) |
 | The savedata list's rows and focus row | Unchanged: as `savedata.c` already documents (PPSSPP as the behaviour reference, UNMEASURED) |
