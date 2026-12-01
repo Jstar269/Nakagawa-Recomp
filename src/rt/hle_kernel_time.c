@@ -320,12 +320,12 @@ static void sysclock_note_derived(const char *name, uint64_t clock, int *noted) 
 /* Shared by both forms once the clock is read. PSP-3000 measured, case
  * sysclock-null (#3429): with one output NULL the call returns 0 and writes the
  * other; with the seconds output NULL the microseconds output gets the whole
- * microsecond count, not the remainder. Those NULL cells were measured at
- * 1234567890 us only; a NULL microseconds output at other clocks follows the
- * issue's reading ("With the microseconds output NULL, the seconds output gets
- * the whole seconds"), extrapolated from that one value. Unmeasured, so refused as before: both
- * outputs NULL, and a NULL seconds output with a clock of 2^32 us or more.
- * Every non-NULL output is validated before either write. */
+ * microsecond count, not the remainder. Both NULL-output cells were measured
+ * at 1234567890 us only; at other clocks (below 2^32 for a NULL seconds output)
+ * both are extrapolated from that one value. Unmeasured, so refused as before:
+ * both outputs NULL, and a NULL seconds output with a clock of 2^32 us or more.
+ * Every non-NULL output is validated before either write; an unwritable one
+ * refuses the whole call (runtime policy, unmeasured). */
 static uint32_t sysclock_store(const char *name, int *noted, uint64_t clock,
                                uint32_t sec_out, uint32_t usec_out) {
     if ((!sec_out && !usec_out) ||

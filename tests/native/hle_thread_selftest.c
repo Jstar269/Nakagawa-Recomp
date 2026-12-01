@@ -21728,6 +21728,22 @@ static void test_kernel_import_sweep_sysclock_conversion(void) {
     cpu.r[6] = 0u;
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0x800200d3u,
            "SysClock2USec keeps the refusal for unmeasured NULL seconds and microseconds outputs");
+    /* An unwritable non-NULL output refuses the whole call before either write (runtime
+     * policy, unmeasured), with the other output valid or NULL. */
+    {
+        const uint32_t bad_out = 0x0bfffffeu; /* 4-byte output crosses the guest-memory end */
+        const uint32_t pairs[4][2] = {
+            {bad_out, high_out}, {low_out, bad_out}, {bad_out, 0u}, {0u, bad_out},
+        };
+        for (size_t i = 0; i < 4u; ++i) {
+            cpu.r[4] = clock;
+            cpu.r[5] = pairs[i][0];
+            cpu.r[6] = pairs[i][1];
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0x800200d3u &&
+                       MEM_R32(low_out) == sentinel && MEM_R32(high_out) == sentinel,
+                   "SysClock2USec refuses an unwritable seconds or microseconds output and writes neither");
+        }
+    }
     MEM_W32(clock + 4u, 1u); /* 2^32 + 1234567890 us */
     cpu.r[4] = clock;
     cpu.r[5] = 0u;
@@ -21850,6 +21866,23 @@ static void test_unregistered_batch_sysclock_wide(void) {
     cpu.r[7] = 0u;
     expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0x800200d3u,
            "SysClock2USecWide keeps the refusal for unmeasured NULL seconds and microseconds outputs");
+    /* An unwritable non-NULL output refuses the whole call before either write (runtime
+     * policy, unmeasured), with the other output valid or NULL. */
+    {
+        const uint32_t bad_out = 0x0bfffffeu; /* 4-byte output crosses the guest-memory end */
+        const uint32_t pairs[4][2] = {
+            {bad_out, WIDE_HIGH_OUT}, {WIDE_LOW_OUT, bad_out}, {bad_out, 0u}, {0u, bad_out},
+        };
+        for (size_t i = 0; i < 4u; ++i) {
+            cpu.r[4] = 1234567890u;
+            cpu.r[5] = 0u;
+            cpu.r[6] = pairs[i][0];
+            cpu.r[7] = pairs[i][1];
+            expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0x800200d3u &&
+                       MEM_R32(WIDE_LOW_OUT) == sentinel && MEM_R32(WIDE_HIGH_OUT) == sentinel,
+                   "SysClock2USecWide refuses an unwritable seconds or microseconds output and writes neither");
+        }
+    }
     cpu.r[4] = 1234567890u;
     cpu.r[5] = 1u; /* 2^32 + 1234567890 us */
     cpu.r[6] = 0u;
