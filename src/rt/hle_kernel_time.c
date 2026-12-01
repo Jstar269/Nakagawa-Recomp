@@ -321,14 +321,13 @@ static void sysclock_note_derived(const char *name, uint64_t clock, int *noted) 
  * sysclock-null (#3429): with one output NULL the call returns 0 and writes the
  * other. With the seconds output NULL the microseconds output gets the low
  * 32 bits of the clock, including the high-clock cells measured in boot 292.
- * Both outputs NULL stays a refusal: the pointer form hung in boot 292 and
+ * Both outputs NULL stops the run by name: the pointer form hung in boot 292 and
  * the Wide form was not run.
  * Every non-NULL output is validated before either write; an unwritable one
  * refuses the whole call (runtime policy, unmeasured). */
 static uint32_t sysclock_store(const char *name, int *noted, uint64_t clock,
                                uint32_t sec_out, uint32_t usec_out) {
-    if ((!sec_out && !usec_out) ||
-        (sec_out && !sr_guest_span_writable(sec_out, 4u)) ||
+    if ((sec_out && !sr_guest_span_writable(sec_out, 4u)) ||
         (usec_out && !sr_guest_span_writable(usec_out, 4u)))
         return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
     sysclock_note_derived(name, clock, noted);
@@ -343,6 +342,8 @@ static uint32_t sysclock_store(const char *name, int *noted, uint64_t clock,
  * &clock.low/&clock.hi at 1234567890 us). */
 static uint32_t h_SysClock2USec(CpuState *s) {
     (void)s;
+    if (!A1 && !A2)
+        return hle_unmodelled_stop("sceKernelSysClock2USec", "both output pointers are NULL");
     if (!A0 || !sr_guest_span_readable(A0, 8u))
         return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
     static int noted;
@@ -356,6 +357,8 @@ static uint32_t h_SysClock2USec(CpuState *s) {
  * outputs and the split cells named at sysclock_clock_measured. */
 static uint32_t h_SysClock2USecWide(CpuState *s) {
     (void)s;
+    if (!A2 && !A3)
+        return hle_unmodelled_stop("sceKernelSysClock2USecWide", "both output pointers are NULL");
     static int noted;
     uint64_t clock = (uint64_t)A0 | ((uint64_t)A1 << 32);
     return sysclock_store("sceKernelSysClock2USecWide", &noted, clock, A2, A3);

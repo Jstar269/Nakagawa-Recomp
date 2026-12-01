@@ -21725,8 +21725,10 @@ static void test_kernel_import_sweep_sysclock_conversion(void) {
     cpu.r[4] = clock;
     cpu.r[5] = 0u;
     cpu.r[6] = 0u;
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0x800200d3u,
-           "SysClock2USec keeps the refusal for NULL seconds and microseconds outputs");
+    const uint32_t null_output_stops = sr_hle_test_unmodelled_stops();
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC);
+    expect(sr_hle_test_unmodelled_stops() == null_output_stops + 1u,
+           "SysClock2USec stops by name when both output pointers are NULL");
     /* An unwritable non-NULL output refuses the whole call before either write (runtime
      * policy, unmeasured), with the other output valid or NULL. */
     {
@@ -21863,8 +21865,10 @@ static void test_unregistered_batch_sysclock_wide(void) {
     cpu.r[5] = 0u;
     cpu.r[6] = 0u;
     cpu.r[7] = 0u;
-    expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0x800200d3u,
-           "SysClock2USecWide keeps the refusal for NULL seconds and microseconds outputs");
+    const uint32_t null_output_stops = sr_hle_test_unmodelled_stops();
+    (void)sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE);
+    expect(sr_hle_test_unmodelled_stops() == null_output_stops + 1u,
+           "SysClock2USecWide stops by name when both output pointers are NULL");
     /* An unwritable non-NULL output refuses the whole call before either write (runtime
      * policy, unmeasured), with the other output valid or NULL. */
     {
