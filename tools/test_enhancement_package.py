@@ -509,6 +509,31 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                 verify_and_resolve_sites(package, executable_sha256=digest, symbol_to_addr={},
                                          read_words_fn=unexpected_read)
 
+    def test_experimental_with_sites_cannot_resolve_as_an_aot_package(self) -> None:
+        word = _jal(0x08802000)
+        package = dict(
+            self._experimental_package(),
+            game_version="1.00",
+            sites=[{"id": "camera_clip", "function": "update_camera", "insn_offset": 0,
+                    "stock_digest": compute_stock_words_digest([word]), "transform": "clip_x_widen",
+                    "clip_register": "v0", "clip_offsets": [640, 448]}],
+        )
+        stock = {key: value for key, value in package.items()
+                 if key not in ("status", "experimental_reason", "guest_addresses", "frame_input_writes")}
+        site = 0x08801000
+        symbols = {"update_camera": site}
+
+        def read_words(address: int, count: int) -> list[int] | None:
+            return [word] if (address, count) == (site, 1) else None
+
+        digest = package["executable_sha256"]
+        self.assertIn(site, verify_and_resolve_sites(stock, executable_sha256=digest,
+                                                   symbol_to_addr=symbols, read_words_fn=read_words))
+        with self.assertRaisesRegex(EnhancementPackageError,
+                                    r"^status: Experimental package .* has no runtime support"):
+            verify_and_resolve_sites(package, executable_sha256=digest, symbol_to_addr=symbols,
+                                     read_words_fn=read_words)
+
     def test_experimental_write_requires_a_declared_write_address(self) -> None:
         for address in ("0x08801002", "0x08801004"):
             with self.subTest(address=address):
@@ -537,6 +562,33 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         package = self._experimental_package()
         package["guest_addresses"].append(dict(package["frame_input_writes"][0], width=2))
         with self.assertRaisesRegex(EnhancementPackageError, r"^frame_input_writes\[0\]\.address:.*duplicate"):
+            validate_package(package)
+
+    def test_experimental_addresses_must_fit_in_canonical_psp_memory(self) -> None:
+        for address in ("0x00000000", "0xfffffffc", "0x041ffffe", "0x0a000000", "0x48801000", "0x04200000"):
+            with self.subTest(address=address):
+                package = self._experimental_package()
+                package["frame_input_writes"][0]["address"] = address
+                with self.assertRaisesRegex(
+                    EnhancementPackageError, rf"^frame_input_writes\[0\]\.address: {address} .*outside",
+                ):
+                    validate_package(package)
+
+    def test_experimental_addresses_accept_each_canonical_region_boundary(self) -> None:
+        for first, end in ((0x00010000, 0x00014000), (0x04000000, 0x04200000), (0x08000000, 0x0A000000)):
+            for width in (1, 2, 4):
+                for address in (first, end - width):
+                    with self.subTest(address=f"{address:#010x}", width=width):
+                        package = self._experimental_package()
+                        package["guest_addresses"][0].update(address=f"{address:#010x}", width=width)
+                        self.assertEqual(validate_package(package), package)
+
+    def test_experimental_addresses_must_be_naturally_aligned(self) -> None:
+        package = self._experimental_package()
+        package["frame_input_writes"][0]["address"] = "0x08801001"
+        with self.assertRaisesRegex(
+            EnhancementPackageError, r"^frame_input_writes\[0\]\.address: 0x08801001 .*naturally aligned",
+        ):
             validate_package(package)
 
     def test_experimental_memory_fields_are_category_specific(self) -> None:

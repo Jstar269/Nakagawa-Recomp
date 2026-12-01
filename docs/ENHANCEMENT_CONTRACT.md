@@ -261,7 +261,11 @@ while they are brought into scope. The native aiming work tracks the first inten
   an `access` of `read` or `write`, and a one-line `purpose`. Use `frame_input_writes` for full `write`
   declarations driven by host input each frame. Use `guest_addresses` for other declarations. Declare each
   address and access pair once across both lists. Each access must match the declared address, width and
-  direction. The complete range must be valid guest memory.
+  direction. The address must be naturally aligned (divisible by its width in bytes). The
+  complete byte range, including the last byte, must fit in one of these canonical PSP regions:
+  RAM `0x08000000`–`0x09ffffff`, VRAM `0x04000000`–`0x041fffff` or scratchpad
+  `0x00010000`–`0x00013fff`. The declaration format excludes extended RAM, uncached aliases
+  and other mirrors, including VRAM mirrors.
 - **Opt-in and evidence.** Experimental packages start off. Wherever the player offers an enable control,
   show **Experimental** and the reason beside it. These packages cannot apply in Authentic mode, in a
   hardware-oracle run or in a correctness run. Results with them enabled cannot support a compatibility
@@ -284,8 +288,9 @@ per-frame writes in `sr_vblank_tick()` in `src/rt/hle_display.c`, after the fram
 Enhancement packages are declared as versioned JSON manifests adhering to `assets/enhancement_package.schema.json` and validated by the normative hand-written validator in `tools/enhancement_package.py`.
 
 Section 5.2 defines `status`, `experimental_reason`, `guest_addresses` and `frame_input_writes`. The schema
-checks their shape, allowed categories and required fields. The validator also checks range bounds and duplicate
-address and access pairs. Errors name the invalid field or list entry.
+checks their shape, allowed categories and required fields. The validator also checks that each range fits wholly
+within one of the canonical regions in section 5.2, that the start address is divisible by the width, and that
+each address and access pair is unique. Range and alignment errors name the field and address.
 
 The declaration schema is kept lean and focused on core metadata and capability requests:
 

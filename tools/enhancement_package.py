@@ -223,6 +223,14 @@ ROOT_KEYS = frozenset({
 
 EXPERIMENTAL_MEMORY_CATEGORIES = frozenset({"guest_memory_code_hook", "camera_projection_override"})
 EXPERIMENTAL_ADDRESS_KEYS = frozenset({"address", "width", "access", "purpose"})
+# Canonical physical windows from src/rt/recomp.h and src/rt/nksnap.c.
+# The declaration contract stops at the user-memory limit documented in
+# docs/PORTING.md, before the extra RAM the runtime arena can back.
+EXPERIMENTAL_MEMORY_RANGES = (
+    (0x00010000, 0x00014000),  # Scratchpad
+    (0x04000000, 0x04200000),  # VRAM
+    (0x08000000, 0x0A000000),  # RAM
+)
 
 REQUIRED_ROOT_KEYS = frozenset({
     "schema_version",
@@ -492,8 +500,12 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
             width = item["width"]
             if not _is_int(width) or width not in (1, 2, 4):
                 fail(f"{path}.width", "expected a width of 1, 2 or 4 bytes")
-            if int(address, 16) + width > 1 << 32:
-                fail(f"{path}.address", "the declared range exceeds the 32-bit guest address space")
+            start = int(address, 16)
+            end = start + width
+            if not any(lo <= start and end <= hi for lo, hi in EXPERIMENTAL_MEMORY_RANGES):
+                fail(f"{path}.address", f"{address} with width {width} is outside the allowed PSP memory ranges")
+            if start % width:
+                fail(f"{path}.address", f"{address} is not naturally aligned for width {width}")
             access = item["access"]
             if access not in access_modes:
                 fail(f"{path}.access", f"expected {' or '.join(access_modes)}")
