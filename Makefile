@@ -302,6 +302,55 @@ RUNTIME_OPT ?= -O0
 PERF_AOT_INSTRUCTIONS ?= 0
 CFLAGS     ?= $(RUNTIME_OPT) -fno-strict-aliasing -Isrc/rt -Isrc/core $(SDL3_INC_FLAGS) $(VULKAN_INC_FLAGS) -DSR_SDL3VK -D_CRT_SECURE_NO_WARNINGS -Wall -Wextra
 override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED -DPERF_AOT_INSTRUCTIONS=$(PERF_AOT_INSTRUCTIONS)
+
+# ---------------------------------------------------------------------------
+# Application identity (#3395; docs/FORKING.md, "Give your build its own name").
+#
+# APP_NAME (the display name) and APP_ID (the application ID, such as Example.Port) rename
+# the build: its captions, taskbar and desktop IDs, shortcuts, per-user folders and stored
+# login become its own, so it installs and runs beside a Nakagawa Recomp install. With
+# neither set, nothing below runs or adds a flag, and the build is Nakagawa Recomp exactly
+# as before. The defaults are the block in src/core/nk_platform.h; tools/build_profile.py
+# validates the two settings and derives every define, the same for CMake.
+#
+# The two come from the make command line (or a line in this Makefile), else from
+# NK_APP_NAME and NK_APP_ID in the environment: the names the release tools read, and what
+# a renamed player hands the builds it starts. APP_NAME and APP_ID in the environment are
+# not read, because CI systems export unrelated values under those names.
+# ---------------------------------------------------------------------------
+NK_APP_NAME_SETTING := $(or $(if $(filter command% file override,$(origin APP_NAME)),$(APP_NAME)),$(NK_APP_NAME))
+NK_APP_ID_SETTING := $(or $(if $(filter command% file override,$(origin APP_ID)),$(APP_ID)),$(NK_APP_ID))
+ifneq ($(strip $(NK_APP_NAME_SETTING)$(NK_APP_ID_SETTING)),)
+# Nothing but these characters reaches the command line below; build_profile.py checks the rest.
+nk_app_identity_chars := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ + -
+nk_app_identity_strip = $(if $(1),$(call nk_app_identity_strip,$(wordlist 2,$(words $(1)),$(1)),$(subst $(firstword $(1)),,$(2))),$(2))
+NK_APP_IDENTITY_REJECTED := $(strip $(call nk_app_identity_strip,$(nk_app_identity_chars),$(NK_APP_NAME_SETTING)$(NK_APP_ID_SETTING)))
+ifneq ($(NK_APP_IDENTITY_REJECTED)$(findstring $(NEWLINE),$(NK_APP_NAME_SETTING)$(NK_APP_ID_SETTING)),)
+$(error APP_IDENTITY_INVALID_CHARACTER: APP_NAME may hold ASCII letters, digits, single spaces and . _ + - only, and APP_ID letters, digits and dots; not allowed here: $(or $(NK_APP_IDENTITY_REJECTED),a line break))
+endif
+NK_APP_IDENTITY_ANSWER := $(shell "$(PYTHON)" tools/build_profile.py app-identity --format make --name "$(NK_APP_NAME_SETTING)" --id "$(NK_APP_ID_SETTING)")
+ifeq ($(firstword $(NK_APP_IDENTITY_ANSWER)),ERROR)
+$(error $(wordlist 2,$(words $(NK_APP_IDENTITY_ANSWER)),$(NK_APP_IDENTITY_ANSWER)))
+endif
+ifneq ($(firstword $(NK_APP_IDENTITY_ANSWER)),OK)
+$(error APP_IDENTITY_UNRESOLVED: "$(PYTHON)" tools/build_profile.py app-identity gave no answer, so APP_NAME and APP_ID cannot be checked; a renamed build is never built with Nakagawa Recomp's identity instead)
+endif
+# Empty when the two settings are the upstream's own values: that is the default build.
+NK_APP_IDENTITY_FLAGS := $(wordlist 2,$(words $(NK_APP_IDENTITY_ANSWER)),$(NK_APP_IDENTITY_ANSWER))
+ifneq ($(NK_APP_IDENTITY_FLAGS),)
+ifeq ($(NK_TARGET),android)
+$(error APP_IDENTITY_UNSUPPORTED_TARGET: an Android build takes its identity from the Gradle project (applicationId), which APP_NAME and APP_ID do not change)
+endif
+override CFLAGS += $(NK_APP_IDENTITY_FLAGS)
+# The recipes' Python tools (the version resource, staging, the installer) and every nested
+# make read the same two values.
+export NK_APP_NAME := $(NK_APP_NAME_SETTING)
+export NK_APP_ID := $(NK_APP_ID_SETTING)
+# Part of the player's identity stamp (mk/pipeline.mk), so the player and the version
+# resources are rebuilt when the build is renamed, and again when it is not.
+NK_APP_IDENTITY_STAMP_SUFFIX := -$(NK_APP_ID_SETTING)-$(subst $(SPACE),_,$(NK_APP_NAME_SETTING))
+endif
+endif
 # The extracted HST archive tree has a title-specific extracted-data census
 # (HST: 56,672 files). The generic build has no census (0 = disabled); a
 # title-configured build carries the expectation via runtime_bindings

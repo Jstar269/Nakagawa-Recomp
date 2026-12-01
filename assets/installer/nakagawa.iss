@@ -3,7 +3,8 @@
 ;
 ; Per-user Windows installer for Nakagawa Recomp (#2208). Built by tools/build_installer.py with the
 ; Inno Setup version pinned in assets/upstream/innosetup.lock.json, from the folder a release ZIP unpacks to.
-; The compiler is passed: PackageDir, AppVersion, IconFile, TouchDate, TouchTime.
+; The compiler is passed: PackageDir, AppVersion, IconFile, TouchDate, TouchTime, and the build's identity
+; (AppName, AppUserModelID, AppIdGuid, DataFolder: build_installer.identity_defines, from src/core/nk_platform.h).
 ;
 ; What this installer does and does not do (the rules are pinned by tools/test_installer.py):
 ;   - Per user, no administrator: nothing is written under Program Files, HKLM or any all-users folder.
@@ -34,7 +35,20 @@
   #error TouchTime is required (HH:MM:SS, from SOURCE_DATE_EPOCH)
 #endif
 
-#define AppName "Nakagawa Recomp"
+; The identity is the build's (#3395): this script names none, so a renamed build's Setup installs beside a
+; Nakagawa Recomp install with its own name, shortcuts, uninstall entry and data folder.
+#ifndef AppName
+  #error AppName is required (the build's display name, NK_APP_NAME)
+#endif
+#ifndef AppUserModelID
+  #error AppUserModelID is required (the player's taskbar identity, NK_APP_USER_MODEL_ID)
+#endif
+#ifndef AppIdGuid
+  #error AppIdGuid is required (this installer's AppId, without braces)
+#endif
+#ifndef DataFolder
+  #error DataFolder is required (the player's folder under %LOCALAPPDATA%, NK_APP_DATA_FOLDER)
+#endif
 ; The shortcut's name. Only tests override it (/DShortcutName=..., build_installer.build_installer's extra_defines), so
 ; a trial install on a PC that has the real shortcut never replaces or removes it. The other test-only define is
 ; TestProbe (the end of [Code]); a release build defines neither.
@@ -42,12 +56,11 @@
   #define ShortcutName AppName
 #endif
 #define AppExe "nakagawa_player.exe"
-; The player's AppUserModelID (APP_USER_MODEL_ID in tools/stage_install.py, #2006).
-#define AppUserModelID "Nakagawa.Recomp"
+; AppUserModelID is the player's (APP_USER_MODEL_ID in tools/stage_install.py, #2006).
 
 [Setup]
 ; Fixed for the life of the product: a changed AppId makes an upgrade a second, separate install.
-AppId={{A37F65B8-FB5B-41BB-AC7B-3700FE43CB02}
+AppId={{{#AppIdGuid}}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
@@ -101,7 +114,7 @@ Filename: "{app}\bin\{#AppExe}"; Description: "Start {#AppName}"; Flags: postins
 const
   USER_DATA_FOLDER_COUNT = 5;
   { The uninstall entry Inno writes for this AppId (tools/verify_installer.py, UNINSTALL_KEY). }
-  UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A37F65B8-FB5B-41BB-AC7B-3700FE43CB02}_is1';
+  UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppIdGuid}}_is1';
   MANIFEST_NAME = 'SHA256SUMS.txt';
 
 var
@@ -128,7 +141,7 @@ end;
 
 function UserDataRoot: String;
 begin
-  Result := ExpandConstant('{localappdata}') + '\Nakagawa';
+  Result := ExpandConstant('{localappdata}') + '\{#DataFolder}';
 end;
 
 function IsReparsePoint(const Path: String): Boolean;
@@ -230,7 +243,7 @@ begin
   if (Target = '') and WizardIsTaskSelected('desktopicon') then
     Target := OtherCopyShortcutTarget(ExpandConstant('{userdesktop}\{#ShortcutName}.lnk'));
   if Target <> '' then
-    Result := 'A shortcut named {#ShortcutName} already starts another copy of Nakagawa (' + Target + '). Installing here would replace it, and removing either copy later would remove the shortcut of the other. Uninstall or delete that copy and its shortcut, then run Setup again.';
+    Result := 'A shortcut named {#ShortcutName} already starts another copy of {#AppName} (' + Target + '). Installing here would replace it, and removing either copy later would remove the shortcut of the other. Uninstall or delete that copy and its shortcut, then run Setup again.';
 end;
 
 { Upgrading in place. Inno Setup overwrites the files the new package carries but leaves the ones an earlier release
@@ -552,7 +565,7 @@ begin
       Result := False;
       Exit;
     end;
-    if MsgBox('Nakagawa Recomp is running. Close it, then choose Retry.', mbError, MB_RETRYCANCEL) <> IDRETRY then
+    if MsgBox('{#AppName} is running. Close it, then choose Retry.', mbError, MB_RETRYCANCEL) <> IDRETRY then
     begin
       Result := False;
       Exit;
@@ -562,7 +575,7 @@ begin
     Exit;
   Form := CreateCustomForm(ScaleX(440), ScaleY(210), False, True);
   try
-    Form.Caption := 'Uninstall Nakagawa Recomp';
+    Form.Caption := 'Uninstall {#AppName}';
     Heading := TNewStaticText.Create(Form);
     Heading.Parent := Form;
     Heading.Left := ScaleX(16);

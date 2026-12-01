@@ -942,6 +942,52 @@ bool nk_platform_host_startup(const char *log_tag);
    does nothing. */
 void nk_platform_host_shutdown(void);
 
+/* The application's identity (#3395): the one place that says what this build is called and
+ * which application the desktop, the installer and the per-user folders take it for.
+ *
+ * A build with neither setting is Nakagawa Recomp, and these defaults are its values.
+ * tools/build_profile.py reads this block (the lines from APP-IDENTITY-DEFAULTS-BEGIN to -END)
+ * for the Python tools, so stage_install.py, make_app_icon.py, build_installer.py and
+ * verify_installer.py name no identity of their own.
+ *
+ * A renamed build sets APP_NAME and APP_ID (Makefile, CMakeLists.txt; docs/FORKING.md,
+ * "Give your build its own name"). The build system validates the two and passes every macro
+ * below except NK_APP_INSTALLER_GUID, which only the installer tools use, so a renamed build
+ * never shares an ID, a shortcut, a folder or a stored login with a Nakagawa Recomp install:
+ *   NK_APP_NAME           the display name: window captions, the shortcut, the installer.
+ *   NK_APP_USER_MODEL_ID  APP_ID itself: the Windows AppUserModelID (taskbar group, shortcuts).
+ *   NK_APP_DESKTOP_ID     APP_ID in lower case with '-' for '.': SDL's app identifier (the
+ *                         Wayland app ID and X11 class), the .desktop entry's name, the Linux
+ *                         cache and state folders, and the Linux folders from before #324.
+ *   NK_APP_COMPACT_ID     APP_ID without its dots: the macOS folders from before #324 and the
+ *                         name the stored RetroAchievements login is kept under.
+ *   NK_APP_DATA_FOLDER    the per-user data folder's name (APP_ID in a renamed build).
+ *   NK_APP_VULKAN_NAME    VkApplicationInfo.pApplicationName (APP_NAME in a renamed build).
+ * NK_UPSTREAM_NAME never changes: the engine a renamed build is built on, for the OpenXR engine
+ * name and wherever the upstream is credited. */
+#if defined(NK_APP_NAME) || defined(NK_APP_USER_MODEL_ID) || defined(NK_APP_DESKTOP_ID) || \
+    defined(NK_APP_COMPACT_ID) || defined(NK_APP_DATA_FOLDER) || defined(NK_APP_VULKAN_NAME)
+#if !defined(NK_APP_NAME) || !defined(NK_APP_USER_MODEL_ID) || !defined(NK_APP_DESKTOP_ID) || \
+    !defined(NK_APP_COMPACT_ID) || !defined(NK_APP_DATA_FOLDER) || !defined(NK_APP_VULKAN_NAME)
+#error "APP_IDENTITY_INCOMPLETE: set APP_NAME and APP_ID in the build (Makefile or CMake) instead of defining NK_APP_* macros one at a time"
+#endif
+#define NK_APP_IDENTITY_RENAMED 1
+/* The space of a display name, so the Makefile's define holds no space a shell would split
+ * on: APP_NAME="My Port" arrives as "My"NK_APP_SP"Port". */
+#define NK_APP_SP " "
+#else
+/* APP-IDENTITY-DEFAULTS-BEGIN */
+#define NK_APP_NAME "Nakagawa Recomp"
+#define NK_APP_USER_MODEL_ID "Nakagawa.Recomp"
+#define NK_APP_DESKTOP_ID "nakagawa-recomp"
+#define NK_APP_COMPACT_ID "NakagawaRecomp"
+#define NK_APP_DATA_FOLDER "Nakagawa"
+#define NK_APP_VULKAN_NAME "psp_recomp"
+#define NK_APP_INSTALLER_GUID "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02"
+/* APP-IDENTITY-DEFAULTS-END */
+#endif
+#define NK_UPSTREAM_NAME "Nakagawa Recomp"
+
 #ifdef __cplusplus
 }
 #endif

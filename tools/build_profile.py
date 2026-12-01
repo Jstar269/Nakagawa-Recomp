@@ -8,6 +8,10 @@ Two kinds of identity live here, both answering "has an input to this
 target changed?": compiler/flag profiles, and the operator-supplied guest
 input pathnames described below.
 
+A third is the application's own identity (#3395, "Application identity" below):
+the display name and application ID of a renamed build, validated once here for
+the Makefile, CMake and the release tools (the ``app-identity`` subcommand).
+
 Fail-closed transport and resolution of operator-supplied build input paths.
 
 Guest-image pathnames (GAME_ELF, GAME_PSP_HEADER, GAME_EXTRA_ELFS) come from
@@ -47,15 +51,19 @@ instead of the dependency being dropped.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Mapping
+import uuid
 
 
 def _command_words(command: str) -> list[str]:
@@ -206,6 +214,214 @@ def activate_stamp(
 # also a legal filename character, so the environment form uses newline as the
 # separator: a newline cannot occur in a Windows or POSIX path component.
 LIST_SEPARATOR = "\n"
+
+
+# ---------------------------------------------------------------------------
+# Application identity (#3395).
+#
+# A build is Nakagawa Recomp unless it sets a display name (APP_NAME) and an application ID
+# (APP_ID). The defaults live in one place, the block of src/core/nk_platform.h between
+# APP-IDENTITY-DEFAULTS-BEGIN and -END, which the C sources compile and this module reads; the
+# Makefile, CMakeLists.txt and the release tools get every value from here.
+# ---------------------------------------------------------------------------
+APP_IDENTITY_HEADER = Path(__file__).resolve().parent.parent / "src" / "core" / "nk_platform.h"
+#: What the release tools and a renamed player's own builds read the two settings from.
+APP_NAME_ENV = "NK_APP_NAME"
+APP_ID_ENV = "NK_APP_ID"
+APP_NAME_MAX = 64
+#: A Windows AppUserModelID holds at most 128 characters; the ID is also a folder name and
+#: part of a .desktop file name, so it is kept well under that.
+APP_ID_MAX = 64
+#: The engine every build is built on. Never a setting: NK_UPSTREAM_NAME in the header.
+UPSTREAM_NAME = "Nakagawa Recomp"
+#: The Windows installer's AppId of a renamed build is the UUIDv5 of its APP_ID in this
+#: namespace, so one fork's installers upgrade each other and never another program's.
+INSTALLER_GUID_NAMESPACE = uuid.UUID("dbd41494-7f26-44cc-a6d8-b0ed2e374376")
+#: Names Windows gives to devices in every folder, whatever follows a dot.
+_WINDOWS_DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"] + [f"COM{n}" for n in range(1, 10)] + [f"LPT{n}" for n in range(1, 10)]
+)
+_APP_NAME_CHARACTERS = re.compile(r"[A-Za-z0-9 ._+-]")
+_APP_ID_CHARACTERS = re.compile(r"[A-Za-z0-9.]")
+_APP_ID_SHAPE = re.compile(r"[A-Za-z][A-Za-z0-9]*(\.[A-Za-z][A-Za-z0-9]*)+")
+_APP_IDENTITY_DEFAULTS = re.compile(
+    r"/\* APP-IDENTITY-DEFAULTS-BEGIN \*/\n(?P<body>.*?)/\* APP-IDENTITY-DEFAULTS-END \*/", re.DOTALL
+)
+_APP_IDENTITY_DEFINE = re.compile(r'#define (NK_APP_[A-Z_]+) "([^"\\]*)"\n')
+#: The macros a renamed build defines, in the order the build passes them. NK_APP_INSTALLER_GUID
+#: is not one: only the installer tools use it.
+APP_IDENTITY_MACROS = (
+    "NK_APP_NAME", "NK_APP_USER_MODEL_ID", "NK_APP_DESKTOP_ID", "NK_APP_COMPACT_ID",
+    "NK_APP_DATA_FOLDER", "NK_APP_VULKAN_NAME",
+)
+
+
+class AppIdentityError(ValueError):
+    """A display name or application ID the build refuses. ``code`` names the refusal."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
+@dataclass(frozen=True)
+class AppIdentity:
+    """Every name and ID one build goes by (the macros of src/core/nk_platform.h)."""
+
+    name: str             # NK_APP_NAME: captions, the shortcut, the installer
+    user_model_id: str    # NK_APP_USER_MODEL_ID: APP_ID itself, the Windows AppUserModelID
+    desktop_id: str       # NK_APP_DESKTOP_ID: the .desktop entry and SDL's app identifier
+    compact_id: str       # NK_APP_COMPACT_ID
+    data_folder: str      # NK_APP_DATA_FOLDER: the per-user data folder's name
+    vulkan_name: str      # NK_APP_VULKAN_NAME
+    installer_guid: str   # NK_APP_INSTALLER_GUID: the Windows installer's AppId, upper case
+    renamed: bool         # False for a default build, which passes no define at all
+
+    def macros(self) -> list[tuple[str, str]]:
+        """(macro, value) for each macro a renamed build defines; none for a default build."""
+        if not self.renamed:
+            return []
+        values = (self.name, self.user_model_id, self.desktop_id, self.compact_id,
+                  self.data_folder, self.vulkan_name)
+        return list(zip(APP_IDENTITY_MACROS, values, strict=True))
+
+
+def default_app_identity(header: Path = APP_IDENTITY_HEADER) -> AppIdentity:
+    """The identity of a build with neither setting, read from the header's defaults block."""
+    try:
+        text = header.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise AppIdentityError("APP_IDENTITY_DEFAULTS_MISSING", f"cannot read {header}: {exc}") from exc
+    block = _APP_IDENTITY_DEFAULTS.search(text)
+    if block is None:
+        raise AppIdentityError("APP_IDENTITY_DEFAULTS_MISSING", f"{header} has no defaults block")
+    body = block.group("body")
+    values = dict(_APP_IDENTITY_DEFINE.findall(body))
+    expected = set(APP_IDENTITY_MACROS) | {"NK_APP_INSTALLER_GUID"}
+    if set(values) != expected or _APP_IDENTITY_DEFINE.sub("", body).strip():
+        raise AppIdentityError(
+            "APP_IDENTITY_DEFAULTS_MISSING",
+            f"{header}: the defaults block must define exactly {', '.join(sorted(expected))}",
+        )
+    return AppIdentity(
+        name=values["NK_APP_NAME"], user_model_id=values["NK_APP_USER_MODEL_ID"],
+        desktop_id=values["NK_APP_DESKTOP_ID"], compact_id=values["NK_APP_COMPACT_ID"],
+        data_folder=values["NK_APP_DATA_FOLDER"], vulkan_name=values["NK_APP_VULKAN_NAME"],
+        installer_guid=values["NK_APP_INSTALLER_GUID"], renamed=False,
+    )
+
+
+def app_desktop_id(app_id: str) -> str:
+    """APP_ID as a desktop ID: lower case, a hyphen for each dot ("Example.Port": "example-port")."""
+    return app_id.lower().replace(".", "-")
+
+
+def _check_app_name(name: str) -> None:
+    if not name:
+        raise AppIdentityError("APP_NAME_EMPTY", "the display name is empty")
+    if len(name) > APP_NAME_MAX:
+        raise AppIdentityError(
+            "APP_NAME_TOO_LONG", f"the display name has {len(name)} characters; the most is {APP_NAME_MAX}")
+    for ch in name:
+        if not _APP_NAME_CHARACTERS.fullmatch(ch):
+            raise AppIdentityError(
+                "APP_NAME_INVALID_CHARACTER",
+                f"the display name holds {ch!r}; it may hold ASCII letters, digits, single spaces "
+                "and . _ + - only (it becomes a file name, a registry value and a compiler define)")
+    if not (name[0].isalnum() and name[-1].isalnum()) or "  " in name:
+        raise AppIdentityError(
+            "APP_NAME_INVALID_SHAPE",
+            "the display name must start and end with a letter or a digit and hold no two spaces in a row")
+    if name.split(".")[0].strip().upper() in _WINDOWS_DEVICE_NAMES:
+        raise AppIdentityError("APP_NAME_RESERVED", f"{name!r} is a Windows device name")
+
+
+def _check_app_id(app_id: str) -> None:
+    if not app_id:
+        raise AppIdentityError("APP_ID_EMPTY", "the application ID is empty")
+    if len(app_id) > APP_ID_MAX:
+        raise AppIdentityError(
+            "APP_ID_TOO_LONG", f"the application ID has {len(app_id)} characters; the most is {APP_ID_MAX}")
+    for ch in app_id:
+        if not _APP_ID_CHARACTERS.fullmatch(ch):
+            raise AppIdentityError(
+                "APP_ID_INVALID_CHARACTER",
+                f"the application ID holds {ch!r}; it may hold ASCII letters, digits and dots only "
+                "(it becomes an AppUserModelID, a registry key, a folder name and a desktop ID)")
+    if not _APP_ID_SHAPE.fullmatch(app_id):
+        raise AppIdentityError(
+            "APP_ID_INVALID_SHAPE",
+            f"{app_id!r} is not two or more parts joined by dots, each starting with a letter "
+            "(for example Example.Port or io.github.example.Port)")
+    for part in app_id.split("."):
+        if part.upper() in _WINDOWS_DEVICE_NAMES:
+            raise AppIdentityError("APP_ID_RESERVED", f"the part {part!r} is a Windows device name")
+
+
+def app_identity(name: str | None, app_id: str | None, *,
+                 header: Path = APP_IDENTITY_HEADER) -> AppIdentity:
+    """The identity of a build with these two settings; ``None`` or "" means "not set".
+
+    Neither set, or both set to the upstream's own values, is the default build. Anything else
+    must be a complete, valid pair that shares no name, ID or folder with the upstream, or it
+    is refused with an ``AppIdentityError`` whose code names the reason.
+    """
+    default = default_app_identity(header)
+    name = name or ""
+    app_id = app_id or ""
+    if not name and not app_id:
+        return default
+    if not name or not app_id:
+        missing, given = ("APP_NAME", "APP_ID") if not name else ("APP_ID", "APP_NAME")
+        raise AppIdentityError(
+            "APP_IDENTITY_INCOMPLETE",
+            f"{given} is set and {missing} is not; a renamed build sets both, so it shares neither a "
+            f"shortcut name nor an application ID with {UPSTREAM_NAME}")
+    _check_app_name(name)
+    _check_app_id(app_id)
+    if name == default.name and app_id == default.user_model_id:
+        return default
+    if name.lower() == default.name.lower():
+        raise AppIdentityError(
+            "APP_NAME_IS_UPSTREAM",
+            f"a build with its own application ID cannot be called {default.name!r}: its shortcut "
+            "would replace a real install's")
+    desktop_id = app_desktop_id(app_id)
+    compact_id = app_id.replace(".", "")
+    taken = {default.user_model_id.lower(), default.desktop_id.lower(), default.compact_id.lower(),
+             default.data_folder.lower()}
+    for form in (app_id, desktop_id, compact_id):
+        if form.lower() in taken:
+            raise AppIdentityError(
+                "APP_ID_IS_UPSTREAM",
+                f"the application ID {app_id!r} gives {form!r}, which {UPSTREAM_NAME} itself uses; "
+                "a renamed build would share its taskbar group, folders or stored login")
+    return AppIdentity(
+        name=name, user_model_id=app_id, desktop_id=desktop_id, compact_id=compact_id,
+        data_folder=app_id, vulkan_name=name,
+        installer_guid=str(uuid.uuid5(INSTALLER_GUID_NAMESPACE, app_id)).upper(), renamed=True,
+    )
+
+
+def app_identity_from_env(env: Mapping[str, str] | None = None, *,
+                          header: Path = APP_IDENTITY_HEADER) -> AppIdentity:
+    """The identity NK_APP_NAME and NK_APP_ID name (the Makefile exports them to its recipes)."""
+    env = os.environ if env is None else env
+    return app_identity(env.get(APP_NAME_ENV), env.get(APP_ID_ENV), header=header)
+
+
+def app_identity_make_flags(identity: AppIdentity) -> str:
+    r"""The compiler defines of a renamed build as Makefile text; "" for a default build.
+
+    Each value is written \"...\" as the Makefile's other string defines are. A display name's
+    spaces are written "NK_APP_SP" (a macro for " " in the header), so no define holds a space
+    for sh or cmd.exe to split on.
+    """
+    words = []
+    for macro, value in identity.macros():
+        literal = '\\"NK_APP_SP\\"'.join(value.split(" "))
+        words.append(f'-D{macro}=\\"{literal}\\"')
+    return " ".join(words)
 
 
 class BuildInputError(Exception):
@@ -411,6 +627,19 @@ def parse_args() -> argparse.Namespace:
     profiles.add_argument("--recomp-compiler", required=True)
     profiles.add_argument("--recomp-entry", action="append", required=True)
     profiles.add_argument("--file", action="append", default=[], metavar="PATH")
+    identity = subparsers.add_parser(
+        "app-identity",
+        help="validate APP_NAME and APP_ID and print what a renamed build defines (#3395)",
+    )
+    identity.add_argument("--name", default="", help="APP_NAME; empty when not set")
+    identity.add_argument("--id", default="", dest="app_id", help="APP_ID; empty when not set")
+    identity.add_argument(
+        "--from-env", action="store_true",
+        help=f"read the two from {APP_NAME_ENV} and {APP_ID_ENV} where --name and --id are empty")
+    identity.add_argument(
+        "--format", choices=("make", "cmake", "json"), default="json",
+        help="make: 'OK' and the compiler defines, or 'ERROR <reason>' (exit 0, for $(shell)); "
+             "cmake: a ;-list of NAME=\"value\" definitions; json: every value")
     stamp = subparsers.add_parser("stamp")
     stamp.add_argument("--output", type=Path, required=True)
     stamp.add_argument("--stale-glob", required=True)
@@ -444,8 +673,41 @@ def _invalidate_paths(args: argparse.Namespace) -> list[Path]:
     return paths
 
 
+def _app_identity_command(args: argparse.Namespace) -> int:
+    name, app_id = args.name, args.app_id
+    if args.from_env:
+        name = name or os.environ.get(APP_NAME_ENV, "")
+        app_id = app_id or os.environ.get(APP_ID_ENV, "")
+    try:
+        identity = app_identity(name, app_id)
+    except AppIdentityError as exc:
+        if args.format == "make":
+            # $(shell) cannot see stderr, and the Makefile stops with this text as its error.
+            print(f"ERROR {exc}")
+            return 0
+        sys.stderr.write(f"build_profile: {exc}\n")
+        return 2
+    if args.format == "make":
+        # "OK" first, so the Makefile can tell "a default build" from "no answer at all".
+        print(f"OK {app_identity_make_flags(identity)}".rstrip())
+    elif args.format == "cmake":
+        print(";".join(f'{macro}="{value}"' for macro, value in identity.macros()))
+    else:
+        document = {
+            "name": identity.name, "user_model_id": identity.user_model_id,
+            "desktop_id": identity.desktop_id, "compact_id": identity.compact_id,
+            "data_folder": identity.data_folder, "vulkan_name": identity.vulkan_name,
+            "installer_guid": identity.installer_guid, "renamed": identity.renamed,
+            "upstream_name": UPSTREAM_NAME,
+        }
+        print(json.dumps(document, indent=2, sort_keys=True))
+    return 0
+
+
 def main() -> int:
     args = parse_args()
+    if args.action == "app-identity":
+        return _app_identity_command(args)
     if args.action == "hash-profiles":
         try:
             codegen_entries = read_entries_file(args.codegen_entries_file)

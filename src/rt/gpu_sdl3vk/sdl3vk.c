@@ -1053,7 +1053,7 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
     SDL_PropertiesID props = SDL_CreateProperties();
     if (!props) return NULL;
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
-                          title ? title : "Nakagawa Recomp");
+                          title ? title : NK_APP_NAME);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
                           SDL_WINDOWPOS_CENTERED_DISPLAY(display));
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
@@ -1070,11 +1070,11 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
 
 /* The launcher's identity (#2006), so the game's window joins the launcher's taskbar group on
  * Windows and its application on Linux instead of showing as an unrelated program. These are
- * NK_APP_USER_MODEL_ID, NK_APP_DESKTOP_ID and NK_APP_NAME in src/core/nk_launch.h, which the
- * runtime does not include; tools/test_stage_install.py keeps the copies equal. */
-#define SDL3VK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define SDL3VK_APP_DESKTOP_ID "nakagawa-recomp"
-#define SDL3VK_APP_NAME "Nakagawa Recomp"
+ * the launcher's own values, from the one place both read (src/core/nk_platform.h, "The
+ * application's identity"), so a renamed build (#3395) cannot give the two different IDs. */
+#define SDL3VK_APP_USER_MODEL_ID NK_APP_USER_MODEL_ID
+#define SDL3VK_APP_DESKTOP_ID NK_APP_DESKTOP_ID
+#define SDL3VK_APP_NAME NK_APP_NAME
 
 /* Before SDL_Init and before the window exists: Windows reads the process's ID when the
  * window's taskbar button is made, and SDL reads its metadata at initialisation. A refusal
@@ -1166,7 +1166,7 @@ int sdl3vk_init(const char *title) {
     VkDebugUtilsMessengerCreateInfoEXT inst_mci = mci;
     inst_mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    ai.pApplicationName = "psp_recomp";
+    ai.pApplicationName = NK_APP_VULKAN_NAME;
     ai.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pNext = s_validation_on ? &inst_mci : NULL;

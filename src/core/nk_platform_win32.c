@@ -1298,7 +1298,7 @@ static bool resolve_windows_path(NkPathType type, char *out_path,
         default:             subdir = "data"; break;
     }
 
-    int written = snprintf(out_path, max_len, "%s\\Nakagawa\\%s", base, subdir);
+    int written = snprintf(out_path, max_len, "%s\\" NK_APP_DATA_FOLDER "\\%s", base, subdir);
     return written > 0 && (size_t)written < max_len;
 }
 
@@ -1344,7 +1344,7 @@ bool nk_platform_get_legacy_app_data_dir(char *out_path, size_t max_len) {
     if (!out_path || max_len == 0) return false;
     char profile[32768];
     if (!env_get_utf8(L"USERPROFILE", profile, sizeof(profile))) return false;
-    int written = snprintf(out_path, max_len, "%s\\Nakagawa\\data", profile);
+    int written = snprintf(out_path, max_len, "%s\\" NK_APP_DATA_FOLDER "\\data", profile);
     return written > 0 && (size_t)written < max_len;
 }
 

@@ -1902,6 +1902,7 @@
     "tools/test_android_toolchain.py",
     "tools/test_anime4k_port.py",
     "tools/test_app_icon.py",
+    "tools/test_app_identity.py",
     "tools/test_asset_index_c.py",
     "tools/test_audit_public_issue_links.py",
     "tools/test_binding_carry.py",

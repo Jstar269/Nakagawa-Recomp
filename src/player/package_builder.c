@@ -2869,7 +2869,13 @@ NkResult package_builder_start(
 
     char path_override[32768];
     char path_environment[32784];
+#ifdef NK_APP_IDENTITY_RENAMED
+    /* A renamed build (#3395): the games it builds are this application's windows, so their
+       build gets its two settings (the Makefile reads NK_APP_NAME and NK_APP_ID). */
+    const char *envp[4] = { NULL, NULL, NULL, NULL };
+#else
     const char *envp[2] = { NULL, NULL };
+#endif
     char toolchain_bin[NK_MAX_PATH];
     const char *msys_hint = NULL;
     const char *msys_default = NULL;
@@ -2892,6 +2898,14 @@ NkResult package_builder_start(
             envp[0] = path_environment;
         }
     }
+
+#ifdef NK_APP_IDENTITY_RENAMED
+    {
+        int used = envp[0] ? 1 : 0;
+        envp[used++] = "NK_APP_NAME=" NK_APP_NAME;
+        envp[used] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    }
+#endif
 
     /* Background starts the whole build tree low: Python, Make and every compiler
        inherit the child's priority. On Android the tool-folder rule still applies. */
