@@ -4864,7 +4864,7 @@ static void selftest_dialog_host_wiring(void) {
     assert(gui_dialog_host() == 0);
     selftest_dialog_env("SR_DIALOG_UI", "1");
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
-    selftest_dialog_env("SR_PADSCRIPT", "route.txt");
+    selftest_dialog_env("SR_PADSCRIPT", "1");
     s_stub_dialog_interactive = 0;
     assert(gui_dialog_host() == 1);
     s_stub_dialog_presenter = 0;
