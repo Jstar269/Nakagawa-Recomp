@@ -2997,7 +2997,7 @@ void utility_dialogs_reset_locked(void) {
         d->result = 0u;
         d->generation++;
         d->status = 0;
-        d->work_started = d->work_done = d->aborted = 0u;
+        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0u;
     }
     s_utility_slot = UTILITY_SLOT_NONE;
 }

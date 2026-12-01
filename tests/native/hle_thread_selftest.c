@@ -16546,8 +16546,9 @@ static void test_utility_dialog_single_slot(void) {
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
-        /* Gamedata and sharing get no Update, which would create memory-stick directories: the
-         * test reset frees their slot. */
+        /* Gamedata and sharing get no Update here (the gamedata work creates memory-stick
+         * directories; test_game_sharing_dialog_refused covers sharing's): the test reset frees
+         * their slot. */
         if (init != NID_NETCONF_DIALOG_INIT) {
             sr_hle_test_osk_slot_reset();
             continue;
@@ -16555,8 +16556,9 @@ static void test_utility_dialog_single_slot(void) {
         snprintf(what, sizeof(what), "%s finishes, then winds down to NONE after ShutdownStart",
                  dialogs[i].name);
         expect(utility_poll_to_finished(&cpu, dialogs[i].update, dialogs[i].status), what);
-        /* With no network behind it, netconf must not finish with result 0, which a caller reads
-         * as a connection that was made (audit 2026-11-17): it finishes CANCEL (1). */
+        /* The zeroed block asks for action 0, an access point connection. With no infrastructure
+         * network behind it, netconf must not finish with result 0, which a caller reads as a
+         * connection that was made (audit 2026-11-17): it finishes CANCEL (1). */
         expect(MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
                "sceUtilityNetconf with no network finishes CANCEL, not 0 (connected)");
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
@@ -16565,6 +16567,266 @@ static void test_utility_dialog_single_slot(void) {
                what);
     }
     sr_hle_test_osk_slot_reset();
+}
+
+/* ---- Game Sharing never reports a program sent (#3365). The dialog has no receiver to send to
+ * and Nakagawa never shares anything built from a user's game (AGENTS.md section 5): it finishes
+ * the way a person backing out does, CANCEL (1) in the common result word, never 0, and leaves
+ * the sharing result word (+0x4c) as the game set it, since Hot Shots Tennis starts its disc file
+ * transfer when that word reads 1. Before #3365 the dialog finished with 0. */
+static void test_game_sharing_dialog_refused(void) {
+    static const uint32_t sizes[] = {0x50u, 0x54u, 0x64u};
+    CpuState cpu;
+    char what[160];
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        utility_param_block(UTILITY_OTHER_PARAM_ADDR, sizes[i]);
+        MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x4cu, UTILITY_RESULT_UNTOUCHED);
+        snprintf(what, sizeof(what), "sceUtilityGameSharing (0x%x block) finishes CANCEL (1), not 0 "
+                 "(sent), and leaves the sharing result word alone", (unsigned)sizes[i]);
+        expect(utility_call(&cpu, NID_SHARING_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+                   utility_poll_to_finished(&cpu, NID_SHARING_DIALOG_UPDATE, NID_SHARING_DIALOG_STATUS) &&
+                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u &&
+                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x4cu) == UTILITY_RESULT_UNTOUCHED,
+               what);
+        expect(utility_call(&cpu, NID_SHARING_DIALOG_SHUTDOWN, 0u) == 0u &&
+                   utility_status(&cpu, NID_SHARING_DIALOG_STATUS) == 4u &&
+                   utility_status(&cpu, NID_SHARING_DIALOG_STATUS) == 0u,
+               "the refused Game Sharing dialog shuts down to NONE");
+    }
+    sr_hle_test_osk_slot_reset();
+}
+
+/* ---- sceUtilityNetconf's ad hoc actions (#3365). Hot Shots Tennis opens the network dialog with
+ * action 2 (connect ad hoc) and an ad hoc parameter naming its group; a PSP's dialog then runs the
+ * ad hoc control library itself and finishes once the console is in that group. With Online play
+ * on, the dialog connects (2), creates (4) or scans and joins (5) through the library the game
+ * started, the game's handler gets the library's event, and the dialog finishes with result 0
+ * (PPSSPP-derived, not PSP-measured: PPSSPP rev 3bc60270 Core/Dialog/PSPNetconfDialog.cpp). With
+ * Online play off, and for an access point action, it is refused by name: CANCEL (1), nothing
+ * started. Before #3365 every netconf dialog finished CANCEL, so a game could not get online
+ * through it. The group names are synthetic and laid out as the game lays out its own: 8 bytes
+ * with no NUL, a second name right behind the first. */
+enum {
+    NCF_MAIN = 0x089e5000u,
+    NCF_ADHOC = 0x089e5100u,       /* name[8] "NCFGRP00", timeout, then "NCFGRP01" right after */
+    NCF_ADHOC_JOIN = 0x089e5140u,
+    NCF_ADHOC_CREATE = 0x089e5180u,
+    NCF_ID8 = 0x089e51c0u,         /* an 8-character product: type 0, "TEST0000", NUL */
+    NCF_ID_SHARING = 0x089e51e0u,  /* type 2, "000000001": the id games pass for Game Sharing */
+    NCF_PARAM_OUT = 0x089e5200u    /* sceNetAdhocctlGetParameter, 146 bytes */
+};
+#define NCF_FRAME_US 16667u
+#define NCF_ACTION_CONNECT 2u   /* PSPSDK PSP_NETCONF_ACTION_CONNECT_ADHOC */
+#define NCF_ACTION_CREATE  4u   /* PPSSPP NETCONF_CREATE_ADHOC */
+#define NCF_ACTION_JOIN    5u   /* PPSSPP NETCONF_JOIN_ADHOC */
+static int s_ncf_done;
+
+static void ncf_adhoc_param(uint32_t addr, const char name[8], uint32_t timeout) {
+    for (uint32_t i = 0; i < 8u; i++) MEM_W8(addr + i, (uint8_t)name[i]);
+    MEM_W32(addr + 8u, timeout);
+}
+
+static void ncf_block(uint32_t action, uint32_t adhoc) {
+    utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x44u);
+    MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x30u, action);
+    MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x34u, adhoc);
+}
+
+/* Starts the dialog and polls it as a title does, once per frame: GetStatus, then Update while
+ * RUNNING, with a frame of guest time passing so the ad hoc control thread runs. Returns the
+ * last status (3 once FINISHED). */
+static uint32_t ncf_run(CpuState *cpu, uint32_t action, uint32_t adhoc, int frames) {
+    CpuState sc;
+    ncf_block(action, adhoc);
+    if (utility_call(&sc, NID_NETCONF_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u) return 0xffffffffu;
+    uint32_t st = 1u;
+    for (int frame = 0; frame < frames; frame++) {
+        st = utility_call(&sc, NID_NETCONF_DIALOG_STATUS, 0u);
+        if (st == 3u) break;
+        if (st == 2u) (void)utility_call(&sc, NID_NETCONF_DIALOG_UPDATE, 0u);
+        else if (st != 1u) break;
+        sr_display_advance_vcount(1u);
+        cpu->r[4] = NCF_FRAME_US;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+    return st;
+}
+
+/* Shuts a FINISHED dialog down to NONE. */
+static int ncf_shutdown(void) {
+    CpuState sc;
+    if (utility_call(&sc, NID_NETCONF_DIALOG_SHUTDOWN, 0u) != 0u) return 0;
+    for (int frame = 0; frame < 4; frame++) {
+        sr_display_advance_vcount(1u);
+        if (utility_call(&sc, NID_NETCONF_DIALOG_STATUS, 0u) == 0u) return 1;
+    }
+    return 0;
+}
+
+static void ncf_leave_group(CpuState *cpu) {
+    expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u, "netconf ad hoc: Disconnect leaves the group");
+    adh_p2_wait_state(cpu, 0u, 0u);
+    expect(adh_state() == 0u, "netconf ad hoc: the console is out of the group again");
+}
+
+static void ncf_online_main_fn(CpuState *cpu) {
+    extern uint32_t sr_hle_test_unmodelled_stops(void);
+    char what[200];
+    /* Peer 0 hosts NCFJOIN1 under the same product, so a scan lists it. */
+    static const uint8_t p0_mac[6] = {0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x60u};
+    NkAdhocTransport *t0 = nk_loopnet_console(s_adh_p2_net, 0);
+    const uint8_t join_group[8] = {'N', 'C', 'F', 'J', 'O', 'I', 'N', '1'};
+    expect(t0->ops->login(t0, p0_mac, "PeerZero", "UCUS98701") == NK_NET_OK &&
+               t0->ops->connect(t0, join_group) == NK_NET_OK,
+           "netconf ad hoc: Peer 0 hosts NCFJOIN1");
+
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u,
+           "netconf ad hoc: sceNetInit succeeds");
+    /* Game Sharing's system id (type 2, "000000001") stops by name, online as offline. */
+    for (uint32_t i = 0; i < 16u; i++) MEM_W8(NCF_ID_SHARING + i, 0u);
+    MEM_W32(NCF_ID_SHARING, 2u);
+    for (uint32_t i = 0; i < 9u; i++) MEM_W8(NCF_ID_SHARING + 4u + i, (uint8_t)"000000001"[i]);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    expect(adh_init(0x2000u, 0x30u, NCF_ID_SHARING) == ADH_STOPPED &&
+               sr_hle_test_unmodelled_stops() == stops + 1u,
+           "netconf ad hoc: sceNetAdhocctlInit with Game Sharing's id type 2 stops by name");
+    /* An 8-character product (its ninth byte NUL) is refused by the relay's login rule; the
+     * 9-character disc ID, the shape Hot Shots Tennis passes (UCUS98701), logs in. */
+    for (uint32_t i = 0; i < 16u; i++) MEM_W8(NCF_ID8 + i, 0u);
+    for (uint32_t i = 0; i < 8u; i++) MEM_W8(NCF_ID8 + 4u + i, (uint8_t)"TEST0000"[i]);
+    expect(adh_init(0x2000u, 0x30u, NCF_ID8) == 0x80410b04u,
+           "netconf ad hoc: an 8-character product is refused online with INVALID_ARG");
+    for (uint32_t i = 0; i < 16u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)"UCUS98701"[i]);
+    expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+           "netconf ad hoc: sceNetAdhocctlInit with a 9-character product, and AddHandler, succeed");
+
+    /* Action 2, connect: the group is exactly the parameter's 8 bytes, not the name after it. */
+    ncf_adhoc_param(NCF_ADHOC, "NCFGRP00", 0u);
+    for (uint32_t i = 0; i < 8u; i++) MEM_W8(NCF_ADHOC + 12u + i, (uint8_t)"NCFGRP01"[i]);
+    unsigned events = s_adh_events;
+    uint32_t st = ncf_run(cpu, NCF_ACTION_CONNECT, NCF_ADHOC, 120);
+    MEM_W32(NCF_PARAM_OUT + 4u, 0u);
+    MEM_W32(NCF_PARAM_OUT + 8u, 0u);
+    const uint32_t param_rc = adh(ADH_NID_GET_PARAM, NCF_PARAM_OUT, 0u, 0u);
+    char held[9] = {0};
+    for (uint32_t i = 0; i < 8u; i++) held[i] = (char)MEM_R8(NCF_PARAM_OUT + 4u + i);
+    snprintf(what, sizeof(what), "netconf ad hoc connect: FINISHED (status %u) with result 0 (0x%08x), "
+             "in group \"%s\", the handler told CONNECT", (unsigned)st,
+             (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu), held);
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u && adh_state() == 1u &&
+               param_rc == 0u && memcmp(held, "NCFGRP00", 8u) == 0 && s_adh_events == events + 1u &&
+               ADH_AT(events).event == 1 && ADH_AT(events).error == 0u,
+           what);
+    expect(ncf_shutdown(), "netconf ad hoc connect: ShutdownStart, then NONE");
+
+    /* Already in the group: the dialog finishes at once with result 0 and starts nothing. */
+    events = s_adh_events;
+    st = ncf_run(cpu, NCF_ACTION_CONNECT, NCF_ADHOC, 8);
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u && s_adh_events == events &&
+               adh_state() == 1u,
+           "netconf ad hoc connect while in the group: result 0, no new request or event");
+    expect(ncf_shutdown(), "netconf ad hoc (in group): ShutdownStart, then NONE");
+    ncf_leave_group(cpu);
+
+    /* Action 4, create. */
+    ncf_adhoc_param(NCF_ADHOC_CREATE, "NCFGRP02", 0u);
+    st = ncf_run(cpu, NCF_ACTION_CREATE, NCF_ADHOC_CREATE, 120);
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u && adh_state() == 1u,
+           "netconf ad hoc create: FINISHED with result 0, in the group");
+    expect(ncf_shutdown(), "netconf ad hoc create: ShutdownStart, then NONE");
+    ncf_leave_group(cpu);
+
+    /* Action 5, join: scans until Peer 0's group is listed, then joins it, with Peer 0 in it. */
+    ncf_adhoc_param(NCF_ADHOC_JOIN, "NCFJOIN1", 0u);
+    events = s_adh_events;
+    st = ncf_run(cpu, NCF_ACTION_JOIN, NCF_ADHOC_JOIN, 240);
+    MEM_W32(ADH_P2_LEN, 512u);
+    const uint32_t peers_rc = adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u);
+    int saw_scan = 0;
+    for (unsigned i = events; i < s_adh_events && i < ADH_LOG_MAX; i++)
+        if (ADH_AT(i).event == 3) saw_scan = 1;
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u && adh_state() == 1u && saw_scan &&
+               peers_rc == 0u && MEM_R32(ADH_P2_LEN) == 152u,
+           "netconf ad hoc join: scans, joins Peer 0's group, FINISHED with result 0");
+    expect(ncf_shutdown(), "netconf ad hoc join: ShutdownStart, then NONE");
+    ncf_leave_group(cpu);
+
+    /* Online play on, but an access point action, or an ad hoc action whose parameter is not
+     * readable: refused by name, CANCEL, nothing started. */
+    events = s_adh_events;
+    st = ncf_run(cpu, 0u, 0u, 8);
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u && adh_state() == 0u &&
+               s_adh_events == events,
+           "netconf access point action with Online play on: CANCEL (1), nothing started");
+    expect(ncf_shutdown(), "netconf access point action: ShutdownStart, then NONE");
+    st = ncf_run(cpu, NCF_ACTION_CONNECT, 0u, 8);
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u && adh_state() == 0u &&
+               s_adh_events == events,
+           "netconf ad hoc connect with no ad hoc parameter: CANCEL (1), nothing started");
+    expect(ncf_shutdown(), "netconf ad hoc (no parameter): ShutdownStart, then NONE");
+
+    /* The library ended before the dialog: CANCEL, named. */
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "netconf ad hoc: AdhocctlTerm");
+    st = ncf_run(cpu, NCF_ACTION_CONNECT, NCF_ADHOC, 8);
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "netconf ad hoc connect after AdhocctlTerm: CANCEL (1)");
+    expect(ncf_shutdown(), "netconf ad hoc (after Term): ShutdownStart, then NONE");
+    (void)t0->ops->disconnect(t0);
+    expect(net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "netconf ad hoc: sceNetTerm");
+    s_ncf_done = 1;
+}
+
+/* Online play off: the lone-console library is up, and an ad hoc netconf is still refused by
+ * name. Nothing starts: no request, no event, the state stays 0. */
+static void ncf_offline_main_fn(CpuState *cpu) {
+    expect(adh_startup(), "netconf ad hoc offline: sceNetInit, AdhocctlInit and AddHandler");
+    ncf_adhoc_param(NCF_ADHOC, "NCFGRP00", 0u);
+    const unsigned events = s_adh_events;
+    const uint32_t st = ncf_run(cpu, NCF_ACTION_CONNECT, NCF_ADHOC, 8);
+    cpu->r[4] = 5000000u;   /* past a lone-console connect's 4.09 s, had one started */
+    (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u && adh_state() == 0u &&
+               s_adh_events == events,
+           "netconf ad hoc with Online play off: CANCEL (1), no connect, no event");
+    expect(ncf_shutdown(), "netconf ad hoc offline: ShutdownStart, then NONE");
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
+               net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
+           "netconf ad hoc offline: AdhocctlTerm and sceNetTerm");
+    s_ncf_done = 1;
+}
+
+static void test_netconf_adhoc_dialog(void) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
+    /* Online play off. */
+    uint32_t loaded_end = adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_net_reset();
+    sr_hle_test_osk_slot_reset();
+    s_ncf_done = 0;
+    adh_run(NCF_MAIN, ncf_offline_main_fn);
+    expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    sr_hle_test_osk_slot_reset();
+    adh_fixture_end(loaded_end);
+
+    /* Online play on, over the in-process two-console medium. */
+    s_adh_p2_net = nk_loopnet_create();
+    expect(s_adh_p2_net != NULL, "netconf ad hoc: create NkAdhocLoopNet");
+    if (!s_adh_p2_net) return;
+    loaded_end = adh_fixture_begin();
+    sr_hle_test_osk_slot_reset();
+    sr_hle_test_set_adhoc_transport(nk_loopnet_console(s_adh_p2_net, 1));
+    s_ncf_done = 0;
+    adh_run(NCF_MAIN, ncf_online_main_fn);
+    expect(s_ncf_done, "netconf ad hoc online: the fixture ran to its end");
+    sr_hle_test_osk_slot_reset();
+    hle_net_reset();
+    sr_hle_test_set_adhoc_transport(NULL);
+    adh_fixture_end(loaded_end);
+    nk_loopnet_destroy(s_adh_p2_net);
+    s_adh_p2_net = NULL;
 }
 
 /* ---- Utility dialog status sequence (#1386): which call drives each transition, as the
@@ -16704,7 +16966,8 @@ static void test_msg_dialog_abort_without_update(void) {
  * sharing in any state are UNMEASURED. The dialog keeps the slot and moves on as before: no other
  * InitStart takes the slot, and a dialog that does its work runs to FINISHED, shuts down, and the
  * next InitStart of its type starts from INIT with a cleared result word. Gamedata and sharing get
- * no Update, which would create memory-stick directories, so the test reset frees their slot. */
+ * no Update (the gamedata work creates memory-stick directories), so the test reset frees their
+ * slot. */
 static void test_utility_dialog_refused_cancel(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilitySavedata", NID_SAVEDATA_DIALOG_INIT, NID_SAVEDATA_DIALOG_UPDATE,
@@ -16884,7 +17147,7 @@ static void test_utility_dialog_status_sequence(void) {
 
     /* Update during INIT is refused and moves nothing: the next GetStatus still reports INIT,
      * and RUNNING follows without an Update. (The test reset frees the slot afterwards; the
-     * gamedata and sharing work would create memory-stick directories.) */
+     * gamedata work would create memory-stick directories.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -17025,7 +17288,7 @@ static void test_utility_dialog_frame_driven_status(void) {
 
     /* Start-up: INIT for every poll in the InitStart's frame, RUNNING after its vblank with no
      * poll in between, so the next Update is accepted. (The gamedata and sharing Updates are not
-     * made: their work would create memory-stick directories.) */
+     * made: the gamedata work would create memory-stick directories.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -74236,6 +74499,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_play_init_contract();
         test_adhoc_offline_refusal_stays_closed();
         test_adhoc_online_loopnet_e2e();
+        test_netconf_adhoc_dialog();
         test_adhoc_audit_20261117_shim();
         test_adhoc_audit_20261117_u02();
         test_adhoc_audit_20261117_u02_scan();
@@ -74463,6 +74727,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_online_play_init_contract();
     test_adhoc_offline_refusal_stays_closed();
     test_adhoc_online_loopnet_e2e();
+    test_netconf_adhoc_dialog();
     test_adhoc_audit_20261117_shim();
     test_adhoc_audit_20261117_u02();
     test_adhoc_audit_20261117_u02_scan();
@@ -74509,6 +74774,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_storage_dialog_parameter_sizes();
     test_netconf_parameter_sizes();
     test_utility_dialog_single_slot();
+    test_game_sharing_dialog_refused();
     test_utility_dialog_refused_cancel();
     test_utility_dialog_status_sequence();
     test_utility_dialog_frame_driven_status();
