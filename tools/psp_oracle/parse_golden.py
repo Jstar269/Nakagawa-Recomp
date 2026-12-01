@@ -2877,7 +2877,9 @@ _register_campaign_probe(
 )
 
 # ge-raster-bounds (187, probe_ge_sample.c): #2193's raster bounds cells. First `display-check`
-# (9 words: the display buffer, whether it overlaps the probe's VRAM block, whether the GE idled);
+# (9 words: the display buffer, word 6 refuse | overlap << 1 where refuse means a framebuffer is
+# scanned out or the display could not be read (#3343) and overlap, a diagnostic, means the
+# displayed span overlaps the probe's VRAM block, then whether the GE idled);
 # when it is SKIP every later record is SKIP with the same word count. Then per cell of the
 # grb_cells table, in order: one `-draw` record (9 words: the probe's own list's wait outcome,
 # the list length, fbw and zbw), then the cell's reads of the grb_reads table in order, each a summary (8 words:

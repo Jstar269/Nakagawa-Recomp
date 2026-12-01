@@ -516,7 +516,8 @@ def evaluate_exception_report(command_status: str, reply: str) -> tuple[str, str
     if kind == "EXCEPTION":
         return "FAIL", (
             f"PSPLink exprint reports an exception after the case: {_exception_report_summary(fields)}; "
-            "the PSP may need a power cycle before another launch"
+            "no further launch on this boot: a soft reset has requalified the PSP after a probe's "
+            "deliberate exception, and a console that hangs needs a power cycle"
         ), fields
     if command_status == "NOT_RUN":
         return "BLOCKED", (
@@ -2991,8 +2992,9 @@ class PsplinkCampaignRunner:
             fields = cast(dict[str, str], teardown_report["exprint_exception"])
             self._physical_intervention(
                 f"PSPLink exprint reported an exception after case {case.case_id} "
-                f"({_exception_report_summary(fields)}); the PSP may need a power cycle, "
-                "and a newer qualified device boot is required before continuing"
+                f"({_exception_report_summary(fields)}); a newer qualified device boot is "
+                "required before continuing (a soft reset after a probe's deliberate exception, "
+                "a power cycle if the console hangs)"
             )
             self.intervention_case_id = case.case_id
             self.resume_case_index = case_index + 1

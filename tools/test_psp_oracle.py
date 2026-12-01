@@ -3380,7 +3380,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
 
     def test_exprint_exception_report_fails_the_teardown_by_name(self) -> None:
         """#3343: an exception frame, in any thread, fails a teardown that is otherwise clean;
-        the issue names the exception, thread and module and says a power cycle may be needed,
+        the issue names the exception, thread and module and stops launches on this boot,
         the report is kept whole, and the failure never enters the reset ladder."""
         report = self._clean_teardown(exprint_command_status="PROCESS_EXITED",
                                       exprint_reply=EXCEPTION_FRAME)
@@ -3395,8 +3395,9 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
         })
         self.assertEqual(report["issues"], [
             "PSPLink exprint reports an exception after the case: Address store in thread "
-            "SCE_VSH_GRAPHICS (0x00ABCDEF), module scePaf_Module (0x01234567); the PSP may need "
-            "a power cycle before another launch"
+            "SCE_VSH_GRAPHICS (0x00ABCDEF), module scePaf_Module (0x01234567); no further launch "
+            "on this boot: a soft reset has requalified the PSP after a probe's deliberate exception, "
+            "and a console that hangs needs a power cycle"
         ])
 
     def test_exprint_exception_report_is_never_recovery_eligible(self) -> None:
@@ -3445,6 +3446,8 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             ({"exprint_command_status": "PROCESS_EXITED", "exprint_reply": ""},
              "PSPLink exprint gave no complete report after the case (command status PROCESS_EXITED)"),
             ({"exprint_command_status": "TIMEOUT", "exprint_reply": ""},
+             "PSPLink exprint gave no complete report after the case (command status TIMEOUT)"),
+            ({"exprint_command_status": "TIMEOUT", "exprint_reply": "No exception occurred\n"},
              "PSPLink exprint gave no complete report after the case (command status TIMEOUT)"),
             ({"exprint_command_status": "ERROR", "exprint_reply": "No exception occurred\n"},
              "PSPLink exprint gave no complete report after the case (command status ERROR)"),

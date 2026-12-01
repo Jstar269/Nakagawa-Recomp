@@ -5452,10 +5452,12 @@ on a boot, in any thread, and every later `exprint` on that boot repeats it. On
 `exprint` named that exception, the snapshots were clean, the case was reported PASS,
 and the console froze about 13 minutes later. So only the exact reply "No exception
 occurred" from a command that exited passes (`exprint_status` `PASS`). Any other reply
-is `FAIL`: the issue names the exception, thread and module the frame gives and says
-the PSP may need a power cycle, the reply stays whole in `exprint_reply` and its named
-lines in `exprint_exception`, and the runner stops with `PHYSICAL_INTERVENTION_REQUIRED`
-without a reset, so no further case launches on that boot. No reply, or a command that
+is `FAIL`: the issue names the exception, thread and module the frame gives, the reply
+stays whole in `exprint_reply` and its named lines in `exprint_exception`, and the runner
+stops with `PHYSICAL_INTERVENTION_REQUIRED` without a reset, so no further case launches on
+that boot. The next launch needs a newer qualified boot: a soft reset has requalified the PSP
+after a probe's deliberate exception (the `exception-a*` and `insn-trace-exception` cases),
+and a console that hangs, as the XMB did, needs a power cycle. No reply, or a command that
 did not exit, is `BLOCKED`, because an exception cannot be ruled out.
 Missing snapshots, incomplete host0 capture, or a failed probe block recovery. Only a
 completed probe with passing case records and a confirmed teardown failure may enter
@@ -5490,7 +5492,7 @@ VRAM or the GE. The cases, from their sources:
 | `ge-raster` (123), `ge-depth-round` (188) | the GE's depth words, 0x112000..0x113fff | `ge-raster`: not recorded; `ge-depth-round`: XMB (boot 215) | refuses any scanout; every record SKIP |
 | `ge-through-z` (185) | depth and colour, 0x110000..0x120fff, saved and restored | XMB (boots 180, 226 and 229) | refuses any scanout; every record SKIP |
 | `ge-rtt` (158) | its render target, 0x120000..0x120fff | XMB (boot 137) | refuses any scanout; every record SKIP |
-| `dma-timing` (118) | both 1 MiB VRAM halves, the XMB's display buffers included | game context (boots 61 to 63) | refuses any scanout; every record SKIP |
+| `dma-timing` (118) | both 1 MiB VRAM halves, the XMB's display buffers included | game context, inferred (boots 61 to 63 are recorded only as after a PSPLink soft reset) | refuses any scanout; every record SKIP |
 
 `ge-sample`, `ge-mip`, `ge-light`, `ge-overlap`, `ge-clut-mip` and `ge-weight` write VRAM only at
 0x100000..0x101fff; their depth pointer is 0x110000 with the depth test and depth writes off, so the
@@ -5504,7 +5506,17 @@ address or the failed call's result. A launch that draws writes the stream it al
 measured streams and the `ge-raster` and `ge-rtt` corpus runs keep their registered shape.
 `parse_golden.ge_display_rule_problems` and `parse_golden.scanout_refusal` check a stream against
 these rules. Nothing a cell measures changed, and the cited runs stand for the cells they measured.
-The changed probes have not run on hardware; a new run of any of them needs the game context.
+On 2026-11-30 (UTC) all seven changed cases ran at `9a49f0d23` (a #3370 head with this tree's
+probe sources) on a PSP-3000 in the game context: no framebuffer scanned out, one soft reset from
+the XMB to standalone PSPLink, one launch per boot after the transport-write preflight (boots 251
+to 263). Every case drew, every record PASSed, every envelope was acceptance-eligible (evidence
+class `PSP_HARDWARE`, source commit `MATCH` on a clean committed tree), and PSPLink's `exprint`
+read "No exception occurred" before and after each launch. The draw streams match the cited runs
+as each row in `tools/psp_oracle/manifest.json` states. This is PSP hardware evidence on synthetic
+patterns, one launch per case, on one console; the boots, cases and PRX SHA-256 values are in
+[the run's report on #3370](https://github.com/Jstar269/Nakagawa-Recomp/pull/3370#issuecomment-7289214806), and the raw envelopes stay private. The refusal path has not
+run on hardware: it needs the XMB context, which is the risk the rule removes. Any new run of
+these cases needs the game context.
 
 An AI agent may own the host-side work. It must **never**:
 
