@@ -156,7 +156,7 @@ static int snapshot_sync_ok(uint32_t fbaddr, uint32_t fmt, uint32_t stride, cons
 static int display_address_valid(uint32_t addr) {
     uint32_t phys = (uint32_t)SR_PHYS(addr);
     return (phys >= 0x04000000u && phys < 0x04200000u) ||
-           (phys >= 0x08000000u && phys < 0x0c000000u);
+           (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END);
 }
 
 /* Validate the complete host-read span before the presenter dereferences it.
@@ -181,8 +181,8 @@ static int display_host_span_valid(const DisplayFrameState *fb) {
     if (!sr_size_add_ok(phys, bytes - 1u, &last)) return 0;
     if (phys >= 0x04000000u && phys < 0x04200000u)
         if (last >= 0x04200000u) return 0;
-    if (phys >= 0x08000000u && phys < 0x0c000000u)
-        if (last >= 0x0c000000u) return 0;
+    if (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END)
+        if (last >= SR_GUEST_RAM_END) return 0;
     return sr_guest_span_readable(fb->addr, bytes);
 }
 

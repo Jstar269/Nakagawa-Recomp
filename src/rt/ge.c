@@ -1682,7 +1682,7 @@ static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
     return NULL;
 #else
     const uint32_t phys = SR_PHYS(addr);
-    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= 0x0c000000u || bytes > 0x0c000000u - phys)
+    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= SR_GUEST_RAM_END || bytes > SR_GUEST_RAM_END - phys)
         return NULL;
     return SR_HOST_LINEAR(addr);
 #endif

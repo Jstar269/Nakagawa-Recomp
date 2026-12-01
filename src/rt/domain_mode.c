@@ -304,7 +304,7 @@ typedef struct SrCosimWindow {
 static const SrCosimWindow s_cosim_windows[] = {
     { 0x00010000u, 0x00004000u },  /* scratchpad */
     { 0x04000000u, 0x00200000u },  /* eDRAM */
-    { 0x08000000u, 0x04000000u },  /* RAM */
+    { SR_RAM_BASE, SR_GUEST_RAM_SIZE },
 };
 #define SR_COSIM_WINDOW_COUNT (sizeof(s_cosim_windows) / sizeof(s_cosim_windows[0]))
 
@@ -375,7 +375,11 @@ void sr_domain_cosim_release(void) {
 }
 
 static uint8_t *sr_cosim_host(uint32_t phys) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    return SR_HOST_LINEAR(phys);
+#else
     return g_mem + (int32_t)(phys - SR_RAM_BASE);
+#endif
 }
 
 /* The eDRAM window is VRAM: the renderer may hold bytes newer than the host

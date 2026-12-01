@@ -99,6 +99,43 @@ changing guest semantics. Vulkan cannot be assumed. Any port must follow the tar
 SDK, distribution, and homebrew or licensed-development rules; do not place proprietary SDK
 material in this repository.
 
+The opt-in Lite guest-memory layout (`SR_LITE_COMPACT_MEMORY`) packs 32 MiB of RAM, 2 MiB of
+physical VRAM and 16 KiB of scratchpad into one host allocation. The CPU can address VRAM
+through all four PSP views. To exercise this layout on a Linux PC, use a separate build root
+for the compact objects. The guest-memory suite builds its fixture for both layouts.
+
+```bash
+python3 -m unittest -v tools.test_guestmem_c tools.test_native_driver_hardening
+compact=(CC=gcc LITE_COMPACT_MEMORY=1 GAME_NAME=ci BUILD_ROOT=build/lite-memory-pc)
+make -j4 "${compact[@]}" videocodec-selftest hle-thread-selftest-build
+build/lite-memory-pc/ci/hle_thread_selftest.exe --display-static-scanout
+```
+
+The display case uses the HLE harness's in-memory presenter. For the Vulkan VRAM viewer
+identity check, the following runs on Mesa's software Vulkan driver with an Xvfb display.
+Set the driver path to the location of the installed Lavapipe manifest on your system.
+
+```bash
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SR_WINDOW_HIDDEN=1 \
+    xvfb-run -a make -j4 "${compact[@]}" vram-view-identity-selftest
+```
+
+A driver built with this option accepts a standalone ELF or a relocated flat image.
+Run the driver compiled for that guest program. For an image, use its actual base and entry
+addresses in place of the example values. The two `none` arguments disable trace input and output.
+
+```bash
+./driver program.elf none none
+./driver --image program.bin 0x08800000 0x08800000 none none
+```
+
+Leave `PSP_ISO` unset. Place the original `PARAM.SFO` beside a flat image so the loader
+can check its memory declaration. A standalone ELF may omit the sidecar. When a sidecar
+is present, an absent or zero integer `MEMSIZE` allows the loader to continue. A nonzero
+`MEMSIZE`, or a program span or entry requiring the upper 32 MiB of PSP RAM, stops with
+`LITE_64M_RAM_REQUIRED`. A malformed memory declaration or a missing required sidecar stops
+with `LITE_METADATA_UNREADABLE`.
+
 ## H.264 backend decision record
 
 **Status: decided and built.** The FFmpeg H.264 decoder subset is the chosen decoder

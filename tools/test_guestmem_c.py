@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,6 +49,8 @@ def _body(src: str, name: str) -> str:
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestGuestmemSelftestC(unittest.TestCase):
+    compile_flags: tuple[str, ...] = ()
+
     @classmethod
     def setUpClass(cls):
         assert CC is not None
@@ -55,7 +58,7 @@ class TestGuestmemSelftestC(unittest.TestCase):
         cls.exe = os.path.join(cls.tmp, "guestmem_selftest.exe")
         result = subprocess.run(
             [CC, "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror",
-             f"-I{RT}", "-o", cls.exe, str(SELFTEST_C)],
+             *cls.compile_flags, f"-I{RT}", "-o", cls.exe, str(SELFTEST_C)],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
@@ -69,6 +72,93 @@ class TestGuestmemSelftestC(unittest.TestCase):
         result = subprocess.run([self.exe], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("guestmem selftest: OK", result.stdout)
+
+
+class TestCompactGuestmemSelftestC(TestGuestmemSelftestC):
+    compile_flags = ("-DSR_LITE_COMPACT_MEMORY",)
+
+    def test_invalid_direct_read_stops(self):
+        result = subprocess.run([self.exe, "--invalid-direct-read"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("LITE_GUEST_ADDRESS_OUT_OF_RANGE addr=0x0a000000", result.stderr)
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestCompactGuestmemRuntimeC(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory(prefix="compact_guestmem_")
+        cls.addClassCleanup(directory.cleanup)
+        root = Path(directory.name)
+        cls.exe = root / "compact_guestmem.exe"
+        source = root / "compact_guestmem.c"
+        source.write_text(r"""
+#include "recomp.h"
+
+/* No executable spans are registered by this memory-only fixture. */
+void sr_exec_span_reset(void) {}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    if (!strcmp(argv[1], "reset")) {
+        /* Before init, even an aligned launcher arena of the right flat size is refused. */
+        uint8_t *flat = malloc(0x0c000000u);
+        if (!flat) return 2;
+        if (sr_mem_adopt_arena(flat, 0x0c000000u) ||
+            sr_mem_adopt_arena(flat, SR_GUEST_ARENA_SIZE)) {
+            fputs("compact runtime adopted a flat arena\n", stderr);
+            return 1;
+        }
+        free(flat);
+        sr_mem_init();
+        if (!sr_guest_fill(0x08000000u, 0xa1u, 0x02000000u) ||
+            !sr_guest_fill(0x04000000u, 0xb2u, 0x00200000u) ||
+            !sr_guest_fill(0x00010000u, 0xc3u, 0x00004000u)) return 1;
+        for (size_t i = 0; i < 0x02204000u; i++) {
+            uint8_t expected = i < 0x02000000u ? 0xa1u : i < 0x02200000u ? 0xb2u : 0xc3u;
+            if (g_mem[i] != expected) return 1;
+        }
+        sr_mem_reset();
+        for (size_t i = 0; i < 0x02204000u; i++) {
+            if (g_mem[i]) {
+                fprintf(stderr, "nonzero backing byte after reset at %zu\n", i);
+                return 1;
+            }
+        }
+        puts("all three memory windows cleared");
+        return 0;
+    }
+    sr_mem_init();
+    if (!strcmp(argv[1], "load")) return sr_r8(0x0a000000u);
+    if (!strcmp(argv[1], "store")) {
+        sr_w32(0x00013ffeu, 0x3456789au);
+        return 0;
+    }
+    return 2;
+}
+""", encoding="utf-8")
+        assert CC is not None
+        result = subprocess.run(
+            [CC, "-O2", "-DSR_LITE_COMPACT_MEMORY", "-ffunction-sections", "-fdata-sections",
+             "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
+             f"-I{RT}", f"-I{ROOT / 'src' / 'core'}", str(source), str(RT / "recomp.c"),
+             str(RT / "harness_stubs.c"), str(RT / "flight_recorder.c"), "-lm", "-o", str(cls.exe)],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            raise AssertionError("compact runtime fixture did not compile:\n" + result.stderr)
+
+    def test_reset_and_arena_adoption(self):
+        result = subprocess.run([self.exe, "reset"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("all three memory windows cleared", result.stdout)
+
+    def test_invalid_scalar_load_and_store_stop(self):
+        for operation, address in (("load", "0x0a000000"), ("store", "0x00013ffe")):
+            with self.subTest(operation=operation):
+                result = subprocess.run([self.exe, operation], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"LITE_GUEST_ADDRESS_OUT_OF_RANGE {operation} addr={address}", result.stderr)
 
 
 class TestSpanHelperWiring(unittest.TestCase):
@@ -114,7 +204,7 @@ class TestSpanHelperWiring(unittest.TestCase):
         self.assertIn("SR_PHYS(addr)", body)
         self.assertIn("0x0c000000u - phys", body)
         self.assertNotRegex(body, r"addr\s*\+\s*size")
-        self.assertIn("sr_guest_span_prefix(0x0bfffff0u, 17u)", SELFTEST_C.read_text(encoding="utf-8"))
+        self.assertIn("sr_guest_span_prefix(ARENA_END - 16u, 17u)", SELFTEST_C.read_text(encoding="utf-8"))
 
     def test_rect_helpers_use_checked_geometry_and_complete_spans(self):
         geometry = _body(RECOMP_H, "sr_guest_rect_geometry")

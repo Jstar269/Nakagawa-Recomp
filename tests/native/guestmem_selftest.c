@@ -28,7 +28,12 @@
 
 /* Must match SR_PHYS()/the arena end in recomp.h. tools/test_guestmem_c.py asserts
  * these constants still match the header so the reference cannot silently drift. */
-#define ARENA_END 0x0c000000ULL
+#ifdef SR_LITE_COMPACT_MEMORY
+#define ARENA_END 0x0a000000u
+#else
+#define ARENA_END 0x0c000000u
+#endif
+#define TEST_RAM_BYTES ARENA_END - 0x08000000u
 #define PHYS_MASK 0x1fffffffu
 
 static int g_fail = 0;
@@ -46,22 +51,27 @@ static int g_fail = 0;
 /* 64-bit-correct reference: is [phys(a), phys(a)+w) fully inside the arena? */
 static int ref_span_ok(uint32_t a, uint32_t w) {
     uint64_t phys = (uint64_t)(a & PHYS_MASK);
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (phys >= 0x00010000u && phys < 0x00014000u) return phys + w <= 0x00014000u;
+    if (phys >= 0x04000000u && phys < 0x04800000u) return phys + w <= 0x04800000u;
+    if (phys < 0x08000000u) return 0;
+#endif
     return (phys + (uint64_t)w) <= ARENA_END;
 }
 
 static void test_scalar_bounds(void) {
     /* First byte in / out of the arena. */
     CHECK(sr_inrange(0x08000000u), "RAM base must be in range");
-    CHECK(sr_inrange(0x0bffffffu), "last arena byte must be in range");
-    CHECK(!sr_inrange(0x0c000000u), "one past the arena must be out of range");
+    CHECK(sr_inrange(ARENA_END - 1u), "last arena byte must be in range");
+    CHECK(!sr_inrange(ARENA_END), "one past the arena must be out of range");
     /* kseg0/kseg1 mirrors alias down to the same physical arena. */
     CHECK(sr_inrange(0x88000000u), "kseg0 mirror of RAM base must be in range");
     CHECK(sr_inrange(0xa8000000u), "kseg1 mirror of RAM base must be in range");
 
     /* Width-aware: the LAST byte must land inside the arena, not just the first. */
-    CHECK(sr_inrange_n(0x0bfffffcu, 4), "aligned 4-byte read ending at arena end is ok");
-    CHECK(!sr_inrange_n(0x0bfffffeu, 4), "4-byte read whose tail passes arena end must fail");
-    CHECK(!sr_inrange_n(0x0bffffffu, 2), "2-byte read straddling arena end must fail");
+    CHECK(sr_inrange_n(ARENA_END - 4u, 4), "aligned 4-byte read ending at arena end is ok");
+    CHECK(!sr_inrange_n(ARENA_END - 2u, 4), "4-byte read whose tail passes arena end must fail");
+    CHECK(!sr_inrange_n(ARENA_END - 1u, 2), "2-byte read straddling arena end must fail");
 
     /* A host pointer remains contiguous inside one swizzle block, but cannot span
      * a 32-byte or 64-byte remapping boundary. */
@@ -83,15 +93,15 @@ static void test_overflow_safety(void) {
     CHECK(!sr_guest_span_readable(0x08000000u, 0xFFFFFFFFu), "huge readable span must be rejected");
     CHECK(!sr_guest_span_writable(0x08000000u, 0xFFFFFFFFu), "huge writable span must be rejected");
     /* Exactly filling the arena from the base is the largest valid span. */
-    CHECK(sr_guest_span_readable(0x08000000u, 0x04000000u), "span exactly to arena end is ok");
-    CHECK(!sr_guest_span_readable(0x08000000u, 0x04000001u), "span one past arena end must fail");
-    CHECK(sr_guest_span_prefix(0x0bfffff0u, 16u) == 16u,
+    CHECK(sr_guest_span_readable(0x08000000u, TEST_RAM_BYTES), "span exactly to arena end is ok");
+    CHECK(!sr_guest_span_readable(0x08000000u, TEST_RAM_BYTES + 1u), "span one past arena end must fail");
+    CHECK(sr_guest_span_prefix(ARENA_END - 16u, 16u) == 16u,
           "prefix ending at the arena boundary must be complete");
-    CHECK(sr_guest_span_prefix(0x0bfffff0u, 17u) == 16u,
+    CHECK(sr_guest_span_prefix(ARENA_END - 16u, 17u) == 16u,
           "prefix arithmetic must retain a one-byte valid-tail boundary");
-    CHECK(sr_guest_span_prefix(0x0c000000u, 1u) == 0u,
+    CHECK(sr_guest_span_prefix(ARENA_END, 1u) == 0u,
           "prefix from one past the arena must be empty");
-    CHECK(sr_guest_span_prefix(0x08000000u, 0xFFFFFFFFu) == 0x04000000u,
+    CHECK(sr_guest_span_prefix(0x08000000u, 0xFFFFFFFFu) == TEST_RAM_BYTES,
           "prefix arithmetic must remain overflow-safe for huge requests");
 }
 
@@ -128,10 +138,10 @@ static void test_rect_bounds(void) {
           span.row_bytes == 8u && span.total_bytes == 40u,
           "rectangle geometry must resolve the exact first byte, pitch, row, and extent");
 
-    CHECK(sr_guest_rect_writable(0x0bffeff0u, 3u, 0u, 1024u, 1u, 2u, 4u, &span) &&
-          span.first == 0x0bffeffcu && span.total_bytes == 4100u,
+    CHECK(sr_guest_rect_writable(ARENA_END - 0x1010u, 3u, 0u, 1024u, 1u, 2u, 4u, &span) &&
+          span.first == ARENA_END - 0x1004u && span.total_bytes == 4100u,
           "a later row ending exactly at the arena boundary must be valid");
-    CHECK(!sr_guest_rect_writable(0x0bfff000u, 1u, 0u, 1024u, 1u, 2u, 4u, &span),
+    CHECK(!sr_guest_rect_writable(ARENA_END - 0x1000u, 1u, 0u, 1024u, 1u, 2u, 4u, &span),
           "a valid first row with a later row outside the arena must be rejected");
 
     CHECK(sr_guest_rect_readable(0x08002000u, 0u, 0u, 8u, 16u, 2u, 2u, &span) &&
@@ -178,12 +188,12 @@ static void test_rect_bounds(void) {
      * the first byte past it. The 16-bpp unaligned shape is reachable: TEXADDR0
      * carries no alignment mask, so a guest can place a linear texture at an odd
      * address whose final row ends one byte outside the arena. */
-    CHECK(sr_guest_rect_readable(0x0bfffffcu, 0u, 0u, 1u, 1u, 2u, 2u, &span) &&
+    CHECK(sr_guest_rect_readable(ARENA_END - 4u, 0u, 0u, 1u, 1u, 2u, 2u, &span) &&
           span.total_bytes == 4u,
           "a rectangle whose last byte is the arena's last byte must be accepted");
-    CHECK(!sr_guest_rect_readable(0x0bfffffdu, 0u, 0u, 1u, 1u, 2u, 2u, &span),
+    CHECK(!sr_guest_rect_readable(ARENA_END - 3u, 0u, 0u, 1u, 1u, 2u, 2u, &span),
           "a rectangle reaching exactly one byte past the arena must be rejected");
-    CHECK(!sr_guest_rect_writable(0x0bfffffdu, 0u, 0u, 1u, 1u, 2u, 2u, &span),
+    CHECK(!sr_guest_rect_writable(ARENA_END - 3u, 0u, 0u, 1u, 1u, 2u, 2u, &span),
           "one byte past the arena must be rejected for writes as well as reads");
 }
 
@@ -256,7 +266,11 @@ void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width) {
 }
 
 static uint8_t *vram_phys(void) {
-    return g_mem - 0x08000000u + 0x04000000u;
+#ifdef SR_LITE_COMPACT_MEMORY
+    return g_mem + TEST_RAM_BYTES;
+#else
+    return g_mem - 0x04000000u;
+#endif
 }
 
 /* A stand-in renderer for CPU reads (#1049). While g_renderer_vram is set, it holds the true
@@ -379,16 +393,16 @@ static void test_vram_mirror_bulk_copy(void) {
      * nonzero pattern and the in-arena destination bytes a different sentinel, so a
      * copy of any byte before the refusal shows. */
     memset(vram, 0xA5, VRAM_BYTES);
-    memset(ram + 0x03fff800u, 0xEE, 0x800u);
+    memset(ram + (TEST_RAM_BYTES - 0x800u), 0xEE, 0x800u);
     g_oor_calls = 0;
-    sr_native_memmove(0x0bfff800u, 0x04200000u, size, 0u);
+    sr_native_memmove(ARENA_END - 0x800u, 0x04200000u, size, 0u);
     CHECK(g_oor_calls == 2, "a destination past the arena end must be refused");
     {
         uint32_t stored = 0;
-        for (uint32_t p = 0x03fff800u; p < 0x04000000u; p++) if (ram[p] != 0xEEu) stored++;
+        for (uint32_t p = TEST_RAM_BYTES - 0x800u; p < TEST_RAM_BYTES; p++) if (ram[p] != 0xEEu) stored++;
         CHECK(stored == 0u, "a refused copy must not store a byte (%u changed)", stored);
     }
-    memset(ram + 0x03fff800u, 0, 0x800u);
+    memset(ram + (TEST_RAM_BYTES - 0x800u), 0, 0x800u);
     memset(vram, 0, VRAM_BYTES);
 }
 
@@ -549,10 +563,12 @@ static void test_any_view_span_predicate(void) {
         { 0x44600001u, 0x1001u,"unaligned start and end, uncached mirror 3" },
         { 0x041FFFF0u, 0x40u,  "base view into mirror 1" },
         { 0x045FFFF0u, 0x40u,  "mirror 2 into mirror 3" },
+#ifndef SR_LITE_COMPACT_MEMORY
         { 0x047FFFF0u, 0x40u,  "mirror 3 into the arena above VRAM" },
+#endif
         { 0x08000000u, 0x100u, "ordinary RAM" },
-        { 0x0bfffffcu, 4u,     "the last arena word" },
-        { 0x0c000000u, 0u,     "an empty span past the arena" },
+        { ARENA_END - 4u, 4u,     "the last arena word" },
+        { ARENA_END, 0u,     "an empty span past the arena" },
     };
     for (size_t i = 0; i < sizeof accept / sizeof accept[0]; i++)
         CHECK(sr_guest_span_writable_any_view(accept[i].addr, accept[i].size),
@@ -560,8 +576,8 @@ static void test_any_view_span_predicate(void) {
               (unsigned)accept[i].addr, (unsigned)accept[i].size);
 
     static const struct { uint32_t addr, size; const char *what; } refuse[] = {
-        { 0x0bfffff0u, 0x20u,        "runs off the arena end" },
-        { 0x0c000000u, 1u,           "starts past the arena" },
+        { ARENA_END - 16u, 0x20u,        "runs off the arena end" },
+        { ARENA_END, 1u,           "starts past the arena" },
         { 0x04600000u, 0xFFFFFFFFu,  "size wraps the address space" },
         { 0xFFFFFFF0u, 0x20u,        "wraps through the physical mask" },
         { 0x04200000u, 0x08000000u,  "larger than the arena" },
@@ -641,8 +657,8 @@ static void test_vram_mirror_write_primitives(void) {
     /* Fail closed: out-of-range touches nothing and reports it. */
     memset(vram, 0, VRAM_BYTES);
     reset_piece_log();
-    CHECK(sr_guest_copy_out(0x0bfffff0u, pattern, 0x20u) == 0, "copy_out past the arena end");
-    CHECK(sr_guest_fill(0x0bfffff0u, 0x11u, 0x20u) == 0, "fill past the arena end");
+    CHECK(sr_guest_copy_out(ARENA_END - 16u, pattern, 0x20u) == 0, "copy_out past the arena end");
+    CHECK(sr_guest_fill(ARENA_END - 16u, 0x11u, 0x20u) == 0, "fill past the arena end");
     CHECK(sr_guest_copy_out(0x04600000u, pattern, 0xFFFFFFFFu) == 0, "copy_out with a wrapping size");
     CHECK(g_commit_n == 0u && g_prepare_n == 0u, "a refused write must not publish VRAM events");
     {
@@ -697,8 +713,8 @@ static void fuzz_differential(void) {
          * window (any segment), and a short span near one of the four view boundaries
          * 0x04200000..0x04800000. The rest stay full-range. */
         switch (i & 7) {
-        case 0: a = 0x0c000000u - (x & 0xFFFu); s = 1u + ((x >> 12) & 0x1FFFu); break;
-        case 1: a = 0x08000000u + (x & 0x03ffffffu); s = 1u + ((x >> 8) & 0xFFFFu); break;
+        case 0: a = ARENA_END - (x & 0xFFFu); s = 1u + ((x >> 12) & 0x1FFFu); break;
+        case 1: a = 0x08000000u + (x & (TEST_RAM_BYTES - 1u)); s = 1u + ((x >> 8) & 0xFFFFu); break;
         case 2: s = 0xFFFFFF00u + (x & 0xFFu); break;
         case 3: a = x & 0xFFFFu; s = (x >> 16) & 0xFFFFu; break;
         case 4: a = 0x10000u + (x & 0xFFu); s = 0xFF00u + ((x >> 8) & 0xFFu); break;
@@ -759,19 +775,20 @@ static void fuzz_differential(void) {
  * everything else. Through every view both must read the same bytes. */
 static void test_inline_loads_match_full_bodies(void) {
     static const uint32_t addrs[] = {
-        0x08000000u, 0x08001235u, 0x0bfffffcu, 0x88004000u, 0xa8004010u, 0x48004020u,
+        0x08000000u, 0x08001235u, ARENA_END - 4u, 0x88004000u, 0xa8004010u, 0x48004020u,
         0x04001000u, 0x04201f00u, 0x04403040u, 0x04603040u, 0x44001010u,
     };
     /* The bytes are stored at the physical arena offsets measured_phys() names (the
      * PSP-3000 view transforms written out in this file), not through SR_HOST, so the
      * expected value does not share the translation the loads use. */
-    uint8_t *arena = g_mem - 0x08000000u;
     for (size_t k = 0; k < sizeof addrs / sizeof addrs[0]; k++) {
         const uint32_t a = addrs[k];
         uint32_t want = 0u;
         for (uint32_t i = 0; i < 4u; i++) {
             const uint8_t b = (uint8_t)(0x31u + 17u * i + k);
-            arena[measured_phys(a + i)] = b;
+            const uint32_t phys = measured_phys(a + i);
+            if (phys >= 0x08000000u) g_mem[phys - 0x08000000u] = b;
+            else vram_phys()[phys - 0x04000000u] = b;
             want |= (uint32_t)b << (8u * i);
         }
         CHECK(sr_r8(a) == sr_r8_slow(a), "sr_r8 at 0x%08x matches the full body", a);
@@ -783,20 +800,67 @@ static void test_inline_loads_match_full_bodies(void) {
     }
 }
 
-int main(void) {
+#ifdef SR_LITE_COMPACT_MEMORY
+static void test_compact_windows(void) {
+    static const struct { uint32_t begin, end; } windows[] = {
+        { 0x00010000u, 0x00014000u }, { 0x04000000u, 0x04800000u },
+        { 0x08000000u, 0x0a000000u },
+    };
+    for (size_t i = 0; i < sizeof windows / sizeof windows[0]; i++) {
+        const uint32_t begin = windows[i].begin, end = windows[i].end;
+        CHECK(!sr_inrange(begin - 1u) && sr_inrange(begin) && sr_inrange(end - 1u) &&
+              !sr_inrange(end), "compact window %08x..%08x must have exact bounds", begin, end);
+        CHECK(sr_guest_span_prefix(end - 3u, 4u) == 3u &&
+              !sr_guest_span_writable_any_view(end - 3u, 4u),
+              "compact window %08x must refuse a straddling word", end);
+        CHECK(!sr_guest_span_readable(end - 1u, 2u),
+              "compact window %08x must refuse a straddling read", end);
+    }
+    CHECK(sr_guest_fill(0x00010000u, 0x37u, 0x4000u), "fill complete scratchpad");
+    CHECK(sr_r32(0xa0013ffcu) == 0x37373737u, "scratchpad alias reads last word");
+    CHECK(g_mem[0x02200000u] == 0x37u && g_mem[0x02203fffu] == 0x37u &&
+          g_mem[0x021fffffu] == 0u && g_mem[0] == 0u,
+          "scratchpad fill stays within its physical backing");
+    g_oor_calls = 0;
+    g_mem[0] = 0x6bu;
+    CHECK(sr_r8(0x0a000000u) == 0u && g_oor_calls == 1,
+          "invalid scalar read must report the address without wrapping to RAM");
+    CHECK(!sr_guest_fill(0x0a000000u, 0x75u, 1u) && g_mem[0] == 0x6bu,
+          "invalid write must leave the first RAM byte unchanged");
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifndef SR_LITE_COMPACT_MEMORY
+    (void)argc;
+    (void)argv;
+#endif
     test_scalar_bounds();
     test_overflow_safety();
     test_zero_size_span();
     test_checked_arith();
     test_rect_bounds();
     fuzz_differential();
-    uint8_t *arena = (uint8_t *)calloc((size_t)ARENA_END, 1);
+    uint8_t *arena = (uint8_t *)calloc(SR_GUEST_ARENA_SIZE, 1);
     g_committed = (uint8_t *)calloc(VRAM_BYTES, 1);
     if (!arena || !g_committed) {
         printf("guestmem selftest: no guest arena\n");
         return 2;
     }
+#ifdef SR_LITE_COMPACT_MEMORY
+    g_mem = arena;
+    if (argc == 2 && strcmp(argv[1], "--invalid-direct-read") == 0) {
+        g_mem[0] = 0x6bu;
+        printf("invalid direct read returned %02x\n", *SR_HOST(0x0a000000u));
+        return 0;
+    }
+    /* Keep a layout/extent regression from feeding an invalid pointer to a later test. */
+    CHECK(SR_GUEST_ARENA_SIZE == 0x02204000u, "compact allocation must be 32 MiB + 2 MiB + 16 KiB");
+    if (g_fail) return 1;
+    test_compact_windows();
+#else
     g_mem = arena + 0x08000000u;
+#endif
     test_vram_mirror_bulk_copy();
     test_vram_mirror_read_prepare();
     test_any_view_span_predicate();

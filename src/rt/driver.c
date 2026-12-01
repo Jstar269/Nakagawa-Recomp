@@ -130,11 +130,24 @@ static LONG WINAPI sr_crash_filter(EXCEPTION_POINTERS *ep) {
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 && g_mem) {
         uintptr_t fault = (uintptr_t)er->ExceptionInformation[1];
         uintptr_t base = (uintptr_t)g_mem;
+#ifdef SR_LITE_COMPACT_MEMORY
+        uintptr_t offset = fault - base;
+        if (offset < SR_GUEST_ARENA_SIZE) {
+            guest_mapped = 1;
+            if (offset < SR_GUEST_RAM_SIZE)
+                guest_fault = SR_RAM_BASE + (uint32_t)offset;
+            else if (offset < SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE)
+                guest_fault = SR_VRAM_CPU_BASE + (uint32_t)(offset - SR_GUEST_RAM_SIZE);
+            else
+                guest_fault = SR_LITE_SCRATCH_BASE + (uint32_t)(offset - SR_GUEST_RAM_SIZE - SR_LITE_VRAM_SIZE);
+        }
+#else
         /* Same +/-64 MiB window as before, as one wraparound-safe unsigned check. */
         if ((uintptr_t)(fault - base + 0x04000000u) < 0x08000000u) {
             guest_mapped = 1;
             guest_fault = (uint32_t)(fault - base) + 0x08000000u;
         }
+#endif
     }
 
     fprintf(stderr, "\n");
@@ -217,7 +230,104 @@ static int sr_redirect_quiet_stream(FILE *stream, const char *path, const char *
     return 0;
 }
 
+#ifdef SR_LITE_COMPACT_MEMORY
+/* Distinguish a legal segment on a 64 MiB PSP from an invalid guest address. */
+static void lite_check_ram_requirement(uint32_t address, uint64_t bytes) {
+    uint32_t phys = SR_PHYS(address);
+    const uint32_t ram64_end = SR_RAM_BASE + 0x04000000u;
+    if (bytes && phys >= SR_RAM_BASE && phys < ram64_end && bytes <= ram64_end - phys &&
+        (uint64_t)phys + bytes > SR_RAM_BASE + SR_GUEST_RAM_SIZE) {
+        fprintf(stderr, "LITE_64M_RAM_REQUIRED: guest span at 0x%08x (%llu bytes) needs extended RAM\n",
+                address, (unsigned long long)bytes);
+        exit(2);
+    }
+}
+
+static void lite_check_entry(uint32_t entry) {
+    lite_check_ram_requirement(entry, sizeof(uint32_t));
+    if ((entry & 3u) || !sr_inrange_n(entry, sizeof(uint32_t))) {
+        fprintf(stderr, "LITE_ENTRY_INVALID: unaligned or unmapped instruction at 0x%08x\n", entry);
+        exit(2);
+    }
+}
+
+/* PSPSDK's build.mak writes its expand-memory request as a uint32 MEMSIZE.
+ * The compact standalone loader needs only that record, even on targets with
+ * no ISO or PBP reader. Never turn a malformed or ambiguous record into zero. */
+static int lite_sfo_memsize(const uint8_t *sfo, size_t bytes, uint32_t *value) {
+    if (bytes < 20u || memcmp(sfo, "\0PSF\1\1\0\0", 8u)) return 0;
+    uint32_t keys = rd32(sfo + 8), data = rd32(sfo + 12), count = rd32(sfo + 16);
+    if (keys > data || data > bytes || keys < 20u || count > (keys - 20u) / 16u) return 0;
+    int found = 0;
+    *value = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *row = sfo + 20u + 16u * i;
+        uint32_t key = rd16(row);
+        if (key >= data - keys || !memchr(sfo + keys + key, 0, data - keys - key)) return 0;
+        if (strcmp((const char *)sfo + keys + key, "MEMSIZE") != 0) continue;
+        uint32_t offset = rd32(row + 12);
+        if (rd16(row + 2) != 0x0404u || rd32(row + 4) != 4u || rd32(row + 8) < 4u ||
+            !range_within(bytes - data, offset, 4u)) return 0;
+        uint32_t size = rd32(sfo + data + offset);
+        if (found && size != *value) return 0;
+        *value = size;
+        found = 1;
+    }
+    return 1;
+}
+
+/* A plain ELF may have no package declaration. A flattened image has lost
+ * its source metadata, so the package must carry the original PARAM.SFO. */
+static void lite_check_title_metadata(const char *path, int flat) {
+    const char *iso = getenv("PSP_ISO");
+    if (iso && *iso) {
+        fprintf(stderr, "LITE_DISC_METADATA_UNSUPPORTED: use the standalone program and its original PARAM.SFO\n");
+        exit(2);
+    }
+    const char *name = path;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\') name = p + 1;
+    }
+    const size_t prefix = (size_t)(name - path);
+    static const char filename[] = "PARAM.SFO";
+    char *sidecar = malloc(prefix + sizeof filename);
+    if (!sidecar) {
+        fprintf(stderr, "LITE_METADATA_UNREADABLE: PARAM.SFO path allocation failed\n");
+        exit(2);
+    }
+    memcpy(sidecar, path, prefix);
+    memcpy(sidecar + prefix, filename, sizeof filename);
+    FILE *file = fopen(sidecar, "rb");
+    int open_error = errno;
+    free(sidecar);
+    if (!file && !flat && open_error == ENOENT) return;
+    if (!file) {
+        fprintf(stderr, "LITE_METADATA_UNREADABLE: original PARAM.SFO is required beside the program\n");
+        exit(2);
+    }
+    /* The project ISO inspector also bounds a PARAM.SFO to 64 KiB. */
+    uint8_t *sfo = malloc(65537u);
+    size_t bytes = sfo ? fread(sfo, 1, 65537u, file) : 0u;
+    uint32_t memsize = 0u;
+    int valid = sfo && !ferror(file) && bytes <= 65536u && lite_sfo_memsize(sfo, bytes, &memsize);
+    fclose(file);
+    free(sfo);
+    if (!valid) {
+        fprintf(stderr, "LITE_METADATA_UNREADABLE: invalid PARAM.SFO memory declaration\n");
+        exit(2);
+    }
+    if (memsize != 0u) {
+        fprintf(stderr, "LITE_64M_RAM_REQUIRED: PARAM.SFO MEMSIZE=%u requests extended RAM\n", memsize);
+        exit(2);
+    }
+}
+#endif
+
+#ifdef SR_LITE_COMPACT_MEMORY
+static uint8_t *read_program_file(const char *path, size_t *out_len, const uint32_t *image_base) {
+#else
 static uint8_t *read_file(const char *path, size_t *out_len) {
+#endif
     if (!path || !out_len) { fprintf(stderr, "invalid read_file params\n"); exit(2); }
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); exit(2); }
@@ -227,6 +337,16 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
     if (fseek(f, 0, SEEK_SET) != 0) { fprintf(stderr, "cannot rewind %s\n", path); fclose(f); exit(2); }
     size_t size = (size_t)n;
     if ((long)size != n) { fprintf(stderr, "file too large %s\n", path); fclose(f); exit(2); }
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (image_base) {
+        lite_check_ram_requirement(*image_base, size);
+        if (size > UINT32_MAX || !sr_guest_span_writable(*image_base, (uint32_t)size)) {
+            fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%zx\n", *image_base, size);
+            exit(2);
+        }
+    }
+    lite_check_title_metadata(path, image_base != NULL);
+#endif
     uint8_t *d = (uint8_t *)malloc(size ? size : 1);
     if (!d) { fprintf(stderr, "allocation failure for %s\n", path); fclose(f); exit(2); }
     if (size > 0 && fread(d, 1, size, f) != size) {
@@ -239,6 +359,12 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
     *out_len = size;
     return d;
 }
+
+#ifdef SR_LITE_COMPACT_MEMORY
+static uint8_t *read_file(const char *path, size_t *out_len) {
+    return read_program_file(path, out_len, NULL);
+}
+#endif
 
 typedef struct DriverElfImage {
     const uint8_t *bytes;
@@ -298,6 +424,9 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
             fprintf(stderr, "ELF PT_LOAD data out of range\n");
             exit(2);
         }
+#ifdef SR_LITE_COMPACT_MEMORY
+        lite_check_ram_requirement(p_vaddr, p_memsz);
+#endif
         if (p_memsz > 0 && !sr_guest_span_writable(p_vaddr, p_memsz)) {
             fprintf(stderr, "ELF PT_LOAD guest range invalid: vaddr=0x%08x memsz=0x%08x\n", p_vaddr, p_memsz);
             exit(2);
@@ -315,6 +444,9 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
         exit(2);
     }
 
+#ifdef SR_LITE_COMPACT_MEMORY
+    lite_check_entry(start);
+#endif
     /* Pass 2: Load validated segments */
     sr_mem_init();
     for (uint16_t i = 0; i < phnum; i++) {
@@ -324,8 +456,19 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
         uint32_t p_off = rd32(ph + 4);
         uint32_t p_vaddr = rd32(ph + 8);
         uint32_t p_filesz = rd32(ph + 16);
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* Image occupancy and the partition floor are in physical RAM; an
+         * uncached load address still names those same bytes. */
+        p_vaddr = SR_PHYS(p_vaddr);
+#endif
         if (p_type == 1 && p_filesz) /* PT_LOAD */
             sr_load_segment(p_vaddr, elf + p_off, p_filesz);
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* A zero-filled tail occupies RAM even though no bytes were copied. */
+        uint32_t memsz = rd32(ph + 20);
+        if (p_type == 1 && memsz && p_vaddr + memsz > sr_loaded_end())
+            sr_loaded_end_set(p_vaddr + memsz);
+#endif
     }
     return start;
 }
@@ -636,22 +779,36 @@ int main(int argc, char **argv) {
      *   driver --image <image.bin> <base-hex> <entry-hex> <ref-trace> <out-trace>  */
     if (argc >= 7 && strcmp(argv[1], "--image") == 0) {
         size_t len = 0;
+#ifndef SR_LITE_COMPACT_MEMORY
         uint8_t *img = read_file(argv[2], &len);
+#endif
         uint32_t base = 0;
         if (!parse_hex32(argv[3], &base) || !parse_hex32(argv[4], &entry)) {
             fprintf(stderr, "invalid base or entry address: base=%s entry=%s\n", argv[3], argv[4]);
+#ifndef SR_LITE_COMPACT_MEMORY
             free(img);
+#endif
             exit(2);
         }
+#ifdef SR_LITE_COMPACT_MEMORY
+        lite_check_entry(entry);
+        base = SR_PHYS(base);
+        uint8_t *img = read_program_file(argv[2], &len, &base);
+#endif
         ref_trace = argv[5];
         out = argv[6];
+#ifndef SR_LITE_COMPACT_MEMORY
         if (len > 0xFFFFFFFFu || !sr_guest_span_writable(base, (uint32_t)len)) {
             fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%zx\n", base, (size_t)len);
             free(img);
             exit(2);
         }
+#endif
         sr_mem_init();
         sr_load_segment(base, img, (uint32_t)len);
+#ifdef SR_LITE_COMPACT_MEMORY
+        free(img);
+#endif
         goto have_image;
     }
     if (argc < 4) {
@@ -663,6 +820,9 @@ int main(int argc, char **argv) {
         size_t len = 0;
         uint8_t *elf = read_file(argv[1], &len);
         entry = load_elf(elf, len);
+#ifdef SR_LITE_COMPACT_MEMORY
+        free(elf);
+#endif
     }
     ref_trace = argv[2];
     out = argv[3];
@@ -710,6 +870,9 @@ have_image:;
             return 2;
         }
         fprintf(stderr, "entry 0x%08x not compiled, trying configured fallback 0x%08x\n", entry, fallback);
+#ifdef SR_LITE_COMPACT_MEMORY
+        lite_check_entry(fallback);
+#endif
         fn = sr_lookup(fallback);
         if (!fn) { fprintf(stderr, "no recompiled function at entry 0x%08x (fallback also missing)\n", entry); return 2; }
         entry = fallback;
@@ -809,6 +972,14 @@ have_image:;
                 break;
             }
 
+#ifdef SR_LITE_COMPACT_MEMORY
+            if (request.arglen != 0u) {
+                fprintf(stderr, "LOAD_EXEC_ARGUMENT_STAGE_REFUSED: Lite has no upper-RAM argument staging span\n");
+                sr_hle_loadexec_release(&request);
+                run_refusal = "LoadExec arguments need a staging span unavailable on Lite";
+                break;
+            }
+#endif
             if (!sched_reset_for_loadexec()) {
                 fprintf(stderr, "LOAD_EXEC_SCHEDULER_RESET_REFUSED: unable to retire old guest threads\n");
                 sr_hle_loadexec_release(&request);

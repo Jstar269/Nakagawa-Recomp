@@ -885,6 +885,11 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
     if (end64 > (uint64_t)0xFFFFFFFFu) return 0xFFFFFFFFu;
     uint32_t end = (uint32_t)end64;
     if (addr < s_heap_base || end > s_part_top) return 0xFFFFFFFFu;
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* SR_PARTITION_TOP can narrow the partition, but a fixed-address request
+     * must never reserve RAM that the compact machine does not have. */
+    if (end > SR_RAM_BASE + SR_GUEST_RAM_SIZE) return 0xFFFFFFFFu;
+#endif
     /* The runtime's stacks are never partition memory (user_partition_top). */
     if (addr < SR_NESTED_FRAME_END && end64 > USER_PARTITION_RUNTIME_STACKS_BASE)
         return 0xFFFFFFFFu;

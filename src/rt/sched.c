@@ -3361,16 +3361,24 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
     if (arglen != 0u) {
         uint32_t rounded = (arglen + 15u) & ~15u;
         uint32_t stack_base = t->stack_base;
+#ifndef SR_LITE_COMPACT_MEMORY
         uint32_t src_phys = SR_PHYS(argp);
+#endif
         /* The block sits directly under the k0 block: argv = stack + size - 0x100 - round16(len)
          * (the "Argument length" cells: stack+0x6f0 for 1..8 bytes on a 0x800 stack, +0x6b0 for 80,
          * +0x100 for 0x600). */
         uint32_t dst = t->k0_init - rounded;
+#ifdef SR_LITE_COMPACT_MEMORY
+        int size_ok = rounded >= arglen && rounded <= t->sp_init;
+        int src_ok = size_ok && sr_inrange_n(argp, arglen);
+        int dst_ok = size_ok && dst >= stack_base && sr_inrange_n(dst, rounded);
+#else
         uint32_t dst_phys = SR_PHYS(dst);
         int size_ok = arglen <= 0x0c000000u && rounded >= arglen && rounded <= t->sp_init;
         int src_ok = size_ok && src_phys < 0x0c000000u && arglen <= 0x0c000000u - src_phys;
         int dst_ok = size_ok && dst >= stack_base && dst_phys < 0x0c000000u &&
                      rounded <= 0x0c000000u - dst_phys;
+#endif
         /* sr_guest_memmove copies the bytes scalar loads at argp return, through a swizzled
          * VRAM view as well, after a pending GE write to VRAM lands, and handles the uncommon
          * case where a restarted thread passes an argument block already on its own stack. */

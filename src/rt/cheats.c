@@ -19,7 +19,11 @@
 /* The guest's main memory a cheat may touch: from the address CWCheat offsets count from to the
  * end of the arena's RAM (recomp.c). Kernel memory below it, the scratchpad and VRAM are not
  * cheat memory. */
+#ifdef SR_LITE_COMPACT_MEMORY
+#define CHEATS_USER_END (SR_RAM_BASE + SR_GUEST_RAM_SIZE)
+#else
 #define CHEATS_USER_END 0x0C000000u
+#endif
 /* Where a PSP loads a game's relocatable main module: the address a CWCheat written for the
  * game on a PSP, or in PPSSPP, counts the image from (PSP_DEFAULT_MAIN_LOAD_ADDRESS in
  * tools/nk_core/iso_inspect.py, which places every generic title's relocatable image there). */

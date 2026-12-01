@@ -192,7 +192,7 @@ static uint32_t call5(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint3
 #define G_RGB      0x08920000u   /* CSC destination */
 #define RGB_STRIDE 80u           /* pixels per destination row: 16 more than the picture */
 #define G_AU       0x08948000u   /* an access unit in guest memory (16 KiB) */
-#define G_NOWHERE  0x0C000000u   /* past the guest arena: neither ME RAM nor guest memory */
+#define G_NOWHERE  SR_GUEST_RAM_END   /* past the guest arena: neither ME RAM nor guest memory */
 
 static uint8_t *host(uint32_t addr) { return (uint8_t *)SR_HOST(addr); }
 
