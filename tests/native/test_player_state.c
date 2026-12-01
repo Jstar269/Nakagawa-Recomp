@@ -15305,10 +15305,31 @@ static void test_live_ace_declarations(void) {
     assert(strstr(reason, "selected Ace declaration changed"));
     assert(nk_launch_start(&prepared) == NK_ERROR_INVALID_EXECUTABLE);
     assert(strstr(prepared.last_error, "selected Ace declaration changed") && !prepared.is_running);
+    /* An Experimental declaration is valid data, but neither legacy control can enable it. */
+    char experimental[1024];
+    int experimental_length = snprintf(experimental, sizeof(experimental),
+        "{\"schema_version\":1,\"id\":\"fixture-experimental\",\"display_name\":\"Synthetic aim\","
+        "\"version\":\"1.0.0\",\"target_title_id\":\"synthetic-allegrex-v1\","
+        "\"category\":\"guest_memory_code_hook\",\"capabilities\":[\"camera_aim\"],"
+        "\"status\":\"experimental\",\"experimental_reason\":\"Camera site is still raw.\","
+        "\"executable_sha256\":\"%s\",\"frame_input_writes\":["
+        "{\"address\":\"0x08801000\",\"width\":4,\"access\":\"write\",\"purpose\":\"Set camera yaw\"}]}",
+        FIXTURE_SHA256);
+    assert(experimental_length > 0 && (size_t)experimental_length < sizeof(experimental));
+    char cull_declaration[NK_MAX_PATH];
+    assert(nk_title_manifest_enhancement_declaration_path(
+        root, NULL, disc, true, cull_declaration, sizeof(cull_declaration), NULL));
+    write_text_file(user_declaration, experimental);
+    write_text_file(cull_declaration, experimental);
+    assert(!player_read_title_enhancement(root, sources.shipped_root, &game, &selection));
+    assert(!selection.available && !selection.package_id[0]);
+    assert(!selection.cull_available && !selection.cull_package_id[0]);
+    assert(strstr(selection.problem, "Experimental lane"));
+    assert(strstr(selection.cull_problem, "Experimental lane"));
     assert(nk_platform_remove_tree(root, NULL));
     printf("[PLAYER_STATE_TEST] live Ace declarations: warm reuse, long numeric spelling, "
            "legacy rebuild, timing/hook and symbol changes blocked before spawn, "
-           "Authentic and rebuild accepted PASS\n");
+           "Experimental discovery refused, Authentic and rebuild accepted PASS\n");
 }
 
 static void test_acceptance_launch_uses_stock_package(const char *self_executable) {

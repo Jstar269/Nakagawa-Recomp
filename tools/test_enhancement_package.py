@@ -438,6 +438,123 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     validate_package(pkg)
                 self.assertIn("experimental must be true or false", str(ctx.exception))
 
+    def _experimental_package(self) -> dict[str, Any]:
+        return dict(
+            self.valid_hook_pkg,
+            status="experimental",
+            experimental_reason="Camera state has no symbolic site yet.",
+            executable_sha256="a" * 64,
+            guest_addresses=[
+                {"address": "0x08801004", "width": 1, "access": "read", "purpose": "Read camera mode"},
+            ],
+            frame_input_writes=[
+                {"address": "0x08801000", "width": 4, "access": "write", "purpose": "Set camera yaw"},
+            ],
+        )
+
+    def test_experimental_package_is_accepted(self) -> None:
+        package = self._experimental_package()
+        for category in ("guest_memory_code_hook", "camera_projection_override"):
+            with self.subTest(category=category):
+                package["category"] = category
+                self.assertEqual(validate_package(package), package)
+
+    def test_experimental_file_is_declaration_only(self) -> None:
+        package = self._experimental_package()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experimental.json"
+            path.write_text(json.dumps(package), encoding="utf-8")
+            result = _run([sys.executable, str(ROOT / "tools" / "enhancement_package.py"), str(path)],
+                          capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(": OK", result.stdout)
+            with self.assertRaisesRegex(EnhancementPackageError, r"^status: Experimental package .* no runtime"):
+                enhancement_package.load_and_validate_package(path)
+        with self.assertRaisesRegex(EnhancementPackageError, r"^published_package:.*Experimental status"):
+            validate_package(dict(package, published_package=1))
+
+    def test_experimental_reason_is_required(self) -> None:
+        package = self._experimental_package()
+        del package["experimental_reason"]
+        with self.assertRaisesRegex(EnhancementPackageError, r"^experimental_reason:.*non-empty"):
+            validate_package(package)
+        for reason in ("", " \n ", "Bad\x1btext", None, 1):
+            with self.subTest(reason=reason):
+                package["experimental_reason"] = reason
+                with self.assertRaisesRegex(EnhancementPackageError, r"^experimental_reason:.*non-empty"):
+                    validate_package(package)
+
+    def test_experimental_requires_executable_sha256(self) -> None:
+        package = self._experimental_package()
+        del package["executable_sha256"]
+        with self.assertRaisesRegex(EnhancementPackageError, r"^executable_sha256:.*SHA-256"):
+            validate_package(package)
+        for digest in (None, "a" * 63, "A" * 64):
+            with self.subTest(digest=digest):
+                package["executable_sha256"] = digest
+                with self.assertRaisesRegex(EnhancementPackageError, r"^executable_sha256:.*SHA-256"):
+                    validate_package(package)
+
+    def test_experimental_cannot_resolve_as_an_aot_package(self) -> None:
+        package = self._experimental_package()
+
+        def unexpected_read(address: int, count: int) -> None:
+            self.fail(f"Experimental package tried to read {count} words at {address:#x}")
+
+        for digest, refusal in (
+            ("b" * 64, r"^executable_sha256: Executable SHA-256 mismatch"),
+            (package["executable_sha256"], r"^status: Experimental package .* has no runtime support"),
+        ):
+            with self.subTest(digest=digest), self.assertRaisesRegex(EnhancementPackageError, refusal):
+                verify_and_resolve_sites(package, executable_sha256=digest, symbol_to_addr={},
+                                         read_words_fn=unexpected_read)
+
+    def test_experimental_write_requires_a_declared_write_address(self) -> None:
+        for address in ("0x08801002", "0x08801004"):
+            with self.subTest(address=address):
+                package = self._experimental_package()
+                package["frame_input_writes"] = [address]
+                with self.assertRaisesRegex(EnhancementPackageError, r"^frame_input_writes\[0\]:.*undeclared guest"):
+                    validate_package(package)
+        package = self._experimental_package()
+        package["frame_input_writes"][0]["access"] = "read"
+        with self.assertRaisesRegex(EnhancementPackageError, r"^frame_input_writes\[0\]\.access:.*write"):
+            validate_package(package)
+
+    def test_experimental_address_declaration_refusals(self) -> None:
+        for key, value in (
+            ("address", "0x8801000"), ("address", 0x08801000), ("address", "0x08801000\n"),
+            ("address", "0xffffffff"), ("width", True), ("width", 3),
+            ("access", "read_write"), ("access", []), ("purpose", "  "), ("purpose", "first\nsecond"),
+            ("machine_code", "00000000"),
+        ):
+            with self.subTest(key=key, value=value):
+                package = self._experimental_package()
+                package["frame_input_writes"][0][key] = value
+                path = rf"^frame_input_writes\[0\]\.{key}:" if key != "machine_code" else r"^frame_input_writes\[0\]:"
+                with self.assertRaisesRegex(EnhancementPackageError, path):
+                    validate_package(package)
+        package = self._experimental_package()
+        package["guest_addresses"].append(dict(package["frame_input_writes"][0], width=2))
+        with self.assertRaisesRegex(EnhancementPackageError, r"^frame_input_writes\[0\]\.address:.*duplicate"):
+            validate_package(package)
+
+    def test_experimental_memory_fields_are_category_specific(self) -> None:
+        package = self._experimental_package()
+        package["category"] = "presentation_only"
+        with self.assertRaisesRegex(EnhancementPackageError, r"^category:.*guest_memory_code_hook"):
+            validate_package(package)
+
+    def test_normal_package_refuses_experimental_fields_by_name(self) -> None:
+        experimental = self._experimental_package()
+        for field in ("guest_addresses", "frame_input_writes", "experimental_reason"):
+            with self.subTest(field=field):
+                package = dict(self.valid_hook_pkg, experimental=True, **{field: experimental[field]})
+                with self.assertRaisesRegex(EnhancementPackageError, rf"^{field}:.*requires status"):
+                    validate_package(package)
+        with self.assertRaisesRegex(EnhancementPackageError, r"^status:.*experimental"):
+            validate_package(dict(self.valid_hook_pkg, status="normal"))
+
     def test_capabilities_validation(self) -> None:
         """Capabilities list must be non-empty array of unique valid identifiers."""
         # Empty array

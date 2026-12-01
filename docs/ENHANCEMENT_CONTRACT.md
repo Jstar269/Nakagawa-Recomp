@@ -13,7 +13,7 @@ To prevent runtime contamination, title-specific regressions, and untracked beha
 1. **Authentic mode is authoritative:** All canonical correctness suites, hardware-oracle measurements, public acceptance tests, and private fidelity routes execute strictly with all host enhancements disabled.
 2. **Untouched baseline:** In authentic mode, the runtime and recompiled code execute with zero enhancement overhead, zero mutation of guest state, and zero host presentation deviations apart from the render notice (section 10.24), a host-window fact shown only when the run started on a slower drawing path and that changes no guest byte. The instruction trace and hardware-observable behavior remain bit-for-bit identical to standard recompilation.
 3. **Opt-in layering:** Host enhancements (such as HD texture replacement, high-refresh pacing, free cameras, or debug overlays) are explicit, isolated capabilities layered strictly above the authentic baseline.
-4. **No hidden emulator hacks:** Enhancements are never implemented as ad hoc bypasses, magic memory writes, or hardcoded addresses inside the generic runtime core.
+4. **Declared access only:** Keep title addresses out of the generic runtime core. Normal packages use symbolic sites. The Experimental lane allows declared guest addresses under [section 5.2](#52-experimental-packages).
 
 ---
 
@@ -25,9 +25,9 @@ Every enhancement package must declare exactly one primary category. Each catego
 | --- | --- | --- | --- | --- |
 | `asset_replacement` | Textures, audio streams, fonts, UI icons | Asset identifiers, file read requests, texture descriptors | Host GPU texture allocations, host audio stream playback buffers | Cannot read or mutate guest registers, guest execution flow, or game logic |
 | `presentation_only` | Host overlays, FPS counters, aspect-ratio framing, post-shaders | Host swapchain state, frame timings, compositor layout | Host presentation pass, render target compositing, debug overlay draw lists | Zero mutation of guest memory, guest registers, or PSP display list structures |
-| `guest_memory_code_hook` | Intro skipping, symbolic routine interception, gameplay patches | Symbolic function entry/exit, exported milestone events, guest memory | Guest memory values, guest function return registers (`$v0`/`$v1`) at symbolic boundaries | Cannot use raw host or guest numeric address literals; must target symbolic identifiers only |
+| `guest_memory_code_hook` | Intro skipping, symbolic routine interception, gameplay patches | Symbolic function entry/exit, exported milestone events, guest memory | Guest memory values, guest function return registers (`$v0`/`$v1`) at symbolic boundaries. See section 5.2 for Experimental address access. | Host addresses are forbidden. Normal packages use symbolic targets. |
 | `save_data_modification` | Save file converters, save-state slot remapping, progression unlocks | Save serialization calls, savedata header structures | On-disk save payloads during load/save serialization | Cannot modify live guest state during gameplay; strictly restricted to I/O serialization seams |
-| `camera_projection_override` | Ultrawide FOV adjustment, projection aspect ratio, free camera | GE transform matrices, view matrices, camera update calls | Host projection matrices submitted to the graphics backend | Cannot modify guest physics or collision boundaries unless paired with a declared guest hook |
+| `camera_projection_override` | Ultrawide FOV adjustment, projection aspect ratio, free camera | GE transform matrices, view matrices, camera update calls | Host projection matrices submitted to the graphics backend. See section 5.2 for Experimental camera-state access. | Cannot modify guest physics or collision boundaries unless paired with a declared guest hook |
 | `timing_frame_presentation` | High-refresh display (#328), frame interpolation, VBLANK multiplier | VBLANK interrupts, display buffer swap requests, frame intervals | Host presentation swap cadence, presentation interval throttling | Must preserve guest internal game tick rate; cannot silently accelerate gameplay logic |
 
 ### 2.1. Asset Replacement (`asset_replacement`)
@@ -160,6 +160,7 @@ Guest code hooks represent the highest-risk category because they directly alter
 
 - **Allowed:** Intercepting a symbolic function call (e.g., `title_skip_intro_movie`) to set return register `$v0 = 1` and bypass playback; adjusting game progression flags at verified symbolic lifecycle points.
 - **Forbidden:** Specifying raw hex address literals (e.g., `0x08804000`) in hook symbols, capability names or site function names; embedding commercial title binaries, game bytes or patched MIPS machine code inside the package; executing arbitrary unverified host shellcode. A published package may name its sites' addresses in its site map, under the rules of section 5.1.
+- **Experimental access:** Section 5.2 permits a separate guest address allowlist and per-frame writes driven by host input.
 
 ### 2.4. Save-Data Modification (`save_data_modification`)
 
@@ -174,6 +175,7 @@ Camera overrides operate at the 3D projection interface, transforming guest came
 
 - **Allowed:** Calculating 21:9 or 32:9 projection matrices from guest 16:9 aspect ratios; providing host mouse/gamepad camera offsets to view matrices.
 - **Forbidden:** Altering collision meshes, modifying culling logic without declaring a guest hook, or de-syncing game physics from camera motion.
+- **Experimental access:** Section 5.2 permits declared reads and writes of guest camera state, including per-frame writes driven by host input.
 
 ### 2.6. Timing and Frame Presentation (`timing_frame_presentation`)
 
@@ -215,7 +217,7 @@ Enhancements are governed by the following cache rules:
 
 A critical design requirement of Nakagawa Recomp is the complete absence of title-specific guest addresses and title-keyed behaviour from generic code (`TITLE_PROFILE_ARCHITECTURE.md`).
 
-Enhancements must follow the same strict rule:
+Normal packages follow the symbolic rules below. Section 5.2 defines the Experimental lane.
 
 - **Symbolic hook targets and capability names only:** Enhancement packages declare hook points using symbolic function names (e.g., `symbol: "title_init_display"`, `symbol: "stage_load_complete"`) and request capabilities via symbolic names (e.g., `capabilities: ["hud_overlay"]`).
 - **Prohibition of raw address literals:** Enhancement package manifests must not contain raw numerical or hexadecimal addresses in hook symbols or capability names. The validator enforces a uniform rejection rule across all forms: 0x-hex (e.g. `0x08804000`), decompiler-style stems (`sub_`, `loc_`, `func_`), bare 6-8 digit hex strings (including all-letter strings like `deadbeef`), and numeric addresses.
@@ -242,6 +244,38 @@ It holds no game bytes: no instruction words, data, tables, strings or values co
 
 **How a player gets one.** The source tree, which every release carries beside the player, ships these files, so a published package needs no copying. The player and `build-package --experimental-60hz` look for `<user data>/enhancements/<disc_id>-60hz.json` first and, only when that file does not exist, for the same name in `assets/enhancements/` (section 9.4). A file in the user's data folder always comes first, even one that cannot be used, so a package author can try a new declaration; build-package refuses a shipped file that is not in the published form.
 
+### 5.2. Experimental Packages
+
+On 2026-12-01 the maintainer decided that improvements outside the normal rules can start as Experimental
+while they are brought into scope. The native aiming work tracks the first intended use in
+[#1791](https://github.com/Jstar269/nakagawa-recomp/issues/1791).
+
+- **Marking.** Set the top-level `status` to `"experimental"`. Give a non-empty plain-text
+  `experimental_reason` that explains which normal rule the package cannot yet meet. Omitting `status`
+  gives a normal package. The `experimental` flag in section 9.10 still controls the 60 FPS release badge.
+- **Exact executable.** Set `executable_sha256` to the SHA-256 of the exact decrypted executable the package
+  targets. Refuse a mismatch by name before touching any guest state.
+- **Declared guest access.** Only Experimental packages in `guest_memory_code_hook` or
+  `camera_projection_override` may use `guest_addresses` or write guest memory each frame from host input.
+  Each declaration gives an `address` as `0x` and eight lowercase hex digits, a `width` of 1, 2 or 4 bytes,
+  an `access` of `read` or `write`, and a one-line `purpose`. Use `frame_input_writes` for full `write`
+  declarations driven by host input each frame. Use `guest_addresses` for other declarations. Declare each
+  address and access pair once across both lists. Each access must match the declared address, width and
+  direction. The complete range must be valid guest memory.
+- **Opt-in and evidence.** Experimental packages start off. Wherever the player offers an enable control,
+  show **Experimental** and the reason beside it. These packages cannot apply in Authentic mode, in a
+  hardware-oracle run or in a correctness run. Results with them enabled cannot support a compatibility
+  claim. Packages may contain neither game bytes, patched machine code nor host code.
+- **Graduation.** Replace every raw access with a symbolic site and verify its stock-word digest under
+  sections 2.3 and 6. The package must satisfy the normal category and site rules before the author removes
+  `status`, `experimental_reason` and the Experimental memory fields.
+
+The standalone validator accepts Experimental declarations. The current build and player paths refuse them.
+The 60 FPS and culling controls are unavailable when their discovery paths find an Experimental declaration. The
+published site-data format in section 5.1 continues to use symbolic sites. A follow-up can apply declared
+per-frame writes in `sr_vblank_tick()` in `src/rt/hle_display.c`, after the frame's host input is latched by
+`sr_ctrl_sample()`. It must check mode, opt-in, executable and declared access before touching memory.
+
 ---
 
 ## 6. Fail-Closed Validation and Incompatible Packages
@@ -251,6 +285,10 @@ Enhancement packages are declared as versioned JSON manifests adhering to `asset
 The declaration schema is kept lean and focused on core metadata and capability requests:
 
 - **Required root properties:** `schema_version` (must be 1), `id` (package identifier), `display_name`, `version` (semver), `category` (one of the 6 recognized categories), `target_title_id` (title ID or `*`), and `capabilities` (non-empty array of symbolic capability names).
+- **Experimental declarations:** Section 5.2 defines `status`, `experimental_reason`, `guest_addresses` and
+  `frame_input_writes`. The schema checks their shape, allowed categories and required fields. The validator
+  also checks range bounds and duplicate address and access pairs. Errors name the invalid
+  field or list entry.
 - **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (non-empty array of symbolic instruction-site transform descriptors).
 - **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (an integer from 1 to 16, default `1`, the number of words `stock_digest` covers; only `1` has a defined rewrite, so a larger value refuses the package), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform and carries only `game_version`, `executable_sha256` and `sites` of the timing fields.
 - **Published packages (section 5.1):** a published package adds `published_package` (must be 1), `disc_id`, `disc_version`, `digest_scheme` (`hmac-sha256-executable-key-v1`) and `site_map` (each symbolic name the package uses and its `0x%08x` address, and no other: 4-byte aligned for a name a code site, alternate, ace part site, update boundary or hook uses, otherwise aligned to the largest element type of the data sites that use it), and requires `executable_sha256`. Its stock digests (`stock_digest`, `low_stock_digest`, a data site's `stock_digest`, a data file's `sha256`) are HMAC-SHA-256 under `published_digest_key()`, SHA-256 of a fixed tag and the whole executable. It may not declare `stock_values`: a store site declares `stock_value_digests` instead, the keyed digests (`keyed_stock_value_digest()`) of the tag `stock value`, the site id and each stock value's 32 bits. Codegen embeds the key in the user's own build, and the store-site check (`nk_enh_store`) digests each value the game stores, compares it, and scales the observed value as the builder scales a stock value; a mismatch, or a result outside the f32 or s32 range, stops the run with `ENHANCEMENT_DATA_MISMATCH`, naming the site. `python tools/enhancement_package.py --publish <package> --elf <selected.elf> --base <hex> --disc-id <ID> --disc-version <n.nn> --out <disc_id>-<kind>.json` writes one from a private package and its `.symbols.json`, after checking that it resolves back to the same declaration. Its names come only from that symbol map, and it refuses any name the executable's own symbol table holds. A function without a decompilation name may carry a project-assigned name ending in its own address (`hst_fn_0001ea64`); a name whose 8-hex suffix differs from its site-map address is refused. A published package's `version` has no build metadata and a pre-release tag of at most 16 characters, and its `rng_policy.reason` is at most 1024 characters. Codegen resolves a published package only through `resolve_published_package()`, which refuses `modified_executable` and `site_mismatch`; build-package refuses `other_disc`, `other_revision` and `modified_executable` first, from the disc's PARAM.SFO. `tools/publish_audit.py` (`check_enhancement_packages`) refuses any package outside `assets/enhancements/`, any `.symbols.json`, and any file there, whatever its extension, that is not a valid published package named `<disc id, lowercase>-<kind>.json`. It also refuses a package in which any string or key, outside the digest slots and the site map's addresses, holds an address literal, an 8-hex-digit token delimited by anything but a letter or digit (an instruction word, or an address; a site-map name's own-address suffix is the one exception), a run of more than 8 hex digits, a base64-like run of 32 or more characters, an escaped byte or a control character. A regular-expression gate cannot stop text encoded on purpose: shorter base64 runs, or hex in chunks of 7 digits or fewer, pass it. Bounded fields (`rng_policy.reason` at 1024 characters) limit that, and review covers the rest. The audit checks only a digest's shape: it cannot tell a keyed digest from 32 raw bytes without the executable, so the export command, which computes every digest from the executable, is what makes it a digest.
@@ -583,6 +621,8 @@ each keeps its own category, digest and checks.
   before this section.
 
 ### 9.10. Experimental or Released
+
+A 60 FPS release badge under this section is independent of the package lane in section 5.2.
 
 A package is experimental unless it declares `"experimental": false`; the validator refuses any value other than
 `true` or `false`. The player treats a missing or non-boolean value, and a package it cannot use, as experimental.

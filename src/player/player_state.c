@@ -3512,6 +3512,9 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
         snprintf(problem, problem_cap, "Its %s has no valid id.", noun);
     } else if (!target || strcmp(target, game->title_id) != 0) {
         snprintf(problem, problem_cap, "Its %s is for another game.", noun);
+    } else if (nk_json_obj_get(package, "status")) {
+        snprintf(problem, problem_cap, "Its %s declares a status. The Experimental lane cannot be enabled here.",
+                 noun);
     } else if (category && (!own_category || strcmp(own_category, category) != 0)) {
         snprintf(problem, problem_cap, "Its %s is not a %s package.", noun, category);
     } else {
