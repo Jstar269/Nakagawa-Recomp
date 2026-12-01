@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
+
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 //
 // LLE Phase 1 (PR 3) domain-mode selftest: the per-domain HLE/LLE table and
 // the sr_import_call() seam (spec section 4). Standalone host executable, no

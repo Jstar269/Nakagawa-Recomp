@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+
 /*
  * Executable isolation tests for dispatch(): every target is treated by the generic
  * rules alone, whatever address it is. The retired title bindings (a dispatch alias and
