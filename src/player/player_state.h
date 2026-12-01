@@ -1565,13 +1565,14 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
 
 /* ---- Saves: back up, restore, add a save (#1883) ----
  *
- * A title's saves are its Memory Stick folder, <saves>/<disc ID> (NK_PATH_SAVES): the folder
- * a package launch hands the runtime as SR_MEMSTICK (nk_launch.c) and the one Open save
- * folder shows. PSP/SAVEDATA in it holds the saves and game-data installs, and the game may
- * write anywhere else under it, so the whole folder is one backup. Once the saves folder holds
- * a READY shared Memory Stick (#2744), the same actions work on the game's units on that stick
- * instead (PlayerSavesPlace below); a package launch still uses <saves>/<disc ID> until the
- * launch switch lands. A backup is a store-only
+ * Every game's saves are on one shared Memory Stick, <saves>/Memory Stick (NK_PATH_SAVES,
+ * #2744): the folder a package launch with no SR_MEMSTICK hands the runtime as SR_MEMSTICK
+ * (nk_launch.c), once the first move has made it READY. A title's saves there are its units on
+ * the stick, as nk_memstick_read_game_units gives them, and the Saves page works on those
+ * (PlayerSavesPlace below). When the saves folder has
+ * no layout record, and while the first move runs, a title's saves are still its old Memory
+ * Stick folder, <saves>/<disc ID> (player_app_save_folder), and the whole folder is one backup.
+ * A backup is a store-only
  * ZIP (src/core/nk_zip.h) in <user data>/titles/<disc ID>/save-backups, a folder Remove from
  * library and a disc-copy removal leave alone; its name is
  * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove][-n].zip".
