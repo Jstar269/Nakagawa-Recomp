@@ -568,9 +568,9 @@ size_t player_library_status_text(bool has_runtime, bool checking, bool check_fa
                            first[0] ? first : "the package could not be checked");
     } else if (assets_staged) {
         written = first[0]
-            ? snprintf(out, out_size, "Assets staged: %u. %s",
+            ? snprintf(out, out_size, "Game files copied: %u. %s",
                        (unsigned)staged_asset_count, first)
-            : snprintf(out, out_size, "Assets staged: %u",
+            : snprintf(out, out_size, "Game files copied: %u",
                        (unsigned)staged_asset_count);
     } else if (first[0]) {
         written = snprintf(out, out_size, "Not prepared: %s", first);
@@ -1369,8 +1369,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, true},
     /* Presentation only (contract section 2.2): the window and its recording, never the guest. */
     {"upscale", "Sharper enlarging",
-     "AMD FSR 1 sharpens the picture on screen and in recordings. Screenshots and save pictures "
-     "don't change.",
+     "AMD FSR 1 sharpens what you see and record. Screenshots and save pictures don't change.",
      2, k_part_switch_values, k_part_upscale_labels, k_part_upscale_words, 0, false},
     /* A guest-visible item (contract 11.3.11): off by default; it acts only for a title whose
        catalog entry declares the stick dead zone the game ignores. */

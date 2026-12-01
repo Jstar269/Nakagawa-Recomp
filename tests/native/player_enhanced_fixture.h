@@ -36,8 +36,8 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
      "Rounder curved surfaces. Slower, and can change the game's timing. Save pictures show it too."},
     {"Wider culling", "Off", "Ace only, with Widescreen, in games that have a culling build. The game's "
                              "memory changes."},
-    {"Sharper enlarging", "Off", "AMD FSR 1 sharpens the picture on screen and in recordings. "
-                                  "Screenshots and save pictures don't change."},
+    {"Sharper enlarging", "Off", "AMD FSR 1 sharpens what you see and record. Screenshots "
+                                  "and save pictures don't change."},
     {"Stick dead zone", "Off", "Ace only, in games that ignore part of the stick. Small pushes count; "
                                "the feel changes."},
     {NK_UI_STR(ADAPTER_LOADING_SPEED), NK_UI_STR(SETTINGS_OFF), NK_UI_STR(ADAPTER_LOADING_DESCRIPTION)},

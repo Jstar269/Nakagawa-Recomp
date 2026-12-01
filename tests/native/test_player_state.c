@@ -2902,10 +2902,10 @@ static void test_library_card_status_text(void) {
 
     /* Staged assets keep their count, and say why the runtime is still missing. */
     player_library_status_text(false, false, false, true, 12, NULL, out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12") == 0);
+    assert(strcmp(out, "Game files copied: 12") == 0);
     player_library_status_text(false, false, false, true, 12,
                                "Runtime package is missing.", out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12. Runtime package is missing") == 0);
+    assert(strcmp(out, "Game files copied: 12. Runtime package is missing") == 0);
 
     /* A small buffer is never overrun. */
     char tiny[8];
@@ -14204,8 +14204,7 @@ static void test_play_mode_upscale_settings(void) {
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 1), "FSR 1") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 0), "Off") == 0);
     /* The row says which outputs FSR 1 changes, and which stay untouched (#2122). */
-    assert(strstr(info->sentence, "AMD FSR 1 sharpens the picture on screen and in recordings") !=
-               NULL &&
+    assert(strstr(info->sentence, "AMD FSR 1 sharpens what you see and record") != NULL &&
            strstr(info->sentence, "Screenshots and save pictures don't change") != NULL);
 
     PlayerSettings fresh;
