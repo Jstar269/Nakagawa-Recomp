@@ -2242,16 +2242,15 @@ static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size)
                                 accept_python_path_candidate, &out);
 }
 
-/* The PYTHON value. On POSIX a bare name (no '/') is looked up on PATH, as a
- * shell would run it; a value with a '/' is a path. Both are version-probed. */
+/* The PYTHON value. On a host whose paths use '/' (POSIX), a bare name (no '/')
+ * is looked up on PATH, as a shell would run it; a value with a '/' is a path.
+ * Windows reads the value as a path, as before. Both are version-probed. */
 static bool accept_python_env_value(const char *value, char *out_path, size_t out_size) {
-#if !defined(_WIN32) && !defined(_WIN64)
-    if (!strchr(value, '/')) {
+    if (nk_platform_path_separator() == '/' && !strchr(value, '/')) {
         const char *const names[] = { value };
         PathScanOutput out = { out_path, out_size, false };
         return walk_path_candidates(names, 1, accept_python_path_candidate, &out);
     }
-#endif
     return accept_python_candidate(value, false, out_path, out_size);
 }
 
