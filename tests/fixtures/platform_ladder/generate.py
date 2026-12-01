@@ -1612,9 +1612,13 @@ def build_overlay_asm(spec: OverlaySpec) -> Asm:
     a.i(0x2B, 29, 31, 28)                  # sw ra, 28(sp)
     a.i(0x2B, 29, 16, 24)                  # sw s0, 24(sp)
     a.i(0x2B, 29, 17, 20)                  # sw s1, 20(sp)
-    # The argument block reaches module_start as a copy on its own thread's stack
-    # (sceKernelStartThread), so it reports through the address the block holds, as
-    # module_stop does, never into the block itself.
+    # The argument block reaches module_start as a copy on its own thread's stack: the
+    # module manager starts the entry with sceKernelStartThread(thid, argSize, argp) (uOFW
+    # src/kd/modulemgr/modulemgr.c, _StartModule), and sceKernelStartThread copies the
+    # block onto the new stack (recorded on a PSP: pspautotests 2ed7c9c5
+    # tests/threads/threads/start.expected, and docs/HARDWARE_ORACLE.md PSP-NULLCODE-001 for
+    # where the copy lands). So it reports
+    # through the address the block holds, as module_stop does, never into the block itself.
     a.i(0x23, 5, 16, 0)                    # s0 = *a1: the caller's report area
     a.i(0x23, 28, 8, (OVERLAY_SEED_OFF - OVERLAY_GP_OFF) & 0xFFFF)  # lw t0, seed(gp)
     _overlay_hi_lo(a, 0x09, 9, OVERLAY_SEED_OFF)                     # t1 = &seed
