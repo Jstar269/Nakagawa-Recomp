@@ -510,13 +510,16 @@ static void test_panel(const char *root) {
     assert(nk_cheat_db_path(root, database, sizeof(database)));
     assert(nk_platform_mkdir_p(cheats_dir));
 
-    /* Without a data folder or a PSP disc ID there is no list to open. */
-    assert(!nk_cheat_panel_open(&panel, "", "TEST-00006") && !panel.set && panel.file[0] == '\0');
+    /* Without a data folder or a PSP disc ID there is no list to open. The player passes the
+       disc ID as PARAM.SFO and the library spell it, TEST00006; the database's section
+       spelling with a hyphen is not a disc ID. */
+    assert(!nk_cheat_panel_open(&panel, "", "TEST00006") && !panel.set && panel.file[0] == '\0');
     assert(!nk_cheat_panel_open(&panel, root, "") && !panel.set);
+    assert(!nk_cheat_panel_open(&panel, root, "TEST-00006") && !panel.set);
     nk_cheat_panel_close(&panel);
 
     /* A game with no cheat file: an empty list, and where its own file would go. */
-    assert(nk_cheat_panel_open(&panel, root, "TEST-00006"));
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(!panel.has_file && !panel.set && panel.count == 0u && !panel.database && panel.problem[0] == '\0');
     assert(strcmp(panel.file, own) == 0);
     assert(!nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)) && strstr(error, "not in the list"));
@@ -525,7 +528,7 @@ static void test_panel(const char *root) {
     /* A database alone: this disc's section, every cheat off, and one turned on by a choice.
        The database is not rewritten. */
     put_text(database, database_file);
-    assert(nk_cheat_panel_open(&panel, root, "TEST-00006"));
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(panel.has_file && panel.database && panel.count == 1u && !panel.chosen && panel.on[0] == 0u);
     assert(strcmp(panel.file, database) == 0);
     assert(!nk_platform_file_exists(panel.choices));
@@ -538,12 +541,12 @@ static void test_panel(const char *root) {
     free(before);
     nk_cheat_panel_close(&panel);
     /* The choice is remembered: a panel opened again reads it. */
-    assert(nk_cheat_panel_open(&panel, root, "TEST-00006"));
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(panel.chosen && panel.count == 1u && panel.on[0] == 1u);
     /* Another game has no choices of its own, and its cheats stay off. */
     {
         NkCheatPanel other;
-        assert(nk_cheat_panel_open(&other, root, "TEST-00007"));
+        assert(nk_cheat_panel_open(&other, root, "TEST00007"));
         assert(other.count == 1u && !other.chosen && other.on[0] == 0u);
         assert(strcmp(other.choices, panel.choices) != 0);
         nk_cheat_panel_close(&other);
@@ -554,12 +557,12 @@ static void test_panel(const char *root) {
     /* The game's own file wins over the database. Its _C lines decide until a choice is made,
        and the choices saved for the database's cheat name no cheat here. */
     put_text(own, own_file);
-    assert(nk_cheat_panel_open(&panel, root, "TEST-00006"));
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(panel.has_file && !panel.database && strcmp(panel.file, own) == 0 && panel.count == 3u);
     assert(panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
     assert(remove(panel.choices) == 0);
     nk_cheat_panel_close(&panel);
-    assert(nk_cheat_panel_open(&panel, root, "TEST-00006"));
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(!panel.chosen && panel.on[0] == 0u && panel.on[1] == 1u && panel.on[2] == 0u);
     nk_cheat_panel_counts(&panel, &on, &refused);
     assert(on == 1u && refused == 0u);
@@ -590,10 +593,10 @@ static void test_panel(const char *root) {
 
     /* Choices that are not a text this version reads: the panel says so, shows the file's own
        list, and the next change saves choices that load again. */
-    assert(nk_cheat_panel_open(&panel, root, "TEST-00006"));
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     put_text(panel.choices, "nakagawa-cheat-choices 9\non 0000000000000000\n");
     nk_cheat_panel_close(&panel);
-    assert(nk_cheat_panel_open(&panel, root, "TEST-00006"));
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(strstr(panel.problem, "cannot be used") && strstr(panel.problem, "applies no cheats"));
     assert(!panel.chosen && panel.count == 3u && panel.on[1] == 1u);
     assert(nk_cheat_panel_set(&panel, 1u, false, error, sizeof(error)));

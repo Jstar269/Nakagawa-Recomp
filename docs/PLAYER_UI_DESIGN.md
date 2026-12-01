@@ -640,12 +640,14 @@ instead. A `warning` line follows when the file or the saved choices cannot be u
 what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
 cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
 Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
-refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), then a box lists four at a time: each row
+refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PREVIOUS and NEXT, small buttons that change
+the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
 the cheat's name in `paper`, its state in `DATA` (On, Off, Cannot run, or On, cannot run; `warning` for the last
 two, so colour is not the only sign) and a small TURN ON or TURN OFF. A cheat that cannot run has its reason
 under its name in `BODY_S` `warning`, with the file's line, and its TURN ON is disabled; one that is on and cannot
-run keeps TURN OFF. PREVIOUS and NEXT, small buttons, change the page. Back closes the card. Prompt bar: MOVE,
-SELECT, BACK.
+run keeps TURN OFF. At the 960 x 540 minimum window a page whose four rows all carry reasons is taller than the card,
+which then scrolls; the buttons and every row's switch stay on screen before any scroll. Back closes the card. Prompt
+bar: MOVE, SELECT, BACK.
 
 ### About (built)
 

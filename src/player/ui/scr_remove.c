@@ -583,10 +583,30 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                         note_rgba(theme, model->status_kind));
     }
     if (model->total > 0u && shown > 0u) {
+        /* The count, with PREVIOUS and NEXT beside it, above the list: paging stays on screen
+           however long the rows' reasons are. */
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+        row.align_y = NK_UI_ALIGN_CENTER;
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CHEATS_PAGE_FORMAT),
                        (unsigned long)(model->first_row + 1u), (unsigned long)(model->first_row + shown),
                        (unsigned long)model->total);
-        nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S, theme->muted);
+        if (nk_ui_begin_container(ui, FLOW_ID_REPORT_ROW, &row, NULL)) {
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S, theme->muted);
+            nk_ui_spacer(ui, FLOW_ID_DETAILS, sizing_grow(), sizing_fixed(1.0f));
+            if (model->first_row > 0u &&
+                nk_ui_button(ui, PLAYER_UI_ID_CHEATS_PREVIOUS, NK_UI_STR(REMOVE_CHEATS_PREVIOUS),
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
+                                (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_PREVIOUS);
+            }
+            if (model->first_row + shown < model->total &&
+                nk_ui_button(ui, PLAYER_UI_ID_CHEATS_NEXT, NK_UI_STR(REMOVE_CHEATS_NEXT),
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+                result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
+                                (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_NEXT);
+            }
+            nk_ui_end_container(ui);
+        }
     }
     if (shown > 0u) {
         NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 4.0f);
@@ -623,24 +643,6 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                                     nk_ui_text_break(ui, cheat->reason, &body, text_width),
                                     NK_UI_TYPE_BODY_S, theme->warning);
                 }
-            }
-            nk_ui_end_container(ui);
-        }
-    }
-    if (model->first_row > 0u || model->first_row + shown < model->total) {
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-        if (nk_ui_begin_container(ui, FLOW_ID_REPORT_ROW, &row, NULL)) {
-            if (model->first_row > 0u &&
-                nk_ui_button(ui, PLAYER_UI_ID_CHEATS_PREVIOUS, NK_UI_STR(REMOVE_CHEATS_PREVIOUS),
-                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
-                                (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_PREVIOUS);
-            }
-            if (model->first_row + shown < model->total &&
-                nk_ui_button(ui, PLAYER_UI_ID_CHEATS_NEXT, NK_UI_STR(REMOVE_CHEATS_NEXT),
-                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
-                                (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_NEXT);
             }
             nk_ui_end_container(ui);
         }

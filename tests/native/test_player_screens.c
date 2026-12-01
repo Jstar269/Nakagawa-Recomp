@@ -2864,7 +2864,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_LOVE_ALL + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_CHEATS + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -3595,6 +3595,61 @@ static bool flow_case_shows(FlowCase which, int width, int height, const char *n
     bool shows = draw_shows(flow_case_layout(which, width, height, &ui), needle);
     nk_ui_destroy(ui);
     return shows;
+}
+
+/* Whether `needle` is a whole text run in `draw`: on screen, unclipped, inside the window. */
+static bool draw_shows_whole(const NkUiDrawList *draw, const char *needle, int width, int height) {
+    const size_t needle_length = strlen(needle);
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || run->length != needle_length ||
+            memcmp(run->text, needle, needle_length) != 0) {
+            continue;
+        }
+        if (command_shows(cmd) && cmd->clip[0] == cmd->bounds[0] && cmd->clip[1] == cmd->bounds[1] &&
+            cmd->clip[2] == cmd->bounds[2] && cmd->clip[3] == cmd->bounds[3] && cmd->bounds[0] >= 0 &&
+            cmd->bounds[1] >= 0 && cmd->bounds[2] <= width && cmd->bounds[3] <= height) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether `needle` is a whole run on screen in `which`, as first laid out. */
+static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle) {
+    NkUi *ui = NULL;
+    const bool whole = draw_shows_whole(flow_case_layout(which, width, height, &ui), needle, width, height);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
+}
+
+/* `which` laid out, then scrolled with wheel notches over the middle of the window until its
+   card has reached its end: whether `needle` is then a whole run on screen. */
+static bool flow_case_scrolled_shows_whole(FlowCase which, int width, int height, const char *needle) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+    double clock_s = 0.0;
+    bool whole;
+    for (int notch = 0; ui != NULL && notch < 16; ++notch) {
+        NkUiEvent wheel;
+        memset(&wheel, 0, sizeof(wheel));
+        wheel.type = NK_UI_EV_WHEEL;
+        wheel.x = g_flow_width * 0.5f;
+        wheel.y = g_flow_height * 0.5f;
+        wheel.dir = NK_UI_DIR_DOWN;
+        wheel.down = true;
+        nk_ui_push_event(ui, &wheel);
+        for (int frame = 0; frame < 4; ++frame) {
+            clock_s += 1.0 / 60.0;
+            nk_ui_begin(ui, clock_s);
+            (void)draw_flow_case(ui, which);
+            draw = end_frame(ui);
+        }
+    }
+    whole = draw_shows_whole(draw, needle, width, height);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
 }
 
 /* The developer log's box at 1280 x 800 is 479 px, about 30 of its 16 px
@@ -11068,9 +11123,17 @@ static void test_cheats_panel(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "the Cheats panel, full, off and empty, fits the 960 x 540 minimum window");
         }
-        CHECK(flow_case_shows(FLOW_PAGE_CHEATS, 960, 540, "turn another cheat off to use this one") &&
-                  flow_case_shows(FLOW_PAGE_CHEATS, 960, 540, "NEXT"),
-              "at 960 x 540 the longest reason and the page buttons are on screen");
+        /* At the minimum window a page of four rows, each in a different state, with a refused
+           change above them, is taller than the card: PREVIOUS and NEXT sit beside the count,
+           above the list, and every row's switch is on screen before any scroll; the last
+           row's three-line reason is reached by scrolling the card. */
+        CHECK(flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "PREVIOUS") &&
+                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "NEXT") &&
+                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "On, cannot run"),
+              "at 960 x 540 the page buttons and the last row's state and switch are on screen");
+        CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_CHEATS, 960, 540,
+                                             "turn another cheat off to use this one."),
+              "at 960 x 540 the longest reason is shown whole once the card is scrolled");
     }
 }
 
@@ -12703,27 +12766,6 @@ static bool dump_text_says(const char *dump, const char *sentence) {
 
 /* Whether a text run containing `needle` is drawn whole in the window on the page's first,
    unscrolled frame: not clipped at all, by a scroll container or by the window's edge. */
-static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle) {
-    NkUi *ui = NULL;
-    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
-    const size_t needle_length = strlen(needle);
-    bool whole = false;
-    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd && !whole; ++i) {
-        const NkUiDrawCmd *cmd = &draw->cmd[i];
-        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
-        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || run->length != needle_length ||
-            memcmp(run->text, needle, needle_length) != 0) {
-            continue;
-        }
-        whole = command_shows(cmd) && cmd->clip[0] == cmd->bounds[0] &&
-                cmd->clip[1] == cmd->bounds[1] && cmd->clip[2] == cmd->bounds[2] &&
-                cmd->clip[3] == cmd->bounds[3] && cmd->bounds[0] >= 0 && cmd->bounds[1] >= 0 &&
-                cmd->bounds[2] <= width && cmd->bounds[3] <= height;
-    }
-    if (ui != NULL) nk_ui_destroy(ui);
-    return whole;
-}
-
 static void test_achievements_card_and_sign_in(void) {
     static char dump[CASE_DUMP_CAP];
     /* The Windows message box this card replaces was wider than the screen, its buttons and even
