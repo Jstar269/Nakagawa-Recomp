@@ -695,8 +695,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         }
     }
     settings.pacing = "PSP timing";
-    settings.pacing_sentence = "PSP timing paces frames like the PSP. No extra cap shows them "
-                               "all. For every game and play mode.";
+    settings.pacing_sentence = "PSP timing matches original frame rate. No extra cap "
+                               "shows every frame.";
     settings.scaling = "Sharp";
     settings.preset = "Medium";
     if (g_enhanced_preset_note != NULL) {
@@ -4801,8 +4801,8 @@ static void test_settings_pages(void) {
               "Frame pacing, on the Motion tab, switches in every play mode");
         g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_PACING;
         CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 1280, 720, "Frame pacing", "PSP timing",
-                                   "PSP timing paces frames like the PSP. No extra cap shows "
-                                   "them all. For every game and play mode.", NULL, true),
+                                   "PSP timing matches original frame rate. No extra cap "
+                                   "shows every frame.", NULL, true),
               "focusing Frame pacing shows its value and what it changes");
         g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;

@@ -951,7 +951,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_PART_AUTHENTIC_DISABLES "Play mode is Authentic."
 #define NK_UI_EN_ADAPTER_PART_ACE_REQUIRED "Available only in Ace."
 #define NK_UI_EN_ADAPTER_PART_LOGIC_60_ON "This game's 60 FPS game logic is on."
-#define NK_UI_EN_ADAPTER_PACING_DESCRIPTION "PSP timing paces frames like the PSP. No extra cap shows them all. For every game and play mode."
+#define NK_UI_EN_ADAPTER_PACING_DESCRIPTION "PSP timing matches original frame rate. No extra cap shows every frame."
 #define NK_UI_EN_ADAPTER_BUILD_SPEED_BACKGROUND "Up to two parts at a time at low priority, so a game you play " "meanwhile stays smooth. Builds take longer."
 #define NK_UI_EN_ADAPTER_BUILD_SPEED_FASTEST "A part for every processor the free memory allows. " "Other apps slow down until it ends."
 #define NK_UI_EN_ADAPTER_BUILD_SPEED_BALANCED "As many parts at a time as the free memory allows, up " "to eight. Other apps may slow down."
