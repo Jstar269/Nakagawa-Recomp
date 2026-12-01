@@ -786,6 +786,8 @@ def validate_package(data: Any) -> dict[str, Any]:
             unknown_site_keys = sorted(set(site.keys()) - SITE_KEYS)
             if unknown_site_keys:
                 fail(site_path, f"Unknown properties forbidden in site: {unknown_site_keys}")
+            if experimental and "stock_values" in site:
+                fail(f"{site_path}.stock_values", "Experimental packages cannot carry stock game values")
             for req_site in ("id", "function", "insn_offset", "stock_digest", "transform"):
                 if req_site not in site:
                     fail(site_path, f"Missing required property {req_site!r} in site")

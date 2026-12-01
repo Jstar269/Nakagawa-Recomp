@@ -823,7 +823,8 @@
         "required": ["experimental_reason", "executable_sha256"],
         "properties": {
           "executable_sha256": { "maxLength": 64 },
-          "published_package": false
+          "published_package": false,
+          "sites": { "items": { "properties": { "stock_values": false } } }
         }
       },
       "else": {

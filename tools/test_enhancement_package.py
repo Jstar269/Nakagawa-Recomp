@@ -545,6 +545,21 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         with self.assertRaisesRegex(EnhancementPackageError, r"^category:.*guest_memory_code_hook"):
             validate_package(package)
 
+    def test_experimental_sites_refuse_stock_values(self) -> None:
+        package = dict(
+            self.valid_hook_pkg,
+            category="timing_frame_presentation",
+            game_version="1.00",
+            executable_sha256="a" * 64,
+            rng_policy={"mode": "subtick_30hz", "reason": "Synthetic fixture"},
+            sites=[{"id": "yaw_step", "function": "update_yaw", "insn_offset": 0, "stock_digest": "b" * 64,
+                    "transform": "step_x0.5", "stock_values": [1.0]}],
+        )
+        self.assertEqual(validate_package(package), package)
+        experimental = dict(package, status="experimental", experimental_reason="Still under review.")
+        with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.stock_values:.*stock game values"):
+            validate_package(experimental)
+
     def test_normal_package_refuses_experimental_fields_by_name(self) -> None:
         experimental = self._experimental_package()
         for field in ("guest_addresses", "frame_input_writes", "experimental_reason"):
