@@ -8317,10 +8317,11 @@ static void ge_snapshot_plain(const char *path) {
 /* Snapshot the current GE target framebuffer to a PPM. */
 #ifdef SR_LITE_COMPACT_MEMORY
 typedef unsigned char GeSnapshotRow[480][3];
-static void ge_snapshot_write(const char *path, GeSnapshotRow *img) {
+static void ge_snapshot_write(const char *path, GeSnapshotRow *img)
 #else
-static void ge_snapshot(const char *path) {
+static void ge_snapshot(const char *path)
 #endif
+{
     uint32_t fb=ge_fb_addr(), stride=ge.fbw?ge.fbw:512;
 #ifndef SR_LITE_COMPACT_MEMORY
     unsigned char img[272][480][3];
