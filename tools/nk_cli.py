@@ -762,6 +762,10 @@ _PSP_PRX_ELF_TYPE = 0xFFA0
 _ISO_SECTOR_BYTES = 2048
 #: How much of a disc file one read of the sector scan takes.
 _SECTOR_SCAN_BYTES = 8 * 1024 * 1024
+#: How many times a disc file's own size the PRX images found inside it may total. Images
+#: that do not overlap total less than the file; twice its size leaves room for a module
+#: that carries another one inside it.
+_EMBEDDED_CLAIM_FACTOR = 2
 _SECTOR_EXTENT_RE = re.compile(r"(?:disc0|umd0):/sce_lbn0x([0-9a-f]+)_size0x([0-9a-f]+)")
 
 #: Candidate kinds whose disc bytes are used as they are: a plain module or a code overlay.
@@ -865,12 +869,11 @@ def _guest_sector_extent(guest_path: object) -> tuple[int, int] | None:
     return (int(match[1], 16), int(match[2], 16)) if match else None
 
 
-def _embedded_prx_size(stream, file_size: int, lba: int, room: int) -> int | None:
-    """The size of the plain PRX whose header starts at sector ``lba``, else None.
+def _embedded_prx_claim(stream, file_size: int, lba: int, room: int) -> int | None:
+    """The image size the PRX header at sector ``lba`` claims, else None.
 
     An ELF's section table is its last part, so where it ends is where the module ends;
-    that is the size a game passes when it loads the module by its extent. A range that
-    only looks like a PRX fails one of these checks and stays what it was: file data."""
+    that is the size a game passes when it loads the module by its extent."""
     if room < 0x34:
         return None
     header = _read_iso_extent(stream, file_size, lba, room, 0, 0x34)
@@ -878,13 +881,21 @@ def _embedded_prx_size(stream, file_size: int, lba: int, room: int) -> int | Non
         return None
     section_table = struct.unpack_from("<I", header, 0x20)[0]
     entry_size, count = struct.unpack_from("<HH", header, 0x2E)
-    size = section_table + entry_size * count
+    size: int = section_table + entry_size * count
     if not count or size > min(room, MAX_GUEST_MODULE_BYTES):
         return None
+    return size
+
+
+def _embedded_prx_is_module(stream, file_size: int, lba: int, size: int) -> bool:
+    """Whether the ``size`` bytes at sector ``lba`` are a plain PRX the build can declare.
+
+    A range that only looks like a PRX fails one of these checks and stays what it was:
+    file data. Both checks read the image, so the caller bounds how much is claimed."""
     if not _elf32_mips_usable(stream, file_size, lba, size, module=True):
-        return None
+        return False
     module_bytes = _read_iso_extent(stream, file_size, lba, size, 0, size)
-    return size if _found_prx_is_translatable(module_bytes) else None
+    return _found_prx_is_translatable(module_bytes)
 
 
 def _iso_embedded_module_candidates(
@@ -897,7 +908,12 @@ def _iso_embedded_module_candidates(
     occupies (``disc0:/sce_lbn0x<LBN>_size0x<SIZE>``), so no file name leads to it. The
     runtime has only what the build translated, and such a load is by extent, which is
     what a module is declared under here. A file's first sector is left out: there it
-    is the file itself, which _iso_renamed_module_candidate decides."""
+    is the file itself, which _iso_renamed_module_candidate decides.
+
+    Each claimed image is read in full, and a header can claim everything up to the end
+    of its file, so the images one file's headers claim are added up: past
+    _EMBEDDED_CLAIM_FACTOR times the file's size the file is refused by name, before the
+    next image is read."""
     candidates: list[dict] = []
     seen: set[int] = set()
     with iso_path.open("rb") as stream:
@@ -906,6 +922,7 @@ def _iso_embedded_module_candidates(
                     entry.size < 2 * _ISO_SECTOR_BYTES or \
                     not _disc_file_may_hold_modules(directory, entry, selected_name):
                 continue
+            claimed = 0
             for offset in range(0, entry.size, _SECTOR_SCAN_BYTES):
                 # Each read overlaps the next by the magic, so none is cut in two.
                 block = _read_iso_extent(
@@ -918,8 +935,17 @@ def _iso_embedded_module_candidates(
                     lba = entry.lba + start // _ISO_SECTOR_BYTES
                     if start and not start % _ISO_SECTOR_BYTES and lba not in seen:
                         seen.add(lba)
-                        size = _embedded_prx_size(stream, file_size, lba, entry.size - start)
-                        if size is not None:
+                        size = _embedded_prx_claim(stream, file_size, lba, entry.size - start)
+                        claimed += size or 0
+                        if claimed > _EMBEDDED_CLAIM_FACTOR * entry.size:
+                            raise PackageBuildError(
+                                "DISC_MODULE_EMBEDDED_OVERLAP: PRX headers inside disc file "
+                                f"{'/'.join(directory + (entry.name,))} claim images that total "
+                                f"more than {_EMBEDDED_CLAIM_FACTOR} times its {entry.size} "
+                                "bytes, so they overlap; such a file isn't supported yet."
+                            )
+                        if size is not None and \
+                                _embedded_prx_is_module(stream, file_size, lba, size):
                             extent = _sector_extent_guest_path(lba, size).split("/", 1)[1]
                             candidates.append({
                                 "name": f"{extent}.prx", "directory": (),
