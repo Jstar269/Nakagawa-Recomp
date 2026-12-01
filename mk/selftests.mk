@@ -2222,6 +2222,12 @@ ge-replay: shader-verify $(RT_GE_O)
 # the stride, 512 at most), 33 targets
 # (one past the limit) and a stride past 1024 are INCOMPLETE (exit 5), and a capture with no
 # draw is NO_DRAWS (exit 6); none is ever NO_DIFFERENCE.
+# Before any of that, and with no Vulkan device: the stall capture (#3476), a list the runtime's
+# own capture recorded stopping at a stall address, going on when the address moved and left
+# stalled in front of stale words. Each replay must run the same two runs (14 and 2 command
+# words), name the list as still stalled, log nothing from the stale words and write the frame
+# the live GE drew: twice in separate processes and once as the third pass of --repeat 3. The
+# same capture must then compare as NO_DIFFERENCE with its 4 draws.
 # Exit 77 (no Vulkan device) is a SKIP, as for gpu-coherence-selftest (GE_FBD_SKIP_STATUS).
 GE_FBD_DIR = $(BUILD_DIR)/ge_first_bad_draw
 # The exit status of a skip: 77 run alone, which fails the target. gpu-coherence-selftest passes
@@ -2232,6 +2238,22 @@ ge-first-bad-draw-selftest: ge-replay
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(GE_FBD_DIR)').mkdir(parents=True, exist_ok=True)"
 	@$(BUILD_DIR)/ge_replay.exe --fbd-self-check
+	@$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_FBD_DIR)/stall.ngef stall
+	@for n in 1 2 3; do \
+		log=$(GE_FBD_DIR)/stall-$$n.log; result=0; repeat=1; if test $$n -eq 3; then repeat=3; fi; \
+		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall.ngef --runs --repeat $$repeat \
+			--output $(GE_FBD_DIR)/stall-$$n.ppm > $$log 2>&1 || result=$$?; \
+		if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+		   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x08800038 end=0x08800038 commands=14" $$log || \
+		   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800040 end=0x08800040 commands=2" $$log || \
+		   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 stall=0x08800040 reason=stall-address-not-moved" $$log || \
+		   grep -Eq "unhandled command|out-of-range|did not terminate" $$log; then \
+			cat $$log; echo "FAIL ge-first-bad-draw-selftest: the stalled list was not replayed run by run to its stall address (replay $$n)" >&2; exit 1; fi; \
+		if ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+			$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-$$n.ppm; then \
+			echo "FAIL ge-first-bad-draw-selftest: replay $$n of the stalled list is not the frame the live GE drew" >&2; exit 1; fi; \
+	done; \
+	echo "ge-first-bad-draw-selftest: the stalled list stops at each stall address and stays stalled; three replays draw the live frame"
 	@$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_FBD_DIR)/synthetic.ngef
 	@for mode in linear bisect; do \
 		log=$(GE_FBD_DIR)/clean-$$mode.log; result=0; \
@@ -2305,6 +2327,12 @@ ge-first-bad-draw-selftest: ge-replay
 	if test $$result -ne 0 || ! grep -Fq "result=NO_DIFFERENCE draws=4 " $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the narrow capture (scissor 480 on a 256 stride) was not compared as NO_DIFFERENCE" >&2; exit 1; fi; \
 	echo "ge-first-bad-draw-selftest: the narrow capture is compared up to its stride, NO_DIFFERENCE"
+	@log=$(GE_FBD_DIR)/stall-fbd.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall.ngef --first-bad-draw --report $(GE_FBD_DIR)/stall-fbd > $$log 2>&1 || result=$$?; \
+	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest stall (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \
+	if test $$result -ne 0 || ! grep -Fq "result=NO_DIFFERENCE draws=4 " $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the stalled capture was not compared as NO_DIFFERENCE up to its stall address" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: the stalled capture is compared up to its stall address, NO_DIFFERENCE"
 	@for cell in "past 5 reason=raster-bound" "empty 6 result=NO_DRAWS" "many 5 reason=region-limit" "deep 5 reason=stride"; do \
 		set -- $$cell; log=$(GE_FBD_DIR)/$$1.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/$$1.ngef --first-bad-draw --report $(GE_FBD_DIR)/$$1 > $$log 2>&1 || result=$$?; \
