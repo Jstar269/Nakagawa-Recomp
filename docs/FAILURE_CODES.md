@@ -200,6 +200,7 @@ The **Where** column of each table names the places a code can appear:
 | `PACKAGE_INVALID_PLAN` | route | The build plan is invalid. |
 | `PACKAGE_INVALID_TARGET` | route | The package target is not one the build supports (the host or an Android ABI). |
 | `PACKAGE_LICENSE_RECORD_MISSING` | route | A bundled component has no licence record. |
+| `PACKAGE_LICENSE_RECORD_MISMATCH` | route | A copied DLL is not the file its package record describes, so its package version cannot be stated. |
 | `PACKAGE_LICENSE_TEXT_MISSING` | route | A bundled component's licence text is missing. |
 | `PACKAGE_OUTPUT_CONFLICT` | route | The output folder holds files from a different build. |
 | `PACKAGE_OUTPUT_NOT_DEDICATED` | route | The output folder is the repository, its `build/` folder, or a folder that contains the repository. |
@@ -229,6 +230,8 @@ The **Where** column of each table names the places a code can appear:
 | `LAUNCH_DETAILS_UNAVAILABLE` | player | The player could not create the boot-event file it follows the launch with, so the game was not started. |
 | `LAUNCH_FAILED` | report | The runtime exited with an error its output does not name, or could not be started. |
 | `LAUNCH_TIMEOUT` | report | The launch did not finish within its time limit. |
+| `LAUNCH_TIMEOUT_NO_NEW_FRAMES` | report | The launch's time limit stopped the game after it had presented no new frame for the last 10 seconds of the launch (or the last half of a shorter limit), or none at all. The report's `time_limit` record names what the runtime said since the last frame: the last operation it refused, and its no-new-frame watchdog record of what each thread was waiting on. |
+| `LAUNCH_TIMEOUT_PRESENTING` | report | The launch's time limit stopped the game while it was still presenting new frames: one arrived in the last 10 seconds of the launch (or the last half of a shorter limit). Nothing had stopped the game. |
 | `LOOSE_CONTENT_ROOTS_UNAVAILABLE` | report | The manifest's loose-content folders could not be resolved against the title's data folder for the launch. |
 | `MANIFEST_MISMATCH` | player | Launch preparation failed with an error about the title's manifest, profile or catalogue entry. |
 | `MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP` | report | The game module unloaded itself before it set up its display. |

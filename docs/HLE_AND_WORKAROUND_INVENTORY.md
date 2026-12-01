@@ -36,7 +36,7 @@ or labelled historical/capture-time. The evidence-tier view
 
 The public profile-zero guest may not import a dedicated `unreviewed` handler silently
 ([#341](https://github.com/Jstar269/nakagawa-recomp/issues/341)). The hosted
-`public_export` job's profile-zero fixture build runs
+`guest_fixtures` job's profile-zero fixture build runs
 `python3 tools/hle_manifest.py --imports tests/fixtures/profile_zero/prebuilt/profile_zero_guest.prx --check-profile-zero-imports`
 on the digest-checked guest. It fails when an imported NID routes to an `unreviewed`
 handler that `PROFILE_ZERO_UNREVIEWED_IMPORTS` in `tools/hle_registry_meta.py` does not
@@ -46,7 +46,7 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **720** (dedicated **675**, fake_success **3**, controlled_unsupported **42**).
+Registered NIDs: **725** (dedicated **675**, fake_success **3**, controlled_unsupported **47**).
 Semantic handler census: **652** handlers across **30** API families, covering **682** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |

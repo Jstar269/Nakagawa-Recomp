@@ -1045,6 +1045,8 @@ static uint64_t s_write_seq = 0;
 static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_depth_commit = 0;   /* depth_readback_to_guest copies (rtt-1x-reads) */
+static unsigned long s_cnt_target_made = 0;    /* target images made (target_color_acquire) */
+static unsigned long s_cnt_target_rekeyed = 0; /* targets that took another stride or format in place */
 static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could not evict for */
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
@@ -3607,7 +3609,8 @@ static void stats_emit(int final) {
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
             "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
-            "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d "
+            "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu "
+            "targets[made=%lu rekeyed=%lu] pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
             "movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
@@ -3615,7 +3618,7 @@ static void stats_emit(int final) {
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
             s_cnt_rtt, s_cnt_snap,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
-            s_cnt_dirty, s_cnt_xferblit, s_pipe_n, s_tex_n,
+            s_cnt_dirty, s_cnt_xferblit, s_cnt_target_made, s_cnt_target_rekeyed, s_pipe_n, s_tex_n,
             (unsigned long long)s_cnt_tex_invalidations,
             (unsigned long long)s_cnt_shadow_checks, (unsigned long long)s_cnt_shadow_hits,
             (unsigned long long)s_cnt_shadow_misses, (unsigned long long)s_cnt_shadow_bytes,
@@ -4414,6 +4417,33 @@ static Target *target_slot_acquire(void) {
     return old;
 }
 
+/* The GE draws at `t`'s address with another stride or format (#3288): one buffer drawn two ways in a
+ * frame, as a glow pass draws its smaller 8888 copies over the 5650 back buffer before the frame. The
+ * caller has brought guest VRAM up to date with `t`'s pixels and recorded the batches that sample it.
+ * Every target image is the same size and format, so the slot keeps its image, views, descriptor sets,
+ * framebuffers and twin, and only what describes its pixels starts again, as for a new target: it is
+ * seeded from guest VRAM in the new format by the caller (target_upload). Freeing it and making
+ * another drained the device and made every one of those Vulkan objects again, several times a frame. */
+static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
+    /* Ace smooth motion's HUD boxes are per slot: the re-keyed target starts with none. */
+    ace_hud_forget((int)(t - s_tgts));
+    /* A presentation copy still in flight holds pixels of the old format: it must not commit. */
+    readback_discard_target(t);
+    if (s_snap_src == t) s_snap_src = NULL;
+    if (s_tsnap_src == t) s_tsnap_src = NULL;
+    t->stride = stride;
+    t->fmt = fmt;
+    t->gpu_valid = 0;
+    t->cpu_n = 0;
+    t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
+    t->tshow = 0;
+    t->mv_x0 = t->mv_y0 = t->mv_x1 = t->mv_y1 = 0;
+    t->mv_pixels = 0;
+    t->mv_clock = 0;
+    t->mv_closed = 0;
+    s_cnt_target_rekeyed++;
+}
+
 static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt, int seed_from_vram) {
     if (stride == 0) stride = 512;
     /* A stride beyond the image width cannot be represented by these fixed-size
@@ -4429,14 +4459,14 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         if (!target_readback(t)) return target_kept_unsynced(t, "it was re-made at another stride or format");
         if (t == s_cur) { submit_pending(); s_cur = NULL; }
         else target_submit_before_destroy(t);
-        target_destroy(t);
-        t = NULL;
+        target_rekey(t, stride, fmt);
     }
 
     if (!t) {
         t = target_slot_acquire();
         if (!t) return NULL;
         memset(t, 0, sizeof(*t));
+        s_cnt_target_made++;
         t->fba = fba; t->stride = stride; t->fmt = fmt; t->used = 1;
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /* STORAGE_BIT only on the interlock path (#2109): the RMW batches store into the image. */
@@ -9658,7 +9688,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
  * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
- * exactly (color_test_colour_inexact).
+ * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too
+ * (line_forced).
  *
  * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
@@ -9810,13 +9841,29 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
     return color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
 }
 
+/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. An antialiased line
+ * (ANTIALIASENABLE outside clear mode, ge.c line_aa_on) replaces its alpha with its coverage and
+ * samples a texel point of its own (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
+static int line_forced(const GeVtx *A, const GeVtx *B, int persp) {
+#if SR_GPU_LINE_MUTANT != 13
+    if (s_ge->line_aa && !s_ge->clear) return GEGPU_FALLBACK_LINE;
+#endif
+    const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+    return textured ? line_tex_forced(A, B, persp) : -1;
+}
+
 static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+#if SR_GPU_LINE_MUTANT == 14
+    /* the hook asks the textured rule alone, as before line_forced */
     const int fb = fallback_hook_result(software_fallback_begin(textured ? line_tex_forced(A, B, persp) : -1));
+#else
+    const int fb = fallback_hook_result(software_fallback_begin(line_forced(A, B, persp)));
+#endif
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */

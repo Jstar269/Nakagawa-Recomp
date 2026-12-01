@@ -11,6 +11,7 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
 
 typedef struct HleDevctlRefusal {
@@ -2059,6 +2060,7 @@ static uint32_t ms0_parent_contained_check(const char *hp, const wchar_t *canoni
  * with EINVAL (0x80010016). */
 #ifdef _WIN32
 static uint32_t h_IoRename(CpuState *s) {
+    sr_savestate_user_write("sceIoRename");
     char oldpath[256], newpath[256];
     uint32_t path_rc = io_guest_path(A0, oldpath, sizeof(oldpath));
     if (path_rc == 0u) path_rc = io_guest_path(A1, newpath, sizeof(newpath));
@@ -2133,6 +2135,7 @@ static uint32_t h_IoRename(CpuState *s) {
  * created (PSP mkdir does not create parents). */
 #ifdef _WIN32
 static uint32_t h_IoMkdir(CpuState *s) {
+    sr_savestate_user_write("sceIoMkdir");
     char path[256];
     uint32_t path_rc = io_guest_path(A0, path, sizeof(path));
     if (path_rc != 0u)
@@ -2174,6 +2177,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
 
 #ifndef _WIN32
 static uint32_t h_IoRename(CpuState *s) {
+    sr_savestate_user_write("sceIoRename");
     char old_guest[256], new_guest[256];
     char old_rel[SR_CD_REL_MAX], new_rel[SR_CD_REL_MAX];
     uint32_t path_rc = io_guest_path(A0, old_guest, sizeof(old_guest));
@@ -2198,6 +2202,7 @@ static uint32_t h_IoRename(CpuState *s) {
 }
 
 static uint32_t h_IoMkdir(CpuState *s) {
+    sr_savestate_user_write("sceIoMkdir");
     char guest[256], rel[SR_CD_REL_MAX];
     uint32_t path_rc = io_guest_path(A0, guest, sizeof(guest));
     if (path_rc != 0u)
@@ -2221,6 +2226,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
  * missing -> ENOENT; directory -> EISDIR; delete failure -> EIO. */
 #ifdef _WIN32
 static uint32_t h_IoRemove(CpuState *s) {
+    sr_savestate_user_write("sceIoRemove");
     char path[256];
     uint32_t path_rc = io_guest_path(A0, path, sizeof(path));
     if (path_rc != 0u)
@@ -2258,6 +2264,7 @@ static uint32_t h_IoRemove(CpuState *s) {
 
 #ifndef _WIN32
 static uint32_t h_IoRemove(CpuState *s) {
+    sr_savestate_user_write("sceIoRemove");
     char guest[256], rel[SR_CD_REL_MAX];
     uint32_t path_rc = io_guest_path(A0, guest, sizeof(guest));
     if (path_rc != 0u)
@@ -2277,6 +2284,7 @@ static uint32_t h_IoRemove(CpuState *s) {
 #endif /* !_WIN32 */
 
 static uint32_t h_IoRmdir(CpuState *s) {
+    sr_savestate_user_write("sceIoRmdir");
     char guest[512], rel[SR_CD_REL_MAX];
     uint32_t rc = io_guest_path(A0, guest, sizeof(guest));
     if (rc != 0u) return rc;
@@ -2315,6 +2323,7 @@ static uint32_t h_IoChdir(CpuState *s) {
 #define IO_MODE_DIRECTORY 0x00001000u
 
 static uint32_t h_IoChstat(CpuState *s) {
+    sr_savestate_user_write("sceIoChstat");
     char guest[512], rel[SR_CD_REL_MAX];
     uint32_t rc = io_guest_path(A0, guest, sizeof(guest));
     if (rc != 0u) return rc;

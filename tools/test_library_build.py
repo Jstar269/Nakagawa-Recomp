@@ -825,6 +825,41 @@ class LibraryBuildTests(unittest.TestCase):
         self.assertIn("## Where first launches stopped", markdown)
         self.assertIn("| RUNTIME_SEMANTIC_BOUNDARY | `target-not-executable` | 1 |", markdown)
 
+    def test_the_manifest_keeps_what_a_time_limited_launch_was_doing(self) -> None:
+        """#3382: the bring-up's time-limit record reaches the manifest, and the private
+        summary counts the stalls by the refusal the runtime named since the last frame."""
+        stages = {stage: {"status": "PASS", "duration_ms": 1} for stage in library_build.STAGES}
+        stages["launch"]["status"] = "FAIL"
+        records = []
+        for index, (state, refusal) in enumerate((
+                ("NO_NEW_FRAMES", "IO_RAW_DEVICE_OPERATION"),
+                ("NO_NEW_FRAMES", "IO_RAW_DEVICE_OPERATION"),
+                ("NO_NEW_FRAMES", None),
+                ("PRESENTING", None))):
+            time_limit = {"state": state, "frame_window_seconds": 10.0,
+                          "seconds_since_last_frame": 12.5}
+            if state == "NO_NEW_FRAMES":
+                time_limit.update(refusal_since_last_frame=refusal, watchdog=None, threads=[],
+                                  threads_omitted=0)
+            record = library_build.summarize_report({
+                "reached_stage": "launch", "stages": stages,
+                "failure_class": f"LAUNCH_TIMEOUT_{state}",
+                "exit_classification": "TIMED_OUT", "runtime_output_kind": "OTHER",
+                "runtime_boundary": None, "process_exit_code": None,
+                "presentation": {"status": "FRAME_SUBMITTED", "frame_submissions": 3},
+                "time_limit": time_limit,
+            })
+            self.assertEqual(record["launch"]["time_limit"], time_limit)
+            record.update(source=f"{index}/a.iso", disc_id=f"TEST7010{index}", title="Synthetic")
+            records.append(record)
+        markdown = library_build.render_markdown({
+            "titles": records, "counts": {"BUILT": 4}, "started_at": "t0", "updated_at": "t1",
+            "user_data_root": "data",
+        })
+        self.assertIn("## Stopped presenting before the time limit", markdown)
+        self.assertIn("| `IO_RAW_DEVICE_OPERATION` | 2 |", markdown)
+        self.assertIn("| none named | 1 |", markdown)
+
     def test_decrypt_disc_keeps_one_module_name_in_two_folders_apart(self) -> None:
         # Each encrypted module is decrypted to its own host name: the disc file name
         # when no other module-tree file carries it, else its path-qualified name, the

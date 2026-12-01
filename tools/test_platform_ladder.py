@@ -54,14 +54,14 @@ EXPECTED_PRX_SHA256 = {
     "ladder-fs": "08c03b1b17693e943554be1e3d3a611ce139d87f07bfa734783de1ef95d1e76e",
     "ladder-title2": "db7b7b26b7b0283f13fc8fd1db540a94011fdc17ccf868cab83678a5249304da",
     "ladder-title2-negative": "a35dffbda426acf3e2faa0a366be98bb181cca57c94521d9512ebec73054b219",
-    "ladder-overlay": "51f9d8b4f2ce761f59900046a8d7523f2a39f85acc4cd64240a4854fca2a5c79",
+    "ladder-overlay": "2c0fbea70eb5cab838ad952819269e586a29ef554620e7534fe04d50b3dbead1",
 }
 
 # The three runtime-placed overlay modules ladder-overlay loads (#704).
 EXPECTED_OVERLAY_SHA256 = {
-    "overlay_a.prx": "a7bbd5bd75eda53f701865dab8a2dd1253ca7204a900c9d84dfbcbee4640be9d",
-    "overlay_b.prx": "22b437e5552a01911f1073d5aec54dc9fdef464b500313379bbad5ea1d475c45",
-    "overlay_c.prx": "e766186463213b61272efdf1462a07600d0dceb5be683b940fc85c46eb899698",
+    "overlay_a.prx": "e52ea474ca5f793657e0b188c23dfdf6ae645f6112340f970ed66344b5f73364",
+    "overlay_b.prx": "025fd1946b6d50ad691c51bfdb8021d70eda1ff08dddc65c62b2353238b9ac19",
+    "overlay_c.prx": "238dfe2b37951fb6283c1a3e397cd9a419c621675994d4370857937d5293b6e5",
 }
 
 # Cross-platform differential: prxload output for ladder-zero is byte-identical

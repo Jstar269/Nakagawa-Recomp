@@ -101,6 +101,9 @@ NO_CAUSE = "NONE"
 # Plain words beside the causes a reader would otherwise misread.
 CAUSE_NOTES = {
     "LAUNCH_TIMEOUT": "still running when its first launch ended",
+    "LAUNCH_TIMEOUT_PRESENTING": "still presenting new frames when its first launch's time limit ended it",
+    "LAUNCH_TIMEOUT_NO_NEW_FRAMES": ("no new frame in the last 10 s of its first launch; the report "
+                                     "names what the game's threads were waiting on"),
 }
 # A datafile version is published only in one of these shapes (Redump's is a date and time);
 # anything else in that free-text field is left out.

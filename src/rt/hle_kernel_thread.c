@@ -320,6 +320,10 @@ static uint32_t h_DeleteThread(CpuState *s) {
     return sched_delete_thread(A0);
 }
 static uint32_t h_GetThreadIdSched(CpuState *s) { (void)s; return sched_current_uid(); }
+/* sceKernelGetThreadCurrentPriority(): the calling thread's current priority, as
+ * sceKernelChangeThreadPriority last set it (hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceKernelThread.cpp, returns
+ * nt.currentPriority; PPSSPP-derived, not PSP-measured). */
 static uint32_t h_GetThreadPriority(CpuState *s) { (void)s; return (uint32_t)sched_current_priority(); }
 static uint32_t h_GetThreadExitStatus(CpuState *s) { return sched_thread_exit_status(A0); }
 /* sceKernelGetThreadStackFreeSize(thid), thid 0 = the calling thread: the unused part of the
@@ -1051,4 +1055,5 @@ void hle_register_init_kernel_thread_2(void) {
 uint32_t sr_hle_test_refer_thread_run_status(CpuState *s) { return h_ReferThreadRunStatus(s); }
 uint32_t sr_hle_test_refer_callback_status(CpuState *s) { return h_ReferCallbackStatus(s); }
 uint32_t sr_hle_test_cancel_wakeup_thread(CpuState *s) { return h_CancelWakeupThread(s); }
+uint32_t sr_hle_test_get_thread_current_priority(CpuState *s) { return h_GetThreadPriority(s); }
 #endif

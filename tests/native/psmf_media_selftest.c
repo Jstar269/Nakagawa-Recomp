@@ -70,6 +70,7 @@ void sr_hle_test_psmf_log_tick(uint32_t guest);
 void sr_hle_test_psmf_log_release(uint32_t guest);
 void sr_hle_test_psmf_release_slot(unsigned i);
 void sr_hle_test_register_mpeg_ring_handlers(void);
+void sr_hle_test_register_mpeg_es_handlers(void);
 int sr_hle_test_psmf_stream_contract(const uint8_t *data, uint32_t size,
                                     uint32_t fragment_bytes,
                                     const char *expected_reason,
@@ -4101,6 +4102,225 @@ static void test_psmf_player_display_in_vram_mirrors(void) {
     free(image);
 }
 
+/* ---- scePsmfPlayerSetTempBuf, ConfigPlayer and Break (HLE test-gap audit 2026-11-30) -------
+ *
+ * Each cell replays one line of pspautotests tests/video/psmfplayer/{settempbuf,configplayer,
+ * break}.expected (rev ea71108f00933712c4662276261b39cd42249b1e), recorded on a PSP: corroborative,
+ * not measured by this project.  "Copy" is a copy of the player word in another variable, and a
+ * call's status is what scePsmfPlayerGetCurrentStatus reads after it. */
+#define AV_NID_SET_TEMP_BUF 0x2d0e4e0au
+#define AV_NID_CONFIG       0x1e57a8e7u
+#define AV_NID_BREAK        0x2beb1569u
+#define AV_ERR_CONFIG       0x80616006u
+#define AV_ERR_PARAM        0x80616008u
+#define AV_TEMP_BUF         0x08710000u
+
+static uint32_t pc_status(uint32_t player) {
+    return guest_mpeg_import(AV_NID_GET_STATUS, player, 0, 0, 0, 0);
+}
+
+/* The call returned 0 and the player's status reads `status` after it. */
+static int pc_ok(uint32_t result, uint32_t player, uint32_t status) {
+    return result == 0u && pc_status(player) == status;
+}
+
+static void test_player_temp_buf_config_and_break_cells(void) {
+    uint32_t size = 0;
+    uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "psmf-cells stream builds"); return; }
+    s_player_image = image;
+    s_player_image_size = size;
+    lc_prepare_guest();
+
+    /* settempbuf.expected */
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0,
+          "psmf-tempbuf: the player is created");
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER, AV_TEMP_BUF, 0x10000u, 0, 0), AV_PLAYER, 1u),
+          "psmf-tempbuf: an initial player takes a 0x10000-byte buffer (Normal: OK, status=1)");
+    MEM_W32(AV_PLAYER_COPY, MEM_R32(AV_PLAYER));
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER_COPY, AV_TEMP_BUF, 0x10000u, 0, 0),
+                AV_PLAYER_COPY, 1u),
+          "psmf-tempbuf: a copy of the player word takes it (Copy: OK, status=1)");
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER, 0u, 0x10000u, 0, 0), AV_PLAYER, 1u),
+          "psmf-tempbuf: a NULL buffer is accepted (Buffer pointers NULL: OK, status=1)");
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER, 0xdeadbeefu, 0x10000u, 0, 0), AV_PLAYER, 1u),
+          "psmf-tempbuf: an invalid buffer pointer is accepted (Invalid: OK, status=1)");
+    static const uint32_t small[] = {0u, 1u, 0xffffu};
+    for (unsigned i = 0; i < sizeof(small) / sizeof(small[0]); i++)
+        CHECK(guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER, AV_TEMP_BUF, small[i], 0, 0) == AV_ERR_PARAM,
+              "psmf-tempbuf: a size below 0x10000 returns 0x80616008 (Buffer sizes 0, 1, 0xFFFF)");
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER, AV_TEMP_BUF, 0x80000000u, 0, 0), AV_PLAYER, 1u),
+          "psmf-tempbuf: a size of 0x80000000 is accepted (Buffer sizes 0x80000000: OK, status=1)");
+    CHECK(guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0 &&
+              guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER, AV_TEMP_BUF, 0x10000u, 0, 0) == AV_ERR_STATUS,
+          "psmf-tempbuf: a player whose PSMF is set returns 0x80616001 (Already set)");
+    CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0 &&
+              guest_mpeg_import(AV_NID_SET_TEMP_BUF, AV_PLAYER, AV_TEMP_BUF, 0x10000u, 0, 0) == AV_ERR_STATUS,
+          "psmf-tempbuf: a deleted player returns 0x80616001 (Deleted)");
+
+    /* configplayer.expected and break.expected: every live status answers 0, a deleted player
+     * 0x80616001.  Status 1 (INIT), 2 (STANDBY) and 4 (PLAYING) here; FINISHED is in
+     * test_player_config_and_break_while_playing. */
+    for (int call = 0; call < 3; call++) {
+        const uint32_t nid = call == 2 ? AV_NID_BREAK : AV_NID_CONFIG;
+        const uint32_t key = call == 1 ? 1u : 0u, value = 1u;
+        const char *name = call == 0 ? "psmf-config-loop" : call == 1 ? "psmf-config-pixel" : "psmf-break";
+        char text[160];
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0, "psmf-cells: the player is created");
+        snprintf(text, sizeof(text), "%s: an initial player answers 0 (Initial: OK, status=1)", name);
+        CHECK(pc_ok(guest_mpeg_import(nid, AV_PLAYER, key, value, 0, 0), AV_PLAYER, 1u), text);
+        CHECK(guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0, "psmf-cells: the PSMF is set");
+        snprintf(text, sizeof(text), "%s: a standby player answers 0, twice (Standby, Twice: OK, status=2)", name);
+        CHECK(pc_ok(guest_mpeg_import(nid, AV_PLAYER, key, value, 0, 0), AV_PLAYER, 2u) &&
+                  pc_ok(guest_mpeg_import(nid, AV_PLAYER, key, value, 0, 0), AV_PLAYER, 2u), text);
+        MEM_W32(AV_PLAYER_COPY, MEM_R32(AV_PLAYER));
+        snprintf(text, sizeof(text), "%s: a copy of the player word answers 0 (Copy)", name);
+        CHECK(pc_ok(guest_mpeg_import(nid, AV_PLAYER_COPY, key, value, 0, 0), AV_PLAYER_COPY, 2u), text);
+        CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-cells: the player starts");
+        snprintf(text, sizeof(text), "%s: a playing player answers 0, twice (Playing: OK, status=4)", name);
+        CHECK(pc_ok(guest_mpeg_import(nid, AV_PLAYER, key, value, 0, 0), AV_PLAYER, 4u) &&
+                  pc_ok(guest_mpeg_import(nid, AV_PLAYER, key, value, 0, 0), AV_PLAYER, 4u), text);
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-cells: the player is deleted");
+        snprintf(text, sizeof(text), "%s: a deleted player returns 0x80616001 (Deleted)", name);
+        CHECK(guest_mpeg_import(nid, AV_PLAYER, key, value, 0, 0) == AV_ERR_STATUS, text);
+    }
+
+    /* configplayer.expected Keys, Values (loop) and Values (pixel mode), on an initial player. */
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0, "psmf-config: the player is created");
+    static const uint32_t bad_keys[] = {0xffffffffu, 2u, 3u, 4u, 5u, 6u, 8u, 12u, 16u, 0x1001u, 0x80000000u};
+    for (unsigned i = 0; i < sizeof(bad_keys) / sizeof(bad_keys[0]); i++)
+        CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, bad_keys[i], 0u, 0, 0) == AV_ERR_CONFIG,
+              "psmf-config: a key other than 0 and 1 returns 0x80616006 (Keys)");
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0u, 0u, 0, 0), AV_PLAYER, 1u) &&
+              pc_ok(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1u, 0u, 0, 0), AV_PLAYER, 1u),
+          "psmf-config: keys 0 and 1 answer 0 (Keys)");
+    static const uint32_t bad_values[] = {0xffffffffu, 2u, 3u, 4u, 5u, 6u, 8u, 12u, 16u, 0x1001u, 0x80000000u};
+    for (unsigned i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++)
+        CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0u, bad_values[i], 0, 0) == AV_ERR_PARAM,
+              "psmf-config: a loop value other than 0 and 1 returns 0x80616008 (Values (loop))");
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0u, 0u, 0, 0), AV_PLAYER, 1u) &&
+              pc_ok(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0u, 1u, 0, 0), AV_PLAYER, 1u),
+          "psmf-config: loop values 0 and 1 answer 0 (Values (loop))");
+    static const uint32_t bad_modes[] = {0xfffffffeu, 4u, 5u, 6u, 8u, 12u, 16u, 0x1001u, 0x80000000u};
+    for (unsigned i = 0; i < sizeof(bad_modes) / sizeof(bad_modes[0]); i++)
+        CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1u, bad_modes[i], 0, 0) == AV_ERR_PARAM,
+              "psmf-config: a pixel mode outside -1..3 returns 0x80616008 (Values (pixel mode))");
+    static const uint32_t good_modes[] = {0xffffffffu, 0u, 1u, 2u, 3u};
+    for (unsigned i = 0; i < sizeof(good_modes) / sizeof(good_modes[0]); i++)
+        CHECK(pc_ok(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1u, good_modes[i], 0, 0), AV_PLAYER, 1u),
+              "psmf-config: pixel modes -1, 0, 1, 2 and 3 answer 0 (Values (pixel mode))");
+    CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-config: the player is deleted");
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+
+/* One update round of a playing player: up to two pictures, one audio block, one update.  Returns
+ * the number of pictures delivered (0..2) and keeps the last one's display time in *pts. */
+static int pc_play_round(uint32_t player, uint32_t *pts) {
+    int pictures = 0;
+    for (int k = 0; k < 2; k++) {
+        if (guest_mpeg_import(AV_NID_GET_VIDEO, player, AV_VIDEO, 0, 0, 0) == 0) {
+            pictures++;
+            *pts = MEM_R32(AV_VIDEO + 8);
+        }
+    }
+    (void)guest_mpeg_import(AV_NID_GET_AUDIO, player, AV_AUDIO, 0, 0, 0);
+    CHECK(guest_mpeg_import(AV_NID_UPDATE, player, 0, 0, 0, 0) == 0, "psmf-play: an update succeeds");
+    return pictures;
+}
+
+/* What the two configuration keys and Break do to a playing player.  configplayer.expected
+ * (Pixel mode behavior; Loop behavior): pixel mode -1 gives the 8888 picture, 0 the 16-bit 5650 one,
+ * and played to its end a player with loop 0 is still PLAYING while one with loop 1 is FINISHED.
+ * break.expected (Players: Finished; Pts): Break answers 0 on a finished player, and a player broken
+ * while playing goes on delivering later pictures (its current pts went 0, 15015, 30030). */
+static void test_player_config_and_break_while_playing(void) {
+    if (!sr_h264_backend_available()) {
+        media_skip("the PSMF player config and break behaviour needs an H.264 backend\n");
+        return;
+    }
+    uint32_t size = 0;
+    uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "psmf-behaviour stream builds"); return; }
+    av_latch_mpeglog();
+    s_player_image = image;
+    s_player_image_size = size;
+    lc_prepare_guest();
+
+    /* Pixel mode: the first picture fills 64x64 pixels of 4 bytes (-1, the 8888 default) or 2
+     * bytes (0, 5650) of the VRAM display buffer and no byte past them. */
+    static const struct { uint32_t mode, bytes; const char *what; } modes[] = {
+        {0xffffffffu, 64u * 64u * 4u, "psmf-config: pixel mode -1 writes the 8888 picture (Pixel mode -1: got 3)"},
+        {0u, 64u * 64u * 2u, "psmf-config: pixel mode 0 writes a 16-bit picture (Pixel mode 0: got 0)"},
+        {3u, 64u * 64u * 4u, "psmf-config: pixel mode 3 writes the 8888 picture (Pixel mode 3: got 3)"},
+    };
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        vram_fill_sentinel();
+        MEM_W32(AV_VIDEO + 4, k_vram_dests[0].base);
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
+                  guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1u, modes[i].mode, 0, 0) == 0,
+              "psmf-config: the player is created and its pixel mode set");
+        const int first = lc_play_first_picture(AV_PLAYER);
+        const uint32_t changed = vram_changed_bytes();
+        if (!first || changed != modes[i].bytes)
+            fprintf(stderr, "  pixel mode 0x%08x: picture=%d changed=%u bytes\n", modes[i].mode, first, changed);
+        CHECK(first && changed == modes[i].bytes, modes[i].what);
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-config: the player is deleted");
+    }
+    MEM_W32(AV_VIDEO + 4, GUEST_BUF);
+
+    /* Loop: play each player well past its 90 pictures' worth of rounds. */
+    for (uint32_t loop = 0; loop < 2u; loop++) {
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
+                  guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0u, loop, 0, 0) == 0 &&
+                  guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0 &&
+                  guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0,
+              "psmf-config: the loop player starts");
+        int pictures = 0, finished_at = -1, restarted = 0;
+        uint32_t pts = 0;
+        for (int round = 0; round < 400 && finished_at < 0; round++) {
+            uint32_t before = pts;
+            pictures += pc_play_round(AV_PLAYER, &pts);
+            if (pts < before) restarted = 1;   /* display times only fall when the stream starts over */
+            if (pc_status(AV_PLAYER) == AV_STATUS_FINISHED) finished_at = round;
+        }
+        if (loop == 0u) {
+            CHECK(finished_at < 0 && pc_status(AV_PLAYER) == AV_STATUS_PLAYING,
+                  "psmf-config: with loop 0 the player is still PLAYING past the end (Loop 0: status=4)");
+            CHECK(pictures > AV_PICTURES && restarted,
+                  "psmf-config: with loop 0 the pictures start again from the stream's start");
+        } else {
+            CHECK(finished_at >= 0 && pictures > 0 && pictures <= AV_PICTURES,
+                  "psmf-config: with loop 1 the player is FINISHED after its pictures (Loop 1: status=200)");
+            CHECK(pc_ok(guest_mpeg_import(AV_NID_BREAK, AV_PLAYER, 0, 0, 0, 0), AV_PLAYER, AV_STATUS_FINISHED) &&
+                      pc_ok(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0u, 1u, 0, 0), AV_PLAYER,
+                            AV_STATUS_FINISHED),
+                  "psmf-config: Break and ConfigPlayer answer 0 on a finished player (Finished: OK, status=200)");
+        }
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-config: the loop player is deleted");
+    }
+
+    /* Break while playing: the player keeps playing and later pictures still arrive. */
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 && lc_play_first_picture(AV_PLAYER),
+          "psmf-break: the player shows its first picture");
+    const uint32_t at_break = MEM_R32(AV_VIDEO + 8);
+    CHECK(pc_ok(guest_mpeg_import(AV_NID_BREAK, AV_PLAYER, 0, 0, 0, 0), AV_PLAYER, AV_STATUS_PLAYING),
+          "psmf-break: Break on a playing player answers 0 and keeps it playing (Warm: OK, status=4)");
+    uint32_t pts = at_break;
+    int later = 0;
+    for (int round = 0; round < 64 && !later; round++) {
+        (void)pc_play_round(AV_PLAYER, &pts);
+        later = pts > at_break;
+    }
+    CHECK(later && pc_status(AV_PLAYER) == AV_STATUS_PLAYING,
+          "psmf-break: after Break the player delivers a later picture and keeps playing (Pts)");
+    CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-break: the player is deleted");
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+
 /* Movie provenance (#2111, ge_shared.h) on the PSMF player's video output: with tracking on (the
  * movie upscaler's switch), each picture scePsmfPlayerGetVideoData writes is noted where it landed,
  * with its stride, format, size and the player's handle; a buffer behind a swizzled VRAM view is
@@ -6219,6 +6439,156 @@ static void test_mpeg_get_avc_au_refusals(void) {
           "mpeg-avc-au: FlushAllStream on a handle no context has writes no ring");
 }
 
+/* ---- sceMpeg ES buffers and size queries through the production NIDs (HLE test-gap audit
+ * 2026-11-30) ------------------------------------------------------------------------------------
+ *
+ * pspautotests tests/video/mpeg/basic.expected and tests/video/mpeg/ringbuffer/packnum.expected (rev
+ * ea71108f00933712c4662276261b39cd42249b1e), recorded on a PSP (corroborative, not measured by this
+ * project): the first sceMpegMallocAvcEsBuf on a new context returns 1; sceMpegInitAu returns 0 for
+ * that buffer and for an ATRAC buffer address; sceMpegQueryAtracEsSize returns 0 with 0x840 and
+ * 0x2000; sceMpegQueryStreamSize returns 0 with the header's stream size (0x40800 there); and
+ * sceMpegRingbufferQueryPackNum is the size divided by 2152, unsigned.
+ * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceMpeg.cpp): a context has two ES buffers and a third Malloc returns 0; Free of index 0
+ * returns 0x806101fe and frees nothing, Free of another index outside 1..2 is ignored, and a freed
+ * buffer is the next one Malloc returns; InitAu writes pts 0, dts 0, esBuffer 0 and esSize 2048 for an
+ * allocated AVC buffer and pts 0, dts -1, esBuffer 0 and esSize 2112 for anything else, a freed index
+ * included; QueryAtracEsSize refuses a missing, unwritable or misaligned output word with -1 and
+ * writes nothing; QueryStreamSize answers a bad magic or an offset that is not a multiple of 2048 with
+ * 0x806101fe and a size of 0; AvcDecodeStop writes a status of 0 and answers an unusable buffer or
+ * status address with -1; and every call on a handle no context has returns -1. */
+#define ES_NID_QUERY_STREAM_SIZE 0x611e9e11u
+#define ES_NID_RING_MEM_SIZE     0xd7a29f46u
+#define ES_NID_RING_PACK_NUM     0x769bebb6u
+#define ES_NID_DECODE_STOP       0x740fccd1u
+#define ES_NID_MALLOC            0xa780cf7eu
+#define ES_NID_FREE              0xceb870b1u
+#define ES_NID_INIT_AU           0x167afd9eu
+#define ES_NID_ATRAC_ES_SIZE     0xf8dcb679u
+
+static int es_au_is(uint32_t au, uint32_t dts, uint32_t es_size) {
+    return MEM_R32(au + 0u) == 0u && MEM_R32(au + 4u) == 0u &&          /* pts 0 */
+           MEM_R32(au + 8u) == dts && MEM_R32(au + 12u) == dts &&       /* dts, both halves */
+           MEM_R32(au + 16u) == 0u && MEM_R32(au + 20u) == es_size;     /* esBuffer, esSize */
+}
+
+static void test_mpeg_es_buffers_and_size_queries(void) {
+    enum {
+        ES_DESC = 0x08600000u, ES_DATA = 0x08610000u, ES_AU = 0x08620000u, ES_OUT = 0x08621000u,
+        ES_HDR = 0x08622000u, ES_STALE = 0x08623000u, ES_ATRAC = 0x08624000u,
+    };
+    const uint32_t unmapped = 0x0c000000u;   /* past guest RAM, as test_player_get_psmf_info uses it */
+    mpeg_finish();
+    sr_hle_test_register_mpeg_es_handlers();
+    MEM_W32(ES_DESC, 0u);
+    MEM_W32(ES_STALE, 0x12345678u);   /* a handle word no context has */
+    CHECK(mpeg_init() == 0u && mpeg_create(ES_DESC, ES_DATA, 0x10000u, 0u, 512u, 0u, 0u) == 0u,
+          "mpeg-es: a context");
+
+    /* MallocAvcEsBuf / FreeAvcEsBuf */
+    CHECK(guest_mpeg_import(ES_NID_MALLOC, ES_DESC, 0, 0, 0, 0) == 1u,
+          "mpeg-es: the first MallocAvcEsBuf returns 1 (basic.expected)");
+    CHECK(guest_mpeg_import(ES_NID_MALLOC, ES_DESC, 0, 0, 0, 0) == 2u &&
+              guest_mpeg_import(ES_NID_MALLOC, ES_DESC, 0, 0, 0, 0) == 0u,
+          "mpeg-es: the second returns 2 and a third finds none and returns 0");
+    CHECK(guest_mpeg_import(ES_NID_FREE, ES_DESC, 0u, 0, 0, 0) == 0x806101feu &&
+              guest_mpeg_import(ES_NID_MALLOC, ES_DESC, 0, 0, 0, 0) == 0u,
+          "mpeg-es: FreeAvcEsBuf of index 0 returns 0x806101fe and frees nothing");
+    CHECK(guest_mpeg_import(ES_NID_FREE, ES_DESC, 3u, 0, 0, 0) == 0u &&
+              guest_mpeg_import(ES_NID_MALLOC, ES_DESC, 0, 0, 0, 0) == 0u,
+          "mpeg-es: FreeAvcEsBuf of index 3 is ignored and frees nothing");
+    CHECK(guest_mpeg_import(ES_NID_FREE, ES_DESC, 1u, 0, 0, 0) == 0u &&
+              guest_mpeg_import(ES_NID_MALLOC, ES_DESC, 0, 0, 0, 0) == 1u,
+          "mpeg-es: a freed buffer is the one the next Malloc returns");
+
+    /* InitAu */
+    memset(SR_HOST(ES_AU), 0xa5, 48u);
+    CHECK(guest_mpeg_import(ES_NID_INIT_AU, ES_DESC, 1u, ES_AU, 0, 0) == 0u && es_au_is(ES_AU, 0u, 2048u) &&
+              guest_bytes_are(ES_AU + 24u, 24u, 0xa5u),
+          "mpeg-es: InitAu of an AVC buffer writes pts 0, dts 0, esBuffer 0, esSize 2048 and no more");
+    memset(SR_HOST(ES_AU), 0xa5, 48u);
+    CHECK(guest_mpeg_import(ES_NID_INIT_AU, ES_DESC, ES_ATRAC, ES_AU, 0, 0) == 0u &&
+              es_au_is(ES_AU, 0xffffffffu, 2112u) && guest_bytes_are(ES_AU + 24u, 24u, 0xa5u),
+          "mpeg-es: InitAu of an ATRAC buffer writes pts 0, dts -1, esBuffer 0, esSize 2112");
+    memset(SR_HOST(ES_AU), 0xa5, 48u);
+    CHECK(guest_mpeg_import(ES_NID_FREE, ES_DESC, 2u, 0, 0, 0) == 0u &&
+              guest_mpeg_import(ES_NID_INIT_AU, ES_DESC, 2u, ES_AU, 0, 0) == 0u &&
+              es_au_is(ES_AU, 0xffffffffu, 2112u),
+          "mpeg-es: InitAu of a freed index is laid out as an ATRAC unit");
+
+    /* QueryAtracEsSize */
+    memset(SR_HOST(ES_OUT), 0xa5, 16u);
+    CHECK(guest_mpeg_import(ES_NID_ATRAC_ES_SIZE, ES_DESC, ES_OUT, ES_OUT + 4u, 0, 0) == 0u &&
+              MEM_R32(ES_OUT) == 0x840u && MEM_R32(ES_OUT + 4u) == 0x2000u,
+          "mpeg-es: QueryAtracEsSize returns 0 with 0x840 and 0x2000 (basic.expected)");
+    memset(SR_HOST(ES_OUT), 0xa5, 16u);
+    static const uint32_t bad_out[][2] = {
+        {0u, ES_OUT + 4u}, {ES_OUT, 0u}, {ES_OUT + 2u, ES_OUT + 8u}, {ES_OUT, ES_OUT + 6u}, {unmapped, ES_OUT + 4u},
+    };
+    for (unsigned i = 0; i < sizeof(bad_out) / sizeof(bad_out[0]); i++)
+        CHECK(guest_mpeg_import(ES_NID_ATRAC_ES_SIZE, ES_DESC, bad_out[i][0], bad_out[i][1], 0, 0) == 0xffffffffu &&
+                  guest_bytes_are(ES_OUT, 16u, 0xa5u),
+              "mpeg-es: QueryAtracEsSize with a missing, misaligned or unmapped word returns -1 and writes nothing");
+
+    /* AvcDecodeStop */
+    MEM_W32(ES_OUT, 0xa5a5a5a5u);
+    CHECK(guest_mpeg_import(ES_NID_DECODE_STOP, ES_DESC, 512u, GUEST_BUF, ES_OUT, 0) == 0u && MEM_R32(ES_OUT) == 0u,
+          "mpeg-es: AvcDecodeStop returns 0 with a status of 0");
+    MEM_W32(ES_OUT, 0xa5a5a5a5u);
+    CHECK(guest_mpeg_import(ES_NID_DECODE_STOP, ES_DESC, 512u, 0u, ES_OUT, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_DECODE_STOP, ES_DESC, 512u, unmapped, ES_OUT, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_DECODE_STOP, ES_DESC, 512u, GUEST_BUF, 0u, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_DECODE_STOP, ES_DESC, 512u, GUEST_BUF, unmapped, 0) == 0xffffffffu &&
+              MEM_R32(ES_OUT) == 0xa5a5a5a5u,
+          "mpeg-es: AvcDecodeStop with an unusable buffer or status address returns -1 and writes nothing");
+
+    /* A handle no context has */
+    memset(SR_HOST(ES_AU), 0xa5, 48u);
+    CHECK(guest_mpeg_import(ES_NID_MALLOC, ES_STALE, 0, 0, 0, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_FREE, ES_STALE, 1u, 0, 0, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_INIT_AU, ES_STALE, 1u, ES_AU, 0, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_ATRAC_ES_SIZE, ES_STALE, ES_OUT, ES_OUT + 4u, 0, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_DECODE_STOP, ES_STALE, 512u, GUEST_BUF, ES_OUT, 0) == 0xffffffffu &&
+              guest_bytes_are(ES_AU, 48u, 0xa5u) && MEM_R32(ES_OUT) == 0xa5a5a5a5u,
+          "mpeg-es: every call on a handle no context has returns -1 and writes nothing");
+
+    /* QueryStreamSize over a PSMF header: magic, stream offset 0x800 and size 0x40800 (both
+     * big-endian). */
+    memset(SR_HOST(ES_HDR), 0, 0x800u);
+    memcpy(SR_HOST(ES_HDR), "PSMF0015", 8u);
+    be32_at((uint8_t *)SR_HOST(ES_HDR) + 8, 0x800u);
+    be32_at((uint8_t *)SR_HOST(ES_HDR) + 12, 0x40800u);
+    MEM_W32(ES_OUT, 0xa5a5a5a5u);
+    CHECK(guest_mpeg_import(ES_NID_QUERY_STREAM_SIZE, ES_HDR, ES_OUT, 0, 0, 0) == 0u && MEM_R32(ES_OUT) == 0x40800u,
+          "mpeg-es: QueryStreamSize returns 0 with the header's stream size (basic.expected)");
+    be32_at((uint8_t *)SR_HOST(ES_HDR) + 8, 0x801u);
+    MEM_W32(ES_OUT, 0xa5a5a5a5u);
+    CHECK(guest_mpeg_import(ES_NID_QUERY_STREAM_SIZE, ES_HDR, ES_OUT, 0, 0, 0) == 0x806101feu && MEM_R32(ES_OUT) == 0u,
+          "mpeg-es: QueryStreamSize of an offset that is not a multiple of 2048 returns 0x806101fe and size 0");
+    be32_at((uint8_t *)SR_HOST(ES_HDR) + 8, 0x800u);
+    memcpy(SR_HOST(ES_HDR), "PSMG", 4u);
+    MEM_W32(ES_OUT, 0xa5a5a5a5u);
+    CHECK(guest_mpeg_import(ES_NID_QUERY_STREAM_SIZE, ES_HDR, ES_OUT, 0, 0, 0) == 0x806101feu && MEM_R32(ES_OUT) == 0u,
+          "mpeg-es: QueryStreamSize of a header without the PSMF magic returns 0x806101fe and size 0");
+    CHECK(guest_mpeg_import(ES_NID_QUERY_STREAM_SIZE, 0u, ES_OUT, 0, 0, 0) == 0xffffffffu &&
+              guest_mpeg_import(ES_NID_QUERY_STREAM_SIZE, ES_HDR, 0u, 0, 0, 0) == 0xffffffffu,
+          "mpeg-es: QueryStreamSize without a header or a size word returns -1");
+
+    /* Ring sizes: RingbufferQueryMemSize(512) is basic.expected's 0x10d000, and QueryPackNum is
+     * packnum.expected's table. */
+    CHECK(guest_mpeg_import(ES_NID_RING_MEM_SIZE, 512u, 0, 0, 0, 0) == 0x10d000u,
+          "mpeg-es: RingbufferQueryMemSize of 512 packets is 0x10d000 (basic.expected)");
+    static const uint32_t packnum[][2] = {
+        {0xffffffffu, 0x1e741au}, {0u, 0u}, {1u, 0u}, {0x800u, 0u}, {0x867u, 0u}, {0x868u, 1u},
+        {0x869u, 1u}, {0x540fu, 9u}, {0x5410u, 10u}, {0x5411u, 10u}, {0x7fffffffu, 0xf3a0du},
+        {0x80000000u, 0xf3a0du},
+    };
+    for (unsigned i = 0; i < sizeof(packnum) / sizeof(packnum[0]); i++)
+        CHECK(guest_mpeg_import(ES_NID_RING_PACK_NUM, packnum[i][0], 0, 0, 0, 0) == packnum[i][1],
+              "mpeg-es: RingbufferQueryPackNum is the size over 2152, unsigned (packnum.expected)");
+    mpeg_finish();
+}
+
 /* Every context's H.264 instance goes back to the backend's pool when the context is deleted or
  * sceMpegFinish runs, in every build that creates one, so a title that plays more movies than the
  * pool holds still decodes the last one. */
@@ -7322,6 +7692,8 @@ int main(int argc, char **argv) {
     test_player_handle_word();
     test_player_audio_frame_over_2_kib();
     test_psmf_player_display_in_vram_mirrors();
+    test_player_temp_buf_config_and_break_cells();
+    test_player_config_and_break_while_playing();
     test_movie_provenance_psmf_player();
     test_movie_provenance_mpeg_csc();
     test_psmf_log_tick_instance_isolation();
@@ -7360,6 +7732,7 @@ int main(int argc, char **argv) {
     test_mpeg_create_refusal_writes_nothing();
     test_mpeg_unregist_keeps_the_registered_atrac_demux();
     test_mpeg_get_avc_au_refusals();
+    test_mpeg_es_buffers_and_size_queries();
     test_mpeg_avc_decode_detail();
     test_psmf_contract_fragmentation_and_malformed_rejection();
     if (fuzz_iterations) test_legacy_demux_mutations(fuzz_iterations);

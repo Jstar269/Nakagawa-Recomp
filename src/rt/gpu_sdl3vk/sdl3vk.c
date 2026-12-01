@@ -263,6 +263,8 @@ static int s_hud_enabled = 0;    /* SDL3VK_HUD_*: 0 off */
 static int s_developer = 0;      /* SR_DEVELOPER_MODE: the profile HUD is offered */
 static int (*s_audio_active_cb)(void) = NULL;
 static int (*s_logic_slowed_cb)(unsigned *rate) = NULL;
+/* The save key's action (F2, sdl3vk_set_savestate_key_cb); NULL: the key does nothing. */
+static void (*s_savestate_key_cb)(void) = NULL;
 static SDL_Surface  *s_hud_surf = NULL;
 static SDL_Renderer *s_hud_ren = NULL;
 static VkFormat      s_hud_fmt = VK_FORMAT_UNDEFINED;
@@ -308,6 +310,10 @@ void sdl3vk_set_audio_active_cb(int (*cb)(void)) {
 
 void sdl3vk_set_logic_slowed_cb(int (*cb)(unsigned *rate)) {
     s_logic_slowed_cb = cb;
+}
+
+void sdl3vk_set_savestate_key_cb(void (*cb)(void)) {
+    s_savestate_key_cb = cb;
 }
 
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
@@ -1912,6 +1918,9 @@ static void poll_input_on_this_stack(void *arg) {
             /* F9 turns fast forward on or off (ace.h); the scheduler ignores it outside an
              * Enhanced or Ace run on the paced clock. */
             if (ev.key.key == SDLK_F9 && !ev.key.repeat && !s_text_claim) ace_ff_toggle();
+            /* F2 saves a state at the next VBLANK (#2146, replay_checkpoint.h). */
+            if (ev.key.key == SDLK_F2 && !ev.key.repeat && !s_text_claim && s_savestate_key_cb)
+                s_savestate_key_cb();
             /* F12 saves the next presented picture as a PNG (fbcap.h, screenshot key). */
             if (ev.key.key == SDLK_F12 && !ev.key.repeat) sr_screenshot_request();
             /* While the keyboard is claimed its keys go to the keyboard only: a keyboard Enter that
