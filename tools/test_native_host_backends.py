@@ -653,11 +653,12 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(order, sorted(order),
                          "the run teardown writes the perf summary, then releases the presenter, "
                          "then closes the trace")
-        # sched_run's result is checked: nonzero means no entry thread was created and the
-        # run ends as a failure before any guest code ran.
-        self.assertGreater(driver.rindex("    driver_run_teardown();\n"),
-                           driver.index("if (sched_run(entry, s.r[4], s.r[5]) != 0)"),
-                           "the driver must tear down after the scheduler returns")
+        # Both scheduler failure paths go through the driver's ordered teardown.
+        run = driver.index("const int sched_status = sched_run(entry, s.r[4], s.r[5]);")
+        deadlock = driver.index("if (sched_status == SCHED_RUN_GUEST_DEADLOCK)", run)
+        no_entry = driver.index("if (sched_status != 0)", deadlock)
+        self.assertGreater(driver.rindex("    driver_run_teardown();\n"), no_entry,
+                           "the driver must tear down after handling the scheduler result")
 
     def test_gdi_window_is_hidden_when_sr_window_hidden_asks(self) -> None:
         """#3347: the GDI fallback window honours SR_WINDOW_HIDDEN as the SDL3/Vulkan presenter
