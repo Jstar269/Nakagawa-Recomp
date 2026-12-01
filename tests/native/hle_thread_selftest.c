@@ -20751,6 +20751,48 @@ static void test_audio_output2_reserve_codes(void) {
            "Output2Reserve accepts 4111 samples");
 }
 
+/* sceAudioOutput2ChangeLength (HLE test-gap audit 2026-11-30). PPSSPP-derived, not PSP-measured:
+ * hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp,
+ * sceAudioOutput2ChangeLength refuses an unreserved channel with 0x80260008 and a length outside
+ * 17..4111 with 0x80260006, and an accepted length is what the next output plays. A refused change
+ * keeps the length. Entered through the production NIDs; the played length is the frame count
+ * the output hands the host. PPSSPP checks the length before the reservation; a call failing both
+ * is unmeasured and not asserted. */
+#define NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH 0x63f2889cu
+static void test_audio_output2_change_length(void) {
+    enum { OUT_BUF = 0x08a00000u };   /* 4111 stereo frames: 16444 bytes inside the arena */
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 256u, 0u, 0u) == 0x80260008u,
+           "Output2ChangeLength on an unreserved channel returns 0x80260008");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 64u, 0u, 0u) == 0u,
+           "Output2 reserves a 64-sample channel");
+    static const uint32_t bad[] = {0u, 16u, 4112u, 65472u, 0xffffffffu};
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, bad[i], 0u, 0u) == 0x80260006u,
+               "Output2ChangeLength refuses a length outside 17..4111 with 0x80260006");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == 0u &&
+               s_audio_push_calls == 1u && s_audio_push_frames == 64,
+           "a refused length change keeps the reserved 64 samples");
+    static const uint32_t good[] = {17u, 4111u, 1024u};
+    for (unsigned i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, good[i], 0u, 0u) == 0u,
+               "Output2ChangeLength accepts a length inside 17..4111");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == 0u &&
+                   s_audio_push_calls == 2u + i && s_audio_push_frames == (int)good[i],
+               "the next Output2 output plays the changed length");
+    }
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
+           "Output2 releases once drained");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 256u, 0u, 0u) == 0x80260008u,
+           "Output2ChangeLength after the release returns 0x80260008");
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+}
+
 /* The Output2/SRC blocking outputs accept volumes up to 0xFFFFF (PPSSPP-derived, unmeasured
  * on a PSP: hrydgard/ppsspp caa91b54b535 Core/HLE/sceAudio.cpp, "0xFFFFF, not 0xFFFF"), not
  * just up to the 0x8000 unity gain. A game that plays its
@@ -33590,6 +33632,39 @@ static void test_change_thread_priority_contract(void) {
     s_dispatch_enabled = 1;
 
     expect(!srt_running_off_cpu(), "no thread is marked RUNNING while off the CPU");
+    s_cur = -1;
+}
+
+/* sceKernelGetThreadCurrentPriority (HLE test-gap audit 2026-11-30): the calling thread's current
+ * priority, the one sceKernelChangeThreadPriority last gave it. PPSSPP-derived, not PSP-measured
+ * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceKernelThread.cpp returns
+ * the current thread's nt.currentPriority). This build leaves the NID unregistered, so the call goes
+ * through the production handler's test-only call-through. */
+extern uint32_t sr_hle_test_get_thread_current_priority(CpuState *s);
+static uint32_t srt_current_priority(void) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = 0xdeadbeefu;   /* the call takes no argument; a stray $a0 changes nothing */
+    return sr_hle_test_get_thread_current_priority(&cpu);
+}
+
+static void test_get_thread_current_priority(void) {
+    reset_fixture();
+    sr_hle_init();
+    TCB *self = fixture_thread(0x5c0u, TH_RUNNING, 0x18);
+    TCB *other = fixture_thread(0x5c1u, TH_READY, 0x40);
+    self->started = 1;
+    other->started = 1;
+    s_cur = (int)(self - s_tcb);
+    expect(srt_current_priority() == 0x18u, "GetThreadCurrentPriority reads the caller's priority 0x18");
+    expect(srt_change_priority(0u, 0x30u) == 0u && srt_current_priority() == 0x30u,
+           "after ChangeThreadPriority(0, 0x30) GetThreadCurrentPriority reads 0x30");
+    expect(srt_change_priority(other->uid, 0x50u) == 0u && srt_current_priority() == 0x30u,
+           "changing another thread's priority leaves the caller's reading alone");
+    self->state = TH_READY;
+    other->state = TH_RUNNING;
+    s_cur = (int)(other - s_tcb);
+    expect(srt_current_priority() == 0x50u, "on another thread GetThreadCurrentPriority reads that thread's 0x50");
     s_cur = -1;
 }
 
@@ -50088,6 +50163,216 @@ static void test_sas_reinit_is_a_fresh_init(void) {
     cpu.r[4] = CORE + 4u; cpu.r[5] = SAS_TEST_GRAIN; cpu.r[6] = 32; cpu.r[7] = 0; cpu.r[8] = 44100;
     expect(sr_syscall(&cpu, NID_SAS_INIT) == SAS_ERROR_ADDRESS,
            "a misaligned core is refused with the address error after an init");
+}
+
+/* ---- SAS pause and grain (HLE test-gap audit 2026-11-30) -------------------------------------- */
+#define NID_SAS_SET_PAUSE             0x787d04d5u
+#define NID_SAS_GET_PAUSE_FLAG        0x2c8e6ab3u
+#define NID_SAS_SET_GRAIN             0xd1e0a01eu
+#define SAS_ERROR_INVALID_GRAIN       0x80420001u
+#define SAS_ERROR_INVALID_MAX_VOICES  0x80420002u
+#define SAS_ERROR_INVALID_OUTPUT_MODE 0x80420003u
+#define SAS_ERROR_INVALID_SAMPLE_RATE 0x80420004u
+#define SAS_ERROR_VOICE_PAUSED        0x80420016u
+
+static uint32_t sas_init_call(CpuState *cpu, uint32_t core, uint32_t grain, uint32_t voices,
+                              uint32_t mode, uint32_t rate) {
+    cpu->r[4] = core; cpu->r[5] = grain; cpu->r[6] = voices; cpu->r[7] = mode; cpu->r[8] = rate;
+    return sr_syscall(cpu, NID_SAS_INIT);
+}
+
+static uint32_t sas_set_pause(CpuState *cpu, uint32_t core, uint32_t bits, uint32_t pause) {
+    cpu->r[4] = core; cpu->r[5] = bits; cpu->r[6] = pause;
+    return sr_syscall(cpu, NID_SAS_SET_PAUSE);
+}
+
+static uint32_t sas_pause_flag(CpuState *cpu, uint32_t core) {
+    cpu->r[4] = core;
+    return sr_syscall(cpu, NID_SAS_GET_PAUSE_FLAG);
+}
+
+static uint32_t sas_voice_call(CpuState *cpu, uint32_t nid, uint32_t core, uint32_t voice) {
+    cpu->r[4] = core; cpu->r[5] = voice;
+    return sr_syscall(cpu, nid);
+}
+
+/* Pause, then resume, voice 0 and say whether each returned 0 with the flag the PSP read. */
+static int sas_pause_resume_voice0(CpuState *cpu, uint32_t core) {
+    return sas_set_pause(cpu, core, 1u, 1u) == 0u && sas_pause_flag(cpu, core) == 1u &&
+           sas_set_pause(cpu, core, 1u, 0u) == 0u && sas_pause_flag(cpu, core) == 0u;
+}
+
+/* __sceSasSetPause and __sceSasGetPauseFlag replay pspautotests tests/audio/sascore/pause.cpp
+ * (rev ea71108f00933712c4662276261b39cd42249b1e) against its pause.expected, which was recorded on
+ * a PSP: corroborative, not measured by this project. On a core of grain 128, 32 voices and output
+ * mode 1, __sceSasSetPause(core, 1, v) returns 0 and the flag reads 1 for v = 1, 2, -1 and
+ * 0x80000000 and 0 for v = 0, twice in a row too; the same holds with voice 0 set up as a PCM voice,
+ * keyed on and keyed off; and voice 0 paused after one __sceSasCore keeps its envelope height across
+ * a second __sceSasCore that returns 0.
+ * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceSas.cpp and Core/HW/SasAudio.cpp): the mask is applied bit by bit to every voice, a
+ * paused voice adds nothing to the mix, __sceSasSetKeyOn on it returns 0x80420016
+ * (SCE_SAS_ERROR_VOICE_PAUSED), and a resumed voice plays on. */
+static void test_sas_pause_flags_and_paused_voice(void) {
+    CpuState cpu;
+    const uint32_t CORE = 0x08030000u, OUT = 0x08010000u, PCM = 0x08040000u;
+    const uint32_t GRAIN = 128u, OUT_BYTES = GRAIN * 4u * 2u;   /* output mode 1: four planes */
+    reset_fixture(); sr_hle_init(); sr_hle_test_sas_reset();
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[29] = 0x09012000u;
+    expect(sas_init_call(&cpu, CORE, GRAIN, 32u, 1u, 44100u) == 0u,
+           "sas-pause: __sceSasInit(grain 128, 32 voices, output mode 1, 44100)");
+    expect(sas_pause_flag(&cpu, CORE) == 0u, "sas-pause: no voice is paused after the init");
+
+    static const struct { uint32_t pause, flag; const char *what; } cells[] = {
+        {1u, 1u, "sas-pause: pause 1 pauses voice 0 (pause.expected: Pause without type)"},
+        {1u, 1u, "sas-pause: a second pause keeps voice 0 paused (Pause twice)"},
+        {0u, 0u, "sas-pause: pause 0 resumes voice 0 (Resume without type)"},
+        {0u, 0u, "sas-pause: a second resume keeps voice 0 running (Resume twice)"},
+        {2u, 1u, "sas-pause: pause 2 pauses (Pause 2)"},
+        {0xffffffffu, 1u, "sas-pause: pause -1 pauses (Pause -1)"},
+        {0x80000000u, 1u, "sas-pause: pause 0x80000000 pauses (Pause 0x80000000)"},
+    };
+    for (unsigned i = 0; i < sizeof(cells) / sizeof(cells[0]); i++)
+        expect(sas_set_pause(&cpu, CORE, 1u, cells[i].pause) == 0u &&
+                   sas_pause_flag(&cpu, CORE) == cells[i].flag,
+               cells[i].what);
+
+    /* pause.cpp's voice: 256 PCM samples of 0xCCCC, linear attack at 0x1000 a sample. */
+    memset(g_mem + (PCM - 0x08000000u), 0xcc, 256u * 2u);
+    cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = PCM; cpu.r[7] = 256; cpu.r[8] = 0;
+    expect(sr_syscall(&cpu, NID_SAS_SET_VOICE_PCM) == 0u, "sas-pause: voice 0 is a PCM voice");
+    cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = 7; cpu.r[7] = 0; cpu.r[8] = 1; cpu.r[9] = 1; cpu.r[10] = 1;
+    expect(sr_syscall(&cpu, NID_SAS_SET_ADSR_MODE) == 0u, "sas-pause: the ADSR curves are set");
+    cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = 7; cpu.r[7] = 0x1000; cpu.r[8] = 0x1000;
+    cpu.r[9] = 0x1000; cpu.r[10] = 0x1000;
+    expect(sr_syscall(&cpu, NID_SAS_SET_ADSR) == 0u, "sas-pause: the ADSR rates are set");
+    expect(sas_pause_resume_voice0(&cpu, CORE), "sas-pause: pause and resume after the voice setup");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u, "sas-pause: voice 0 keys on");
+    expect(sas_pause_resume_voice0(&cpu, CORE), "sas-pause: pause and resume after the key on");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, CORE, 0u) == 0u, "sas-pause: voice 0 keys off");
+    expect(sas_pause_resume_voice0(&cpu, CORE), "sas-pause: pause and resume after the key off");
+
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u, "sas-pause: voice 0 keys on again");
+    cpu.r[4] = CORE; cpu.r[5] = OUT;
+    expect(sr_syscall(&cpu, NID_SAS_CORE) == 0u, "sas-pause: one grain plays voice 0");
+    const uint32_t playing = sas_voice_call(&cpu, NID_SAS_GET_ENV_HEIGHT, CORE, 0u);
+    expect(playing > 0u && playing < 0x80000000u, "sas-pause: the attack raised the envelope in one grain");
+    expect(sas_set_pause(&cpu, CORE, 1u, 1u) == 0u && sas_pause_flag(&cpu, CORE) == 1u,
+           "sas-pause: voice 0 is paused after the grain");
+    const uint32_t height = sas_voice_call(&cpu, NID_SAS_GET_ENV_HEIGHT, CORE, 0u);
+    memset(g_mem + (OUT - 0x08000000u), 0xdd, OUT_BYTES);
+    cpu.r[4] = CORE; cpu.r[5] = OUT;
+    expect(sr_syscall(&cpu, NID_SAS_CORE) == 0u, "sas-pause: __sceSasCore with voice 0 paused returns 0");
+    expect(sas_voice_call(&cpu, NID_SAS_GET_ENV_HEIGHT, CORE, 0u) == height,
+           "sas-pause: the paused voice keeps its envelope height across the grain (Height change: 0)");
+    int silent = 1;
+    for (uint32_t i = 0; i < OUT_BYTES; i++) if (g_mem[OUT - 0x08000000u + i] != 0u) { silent = 0; break; }
+    expect(silent, "sas-pause: the paused voice adds nothing to the grain (PPSSPP-derived)");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == SAS_ERROR_VOICE_PAUSED &&
+               sas_pause_flag(&cpu, CORE) == 1u,
+           "sas-pause: KeyOn on the paused voice returns 0x80420016 and leaves it paused (PPSSPP-derived)");
+    expect(sas_set_pause(&cpu, CORE, 1u, 0u) == 0u && sas_pause_flag(&cpu, CORE) == 0u,
+           "sas-pause: voice 0 resumes (Resume)");
+    cpu.r[4] = CORE; cpu.r[5] = OUT;
+    expect(sr_syscall(&cpu, NID_SAS_CORE) == 0u &&
+               sas_voice_call(&cpu, NID_SAS_GET_ENV_HEIGHT, CORE, 0u) > height,
+           "sas-pause: the resumed voice plays on and its envelope rises again (PPSSPP-derived)");
+
+    /* Every set bit names its voice, bit 31 included; clear bits leave theirs alone. */
+    expect(sas_set_pause(&cpu, CORE, 0x80000005u, 1u) == 0u && sas_pause_flag(&cpu, CORE) == 0x80000005u,
+           "sas-pause: one mask pauses voices 0, 2 and 31 (PPSSPP-derived)");
+    expect(sas_set_pause(&cpu, CORE, 0x4u, 0u) == 0u && sas_pause_flag(&cpu, CORE) == 0x80000001u,
+           "sas-pause: resuming voice 2 leaves voices 0 and 31 paused (PPSSPP-derived)");
+    expect(sas_set_pause(&cpu, CORE, 0xffffffffu, 0u) == 0u && sas_pause_flag(&cpu, CORE) == 0u,
+           "sas-pause: an all-ones mask resumes every voice (PPSSPP-derived)");
+    sr_hle_test_sas_reset();
+}
+
+/* Whether the bytes [from, to) of the output buffer at OUT all hold `value`. */
+static int sas_out_bytes_are(uint32_t out, uint32_t from, uint32_t to, uint8_t value) {
+    for (uint32_t i = from; i < to; i++) if (g_mem[out - 0x08000000u + i] != value) return 0;
+    return 1;
+}
+
+/* __sceSasInit's argument codes replay pspautotests tests/audio/sascore/sascore.c (rev
+ * ea71108f00933712c4662276261b39cd42249b1e) against its sascore.expected, recorded on a PSP
+ * (corroborative, not measured by this project): grains -0x400, -1, 0 to 0x20, 0x5c, 0xc00, 0x1000
+ * and 0x100000 return 0x80420001 and 0x40, 0x100, 0x200, 0x400, 0x700, 0x7c0 and 0x800 return 0;
+ * voice counts -16, -1, 0 and 33 return 0x80420002 and 1, 16, 31 and 32 return 0; output modes
+ * -2, -1, 2, 3 and 4 return 0x80420003; and every sample rate but 44100 returns 0x80420004. The
+ * handler returned 0x80420014, 0x80420010 and 0x80420016 for these until this test.
+ * __sceSasSetGrain takes the same grains with the same code, PPSSPP-derived, not PSP-measured
+ * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceSas.cpp, sceSasSetGrain):
+ * an accepted grain is what __sceSasGetGrain reads and how many frames the next __sceSasCore writes,
+ * and a refused one changes neither. Not asserted, because no source measures it: a grain that is a
+ * multiple of 0x20 but not of 0x40 (PPSSPP accepts it, this handler refuses it), and which code an
+ * init with more than one bad argument returns. */
+static void test_sas_init_codes_and_set_grain(void) {
+    CpuState cpu;
+    const uint32_t CORE = 0x08030000u, OUT = 0x08010000u;
+    reset_fixture(); sr_hle_init(); sr_hle_test_sas_reset();
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[29] = 0x09012000u;
+
+    static const uint32_t bad_grains[] = {0xfffffc00u, 0xffffffffu, 0u, 1u, 2u, 3u, 4u, 6u, 8u,
+                                          0x10u, 0x20u, 0x5cu, 0xc00u, 0x1000u, 0x100000u};
+    static const uint32_t good_grains[] = {0x40u, 0x100u, 0x200u, 0x400u, 0x700u, 0x7c0u, 0x800u};
+    for (unsigned i = 0; i < sizeof(bad_grains) / sizeof(bad_grains[0]); i++)
+        expect(sas_init_call(&cpu, CORE, bad_grains[i], 32u, 0u, 44100u) == SAS_ERROR_INVALID_GRAIN,
+               "sas-init: a grain the PSP refuses returns 0x80420001 (sascore.expected Grains)");
+    for (unsigned i = 0; i < sizeof(good_grains) / sizeof(good_grains[0]); i++)
+        expect(sas_init_call(&cpu, CORE, good_grains[i], 32u, 0u, 44100u) == 0u,
+               "sas-init: a grain the PSP takes returns 0 (sascore.expected Grains)");
+    static const uint32_t bad_voices[] = {0xfffffff0u, 0xffffffffu, 0u, 33u};
+    static const uint32_t good_voices[] = {1u, 16u, 31u, 32u};
+    for (unsigned i = 0; i < sizeof(bad_voices) / sizeof(bad_voices[0]); i++)
+        expect(sas_init_call(&cpu, CORE, 1024u, bad_voices[i], 0u, 44100u) == SAS_ERROR_INVALID_MAX_VOICES,
+               "sas-init: a voice count outside 1..32 returns 0x80420002 (sascore.expected Voices)");
+    for (unsigned i = 0; i < sizeof(good_voices) / sizeof(good_voices[0]); i++)
+        expect(sas_init_call(&cpu, CORE, 1024u, good_voices[i], 0u, 44100u) == 0u,
+               "sas-init: a voice count inside 1..32 returns 0 (sascore.expected Voices)");
+    static const uint32_t bad_modes[] = {0xfffffffeu, 0xffffffffu, 2u, 3u, 4u};
+    for (unsigned i = 0; i < sizeof(bad_modes) / sizeof(bad_modes[0]); i++)
+        expect(sas_init_call(&cpu, CORE, 1024u, 32u, bad_modes[i], 44100u) == SAS_ERROR_INVALID_OUTPUT_MODE,
+               "sas-init: an output mode other than 0 or 1 returns 0x80420003 (sascore.expected Output modes)");
+    expect(sas_init_call(&cpu, CORE, 1024u, 32u, 1u, 44100u) == 0u &&
+               sas_init_call(&cpu, CORE, 1024u, 32u, 0u, 44100u) == 0u,
+           "sas-init: output modes 0 and 1 return 0 (sascore.expected Output modes)");
+    static const uint32_t bad_rates[] = {0xffffffffu, 0u, 1u, 2u, 3u, 100u, 3600u, 4000u, 8000u, 11025u,
+                                         16000u, 22000u, 22050u, 22100u, 32000u, 48000u, 48001u,
+                                         64000u, 88200u, 96000u};
+    for (unsigned i = 0; i < sizeof(bad_rates) / sizeof(bad_rates[0]); i++)
+        expect(sas_init_call(&cpu, CORE, 1024u, 32u, 0u, bad_rates[i]) == SAS_ERROR_INVALID_SAMPLE_RATE,
+               "sas-init: a sample rate other than 44100 returns 0x80420004 (sascore.expected Sample rates)");
+
+    /* __sceSasSetGrain on a core of grain 256: the accepted grain is the next Core's length. */
+    expect(sas_init_call(&cpu, CORE, 256u, 32u, 0u, 44100u) == 0u, "sas-grain: a core of grain 256");
+    cpu.r[4] = CORE; cpu.r[5] = 64u;
+    expect(sr_syscall(&cpu, NID_SAS_SET_GRAIN) == 0u, "sas-grain: __sceSasSetGrain takes 64");
+    cpu.r[4] = CORE;
+    expect(sr_syscall(&cpu, NID_SAS_GET_GRAIN) == 64u, "sas-grain: __sceSasGetGrain reads the new grain");
+    memset(g_mem + (OUT - 0x08000000u), 0xa5, 256u * 4u);
+    cpu.r[4] = CORE; cpu.r[5] = OUT;
+    expect(sr_syscall(&cpu, NID_SAS_CORE) == 0u && sas_out_bytes_are(OUT, 0u, 64u * 4u, 0u) &&
+               sas_out_bytes_are(OUT, 64u * 4u, 256u * 4u, 0xa5u),
+           "sas-grain: the next __sceSasCore writes 64 stereo frames and nothing after them");
+    static const uint32_t refused[] = {0u, 0x20u, 0x5cu, 0xc00u, 0xffffffffu, 0x100000u};
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        cpu.r[4] = CORE; cpu.r[5] = refused[i];
+        uint32_t r = sr_syscall(&cpu, NID_SAS_SET_GRAIN);
+        cpu.r[4] = CORE;
+        expect(r == SAS_ERROR_INVALID_GRAIN && sr_syscall(&cpu, NID_SAS_GET_GRAIN) == 64u,
+               "sas-grain: a grain the init refuses returns 0x80420001 and keeps the grain");
+    }
+    cpu.r[4] = CORE; cpu.r[5] = 0x800u;
+    expect(sr_syscall(&cpu, NID_SAS_SET_GRAIN) == 0u, "sas-grain: __sceSasSetGrain takes 0x800");
+    memset(g_mem + (OUT - 0x08000000u), 0xa5, 0x800u * 4u + 16u);
+    cpu.r[4] = CORE; cpu.r[5] = OUT;
+    expect(sr_syscall(&cpu, NID_SAS_CORE) == 0u && sas_out_bytes_are(OUT, 0u, 0x800u * 4u, 0u) &&
+               sas_out_bytes_are(OUT, 0x800u * 4u, 0x800u * 4u + 16u, 0xa5u),
+           "sas-grain: a grain of 0x800 makes __sceSasCore write 0x800 stereo frames");
+    sr_hle_test_sas_reset();
 }
 
 static void test_msgpipe_safety(void) {
@@ -74828,6 +75113,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_output_panned_blocking_unreserved_channel();
     test_audio_output2_release_refuses_while_queued();
     test_audio_output2_reserve_codes();
+    test_audio_output2_change_length();
     test_audio_resampler_quality_and_streaming();
     test_audio_src_matches_the_measured_contract();
     test_audio_output2_and_src_accept_volumes_to_0xfffff();
@@ -74900,6 +75186,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_change_current_thread_attr();
     test_suspend_resume_errors_and_ready_thread();
     test_change_thread_priority_contract();
+    test_get_thread_current_priority();
     test_rotate_ready_queue_selection_order();
     test_rotate_equal_priority_yields_to_peers();
     test_suspended_waiter_keeps_wait_semantics();
@@ -75093,6 +75380,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_band_limited_resampling();
     test_sas_end_flags_refresh_per_cycle();
     test_sas_reinit_is_a_fresh_init();
+    test_sas_pause_flags_and_paused_voice();
+    test_sas_init_codes_and_set_grain();
     test_sas_envelope_follows_its_rates_and_curves();
     test_sas_envelope_curve_paths_and_refusals();
     test_sas_simple_adsr_psp_sas_002_pairs();
