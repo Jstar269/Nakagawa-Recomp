@@ -489,7 +489,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         del package["executable_sha256"]
         with self.assertRaisesRegex(EnhancementPackageError, r"^executable_sha256:.*SHA-256"):
             validate_package(package)
-        for digest in (None, "a" * 63, "A" * 64):
+        for digest in (None, "a" * 63, "A" * 64, "a" * 64 + "\n"):
             with self.subTest(digest=digest):
                 package["executable_sha256"] = digest
                 with self.assertRaisesRegex(EnhancementPackageError, r"^executable_sha256:.*SHA-256"):

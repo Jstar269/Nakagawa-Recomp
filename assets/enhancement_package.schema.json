@@ -821,7 +821,10 @@
       "if": { "required": ["status"] },
       "then": {
         "required": ["experimental_reason", "executable_sha256"],
-        "properties": { "published_package": false }
+        "properties": {
+          "executable_sha256": { "maxLength": 64 },
+          "published_package": false
+        }
       },
       "else": {
         "properties": {
