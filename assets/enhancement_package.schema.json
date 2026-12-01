@@ -1,824 +1,859 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Jstar269/nakagawa-recomp/raw/main/assets/enhancement_package.schema.json",
-  "title": "Nakagawa Recomp Enhancement Package Declaration v1",
-  "description": "Declaration for optional host enhancement or mod packages layered above authentic execution. Raw commercial guest addresses, proprietary game bytes, and untrusted scripts are strictly forbidden.",
+  "title": "Nakagawa Recomp Enhancement Package Declaration",
+  "description": "Declaration for optional host enhancement or mod packages layered above authentic execution. Raw commercial guest addresses, proprietary game bytes, and untrusted scripts are strictly forbidden. schema_version chooses the format: 1 ($defs/version_1) or 2, the frame-rate rescale format for any stock rate ($defs/version_2). This schema is an aid; tools/enhancement_package.py is the validator.",
   "type": "object",
-  "additionalProperties": false,
   "required": [
-    "schema_version",
-    "id",
-    "display_name",
-    "version",
-    "category",
-    "target_title_id",
-    "capabilities"
+    "schema_version"
   ],
   "properties": {
     "schema_version": {
-      "const": 1,
-      "description": "Schema version of the declaration this aid describes (1). Version 2, the rescale format for any stock rate (docs/ENHANCEMENT_CONTRACT.md section 9.11), is validated by tools/enhancement_package.py; this aid does not describe it yet."
-    },
-    "id": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "Unique machine-readable package identifier."
-    },
-    "display_name": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 128,
-      "description": "Human-readable name of the enhancement package."
-    },
-    "experimental": {
-      "type": "boolean",
-      "description": "false when the maintainer has released the package out of Experimental (docs/ENHANCEMENT_CONTRACT.md section 9.10). A package without it is experimental, and the player honours false only in a package found in the source tree's assets/enhancements/, never in one from the user's data folder."
-    },
-    "version": {
-      "type": "string",
-      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
-      "description": "Semantic version of the package."
-    },
-    "category": {
-      "type": "string",
       "enum": [
-        "asset_replacement",
-        "presentation_only",
-        "guest_memory_code_hook",
-        "save_data_modification",
-        "camera_projection_override",
-        "timing_frame_presentation"
+        1,
+        2
       ],
-      "description": "Enhancement category defining its observation and mutation boundary."
-    },
-    "target_title_id": {
-      "type": "string",
-      "pattern": "^([a-zA-Z0-9][a-zA-Z0-9._-]{0,63}|\\*)$",
-      "description": "Target title identifier or '*' for title-agnostic universal packages."
-    },
-    "min_runtime_version": {
-      "type": "string",
-      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
-      "description": "Minimum required Nakagawa runtime semver."
-    },
-    "capabilities": {
-      "type": "array",
-      "minItems": 1,
-      "uniqueItems": true,
-      "items": {
-        "type": "string",
-        "pattern": "^[a-z][a-z0-9_]{1,63}$",
-        "description": "Named symbolic capability requested by the package."
+      "description": "Format version of the declaration. Any other version is refused."
+    }
+  },
+  "if": {
+    "required": [
+      "schema_version"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": 2
       }
-    },
-    "hooks": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "symbol",
-          "type"
-        ],
-        "properties": {
-          "symbol": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
-            "description": "Symbolic name of the hook target; raw address literals (e.g. 0x...) are strictly forbidden."
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "pre_call",
-              "post_call",
-              "replace",
-              "notify"
-            ],
-            "description": "Hook interception point relative to the target symbol."
-          }
-        }
-      }
-    },
-    "game_version": {
-      "type": "string",
-      "pattern": "^[0-9A-Za-z][0-9A-Za-z._-]{0,31}$",
-      "description": "Target game release version string (e.g. '1.01') for timing rescale packages."
-    },
-    "executable_sha256": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
-      "description": "Lowercase hex SHA-256 digest of the expected original guest executable."
-    },
-    "rng_policy": {
+    }
+  },
+  "then": {
+    "$ref": "#/$defs/version_2"
+  },
+  "else": {
+    "$ref": "#/$defs/version_1"
+  },
+  "$defs": {
+    "version_1": {
+      "title": "Nakagawa Recomp Enhancement Package Declaration v1",
+      "description": "Declaration for optional host enhancement or mod packages layered above authentic execution. Raw commercial guest addresses, proprietary game bytes, and untrusted scripts are strictly forbidden.",
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "mode",
-        "reason"
+        "schema_version",
+        "id",
+        "display_name",
+        "version",
+        "category",
+        "target_title_id",
+        "capabilities"
       ],
       "properties": {
-        "mode": {
-          "type": "string",
-          "enum": [
-            "rescale_probability",
-            "subtick_30hz",
-            "unmodified"
-          ],
-          "description": "Per-update RNG handling mode. unmodified means the data-only package supplies no RNG transform."
+        "schema_version": {
+          "const": 1,
+          "description": "Schema version for the enhancement package declaration (must be 1)."
         },
-        "reason": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+          "description": "Unique machine-readable package identifier."
+        },
+        "display_name": {
           "type": "string",
           "minLength": 1,
-          "description": "Documented rationale for the chosen RNG policy."
-        }
-      }
-    },
-    "sites": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "id",
-          "function",
-          "insn_offset",
-          "stock_digest",
-          "transform"
-        ],
-        "properties": {
-          "id": {
+          "maxLength": 128,
+          "description": "Human-readable name of the enhancement package."
+        },
+        "experimental": {
+          "type": "boolean",
+          "description": "false when the maintainer has released the package out of Experimental (docs/ENHANCEMENT_CONTRACT.md section 9.10). A package without it is experimental, and the player honours false only in a package found in the source tree's assets/enhancements/, never in one from the user's data folder."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+          "description": "Semantic version of the package."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "asset_replacement",
+            "presentation_only",
+            "guest_memory_code_hook",
+            "save_data_modification",
+            "camera_projection_override",
+            "timing_frame_presentation"
+          ],
+          "description": "Enhancement category defining its observation and mutation boundary."
+        },
+        "target_title_id": {
+          "type": "string",
+          "pattern": "^([a-zA-Z0-9][a-zA-Z0-9._-]{0,63}|\\*)$",
+          "description": "Target title identifier or '*' for title-agnostic universal packages."
+        },
+        "min_runtime_version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
+          "description": "Minimum required Nakagawa runtime semver."
+        },
+        "capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
             "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "Symbolic site identifier; raw address literals are forbidden."
-          },
-          "function": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
-            "description": "Symbolic function name; raw address literals and decompiler stems are forbidden."
-          },
-          "insn_offset": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 65536,
-            "multipleOf": 4,
-            "description": "Byte offset of the site's first instruction word from the function entry; a multiple of 4."
-          },
-          "stock_digest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "Lowercase hex SHA-256 digest of the expected stock 32-bit instruction word(s)."
-          },
-          "word_count": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 16,
-            "default": 1,
-            "description": "Number of contiguous 32-bit stock instruction words covered by stock_digest; only 1 has a defined rewrite today."
-          },
-          "transform": {
-            "type": "string",
-            "enum": [
-              "count_x2",
-              "step_x0.5",
-              "decay_k_to_1-sqrt(1-k)",
-              "probability_per_update_x0.5",
-              "gate_30hz",
-              "vblank_wait_2_to_1",
-              "retention_m_to_sqrt(m)",
-              "accel_x0.25",
-              "launch_velocity_x0.5",
-              "offset_x2",
-              "window_start_x2",
-              "argument_x2",
-              "count_x2_even",
-              "gate_30hz_hold",
-              "gate_30hz_alt",
-              "gate_30hz_store",
-              "clip_x_widen",
-              "gate_30hz_phase",
-              "velocity_source_x_kappa",
-              "launch_from_rest_60hz",
-              "value_reference"
-            ],
-            "description": "Declarative site transform class: a frame-rate rescale, or (clip_x_widen, category guest_memory_code_hook only) a widening of the title's own visibility test (contract section 10.8). value_reference rewrites nothing: the site pins a stock float that other sites reference (contract section 9.2)."
-          },
-          "clip_register": {
-            "type": "string",
-            "enum": [
-              "v0",
-              "v1"
-            ],
-            "description": "clip_x_widen only: the result register that holds the guest pointer the call at the site returns."
-          },
-          "clip_offsets": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 4,
-            "uniqueItems": true,
-            "items": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 65536,
-              "multipleOf": 16
-            },
-            "description": "clip_x_widen only: byte offsets from that pointer of the column-major 4x4 float clip matrices whose x output row the runtime scales."
-          },
-          "arguments": {
-            "type": "array",
-            "minItems": 1,
-            "uniqueItems": true,
-            "items": {
-              "type": "string",
-              "enum": [
-                "a0",
-                "a1",
-                "a2",
-                "a3",
-                "t0",
-                "t1",
-                "t2",
-                "t3"
-              ]
-            },
-            "description": "argument_x2 only: the argument registers the site doubles at the function entry."
-          },
-          "operand": {
-            "type": "string",
-            "enum": [
-              "f64_high"
-            ],
-            "description": "What the site's lui builds when its encoding cannot say: f64_high is the upper word of a double (power-of-two scales only)."
-          },
-          "acceleration_site": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "launch_velocity_x0.5 only: the accel_x0.25 site of the per-update acceleration; that site must pin its whole float (word_count 2 or low_insn_offset)."
-          },
-          "step_site": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "gate_30hz_phase and launch_from_rest_60hz only: the site that pins h, the stock logic step: a value_reference site, or the step_x0.5 site that halves the step (a lui/ori pair, or an lwc1 or lv.s of read-only data). The resolver reads the value from the executable."
-          },
-          "gravity_site": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "launch_from_rest_60hz only: the value_reference site that pins g, the stock acceleration on gravity_axis."
-          },
-          "damping_site": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "velocity_source_x_kappa and launch_from_rest_60hz only: the value_reference site that pins c, the stock damping coefficient."
-          },
-          "damping_step_site": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "velocity_source_x_kappa and launch_from_rest_60hz only: the value_reference site that pins L, the step the stock damping multiplies c by; the stock retention per update is 1 - c*L, which must lie in (0, 1)."
-          },
-          "phase_time": {
+            "pattern": "^[a-z][a-z0-9_]{1,63}$",
+            "description": "Named symbolic capability requested by the package."
+          }
+        },
+        "hooks": {
+          "type": "array",
+          "items": {
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "register",
-              "offset"
+              "symbol",
+              "type"
             ],
             "properties": {
-              "register": {
+              "symbol": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
+                "description": "Symbolic name of the hook target; raw address literals (e.g. 0x...) are strictly forbidden."
+              },
+              "type": {
                 "type": "string",
                 "enum": [
-                  "s0",
-                  "s1",
-                  "s2",
-                  "s3",
-                  "s4",
-                  "s5",
-                  "s6",
-                  "s7"
-                ]
+                  "pre_call",
+                  "post_call",
+                  "replace",
+                  "notify"
+                ],
+                "description": "Hook interception point relative to the target symbol."
+              }
+            }
+          }
+        },
+        "game_version": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z][0-9A-Za-z._-]{0,31}$",
+          "description": "Target game release version string (e.g. '1.01') for timing rescale packages."
+        },
+        "executable_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256 digest of the expected original guest executable."
+        },
+        "rng_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "reason"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "rescale_probability",
+                "subtick_30hz",
+                "unmodified"
+              ],
+              "description": "Per-update RNG handling mode. unmodified means the data-only package supplies no RNG transform."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Documented rationale for the chosen RNG policy."
+            }
+          }
+        },
+        "sites": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "function",
+              "insn_offset",
+              "stock_digest",
+              "transform"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "Symbolic site identifier; raw address literals are forbidden."
+              },
+              "function": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
+                "description": "Symbolic function name; raw address literals and decompiler stems are forbidden."
+              },
+              "insn_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65536,
+                "multipleOf": 4,
+                "description": "Byte offset of the site's first instruction word from the function entry; a multiple of 4."
+              },
+              "stock_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "Lowercase hex SHA-256 digest of the expected stock 32-bit instruction word(s)."
+              },
+              "word_count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "default": 1,
+                "description": "Number of contiguous 32-bit stock instruction words covered by stock_digest; only 1 has a defined rewrite today."
+              },
+              "transform": {
+                "type": "string",
+                "enum": [
+                  "count_x2",
+                  "step_x0.5",
+                  "decay_k_to_1-sqrt(1-k)",
+                  "probability_per_update_x0.5",
+                  "gate_30hz",
+                  "vblank_wait_2_to_1",
+                  "retention_m_to_sqrt(m)",
+                  "accel_x0.25",
+                  "launch_velocity_x0.5",
+                  "offset_x2",
+                  "window_start_x2",
+                  "argument_x2",
+                  "count_x2_even",
+                  "gate_30hz_hold",
+                  "gate_30hz_alt",
+                  "gate_30hz_store",
+                  "clip_x_widen",
+                  "gate_30hz_phase",
+                  "velocity_source_x_kappa",
+                  "launch_from_rest_60hz",
+                  "value_reference"
+                ],
+                "description": "Declarative site transform class: a frame-rate rescale, or (clip_x_widen, category guest_memory_code_hook only) a widening of the title's own visibility test (contract section 10.8). value_reference rewrites nothing: the site pins a stock float that other sites reference (contract section 9.2)."
+              },
+              "clip_register": {
+                "type": "string",
+                "enum": [
+                  "v0",
+                  "v1"
+                ],
+                "description": "clip_x_widen only: the result register that holds the guest pointer the call at the site returns."
+              },
+              "clip_offsets": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "uniqueItems": true,
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65536,
+                  "multipleOf": 16
+                },
+                "description": "clip_x_widen only: byte offsets from that pointer of the column-major 4x4 float clip matrices whose x output row the runtime scales."
+              },
+              "arguments": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "a0",
+                    "a1",
+                    "a2",
+                    "a3",
+                    "t0",
+                    "t1",
+                    "t2",
+                    "t3"
+                  ]
+                },
+                "description": "argument_x2 only: the argument registers the site doubles at the function entry."
+              },
+              "operand": {
+                "type": "string",
+                "enum": [
+                  "f64_high"
+                ],
+                "description": "What the site's lui builds when its encoding cannot say: f64_high is the upper word of a double (power-of-two scales only)."
+              },
+              "acceleration_site": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "launch_velocity_x0.5 only: the accel_x0.25 site of the per-update acceleration; that site must pin its whole float (word_count 2 or low_insn_offset)."
+              },
+              "step_site": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "gate_30hz_phase and launch_from_rest_60hz only: the site that pins h, the stock logic step: a value_reference site, or the step_x0.5 site that halves the step (a lui/ori pair, or an lwc1 or lv.s of read-only data). The resolver reads the value from the executable."
+              },
+              "gravity_site": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "launch_from_rest_60hz only: the value_reference site that pins g, the stock acceleration on gravity_axis."
+              },
+              "damping_site": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "velocity_source_x_kappa and launch_from_rest_60hz only: the value_reference site that pins c, the stock damping coefficient."
+              },
+              "damping_step_site": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "velocity_source_x_kappa and launch_from_rest_60hz only: the value_reference site that pins L, the step the stock damping multiplies c by; the stock retention per update is 1 - c*L, which must lie in (0, 1)."
+              },
+              "phase_time": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "register",
+                  "offset"
+                ],
+                "properties": {
+                  "register": {
+                    "type": "string",
+                    "enum": [
+                      "s0",
+                      "s1",
+                      "s2",
+                      "s3",
+                      "s4",
+                      "s5",
+                      "s6",
+                      "s7"
+                    ]
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65532,
+                    "multipleOf": 4
+                  }
+                },
+                "description": "gate_30hz_phase only: where the state's own time is read, a float at offset from the pointer in a callee-saved register. The phase is the number of updates since that time was zero, found by matching the float against the state's own float32 sum of the 60 Hz step."
+              },
+              "odd_phase_condition": {
+                "type": "boolean",
+                "description": "gate_30hz_phase on a compare only: the value the FPU condition flag takes half a stock step after a stock instant."
+              },
+              "velocity_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65528,
+                "multipleOf": 4,
+                "description": "launch_from_rest_60hz only: the offset from the pointer in $a0 of the body's two velocity floats, which the called function must store itself. A package with such a site names the capability launch_velocity_write."
+              },
+              "gravity_axis": {
+                "type": "integer",
+                "enum": [
+                  0,
+                  1
+                ],
+                "description": "launch_from_rest_60hz only: which of the two velocity floats gravity acts on."
+              },
+              "low_insn_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65536,
+                "multipleOf": 4,
+                "description": "For a lone lui of a float: the offset of the ori that completes it, read (not rewritten) to know the whole value."
+              },
+              "low_stock_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "SHA-256 of the stock word at low_insn_offset."
+              },
+              "stock_values": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "number"
+                },
+                "description": "swc1 or sw store sites only (sw needs it): the values the loader may store here. Any other value at run time stops the run; these are scaled and logged as they are stored."
+              },
+              "requires": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$"
+                },
+                "description": "Ids of other sites that declare stock_values. This site runs its rewrite only after each has applied in the run; until then it runs its stock statement."
+              },
+              "alternates": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
+                },
+                "description": "gate_30hz_alt only: the functions called in place of the gated call on the updates it skips, in the order the gated function calls them (contract section 9.2)."
+              },
+              "stock_value_digests": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "description": "swc1 or sw store sites only, in place of stock_values (a published package's form, docs/ENHANCEMENT_CONTRACT.md section 5.1): HMAC-SHA-256 under the executable's digest key of the tag \"stock value\" and a NUL, the site id and a NUL, and each stock value's 32 bits, little-endian. The run-time check digests the value being stored; any other value stops the run."
+              }
+            }
+          }
+        },
+        "update_boundary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "function",
+            "insn_offset",
+            "stock_digest"
+          ],
+          "description": "The instruction where one logic update begins; it must run exactly once per update. Gated sites run on alternate updates counted here, so a package with gated sites declares it.",
+          "properties": {
+            "function": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
+              "description": "Symbolic function name; raw address literals and decompiler stems are forbidden."
+            },
+            "insn_offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65536,
+              "multipleOf": 4,
+              "description": "Byte offset of the boundary instruction word from the function entry; a multiple of 4."
+            },
+            "stock_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Lowercase hex SHA-256 digest of the expected stock 32-bit instruction word."
+            }
+          }
+        },
+        "data_sites": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Constants in the executable's initialised data, rescaled once after the executable is loaded and before it runs, only while SR_EXPERIMENTAL_60HZ=1. The loaded bytes must equal the stock bytes or the run stops.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "transform": { "const": "f32_x3" }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "type": { "const": "f32" }
+                  }
+                }
+              }
+            ],
+            "required": [
+              "id",
+              "symbol",
+              "offset",
+              "type",
+              "stock_digest",
+              "transform"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "Symbolic identifier; raw address literals are forbidden."
+              },
+              "symbol": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
+                "description": "Symbolic data label, resolved through the ELF symbols or the package's symbols sidecar."
               },
               "offset": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 65532,
-                "multipleOf": 4
-              }
-            },
-            "description": "gate_30hz_phase only: where the state's own time is read, a float at offset from the pointer in a callee-saved register. The phase is the number of updates since that time was zero, found by matching the float against the state's own float32 sum of the 60 Hz step."
-          },
-          "odd_phase_condition": {
-            "type": "boolean",
-            "description": "gate_30hz_phase on a compare only: the value the FPU condition flag takes half a stock step after a stock instant."
-          },
-          "velocity_offset": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 65528,
-            "multipleOf": 4,
-            "description": "launch_from_rest_60hz only: the offset from the pointer in $a0 of the body's two velocity floats, which the called function must store itself. A package with such a site names the capability launch_velocity_write."
-          },
-          "gravity_axis": {
-            "type": "integer",
-            "enum": [
-              0,
-              1
-            ],
-            "description": "launch_from_rest_60hz only: which of the two velocity floats gravity acts on."
-          },
-          "low_insn_offset": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 65536,
-            "multipleOf": 4,
-            "description": "For a lone lui of a float: the offset of the ori that completes it, read (not rewritten) to know the whole value."
-          },
-          "low_stock_digest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "SHA-256 of the stock word at low_insn_offset."
-          },
-          "stock_values": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "number"
-            },
-            "description": "swc1 or sw store sites only (sw needs it): the values the loader may store here. Any other value at run time stops the run; these are scaled and logged as they are stored."
-          },
-          "requires": {
-            "type": "array",
-            "minItems": 1,
-            "uniqueItems": true,
-            "items": {
-              "type": "string",
-              "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$"
-            },
-            "description": "Ids of other sites that declare stock_values. This site runs its rewrite only after each has applied in the run; until then it runs its stock statement."
-          },
-          "alternates": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 4,
-            "uniqueItems": true,
-            "items": {
-              "type": "string",
-              "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
-            },
-            "description": "gate_30hz_alt only: the functions called in place of the gated call on the updates it skips, in the order the gated function calls them (contract section 9.2)."
-          },
-          "stock_value_digests": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 64,
-            "uniqueItems": true,
-            "items": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
-            },
-            "description": "swc1 or sw store sites only, in place of stock_values (a published package's form, docs/ENHANCEMENT_CONTRACT.md section 5.1): HMAC-SHA-256 under the executable's digest key of the tag \"stock value\" and a NUL, the site id and a NUL, and each stock value's 32 bits, little-endian. The run-time check digests the value being stored; any other value stops the run."
-          }
-        }
-      }
-    },
-    "update_boundary": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "function",
-        "insn_offset",
-        "stock_digest"
-      ],
-      "description": "The instruction where one logic update begins; it must run exactly once per update. Gated sites run on alternate updates counted here, so a package with gated sites declares it.",
-      "properties": {
-        "function": {
-          "type": "string",
-          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
-          "description": "Symbolic function name; raw address literals and decompiler stems are forbidden."
-        },
-        "insn_offset": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 65536,
-          "multipleOf": 4,
-          "description": "Byte offset of the boundary instruction word from the function entry; a multiple of 4."
-        },
-        "stock_digest": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "Lowercase hex SHA-256 digest of the expected stock 32-bit instruction word."
-        }
-      }
-    },
-    "data_sites": {
-      "type": "array",
-      "minItems": 1,
-      "description": "Constants in the executable's initialised data, rescaled once after the executable is loaded and before it runs, only while SR_EXPERIMENTAL_60HZ=1. The loaded bytes must equal the stock bytes or the run stops.",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "transform": { "const": "f32_x3" }
-              }
-            },
-            "then": {
-              "properties": {
-                "type": { "const": "f32" }
+                "maximum": 1048576,
+                "description": "Byte offset from the label; a multiple of the element size."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "u8",
+                  "s8",
+                  "u16",
+                  "s16",
+                  "u32",
+                  "s32",
+                  "f32"
+                ],
+                "description": "Little-endian element type."
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 256,
+                "default": 1,
+                "description": "Number of consecutive elements."
+              },
+              "stock_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "Lowercase hex SHA-256 digest of the stock bytes of all elements."
+              },
+              "transform": {
+                "type": "string",
+                "enum": [
+                  "count_x2",
+                  "step_x0.5",
+                  "probability_per_update_x0.5",
+                  "decay_k_to_1-sqrt(1-k)",
+                  "retention_m_to_sqrt(m)",
+                  "accel_x0.25",
+                  "f32_x3"
+                ],
+                "description": "Rescale applied to every element."
               }
             }
           }
-        ],
-        "required": [
-          "id",
-          "symbol",
-          "offset",
-          "type",
-          "stock_digest",
-          "transform"
-        ],
-        "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "Symbolic identifier; raw address literals are forbidden."
-          },
-          "symbol": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
-            "description": "Symbolic data label, resolved through the ELF symbols or the package's symbols sidecar."
-          },
-          "offset": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 1048576,
-            "description": "Byte offset from the label; a multiple of the element size."
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "u8",
-              "s8",
-              "u16",
-              "s16",
-              "u32",
-              "s32",
-              "f32"
+        },
+        "data_files": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Files the title reads from its disc, rewritten when the title opens them while SR_EXPERIMENTAL_60HZ=1. A file whose bytes do not match sha256 stops the run.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "path",
+              "sha256",
+              "format",
+              "header_row",
+              "first_data_row",
+              "cells"
             ],
-            "description": "Little-endian element type."
-          },
-          "count": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 256,
-            "default": 1,
-            "description": "Number of consecutive elements."
-          },
-          "stock_digest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "Lowercase hex SHA-256 digest of the stock bytes of all elements."
-          },
-          "transform": {
-            "type": "string",
-            "enum": [
-              "count_x2",
-              "step_x0.5",
-              "probability_per_update_x0.5",
-              "decay_k_to_1-sqrt(1-k)",
-              "retention_m_to_sqrt(m)",
-              "accel_x0.25",
-              "f32_x3"
-            ],
-            "description": "Rescale applied to every element."
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                "description": "Symbolic identifier; raw address literals are forbidden."
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 255,
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$",
+                "description": "Path from the disc root, compared without case."
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "Lowercase hex SHA-256 digest of the stock file."
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "csv"
+                ]
+              },
+              "header_row": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255,
+                "description": "Zero-based line holding the column names."
+              },
+              "first_data_row": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 256,
+                "description": "Zero-based first data line; it follows header_row."
+              },
+              "cells": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "transform"
+                  ],
+                  "oneOf": [
+                    {
+                      "required": [
+                        "column"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "column_index"
+                      ]
+                    }
+                  ],
+                  "properties": {
+                    "column": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+                      "description": "ASCII column name from the header line."
+                    },
+                    "column_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 255,
+                      "description": "Zero-based column number, for a header that is not an ASCII name."
+                    },
+                    "rows": {
+                      "type": "array",
+                      "minItems": 1,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 65535
+                      },
+                      "description": "Zero-based data-row indexes; all data rows when left out."
+                    },
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "u8",
+                        "s8",
+                        "u16",
+                        "s16",
+                        "u32",
+                        "s32",
+                        "f32"
+                      ],
+                      "description": "Type the title parses the cell into; inferred from a decimal point when left out."
+                    },
+                    "transform": {
+                      "type": "string",
+                      "enum": [
+                        "count_x2",
+                        "step_x0.5",
+                        "probability_per_update_x0.5",
+                        "decay_k_to_1-sqrt(1-k)",
+                        "retention_m_to_sqrt(m)",
+                        "accel_x0.25"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
-      }
-    },
-    "data_files": {
-      "type": "array",
-      "minItems": 1,
-      "description": "Files the title reads from its disc, rewritten when the title opens them while SR_EXPERIMENTAL_60HZ=1. A file whose bytes do not match sha256 stops the run.",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "id",
-          "path",
-          "sha256",
-          "format",
-          "header_row",
-          "first_data_row",
-          "cells"
-        ],
-        "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-            "description": "Symbolic identifier; raw address literals are forbidden."
-          },
-          "path": {
-            "type": "string",
-            "maxLength": 255,
-            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$",
-            "description": "Path from the disc root, compared without case."
-          },
-          "sha256": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "Lowercase hex SHA-256 digest of the stock file."
-          },
-          "format": {
-            "type": "string",
-            "enum": [
-              "csv"
-            ]
-          },
-          "header_row": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 255,
-            "description": "Zero-based line holding the column names."
-          },
-          "first_data_row": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 256,
-            "description": "Zero-based first data line; it follows header_row."
-          },
-          "cells": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
+        },
+        "ace_parts": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "description": "Per-title Ace parts (docs/ENHANCEMENT_CONTRACT.md section 9.8), timing packages only. Each part is gated at run time by its own SR_ACE key, never by SR_EXPERIMENTAL_60HZ. Its sites share one id and instruction namespace with sites and update_boundary: an ace_parts site may not reuse an id or cover a word either already covers, may not declare requires, and no requires may name it.",
+          "properties": {
+            "load": {
               "type": "object",
               "additionalProperties": false,
               "required": [
-                "transform"
+                "sites"
               ],
-              "oneOf": [
-                {
-                  "required": [
-                    "column"
-                  ]
-                },
-                {
-                  "required": [
-                    "column_index"
-                  ]
-                }
-              ],
+              "description": "Short loads (SR_ACE load=fast, section 11.3.10): display waits that only pace a loading screen.",
               "properties": {
-                "column": {
-                  "type": "string",
-                  "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
-                  "description": "ASCII column name from the header line."
-                },
-                "column_index": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 255,
-                  "description": "Zero-based column number, for a header that is not an ASCII name."
-                },
-                "rows": {
+                "sites": {
                   "type": "array",
                   "minItems": 1,
-                  "uniqueItems": true,
                   "items": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 65535
-                  },
-                  "description": "Zero-based data-row indexes; all data rows when left out."
-                },
-                "type": {
-                  "type": "string",
-                  "enum": [
-                    "u8",
-                    "s8",
-                    "u16",
-                    "s16",
-                    "u32",
-                    "s32",
-                    "f32"
-                  ],
-                  "description": "Type the title parses the cell into; inferred from a decimal point when left out."
-                },
-                "transform": {
-                  "type": "string",
-                  "enum": [
-                    "count_x2",
-                    "step_x0.5",
-                    "probability_per_update_x0.5",
-                    "decay_k_to_1-sqrt(1-k)",
-                    "retention_m_to_sqrt(m)",
-                    "accel_x0.25"
-                  ]
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "function",
+                      "insn_offset",
+                      "stock_digest",
+                      "transform"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                        "description": "Symbolic site identifier, unique across sites and every ace part; raw address literals are forbidden."
+                      },
+                      "function": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
+                        "description": "Symbolic function name; raw address literals and decompiler stems are forbidden. A vblank_wait_skip site may not be in the update_boundary's function."
+                      },
+                      "insn_offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 65536,
+                        "multipleOf": 4,
+                        "description": "Byte offset of the site's instruction word from the function entry; a multiple of 4."
+                      },
+                      "stock_digest": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "description": "Lowercase hex SHA-256 digest of the expected stock 32-bit instruction word (keyed in a published package)."
+                      },
+                      "word_count": {
+                        "const": 1,
+                        "default": 1,
+                        "description": "An ace part site is one instruction word."
+                      },
+                      "transform": {
+                        "type": "string",
+                        "enum": [
+                          "vblank_wait_skip"
+                        ],
+                        "description": "vblank_wait_skip: the site is a jal to the sceDisplayWaitVblankStart import stub; while load=fast is in effect the call is skipped and $v0 is 0."
+                      }
+                    }
+                  }
                 }
               }
-            }
-          }
-        }
-      }
-    },
-    "ace_parts": {
-      "type": "object",
-      "minProperties": 1,
-      "additionalProperties": false,
-      "description": "Per-title Ace parts (docs/ENHANCEMENT_CONTRACT.md section 9.8), timing packages only. Each part is gated at run time by its own SR_ACE key, never by SR_EXPERIMENTAL_60HZ. Its sites share one id and instruction namespace with sites and update_boundary: an ace_parts site may not reuse an id or cover a word either already covers, may not declare requires, and no requires may name it.",
-      "properties": {
-        "load": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "sites"
-          ],
-          "description": "Short loads (SR_ACE load=fast, section 11.3.10): display waits that only pace a loading screen.",
-          "properties": {
-            "sites": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "id",
-                  "function",
-                  "insn_offset",
-                  "stock_digest",
-                  "transform"
-                ],
-                "properties": {
-                  "id": {
-                    "type": "string",
-                    "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-                    "description": "Symbolic site identifier, unique across sites and every ace part; raw address literals are forbidden."
-                  },
-                  "function": {
-                    "type": "string",
-                    "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
-                    "description": "Symbolic function name; raw address literals and decompiler stems are forbidden. A vblank_wait_skip site may not be in the update_boundary's function."
-                  },
-                  "insn_offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 65536,
-                    "multipleOf": 4,
-                    "description": "Byte offset of the site's instruction word from the function entry; a multiple of 4."
-                  },
-                  "stock_digest": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{64}$",
-                    "description": "Lowercase hex SHA-256 digest of the expected stock 32-bit instruction word (keyed in a published package)."
-                  },
-                  "word_count": {
-                    "const": 1,
-                    "default": 1,
-                    "description": "An ace part site is one instruction word."
-                  },
-                  "transform": {
-                    "type": "string",
-                    "enum": [
-                      "vblank_wait_skip"
+            },
+            "soft_shadows": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "textures"
+              ],
+              "description": "Soft shadows (SR_ACE shadow=soft, sections 10.23 and 11.3.13): the title's blob-shadow textures, drawn by the Vulkan GE renderer from a copy with a softened alpha edge. Generated code declares them to the runtime once at start.",
+              "properties": {
+                "textures": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 256,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "texture_digest",
+                      "transform",
+                      "edge_texels"
                     ],
-                    "description": "vblank_wait_skip: the site is a jal to the sceDisplayWaitVblankStart import stub; while load=fast is in effect the call is skipped and $v0 is 0."
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+                        "description": "Symbolic identifier, unique across sites and every ace part (one namespace with their site ids); raw address literals are forbidden."
+                      },
+                      "texture_digest": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "description": "Lowercase hex HMAC-SHA-256 of the decoded level-0 texture under the executable's stock-digest key (section 10.23). Always keyed, in a private package as in a published one: it names a texture without revealing its size, palette or texels."
+                      },
+                      "transform": {
+                        "type": "string",
+                        "enum": [
+                          "alpha_edge_soften"
+                        ],
+                        "description": "alpha_edge_soften: while shadow=soft is in effect the texture is drawn from a 4x copy whose alpha edge is widened and smoothed."
+                      },
+                      "edge_texels": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4,
+                        "description": "The width of the texture's stock alpha ramp, in source texels."
+                      }
+                    }
                   }
                 }
               }
             }
           }
         },
-        "soft_shadows": {
+        "published_package": {
+          "const": 1,
+          "description": "Present only in a published package (docs/ENHANCEMENT_CONTRACT.md section 5.1): the published format version (must be 1). A published package carries no game bytes: its stock digests are keyed by the executable, and it may not declare stock_values."
+        },
+        "disc_id": {
+          "type": "string",
+          "pattern": "^[A-Z]{4}[0-9]{5}$",
+          "description": "Published package only: the PARAM.SFO DISC_ID of the one disc it applies to. Another disc is refused as other_disc."
+        },
+        "disc_version": {
+          "type": "string",
+          "pattern": "^[0-9]{1,2}\\.[0-9]{2}$",
+          "description": "Published package only: the PARAM.SFO DISC_VERSION it applies to. Another version is refused as other_revision; a matching disc ID and version with another executable_sha256 is refused as modified_executable."
+        },
+        "digest_scheme": {
+          "const": "hmac-sha256-executable-key-v1",
+          "description": "Published package only: every stock digest (stock_digest, low_stock_digest, a data site's stock_digest, a data file's sha256) is HMAC-SHA-256 of the stock bytes under a key derived from the whole executable, so it reveals nothing without the executable. A mismatch is refused as site_mismatch."
+        },
+        "site_map": {
           "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "textures"
-          ],
-          "description": "Soft shadows (SR_ACE shadow=soft, sections 10.23 and 11.3.13): the title's blob-shadow textures, drawn by the Vulkan GE renderer from a copy with a softened alpha edge. Generated code declares them to the runtime once at start.",
-          "properties": {
-            "textures": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 256,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "id",
-                  "texture_digest",
-                  "transform",
-                  "edge_texels"
-                ],
-                "properties": {
-                  "id": {
-                    "type": "string",
-                    "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
-                    "description": "Symbolic identifier, unique across sites and every ace part (one namespace with their site ids); raw address literals are forbidden."
-                  },
-                  "texture_digest": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{64}$",
-                    "description": "Lowercase hex HMAC-SHA-256 of the decoded level-0 texture under the executable's stock-digest key (section 10.23). Always keyed, in a private package as in a published one: it names a texture without revealing its size, palette or texels."
-                  },
-                  "transform": {
-                    "type": "string",
-                    "enum": [
-                      "alpha_edge_soften"
-                    ],
-                    "description": "alpha_edge_soften: while shadow=soft is in effect the texture is drawn from a 4x copy whose alpha edge is widened and smoothed."
-                  },
-                  "edge_texels": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 4,
-                    "description": "The width of the texture's stock alpha ramp, in source texels."
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{8}$"
+          },
+          "description": "Published package only: each symbolic name the package uses and its address in the executable, as codegen loads it. It names every used symbol and no other. A name a code site, alternate, ace part site, update boundary or hook uses is 4-byte aligned; a name only data sites use is aligned to the largest element type among them."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["sites"],
+            "properties": {
+              "sites": { "maxItems": 0 }
+            }
+          },
+          "then": {
+            "required": ["data_sites", "rng_policy"],
+            "properties": {
+              "category": { "const": "timing_frame_presentation" },
+              "rng_policy": {
+                "properties": { "mode": { "const": "unmodified" } }
+              },
+              "ace_parts": {
+                "properties": { "load": false }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["rng_policy"],
+            "properties": {
+              "rng_policy": {
+                "required": ["mode"],
+                "properties": { "mode": { "const": "unmodified" } }
+              }
+            }
+          },
+          "then": {
+            "required": ["sites", "data_sites"],
+            "properties": {
+              "category": { "const": "timing_frame_presentation" },
+              "sites": { "maxItems": 0 },
+              "data_sites": {
+                "items": {
+                  "properties": {
+                    "transform": { "not": { "const": "probability_per_update_x0.5" } }
                   }
                 }
-              }
-            }
-          }
-        }
-      }
-    },
-    "published_package": {
-      "const": 1,
-      "description": "Present only in a published package (docs/ENHANCEMENT_CONTRACT.md section 5.1): the published format version (must be 1). A published package carries no game bytes: its stock digests are keyed by the executable, and it may not declare stock_values."
-    },
-    "disc_id": {
-      "type": "string",
-      "pattern": "^[A-Z]{4}[0-9]{5}$",
-      "description": "Published package only: the PARAM.SFO DISC_ID of the one disc it applies to. Another disc is refused as other_disc."
-    },
-    "disc_version": {
-      "type": "string",
-      "pattern": "^[0-9]{1,2}\\.[0-9]{2}$",
-      "description": "Published package only: the PARAM.SFO DISC_VERSION it applies to. Another version is refused as other_revision; a matching disc ID and version with another executable_sha256 is refused as modified_executable."
-    },
-    "digest_scheme": {
-      "const": "hmac-sha256-executable-key-v1",
-      "description": "Published package only: every stock digest (stock_digest, low_stock_digest, a data site's stock_digest, a data file's sha256) is HMAC-SHA-256 of the stock bytes under a key derived from the whole executable, so it reveals nothing without the executable. A mismatch is refused as site_mismatch."
-    },
-    "site_map": {
-      "type": "object",
-      "minProperties": 1,
-      "propertyNames": {
-        "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
-      },
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^0x[0-9a-f]{8}$"
-      },
-      "description": "Published package only: each symbolic name the package uses and its address in the executable, as codegen loads it. It names every used symbol and no other. A name a code site, alternate, ace part site, update boundary or hook uses is 4-byte aligned; a name only data sites use is aligned to the largest element type among them."
-    }
-  },
-  "allOf": [
-    {
-      "if": {
-        "required": ["sites"],
-        "properties": {
-          "sites": { "maxItems": 0 }
-        }
-      },
-      "then": {
-        "required": ["data_sites", "rng_policy"],
-        "properties": {
-          "category": { "const": "timing_frame_presentation" },
-          "rng_policy": {
-            "properties": { "mode": { "const": "unmodified" } }
-          },
-          "ace_parts": {
-            "properties": { "load": false }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "required": ["rng_policy"],
-        "properties": {
-          "rng_policy": {
-            "required": ["mode"],
-            "properties": { "mode": { "const": "unmodified" } }
-          }
-        }
-      },
-      "then": {
-        "required": ["sites", "data_sites"],
-        "properties": {
-          "category": { "const": "timing_frame_presentation" },
-          "sites": { "maxItems": 0 },
-          "data_sites": {
-            "items": {
-              "properties": {
-                "transform": { "not": { "const": "probability_per_update_x0.5" } }
-              }
-            }
-          },
-          "data_files": {
-            "items": {
-              "properties": {
-                "cells": {
-                  "items": {
-                    "properties": {
-                      "transform": { "not": { "const": "probability_per_update_x0.5" } }
+              },
+              "data_files": {
+                "items": {
+                  "properties": {
+                    "cells": {
+                      "items": {
+                        "properties": {
+                          "transform": { "not": { "const": "probability_per_update_x0.5" } }
+                        }
+                      }
                     }
                   }
                 }
@@ -826,45 +861,1542 @@
             }
           }
         }
-      }
-    }
-  ],
-  "dependentRequired": {
-    "published_package": [
-      "disc_id",
-      "disc_version",
-      "digest_scheme",
-      "site_map",
-      "executable_sha256"
-    ],
-    "disc_id": [
-      "published_package"
-    ],
-    "disc_version": [
-      "published_package"
-    ],
-    "digest_scheme": [
-      "published_package"
-    ],
-    "site_map": [
-      "published_package"
-    ]
-  },
-  "if": {
-    "required": [
-      "published_package"
-    ]
-  },
-  "then": {
-    "description": "A published package (docs/ENHANCEMENT_CONTRACT.md section 5.1) keeps its text short: a version without build metadata, and a bounded rng_policy reason. The publication audit also refuses an address, a run of more than 8 hex digits, a base64-like run or an escaped byte in any string outside the digest slots and site-map addresses.",
-    "properties": {
-      "version": {
-        "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})(?:-[0-9A-Za-z]{1,16}(?:\\.[0-9A-Za-z]{1,16})?)?$"
+      ],
+      "dependentRequired": {
+        "published_package": [
+          "disc_id",
+          "disc_version",
+          "digest_scheme",
+          "site_map",
+          "executable_sha256"
+        ],
+        "disc_id": [
+          "published_package"
+        ],
+        "disc_version": [
+          "published_package"
+        ],
+        "digest_scheme": [
+          "published_package"
+        ],
+        "site_map": [
+          "published_package"
+        ]
       },
-      "rng_policy": {
+      "if": {
+        "required": [
+          "published_package"
+        ]
+      },
+      "then": {
+        "description": "A published package (docs/ENHANCEMENT_CONTRACT.md section 5.1) keeps its text short: a version without build metadata, and a bounded rng_policy reason. The publication audit also refuses an address, a run of more than 8 hex digits, a base64-like run or an escaped byte in any string outside the digest slots and site-map addresses.",
         "properties": {
-          "reason": {
-            "maxLength": 1024
+          "version": {
+            "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})(?:-[0-9A-Za-z]{1,16}(?:\\.[0-9A-Za-z]{1,16})?)?$"
+          },
+          "rng_policy": {
+            "properties": {
+              "reason": {
+                "maxLength": 1024
+              }
+            }
+          }
+        }
+      }
+    },
+    "version_2": {
+      "title": "Nakagawa Recomp Enhancement Package Declaration v2",
+      "description": "The frame-rate rescale format for any stock rate (docs/ENHANCEMENT_CONTRACT.md section 9.11). The package declares each stock interval (VBLANKs per logic update in the unmodified game) under logic; with it on, every update takes one VBLANK. This aid covers the shape of a declaration and the rules a schema can state; tools/enhancement_package.py checks the rest and is the authority.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "display_name",
+        "version",
+        "category",
+        "target_title_id",
+        "capabilities",
+        "game_version",
+        "executable_sha256",
+        "logic",
+        "rng_policy",
+        "sites"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 2,
+          "description": "Format version 2: the frame-rate rescale format for any stock rate (docs/ENHANCEMENT_CONTRACT.md section 9.11)."
+        },
+        "id": {
+          "$ref": "#/$defs/version_1/properties/id"
+        },
+        "display_name": {
+          "$ref": "#/$defs/version_1/properties/display_name"
+        },
+        "experimental": {
+          "$ref": "#/$defs/version_1/properties/experimental"
+        },
+        "version": {
+          "$ref": "#/$defs/version_1/properties/version"
+        },
+        "min_runtime_version": {
+          "$ref": "#/$defs/version_1/properties/min_runtime_version"
+        },
+        "game_version": {
+          "$ref": "#/$defs/version_1/properties/game_version"
+        },
+        "executable_sha256": {
+          "$ref": "#/$defs/version_1/properties/executable_sha256"
+        },
+        "ace_parts": {
+          "$ref": "#/$defs/version_1/properties/ace_parts"
+        },
+        "published_package": {
+          "$ref": "#/$defs/version_1/properties/published_package"
+        },
+        "disc_id": {
+          "$ref": "#/$defs/version_1/properties/disc_id"
+        },
+        "disc_version": {
+          "$ref": "#/$defs/version_1/properties/disc_version"
+        },
+        "digest_scheme": {
+          "$ref": "#/$defs/version_1/properties/digest_scheme"
+        },
+        "category": {
+          "const": "timing_frame_presentation",
+          "description": "The other categories stay version 1 packages."
+        },
+        "target_title_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$",
+          "description": "The one title the package is for; never '*'."
+        },
+        "capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "logic_rescale",
+              "launch_velocity_write"
+            ]
+          },
+          "contains": {
+            "const": "logic_rescale"
+          },
+          "description": "logic_rescale, plus each guest-write capability a transform needs; never a transform name."
+        },
+        "logic": {
+          "$ref": "#/$defs/version_2/$defs/logic"
+        },
+        "timing_model": {
+          "type": "string",
+          "enum": [
+            "frame_counted",
+            "measured_delta"
+          ],
+          "description": "frame_counted (the default), or measured_delta for a title that measures its own time per update."
+        },
+        "rng_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "reason"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "rescale_probability",
+                "subtick",
+                "unmodified"
+              ],
+              "description": "Per-update RNG handling. unmodified says the package changes no roll."
+            },
+            "reason": {
+              "$ref": "#/$defs/version_1/properties/rng_policy/properties/reason"
+            }
+          }
+        },
+        "sites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/version_2/$defs/site"
+          },
+          "description": "May be empty beside data_sites."
+        },
+        "data_sites": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/version_2/$defs/data_site"
+          }
+        },
+        "data_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/version_2/$defs/csv_file"
+              },
+              {
+                "$ref": "#/$defs/version_2/$defs/binary_file"
+              }
+            ]
+          }
+        },
+        "tier": {
+          "type": "string",
+          "enum": [
+            "scaffold"
+          ],
+          "description": "scaffold: an authoring start, private only; never in a published package."
+        },
+        "site_map": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{8}$"
+          },
+          "description": "Each symbolic name and its guest address as the loader places the module. Optional in a private package, which is then one file; required in a published one, where it names every used name and no other."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f](?:[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f])?$",
+          "description": "What the package covers and its known limits: a label, as a note is."
+        }
+      },
+      "dependentRequired": {
+        "published_package": [
+          "disc_id",
+          "disc_version",
+          "digest_scheme",
+          "site_map",
+          "executable_sha256"
+        ],
+        "disc_id": [
+          "published_package"
+        ],
+        "disc_version": [
+          "published_package"
+        ],
+        "digest_scheme": [
+          "published_package"
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "published_package"
+            ]
+          },
+          "then": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/version_1/then"
+              }
+            ],
+            "properties": {
+              "tier": false,
+              "sites": {
+                "items": {
+                  "properties": {
+                    "stock_values": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "sites"
+            ],
+            "properties": {
+              "sites": {
+                "maxItems": 0
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "data_sites"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "rng_policy"
+            ],
+            "properties": {
+              "rng_policy": {
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "mode": {
+                    "const": "unmodified"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "sites": {
+                "items": {
+                  "properties": {
+                    "transform": {
+                      "not": {
+                        "enum": [
+                          "gate",
+                          "gate_alt",
+                          "gate_hold",
+                          "gate_store",
+                          "probability",
+                          "probability_once"
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "data_sites": {
+                "items": {
+                  "properties": {
+                    "transform": {
+                      "not": {
+                        "enum": [
+                          "probability",
+                          "probability_once"
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "data_files": {
+                "items": {
+                  "properties": {
+                    "cells": {
+                      "items": {
+                        "properties": {
+                          "transform": {
+                            "not": {
+                              "enum": [
+                                "probability",
+                                "probability_once"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "logic"
+            ],
+            "properties": {
+              "logic": {
+                "required": [
+                  "intervals"
+                ],
+                "properties": {
+                  "intervals": {
+                    "minItems": 2
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data_files": false,
+              "ace_parts": false,
+              "sites": {
+                "items": {
+                  "if": {
+                    "required": [
+                      "transform"
+                    ],
+                    "properties": {
+                      "transform": {
+                        "const": "interval_select"
+                      }
+                    }
+                  },
+                  "else": {
+                    "required": [
+                      "intervals"
+                    ]
+                  }
+                }
+              },
+              "data_sites": {
+                "items": {
+                  "required": [
+                    "intervals"
+                  ]
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "sites": {
+                "items": {
+                  "properties": {
+                    "intervals": false,
+                    "stock_intervals": false
+                  }
+                }
+              },
+              "data_sites": {
+                "items": {
+                  "properties": {
+                    "intervals": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "sites"
+            ],
+            "properties": {
+              "sites": {
+                "contains": {
+                  "required": [
+                    "transform"
+                  ],
+                  "properties": {
+                    "transform": {
+                      "const": "damped_launch"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "capabilities": {
+                "contains": {
+                  "enum": [
+                    "launch_velocity_write"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ],
+      "$defs": {
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f](?:[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f])?$",
+          "description": "A label: plain text with no leading or trailing space and no control character. A published note states no number of four or more digits, no path, no URL and never its own site's stock value."
+        },
+        "boundary": {
+          "$ref": "#/$defs/version_1/properties/update_boundary"
+        },
+        "interval": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "stock_interval"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+              "description": "Symbolic interval identifier, named by a site's intervals."
+            },
+            "stock_interval": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8,
+              "description": "VBLANKs per logic update in the unmodified game. 1 is allowed only beside another interval."
+            },
+            "boundary": {
+              "$ref": "#/$defs/version_2/$defs/boundary"
+            },
+            "rescale": {
+              "type": "boolean",
+              "description": "false leaves this interval at its stock pace, so its ratio is 1."
+            },
+            "note": {
+              "$ref": "#/$defs/version_2/$defs/note"
+            }
+          }
+        },
+        "selector": {
+          "description": "How the live interval is chosen in a package with several intervals on one loop.",
+          "oneOf": [
+            {
+              "const": "wait_argument",
+              "description": "The argument of the frame wait."
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "variable",
+                "offset",
+                "type"
+              ],
+              "properties": {
+                "variable": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$",
+                  "description": "Symbolic name of the interval variable; raw address literals are forbidden."
+                },
+                "offset": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1048576,
+                  "description": "Byte offset from the variable, aligned to the type."
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "u8",
+                    "u16",
+                    "u32",
+                    "s32"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "logic": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "target_interval",
+            "intervals"
+          ],
+          "properties": {
+            "target_interval": {
+              "const": 1,
+              "description": "VBLANKs per logic update with the package on: 1, the only target."
+            },
+            "intervals": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "$ref": "#/$defs/version_2/$defs/interval"
+              }
+            },
+            "boundary": {
+              "$ref": "#/$defs/version_2/$defs/boundary",
+              "description": "The one boundary a selector's intervals share."
+            },
+            "selector": {
+              "$ref": "#/$defs/version_2/$defs/selector"
+            }
+          },
+          "dependentRequired": {
+            "selector": [
+              "boundary"
+            ],
+            "boundary": [
+              "selector"
+            ]
+          },
+          "if": {
+            "required": [
+              "selector"
+            ]
+          },
+          "then": {
+            "properties": {
+              "intervals": {
+                "minItems": 2,
+                "items": {
+                  "properties": {
+                    "boundary": false
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "if": {
+              "properties": {
+                "intervals": {
+                  "minItems": 2
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "intervals": {
+                  "items": {
+                    "required": [
+                      "boundary"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "site": {
+          "type": "object",
+          "description": "A code site. A field kept from version 1 is described where version 1 defines it, under its version 1 transform name, and is checked by the version 1 rule.",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "function",
+            "insn_offset",
+            "stock_digest",
+            "transform"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/id"
+            },
+            "function": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/function"
+            },
+            "insn_offset": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/insn_offset"
+            },
+            "stock_digest": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/stock_digest"
+            },
+            "word_count": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/word_count"
+            },
+            "transform": {
+              "type": "string",
+              "enum": [
+                "wait_interval",
+                "count",
+                "count_sparse",
+                "offset",
+                "window_start",
+                "count_arguments",
+                "step",
+                "probability",
+                "decay",
+                "retention",
+                "euler_accel",
+                "euler_launch",
+                "damped_source",
+                "damped_launch",
+                "gate",
+                "gate_hold",
+                "gate_alt",
+                "gate_store",
+                "gate_state_phase",
+                "value_reference",
+                "probability_once",
+                "rate_setting",
+                "interval_select"
+              ],
+              "description": "Rate-neutral transform name. A version 1 name (count_x2, gate_30hz, ...) is refused by name; the contract's table maps each one."
+            },
+            "arguments": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/arguments"
+            },
+            "operand": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/operand"
+            },
+            "acceleration_site": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/acceleration_site"
+            },
+            "step_site": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/step_site"
+            },
+            "gravity_site": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/gravity_site"
+            },
+            "damping_site": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/damping_site"
+            },
+            "damping_step_site": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/damping_step_site"
+            },
+            "phase_time": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/phase_time"
+            },
+            "velocity_offset": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/velocity_offset"
+            },
+            "gravity_axis": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/gravity_axis"
+            },
+            "low_insn_offset": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/low_insn_offset"
+            },
+            "low_stock_digest": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/low_stock_digest"
+            },
+            "stock_values": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/stock_values"
+            },
+            "requires": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/requires"
+            },
+            "alternates": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/alternates"
+            },
+            "stock_value_digests": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/stock_value_digests"
+            },
+            "off_phase_condition": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/odd_phase_condition"
+            },
+            "intervals": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$"
+              },
+              "description": "Package with several intervals: the ids of the intervals this site runs under. Not on an interval_select site."
+            },
+            "stock_intervals": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$"
+              },
+              "description": "Package with several intervals: rescaled intervals under which this site runs its stock statement on purpose."
+            },
+            "gate_phase": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 7,
+              "description": "The update of a block the site runs on, 0 to R - 1; another phase than 0 needs a note that says why."
+            },
+            "split": {
+              "type": "boolean",
+              "description": "true spreads an integer step over the updates of a block."
+            },
+            "bound": {
+              "type": "string",
+              "enum": [
+                "first_at",
+                "after"
+              ],
+              "description": "Whether the event first holds at the count (first_at) or after it (after)."
+            },
+            "field_type": {
+              "type": "string",
+              "enum": [
+                "u8",
+                "s8",
+                "u16",
+                "s16",
+                "u32",
+                "s32"
+              ],
+              "description": "The integer field the value is stored in."
+            },
+            "order": {
+              "type": "string",
+              "enum": [
+                "semi_implicit",
+                "explicit"
+              ],
+              "description": "euler_launch: the integrator."
+            },
+            "role": {
+              "type": "string",
+              "enum": [
+                "vblanks_per_update",
+                "updates_per_second",
+                "seconds_per_update",
+                "step_clamp_min"
+              ],
+              "description": "rate_setting: what the stock value means."
+            },
+            "unit": {
+              "type": "string",
+              "enum": [
+                "s",
+                "ms",
+                "us"
+              ],
+              "description": "rate_setting: the unit of a time (seconds_per_update, step_clamp_min); the other roles take none."
+            },
+            "rounding": {
+              "type": "string",
+              "enum": [
+                "nearest"
+              ],
+              "description": "rate_setting: how a time in ms or us that does not divide is rounded; never beside split."
+            },
+            "note": {
+              "$ref": "#/$defs/version_2/$defs/note"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "gate_phase"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "transform": {
+                    "enum": [
+                      "count",
+                      "gate",
+                      "gate_alt",
+                      "gate_hold",
+                      "gate_store",
+                      "step"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "split"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "transform": {
+                    "enum": [
+                      "rate_setting",
+                      "step"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "bound"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "transform": {
+                    "enum": [
+                      "count",
+                      "count_arguments"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "field_type"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "transform": {
+                    "enum": [
+                      "count",
+                      "rate_setting"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transform"
+                ],
+                "properties": {
+                  "transform": {
+                    "const": "euler_launch"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "order"
+                ]
+              },
+              "else": {
+                "properties": {
+                  "order": false
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transform"
+                ],
+                "properties": {
+                  "transform": {
+                    "const": "count_arguments"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "bound"
+                ]
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transform"
+                ],
+                "properties": {
+                  "transform": {
+                    "const": "rate_setting"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "role"
+                ]
+              },
+              "else": {
+                "properties": {
+                  "role": false,
+                  "unit": false,
+                  "rounding": false
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "role"
+                ],
+                "properties": {
+                  "role": {
+                    "enum": [
+                      "seconds_per_update",
+                      "step_clamp_min"
+                    ]
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "unit"
+                ]
+              },
+              "else": {
+                "properties": {
+                  "unit": false
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "rounding"
+                ]
+              },
+              "then": {
+                "required": [
+                  "unit"
+                ],
+                "properties": {
+                  "unit": {
+                    "enum": [
+                      "ms",
+                      "us"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transform",
+                  "split"
+                ],
+                "properties": {
+                  "transform": {
+                    "const": "rate_setting"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "unit"
+                ],
+                "properties": {
+                  "unit": {
+                    "enum": [
+                      "ms",
+                      "us"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "not": {
+                "required": [
+                  "split",
+                  "rounding"
+                ]
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "gate_phase"
+                ],
+                "properties": {
+                  "gate_phase": {
+                    "minimum": 1
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "note"
+                ]
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transform"
+                ],
+                "properties": {
+                  "transform": {
+                    "const": "interval_select"
+                  }
+                }
+              },
+              "then": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "stock_values"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "stock_value_digests"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "word_count": {
+                    "const": 1
+                  },
+                  "intervals": false,
+                  "stock_intervals": false,
+                  "stock_values": {
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 8
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "data_site": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "symbol",
+            "offset",
+            "type",
+            "stock_digest",
+            "transform"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/version_1/properties/data_sites/items/properties/id"
+            },
+            "symbol": {
+              "$ref": "#/$defs/version_1/properties/data_sites/items/properties/symbol"
+            },
+            "offset": {
+              "$ref": "#/$defs/version_1/properties/data_sites/items/properties/offset"
+            },
+            "type": {
+              "$ref": "#/$defs/version_1/properties/data_sites/items/properties/type"
+            },
+            "count": {
+              "$ref": "#/$defs/version_1/properties/data_sites/items/properties/count"
+            },
+            "stock_digest": {
+              "$ref": "#/$defs/version_1/properties/data_sites/items/properties/stock_digest"
+            },
+            "transform": {
+              "type": "string",
+              "enum": [
+                "count",
+                "step",
+                "probability",
+                "probability_once",
+                "decay",
+                "retention",
+                "euler_accel",
+                "rate_setting"
+              ],
+              "description": "Rate-neutral transform of the value."
+            },
+            "intervals": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$"
+              },
+              "maxItems": 1,
+              "description": "Package with several intervals: the one interval this value, applied once at load, is scaled for."
+            },
+            "bound": {
+              "type": "string",
+              "enum": [
+                "first_at",
+                "after"
+              ],
+              "description": "Whether the event first holds at the count (first_at) or after it (after)."
+            },
+            "role": {
+              "type": "string",
+              "enum": [
+                "vblanks_per_update",
+                "updates_per_second",
+                "seconds_per_update",
+                "step_clamp_min"
+              ],
+              "description": "rate_setting: what the stock value means."
+            },
+            "unit": {
+              "type": "string",
+              "enum": [
+                "s",
+                "ms",
+                "us"
+              ],
+              "description": "rate_setting: the unit of a time (seconds_per_update, step_clamp_min); the other roles take none."
+            },
+            "rounding": {
+              "type": "string",
+              "enum": [
+                "nearest"
+              ],
+              "description": "rate_setting: how a time in ms or us that does not divide is rounded; never beside split."
+            },
+            "note": {
+              "$ref": "#/$defs/version_2/$defs/note"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "transform"
+                ],
+                "properties": {
+                  "transform": {
+                    "const": "count"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "bound"
+                ]
+              },
+              "else": {
+                "properties": {
+                  "bound": false
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transform"
+                ],
+                "properties": {
+                  "transform": {
+                    "const": "rate_setting"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "role"
+                ]
+              },
+              "else": {
+                "properties": {
+                  "role": false,
+                  "unit": false,
+                  "rounding": false
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "role"
+                ],
+                "properties": {
+                  "role": {
+                    "enum": [
+                      "seconds_per_update",
+                      "step_clamp_min"
+                    ]
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "unit"
+                ]
+              },
+              "else": {
+                "properties": {
+                  "unit": false
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "rounding"
+                ]
+              },
+              "then": {
+                "required": [
+                  "unit"
+                ],
+                "properties": {
+                  "unit": {
+                    "enum": [
+                      "ms",
+                      "us"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "csv_file": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "path",
+            "sha256",
+            "format",
+            "header_row",
+            "first_data_row",
+            "cells"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+              "description": "Symbolic identifier; raw address literals are forbidden."
+            },
+            "path": {
+              "type": "string",
+              "maxLength": 255,
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$",
+              "description": "Path from the disc root, compared without case."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Lowercase hex SHA-256 digest of the stock file."
+            },
+            "format": {
+              "type": "string",
+              "enum": [
+                "csv"
+              ]
+            },
+            "header_row": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255,
+              "description": "Zero-based line holding the column names."
+            },
+            "first_data_row": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256,
+              "description": "Zero-based first data line; it follows header_row."
+            },
+            "cells": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "transform"
+                ],
+                "oneOf": [
+                  {
+                    "required": [
+                      "column"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "column_index"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "column": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+                    "description": "ASCII column name from the header line."
+                  },
+                  "column_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255,
+                    "description": "Zero-based column number, for a header that is not an ASCII name."
+                  },
+                  "rows": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 65535
+                    },
+                    "description": "Zero-based data-row indexes; all data rows when left out."
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "u8",
+                      "s8",
+                      "u16",
+                      "s16",
+                      "u32",
+                      "s32",
+                      "f32"
+                    ],
+                    "description": "Type the title parses the cell into; inferred from a decimal point when left out."
+                  },
+                  "transform": {
+                    "type": "string",
+                    "enum": [
+                      "count",
+                      "step",
+                      "probability",
+                      "probability_once",
+                      "decay",
+                      "retention",
+                      "euler_accel"
+                    ],
+                    "description": "Rate-neutral transform of the cell; a rate is declared on a site or a data site."
+                  },
+                  "bound": {
+                    "type": "string",
+                    "enum": [
+                      "first_at",
+                      "after"
+                    ],
+                    "description": "Whether the event first holds at the count (first_at) or after it (after)."
+                  }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "transform"
+                      ],
+                      "properties": {
+                        "transform": {
+                          "const": "count"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "bound"
+                      ]
+                    },
+                    "else": {
+                      "properties": {
+                        "bound": false
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "description": "A csv data file: its version 1 form, with version 2 cell transform names and a bound on each count cell."
+        },
+        "binary_file": {
+          "type": "object",
+          "description": "A binary data file: typed little-endian cells at byte offsets, each element aligned to its type, no two cells overlapping.",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "path",
+            "sha256",
+            "format",
+            "cells"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$",
+              "description": "Symbolic identifier; raw address literals are forbidden."
+            },
+            "path": {
+              "type": "string",
+              "maxLength": 255,
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$",
+              "description": "Path from the disc root, compared without case."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Lowercase hex SHA-256 digest of the stock file."
+            },
+            "format": {
+              "const": "binary"
+            },
+            "cells": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "offset",
+                  "type",
+                  "transform"
+                ],
+                "properties": {
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2147483647,
+                    "description": "Byte offset in the file, aligned to the type."
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "u8",
+                      "s8",
+                      "u16",
+                      "s16",
+                      "u32",
+                      "s32",
+                      "f32"
+                    ]
+                  },
+                  "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 256,
+                    "description": "Number of elements, 1 when left out."
+                  },
+                  "transform": {
+                    "type": "string",
+                    "enum": [
+                      "count",
+                      "step",
+                      "probability",
+                      "probability_once",
+                      "decay",
+                      "retention",
+                      "euler_accel"
+                    ],
+                    "description": "Rate-neutral transform of the cell; a rate is declared on a site or a data site."
+                  },
+                  "bound": {
+                    "type": "string",
+                    "enum": [
+                      "first_at",
+                      "after"
+                    ],
+                    "description": "Whether the event first holds at the count (first_at) or after it (after)."
+                  }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "transform"
+                      ],
+                      "properties": {
+                        "transform": {
+                          "const": "count"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "bound"
+                      ]
+                    },
+                    "else": {
+                      "properties": {
+                        "bound": false
+                      }
+                    }
+                  }
+                ]
+              }
+            }
           }
         }
       }

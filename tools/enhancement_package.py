@@ -420,11 +420,11 @@ def _unique_package_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> dict[str, Any]:
     """Load an enhancement package JSON file."""
     package_path = Path(path)
-    for suffix, kind in PRIVATE_SIDECAR_SUFFIXES.items():
-        if package_path.name.lower().endswith(suffix):
-            raise EnhancementPackageError(
-                f"{package_path.name} is {kind}, not a package: it is the author's private file, never "
-                "built and never published")
+    sidecar = private_sidecar_kind(package_path.name)
+    if sidecar is not None:
+        raise EnhancementPackageError(
+            f"{package_path.name} is {PRIVATE_SIDECAR_KINDS[sidecar]}, not a package: it is the author's "
+            "private file, never built and never published")
     if not package_path.is_file():
         raise EnhancementPackageError(f"Package file not found: {package_path}")
     try:
@@ -1420,10 +1420,22 @@ V2_BINARY_FILE_KEYS = frozenset({"id", "path", "sha256", "format", "cells"})
 V2_BINARY_CELL_KEYS = frozenset({"offset", "type", "count", "transform", "bound"})
 V2_BINARY_OFFSET_MAX = (1 << 31) - 1
 # The author's private files beside a package (contract section 9.11): never a package, never public.
-PRIVATE_SIDECAR_SUFFIXES = {
-    ".candidates.json": "a candidates file",
-    ".evidence.json": "an evidence sidecar",
+# Each is named after its package's own file, <disc id>-<kind>.json, so it is known by that whole
+# name: a file that only ends in the same words belongs to something else and is not one.
+PACKAGE_FILE_STEM = r"[a-z]{4}[0-9]{5}-[a-z0-9][a-z0-9-]{0,31}"
+PRIVATE_SIDECAR_KINDS = {
+    "candidates": "a candidates file",
+    "evidence": "an evidence sidecar",
 }
+_PRIVATE_SIDECAR_NAME = re.compile(rf"^{PACKAGE_FILE_STEM}\.({'|'.join(PRIVATE_SIDECAR_KINDS)})\.json\Z")
+
+
+def private_sidecar_kind(name: str) -> str | None:
+    """The kind (a key of PRIVATE_SIDECAR_KINDS) of a package's private file, from its file name
+    alone, or ``None`` for any other name. Letter case is ignored, as a file system may ignore it."""
+    match = _PRIVATE_SIDECAR_NAME.match(name.lower())
+    return match.group(1) if match else None
+
 
 # Version 1 words in a refusal the version 1 rules raise for a version 2 declaration.
 _V2_WORDS = {**{v1: v2 for v2, v1 in V2_RENAMED_TRANSFORMS.items()},
@@ -1909,10 +1921,10 @@ def _validate_package_v2(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data["executable_sha256"], str) or not SHA256_HEX_RE.match(data["executable_sha256"]):
         fail("executable_sha256",
              f"executable_sha256 {data['executable_sha256']!r} must be a 64-character lowercase hex SHA-256 digest")
-    if "timing_model" in data and data["timing_model"] not in V2_TIMING_MODELS:
-        fail("timing_model", f"timing_model must be one of {sorted(V2_TIMING_MODELS)}, got {data['timing_model']!r}")
-    if "tier" in data and data["tier"] not in V2_TIERS:
-        fail("tier", f"tier must be one of {sorted(V2_TIERS)} when present, got {data['tier']!r}")
+    for key, allowed in (("timing_model", V2_TIMING_MODELS), ("tier", V2_TIERS)):
+        # A value of another JSON type is refused by name too: a list is not a member of anything.
+        if key in data and (not isinstance(data[key], str) or data[key] not in allowed):
+            fail(key, f"{key} must be one of {sorted(allowed)} when present, got {data[key]!r}")
     _check_text_v2(data, "description", "$", V2_DESCRIPTION_MAX)
     if "site_map" in data:
         site_map = data["site_map"]

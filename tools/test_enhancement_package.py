@@ -76,6 +76,13 @@ from enhancement_package import (
 from nk_core import package_cache
 
 SCHEMA_PATH = ROOT / "assets" / "enhancement_package.schema.json"
+
+
+def schema_aid(version: int = 1) -> dict[str, Any]:
+    """The part of the checked-in schema aid that describes one format version."""
+    document: dict[str, Any] = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    part: dict[str, Any] = document["$defs"][f"version_{version}"]
+    return part
 GCC = shutil.which("gcc") or shutil.which("cc")
 SUBPROCESS_TIMEOUT_S = 120
 
@@ -182,9 +189,19 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         self.assertEqual(SUPPORTED_SCHEMA_VERSION, 1)
         self.assertTrue(SCHEMA_PATH.is_file(), f"Schema file missing: {SCHEMA_PATH}")
         with SCHEMA_PATH.open("r", encoding="utf-8") as f:
-            schema = json.load(f)
+            document = json.load(f)
 
-        self.assertEqual(schema.get("$schema"), "https://json-schema.org/draft/2020-12/schema")
+        self.assertEqual(document.get("$schema"), "https://json-schema.org/draft/2020-12/schema")
+        # One file describes both format versions: schema_version chooses the part, and a file
+        # that is not version 2 is read by the version 1 part, whose own rule refuses any other.
+        self.assertEqual(document["properties"]["schema_version"]["enum"],
+                         list(enhancement_package.SUPPORTED_SCHEMA_VERSIONS))
+        self.assertEqual(document["if"], {"required": ["schema_version"],
+                                          "properties": {"schema_version": {"const": 2}}})
+        self.assertEqual(document["then"], {"$ref": "#/$defs/version_2"})
+        self.assertEqual(document["else"], {"$ref": "#/$defs/version_1"})
+        self.assertEqual(set(document["$defs"]), {"version_1", "version_2"})
+        schema = schema_aid(1)
         self.assertFalse(schema.get("additionalProperties"))
         self.assertEqual(schema.get("properties", {}).get("schema_version", {}).get("const"), 1)
         self.assertEqual(set(schema.get("required", [])), REQUIRED_ROOT_KEYS)
@@ -555,8 +572,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         self.assertEqual(validated["rng_policy"]["mode"], "rescale_probability")
 
         # Schema must match SITE_TRANSFORMS and RNG_POLICY_MODES
-        with SCHEMA_PATH.open("r", encoding="utf-8") as f:
-            schema = json.load(f)
+        schema = schema_aid(1)
         site_schema = schema["properties"]["sites"]["items"]
         self.assertEqual(set(site_schema["properties"]["transform"]["enum"]), SITE_TRANSFORMS)
         rng_schema = schema["properties"]["rng_policy"]
@@ -8246,7 +8262,7 @@ class TestAcePartsLoad(_AcePartsFixture):
                 self.assertIn(why, str(ctx.exception))
 
     def test_schema_describes_ace_parts(self) -> None:
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = schema_aid(1)
         parts = schema["properties"]["ace_parts"]
         self.assertFalse(parts["additionalProperties"])
         self.assertEqual(set(parts["properties"]), enhancement_package.ACE_PART_NAMES)
@@ -8676,7 +8692,7 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
                 self.assertIn(why, str(ctx.exception))
 
     def test_schema_describes_soft_shadows(self) -> None:
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = schema_aid(1)
         part = schema["properties"]["ace_parts"]["properties"]["soft_shadows"]
         self.assertFalse(part["additionalProperties"])
         self.assertEqual(set(part["properties"]), enhancement_package.ACE_SOFT_SHADOW_PART_KEYS)
@@ -9488,6 +9504,11 @@ class TestFormatVersion2(unittest.TestCase):
                                          r"Unknown capability \['count_x2'\] in a version 2 package"),
             "timing_model": ("_towers", lambda p: p.update(timing_model="fixed"), "timing_model must be one of"),
             "tier": ("_towers", lambda p: p.update(tier="full"), r"tier must be one of \['scaffold'\]"),
+            # A value of another JSON type is a named refusal, not a failed set lookup.
+            "timing_model list": ("_towers", lambda p: p.update(timing_model=["frame_counted"]),
+                                  "timing_model must be one of"),
+            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]), r"tier must be one of \['scaffold'\]"),
+            "tier object": ("_towers", lambda p: p.update(tier={}), r"tier must be one of \['scaffold'\]"),
             "long description": ("_towers", lambda p: p.update(description="d" * 1025),
                                  "description must be plain text of 1 to 1024 characters"),
             "description with a line break": ("_towers", lambda p: p.update(description="one\ntwo"),
@@ -9813,8 +9834,8 @@ class TestFormatVersion2(unittest.TestCase):
         published = self._publish(self._towers())
         cases = {
             "four digits": ("Spawn delay of 1350 updates.", "a number of four or more digits"),
-            "drive path": ("See C:\\notes for the route.", "a drive path"),
-            "rooted path": ("See /home/notes for the route.", "a rooted path"),
+            "drive path": ("See Q:\\synthetic-notes for the route.", "a drive path"),
+            "rooted path": ("See /synthetic-notes for the route.", "a rooted path"),
             "URL": ("See https://example.invalid for the route.", "a URL"),
             "literal": ("The wait compares with 0x4.", "an address or immediate literal"),
             "instruction": ("The wait is slti v0 on the counter.", "MIPS instruction text"),
@@ -9870,7 +9891,7 @@ class TestFormatVersion2(unittest.TestCase):
 
         self.assertEqual(publish_audit.check_enhancement_packages({good: encode(published)}), [])
         noted = copy.deepcopy(published)
-        noted["sites"][0]["note"] = "See /home/notes for the route."
+        noted["sites"][0]["note"] = "See /synthetic-notes for the route."
         cases = {
             "candidates file in the folder": ({"assets/enhancements/ulus99999-60hz.candidates.json": encode({})},
                                               "ENHANCEMENT_CANDIDATES_FILE"),
@@ -9890,7 +9911,8 @@ class TestFormatVersion2(unittest.TestCase):
         # The same names are refused as packages, by name.
         with tempfile.TemporaryDirectory() as tmp_dir:
             for name, kind in (("ulus99999-60hz.candidates.json", "a candidates file"),
-                               ("ulus99999-60hz.evidence.json", "an evidence sidecar")):
+                               ("ulus99999-60hz.evidence.json", "an evidence sidecar"),
+                               ("ULUS99999-Ace.Evidence.JSON", "an evidence sidecar")):
                 path = Path(tmp_dir) / name
                 path.write_text(json.dumps(self._towers()), encoding="utf-8")
                 with self.assertRaisesRegex(EnhancementPackageError, f"{name} is {kind}, not a package"):
@@ -9898,6 +9920,283 @@ class TestFormatVersion2(unittest.TestCase):
                 with mock.patch("sys.stderr", new=StringIO()) as stderr:
                     self.assertEqual(enhancement_package.main([str(path)]), 1)
                 self.assertIn("not a package", stderr.getvalue())
+            # A file that only ends in the same words is not a package's private file: the loader
+            # reads it as the package it is.
+            for name in ("notes.evidence.json", "synth-60hz.candidates.json"):
+                path = Path(tmp_dir) / name
+                path.write_text(json.dumps(self._towers()), encoding="utf-8")
+                self.assertEqual(validate_package(load_package(path))["schema_version"], 2)
+
+    def test_a_private_file_is_known_by_its_package_name_and_nothing_else(self) -> None:
+        import publish_audit
+
+        kind = enhancement_package.private_sidecar_kind
+        # The name is the published package's own, before the ending: one rule, held in one place.
+        self.assertEqual(publish_audit._PUBLISHED_PACKAGE_NAME.pattern,
+                         rf"^{enhancement_package.PACKAGE_FILE_STEM}\.json$")
+        self.assertEqual(set(publish_audit._PACKAGE_PRIVATE_FILES), set(enhancement_package.PRIVATE_SIDECAR_KINDS))
+        for name, expected in {
+            "ulus99999-60hz.candidates.json": "candidates",
+            "ulus99999-60hz.evidence.json": "evidence",
+            "ucus12345-ace-mode.evidence.json": "evidence",
+            "ULUS99999-60HZ.EVIDENCE.JSON": "evidence",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(kind(name), expected)
+        not_private = (
+            "pspdev.evidence.json",                 # another tool's evidence file
+            "notes.candidates.json",
+            "ulus99999.evidence.json",              # a disc ID with no kind
+            "ulus9999-60hz.evidence.json",          # four digits: not a disc ID
+            "x-ulus99999-60hz.evidence.json",
+            "ulus99999-60hz.evidence.json.txt",
+            "ulus99999-60hz.evidence.json\n",
+            "ulus99999-60hz.evidence",
+            "ulus99999-60hz.symbols.json",          # the symbol map has its own rule
+            "ulus99999-60hz.json",                  # the package itself
+            "ulus99999-60hz.proof.json",
+        )
+        for name in not_private:
+            with self.subTest(name):
+                self.assertIsNone(kind(name))
+
+        def audit(path: str, document: Any) -> list[str]:
+            content = {path: (json.dumps(document).encode("utf-8"), None)}
+            return [finding.code for finding in publish_audit.check_enhancement_packages(content)]
+
+        # The audit refuses a package's private file wherever it is and whatever it holds.
+        for folder in ("", "docs/", "assets/upstream/", "assets/enhancements/", "a/b/c/"):
+            with self.subTest(folder=folder):
+                self.assertEqual(audit(folder + "ulus99999-60hz.evidence.json", {"archive": {}}),
+                                 ["ENHANCEMENT_EVIDENCE_SIDECAR"])
+                self.assertEqual(audit(folder + "Ulus99999-60hz.Candidates.json", []),
+                                 ["ENHANCEMENT_CANDIDATES_FILE"])
+        # It does not judge another file by its ending: the tracked evidence of the toolchain image
+        # is one, with its real bytes.
+        tracked = sorted((ROOT / "assets").rglob("*.evidence.json")) + sorted((ROOT / "assets").rglob(
+            "*.candidates.json"))
+        for file in tracked:
+            with self.subTest(file=file.name):
+                content = {file.relative_to(ROOT).as_posix(): (file.read_bytes(), None)}
+                self.assertEqual(publish_audit.check_enhancement_packages(content), [])
+        for other in ("assets/upstream/pspdev.evidence.json", "docs/notes.candidates.json",
+                      "tools/ulus99999.evidence.json"):
+            with self.subTest(other=other):
+                self.assertEqual(audit(other, {"archive": {"verified": True}}), [])
+        # The package folder still holds published packages only, and a package under another name
+        # is still a package outside the folder.
+        self.assertEqual(audit("assets/enhancements/notes.evidence.json", {}), ["ENHANCEMENT_PACKAGE_NAME"])
+        self.assertEqual(audit("docs/notes.evidence.json", self._publish(self._towers())),
+                         ["ENHANCEMENT_PACKAGE_OUTSIDE_DIR"])
+
+    # -- the schema aid -----------------------------------------------------------------------
+
+    def test_schema_aid_names_what_the_validator_takes(self) -> None:
+        """The version 2 part of the schema aid holds the validator's own names and limits."""
+        ep = enhancement_package
+        document = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        aid = schema_aid(2)
+        defs = aid["$defs"]
+
+        def nodes(node: Any) -> list[Any]:
+            children = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+            return [node] + [found for child in children for found in nodes(child)]
+
+        def resolve(pointer: str) -> Any:
+            self.assertTrue(pointer.startswith("#/"), pointer)
+            node: Any = document
+            for part in pointer[2:].split("/"):
+                self.assertIn(part, node, pointer)
+                node = node[part]
+            return node
+
+        # Every reference stays inside the file and names something that is there.
+        pointers = [node["$ref"] for node in nodes(document) if isinstance(node, dict) and "$ref" in node]
+        self.assertGreater(len(pointers), 40)
+        for pointer in pointers:
+            self.assertIsInstance(resolve(pointer), dict)
+
+        # The root: every key the validator takes and no other, in both the private and published form.
+        self.assertIs(aid["additionalProperties"], False)
+        self.assertEqual(aid["properties"]["schema_version"]["const"], ep.SCHEMA_VERSION_2)
+        self.assertEqual(set(aid["properties"]), ep.V2_ROOT_KEYS | ep.PUBLISHED_KEYS)
+        self.assertEqual(set(aid["required"]), {"schema_version", *ep._V2_REQUIRED_ROOT_KEYS})
+        self.assertEqual(aid["properties"]["category"]["const"], "timing_frame_presentation")
+        capabilities = aid["properties"]["capabilities"]
+        self.assertEqual(set(capabilities["items"]["enum"]), {ep.V2_CAPABILITY, *ep.V2_WRITE_CAPABILITIES.values()})
+        self.assertEqual(capabilities["contains"], {"const": ep.V2_CAPABILITY})
+        self.assertEqual(set(aid["properties"]["timing_model"]["enum"]), ep.V2_TIMING_MODELS)
+        self.assertEqual(set(aid["properties"]["tier"]["enum"]), ep.V2_TIERS)
+        self.assertEqual(set(aid["properties"]["rng_policy"]["properties"]), ep.RNG_POLICY_KEYS)
+        self.assertEqual(set(aid["properties"]["rng_policy"]["properties"]["mode"]["enum"]), ep.V2_RNG_POLICY_MODES)
+        self.assertEqual(aid["properties"]["description"]["maxLength"], ep.V2_DESCRIPTION_MAX)
+        self.assertEqual(set(aid["dependentRequired"]["published_package"]),
+                         (ep.PUBLISHED_KEYS - {"published_package"}) | {"executable_sha256"})
+        # A private version 2 package may carry its own site map, so site_map does not imply the published form.
+        self.assertEqual(set(aid["dependentRequired"]), ep.PUBLISHED_KEYS - {"site_map"})
+
+        # logic, its intervals and the selector.
+        logic = defs["logic"]
+        self.assertIs(logic["additionalProperties"], False)
+        self.assertEqual(set(logic["properties"]), ep.V2_LOGIC_KEYS)
+        self.assertEqual(logic["properties"]["target_interval"]["const"], ep.V2_TARGET_INTERVAL)
+        self.assertEqual((logic["properties"]["intervals"]["minItems"], logic["properties"]["intervals"]["maxItems"]),
+                         (1, ep.V2_INTERVALS_MAX))
+        interval = defs["interval"]
+        self.assertIs(interval["additionalProperties"], False)
+        self.assertEqual(set(interval["properties"]), ep.V2_INTERVAL_KEYS)
+        stock = interval["properties"]["stock_interval"]
+        self.assertEqual((stock["minimum"], stock["maximum"]), (1, ep.V2_STOCK_INTERVAL_MAX))
+        by_name, by_variable = defs["selector"]["oneOf"]
+        self.assertEqual(by_name["const"], ep.V2_SELECTOR_WAIT_ARGUMENT)
+        self.assertIs(by_variable["additionalProperties"], False)
+        self.assertEqual(set(by_variable["properties"]), ep.V2_SELECTOR_KEYS)
+        self.assertEqual(by_variable["properties"]["type"]["enum"], list(ep.V2_SELECTOR_TYPES))
+        self.assertEqual(resolve(defs["boundary"]["$ref"]), schema_aid(1)["properties"]["update_boundary"])
+
+        # A site: the version 2 names only, and each kept field defined where version 1 defines it.
+        site = defs["site"]
+        self.assertIs(site["additionalProperties"], False)
+        self.assertEqual(set(site["properties"]), ep.V2_SITE_KEYS)
+        self.assertEqual(site["properties"]["transform"]["enum"], list(ep.V2_SITE_TRANSFORMS))
+        self.assertFalse(set(site["properties"]["transform"]["enum"]) & set(ep.V2_RENAMED_TRANSFORMS.values()))
+        v1_site = "#/$defs/version_1/properties/sites/items/properties/"
+        for key in sorted((ep.SITE_KEYS & ep.V2_SITE_KEYS) - {"transform"}):
+            self.assertEqual(site["properties"][key], {"$ref": v1_site + key}, key)
+        self.assertEqual(site["properties"]["off_phase_condition"], {"$ref": v1_site + "odd_phase_condition"})
+        for key, values in (("bound", ep.V2_COUNT_BOUNDS), ("field_type", ep.V2_FIELD_TYPES),
+                            ("order", ep.V2_EULER_ORDERS), ("role", tuple(ep.V2_RATE_ROLES)),
+                            ("unit", ep.V2_RATE_UNITS), ("rounding", ep.V2_RATE_ROUNDINGS)):
+            self.assertEqual(site["properties"][key]["enum"], list(values), key)
+        self.assertEqual(site["properties"]["gate_phase"]["maximum"], ep.V2_STOCK_INTERVAL_MAX - 1)
+        gate_phase_rule = next(rule for rule in site["allOf"] if rule.get("if") == {"required": ["gate_phase"]})
+        self.assertEqual(set(gate_phase_rule["then"]["properties"]["transform"]["enum"]), ep.V2_GATE_PHASE_TRANSFORMS)
+
+        # Data: a data site, and the two data file forms.
+        data_site = defs["data_site"]
+        self.assertIs(data_site["additionalProperties"], False)
+        self.assertEqual(set(data_site["properties"]), ep.V2_DATA_SITE_KEYS)
+        self.assertEqual(data_site["properties"]["transform"]["enum"], list(ep.V2_DATA_SITE_TRANSFORMS))
+        binary = defs["binary_file"]
+        self.assertEqual(set(binary["properties"]), ep.V2_BINARY_FILE_KEYS)
+        cell = binary["properties"]["cells"]["items"]
+        self.assertIs(cell["additionalProperties"], False)
+        self.assertEqual(set(cell["properties"]), ep.V2_BINARY_CELL_KEYS)
+        self.assertEqual(cell["properties"]["transform"]["enum"], list(ep.V2_CELL_TRANSFORMS))
+        self.assertEqual(set(cell["properties"]["type"]["enum"]), set(enhancement_package.DATA_TYPES))
+        self.assertEqual(cell["properties"]["offset"]["maximum"], ep.V2_BINARY_OFFSET_MAX)
+        csv_file = copy.deepcopy(defs["csv_file"])
+        csv_cell = csv_file["properties"]["cells"]["items"]
+        self.assertEqual(set(csv_cell["properties"]), enhancement_package.CSV_CELL_KEYS | {"bound"})
+        self.assertEqual(csv_cell["properties"]["transform"]["enum"], list(ep.V2_CELL_TRANSFORMS))
+        # Apart from the cell's transform names and its bound, a csv file is version 1's, word for word.
+        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"])
+        for file_schema in (csv_file, v1_file):
+            file_schema.pop("description", None)
+            cell_schema = file_schema["properties"]["cells"]["items"]
+            cell_schema.pop("allOf", None)
+            cell_schema["properties"].pop("bound", None)
+            del cell_schema["properties"]["transform"]
+        self.assertEqual(csv_file, v1_file)
+
+        # A note and the description: the same text rule as the validator's, on both sides of each limit.
+        note = defs["note"]
+        self.assertEqual((note["minLength"], note["maxLength"]), (1, ep.V2_NOTE_MAX))
+        self.assertEqual(aid["properties"]["description"]["pattern"], note["pattern"])
+        # A JSON Schema pattern is an ECMA-262 one, where "$" is the end of the text and nothing
+        # else; Python's "$" also matches before a final newline, so it is read here as "\Z".
+        self.assertTrue(note["pattern"].endswith("$"))
+        pattern = re.compile(note["pattern"][:-1] + r"\Z")
+        for text in ("A label.", "x", "two words", "café label", "x" * 160, "x" * 161, "", " padded",
+                     "padded ", "tab\there", "line\nbreak", "ends\n", "\x7f", "a\x7fb", " nbsp", "nbsp ",
+                     "a b", "\x00", " "):
+            with self.subTest(text=text):
+                towers = self._towers()
+                towers["sites"][0]["note"] = text
+                try:
+                    validate_package(towers)
+                    accepted = True
+                except EnhancementPackageError:
+                    accepted = False
+                in_aid = bool(pattern.search(text)) and note["minLength"] <= len(text) <= note["maxLength"]
+                self.assertEqual(in_aid, accepted)
+
+    def test_schema_aid_accepts_what_the_validator_accepts(self) -> None:
+        """Checked with a JSON Schema validator: the aid is never stricter than the validator, and
+        it states the rules a schema can state."""
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("NOT_RUN: the jsonschema package is not installed")
+        document = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator.check_schema(document)
+        checker = jsonschema.Draft202012Validator(document)
+
+        def errors(doc: Any) -> list[str]:
+            return [f"{list(error.absolute_path)}: {error.message}" for error in checker.iter_errors(doc)]
+
+        accepted: dict[str, dict[str, Any]] = {name: getattr(self, name)()
+                                               for name in ("_towers", "_racer", "_selector", "_two_loops")}
+        for name in ("_towers", "_selector", "_two_loops"):
+            accepted[name + " published"] = self._publish(getattr(self, name)())
+        scaffold = self._racer()
+        del scaffold["logic"]["intervals"][0]["boundary"]
+        scaffold["tier"] = "scaffold"
+        accepted["scaffold"] = scaffold
+        for path in sorted((ROOT / "assets" / "enhancements").glob("*.json")):
+            accepted[path.name] = json.loads(path.read_text(encoding="utf-8"))  # the shipped version 1 packages
+        self.assertGreaterEqual(len(accepted), 10)
+        for name, doc in accepted.items():
+            with self.subTest(name):
+                validate_package(copy.deepcopy(doc))
+                self.assertEqual(errors(doc), [])
+
+        def changed(name: str, change: Any) -> dict[str, Any]:
+            doc: dict[str, Any] = getattr(self, name)()
+            change(doc)
+            return doc
+
+        refused = {
+            "another version": changed("_towers", lambda p: p.update(schema_version=3)),
+            "version 1 transform name": changed("_towers", lambda p: p["sites"][2].update(transform="count_x2")),
+            "version 1 root field": changed("_towers", lambda p: p.update(
+                update_boundary=p["logic"]["intervals"][0]["boundary"])),
+            "version 2 field in version 1": changed("_towers", lambda p: p.update(schema_version=1)),
+            "no logic": changed("_towers", lambda p: p.pop("logic")),
+            "target interval": changed("_towers", lambda p: p["logic"].update(target_interval=2)),
+            "stock interval": changed("_towers", lambda p: p["logic"]["intervals"][0].update(stock_interval=9)),
+            "selector with one interval": changed("_towers", lambda p: p["logic"].update(selector="wait_argument")),
+            "selector without logic.boundary": changed("_selector", lambda p: p["logic"].pop("boundary")),
+            "interval boundary under a selector": changed("_selector", lambda p: p["logic"]["intervals"][0].update(
+                boundary=p["logic"]["boundary"])),
+            "interval of several without a boundary": changed(
+                "_two_loops", lambda p: p["logic"]["intervals"][0].pop("boundary")),
+            "site without intervals": changed("_two_loops", lambda p: p["sites"][0].pop("intervals")),
+            "intervals in a one-interval package": changed("_towers", lambda p: p["sites"][0].update(intervals=["game"])),
+            "unknown site field": changed("_towers", lambda p: p["sites"][0].update(odd_phase_condition=True)),
+            "bound on a step": changed("_towers", lambda p: p["sites"][1].update(bound="after")),
+            "launch without order": changed("_towers", lambda p: p["sites"][8].pop("order")),
+            "order on a count": changed("_towers", lambda p: p["sites"][2].update(order="explicit")),
+            "rate without role": changed("_racer", lambda p: p["sites"][0].pop("role")),
+            "time role without unit": changed("_racer", lambda p: p["sites"][1].pop("unit")),
+            "unit on a count of VBLANKs": changed("_racer", lambda p: p["sites"][0].update(unit="ms")),
+            "gate phase without a note": changed("_towers", lambda p: p["sites"][9].pop("note")),
+            "long note": changed("_towers", lambda p: p["sites"][0].update(note="n" * 161)),
+            "padded note": changed("_towers", lambda p: p["sites"][0].update(note=" padded")),
+            "count data site without bound": changed("_towers", lambda p: p["data_sites"][0].pop("bound")),
+            "per-transform capability": changed("_towers", lambda p: p["capabilities"].append("count_x2")),
+            "no rescale capability": changed("_towers", lambda p: p.update(capabilities=["launch_velocity_write"])),
+            "gate with unmodified rolls": changed("_towers", lambda p: p["rng_policy"].update(mode="unmodified")),
+            "version 1 rng mode": changed("_towers", lambda p: p["rng_policy"].update(mode="subtick_30hz")),
+            "tier of another kind": changed("_towers", lambda p: p.update(tier="full")),
+            "any title": changed("_towers", lambda p: p.update(target_title_id="*")),
+            "published scaffold": {**self._publish(self._towers()), "tier": "scaffold"},
+        }
+        for name, doc in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(EnhancementPackageError):
+                    validate_package(copy.deepcopy(doc))
+                self.assertNotEqual(errors(doc), [])
 
     # -- building is a later change -----------------------------------------------------------
 

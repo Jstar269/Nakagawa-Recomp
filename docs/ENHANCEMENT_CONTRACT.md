@@ -848,9 +848,18 @@ command, which reads each site's stock word, also refuses a note that states tha
 value the package makes of it, and prints every note and the description for the publisher to read. Notes are part
 of the declaration digest, so editing one rebuilds every user's package.
 
+The schema aid `assets/enhancement_package.schema.json` describes both versions: `schema_version` chooses
+`$defs/version_1` or `$defs/version_2`. The second holds the names, limits and field rules above that a JSON Schema
+can state; rules that compare two places in a file (a site's interval ids, a boundary on a rewritten word, the fit of
+a `gate_phase` to its ratio) are the validator's alone. The validator is the authority, and a test keeps the aid's
+names equal to its own.
+
 Two private files may sit beside a package and are never a package: `<disc_id>-60hz.candidates.json` (sites a tool
-proposed) and `<disc_id>-60hz.evidence.json` (the author's evidence for each site). The loader refuses each by name,
-and the publication audit refuses each wherever it is, as it refuses `.symbols.json`.
+proposed) and `<disc_id>-60hz.evidence.json` (the author's evidence for each site). Each takes the package's own file
+name, the disc ID in lowercase and the kind (`ucus12345-60hz`), before its ending. The loader refuses a file with
+either name, and the publication audit refuses one wherever it is in the tree, in any letter case. A file that only
+ends in `.evidence.json` or `.candidates.json` under another name is not a package's file, and neither check judges
+it.
 
 ## 10. Play Modes: Authentic, Enhanced and Ace
 
