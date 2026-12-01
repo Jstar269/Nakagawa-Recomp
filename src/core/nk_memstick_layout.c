@@ -3196,8 +3196,16 @@ static void set_aside_stamp(char out[64]) {
     long long day = doy - (153 * mp + 2) / 5 + 1;
     long long month = mp < 10 ? mp + 3 : mp - 9;
     long long year = yoe + era * 400 + (month <= 2);
-    snprintf(out, 64u, "%04lld%02lld%02lld-%02lld%02lld%02lld", year, month, day, rest / 3600,
-             rest / 60 % 60, rest % 60);
+    /* Each field is bounded first, so the stamp always fits its 16 bytes (YYYYMMDD-HHMMSS). */
+    if (year < 0) year = 0;
+    if (year > 9999) year = 9999;
+    unsigned fields[6] = {(unsigned)year, (unsigned)month, (unsigned)day,
+                          (unsigned)(rest / 3600), (unsigned)(rest / 60 % 60),
+                          (unsigned)(rest % 60)};
+    int written = snprintf(out, 64u, "%04u%02u%02u-%02u%02u%02u", fields[0] % 10000u,
+                           fields[1] % 100u, fields[2] % 100u, fields[3] % 100u,
+                           fields[4] % 100u, fields[5] % 100u);
+    if (written < 0) out[0] = '\0';
 }
 
 NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_root, char *name,

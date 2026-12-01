@@ -17781,10 +17781,16 @@ static void test_memstick_stock_restart(const char *self) {
     player_app_sync_library(app);
     player_app_set_runtime_root(app, root);
     snprintf(app->player_version, sizeof(app->player_version), "test-player");
+    /* The seam exists only in the player-state test build (NK_PLAYER_STATE_TEST_SEAMS), which is
+       the build that runs this test; contrib-check's strict compile of this unit has no seams. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
     g_player_state_test_stick_move_step = memstick_change_step;
+#endif
     memstick_change_at(1u, retired);
     assert(!player_app_launch_game(app, 0));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
     g_player_state_test_stick_move_step = NULL;
+#endif
     assert(strcmp(app->last_error.error_code, "SAVES_NOT_MOVED") == 0);
     assert(strcmp(app->last_error.leave_out_saves, "TEST01234") == 0);
     assert(strstr(app->last_error.message, "TEST01234") && !strstr(app->last_error.message, saves));
