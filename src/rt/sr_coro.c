@@ -601,9 +601,20 @@ static int ctr_check_span(uintptr_t first, size_t bytes, uint32_t permissions, M
     while (bytes) {
         MemInfo info;
         PageInfo page;
-        if (R_FAILED(svcQueryMemory(&info, &page, first)) || info.perm != permissions ||
-            info.state != state || first < info.base_addr || first - info.base_addr >= info.size)
+        Result rc = svcQueryMemory(&info, &page, first);
+        if (R_FAILED(rc)) {
+            fprintf(stderr, "LITE_STACK_QUERY_FAILED addr=%p rc=0x%08lx\n",
+                    (void *)first, (unsigned long)rc);
             return 0;
+        }
+        if (info.perm != permissions || info.state != state ||
+            first < info.base_addr || first - info.base_addr >= info.size) {
+            fprintf(stderr, "LITE_STACK_REGION_MISMATCH addr=%p remaining=%zu base=%p size=%lu"
+                    " state=%u expected_state=%u perm=%u expected_perm=%u\n",
+                    (void *)first, bytes, (void *)(uintptr_t)info.base_addr, (unsigned long)info.size,
+                    (unsigned)info.state, (unsigned)state, (unsigned)info.perm, (unsigned)permissions);
+            return 0;
+        }
         size_t in_region = info.size - (first - info.base_addr);
         if (in_region >= bytes) return 1;
         bytes -= in_region;
@@ -666,10 +677,12 @@ static int ctr_allocate_stack(SrCoro *c) {
     /* MAP targets the specified virtual address. The descriptor queries
      * establish the result even when the SVC's auxiliary output is unused. */
     c->guard_alias = alias;
-    if (!ctr_check_span((uintptr_t)alias, guard, MEMPERM_READWRITE, MEMSTATE_ALIAS) ||
-        !ctr_check_span((uintptr_t)c->map, guard, 0, MEMSTATE_ALIASED) ||
-        !ctr_check_span((uintptr_t)c->map + guard, c->stack_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
-        fprintf(stderr, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE\n");
+    int alias_ok = ctr_check_span((uintptr_t)alias, guard, MEMPERM_READWRITE, MEMSTATE_ALIAS);
+    int guard_ok = ctr_check_span((uintptr_t)c->map, guard, 0, MEMSTATE_ALIASED);
+    int stack_ok = ctr_check_span((uintptr_t)c->map + guard, c->stack_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE);
+    if (!alias_ok || !guard_ok || !stack_ok) {
+        fprintf(stderr, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE alias_ok=%d guard_ok=%d stack_ok=%d\n",
+                alias_ok, guard_ok, stack_ok);
         ctr_release_stack(c);
         return 0;
     }
