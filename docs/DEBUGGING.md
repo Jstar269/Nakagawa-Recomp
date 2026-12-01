@@ -2801,7 +2801,9 @@ retail title is private: keep it out of the repository and every upload.
    on the game's page, with Hide for the rest of its session. The game window names it too, over the picture, in
    every play mode (the [render notice](ENHANCEMENT_CONTRACT.md#1024-the-render-notice)): a chip at the bottom left
    that any pause hides for the rest of the run, or, in the GDI window, a band of text that F1 hides. Such a run
-   prints `RENDER_NOTICE: fallback=<name> is shown over the picture until hidden`, or says why it is not shown, and
+   prints `RENDER_NOTICE: fallback=<name> is shown over the picture until hidden`, or says why it is not shown,
+   `RENDER_NOTICE: fallback=<name> could not be drawn over the picture after start` once if a later present's UI
+   pass draws nothing, and
    `RENDER_NOTICE: hidden for the rest of this run` when the person hides it; no capture or recording holds the
    notice. Primitives the GPU renderer hands to the software rasterizer during a frame (`GEGPU_FALLBACK_*`) are
    not part of this line and are not named over the picture.

@@ -553,6 +553,7 @@ typedef struct {
     NkRenderFallback fallback;   /* what the run reported at start; NONE: nothing to say */
     int unavailable;             /* this run cannot draw it (no in-game UI): said once at start */
     int dismissed;               /* the person hid it, for the rest of the run */
+    int draw_failed;             /* a present that drew it failed after start: said once */
 } RenderNotice;
 
 static RenderNotice s_render_notice;
@@ -609,6 +610,29 @@ static void gui_render_notice_dismiss(void) {
     if (render_notice_dismiss(&s_render_notice))
         fprintf(stderr, "RENDER_NOTICE: hidden for the rest of this run\n");
 }
+
+#if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
+/* A present's UI pass handed the notice over (`asked`) and did or did not draw it. The first
+ * present after start that asked and drew nothing (the pass, its targets or its vertex data could
+ * not be made) writes the line to say into `line` and returns 1, so the run says once that the
+ * notice it announced at start is not on the window; every other present, and a run with nothing
+ * to say, returns 0. It changes no other state: a later present still tries, and a pause still
+ * hides it. */
+static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char *line,
+                                     size_t line_size) {
+    const char *head, *text, *hint;
+    const char *name = nk_render_fallback_name(n->fallback);
+    if (!asked || drawn || n->draw_failed || !name ||
+        !render_notice_words(n->fallback, &head, &text, &hint))
+        return 0;
+    n->draw_failed = 1;
+    snprintf(line, line_size,
+             "RENDER_NOTICE: fallback=%s could not be drawn over the picture after start: the "
+             "in-game UI pass drew nothing; the render_path boot event still names it",
+             name);
+    return 1;
+}
+#endif
 #endif
 
 #ifdef _WIN32
@@ -1272,9 +1296,15 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.swapchain_gen = p->swapchain_gen;
     {
         const int drawn = ace_ui_record(s_ace_ui, &t, &f);
+        char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
+        /* The same for the render notice: the run said at start that it is shown, so it says
+         * once when a present could not draw it (#2151). */
+        if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
+                                      sizeof(notice_line)))
+            fprintf(stderr, "%s\n", notice_line);
         return drawn;
     }
 }
@@ -4602,6 +4632,34 @@ static void selftest_render_notice(void) {
     n.unavailable = 1;
     assert(!render_notice_shows(&n, 0));
     assert(!render_notice_dismiss(&n) && !n.dismissed);
+
+    /* After start (#2151): a present whose UI pass was handed the notice and drew nothing says
+     * so once, by name; one that drew it, or was not handed it, says nothing. Saying so changes
+     * nothing else: the next present still draws it and a pause still hides it. */
+    for (int f = NK_RENDER_FALLBACK_GDI_PRESENTER; f < NK_RENDER_FALLBACK_COUNT; f++) {
+        char line[256];
+        char want[64];
+        memset(&n, 0, sizeof(n));
+        n.fallback = (NkRenderFallback)f;
+        memset(line, 0, sizeof(line));
+        assert(!render_notice_draw_result(&n, 1, 1, line, sizeof(line)) && !line[0]);
+        assert(!render_notice_draw_result(&n, 0, 0, line, sizeof(line)) && !line[0]);
+        assert(!n.draw_failed);
+        assert(render_notice_draw_result(&n, 1, 0, line, sizeof(line)) && n.draw_failed);
+        snprintf(want, sizeof(want), "RENDER_NOTICE: fallback=%s could not be drawn",
+                 nk_render_fallback_name((NkRenderFallback)f));
+        assert(strncmp(line, want, strlen(want)) == 0 && strstr(line, "render_path") != NULL);
+        memset(line, 0, sizeof(line));
+        assert(!render_notice_draw_result(&n, 1, 0, line, sizeof(line)) && !line[0]);
+        assert(!render_notice_draw_result(&n, 1, 1, line, sizeof(line)) && !line[0]);
+        assert(render_notice_shows(&n, 0));
+        assert(render_notice_dismiss(&n) && n.dismissed && n.fallback == (NkRenderFallback)f);
+    }
+    {
+        char line[64] = "";
+        memset(&n, 0, sizeof(n));
+        assert(!render_notice_draw_result(&n, 1, 0, line, sizeof(line)) && !line[0] && !n.draw_failed);
+    }
 }
 
 #ifdef _WIN32
