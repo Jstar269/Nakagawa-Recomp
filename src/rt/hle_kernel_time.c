@@ -319,19 +319,17 @@ static void sysclock_note_derived(const char *name, uint64_t clock, int *noted) 
 
 /* Shared by both forms once the clock is read. PSP-3000 measured, case
  * sysclock-null (#3429): with one output NULL the call returns 0 and writes the
- * other; with the seconds output NULL the microseconds output gets the whole
- * microsecond count, not the remainder. Both NULL-output cells were measured
- * at 1234567890 us only; at other clocks (below 2^32 for a NULL seconds output)
- * both are extrapolated from that one value. Unmeasured, so refused as before:
- * both outputs NULL, and a NULL seconds output with a clock of 2^32 us or more.
+ * other. With the seconds output NULL the microseconds output gets the low
+ * 32 bits of the clock, including the high-clock cells measured in boot 292.
+ * Both outputs NULL stays a refusal: the pointer form hung in boot 292 and
+ * the Wide form was not run.
  * Every non-NULL output is validated before either write; an unwritable one
  * refuses the whole call (runtime policy, unmeasured). */
 static uint32_t sysclock_store(const char *name, int *noted, uint64_t clock,
                                uint32_t sec_out, uint32_t usec_out) {
     if ((!sec_out && !usec_out) ||
         (sec_out && !sr_guest_span_writable(sec_out, 4u)) ||
-        (usec_out && !sr_guest_span_writable(usec_out, 4u)) ||
-        (!sec_out && (clock >> 32) != 0u))
+        (usec_out && !sr_guest_span_writable(usec_out, 4u)))
         return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
     sysclock_note_derived(name, clock, noted);
     if (sec_out) MEM_W32(sec_out, (uint32_t)(clock / 1000000u));
