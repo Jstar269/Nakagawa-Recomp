@@ -18863,6 +18863,98 @@ static int coherence_run_target_evict_pending(void) {
     return 1;
 }
 
+/* target-rekey (#3288): a target the GE draws at the same address with another stride or format keeps
+ * its slot and its Vulkan objects, and holds what a new target would: guest VRAM first takes the old
+ * key's pixels (the top-left device pixel of each cell, as target_readback writes them), then every
+ * device pixel of the image holds guest VRAM decoded at the new key. The keys are a glow pass's chain
+ * over a 5650 back buffer (8888 at strides 256, 64 and 128, then 5650 again) and a format change at the
+ * same stride. Every device pixel of the image differs before each change. Failing before: each change
+ * freed the target and made another (s_cnt_target_made counted one more each time). */
+static int coherence_run_target_rekey(void) {
+    const char *name = "target-rekey";
+    static const struct { uint32_t stride, fmt; } keys[] = {
+        { 512u, 0u }, { 256u, 3u }, { 64u, 3u }, { 128u, 3u }, { 512u, 0u }, { 512u, 1u },
+    };
+    const uint32_t fba = 0x00100000u, base = 0x04000000u | fba;
+    const uint8_t *guest = (const uint8_t *)SR_HOST(base);
+    uint32_t *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    uint32_t *got = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    int ok = dev && got;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) {
+        for (uint32_t i = 0; i < 512u * FB_H; i++) ((uint32_t *)SR_HOST(base))[i] = i * 0x01000193u;
+    }
+    Target *t = ok ? target_color_acquire(fba, keys[0].stride, keys[0].fmt, 1) : NULL;
+    Target *const slot = t;
+    ok = ok && t && t->gpu_valid;
+    for (uint32_t k = 1; ok && k < sizeof(keys) / sizeof(keys[0]); k++) {
+        const uint32_t ostride = keys[k - 1].stride, ofmt = keys[k - 1].fmt;
+        const uint32_t nstride = keys[k].stride, nfmt = keys[k].fmt;
+        const uint32_t obpp = ofmt == 3u ? 4u : 2u, nbpp = nfmt == 3u ? 4u : 2u;
+        for (uint32_t i = 0; i < SCL_W * SCL_H; i++) dev[i] = (i + 1u) * (0x9e3779b1u + 2u * k);
+        ok = coherence_write_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, dev) &&
+             coherence_wrote_device(t, NULL);
+        if (!ok) break;
+        t->gpu_valid = 1;
+        t->render_gen++;
+        coherence_image_newer(t);
+        const unsigned long made = s_cnt_target_made, rekeyed = s_cnt_target_rekeyed;
+        t = target_color_acquire(fba, nstride, nfmt, 1);
+        if (t != slot || !t->gpu_valid || t->stride != nstride || t->fmt != nfmt ||
+            s_cnt_target_made != made || s_cnt_target_rekeyed != rekeyed + 1u) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u/%u -> %u/%u: the target was %s (made %lu, "
+                    "re-keyed %lu)\n", name, ostride, ofmt, nstride, nfmt,
+                    t != slot ? "not kept in its slot" : "made again or not re-keyed",
+                    s_cnt_target_made - made, s_cnt_target_rekeyed - rekeyed);
+            ok = 0;
+            break;
+        }
+        for (uint32_t y = 0; ok && y < FB_H; y++) {
+            for (uint32_t x = 0; x < (ostride < FB_W ? ostride : FB_W); x++) {
+                uint32_t raw = 0;
+                memcpy(&raw, guest + (y * ostride + x) * obpp, obpp);
+                const uint32_t want = fb_pack(dev[y * (uint32_t)s_scale * SCL_W + x * (uint32_t)s_scale], ofmt);
+                if (raw != want) {
+                    fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u/%u -> %u/%u scale=%d: guest pixel "
+                            "(%u,%u) at the old key = 0x%08x, want 0x%08x\n", name, ostride, ofmt, nstride,
+                            nfmt, s_scale, x, y, raw, want);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        ok = ok && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, got);
+        for (uint32_t y = 0; ok && y < SCL_H; y++) {
+            for (uint32_t x = 0; x < SCL_W; x++) {
+                const uint32_t gx = x / (uint32_t)s_scale, gy = y / (uint32_t)s_scale;
+                uint32_t raw = 0, want = 0;
+                if (gx < nstride) {
+                    memcpy(&raw, guest + (gy * nstride + gx) * nbpp, nbpp);
+                    want = fb_unpack(raw, nfmt);
+                }
+                if (got[y * SCL_W + x] != want) {
+                    fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u/%u -> %u/%u scale=%d: device pixel "
+                            "(%u,%u) = 0x%08x, want 0x%08x (guest VRAM at the new key)\n", name, ostride, ofmt,
+                            nstride, nfmt, s_scale, x, y, got[y * SCL_W + x], want);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    free(dev);
+    free(got);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok)
+        printf("gpu coherence selftest: PASS target-rekey a target drawn with another stride or format kept "
+               "its slot and images, and held guest VRAM at the new key (scale %d)\n", s_scale);
+    return ok;
+}
+
 /* One sub-cell of xfer-cpu-writes: the CPU writes P into rows 20-29 of A (src_side) or rows 40-49
  * of B, columns 0-63, then the GE copies A's rows 20-29 to B's rows 40-49. */
 static int aud_xfer_one(int src_side) {
@@ -19543,6 +19635,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
         if (strcmp(only, "tex-evict-fail") == 0) return coherence_run_tex_evict_fail();
         if (strcmp(only, "target-evict-pending") == 0) return coherence_run_target_evict_pending();
+        if (strcmp(only, "target-rekey") == 0) return coherence_run_target_rekey();
         if (strcmp(only, "xfer-cpu-writes") == 0) return coherence_run_xfer_cpu_writes();
         if (strcmp(only, "readback-zbuf") == 0) return coherence_run_readback_zbuf();
         if (strcmp(only, "submit-fail") == 0) return coherence_run_submit_fail();
@@ -19615,6 +19708,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_scalar_vram_read(0x040A2000u)) ok = 0;
     if (!coherence_run_native_bulk_copy()) ok = 0;
     if (!coherence_run_target_evict_pending()) ok = 0;
+    if (!coherence_run_target_rekey()) ok = 0;
     if (!coherence_run_xfer_cpu_writes()) ok = 0;
     if (!coherence_run_readback_zbuf()) ok = 0;
     if (!coherence_run_target_keep_unsynced()) ok = 0;
