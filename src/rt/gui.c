@@ -65,6 +65,10 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #endif
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#ifdef SR_SDL3VK
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_render.h>     /* the pause without its menu: its notice (#3403) */
+#endif
 #include <stdint.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -633,6 +637,156 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
 }
 #endif
 #endif
+
+#ifdef SR_SDL3VK
+/* ---- the pause without its menu (#3403) ---------------------------------------------------------
+ * The menu's pages need SDL3_ttf and the UI fonts (overlay_host.h). When they cannot load, the
+ * pause still says on screen what happened, why, and how to go back to the game, in SDL's built-in
+ * 8 x 8 debug font, which needs no font file. It is drawn on the pause image only, over the frozen
+ * frame and its scrim: never on guest memory, a capture or a recording. The why is the host's own
+ * reason, which names the missing file. The keys are the ones gui_pause_input resumes on while
+ * there are no pages (pause_bare_key_resumes), and Guide, which resumes from any pause. */
+#define PAUSE_NOTICE_COLS_MAX  64   /* characters a line: a measure a person reads in one sweep */
+#define PAUSE_NOTICE_LINES_MAX 16
+#define PAUSE_NOTICE_WHY_MAX   400
+
+typedef struct {
+    int glyph;                    /* a character cell's side in pixels: 8 times a whole scale */
+    int line_h;                   /* one line and the gap under it */
+    int x, y, w, h;               /* the panel */
+    int count;                    /* lines, the blank ones between paragraphs included */
+    char line[PAUSE_NOTICE_LINES_MAX][PAUSE_NOTICE_COLS_MAX + 1];
+    unsigned char dim[PAUSE_NOTICE_LINES_MAX];   /* the hint: drawn in a quieter grey */
+} PauseNotice;
+
+static const char *const k_pause_notice_head = "The game is paused, but the menu can't open.";
+static const char *const k_pause_notice_hint = "Esc, F1 or Guide resumes the game.";
+
+/* The host's reason as a sentence the debug font can draw: a capital first letter and a full stop,
+ * each character outside printable ASCII shown as the '?' the font would draw for it (one for a
+ * whole UTF-8 sequence, so a line's length is its width), and a control character as a space. An
+ * empty reason gives an empty sentence. */
+static void pause_notice_why(const char *reason, char *out, size_t size) {
+    size_t n = 0;
+    out[0] = '\0';
+    if (!reason || size < 3u) return;
+    for (const unsigned char *s = (const unsigned char *)reason; *s && n + 2u < size; s++) {
+        unsigned char c = *s;
+        if ((c & 0xC0u) == 0x80u) continue;              /* the rest of a UTF-8 sequence */
+        out[n++] = c >= 0x80u ? '?' : (c < 0x20u || c == 0x7Fu) ? ' ' : (char)c;
+    }
+    while (n && out[n - 1u] == ' ') n--;
+    if (!n) { out[0] = '\0'; return; }
+    if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
+    if (out[n - 1u] != '.' && out[n - 1u] != '!' && out[n - 1u] != '?') out[n++] = '.';
+    out[n] = '\0';
+}
+
+/* Wraps one paragraph into the notice's lines at `cols` characters: at spaces, and inside a word
+ * longer than a line (a long path). 0 when the lines run out. */
+static int pause_notice_wrap(PauseNotice *n, const char *text, int cols, int dim) {
+    const char *p = text;
+    while (*p == ' ') p++;
+    while (*p) {
+        int len = 0, take;
+        if (n->count >= PAUSE_NOTICE_LINES_MAX) return 0;
+        while (p[len] && len <= cols) len++;
+        if (len <= cols) {
+            take = len;                                  /* the rest fits */
+        } else {
+            take = cols;
+            while (take > 0 && p[take] != ' ') take--;   /* the last space that fits */
+            if (take == 0) take = cols;                  /* one word wider than the line */
+        }
+        memcpy(n->line[n->count], p, (size_t)take);
+        while (take > 0 && n->line[n->count][take - 1] == ' ') take--;
+        n->line[n->count][take] = '\0';
+        n->dim[n->count] = (unsigned char)dim;
+        n->count++;
+        p += take;
+        while (*p == ' ') p++;
+    }
+    return 1;
+}
+
+/* The notice for a w x h pause image at the window's display scale: the largest whole scale of the
+ * debug font, from twice the display scale (or one step for each 360 rows, whichever is larger) down
+ * to 1, at which every line fits inside the window's margins. 0 when none does (a window a few
+ * dozen pixels wide); the caller says so. */
+static int pause_notice_layout(PauseNotice *n, int w, int h, float display_scale, const char *reason) {
+    char why[PAUSE_NOTICE_WHY_MAX];
+    int scale = (int)(2.0f * (display_scale > 0.0f ? display_scale : 1.0f) + 0.5f);
+    if (h / 360 > scale) scale = h / 360;
+    if (scale > 8) scale = 8;
+    if (scale < 1) scale = 1;
+    pause_notice_why(reason, why, sizeof(why));
+    for (; scale >= 1; scale--) {
+        const int glyph = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE * scale;
+        const int margin = 2 * glyph, pad = glyph;
+        int cols = (w - 2 * margin - 2 * pad) / glyph, widest = 0;
+        if (cols > PAUSE_NOTICE_COLS_MAX) cols = PAUSE_NOTICE_COLS_MAX;
+        if (cols < 16) continue;
+        memset(n, 0, sizeof(*n));
+        if (!pause_notice_wrap(n, k_pause_notice_head, cols, 0)) continue;
+        if (why[0]) {
+            n->count++;                                  /* a blank line between paragraphs */
+            if (n->count >= PAUSE_NOTICE_LINES_MAX || !pause_notice_wrap(n, why, cols, 0)) continue;
+        }
+        n->count++;
+        if (n->count >= PAUSE_NOTICE_LINES_MAX || !pause_notice_wrap(n, k_pause_notice_hint, cols, 1))
+            continue;
+        n->glyph = glyph;
+        n->line_h = glyph + glyph / 2;
+        n->h = n->count * n->line_h - glyph / 2 + 2 * pad;
+        if (n->h > h - 2 * margin) continue;
+        for (int i = 0; i < n->count; i++) {
+            const int len = (int)strlen(n->line[i]);
+            if (len > widest) widest = len;
+        }
+        n->w = widest * glyph + 2 * pad;
+        n->x = (w - n->w) / 2;
+        n->y = (h - n->h) / 2;
+        return 1;
+    }
+    memset(n, 0, sizeof(*n));
+    return 0;
+}
+
+/* Draws the notice: a dark panel with a light edge, then its lines. 1 when every call drew. */
+static int pause_notice_paint(SDL_Renderer *ren, const PauseNotice *n) {
+    const SDL_FRect panel = { (float)n->x, (float)n->y, (float)n->w, (float)n->h };
+    const float scale = (float)(n->glyph / SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE);
+    int ok = 1;
+    ok &= SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    ok &= SDL_SetRenderDrawColor(ren, 24, 24, 28, 240);
+    ok &= SDL_RenderFillRect(ren, &panel);
+    ok &= SDL_SetRenderDrawColor(ren, 96, 96, 104, 255);
+    ok &= SDL_RenderRect(ren, &panel);
+    ok &= SDL_SetRenderScale(ren, scale, scale);
+    for (int i = 0; i < n->count; i++) {
+        if (!n->line[i][0]) continue;
+        if (n->dim[i]) ok &= SDL_SetRenderDrawColor(ren, 176, 176, 184, 255);
+        else ok &= SDL_SetRenderDrawColor(ren, 240, 240, 240, 255);
+        ok &= SDL_RenderDebugText(ren, (float)(n->x + n->glyph) / scale,
+                                  (float)(n->y + n->glyph + i * n->line_h) / scale, n->line[i]);
+    }
+    ok &= SDL_SetRenderScale(ren, 1.0f, 1.0f);
+    return ok;
+}
+
+/* While the pause has no pages: Esc or F1 (not a key's repeat) and the pad's back button (east)
+ * resume. Guide resumes from any pause (gui_pause_input). */
+static int pause_bare_key_resumes(const SDL_Event *ev) {
+    switch (ev->type) {
+    case SDL_EVENT_KEY_DOWN:
+        return !ev->key.repeat && (ev->key.key == SDLK_ESCAPE || ev->key.key == SDLK_F1);
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        return ev->gbutton.button == SDL_GAMEPAD_BUTTON_EAST;
+    default:
+        return 0;
+    }
+}
+#endif /* SR_SDL3VK */
 
 #ifdef _WIN32
 /* ---- the notice on the GDI window (#2151) -----------------------------------------------------
@@ -2526,8 +2680,10 @@ static uint64_t     s_pause_next_ns;
 static SDL_Surface  *s_pause_base;       /* the frozen frame under the scrim, at the window's size */
 static SDL_Surface  *s_pause_surface;    /* the overlay image: the base with the pages over it */
 static SDL_Renderer *s_pause_ren;        /* draws the pages into s_pause_surface */
-static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base alone (no SDL3_ttf or fonts) */
+static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
+static char         s_pause_host_error[256];  /* why the pages could not load: the notice's why */
+static int          s_pause_notice_unfit_reported;
 static NkOverlayControls s_pause_controls;
 /* The developer pages (#314), filled only in developer mode. */
 static NkOverlayVram s_pause_vram;
@@ -2929,6 +3085,21 @@ static int gui_pause_compose(int w, int h, int rgba) {
         if (drawn) SDL_RenderPresent(s_pause_ren);
         gui_pause_act(action);
         if (!drawn) return 0;
+    } else {
+        /* No pages: the notice says why and how to resume (#3403). */
+        PauseNotice notice;
+        float display_scale = 1.0f, pixels_per_point = 1.0f;
+        (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
+        if (!pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)) {
+            if (!s_pause_notice_unfit_reported) {
+                s_pause_notice_unfit_reported = 1;
+                fprintf(stderr, "SR_PAUSE: the notice that the menu is unavailable does not fit "
+                                "a %dx%d window; the pause shows the frozen frame only\n", w, h);
+            }
+            return 1;
+        }
+        if (!pause_notice_paint(s_pause_ren, &notice)) return 0;
+        SDL_RenderPresent(s_pause_ren);
     }
     return 1;
 }
@@ -2966,18 +3137,7 @@ static void gui_pause_input(const void *event, void *user) {
         }
         return;
     }
-    switch (ev->type) {
-    case SDL_EVENT_KEY_DOWN:
-        if (!ev->key.repeat && (ev->key.key == SDLK_ESCAPE || ev->key.key == SDLK_F1))
-            s_pause_resume = 1;
-        break;
-    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        if (ev->gbutton.button == SDL_GAMEPAD_BUTTON_EAST)
-            s_pause_resume = 1;
-        break;
-    default:
-        break;
-    }
+    if (pause_bare_key_resumes(ev)) s_pause_resume = 1;
 }
 #endif
 
@@ -3015,16 +3175,17 @@ void gui_pause_enter(void) {
     s_pause_vram.image = NULL;
     s_pause_vram.note = NULL;
     /* The pages load once, on the first pause: SDL3_ttf and the fonts come from the player's
-     * folder. Without them the pause shows the frozen frame alone, and says why once. */
+     * folder. Without them the pause shows the frozen frame with a notice of why (#3403), and
+     * the log says it once. */
     if (!s_pause_host && !s_pause_host_tried) {
-        char error[256];
         char ui_root[1024];
         s_pause_host_tried = 1;
-        s_pause_host = nk_overlay_host_create(gui_ui_root(ui_root, sizeof(ui_root)), error,
-                                              sizeof(error));
+        s_pause_host_error[0] = '\0';
+        s_pause_host = nk_overlay_host_create(gui_ui_root(ui_root, sizeof(ui_root)),
+                                              s_pause_host_error, sizeof(s_pause_host_error));
         if (!s_pause_host)
             fprintf(stderr, "SR_PAUSE: the overlay pages are unavailable (%s); the pause shows the "
-                            "frozen frame only\n", error);
+                            "frozen frame and says why\n", s_pause_host_error);
     }
     nk_overlay_host_open(s_pause_host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
                                            ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER);
@@ -3257,6 +3418,174 @@ static void selftest_pause_display_rows(void) {
     assert(s_selftest_fullscreen_calls == 2);
     assert(present_cap() == PRESENT_CAP_SCANOUT);
 }
+
+#ifdef SR_SDL3VK
+/* The pause without its menu (#3403): the notice gui_pause_compose draws when the pages cannot
+ * load. At each window size and display scale the player meets (1280 x 720 and 960 x 540, at 100 %
+ * and 150 %, and 1920 x 1080), every word of what happened, the host's reason and the keys to resume
+ * is on a whole line inside the window's margins, larger at 150 %; the paint changes only the panel
+ * and draws each line there. Each drawing is saved beside the binary for review
+ * (<binary>.pause_notice_<w>x<h>_<percent>.bmp). The keys the hint names resume a pause without
+ * pages, and nothing else does. */
+static void selftest_pause_notice_strip(const char *in, char *out, size_t size) {
+    size_t n = 0;
+    for (; *in && n + 1u < size; in++)
+        if (*in != ' ') out[n++] = *in;
+    out[n] = '\0';
+}
+
+static int selftest_pause_notice_text_px(const uint8_t *p) {
+    return (p[0] == 240 && p[1] == 240 && p[2] == 240) || (p[0] == 176 && p[1] == 176 && p[2] == 184);
+}
+
+static void selftest_pause_notice_layout_and_paint(const char *argv0) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        { 1280, 720, 1.0f }, { 960, 540, 1.0f }, { 1280, 720, 1.5f }, { 960, 540, 1.5f },
+        { 1920, 1080, 1.5f }, { 1920, 1080, 1.0f },
+    };
+    static const char *const reasons[] = {
+        /* nk_ui_ttf's words when the library is not beside the runtime: the case #3403 names */
+        "cannot load C:/Games/Some Port/runtime/SDL3_ttf.dll: The specified module could not be found.",
+        "the bundled UI font assets/fonts/ui/NotoSansJP-Regular.otf was not found",
+        /* a path with no space, longer than any line: broken inside the word, nothing lost */
+        "the UI font D:/Ports/SomePortWithAVeryLongFolderName/AndASecondLongFolderName/runtime/assets/"
+        "fonts/ui/AnotherFolderThatKeepsGoing/NotoSansJP-Regular.otf could not be read",
+        "out of memory",
+    };
+    PauseNotice n;
+    char want[1024], got[1024], joined[1024], why[PAUSE_NOTICE_WHY_MAX];
+    int glyph_100 = 0;
+
+    /* The why as the font draws it: a sentence, one '?' for a character outside ASCII. */
+    pause_notice_why("the UI font C:/Jos\xC3\xA9/x.ttf could not be read", why, sizeof(why));
+    assert(strcmp(why, "The UI font C:/Jos?/x.ttf could not be read.") == 0);
+    pause_notice_why("out of memory\n", why, sizeof(why));
+    assert(strcmp(why, "Out of memory.") == 0);
+    pause_notice_why("", why, sizeof(why));
+    assert(why[0] == '\0');
+
+    /* The hint names the keys that resume a pause with no pages; nothing else resumes it. */
+    assert(strstr(k_pause_notice_hint, "Esc") && strstr(k_pause_notice_hint, "F1") &&
+           strstr(k_pause_notice_hint, "Guide"));
+    {
+        SDL_Event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = SDL_EVENT_KEY_DOWN;
+        ev.key.key = SDLK_ESCAPE;
+        assert(pause_bare_key_resumes(&ev));
+        ev.key.key = SDLK_F1;
+        assert(pause_bare_key_resumes(&ev));
+        ev.key.repeat = true;
+        assert(!pause_bare_key_resumes(&ev));
+        ev.key.repeat = false;
+        ev.key.key = SDLK_A;
+        assert(!pause_bare_key_resumes(&ev));
+        ev.type = SDL_EVENT_KEY_UP;
+        ev.key.key = SDLK_ESCAPE;
+        assert(!pause_bare_key_resumes(&ev));
+        memset(&ev, 0, sizeof(ev));
+        ev.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        ev.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
+        assert(pause_bare_key_resumes(&ev));
+        ev.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+        assert(!pause_bare_key_resumes(&ev));
+    }
+
+    for (size_t r = 0; r < sizeof(reasons) / sizeof(reasons[0]); r++) {
+        pause_notice_why(reasons[r], why, sizeof(why));
+        (void)snprintf(joined, sizeof(joined), "%s%s%s", k_pause_notice_head, why, k_pause_notice_hint);
+        selftest_pause_notice_strip(joined, want, sizeof(want));
+        for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+            const int w = sizes[s].w, h = sizes[s].h;
+            assert(pause_notice_layout(&n, w, h, sizes[s].scale, reasons[r]));
+            /* Readable: at least twice the font's own size; larger at 150 % than at 100 %. */
+            assert(n.glyph >= 2 * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE);
+            assert(n.glyph % SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE == 0);
+            if (w == 1280 && sizes[s].scale == 1.0f) glyph_100 = n.glyph;
+            if (w == 1280 && sizes[s].scale == 1.5f) assert(n.glyph > glyph_100 && glyph_100 > 0);
+            /* Inside the window's margins (two cells), every line inside the panel's padding. */
+            assert(n.x >= 2 * n.glyph && n.y >= 2 * n.glyph);
+            assert(n.x + n.w <= w - 2 * n.glyph && n.y + n.h <= h - 2 * n.glyph);
+            assert(n.count >= 3 && n.count <= PAUSE_NOTICE_LINES_MAX);
+            assert(n.glyph + n.count * n.line_h - n.glyph / 2 + n.glyph <= n.h);
+            joined[0] = '\0';
+            for (int i = 0; i < n.count; i++) {
+                const int len = (int)strlen(n.line[i]);
+                assert(len <= PAUSE_NOTICE_COLS_MAX && len * n.glyph + 2 * n.glyph <= n.w);
+                assert(!len || (n.line[i][0] != ' ' && n.line[i][len - 1] != ' '));
+                (void)strncat(joined, n.line[i], sizeof(joined) - strlen(joined) - 1u);
+            }
+            /* Every word, in order: what happened, why, then the keys (the hint, drawn dimmer). */
+            selftest_pause_notice_strip(joined, got, sizeof(got));
+            assert(strcmp(got, want) == 0);
+            assert(strncmp(n.line[0], "The game is paused", 18) == 0 && !n.dim[0]);
+            assert(n.dim[n.count - 1] && !n.dim[0]);
+            assert(strstr(n.line[n.count - 1], "resumes the game."));
+
+            /* Painted over a stand-in for the frozen frame under the scrim: no channel above 0x80,
+             * so no pixel of it is a text colour. */
+            SDL_Surface *surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
+            assert(surface);
+            for (int y = 0; y < h; y++) {
+                uint8_t *row = (uint8_t *)surface->pixels + (size_t)y * (size_t)surface->pitch;
+                for (int x = 0; x < w; x++) {
+                    row[4 * x + 0] = (uint8_t)(16 + ((x * 96) / w));
+                    row[4 * x + 1] = (uint8_t)(16 + ((y * 64) / h) + (((x / 64) + (y / 64)) & 1) * 24);
+                    row[4 * x + 2] = (uint8_t)(48 + ((x + y) & 31));
+                    row[4 * x + 3] = 255;
+                }
+            }
+            const size_t bytes = (size_t)surface->pitch * (size_t)h;
+            uint8_t *before = (uint8_t *)malloc(bytes);
+            assert(before);
+            memcpy(before, surface->pixels, bytes);
+            SDL_Renderer *ren = SDL_CreateSoftwareRenderer(surface);
+            assert(ren);
+            assert(pause_notice_paint(ren, &n));
+            SDL_RenderPresent(ren);
+            for (int y = 0; y < h; y++) {
+                const uint8_t *row = (const uint8_t *)surface->pixels + (size_t)y * (size_t)surface->pitch;
+                const uint8_t *old = before + (size_t)y * (size_t)surface->pitch;
+                for (int x = 0; x < w; x++) {
+                    const int inside = x >= n.x && x < n.x + n.w && y >= n.y && y < n.y + n.h;
+                    if (!inside) assert(memcmp(row + 4 * x, old + 4 * x, 4) == 0);
+                }
+            }
+            for (int i = 0; i < n.count; i++) {
+                const int top = n.y + n.glyph + i * n.line_h;
+                const int left = n.x + n.glyph, right = left + (int)strlen(n.line[i]) * n.glyph;
+                int text = 0;
+                for (int y = top - n.glyph / 4; y < top + n.glyph + n.glyph / 4; y++) {
+                    const uint8_t *row = (const uint8_t *)surface->pixels + (size_t)y * (size_t)surface->pitch;
+                    for (int x = n.x; x < n.x + n.w; x++) {
+                        if (!selftest_pause_notice_text_px(row + 4 * x)) continue;
+                        /* text only in its line's cells */
+                        assert(y >= top && y < top + n.glyph && x >= left && x < right);
+                        text++;
+                    }
+                }
+                assert(n.line[i][0] ? text > 0 : text == 0);
+            }
+            if (r == 0) {
+                char path[1024];
+                (void)snprintf(path, sizeof(path), "%s.pause_notice_%dx%d_%d.bmp", argv0, w, h,
+                               (int)(sizes[s].scale * 100.0f + 0.5f));
+                if (!SDL_SaveBMP(surface, path))
+                    fprintf(stderr, "gui-present-selftest: could not save %s: %s\n", path, SDL_GetError());
+            }
+            SDL_DestroyRenderer(ren);
+            SDL_DestroySurface(surface);
+            free(before);
+        }
+    }
+
+    /* With no reason the notice still says what happened and how to resume. */
+    assert(pause_notice_layout(&n, 960, 540, 1.0f, ""));
+    assert(n.count == 3 && n.line[1][0] == '\0' && n.dim[2]);
+    /* A window too small for any line says so to the caller, which logs it. */
+    assert(!pause_notice_layout(&n, 120, 80, 1.0f, reasons[0]));
+}
+#endif
 
 /* Small deterministic generator (the PCG32 output step over an LCG state) for jitter
  * that is not a repeating pattern. */
@@ -4740,6 +5069,9 @@ int main(int argc, char **argv) {
 
     selftest_pacing_changes_while_running();
     selftest_pause_display_rows();
+#ifdef SR_SDL3VK
+    selftest_pause_notice_layout_and_paint(argv[0]);
+#endif
 
     selftest_jittered_scanout_flips_are_all_presented();
     selftest_two_flips_per_scanout_present_once_per_scanout();
