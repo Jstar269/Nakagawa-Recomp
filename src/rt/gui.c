@@ -3098,7 +3098,12 @@ static int gui_pause_compose(int w, int h, int rgba) {
             }
             return 1;
         }
-        if (!pause_notice_paint(s_pause_ren, &notice)) return 0;
+        if (!pause_notice_paint(s_pause_ren, &notice)) {
+            /* The notice may have drawn part of its panel before failing. */
+            SDL_FlushRenderer(s_pause_ren);
+            if (!SDL_BlitSurface(s_pause_base, NULL, s_pause_surface, NULL)) return 0;
+            return 1;
+        }
         SDL_RenderPresent(s_pause_ren);
     }
     return 1;
