@@ -807,7 +807,12 @@ static _Alignas(SR_CTR_PAGE_BYTES) unsigned char storage[MAX_BACKINGS][MAX_STACK
 static SrCoro *s_stack_slots;
 static int s_stack_arena_lock = 1, s_stack_arena_ready;
 static int defect, released, maps, allocator_inits;
-static struct { size_t bytes; uintptr_t alias; } backings[MAX_BACKINGS];
+static struct {
+    size_t bytes;
+    uintptr_t alias;
+    uint32_t perm;
+    unsigned unmap_calls;
+} backings[MAX_BACKINGS];
 
 static void LightLock_Lock(int *lock) { if (*lock != 1) exit(20); *lock = 0; }
 static void LightLock_Unlock(int *lock) { if (*lock != 0) exit(21); *lock = 1; }
@@ -821,6 +826,8 @@ static void *memalign(size_t alignment, size_t bytes) {
     for (int i = 0; i < MAX_BACKINGS; ++i) {
         if (backings[i].bytes) continue;
         backings[i].bytes = bytes;
+        backings[i].perm = MEMPERM_READWRITE;
+        backings[i].unmap_calls = 0;
         return storage[i];
     }
     return NULL;
@@ -828,6 +835,7 @@ static void *memalign(size_t alignment, size_t bytes) {
 static void release_bytes(void *p) {
     for (int i = 0; i < MAX_BACKINGS; ++i) {
         if (p != storage[i] || !backings[i].bytes || backings[i].alias) continue;
+        if (backings[i].perm != MEMPERM_READWRITE) exit(26);
         backings[i].bytes = 0;
         ++released;
         return;
@@ -846,9 +854,16 @@ static Result svcControlMemory(uint32_t *out, uintptr_t dst, uintptr_t src, size
             ++maps;
             if (defect == 14) return -1;
         } else {
-            if (backings[i].alias != dst || defect == 4 || (defect == 6 && perm != MEMPERM_READWRITE))
+            ++backings[i].unmap_calls;
+            if (defect == 16 && backings[i].unmap_calls > 1) exit(25);
+            if (backings[i].alias != dst || defect == 4 ||
+                (defect == 6 && backings[i].unmap_calls == 1))
                 return -1;
             if (defect != 13) backings[i].alias = 0;
+            /* The New 3DS reported PRIVATE with the unmap permission, even
+             * when passing zero returned success. Apply that result here. */
+            if (defect == 6 || defect == 15) backings[i].perm = perm;
+            if (defect == 16) return -1;
         }
         *out = defect == 5 && op == MEMOP_MAP ? 0 : (uint32_t)dst;
         return 0;
@@ -865,7 +880,7 @@ static Result svcQueryMemory(MemInfo *info, PageInfo *page, uintptr_t p) {
             /* Source descriptors can retain RW after MAP. The usable stack is elsewhere. */
             MemState state = alias ? MEMSTATE_ALIASED : MEMSTATE_PRIVATE;
             if (defect == 3) state = MEMSTATE_ALIAS;
-            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, MEMPERM_READWRITE, state};
+            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, backings[i].perm, state};
             return 0;
         }
         if (alias && p - alias < bytes) {
@@ -911,7 +926,8 @@ int main(int argc, char **argv) {
     }
     if (ctr_allocate_stack(&c)) {
         if (defect && defect != 4 && defect != 5 && defect != 6 &&
-            defect != 10 && defect != 12 && defect != 13) return 3;
+            defect != 10 && defect != 12 && defect != 13 &&
+            defect != 15 && defect != 16) return 3;
         if ((uintptr_t)c.stack != SR_CTR_STACK_ARENA_BEGIN + SR_CORO_STACK_GUARD_BYTES ||
             c.map != storage[0] || c.map_size != MAX_STACK_BYTES || maps != 1) return 5;
         ((uint8_t *)c.stack)[c.stack_size - 192] = 0;
@@ -943,6 +959,8 @@ int main(int argc, char **argv) {
             return 16;
         }
         ctr_release_stack(&c);
+        if (defect == 6 && backings[0].unmap_calls != 2) return 17;
+        if (defect == 15 && backings[0].unmap_calls != 1) return 18;
     } else if (!defect || defect == 4 || defect == 5 || defect == 6 ||
                defect == 10 || defect >= 12) return 9;
     int expected_maps = defect == 10 ? 6 : (defect != 1 && defect != 3 && defect != 7 && defect != 9);
@@ -969,6 +987,7 @@ int main(int argc, char **argv) {
                 (11, 0, "LITE_STACK_SIZE_INVALID"), (12, 1, "LITE_STACK_SLOT_NOT_OWNED"),
                 (13, 1, "LITE_STACK_GUARD_UNMAP_FAILED"),
                 (14, 1, "LITE_STACK_GUARD_MAP_STATE_UNCERTAIN"),
+                (15, 0, ""), (16, 1, "LITE_STACK_GUARD_UNMAP_FAILED"),
             ):
                 with self.subTest(defect=defect):
                     run = subprocess.run([str(exe), str(defect)], capture_output=True, text=True)

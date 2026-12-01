@@ -654,8 +654,10 @@ static void ctr_release_stack(SrCoro *c) {
     }
     uint32_t out;
     uintptr_t alias = (uintptr_t)c->stack, backing = (uintptr_t)c->map;
-    Result rc = svcControlMemory(&out, alias, backing, c->map_size, MEMOP_UNMAP, 0);
-    /* Retry with the original permissions only if the mirror is still intact. */
+    /* UNMAP applies these permissions to the restored backing. It must be
+     * writable again before handing it back to the heap allocator. */
+    Result rc = svcControlMemory(&out, alias, backing, c->map_size, MEMOP_UNMAP, MEMPERM_READWRITE);
+    /* Retry once with the same permissions only if the mirror is intact. */
     if (R_FAILED(rc) && ctr_check_span(alias, c->map_size, MEMPERM_READWRITE, MEMSTATE_ALIAS))
         rc = svcControlMemory(&out, alias, backing, c->map_size, MEMOP_UNMAP, MEMPERM_READWRITE);
     if (R_FAILED(rc) || !ctr_check_span(alias, c->map_size, 0, MEMSTATE_FREE) ||
