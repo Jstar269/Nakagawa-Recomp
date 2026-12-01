@@ -9156,14 +9156,15 @@ class TestExecutableReaderBounds(_SynthTimingElfFixture):
                 return handle
 
             # Exact limit accepted for _executable_view and --publish.
-            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact), \
+            # create=True: a reader without the limit fails on its unbounded read below, not on this patch.
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact, create=True), \
                     mock.patch.object(Path, "open", wrapped_open):
                 _words, _imports, _starts, sha = enhancement_package._executable_view(draft_elf_path)
                 self.assertEqual(sha, hashlib.sha256(draft_elf_bytes).hexdigest())
             self.assertEqual(requested, [draft_exact + 1])
 
             requested.clear()
-            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact), \
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact, create=True), \
                     mock.patch.object(Path, "open", wrapped_open):
                 with mock.patch("sys.stdout", new=StringIO()):
                     rc = enhancement_package.main([
@@ -9176,7 +9177,7 @@ class TestExecutableReaderBounds(_SynthTimingElfFixture):
 
             # One byte over the limit refused by _executable_view and --draft.
             requested.clear()
-            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact - 1), \
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", draft_exact - 1, create=True), \
                     mock.patch.object(Path, "open", wrapped_open):
                 with self.assertRaisesRegex(EnhancementPackageError, "exceeds the .* ELF input limit"):
                     enhancement_package._executable_view(draft_elf_path)
@@ -9194,7 +9195,7 @@ class TestExecutableReaderBounds(_SynthTimingElfFixture):
 
             # One byte over the limit refused by --publish.
             requested.clear()
-            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact - 1), \
+            with mock.patch.object(enhancement_package, "MAX_EXECUTABLE_BYTES", pub_exact - 1, create=True), \
                     mock.patch.object(Path, "open", wrapped_open):
                 err_pub = StringIO()
                 with mock.patch("sys.stderr", new=err_pub):

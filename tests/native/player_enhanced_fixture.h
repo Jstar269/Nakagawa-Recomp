@@ -57,6 +57,8 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
      "Redraws textures with xBRZ. Uses GPU memory. Save pictures show it too."},
     {"Smart 2D filter", "Off",
      "Sharp HUD art above 1x, but soft text turns blocky. Save pictures show it too."},
+    {"32-bit depth", "Off",
+     "Less flicker where far surfaces meet. Uses GPU memory; the game receives changed pictures."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];
