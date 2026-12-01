@@ -9,7 +9,7 @@
  *
  * Adapted in part from pataport (https://github.com/AlessioGiacobbe/pataport,
  * GPL-3.0-or-later), revision 8c47d59a93d52e25e4611635311ae8b0e7428bd5,
- * src/rt/msgdialog_overlay.h by Danilo Civati and Alessio Giacobbe: the shape and the names
+ * src/rt/msgdialog_overlay.h by Danilo Civati: the shape and the names
  * of the instance API (reset, open, press, pad) and of the session API (open request, poll,
  * abandon, active, view), and the rule that the held pad state outlives a request. Modified
  * for Nakagawa Recomp, November 2026: the save list, its questions, the policy and the
@@ -39,6 +39,7 @@
 #define SR_DIALOG_UI_H
 
 #include <stdint.h>
+#include <string.h>
 
 #include "msgdialog_overlay.h"
 
@@ -47,8 +48,13 @@
 /* Whether a dialog should wait on a person. `setting` is SR_DIALOG_UI: "0" never, any other
  * value always, unset or empty the default: only with a person at a visible window
  * (`interactive`, gui_interactive), which is not hidden and not driven by automation. The
- * caller still needs a presenter that can draw the dialog. */
-int dialog_ui_wanted(const char *setting, int interactive, int window_hidden, int automation);
+ * caller still needs a presenter that can draw the dialog. Inline, so the presenter's selftest
+ * (gui-present-selftest), which links no dialog code, compiles the rule it wires up. */
+static inline int dialog_ui_wanted(const char *setting, int interactive, int window_hidden,
+                                   int automation) {
+    if (setting && setting[0]) return strcmp(setting, "0") != 0;
+    return interactive && !window_hidden && !automation;
+}
 
 /* ---- the save list chooser: instance API, no host dependency ---------------------------- */
 

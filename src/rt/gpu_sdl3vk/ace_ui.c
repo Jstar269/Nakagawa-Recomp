@@ -649,7 +649,7 @@ static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverl
  * at a character, with an ellipsis, when it is wider. The longest prefix that fits is found by
  * halving, so a row costs a handful of measurements a frame. */
 static const char *fit_line(NkUi *ui, const char *text, const NkUiTextStyle *style, float width) {
-    static const char ellipsis[] = "â¦";
+    static const char ellipsis[] = "\xE2\x80\xA6";
     char run[1024];
     size_t ends[160];                    /* the end of each character, in bytes */
     size_t count = 0, n = 0;
@@ -673,10 +673,11 @@ static const char *fit_line(NkUi *ui, const char *text, const NkUiTextStyle *sty
     return nk_ui_frame_text(ui, run);
 }
 
-/* The row's words: the save's own title, else its saveName; a row with no save says so. */
+/* The row's words: the save's own title, else its saveName (a save named by the game name
+ * alone has neither); a row with no save says so. */
 static const char *save_list_title(const SaveListEntry *e) {
     if (!e->exists) return "Empty";
-    return e->title[0] ? e->title : e->name;
+    return e->title[0] ? e->title : e->name[0] ? e->name : "Save data";
 }
 
 /* The save list: what choosing a row does, where the cursor is among the rows, the rows around

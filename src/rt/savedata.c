@@ -2981,23 +2981,6 @@ typedef struct {
     int keep_previous;      /* an automatic LISTSAVE onto an existing save keeps what it replaces */
 } SaveChoice;
 
-/* The choice a person made on the in-window save list (dialog_ui.h, #3389), for the list-mode
- * operation that runs next: a row's saveName, or a cancel. sr_savedata_execute_sized takes it
- * once, so it never reaches a later operation. */
-typedef struct {
-    int set;
-    int cancel;
-    char name[24];
-} SavePersonChoice;
-static SavePersonChoice s_list_person;
-
-void sr_savedata_list_person_choice(const char *name) {
-    memset(&s_list_person, 0, sizeof(s_list_person));
-    s_list_person.set = 1;
-    s_list_person.cancel = name == NULL;
-    if (name) snprintf(s_list_person.name, sizeof(s_list_person.name), "%s", name);
-}
-
 /* The rows of a list-mode dialog (the rule is resolve_save's, below): `*entries_out` counts the
  * saveNameList names read, `*count_out` the rows they give. Returns 0, or the mode's parameter
  * error when a list entry is not readable. */
@@ -3052,10 +3035,9 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
  * in sorted directory order, that the list does not already hold. The cursor starts on the row
  * the focus field names.
  *
- * A person at the window chooses on the in-window list (dialog_ui.h, #3389): `person` is that
- * choice, a row to load, to save to (they confirmed an overwrite, so nothing is kept) or to
- * delete (they confirmed it), or a cancel; a row that is no longer listed cancels. With no
- * person (a hidden, headless or automated run), SR_SAVEDATA_LIST_SELECT picks: a saveName
+ * This is the path with nobody at the window (a hidden, headless or automated run). A person's
+ * choice on the in-window list never comes through here: it acts on the list as it was opened
+ * (sr_savedata_execute_list_choice, below). Here SR_SAVEDATA_LIST_SELECT picks: a saveName
  * chooses that row, CANCEL (or a name that is not a row) cancels. Without it:
  *  - LISTLOAD loads the focus row, as a person pressing X at once would;
  *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
@@ -3065,8 +3047,7 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
  * yields no row, uses saveName. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed
  * save (the dialog's "There is no data"), or an unreadable list. */
 static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
-                             char *save, int cap, SaveChoice *choice,
-                             const SavePersonChoice *person) {
+                             char *save, int cap, SaveChoice *choice) {
     memset(choice, 0, sizeof(*choice));
     rd_cstr(param + SDP_saveName, save, cap);
     const int isList = (mode == SD_LISTLOAD || mode == SD_LISTSAVE || mode == SD_LISTDELETE);
@@ -3098,23 +3079,6 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
     }
     size_t pick = save_list_focus(rows, count, focus, save);
     const char *select = getenv("SR_SAVEDATA_LIST_SELECT");
-    if (person && person->set) {
-        size_t chosen = count;
-        for (size_t i = 0; !person->cancel && i < count; i++)
-            if (!strcmp(rows[i].name, person->name)) chosen = i;
-        if (chosen == count) {
-            fprintf(stderr, "savedata: %s cancelled on the in-window list (%zu rows)%s\n", mode_name,
-                    count, person->cancel ? "" : ": the chosen row is no longer listed");
-            choice->cancel = 1;
-            return 0;
-        }
-        snprintf(save, (size_t)cap, "%s", rows[chosen].name);
-        fprintf(stderr, "savedata: %s list of %zu rows: the person chose row %zu '%s'%s\n", mode_name,
-                count, chosen, save,
-                mode == SD_LISTSAVE && rows[chosen].exists ? " and confirmed the overwrite"
-                    : mode == SD_LISTDELETE ? " and confirmed the delete" : "");
-        return 0;
-    }
     if (select && *select) {
         size_t chosen = count;
         for (size_t i = 0; strcmp(select, "CANCEL") != 0 && i < count; i++)
@@ -3248,33 +3212,74 @@ static void save_list_title(const char *dir, char *out, size_t cap) {
     free(b);
 }
 
+/* ---- the in-window list acts on what it showed (#3389) -----------------------------------------
+ * The list stays open for as long as the person takes, and the game keeps running under it. So
+ * everything a choice depends on is captured when the list opens: the mode, the game name, the
+ * rows and whether each held a save, and the bytes of the parameter block and of the
+ * saveNameList. A choice is then carried out from this snapshot, never from a second reading of
+ * the guest's words (sr_savedata_execute_list_choice). */
+#define SAVEDATA_PARAM_MAX 0x600u
+typedef struct {
+    int open;
+    uint32_t param, size, mode;
+    char game[16];
+    size_t count;
+    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+    uint8_t block[SAVEDATA_PARAM_MAX];                 /* the block, `size` bytes */
+    uint32_t list;                                     /* saveNameList, or 0 */
+    uint32_t list_bytes;                               /* its entries, the "" that ends them included */
+    uint8_t list_raw[(SAVEDATA_MAX_FILE_ENTRIES + 1u) * SAVEDATA_LIST_ENTRY];
+} SaveListSnapshot;
+static SaveListSnapshot s_list_open;
+
+/* Whether the guest's block and list still hold the bytes the list was opened on. */
+static int save_list_unchanged(const SaveListSnapshot *snap) {
+    if (!sr_guest_span_readable(snap->param, snap->size)) return 0;
+    for (uint32_t i = 0; i < snap->size; i++)
+        if (MEM_R8(snap->param + i) != snap->block[i]) return 0;
+    if (!snap->list_bytes) return 1;
+    if (!sr_guest_span_readable(snap->list, snap->list_bytes)) return 0;
+    for (uint32_t i = 0; i < snap->list_bytes; i++)
+        if (MEM_R8(snap->list + i) != snap->list_raw[i]) return 0;
+    return 1;
+}
+
 /* The rows of a list-mode dialog a person can choose from, for the in-window list (dialog_ui.h):
  * the same rows, in the same order, with the cursor on the same row as the operation itself
- * would use (resolve_save). Returns the number of rows written to `out` (at most `max`), with
- * the mode in *mode_out (4 LISTLOAD, 5 LISTSAVE, 6 LISTDELETE) and the focus row in *focus_out.
- * 0 when there is nothing to choose and the operation should simply run: another mode, no list,
- * no row, an unreadable block or list, SR_SAVEDATA_LIST_SELECT set, or the Memory Stick busy
- * (the operation then reports that itself). Reads the Memory Stick under the root lock; writes
- * nothing to the guest. */
+ * would use (resolve_save). A list dialog whose saveNameList is absent or empty would act on
+ * saveName; with a person at the window it shows that one save as its only row, so a delete or
+ * an overwrite there is asked about like any other (LISTLOAD and LISTDELETE only when the save
+ * exists). Returns the number of rows written to `out` (at most `max`), with the mode in
+ * *mode_out (4 LISTLOAD, 5 LISTSAVE, 6 LISTDELETE) and the focus row in *focus_out, and keeps
+ * the snapshot the choice will act on. 0 when there is nothing to choose and the operation
+ * should simply run: another mode, no row, an unreadable block or list, SR_SAVEDATA_LIST_SELECT
+ * set, or the Memory Stick busy (the operation then reports that itself). Reads the Memory
+ * Stick under the root lock; writes nothing to the guest. */
 int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, SaveListEntry *out,
                           int max, int *focus_out) {
+    SaveListSnapshot *snap = &s_list_open;
+    snap->open = 0;
     if (!param || !out || max <= 0 || (size != 0x5c8u && size != 0x5dcu && size != 0x600u) ||
         !sr_guest_span_readable(param, size)) return 0;
     const uint32_t mode = MEM_R32(param + SDP_mode);
     if (mode != SD_LISTLOAD && mode != SD_LISTSAVE && mode != SD_LISTDELETE) return 0;
     const uint32_t list = MEM_R32(param + SDP_saveNameList);
     const char *select = getenv("SR_SAVEDATA_LIST_SELECT");
-    if (!list || (select && *select) || s_sd_flight.active) return 0;
+    if ((select && *select) || s_sd_flight.active) return 0;
     char game[16], save[24], dir[PATH_MAX];
     rd_cstr(param + SDP_gameName, game, 14);
     rd_cstr(param + SDP_saveName, save, 21);
     if (!strcmp(save, "<>")) save[0] = 0;
     const int lock = savedata_lock(0);
     if (lock == SD_LOCK_BUSY) return 0;
-    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
     size_t count = 0, entries = 0;
-    const uint32_t refused = save_list_rows(list, mode, game, rows, &count, &entries);
-    if (refused || !entries || !count) {
+    const uint32_t refused = list ? save_list_rows(list, mode, game, snap->rows, &count, &entries) : 0u;
+    if (!refused && !entries) {
+        /* No list: the one save the operation would act on is the list. */
+        save_list_add(&snap->rows[0], game, save);
+        count = snap->rows[0].exists || mode == SD_LISTSAVE ? 1u : 0u;
+    }
+    if (refused || !count) {
         savedata_unlock(lock);
         return 0;
     }
@@ -3283,35 +3288,45 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
     for (size_t i = 0; i < count; i++) {
         SaveListEntry *e = &out[i];
         memset(e, 0, sizeof(*e));
-        snprintf(e->name, sizeof(e->name), "%s", rows[i].name);
-        e->exists = rows[i].exists;
-        if (!e->exists || !save_dir(dir, sizeof(dir), game, rows[i].name)) continue;
+        snprintf(e->name, sizeof(e->name), "%s", snap->rows[i].name);
+        e->exists = snap->rows[i].exists;
+        if (!e->exists || !save_dir(dir, sizeof(dir), game, snap->rows[i].name)) continue;
         save_list_title(dir, e->title, sizeof(e->title));
         SdCivilTime c;
-        sd_civil_time(rows[i].time, &c);
+        sd_civil_time(snap->rows[i].time, &c);
         if (c.year)
             snprintf(e->when, sizeof(e->when), "%04d-%02d-%02d %02d:%02d", (int)c.year, (int)c.month,
                      (int)c.day, (int)c.hour, (int)c.minute);
     }
     savedata_unlock(lock);
+    /* The snapshot. A list longer than the dialog can hold, or one that stops being readable,
+     * opens no list: the operation runs as it does with nobody at the window. */
+    const uint32_t list_bytes = entries
+        ? (uint32_t)(entries < SAVEDATA_MAX_FILE_ENTRIES ? entries + 1u : entries) * SAVEDATA_LIST_ENTRY : 0u;
+    if (list_bytes && !sr_guest_span_readable(list, list_bytes)) return 0;
+    for (uint32_t i = 0; i < size; i++) snap->block[i] = MEM_R8(param + i);
+    for (uint32_t i = 0; i < list_bytes; i++) snap->list_raw[i] = MEM_R8(list + i);
+    snap->param = param;
+    snap->size = size;
+    snap->mode = mode;
+    snprintf(snap->game, sizeof(snap->game), "%s", game);
+    snap->count = count;
+    snap->list = list_bytes ? list : 0u;
+    snap->list_bytes = list_bytes;
+    snap->open = 1;
     *mode_out = mode;
-    *focus_out = (int)save_list_focus(rows, count, focus, save);
+    *focus_out = (int)save_list_focus(snap->rows, count, focus, save);
     return (int)count;
 }
 
-/* size is the parameter block's own size word, one of the three versions InitStart accepts
- * (0x5c8, 0x5dc, 0x600; pspautotests e2d098fc): nothing past it is read or written. The whole
- * operation runs under the root lock (savedata_lock). */
-uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
-    if (!param || (size != 0x5c8u && size != 0x5dcu && size != 0x600u) ||
-        !sr_guest_span_readable(param, size) || !sr_guest_span_writable(param, size)) return 0x80110381u;
-    uint32_t mode = MEM_R32(param + SDP_mode);
-    char game[16], save[24];
+/* One savedata operation under the root lock (savedata_lock). `chosen` is the row a person chose
+ * on the in-window list, already checked against the list as it was opened; NULL resolves the
+ * save from the block (resolve_save). `chosen_held_save` says whether that row held a save
+ * when the person chose it. */
+static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const char *game,
+                             const char *chosen, int chosen_held_save) {
+    char save[24];
     SaveChoice choice;
-    /* The person's list choice is for this operation only, whatever becomes of it. */
-    const SavePersonChoice person = s_list_person;
-    memset(&s_list_person, 0, sizeof(s_list_person));
-    rd_cstr(param + SDP_gameName, game, 14);
     const int writes = mode == SD_AUTOSAVE || mode == SD_SAVE || mode == SD_LISTSAVE ||
                        mode == SD_MAKEDATA || mode == SD_MAKEDATASECURE ||
                        mode == SD_WRITEDATA || mode == SD_WRITEDATASECURE;
@@ -3330,13 +3345,95 @@ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
     s_sd_flight.owner = sched_current_uid();
     s_sd_flight.mode = mode;
     s_sd_flight.lock = lock;
-    uint32_t r = resolve_save(param, size, mode, game, save, 21, &choice, &person);
+    uint32_t r = 0;
+    if (chosen) {
+        char dir[PATH_MAX];
+        memset(&choice, 0, sizeof(choice));
+        snprintf(save, sizeof(save), "%s", chosen);
+        /* The person confirmed an overwrite only for a row that showed a save. A row that was
+         * empty then and holds one now was filled behind the list: the version this save
+         * replaces is kept, as for a save nobody was asked about. */
+        if (mode == SD_LISTSAVE && !chosen_held_save && save_dir(dir, sizeof(dir), game, save) &&
+            dir_exists(dir))
+            choice.keep_previous = 1;
+    } else {
+        r = resolve_save(param, size, mode, game, save, 21, &choice);
+    }
     if (sdlog()) fprintf(stderr, "savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
     if (!r) r = choice.cancel ? SAVEDATA_DIALOG_RESULT_CANCEL
                               : savedata_dispatch(param, size, mode, game, save, &choice);
     memset(&s_sd_flight, 0, sizeof(s_sd_flight));
     savedata_unlock(lock);
     return r;
+}
+
+/* size is the parameter block's own size word, one of the three versions InitStart accepts
+ * (0x5c8, 0x5dc, 0x600; pspautotests e2d098fc): nothing past it is read or written. The whole
+ * operation runs under the root lock (savedata_lock). */
+uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
+    if (!param || (size != 0x5c8u && size != 0x5dcu && size != 0x600u) ||
+        !sr_guest_span_readable(param, size) || !sr_guest_span_writable(param, size)) return 0x80110381u;
+    const uint32_t mode = MEM_R32(param + SDP_mode);
+    char game[16];
+    rd_cstr(param + SDP_gameName, game, 14);
+    return savedata_run(param, size, mode, game, NULL, 0);
+}
+
+/* Carry out what a person chose on the in-window list: `name` is the row's saveName, or NULL
+ * for a cancel. The mode, the game name and the row come from the snapshot taken when the list
+ * opened (sr_savedata_list_rows), never from the block as it is now.
+ *
+ *  - A cancel finishes CANCEL before anything of the guest's is read.
+ *  - A name that was not a row of that list finishes CANCEL.
+ *  - A block or a saveNameList whose bytes differ from the snapshot finishes CANCEL, named on
+ *    stderr, and nothing is loaded, saved or deleted. The operation still takes its buffers,
+ *    sizes and texts from the block, so a block that changed under the dialog no longer
+ *    describes what the person was shown and confirmed; a cancel changes nothing on the Memory
+ *    Stick and is an answer every title already handles. What a PSP does with a block rewritten
+ *    during the dialog is UNMEASURED.
+ *
+ * So a cancel is always a cancel, and a load never becomes a delete or an overwrite, whatever
+ * the guest writes while the list is open. */
+uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const char *name) {
+    static SaveListSnapshot snap;                      /* scheduler thread only, like the dialog */
+    static const char *const mode_names[] = { "LISTLOAD", "LISTSAVE", "LISTDELETE" };
+    snap = s_list_open;
+    s_list_open.open = 0;                              /* a choice is for one operation only */
+    if (!snap.open || snap.param != param || snap.size != size) {
+        fprintf(stderr, "savedata: a list choice arrived with no open list for block 0x%08" PRIx32
+                "; cancelled\n", param);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    const char *mode_name = mode_names[snap.mode - SD_LISTLOAD];
+    if (!name) {
+        fprintf(stderr, "savedata: %s cancelled on the in-window list (%zu rows)\n", mode_name,
+                snap.count);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    size_t chosen = snap.count;
+    for (size_t i = 0; i < snap.count; i++)
+        if (!strcmp(snap.rows[i].name, name)) chosen = i;
+    if (chosen == snap.count) {
+        fprintf(stderr, "savedata: %s cancelled: '%s' was not a row of the list\n", mode_name, name);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    if (!sr_guest_span_writable(param, size) || !save_list_unchanged(&snap)) {
+        fprintf(stderr, "savedata: %s cancelled: the game changed its parameter block or save list "
+                "while the list was open (mode word now %" PRIu32 "); nothing is loaded, saved or "
+                "deleted\n", mode_name,
+                sr_guest_span_readable(param, size) ? MEM_R32(param + SDP_mode) : 0u);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    fprintf(stderr, "savedata: %s list of %zu rows: the person chose row %zu '%s'%s\n", mode_name,
+            snap.count, chosen, snap.rows[chosen].name,
+            snap.mode == SD_LISTSAVE && snap.rows[chosen].exists ? " and confirmed the overwrite"
+                : snap.mode == SD_LISTDELETE ? " and confirmed the delete" : "");
+    /* The operation can hand the CPU to another thread (savedata_preempt_point): it works on
+     * its own copies, not on the static snapshot. */
+    char game[16], save[24];
+    snprintf(game, sizeof(game), "%s", snap.game);
+    snprintf(save, sizeof(save), "%s", snap.rows[chosen].name);
+    return savedata_run(param, size, snap.mode, game, save, snap.rows[chosen].exists);
 }
 
 /* Internal callers pass a full-sized (0x600-byte) block. */

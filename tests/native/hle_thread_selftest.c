@@ -16980,6 +16980,26 @@ static void test_msg_dialog_in_window(void) {
            "with nobody at the window the dialog is answered at its first Update with its default (No)");
     expect(msg_ui_frame(&cpu, 0u) == 3u, "and it is FINISHED on the next Update");
     sr_hle_test_osk_slot_reset();
+
+    /* 10. A second InitStart while the dialog is open is refused and leaves the request the
+     * person is answering alone: of the same type with another block, and of another type. */
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x10u, "First question?");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "a yes/no dialog is open");
+    utility_param_block(UTILITY_MSG_PARAM_ADDR + 0x800u, 0x2c4u);
+    expect(utility_call(&cpu, NID_MSG_DIALOG_INIT, UTILITY_MSG_PARAM_ADDR + 0x800u) == 0x80110001u &&
+               MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x800u + 0x1cu) == UTILITY_RESULT_UNTOUCHED &&
+               sr_msgdialog_overlay_active() && view->len == 15 && view->text[0] == 'F',
+           "a second message InitStart is refused and the open request stays as it was");
+    utility_savedata_block();
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u &&
+               sr_msgdialog_overlay_active() && !sr_savelist_overlay_active(),
+           "a savedata InitStart is refused while the message dialog is open, which stays open");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
+           "the person's answer to the first dialog is still taken after the refusals");
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
 }
 
 static void test_savedata_older_parameter_versions(void) {
@@ -18184,10 +18204,6 @@ static int sdt_date_is(uint32_t at, unsigned y, unsigned mo, unsigned d, unsigne
            MEM_R32(at + 12u) == 0u;
 }
 
-/* #1387: listing times are the same on every host. A save's time is its PARAM.SFO's
- * modification time; created, accessed and modified all carry it; and it is shown in the
- * console's time zone (here +9:00, no daylight saving), never the host's. 1000000000 is
- * 2001-09-09 01:46:40 UTC, so 10:46:40 local. */
 /* ---- the savedata list in the game window (#3389), through the dialog's own HLE path -----------
  * With a person at the window a LISTLOAD, LISTSAVE or LISTDELETE dialog shows its rows and waits
  * for a choice; an overwrite and a delete are confirmed first, with the cursor on No. Without
@@ -18343,6 +18359,223 @@ static void test_savedata_list_in_window(void) {
     sdt_root_end(root, old);
 }
 
+/* ---- the list acts on what it showed (#3389): the block the game rewrites, and the cancels ------
+ * The list stays open while the game runs, so a choice is carried out from the list as it was
+ * opened. Whatever the game writes into its block or its saveNameList meanwhile, a cancel stays
+ * a cancel and a choice never becomes another operation: the dialog finishes CANCELLED and the
+ * Memory Stick is as it was. Also: a list dialog with no saveNameList asks about its one save,
+ * and a second InitStart is refused without touching the open list. */
+static int sd_ui_stick_intact(const char *root) {
+    static const char *const slots[] = { "SLOT1", "SLOT2", "SLOT3" };
+    static const char *const data[] = { "ONE", "TWO", "THREE" };
+    char path[600], text[64];
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLIST%s/DATA.BIN", root, slots[i]);
+        if (!sdt_read(path, text, sizeof(text)) || strcmp(text, data[i]) != 0) return 0;
+    }
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT4/DATA.BIN", root);
+    if (nk_platform_file_exists(path)) return 0;
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT1/.nakagawa-kept-replaced-DATA.BIN", root);
+    return !nk_platform_file_exists(path);
+}
+
+/* The person chooses the cursor's row and says Yes to the question, if one comes. */
+static void sd_ui_choose_yes(CpuState *cpu) {
+    (void)sd_ui_frame(cpu, NK_PSP_BTN_CROSS_BIT);
+    if (sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM) {
+        (void)sd_ui_frame(cpu, NK_PSP_BTN_LEFT_BIT);
+        (void)sd_ui_frame(cpu, NK_PSP_BTN_CROSS_BIT);
+    }
+}
+
+static int sd_ui_finished_cancelled(CpuState *cpu) {
+    return !sr_savelist_overlay_active() && sd_ui_frame(cpu, 0u) == 3u &&
+           MEM_R32(SDT_PARAM + 0x1cu) == 1u;
+}
+
+static void test_savedata_list_acts_on_what_it_showed(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_list_guard";
+    char *old = sdt_root_begin(root);
+    char slot1[600], text[64];
+    CpuState cpu;
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    snprintf(slot1, sizeof(slot1), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT3", "THREE", (time_t)1300000000) &&
+               sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000) && sd_ui_stick_intact(root),
+           "three dated list saves can be planted");
+    static const char *const listed[] = { "SLOT1", "SLOT4", "SLOT2", "SLOT3", NULL };
+    static const char *const save_list[] = { "SLOT1", "SLOT4", "SLOT2", NULL };
+
+    /* 1. The review's first probe: a LISTDELETE list is open, the game clears saveNameList, the
+     * person presses Circle. A cancel deletes nothing, whatever the block says by then. */
+    sdt_list(6u /* LISTDELETE */, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(), "a LISTDELETE list opens");
+    MEM_W32(SDT_PARAM + 0x60u, 0u);                    /* saveNameList */
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "Circle after the game cleared saveNameList is still a cancel: saveName's save is not deleted");
+    sr_hle_test_osk_slot_reset();
+    /* The same block, and the person confirms a delete instead: the block is not the one the
+     * list was opened on, so nothing is deleted. */
+    sdt_list(6u, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u, "a LISTDELETE list opens again");
+    MEM_W32(SDT_PARAM + 0x60u, 0u);
+    sd_ui_choose_yes(&cpu);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "a delete confirmed on a list whose block the game then changed deletes nothing");
+    sr_hle_test_osk_slot_reset();
+
+    /* 2. The review's second probe: a LISTLOAD list is open (Cross asks nothing), the game
+     * rewrites the mode word to LISTDELETE, the person presses Cross. */
+    sdt_list(4u /* LISTLOAD */, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_LOAD, "a LISTLOAD list opens");
+    MEM_W32(SDT_PARAM + 0x30u, 6u);
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root) && sdt_loaded()[0] == '\0',
+           "Cross on a LISTLOAD list whose mode word became LISTDELETE deletes nothing and loads nothing");
+    sr_hle_test_osk_slot_reset();
+
+    /* 3. Every list kind against every mode that writes or deletes: the mode word changes while
+     * the list is open and the person chooses the first row, saying Yes where asked. */
+    {
+        static const uint32_t kinds[] = { 4u, 5u, 6u };
+        static const uint32_t destructive[] = { 1u, 3u, 5u, 6u, 9u, 10u, 13u, 14u, 17u, 18u, 19u, 20u, 21u };
+        int opened = 0, cancelled = 0, cells = 0;
+        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+            for (size_t m = 0; m < sizeof(destructive) / sizeof(destructive[0]); m++) {
+                if (destructive[m] == kinds[k]) continue;
+                cells++;
+                sdt_list(kinds[k], 1u, "SLOT1", kinds[k] == 5u ? save_list : listed);
+                if (kinds[k] == 5u) sd_ui_save_text("REPLACED");
+                opened += sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active();
+                MEM_W32(SDT_PARAM + 0x30u, destructive[m]);
+                sd_ui_choose_yes(&cpu);
+                const int ok = sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root);
+                if (!ok)
+                    printf("  list mode %u with the mode word rewritten to %u: not a clean cancel\n",
+                           (unsigned)kinds[k], (unsigned)destructive[m]);
+                cancelled += ok;
+                sr_hle_test_osk_slot_reset();
+            }
+        }
+        expect(cells == 37 && opened == cells && cancelled == cells,
+               "a mode word rewritten to any writing or deleting mode during any list finishes "
+               "CANCELLED with the Memory Stick as it was");
+    }
+
+    /* 4. The list's own names change under it: the row the person chose is the row they saw. */
+    sdt_list(6u, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !strcmp(view->rows[0].name, "SLOT1"), "a LISTDELETE list opens on SLOT1");
+    fd_guest_copy(SDT_NAMES, "SLOT3", sizeof("SLOT3"));
+    sd_ui_choose_yes(&cpu);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "a saveNameList entry rewritten under the list deletes neither the row shown nor the new name");
+    sr_hle_test_osk_slot_reset();
+
+    /* 5. A cancelled LISTSAVE saves nothing: straight away, and after backing out of the
+     * overwrite question. */
+    sdt_list(5u /* LISTSAVE */, 0u, "SLOT1", save_list);
+    sd_ui_save_text("UNO");
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_SAVE, "a LISTSAVE list opens");
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "Circle on a LISTSAVE list writes nothing and keeps no copy");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(5u, 0u, "SLOT1", save_list);
+    sd_ui_save_text("UNO");
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               view->status == SAVELIST_OVERLAY_CONFIRM && sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+               view->status == SAVELIST_OVERLAY_OPEN,
+           "the overwrite question opens and Circle backs out of it");
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "Circle after backing out of the overwrite question writes nothing and keeps no copy");
+    sr_hle_test_osk_slot_reset();
+
+    /* 6. A second InitStart while the list is open is refused and leaves the list alone; the
+     * person's choice is still carried out. */
+    sdt_list(4u, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && view->count == 3 && view->cursor == 0, "a LISTLOAD list opens");
+    utility_savedata_block();
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u &&
+               MEM_R32(UTILITY_SAVEDATA_PARAM_ADDR + 0x1cu) == UTILITY_RESULT_UNTOUCHED &&
+               sr_savelist_overlay_active() && view->count == 3 && !strcmp(view->rows[1].name, "SLOT2"),
+           "a second savedata InitStart is refused and the open list stays as it was");
+    utility_param_block(UTILITY_MSG_PARAM_ADDR, 0x2c4u);
+    expect(utility_call(&cpu, NID_MSG_DIALOG_INIT, UTILITY_MSG_PARAM_ADDR) == 0x80110001u &&
+               sr_savelist_overlay_active() && !sr_msgdialog_overlay_active(),
+           "a message InitStart is refused while the list is open, which stays open");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               !strcmp(sdt_loaded(), "TWO") && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "the person's choice on the first list is still carried out after the refusals");
+    sr_hle_test_osk_slot_reset();
+
+    /* 7. A list dialog with no saveNameList acts on saveName. With a person at the window that
+     * one save is the list, so a delete or an overwrite there is asked about like any other. */
+    sdt_list(6u, 0u, "SLOT1", NULL);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active() && view->mode == SAVELIST_MODE_DELETE &&
+               view->count == 1 && !strcmp(view->rows[0].name, "SLOT1"),
+           "LISTDELETE with no saveNameList shows saveName's save as its one row");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && view->status == SAVELIST_OVERLAY_CONFIRM &&
+               view->confirm.cursor == 1 && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               view->status == SAVELIST_OVERLAY_OPEN && sd_ui_stick_intact(root),
+           "that delete asks first, and the default No deletes nothing");
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root), "Circle cancels it");
+    sr_hle_test_osk_slot_reset();
+    static const char *const empty_list[] = { NULL };
+    sdt_list(6u, 0u, "SLOT1", empty_list);             /* a list that holds no name */
+    expect(sd_ui_open(&cpu) == 2u && view->count == 1 && !strcmp(view->rows[0].name, "SLOT1"),
+           "LISTDELETE with an empty saveNameList shows the same one row");
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root), "and Circle cancels it");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u, 0u, "NOSAVE", NULL);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 0x80110347u,
+           "LISTDELETE with no saveNameList and no such save opens no list: DELETE_NO_DATA, as before");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(5u, 0u, "SLOT1", NULL);
+    sd_ui_save_text("UNO");
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_SAVE && view->count == 1 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && view->status == SAVELIST_OVERLAY_CONFIRM &&
+               sd_ui_stick_intact(root),
+           "LISTSAVE with no saveNameList onto an existing save asks to overwrite it");
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+    (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root), "and backing out writes nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(4u, 0u, "SLOT2", NULL);
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_LOAD && view->count == 1 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !strcmp(sdt_loaded(), "TWO") &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "LISTLOAD with no saveNameList shows its one save and Cross loads it");
+    sr_hle_test_osk_slot_reset();
+    /* The confirmed delete of that one row deletes it. */
+    sdt_list(6u, 0u, "SLOT1", NULL);
+    expect(sd_ui_open(&cpu) == 2u, "the one-row LISTDELETE list opens again");
+    sd_ui_choose_yes(&cpu);
+    expect(!sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 0u && !nk_platform_file_exists(slot1) &&
+               sdt_read(slot1, text, sizeof(text)) == 0,
+           "Yes on the one-row delete question deletes saveName's save");
+
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
+/* #1387: listing times are the same on every host. A save's time is its PARAM.SFO's
+ * modification time; created, accessed and modified all carry it; and it is shown in the
+ * console's time zone (here +9:00, no daylight saving), never the host's. 1000000000 is
+ * 2001-09-09 01:46:40 UTC, so 10:46:40 local. */
 static void test_savedata_listing_times(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_times";
     char *old = sdt_root_begin(root);
@@ -40823,6 +41056,143 @@ static void test_savedata_thread_ended_inside_a_parked_save(void) {
     atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
     sr_hle_test_osk_slot_reset();
     sr_test_guest_fn_reset();
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+
+/* #3389: a LISTSAVE the person chose runs inside sceUtilitySavedataUpdate and parks at its first
+ * preemption point, like any SAVE (#1296). A stronger thread that runs meanwhile and calls
+ * Update must find a dialog whose work is in flight: it stays RUNNING until the SAVE ends, and
+ * then finishes with the SAVE's own result. Before the list flag was cleared when the answer
+ * was taken, that thread's Update polled the list again, read "no answer" as a cancel, was
+ * refused by the SAVE in flight and finished the dialog with an access error for a save that
+ * then completed. The production path: real threads on their own coroutines, the savedata
+ * dialog, the in-window list session and savedata.c.
+ *
+ * MUTANT: clear s_dlg_list_waiting only after sr_savedata_execute_list_choice returns -- the
+ *   stronger thread sees FINISHED with the access error while the SAVE is parked. */
+enum {
+    LPP_MAIN_ENTRY = 0x08a78000u,
+    LPP_STRONG_ENTRY = 0x08a78040u,
+    LPP_SAVER_ENTRY = 0x08a78080u,
+    LPP_NAME = 0x08a780c0u,
+    LPP_DATA = 0x08a78100u,
+    LPP_NAMES = 0x08a78200u    /* saveNameList: two names and the "" that ends them */
+};
+static uint32_t s_lpp_saver, s_lpp_open_status, s_lpp_strong_status, s_lpp_strong_result;
+static uint32_t s_lpp_final_status, s_lpp_final_result;
+static int s_lpp_strong_ran, s_lpp_in_flight, s_lpp_list_open, s_lpp_saver_done;
+
+static void lpp_saver_fn(CpuState *cpu) {
+    CpuState c;
+    const uint32_t param = UTILITY_SAVEDATA_PARAM_ADDR;
+    utility_param_block(param, 0x600u);
+    fd_guest_copy(param + 0x3cu, "NAKAGAWA3389", sizeof("NAKAGAWA3389"));
+    fd_guest_copy(param + 0x4cu, "A", sizeof("A"));
+    fd_guest_copy(param + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
+    fd_guest_copy(LPP_DATA, "LIST-SAVE", 9u);
+    memset(g_mem_base + LPP_NAMES, 0, 60u);
+    fd_guest_copy(LPP_NAMES, "A", sizeof("A"));
+    fd_guest_copy(LPP_NAMES + 20u, "B", sizeof("B"));
+    MEM_W32(param + 0x30u, 5u);   /* LISTSAVE */
+    MEM_W32(param + 0x60u, LPP_NAMES);
+    MEM_W32(param + 0x74u, LPP_DATA);
+    MEM_W32(param + 0x78u, 9u);
+    MEM_W32(param + 0x7cu, 9u);
+    if (utility_call(&c, NID_SAVEDATA_DIALOG_INIT, param) == 0u) {
+        for (int frame = 0; frame < 8 && utility_status(&c, NID_SAVEDATA_DIALOG_STATUS) != 2u; frame++) {
+        }
+        (void)utility_call(&c, NID_SAVEDATA_DIALOG_UPDATE, 0u);        /* the list opens */
+        s_lpp_open_status = utility_status(&c, NID_SAVEDATA_DIALOG_STATUS);
+        s_lpp_list_open = sr_savelist_overlay_active();
+        s_osk_test_pulse = NK_PSP_BTN_CROSS_BIT;                       /* an empty row: no question */
+        sr_ctrl_sample();
+        atomic_store_explicit(&sr_preempt_due, 1, memory_order_relaxed);
+        (void)utility_call(&c, NID_SAVEDATA_DIALOG_UPDATE, 0u);        /* runs the SAVE, which parks */
+        atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+        for (int frame = 0; frame < 8; frame++) {
+            s_lpp_final_status = utility_status(&c, NID_SAVEDATA_DIALOG_STATUS);
+            if (s_lpp_final_status != 2u) break;
+            (void)utility_call(&c, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+        }
+        s_lpp_final_result = MEM_R32(param + 0x1cu);
+    }
+    s_lpp_saver_done = 1;
+    cpu->r[2] = 0u;
+}
+
+static void lpp_strong_fn(CpuState *cpu) {
+    CpuState c;
+    (void)gsw_call(NID_SCE_KERNEL_DELAY_THREAD, 1u, 0u, 0u, 0u);
+    s_lpp_strong_ran = 1;
+    spp_save_block(SPP_DIRECT, "REFUSED-SAVE");    /* refused only while the chosen SAVE is in flight */
+    s_lpp_in_flight = sr_savedata_execute(SPP_DIRECT) == SPP_ACCESS_ERROR;
+    (void)utility_call(&c, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+    (void)utility_call(&c, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+    s_lpp_strong_status = utility_status(&c, NID_SAVEDATA_DIALOG_STATUS);
+    s_lpp_strong_result = MEM_R32(UTILITY_SAVEDATA_PARAM_ADDR + 0x1cu);
+    cpu->r[2] = 0u;
+}
+
+static void lpp_main_fn(CpuState *cpu) {
+    const uint32_t strong = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, LPP_NAME, LPP_STRONG_ENTRY, 16u, 0x1000u);
+    (void)gsw_call(NID_SCE_KERNEL_START_THREAD, strong, 0u, 0u, 0u);   /* it runs and delays */
+    s_lpp_saver = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, LPP_NAME, LPP_SAVER_ENTRY, 24u, 0x1000u);
+    (void)gsw_call(NID_SCE_KERNEL_START_THREAD, s_lpp_saver, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void test_savedata_list_choice_parked_save_and_a_second_thread(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_sd_list_preempt";
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(LPP_MAIN_ENTRY, lpp_main_fn);
+    sr_test_register_guest_fn(LPP_STRONG_ENTRY, lpp_strong_fn);
+    sr_test_register_guest_fn(LPP_SAVER_ENTRY, lpp_saver_fn);
+    title_hle_write_cstr(LPP_NAME, "sd-list-thread");
+    s_lpp_saver = s_lpp_open_status = s_lpp_strong_status = s_lpp_strong_result = 0xdeadbeefu;
+    s_lpp_final_status = s_lpp_final_result = 0xdeadbeefu;
+    s_lpp_strong_ran = s_lpp_in_flight = s_lpp_list_open = s_lpp_saver_done = 0;
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(LPP_MAIN_ENTRY, 0u, 0u);
+
+    expect(s_lpp_open_status == 2u && s_lpp_list_open, "the LISTSAVE list opens on the saving thread");
+    expect(s_lpp_strong_ran && s_lpp_in_flight,
+           "a stronger thread runs inside the Update that carries out the choice, while its SAVE is parked");
+    if (s_lpp_strong_status != 2u)
+        printf("  the stronger thread saw status %u, result 0x%08x\n", (unsigned)s_lpp_strong_status,
+               (unsigned)s_lpp_strong_result);
+    expect(s_lpp_strong_status == 2u && s_lpp_strong_result == 0u,
+           "its Updates leave the dialog RUNNING with no result while the chosen SAVE is parked");
+    expect(s_lpp_saver_done && s_lpp_final_status == 3u && s_lpp_final_result == 0u,
+           "the dialog then finishes with the SAVE's own result, 0");
+    {
+        char path[600], content[32] = {0};
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NAKAGAWA3389A/DATA.BIN", ms_root);
+        FILE *f = fopen(path, "rb");
+        const size_t n = f ? fread(content, 1, sizeof(content) - 1u, f) : 0u;
+        if (f) fclose(f);
+        expect(n == 9u && !strcmp(content, "LIST-SAVE"), "and the chosen row holds the save");
+    }
+
+    s_test_dialog_host = 0;
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    sr_hle_test_osk_slot_reset();
+    sr_test_guest_fn_reset();
+    nk_platform_remove_tree(ms_root, NULL);
     hle_test_setenv("SR_MEMSTICK", save_ms);
     free(save_ms);
 }
@@ -74797,6 +75167,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_blocking_sync_waits_for_stalled_list();
     test_ge_list_stops_for_a_stronger_thread();
     test_savedata_thread_ended_inside_a_parked_save();
+    test_savedata_list_choice_parked_save_and_a_second_thread();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();
     test_ge_enqueue_refuses_misaligned_addresses();
@@ -74840,6 +75211,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
+    test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();
     test_savedata_encrypted_save_refused();
     test_savedata_empty_stick_and_broken_saves();

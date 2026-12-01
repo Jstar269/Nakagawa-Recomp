@@ -6,11 +6,11 @@
  *
  * Adapted in part from pataport (https://github.com/AlessioGiacobbe/pataport,
  * GPL-3.0-or-later), revision 8c47d59a93d52e25e4611635311ae8b0e7428bd5,
- * src/rt/msgdialog_overlay.c by Danilo Civati and Alessio Giacobbe: the instance and session
+ * src/rt/msgdialog_overlay.c by Danilo Civati: the instance and session
  * structure (reset, open, press, pad; a session returned to idle with its held pad state
  * kept), and savelist_overlay_pad's button table and rising-edge line, which follow
  * msgdialog_overlay_pad. Modified for Nakagawa Recomp, November 2026: the list's rows, cursor
- * and questions, one press per pad sample, the policy and the cancel rule are new here.
+ * and questions, one press per pad sample and the cancel rule are new here.
  */
 #include "dialog_ui.h"
 
@@ -20,11 +20,6 @@
 /* PSPSDK psputility_msgdialog.h option bits, as msgdialog_overlay_open reads them. */
 #define DIALOG_UI_OPTION_YESNO      0x10u
 #define DIALOG_UI_OPTION_DEFAULT_NO 0x100u
-
-int dialog_ui_wanted(const char *setting, int interactive, int window_hidden, int automation) {
-    if (setting && setting[0]) return strcmp(setting, "0") != 0;
-    return interactive && !window_hidden && !automation;
-}
 
 /* ---- the save list chooser ---------------------------------------------------------------- */
 

@@ -291,7 +291,7 @@ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
 uint32_t sr_savedata_prepare_utility(unsigned kind);
 int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, SaveListEntry *out,
                           int max, int *focus_out);
-void sr_savedata_list_person_choice(const char *name);
+uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const char *name);
 
 /* ---- the dialogs a person answers in the game window (#3389, dialog_ui.h) --------------------
  * A message dialog or a savedata list waits on a person only when the presenter says one is at
@@ -370,8 +370,11 @@ static int utility_param_size_ok(uint32_t param, const uint32_t *sizes, size_t c
 }
 uint32_t s_dlg_param = 0, s_dlg_param_size = 0, s_dlg_result = 0, s_dlg_generation = 0;
 unsigned s_dlg_work_started, s_dlg_work_done;
-/* The savedata dialog's list is open in the window and the person has not chosen yet: the
- * dialog stays RUNNING and its operation has not run. Written under dialog_lock. */
+/* The savedata dialog's list is open in the window and the person's answer has not been taken
+ * yet: the dialog stays RUNNING and its operation has not run. It is cleared, under the lock,
+ * by the Update that takes the answer, before the operation runs: a chosen SAVE can hand the
+ * CPU to a stronger thread (savedata_preempt_point), and that thread's Update must find a
+ * dialog whose work is in flight, not a list to poll again. Written under dialog_lock. */
 static unsigned s_dlg_list_waiting;
 static SaveListEntry s_dlg_list_rows[SAVELIST_ROWS_MAX];
 
@@ -482,16 +485,19 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         char name[SAVELIST_NAME_MAX];
         const int answer = sr_savelist_overlay_poll(name, (int)sizeof(name));
         if (!answer && sr_savelist_overlay_active()) return 0;      /* still choosing */
-        /* The row the person chose, with any overwrite or delete confirmed on the list. A list
-         * that went away without an answer is a cancel: nothing is loaded, saved or deleted
-         * that nobody chose. */
-        sr_savedata_list_person_choice(answer == 1 ? name : NULL);
-        const uint32_t result = sr_savedata_execute_sized(param, size);
+        dialog_lock();
+        const int taken = generation == s_dlg_generation && s_dlg_list_waiting;
+        if (taken) s_dlg_list_waiting = 0;
+        dialog_unlock();
+        if (!taken) return 0;
+        /* The row the person chose, with any overwrite or delete confirmed on the list, carried
+         * out from the list as it was opened (savedata.c). A list that went away without an
+         * answer is a cancel: nothing is loaded, saved or deleted that nobody chose. */
+        const uint32_t result = sr_savedata_execute_list_choice(param, size, answer == 1 ? name : NULL);
         dialog_lock();
         if (generation == s_dlg_generation) {
             s_dlg_result = result;
             s_dlg_work_done = 1;
-            s_dlg_list_waiting = 0;
         }
         dialog_unlock();
         return 0;
@@ -631,8 +637,8 @@ static uint32_t msg_dialog_default_answer(uint32_t param) {
 /* The message as UTF-16 units for the in-window dialog (msgdialog_overlay.h). PSPSDK
  * psputility_msgdialog.h declares `char message[512]` between errorValue (+0x38) and options
  * (+0x23c), so the field is [+0x3c, +0x23c) and a message with no terminator ends at the
- * field's end, never in the options word after it (the bound is pataport 8c47d59a's, set there
- * for its own reader). Reading the bytes as UTF-8 is a project choice, UNMEASURED on a PSP: the
+ * field's end, never in the options word after it (the bound is Alessio Giacobbe's, pataport
+ * 8c47d59a, set there for its own reader). Reading the bytes as UTF-8 is a project choice, UNMEASURED on a PSP: the
  * SDK says only `char`. A byte sequence that is not UTF-8, or that the field's end cuts short,
  * reads as U+FFFD. `max` units with the terminator. */
 #define MSG_DIALOG_MESSAGE_AT    0x3cu
@@ -734,7 +740,8 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         kind = d->kind;
     } else if (d->status == 2 && d->kind == UTILITY_MSG && !d->work_done) {
         /* A message dialog the window shows stays RUNNING until the person answers; each
-         * Update polls the answer (#3389; the flow is adapted from pataport 8c47d59a). On a
+         * Update polls the answer (#3389; this branch and the poll below are copied from
+         * pataport 8c47d59a, Danilo Civati's, with the calls renamed). On a
          * PSP a visible message dialog reports status 2 until it ends (pspautotests
          * tests/utility/msgdialog/abort.expected); how long that is with nobody pressing is
          * the person's doing, not a measured count. */

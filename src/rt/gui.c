@@ -737,7 +737,8 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
  * message dialog or the save list while one of those is (#3389; the utility slot keeps them
  * apart). The text input is claimed only then, so Escape opens the pause the rest of the time.
  * A dialog takes the arrows, Enter and Esc, and the typed X and Z the window's control table
- * gives Cross and Circle (the key routing is pataport's). */
+ * gives Cross and Circle (the dialog's key switch is copied from pataport 8c47d59a, Danilo
+ * Civati's, with the calls renamed). */
 static void sr_gui_feed_keyboard(void) {
     sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
     Sdl3VkKeyEvent ev[32];
@@ -1350,48 +1351,6 @@ static void gui_ace_ui_init(void) {
     ace_confirm(ACE_FEATURE_TEXT);
     ace_confirm(ACE_FEATURE_READOUT);
     ace_confirm(ACE_FEATURE_NOTICE);
-}
-
-/* SR_WINDOW_HIDDEN, read as sdl3vk.c reads it: the window was made hidden for a headless route. */
-static int gui_window_hidden_env(void) {
-    const char *hidden = getenv("SR_WINDOW_HIDDEN");
-    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
-}
-
-/* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
- * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
- * once, so a route recorded before there was a dialog UI still replays (#3389). */
-static int gui_dialog_automation(void) {
-    static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
-                                         "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        const char *value = getenv(names[i]);
-        if (value && value[0]) return 1;
-    }
-    return 0;
-}
-
-/* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
- * dialog_ui_wanted). They are drawn by the UI pass, in an authentic run too, so the UI is made
- * here on the first dialog unless the run made it at start. A window that cannot make it says
- * so once, and its dialogs keep the answer given at once. */
-static int gui_dialog_host_sdl(void) {
-    static int s_unavailable;
-    if (!s_sdl3 || !s_on || s_unavailable) return 0;
-    if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
-                          gui_dialog_automation()))
-        return 0;
-    if (!s_ui_ready) {
-        char error[256] = "";
-        if (!gui_ui_create(error, sizeof(error))) {
-            s_unavailable = 1;
-            fprintf(stderr, "DIALOG_UI: the message dialog and the save list are not shown in the "
-                            "window: the in-game UI is unavailable (%s); each dialog is answered at "
-                            "once, as in a headless run\n", error[0] ? error : "unknown");
-            return 0;
-        }
-    }
-    return 1;
 }
 
 /* The cheats marker (cheats.h, #2639) is drawn by the same UI pass, in an authentic run too. The
@@ -3027,14 +2986,6 @@ int gui_pause_presenter(void) {
 #endif
 }
 
-int gui_dialog_host(void) {
-#if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
-    return gui_dialog_host_sdl();
-#else
-    return 0;   /* the GDI and offscreen presenters draw no dialog */
-#endif
-}
-
 int gui_pause_busy_reason(void) {
     if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
     if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
@@ -3205,6 +3156,73 @@ static void gui_release_presenter(void) {
 }
 #endif
 #endif /* !SR_GUI_PRESENT_SELFTEST */
+
+/* SR_WINDOW_HIDDEN, read as sdl3vk.c reads it: the window was made hidden for a headless route. */
+static int gui_window_hidden_env(void) {
+    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
+}
+
+/* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
+ * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
+ * once, so a route recorded before there was a dialog UI still replays (#3389). */
+static int gui_dialog_automation(void) {
+    static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                         "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *value = getenv(names[i]);
+        if (value && value[0]) return 1;
+    }
+    return 0;
+}
+
+/* What gui_dialog_host asks of the presenter: whether the SDL3/Vulkan window is up, and the
+ * in-game UI the dialogs are drawn by (made on the first dialog unless the run made it at
+ * start). The present selftest supplies its own, so the decision below is the code it runs. */
+#if defined(SR_GUI_PRESENT_SELFTEST)
+static int s_stub_dialog_presenter, s_stub_dialog_interactive, s_stub_dialog_ui_ok;
+static unsigned s_stub_dialog_ui_makes;
+static int gui_dialog_presenter_on(void) { return s_stub_dialog_presenter; }
+int gui_interactive(void) { return s_stub_dialog_interactive; }
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    s_stub_dialog_ui_makes++;
+    if (!s_stub_dialog_ui_ok) snprintf(error, error_size, "selftest");
+    return s_stub_dialog_ui_ok;
+}
+#elif defined(SR_SDL3VK)
+static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on; }
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    return s_ui_ready || gui_ui_create(error, error_size);
+}
+#else   /* the GDI and offscreen presenters draw no dialog */
+static int gui_dialog_presenter_on(void) { return 0; }
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    (void)error;
+    (void)error_size;
+    return 0;
+}
+#endif
+
+/* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
+ * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
+ * anything is made, so their dialogs keep the answer given at once. A window that cannot make
+ * the in-game UI says so once, and its dialogs keep that answer too. */
+static int s_dialog_ui_unavailable;
+int gui_dialog_host(void) {
+    if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
+    if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
+                          gui_dialog_automation()))
+        return 0;
+    char error[256] = "";
+    if (!gui_dialog_ui_make(error, sizeof(error))) {
+        s_dialog_ui_unavailable = 1;
+        fprintf(stderr, "DIALOG_UI: the message dialog and the save list are not shown in the "
+                        "window: the in-game UI is unavailable (%s); each dialog is answered at "
+                        "once, as in a headless run\n", error[0] ? error : "unknown");
+        return 0;
+    }
+    return 1;
+}
 
 #ifdef SR_GUI_PRESENT_SELFTEST
 /* A gate, not a debug aid: keep the assertions under release CFLAGS. */
@@ -4735,6 +4753,81 @@ static void selftest_cpu_source_span_covers_the_read(void) {
 /* The unset SR_FPS_CAP default is the PSP scanout period, not a slower title-specific
  * rate: a guest may submit a framebuffer several times per scanout and every submission
  * past the next output slot is dropped rather than delaying the guest. */
+/* ---- the dialog host decision (#3389): gui_dialog_host as the runtime calls it -------------------
+ * A message dialog or a savedata list waits on a person only when this answers 1. The cases
+ * that must answer 0 at once, before the in-game UI is even made: a hidden window, a headless
+ * presenter, every kind of automated run, no SDL3 presenter, and SR_DIALOG_UI=0. */
+static void selftest_dialog_env(const char *name, const char *value) {
+#ifdef _WIN32
+    assert(_putenv_s(name, value ? value : "") == 0);
+#else
+    assert((value ? setenv(name, value, 1) : unsetenv(name)) == 0);
+#endif
+}
+
+static void selftest_dialog_host_wiring(void) {
+    static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                              "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    /* The gate itself runs with SR_WINDOW_HIDDEN set: start from a person's environment. */
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+    selftest_dialog_env("SR_DIALOG_UI", NULL);
+    for (size_t i = 0; i < sizeof(automation) / sizeof(automation[0]); i++)
+        selftest_dialog_env(automation[i], NULL);
+    s_dialog_ui_unavailable = 0;
+    s_stub_dialog_presenter = s_stub_dialog_interactive = s_stub_dialog_ui_ok = 1;
+    s_stub_dialog_ui_makes = 0u;
+
+    /* A hidden window answers at once, and nothing is made for it. */
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+    assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == 0u);
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "0");
+    assert(gui_dialog_host() == 1 && s_stub_dialog_ui_makes == 1u);
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+
+    /* So does every automated run. */
+    for (size_t i = 0; i < sizeof(automation) / sizeof(automation[0]); i++) {
+        const unsigned makes = s_stub_dialog_ui_makes;
+        selftest_dialog_env(automation[i], "1");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes);
+        selftest_dialog_env(automation[i], NULL);
+        assert(gui_dialog_host() == 1);
+    }
+
+    /* A headless presenter, and no SDL3 presenter at all. */
+    s_stub_dialog_interactive = 0;
+    assert(gui_dialog_host() == 0);
+    s_stub_dialog_interactive = 1;
+    s_stub_dialog_presenter = 0;
+    assert(gui_dialog_host() == 0);
+    s_stub_dialog_presenter = 1;
+
+    /* SR_DIALOG_UI: 0 never shows the dialogs; 1 shows them in a hidden, scripted run too. */
+    selftest_dialog_env("SR_DIALOG_UI", "0");
+    assert(gui_dialog_host() == 0);
+    selftest_dialog_env("SR_DIALOG_UI", "1");
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+    selftest_dialog_env("SR_PADSCRIPT", "route.txt");
+    s_stub_dialog_interactive = 0;
+    assert(gui_dialog_host() == 1);
+    s_stub_dialog_presenter = 0;
+    assert(gui_dialog_host() == 0);          /* but never without a presenter to draw them */
+    s_stub_dialog_presenter = s_stub_dialog_interactive = 1;
+    selftest_dialog_env("SR_DIALOG_UI", NULL);
+    selftest_dialog_env("SR_PADSCRIPT", NULL);
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+
+    /* A window that cannot make the in-game UI answers at once from then on, and asks once. */
+    {
+        const unsigned makes = s_stub_dialog_ui_makes;
+        s_stub_dialog_ui_ok = 0;
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        s_stub_dialog_ui_ok = 1;
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+    }
+    s_dialog_ui_unavailable = 0;
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -4768,6 +4861,7 @@ int main(int argc, char **argv) {
     selftest_explicit_cap_halves_scanout_flips();
     selftest_cpu_source_span_covers_the_read();
     selftest_render_notice();
+    selftest_dialog_host_wiring();
 #ifdef _WIN32
     assert(argc >= 1 && argv[0]);
     selftest_gdi_notice(argv[0]);

@@ -21,8 +21,10 @@
  *           in the middle of the window inside the safe area, the message's lines and the
  *           buttons inside it, Yes beside No, at most ACE_UI_DIALOG_LINES lines with every
  *           character of a message that has no spaces kept; the list's rows under one another
- *           inside the panel, the cursor's row among them wherever the cursor is; a list whose
- *           question is up shows the question; a closed dialog draws nothing.
+ *           inside the panel, the cursor's row among them wherever the cursor is; a title too
+ *           long for its row drawn as a whole-character prefix and the three bytes of an
+ *           ellipsis, nothing else; a list whose question is up shows the question; a closed
+ *           dialog draws nothing.
  *   gpu     on a headless Vulkan device: the pass loads an image cleared to one colour, draws
  *           the chips and the keyboard over it, and leaves every other pixel as it was. The
  *           image is written to <dir>/ace_ui_selftest.ppm for review. Then the render notice
@@ -893,6 +895,64 @@ static void cell_dialogs(void) {
             save_list_open_rows(k % 2 ? SAVELIST_MODE_SAVE : SAVELIST_MODE_LOAD, lists[k].count, lists[k].cursor);
             f.save_list = &s_save_list;
             save_list_check(ui, &f, "the save list");
+        }
+        /* A title too long for its row is cut between characters and ends in an ellipsis. The
+         * bytes drawn are checked one by one: a wrong ellipsis literal once drew three stray
+         * characters there, which a measurement in block glyphs does not see. */
+        for (int t = 0; t < 2; t++) {
+            static const char long_ascii[] =
+                "A synthetic save title far too long for its row at any window this test lays out, "
+                "so it is always cut short";
+            static const char long_kana[] =
+                "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A"
+                "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A"
+                "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A"
+                "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\xE3\x81\x88\xE3\x81\x8A";
+            const char *title = t ? long_kana : long_ascii;
+            SaveListEntry row;
+            memset(&row, 0, sizeof(row));
+            snprintf(row.name, sizeof(row.name), "SLOT01");
+            snprintf(row.title, sizeof(row.title), "%s", title);
+            snprintf(row.when, sizeof(row.when), "2026-11-30 21:05");
+            row.exists = 1;
+            CHECK(strlen(row.title) == strlen(title), "the long title does not fit the row's field");
+            savelist_overlay_reset(&s_save_list);
+            savelist_overlay_open(&s_save_list, SAVELIST_MODE_LOAD, &row, 1, 0);
+            f.save_list = &s_save_list;
+            float density = 1.0f;
+            const NkUiDrawList *list = build(ui, &f, &density);
+            const NkUiTextRun *run = NULL;
+            for (uint32_t i = 0; i < list->ncmd; i++)
+                if (list->cmd[i].kind == NK_UI_DRAW_TEXT &&
+                    list->cmd[i].element_id == ACE_UI_ID_SAVE_LIST_ROWS + 1u)
+                    run = (const NkUiTextRun *)list->cmd[i].custom;
+            CHECK(run != NULL, "the long title was not drawn");
+            if (!run) continue;
+            const unsigned char *b = (const unsigned char *)run->text;
+            const size_t n = run->length;
+            CHECK(n > 3u && b[n - 3u] == 0xE2u && b[n - 2u] == 0x80u && b[n - 1u] == 0xA6u,
+                  "a cut title at %dx%d@%.2f does not end in the three bytes of U+2026", sizes[s].w,
+                  sizes[s].h, sizes[s].scale);
+            if (n <= 3u) continue;
+            /* Before the ellipsis: a prefix of the title, each space drawn as a no-break space. */
+            size_t at = 0;
+            int prefix = 1;
+            for (size_t k = 0; k + 3u < n && prefix; k++) {
+                const unsigned char want = (unsigned char)title[at];
+                if (want == ' ') {
+                    prefix = b[k] == 0xC2u && k + 4u < n && b[k + 1u] == 0xA0u;
+                    k++;
+                } else {
+                    prefix = want != 0u && b[k] == want;
+                }
+                at++;
+            }
+            CHECK(prefix, "a cut title at %dx%d@%.2f draws bytes that are not the title's", sizes[s].w,
+                  sizes[s].h, sizes[s].scale);
+            CHECK(at > 0u && title[at] != 0 && ((unsigned char)title[at] & 0xC0u) != 0x80u,
+                  "a cut title at %dx%d@%.2f is not cut between characters (%zu of %zu bytes kept)",
+                  sizes[s].w, sizes[s].h, sizes[s].scale, at, strlen(title));
+            save_list_check(ui, &f, "a list with a title too long for its row");
         }
         /* Its delete question replaces the rows while it is up. */
         save_list_open_rows(SAVELIST_MODE_DELETE, 12, 4);

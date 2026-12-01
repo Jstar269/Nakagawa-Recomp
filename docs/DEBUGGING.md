@@ -1003,8 +1003,14 @@ for the drawing), and a person answers them:
   with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
   the person must choose a button (from PPSSPP's behaviour, not measured on a PSP).
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
-  onto a row that already holds a save asks "Overwrite this save data?" first, and every delete
-  asks "Delete this save data?"; both questions start on No.
+  onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
+  chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
+  whose game gave no save list shows the one save it would act on as its only row, so that
+  delete or overwrite is asked about too. The modes that are not list dialogs (`SAVE`,
+  `DELETE` and the rest) show nothing and ask nothing, as before.
+- **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
+  its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
+  saved or deleted; stderr names it. A cancel is always a cancel.
 
 While a dialog is open the game's pad reads nothing and guest time keeps running, as under the
 keyboard, and Esc answers the dialog instead of opening the pause menu.
@@ -1014,8 +1020,9 @@ update, so no test or route waits: a hidden window (`SR_WINDOW_HIDDEN`), a headl
 offscreen presenter, and a run with `SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`,
 `SR_PAUSE_SCRIPT`, `SR_RECORD` or `SR_REPLAY` set. There the message dialog is answered with its
 default button, `LISTLOAD` and `LISTSAVE` take the row the cursor starts on (a `LISTSAVE` over a
-save keeps the replaced version), and `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT` names
-a row. `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
+save keeps the replaced version), and a `LISTDELETE` with a save list cancels unless
+`SR_SAVEDATA_LIST_SELECT` names a row; one with no save list deletes `saveName`'s save there, as
+it did before ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
 in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
 
