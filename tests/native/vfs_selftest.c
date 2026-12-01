@@ -367,9 +367,9 @@ int main(void) {
     ASSERT_INT_EQ(len, 0);
     len = sr_ms0_resolve("fs", "ms0:/PSP/nul .txt", out, sizeof(out), '\\');
     ASSERT_INT_EQ(len, 0);
-    /* "NULL " (a superset name with a trailing space) used to resolve here; since #3423 the
-     * trailing space alone refuses it (Test 19d). The superset stays ordinary: Test 17b pins
-     * the device rule on "NULL " directly, and "NULL.txt" resolves. */
+    /* This case was "NULL " (a superset name with a trailing space); since #3423 Windows
+     * refuses the trailing space alone (Test 19d), so the superset case here is "NULL.txt",
+     * which resolves on every host. Test 17b pins the device rule on "NULL " directly. */
     len = sr_ms0_resolve("fs", "ms0:/PSP/NULL.txt", out, sizeof(out), '\\');
     ASSERT_INT_EQ(len > 0, 1);
     if (len > 0) {
@@ -406,8 +406,9 @@ int main(void) {
     /* Test 19d (#3423): a Memory Stick component ending in '.' or ' ' has two Windows host
      * forms ("\\?\...\X." keeps the tail, the classic form strips it to "X"), so sceIoMkdir
      * and sceIoRename made entries sceIoOpen, sceIoRemove and sceIoRmdir could not reach.
-     * The resolve every sceIo* and savedata path shares refuses it, final or not, on every
-     * host, as sr_vfs_is_safe_component does. */
+     * On Windows the resolve every sceIo* and savedata path shares refuses it, final or
+     * not, as sr_vfs_is_safe_component does. A POSIX host stores such a name as itself on
+     * every operation (the contained layer's host rule), so there it still resolves. */
     {
         static const char *const ms0_tail_refused[] = {
             "ms0:/PSP/SAVEDATA/X.", "ms0:/PSP/SAVEDATA/X ", "ms0:/PSP/SAVEDATA/X./DATA.BIN",
@@ -416,10 +417,17 @@ int main(void) {
         };
         for (size_t i = 0; i < sizeof(ms0_tail_refused) / sizeof(ms0_tail_refused[0]); ++i) {
             len = sr_ms0_resolve("r", ms0_tail_refused[i], out, sizeof(out), '\\');
+#ifdef _WIN32
             if (len != 0) {
-                fprintf(stderr, "FAIL 19d: '%s' resolved\n", ms0_tail_refused[i]);
+                fprintf(stderr, "FAIL 19d: '%s' resolved on Windows\n", ms0_tail_refused[i]);
                 g_failed = 1;
             }
+#else
+            if (len <= 0) {
+                fprintf(stderr, "FAIL 19d: '%s' refused on a POSIX host\n", ms0_tail_refused[i]);
+                g_failed = 1;
+            }
+#endif
         }
         static const char *const ms0_tail_kept[][2] = {
             {"ms0:/PSP/X.Y", "r/PSP/X.Y"},

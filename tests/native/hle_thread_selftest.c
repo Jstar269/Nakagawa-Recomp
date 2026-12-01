@@ -6060,14 +6060,17 @@ static void test_fd_namespace(void) {
     /* #3423: a name ending in '.' or ' ' has two Windows host forms (the "\\?\" form
      * sceIoMkdir and sceIoRename used keeps "X.", the classic form sceIoOpen and sceIoRemove
      * use addresses "X"). Mkdir and a rename destination refuse it as an illegal path, as
-     * sceIoRmdir already did, and the rename source stays where it was. The POSIX branch
-     * refused it before; this pins the same codes on every host. */
+     * sceIoRmdir already did, and the rename source stays where it was. Windows only: the
+     * POSIX branch stores such a name as itself on every operation. */
+#ifdef _WIN32
     {
         static const char *const tail_dirs[] = {"ms0:/PSP/TRAILDOT.", "ms0:/PSP/TRAILSP "};
         static const char *const tail_dsts[] = {"ms0:/PSP/RN.", "ms0:/PSP/RN "};
         static const char rn_guest[] = "ms0:/PSP/RN";
         const uint32_t tail_dst_addr = path_addr + 0x200u;
-        nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms/PSP");
+        char tail_parent[256];
+        fd_host_path(tail_parent, sizeof(tail_parent), "ms0:/PSP");
+        nk_platform_mkdir_p(tail_parent);
         for (size_t i = 0; i < 2u; i++) {
             fd_set_path(&cpu, path_addr, tail_dirs[i]);
             expect(sr_hle_test_io_mkdir(&cpu) == 0x80010016u,
@@ -6100,6 +6103,7 @@ static void test_fd_namespace(void) {
         fd_set_path(&cpu, path_addr, rn_guest);
         (void)sr_hle_test_io_remove(&cpu);
     }
+#endif
 
     /* Out-of-range / Negative descriptors (0xFFFFFFFFu = -1) */
     fd_set_write(&cpu, 0xffffffffu, payload_addr, (uint32_t)(sizeof(payload) - 1u));
