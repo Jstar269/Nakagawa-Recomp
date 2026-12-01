@@ -46,7 +46,7 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **720** (dedicated **675**, fake_success **3**, controlled_unsupported **42**).
+Registered NIDs: **725** (dedicated **675**, fake_success **3**, controlled_unsupported **47**).
 Semantic handler census: **652** handlers across **30** API families, covering **682** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |

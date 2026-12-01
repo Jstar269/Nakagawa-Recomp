@@ -4056,7 +4056,12 @@ void hle_register_unregistered_import_network_1(void) {
      * FUNCTION_NOT_SUPPORTED): their answers with no network are not modelled yet. */
     sr_hle_register_unsupported(0x50647530u, "sceNetFreeThreadinfo", 0x80010086u);
     sr_hle_register_unsupported(0xcc393e48u, "sceNetGetMallocStat", 0x80010086u);
+    sr_hle_register_unsupported(0x941b3877u, "sceNetAdhocDiscoverInitStart", 0x80010086u);
+    sr_hle_register_unsupported(0x52de1b97u, "sceNetAdhocDiscoverUpdate", 0x80010086u);
+    sr_hle_register_unsupported(0x944ddbc6u, "sceNetAdhocDiscoverGetStatus", 0x80010086u);
+    sr_hle_register_unsupported(0xa423a21bu, "sceNetAdhocDiscoverRequestSuspend", 0x80010086u);
     sr_hle_register_unsupported(0xf7d13214u, "sceNetAdhocDiscoverStop", 0x80010086u);
+    sr_hle_register_unsupported(0xa2246614u, "sceNetAdhocDiscoverTerm", 0x80010086u);
     /* sceHttpsEnd follows the offline HTTP policy of sceHttpEnd and sceHttpInit: no network stack. */
     sr_hle_register_unsupported(0xf9d8eb63u, "sceHttpsEnd", 0x80010086u);
     /* The SSL library has no handler in this runtime, which has no network stack. sceSslEnd follows

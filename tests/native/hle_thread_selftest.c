@@ -9653,6 +9653,15 @@ static void test_named_refusals(void) {
            "sceSslEnd refuses with the offline network code 0x80010086 (no SSL or network stack)");
     expect(refuse_call(0x5963991bu) == REFUSE_NET_CODE,
            "sceNetApctlDelHandler refuses with the offline network code 0x80010086");
+    /* Ad hoc discovery has no peers to find offline: all six calls refuse with the code Stop
+     * already used, instead of stopping the run at an unknown NID (#3402). */
+    expect(refuse_call(0x941b3877u) == REFUSE_NET_CODE &&
+               refuse_call(0x52de1b97u) == REFUSE_NET_CODE &&
+               refuse_call(0x944ddbc6u) == REFUSE_NET_CODE &&
+               refuse_call(0xa423a21bu) == REFUSE_NET_CODE &&
+               refuse_call(0xf7d13214u) == REFUSE_NET_CODE &&
+               refuse_call(0xa2246614u) == REFUSE_NET_CODE,
+           "sceNetAdhocDiscoverInitStart, Update, GetStatus, RequestSuspend, Stop and Term refuse with 0x80010086");
     memcpy(SR_HOST(MAC_ADDR), mac, sizeof mac);
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
