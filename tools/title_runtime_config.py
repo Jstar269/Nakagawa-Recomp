@@ -41,8 +41,9 @@ import title_manifest
 #: compatibility-debt one (#363). Version 9 removes host libfont readiness
 #: injection from the generated runtime contract. Version 11 removes the display
 #: bring-up, runtime-sync and frame-latch bindings (#363). Version 12 removes the
-#: forced-completion collection (#363).
-GENERATED_SCHEMA_VERSION = 12
+#: forced-completion collection (#363). Version 13 removes the dispatch-alias
+#: collection (#363).
+GENERATED_SCHEMA_VERSION = 13
 
 #: Emitted field -> the C validity bit that gates it. Fields sharing a bit are a
 #: configured-together group; the manifest validator already enforces the pairing.
@@ -57,12 +58,9 @@ COUNT_BITS: dict[str, str] = {
     "expected_data_file_count": "SR_TITLE_CFG_EXPECTED_DATA_FILE_COUNT",
 }
 
-#: Emitted collection -> the C validity bit that gates it. A collection counts as
-#: configured exactly when the manifest supplied a non-empty one; the validator
-#: rejects an empty array, so a set bit always means at least one entry.
-COLLECTION_BITS: dict[str, str] = {
-    "dispatch_aliases": "SR_TITLE_CFG_DISPATCH_ALIASES",
-}
+#: Emitted collection -> the C validity bit that gates it. None remains: the
+#: forced-completion collection and the dispatch aliases were retired under #363.
+COLLECTION_BITS: dict[str, str] = {}
 
 #: Emitted object -> the C validity bit that gates it. An object is atomic:
 #: either fully configured or absent.
@@ -211,23 +209,15 @@ def render_header(config: dict[str, Any]) -> str:
         value = bindings.get(name, 0)
         lines.append(f"#define {macro} 0x{value:08x}u")
 
-    # Collections are emitted as X-macro lists so title_config.c owns the C type and
-    # the generated artifact stays a pure data statement. An unconfigured collection
-    # emits a zero count and an empty list, which is what a generic build compiles.
-    aliases: list[dict[str, int]] = bindings.get('dispatch_aliases', [])
-    lines += ['', f'#define SR_TITLE_CONFIG_DISPATCH_ALIAS_COUNT {len(aliases)}',
-              '#define SR_TITLE_CONFIG_DISPATCH_ALIAS_LIST' + (CONT if aliases else '')]
-    for index, alias in enumerate(aliases):
-        tail = CONT if index + 1 < len(aliases) else ''
-        lines.append(
-            f"    SR_TITLE_CFG_ALIAS(0x{alias['from']:08x}u, 0x{alias['to']:08x}u){tail}")
-
     # Expected data file count: scalar typed census, 0 = disabled.
     for name in COUNT_BITS:
         macro = "SR_TITLE_CONFIG_" + name.upper()
         value = bindings.get(name, 0)
         lines.append(f"#define {macro} {value}u")
 
+    # The module list is an X-macro list so title_config.c owns the C type and the
+    # generated artifact stays a pure data statement. A build with no guest module emits
+    # a zero count and an empty list, which is what a generic build compiles.
     modules: list[dict[str, Any]] = config.get('guest_modules', [])
     lines += ['', f'#define SR_TITLE_CONFIG_GUEST_MODULE_COUNT {len(modules)}',
               '#define SR_TITLE_CONFIG_GUEST_MODULE_LIST' + (CONT if modules else '')]

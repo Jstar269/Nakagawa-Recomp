@@ -1855,7 +1855,7 @@ Dispatch Hooks & Walkers (src/rt/recomp.c):
 
 Title Configuration Overrides (src/rt/title_config.c):
   - Hardcoded Entry Points & Addresses:              0 (generated header/manifest bindings)
-  - Dispatch Aliases:                                generated X-macro list (0 in generic build)
+  - Dispatch Aliases:                                removed (#363)
   - Runtime Sync Wrappers:                           generated X-macro list (0 in generic build)
 ================================================================================
 ```

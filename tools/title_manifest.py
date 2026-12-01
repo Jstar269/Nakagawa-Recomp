@@ -80,6 +80,7 @@ RETIRED_RUNTIME_BINDING_FIELDS = (
     "display_bringup",
     "runtime_sync",
     "callback_terminators",
+    "dispatch_aliases",
 )
 
 #: The host assists retired under #363. A manifest that still names one fails with this
@@ -94,6 +95,13 @@ CALLBACK_TERMINATOR_RETIRED_MESSAGE = (
     "CALLBACK_TERMINATOR_RETIRED: the runtime no longer reports a dispatch target as a "
     "completed walk; remove this field"
 )
+#: The dispatch-alias collection, deleted under #363 once no title declared one. A
+#: manifest that still names it, as a binding or as a required family, fails with this.
+DISPATCH_ALIAS_RETIRED_MESSAGE = (
+    "DISPATCH_ALIAS_RETIRED: the runtime no longer redirects one dispatch target into "
+    "the body registered at another; remove this field (a transfer to an address with no "
+    "registered body is an ordinary dispatch miss)"
+)
 
 
 def retired_binding_message(name: str) -> str:
@@ -105,6 +113,8 @@ def retired_binding_message(name: str) -> str:
         return HLE_ASSIST_RETIRED_MESSAGE
     if name == "callback_terminators":
         return CALLBACK_TERMINATOR_RETIRED_MESSAGE
+    if name == "dispatch_aliases":
+        return DISPATCH_ALIAS_RETIRED_MESSAGE
     return f"{name} is retired; runtime does not write guest VBLANK counters"
 
 # Expected extracted-data file count for the title's xbdata tree.
@@ -115,10 +125,10 @@ RUNTIME_BINDING_COUNTS = ("expected_data_file_count",)
 MAX_EXPECTED_DATA_FILE_COUNT = 1000000
 RUNTIME_BINDING_PAIRS: tuple[tuple[str, str], ...] = ()
 
-#: Optional *typed collections* of title bindings. Unlike the scalar fields above, each
-#: names a set of semantic sites rather than one address, so the runtime carries a table
-#: instead of a single value. It is optional and empty in a generic build.
-RUNTIME_BINDING_COLLECTIONS = ("dispatch_aliases",)
+#: Optional *typed collections* of title bindings: each would name a set of sites rather
+#: than one address. None remains: the forced-completion collection and the dispatch
+#: aliases were retired under #363.
+RUNTIME_BINDING_COLLECTIONS: tuple[str, ...] = ()
 
 #: Optional *typed objects* of title bindings. None remains: the display bring-up and
 #: runtime-sync objects were retired under #363.
@@ -140,51 +150,10 @@ DECLARABLE_BINDING_FAMILIES = (
     *RUNTIME_BINDING_OBJECTS,
 )
 
-#: Per-collection ceilings. These are semantic-debt inventories, not general relocation
-#: tables: a manifest needing dozens of entries is describing a codegen or analysis gap
-#: that should be fixed upstream, and the bound keeps a malformed manifest from turning
-#: into an unbounded runtime table.
-MAX_DISPATCH_ALIASES = 32
 MAX_LOOSE_CONTENT_ROOTS = 16
 MAX_LOOSE_CONTENT_PRECEDENCE = 65535
 MAX_LOOSE_CONTENT_EXCLUDES = 2
 NK_LAUNCH_MAX_PATH_BYTES = 512
-
-#: Dispatch-target values the CORE runtime has already claimed, mirroring
-#: ``SR_DISPATCH_VFPU_TAG``/``SR_DISPATCH_VFPU_MASK`` in ``src/rt/recomp.h``. A target
-#: satisfying ``target & MASK == TAG`` encodes a per-instruction VFPU fallback, which
-#: ``dispatch()`` consumes before any title binding is consulted -- deliberately, because
-#: the VFPU encoding is core dispatch vocabulary a title must not be able to shadow.
-#:
-#: The converse needs enforcing too: a title binding whose *own* match value falls in
-#: that window can never be honoured, because dispatch() will have interpreted the value
-#: as a VFPU instruction address first. Accepting one would produce a build whose
-#: configuration silently does nothing (and, when the value is also a plausible guest
-#: address, dispatches into the VFPU interpreter instead). Rejecting it at manifest
-#: validation turns that into a precise build-time error.
-#:
-#: ``tools/test_title_runtime_config.py`` reads the two constants back out of
-#: ``src/rt/recomp.h`` so this mirror cannot drift from the runtime it describes.
-SR_DISPATCH_VFPU_TAG = 0x40000000
-SR_DISPATCH_VFPU_MASK = 0xFC000000
-
-
-def is_core_reserved_target(value: int) -> bool:
-    """True when ``dispatch()`` claims this target value before any title binding."""
-    return value & SR_DISPATCH_VFPU_MASK == SR_DISPATCH_VFPU_TAG
-
-
-def reject_core_reserved_target(value: int, path: str, role: str) -> None:
-    """Fail closed on a match value the core dispatch vocabulary has already claimed."""
-    if is_core_reserved_target(value):
-        fail(
-            path,
-            f"0x{value:08x} is inside the core VFPU dispatch-target range "
-            f"[0x{SR_DISPATCH_VFPU_TAG:08x}, "
-            f"0x{SR_DISPATCH_VFPU_TAG | ~SR_DISPATCH_VFPU_MASK & 0xFFFFFFFF:08x}]; "
-            f"dispatch() consumes such a target as a VFPU instruction address before any "
-            f"title binding is consulted, so this {role} could never match",
-        )
 
 CORE_CONTRACT_CAPABILITIES = frozenset({
     "allegrex", "vfpu", "guest-memory", "scheduler", "interrupts", "callbacks",
@@ -756,54 +725,6 @@ def guest_address(value: Any, path: str) -> int:
     return returned
 
 
-def validate_dispatch_aliases(value: Any, path: str) -> list[dict[str, int]]:
-    """Validate the dispatch-alias collection.
-
-    An alias says "a computed call to `from` must enter the body registered at `to`".
-    It exists for a *registration* gap -- a tail-call landing past a callee's prologue,
-    for instance -- and never invents behavior: the runtime still executes the ordinary
-    registered function, and an unaliased target is still an ordinary dispatch miss.
-
-    The runtime resolves exactly one step, so the rules below make one step sufficient:
-    no self-alias, no duplicate source, and no alias whose target is itself aliased.
-    A source inside the core VFPU dispatch-target range is rejected outright: dispatch()
-    claims that encoding first, so such an alias could never fire.
-    """
-    items = array(value, path, MAX_DISPATCH_ALIASES)
-    if not items:
-        fail(path, "must not be empty; omit the field instead")
-    result: list[dict[str, int]] = []
-    sources: dict[int, int] = {}
-    for index, item in enumerate(items):
-        item_path = f"{path}[{index}]"
-        item = obj(item, item_path, {"from", "to"})
-        require(item, item_path, "from", "to")
-        source = guest_address(item["from"], f"{item_path}.from")
-        # `from` is compared against a dispatch TARGET, so it is subject to the core
-        # reservation. `to` is not: it is only ever handed to sr_lookup().
-        reject_core_reserved_target(source, f"{item_path}.from", "alias source")
-        destination = guest_address(item["to"], f"{item_path}.to")
-        if source == destination:
-            fail(item_path, "from and to must differ; an alias to itself redirects nothing")
-        if source in sources:
-            fail(
-                f"{item_path}.from",
-                f"duplicates the alias source already declared at {path}[{sources[source]}]; "
-                "one source cannot redirect to two bodies",
-            )
-        sources[source] = index
-        result.append({"from": source, "to": destination})
-    for index, entry in enumerate(result):
-        if entry["to"] in sources:
-            fail(
-                f"{path}[{index}].to",
-                f"is itself an alias source (declared at {path}[{sources[entry['to']]}]); "
-                "the runtime resolves one step, so a chained alias would silently stop short",
-            )
-    result.sort(key=lambda entry: entry["from"])
-    return result
-
-
 def validate_expected_data_file_count(value: Any, path: str) -> int:
     """Validate the expected extracted-data file-count census.
 
@@ -843,9 +764,6 @@ def validate_runtime_bindings(value: Any, path: str) -> dict[str, Any]:
     for name in RUNTIME_BINDING_COUNTS:
         if name in value:
             result[name] = validate_expected_data_file_count(value[name], f"{path}.{name}")
-    if "dispatch_aliases" in value:
-        result["dispatch_aliases"] = validate_dispatch_aliases(
-            value["dispatch_aliases"], f"{path}.dispatch_aliases")
     if len(result) == 1:
         fail(path, "must configure at least one binding; omit the block instead")
     for left, right in RUNTIME_BINDING_PAIRS:
