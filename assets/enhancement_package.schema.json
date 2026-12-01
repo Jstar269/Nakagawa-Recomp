@@ -17,7 +17,7 @@
   "properties": {
     "schema_version": {
       "const": 1,
-      "description": "Schema version for the enhancement package declaration (must be 1)."
+      "description": "Schema version of the declaration this aid describes (1). Version 2, the rescale format for any stock rate (docs/ENHANCEMENT_CONTRACT.md section 9.11), is validated by tools/enhancement_package.py; this aid does not describe it yet."
     },
     "id": {
       "type": "string",

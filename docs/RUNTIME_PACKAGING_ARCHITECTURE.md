@@ -857,9 +857,10 @@ not fall back to the shipped one, so a broken override blocks the package
 rather than silently selecting the published package.
 
 The Ace declaration has its own version fields, separate from the built runtime
-package and the release. Its `schema_version` must be exactly 1
-(`SUPPORTED_SCHEMA_VERSION`, `tools/enhancement_package.py:49`, checked at
-`:480-488`; `docs/ENHANCEMENT_CONTRACT.md:247`, `:256`), and its `version` is
+package and the release. Its `schema_version` must be 1, or 2 for the rescale
+format of `docs/ENHANCEMENT_CONTRACT.md` section 9.11, which this build validates
+and publishes but does not build (`SUPPORTED_SCHEMA_VERSIONS`,
+`tools/enhancement_package.py`, checked in `validate_package()`), and its `version` is
 the declaration's SemVer (`docs/ENHANCEMENT_CONTRACT.md:247`). That
 `schema_version` is not the built runtime package's package schema (3 written;
 v2/v3 read, the table above), and that `version` is not the release asset set's

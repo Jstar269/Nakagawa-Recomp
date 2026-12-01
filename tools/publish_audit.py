@@ -2619,6 +2619,13 @@ PUBLISHED_PACKAGE_DIR = "assets/enhancements/"
 # Root keys that make a JSON document an enhancement package (or its private symbol map).
 _PACKAGE_MARKERS = (b'"sites"', b'"data_sites"', b'"site_map"', b'"executable_sha256"')
 _PUBLISHED_PACKAGE_NAME = re.compile(r"^[a-z]{4}[0-9]{5}-[a-z0-9][a-z0-9-]{0,31}\.json$")
+# The private files an author keeps beside a version 2 package (ENHANCEMENT_CONTRACT.md 9.11): the
+# candidate sites a tool proposed, and the evidence for each site. Refused wherever they are, by
+# name, as a symbol map is: they hold values and measurements read from the game.
+_PACKAGE_PRIVATE_FILES = {
+    ".candidates.json": ("ENHANCEMENT_CANDIDATES_FILE", "candidates file"),
+    ".evidence.json": ("ENHANCEMENT_EVIDENCE_SIDECAR", "evidence sidecar"),
+}
 
 
 def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | None]]) -> list[Finding]:
@@ -2627,9 +2634,9 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
     A package is public only as a published package under assets/enhancements/: its disc,
     a site map of names to addresses, declared transforms and executable-keyed stock
     digests, every property allowlisted by tools/enhancement_package.py. A private
-    declaration, a `.symbols.json` symbol map, a package elsewhere in the tree, or a
-    published package with values read from the game or bytes written into its text is a
-    finding.
+    declaration, a `.symbols.json` symbol map, a `.candidates.json` candidates file, a
+    `.evidence.json` evidence sidecar, a package elsewhere in the tree, or a published
+    package with values read from the game or bytes written into its text is a finding.
     """
     import enhancement_package  # noqa: PLC0415 - only this check needs the package validator
 
@@ -2643,6 +2650,13 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
             findings.append(Finding(
                 "ENHANCEMENT_SYMBOL_MAP", path,
                 "a package's private symbol map is never published; a published package carries its own site_map"))
+            continue
+        private_file = next((code_what for suffix, code_what in _PACKAGE_PRIVATE_FILES.items()
+                             if lower.endswith(suffix)), None)
+        if private_file is not None:
+            findings.append(Finding(
+                private_file[0], path,
+                f"a package's {private_file[1]} is the author's private file and is never published"))
             continue
         # The folder holds published packages and nothing else, whatever a file's extension.
         if in_dir and ("/" in path[len(PUBLISHED_PACKAGE_DIR):] or not _PUBLISHED_PACKAGE_NAME.match(name)):
