@@ -953,6 +953,18 @@
         "report"
       ]
     },
+    "LAUNCH_TIMEOUT_NO_NEW_FRAMES": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "LAUNCH_TIMEOUT_PRESENTING": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
     "LOOSE_CONTENT_ROOTS_UNAVAILABLE": {
       "stage": "run",
       "in": [
