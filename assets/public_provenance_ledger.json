@@ -5172,6 +5172,30 @@
       }
     },
     {
+      "path": "src/rt/dialog_ui.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "dialog-ui-3389-20261130",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/rt/dialog_ui.h",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "dialog-ui-3389-20261130",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
       "path": "src/rt/dispatch_table.h",
       "classification": "project_authored_attested",
       "evidence": {
@@ -10076,6 +10100,30 @@
       }
     },
     {
+      "path": "src/rt/msgdialog_overlay.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "msgdialog-overlay-pataport-import-3389-20261130",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
+      "path": "src/rt/msgdialog_overlay.h",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "msgdialog-overlay-pataport-import-3389-20261130",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
       "path": "src/rt/nested_frames.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -13049,6 +13097,18 @@
       }
     },
     {
+      "path": "tests/native/dialog_ui_selftest.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "dialog-ui-3389-20261130",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
       "path": "tests/native/disc_dat_conformance.txt",
       "classification": "generated_from_public_source",
       "evidence": {
@@ -13388,6 +13448,18 @@
         "upstream": "documented upstream family",
         "license": "GPL-2.0-or-later",
         "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "tests/native/msgdialog_overlay_selftest.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "msgdialog-overlay-pataport-import-3389-20261130",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
       }
     },
     {
