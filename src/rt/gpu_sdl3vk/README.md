@@ -684,8 +684,10 @@ presents and compare with the rule.
   saved and how long pipeline creation took.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
-  if the layer is requested but missing). See `docs/DEBUGGING.md` for FBSNAP/FBDUMP capture
-  controls.
+  if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
+  reported an error, and runs three legs under it with synchronization validation by itself
+  (`--validation`). See `docs/DEBUGGING.md` (Quick recipes) for that run and for FBSNAP/FBDUMP
+  capture controls.
 
 ## PSP/GE semantics that MUST carry over (hard-won, see ge.c comments)
 

@@ -2583,6 +2583,17 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   snapshot destination-read path, `NO_DIFFERENCE` on the interlock path. `--dst-read
   snapshot|interlock` picks the path for a replay (`SR_GPU_DST_READ`, `src/rt/gpu_sdl3vk/README.md`).
   `ge_replay --write-synthetic <path> [basic|overlap|wide|past|empty|many|deep]` writes those captures.
+- **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the
+  Vulkan SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
+  `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run
+  `gpu-coherence-selftest`. Each message is a `[VulkanValidation]` line on stderr; a synchronization hazard's line
+  says `hazard detected`. A leg whose run the layer reported an error in fails with `FAIL the Vulkan validation
+  layer reported N error(s)`, and a clean leg prints `PASS validation`. The whole target takes several times as
+  long this way, so check one cell first: `build/<game>/gpu_coherence_selftest.exe --validation --case
+  rtt-vram-view` turns both switches on itself (`--scale`, `--twin` and `--dst-read` pick the configuration, as
+  in the recipe in `mk/selftests.mk`). The plain target already runs three legs with `--validation`; on a machine
+  without the layer each prints a `SKIP` line. The layer checks the calls the run makes on the device it runs
+  on: a clean run is evidence for those paths, not for every driver.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run
   with `SR_EXIT_AT_VBLANK` ([where it stops](#where-sr_exit_at_vblank-actually-stops)), and capture with
   `SR_FBSNAP_WINDOWS` ([both ends of a transition](#capturing-both-ends-of-a-transition--snapwindows)).
