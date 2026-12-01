@@ -396,8 +396,20 @@ class CanonicalCfgState:
             return self.owner_reason_masks[index]
         return self.multi_owner_masks[index][owner]
 
-    def _classification(self, index):
-        owners = self._owners_for_index(index)
+    def _owner_set(self, index):
+        """The owners of a node, unordered: the set _owners_for_index sorts, for a caller that
+        only tests membership (static_coverage)."""
+        primary = self.owner_single[index]
+        if primary == _CFG_NONE:
+            return frozenset()
+        extra = self.multi_owner_masks.get(index)
+        if not extra:
+            return frozenset((primary,))
+        return extra.keys() | {primary}
+
+    def _classification(self, index, owners=None):
+        if owners is None:
+            owners = self._owners_for_index(index)
         if not owners:
             return "padding" if self.words[index] == 0 else "unowned-executable"
         if index in self.interior_targets:
@@ -993,14 +1005,16 @@ def static_coverage(image, ranges, entries, translated=(), interpreted=()):
     classes = {"owned": 0, "interior-entry": 0, "owner-conflict": 0,
                "unowned-executable": 0, "padding": 0}
     translated_words = interpreter_words = 0
+    # Each node's owners as an unordered set, tested with set operations: a word that hundreds
+    # of entries own (#3462) costs no sort and no Python loop over its owners.
     for index in range(state.node_count):
-        classes[state._classification(index)] += 1
-        owners = state._owners_for_index(index)
+        owners = state._owner_set(index)
+        classes[state._classification(index, owners)] += 1
         if not owners:
             continue
-        if any(owner in translated for owner in owners):
+        if not translated.isdisjoint(owners):
             translated_words += 1
-        elif all(owner in interpreted for owner in owners):
+        elif interpreted.issuperset(owners):
             interpreter_words += 1
     owned = classes["owned"] + classes["interior-entry"] + classes["owner-conflict"]
     owners = set(state.entries)
