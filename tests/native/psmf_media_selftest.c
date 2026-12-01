@@ -744,6 +744,61 @@ static SrPsmfProducer *open_fixture(uint8_t *data, uint32_t size, MemSource *mem
     return sr_psmf_producer_open(&source, FIX_BASE);
 }
 
+/* A stream with no audio packet never allocates the audio track's buffer, yet every pump
+ * still asks that track for a complete frame. The empty track must read as empty without
+ * forming an address from its null buffer: NULL + 0 is undefined in C, and a clang
+ * -fsanitize=undefined build of the producer stops on it (#3393). Runs before any cell that
+ * fills an audio track, so a sanitizer build names this cell. */
+static void test_video_only_stream_keeps_audio_track_empty(void) {
+    static uint8_t es[65536];
+    uint32_t au_off[FIX_PICTURES], au_len[FIX_PICTURES], es_len = 0;
+    CHECK(build_stream(es, sizeof(es), au_off, au_len, &es_len), "video-only: H.264 stream fits");
+    Buf b;
+    b.cap = 2048u + es_len + 1024u;
+    b.d = (uint8_t *)calloc(1, b.cap);
+    b.at = 2048u;
+    b.overflow = 0;
+    CHECK(b.d != NULL, "video-only: fixture allocated");
+    if (!b.d) return;
+    b.d[0] = 'P'; b.d[1] = 'S'; b.d[2] = 'M'; b.d[3] = 'F';
+    be32_at(b.d + 8, 2048u);
+    for (int i = 0; i < FIX_PICTURES; i++)
+        add_video_pes(&b, k_has_pts[i], FIX_BASE + (int64_t)i * FIX_PTS_STEP, es + au_off[i], au_len[i]);
+    be32_at(b.d + 12, b.at - 2048u);
+    CHECK(!b.overflow, "video-only: container fits its buffer");
+
+    MemSource mem;
+    SrPsmfProducer *p = open_fixture(b.d, b.at, &mem, 0u);
+    CHECK(p != NULL, "video-only: producer opens a PSMF with no audio packet");
+    if (!p) { free(b.d); return; }
+    int video = 0, audio = 0;
+    for (int guard = 0; guard < 4096 && !sr_psmf_producer_eof(p); guard++) {
+        sr_psmf_producer_pump(p, 1);
+        SrPsmfAu au;
+        while (sr_psmf_producer_pop(p, SR_PSMF_AU_VIDEO, &au)) {
+            if (video < FIX_PICTURES)
+                CHECK(au.size == au_len[video] &&
+                          memcmp(au.data, es + au_off[video], au_len[video]) == 0,
+                      "video-only: each access unit matches its authored picture");
+            video++;
+            sr_psmf_au_release(&au);
+        }
+        while (sr_psmf_producer_pop(p, SR_PSMF_AU_AUDIO, &au)) {
+            audio++;
+            sr_psmf_au_release(&au);
+        }
+    }
+    SrPsmfProducerStats st;
+    sr_psmf_producer_stats(p, &st);
+    CHECK(video == FIX_PICTURES, "video-only: one video access unit per picture");
+    CHECK(audio == 0 && st.audio_aus == 0, "video-only: the empty audio track yields no access unit");
+    CHECK(st.audio_resync_bytes == 0, "video-only: the empty audio track skips no bytes");
+    CHECK(!st.failed && !sr_psmf_producer_failed(p), "video-only: no parser failure");
+    CHECK(st.eof, "video-only: the producer reaches end of file");
+    sr_psmf_producer_close(p);
+    free(b.d);
+}
+
 /* The producer must reproduce, byte for byte, the access units the fixture generator wrote,
  * while reading the container in fragments that never align with a packet boundary. */
 static void test_demux_and_au_contract(void) {
@@ -7283,6 +7338,7 @@ int main(int argc, char **argv) {
 #endif
 
     test_unused_player_slot_release_keeps_decoder_zero();   /* first: no slot used yet */
+    test_video_only_stream_keeps_audio_track_empty();
     test_demux_and_au_contract();
     test_media_disposition_conservation();
     test_multistream_selection();
