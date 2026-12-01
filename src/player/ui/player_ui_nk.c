@@ -2667,9 +2667,16 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         for (size_t i = 0u; i < listed; ++i) {
             char size[24];
             player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
-            (void)snprintf(player->saves_unit_text[i], sizeof(player->saves_unit_text[i]),
-                           NK_UI_STR(REMOVE_SAVES_UNIT_FORMAT), units[i].path, size,
-                           units[i].shared ? NK_UI_STR(REMOVE_SAVES_UNIT_SHARED) : "");
+            char *text = player->saves_unit_text[i];
+            size_t cap = sizeof(player->saves_unit_text[i]);
+            int written = snprintf(text, cap, NK_UI_STR(REMOVE_SAVES_UNIT_FORMAT), units[i].path,
+                                   size, units[i].shared ? NK_UI_STR(REMOVE_SAVES_UNIT_SHARED) : "");
+            /* A stick path longer than the row is cut, and says so with "...". */
+            if (written < 0) {
+                text[0] = '\0';
+            } else if ((size_t)written >= cap && cap > 4u) {
+                memcpy(text + cap - 4u, "...", 4u);
+            }
             player->saves_units[i] = player->saves_unit_text[i];
         }
         player->saves_unit_count = listed;
