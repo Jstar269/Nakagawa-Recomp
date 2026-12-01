@@ -175,6 +175,7 @@
     X("SR_INPUT_PROFILE", "path", "unset", "core/nk_input_profile.c", "Older name of NK_INPUT_PROFILE, read only when that one is unset or empty.") \
     X("SR_IOLOG", "flag-presence", "off", "debug.h,hle_data.c,hle_io.c", "When set, logs file I/O operations to stderr and enables the file-system debug category.") \
     X("SR_LAUNCHER_DISPLAY_BOUNDS", "list", "unset (primary display)", "gpu_sdl3vk/sdl3vk.c,gui.c", "Display bounds as x,y,w,h used to open the launcher window on a chosen display.") \
+    X("SR_LOADSTATE", "path", "unset (no state is loaded)", "cheats.c,replay_checkpoint.c", "Loads a save state (#2146): the run replays it, checks the guest state at its frame, prints a LOADSTATE_ verdict and goes live; needs SR_DETERMINISTIC_CLOCK=1.") \
     X("SR_LOOSE_CONTENT_ROOTS", "list", "unset (no loose content roots)", "hle_thread_selftest.c", "Serialized list of extra loose-content root directories bound alongside the primary root.") \
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
@@ -241,6 +242,8 @@
     X("SR_SAMPLE_SPEC", "path", "unset (no state sampling)", "hle_route.c", "Path of a spec file listing guest state samples to take.") \
     X("SR_SASLOG", "flag-presence", "off", "hle_audio.c", "Enables SAS audio diagnostic logging.") \
     X("SR_SAVEDATA_LIST_SELECT", "string", "unset: the user picks from the list", "savedata.c", "Save name to choose automatically in the savedata list dialog; CANCEL cancels it.") \
+    X("SR_SAVESTATE_AT", "list", "unset (F2 only)", "replay_checkpoint.c", "Up to 8 ascending VBLANK numbers, comma-separated, at which the run saves a state as F2 does; needs SR_SAVESTATE_DIR.") \
+    X("SR_SAVESTATE_DIR", "path", "unset (save states off)", "cheats.c,replay_checkpoint.c", "Folder save states are written to (#2146): the run keeps its recording from boot and F2 saves <disc>.nkstate there; needs SR_DETERMINISTIC_CLOCK=1.") \
     X("SR_SMART_2D", "string", "unset", "ace.c", "Retired (the smart 2D filter is the SR_ACE line's smart2d=on key): any non-empty value refuses the run at start with a line that names the key.") \
     X("SR_STALE_DETECT", "flag-nonzero", "off", "stale_code.c", "When nonzero, enables stale translated-code detection.") \
     X("SR_STATLOG", "flag-presence", "off", "debug.h,hle_io.c", "Logs memory stick Getstat results to stderr.") \

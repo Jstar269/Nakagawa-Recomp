@@ -37,6 +37,7 @@
 #include "osk_overlay_paint.h"
 #include "ace.h"             /* Ace Mode: crisp keyboard; refused by the acceptance checkpoint */
 #include "cheats.h"          /* the user's cheats: read at start, their marker drawn (#2639) */
+#include "replay_checkpoint.h" /* save states: F2, and who paces the run (#2146) */
 #include "ge_shared.h"       /* the software renderer's twin rows (#2050) and the VRAM viewer's
                                 decoders (#314) */
 #ifdef SR_SDL3VK
@@ -327,6 +328,18 @@ static int present_slot_due_at(uint64_t now) {
 static int present_slot_due(void) {
     return present_slot_due_at(SDL_GetTicksNS());
 }
+
+/* Whether the run is paced to real time by someone other than gui_present: the scheduler's paced
+ * clock, or a save-state run on the deterministic clock (#2146, replay_checkpoint.h), which waits
+ * at each VBLANK while live (sched.c) and does not wait while it replays a state it loads. Either
+ * way gui_present adds no sleep of its own, and a busy display may skip a frame rather than hold
+ * the run back. */
+#ifndef SR_GUI_PRESENT_SELFTEST
+static int gui_host_paced(void) {
+    extern int sched_vbl_paced(void);
+    return sched_vbl_paced() || sr_savestate_mode();
+}
+#endif
 
 #ifdef SR_SDL3VK
 /* Whether a game-frame present may return DISPLAY_BUSY instead of waiting for the display
@@ -1823,6 +1836,10 @@ void gui_init(const char *title) {
                 sdl3vk_set_audio_active_cb(sr_audio_is_active);
 #endif
                 sdl3vk_set_logic_slowed_cb(sr_enhancement_logic_slowed);
+#ifndef SR_GUI_PRESENT_SELFTEST
+                /* F2 saves a state (#2146); outside save-state mode it says they are off. */
+                sdl3vk_set_savestate_key_cb(sr_savestate_request);
+#endif
                 s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
                 if (!s_px) {
                     /* No frame copy, so nothing can be presented: the presenter just created
@@ -2339,11 +2356,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         /* While the scheduler paces the guest to real time (the default), a game frame never
          * waits for the display: a FIFO (VSync) swapchain that still holds every image returns
          * DISPLAY_BUSY instead of holding back the guest's VBLANK clock (gui_frame_may_skip_busy_display). */
-        {
-            extern int sched_vbl_paced(void);
-            sdl3vk_set_present_nowait(gui_frame_may_skip_busy_display(sched_vbl_paced(), sr_capture_is_armed(),
-                                                         sr_capture_pending_is_probe()));
-        }
+        sdl3vk_set_present_nowait(gui_frame_may_skip_busy_display(gui_host_paced(), sr_capture_is_armed(),
+                                                                  sr_capture_pending_is_probe()));
         /* While the on-screen keyboard is open the frame must pass through the host copy the
          * keyboard is drawn on, so the GPU fast path steps aside (the CPU path below). The
          * decision is taken once: osk_open also gates the guest-VRAM sync before that copy. */
@@ -2495,10 +2509,7 @@ pace:
     /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
      * already paces vblanks to real time (the default): pacing twice on unaligned grids makes
      * frames miss their vblank and costs a whole extra period (30/20 fps quantization). */
-    {
-        extern int sched_vbl_paced(void);
-        if (sched_vbl_paced()) { s_last_ns = SDL_GetTicksNS(); return accepted; }
-    }
+    if (gui_host_paced()) { s_last_ns = SDL_GetTicksNS(); return accepted; }
     uint64_t now_ns = SDL_GetTicksNS();
     const uint64_t period_ns = 1000000000u / 60u;
     if (now_ns - s_last_ns < period_ns)
