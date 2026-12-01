@@ -882,8 +882,7 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
     recipe survived every unit test, since the catalog check only asks that each target exists.
     """
 
-    @staticmethod
-    def _recipe_make_targets() -> list[str]:
+    def _recipe_make_targets(self) -> list[str]:
         """The targets the gpu-coherence-selftest recipe runs through a recursive $(MAKE)."""
         lines = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8").splitlines()
         starts = [index for index, line in enumerate(lines) if line.startswith("gpu-coherence-selftest:")]
@@ -895,6 +894,7 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
                 break
             match = re.match(r"\t@?\$\(MAKE\)(?:\s+-\S+)*\s+([a-z0-9-]+)", line)
             if match is not None:
+                self.assertNotIn("||", line, f"gpu-coherence-selftest must propagate failures: {line.strip()}")
                 targets.append(match.group(1))
         return targets
 
@@ -902,8 +902,8 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
     def _documented_mutant_targets() -> tuple[int, list[str]]:
         """The count and the names in docs/CI.md's "N mutant targets follow" passage."""
         text = (ROOT / "docs/CI.md").read_text(encoding="utf-8")
-        match = re.search(r"(?s)\b([A-Za-z]+)\s+mutant\s+targets\s+follow\b(.*?)\nA mutant target that gets exit 77",
-                          text)
+        match = re.search(r"(?s)\b([A-Za-z]+)\s+mutant\s+targets\s+follow\b(.*?)"
+                          r"\sA\s+mutant\s+target\s+that\s+gets\s+exit\s+77", text)
         if match is None:
             raise AssertionError('docs/CI.md has no "<count> mutant targets follow" passage for gpu-coherence-selftest')
         word = match.group(1).lower()
