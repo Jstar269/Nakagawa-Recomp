@@ -241,7 +241,8 @@ class WriterTest(unittest.TestCase):
                 return handle
 
             out = io.StringIO()
-            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact), \
+            # create=True: a reader without the limit fails on its unbounded read below, not on this patch.
+            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact, create=True), \
                     mock.patch.object(Path, "open", wrapped_open), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(nkstate.main(["info", str(path)]), 0)
@@ -250,7 +251,7 @@ class WriterTest(unittest.TestCase):
 
             requested.clear()
             out = io.StringIO()
-            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact - 1), \
+            with mock.patch.object(nkstate, "MAX_STATE_BYTES", exact - 1, create=True), \
                     mock.patch.object(Path, "open", wrapped_open), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(nkstate.main(["info", str(path)]), 2)

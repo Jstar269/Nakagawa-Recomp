@@ -123,6 +123,16 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   uploads per frame, which can make a busy game drop frames. The scaler builds no lookup table, so it adds no fixed
   memory cost. The rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1010-texture-scaling-and-the-smart-2d-filter).
+- **32-bit depth.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced offers
+  **32-bit depth** (On or Off) on the Picture tab, for the library or for one game, and the launch line carries it as
+  `depth=32`. The Vulkan renderer then tests depth against a 32-bit float buffer instead of the PSP's 16 bits, so
+  far surfaces that lie less than one 16-bit step apart stop flickering against each other (z-fighting). It changes
+  the frames the game can read back, and a decal drawn with depth writes on can speckle, so it stays off by default
+  ([section 11.3.12](ENHANCEMENT_CONTRACT.md#11312-higher-precision-host-depth-depth32-not-yet-admitted)). The
+  depth the game reads stays 16-bit. Each depth buffer takes twice the GPU memory (about 8.9 MB instead of 4.5 MB at
+  4x). The software renderer keeps 16-bit depth, and a device that cannot make the buffer keeps it too and says so
+  in the log. The rules are in
+  [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1020-higher-precision-host-depth-depth32).
 - **Sharp game text (Enhanced, not yet in the player).** It is the launch line's `glyphs=on` key and is not yet an
   admitted Enhanced item, because it changes the frames the game can read back
   ([section 11.3.5](ENHANCEMENT_CONTRACT.md#1135-sharp-game-text-glyphs-not-yet-admitted)). The player has no
