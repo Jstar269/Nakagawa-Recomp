@@ -30,7 +30,7 @@ $(GAME_ELF): tools/homebrew_corpus.py tests/fixtures/homebrew_corpus/corpus.json
 	mv "$$tmp/cube.elf" "$@"
 
 # Discover generated chunks after codegen, including on the very first build.
-.PHONY: lite-3ds lite-3ds-size lite-3ds-image lite-3ds-package
+.PHONY: lite-3ds lite-3ds-size lite-3ds-abi lite-3ds-image lite-3ds-package
 lite-3ds lite-3ds-size: $(GAME_ELF)
 	+$(MAKE) -f mk/lite_3ds.mk pipeline "$(TITLE_CONFIG_HEADER)"
 	+$(MAKE) -f mk/lite_3ds.mk $(if $(filter lite-3ds-size,$@),lite-3ds-image,lite-3ds-package)
@@ -76,12 +76,33 @@ $(LITE_OUT)/arm/generated/%.o: $(BUILD_DIR)/%.c mk/lite_3ds.mk
 	$(LITE_ARM)-gcc $(LITE_CFLAGS) $(RECOMP_UNIT_OPT) -fno-var-tracking -ftrack-macro-expansion=0 -MMD -MP -c "$<" -o "$@"
 -include $(LITE_OBJS:.o=.d) $(LITE_GUEST_OBJS:.o=.d)
 
-$(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a
-	$(LITE_ARM)-gcc $(LITE_ARCH) -specs=3dsx.specs -Wl,-Map,"$(@:.elf=.map)" \
+# The SDK's generic 3dsx.specs selects the ARMv7 DMB instruction. ARM11 uses
+# libgcc's CP15 barrier. Use the installed ARMv6K helper spec and 3DS startup
+# object with the original SDK link script; its .crt0 is first in .text.
+LITE_CRT0 := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx_crt0.o)
+LITE_SCRIPT := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx.ld)
+$(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a $(LITE_CRT0) $(LITE_SCRIPT)
+	$(LITE_ARM)-gcc $(LITE_ARCH) -specs=sync-cp15dmb.specs \
+		-Wl,-T,"$(LITE_SCRIPT)",-d,--emit-relocs,--use-blx,--gc-sections \
+		-Wl,--require-defined=__sync_synchronize_cp15dmb,-Map,"$(@:.elf=.map)" \
 		-Wl,--wrap=exit,--wrap=_Exit,--wrap=ge_run_list_until \
-		$(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a -lm -o "$@"
+		"$(LITE_CRT0)" $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a -lm -o "$@"
 
-lite-3ds-image: $(LITE_ELF) $(GAME_ELF)
+# Check the merged ELF, which also carries the ISA of extracted SDK members.
+lite-3ds-abi: $(LITE_ELF)
+	@set -eu; attrs=$$(LC_ALL=C $(LITE_ARM)-readelf -A "$<"); \
+	printf '%s\n' "$$attrs"; \
+	for field in 'Tag_CPU_arch: v6K' 'Tag_ARM_ISA_use: Yes' 'Tag_THUMB_ISA_use: Thumb-1' \
+	             'Tag_FP_arch: VFPv2' 'Tag_ABI_VFP_args: VFP registers'; do \
+		printf '%s\n' "$$attrs" | grep -Fxq "  $$field" || \
+			{ echo "LITE_ARM11_ABI_REFUSED: expected $$field" >&2; exit 1; }; \
+	done; \
+	$(LITE_ARM)-nm "$<" | awk '$$3 == "__sync_synchronize" { alias = $$1 } \
+		$$2 == "T" && $$3 == "__sync_synchronize_cp15dmb" { code = $$1 } \
+		END { if (!length(code) || code ~ /^0+$$/ || alias != code) { \
+			print "LITE_ARM11_BARRIER_REFUSED" > "/dev/stderr"; exit 1 } }'
+
+lite-3ds-image: $(LITE_ELF) $(GAME_ELF) lite-3ds-abi
 	$(LITE_ARM)-size $(LITE_GUEST_OBJS) "$<"
 	$(LITE_ARM)-readelf -lW "$<"
 	@set -eu; \
