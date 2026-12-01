@@ -694,8 +694,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         }
     }
     settings.pacing = "PSP timing";
-    settings.pacing_sentence = "Sets whether every game, in every play mode, follows PSP timing "
-                               "or adds no frame cap.";
+    settings.pacing_sentence = "PSP timing paces frames like the PSP's screen. No extra cap shows "
+                               "every frame. Applies to every game, in every play mode.";
     settings.scaling = "Sharp";
     settings.preset = "Medium";
     if (g_enhanced_preset_note != NULL) {
@@ -4473,8 +4473,8 @@ static void test_settings_pages(void) {
                            "%d%% text", views[v].w, views[v].h, views[v].text);
             CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, views[v].w, views[v].h,
                                        "Graphics preset", "Ultra",
-                                       "Library-wide for Enhanced and Ace; Authentic ignores "
-                                       "it, and each game's part choices win.",
+                                       "Applies to every game in Enhanced and Ace, not in "
+                                       "Authentic. A game's own part choices come first.",
                                        g_enhanced_preset_note, true),
                   message);
         }
@@ -4799,8 +4799,9 @@ static void test_settings_pages(void) {
               "Frame pacing, on the Motion tab, switches in every play mode");
         g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_PACING;
         CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 1280, 720, "Frame pacing", "PSP timing",
-                                   "Sets whether every game, in every play mode, follows PSP "
-                                   "timing or adds no frame cap.", NULL, true),
+                                   "PSP timing paces frames like the PSP's screen. No extra cap "
+                                   "shows every frame. Applies to every game, in every "
+                                   "play mode.", NULL, true),
               "focusing Frame pacing shows its value and what it changes");
         g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
@@ -11752,7 +11753,7 @@ static void test_host_words_on_android(void) {
                   strstr(dump, "this window") == NULL && strstr(dump, "drop an") == NULL,
               "on Android the wizard never says this PC, a PC or this window");
         if (step == 0) {
-            CHECK(strstr(dump, "stages its files on this device") != NULL &&
+            CHECK(strstr(dump, "copies its files to this device") != NULL &&
                       strstr(dump, "Your games stay on this device.") != NULL &&
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
                       strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,

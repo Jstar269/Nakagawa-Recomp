@@ -200,10 +200,10 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
             if (app->inspecting_game.is_experimental) {
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                         "Experimental: this game has not been verified. Compatibility is unknown. Review the missing preflight checks below.");
+                         "Not tested with this game yet. The Verify step shows what Nakagawa checked.");
             } else {
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                         "Disc image inspected: %s (%s). Review the preflight checks below.",
+                         "Disc image read: %s (%s). The Verify step shows what Nakagawa checked.",
                          res.title_name, app->inspecting_game.disc_id);
             }
         } else if (app->inspecting_game.is_experimental) {
@@ -5121,7 +5121,8 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
         player_app_prereq_fail(app,
             app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_FETCH_START_FAILED",
             app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                "The verified prerequisite fetcher could not start. Check app-data permissions and retry.");
+                "The build tool download could not start. Check that Nakagawa's data folder can be "
+                "written to, then try again.");
         return;
     }
     app->prerequisite_fetcher_started = true;
@@ -5201,12 +5202,13 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
                 player_app_prereq_fail(app,
                     app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_INSTALL_FAILED",
                     app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                        "The verified build prerequisites could not be installed. Check the error and retry.");
+                        "The build tools could not be installed. Check the details, then try again.");
             } else if (app->build_session.prerequisite_install_complete) {
                 player_app_prereq_complete(app);
             } else {
                 player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED",
-                    "The prerequisite fetcher exited before confirming a complete install. Retry the download.");
+                    "The build tool download ended before the install was complete. Try the download "
+                    "again.");
             }
         }
     }
@@ -6318,7 +6320,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!app->settings.achievements_enabled) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Sign-in requires Windows Credential Manager; this platform is unsupported.");
+                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
         return;
     }
     if (!player_achievements_create(run)) {
@@ -6357,7 +6359,7 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     } else if (!run->app.settings.achievements_enabled ||
                !run->app.achievements_store_available) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "Enable RetroAchievements first; this platform needs Windows Credential Manager.");
+                 "Turn RetroAchievements on first. Sign-in also needs Windows Credential Manager.");
     } else if (run->achievements_login_pending) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
                  "Sign-in is already in progress.");
@@ -7444,7 +7446,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
                      sizeof(app->wizard.extraction_current_file),
                      "xbdata/menu.xb");
             snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                     "Extracting game assets into local application data…");
+                     "Copying the game's files into Nakagawa's data folder…");
         } else if (strcmp(test_view, "wizard4") == 0) {
             player_app_start_setup_wizard(app);
             app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
