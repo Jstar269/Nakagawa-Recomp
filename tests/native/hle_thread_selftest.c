@@ -73943,14 +73943,19 @@ static int run_texdump_stop_child(const char *arg) {
         sr_display_advance_vcount(1u);
         (void)display_set(0x04000000u, 512, 3, 1);
         sr_vblank_tick();
-    } else if (strcmp(route, "gamedata") == 0) {
+    } else if (strcmp(route, "gamedata") == 0 || strcmp(route, "gamedata-update") == 0) {
         /* #3387: a title starts the gamedata install dialog, as a game installing its disc data
-         * does, polls it to RUNNING and makes the Update that would start the install. The
-         * parent prepared the Memory Stick (test_gamedata_install_update_stops_by_name). */
+         * does, and makes the Update that would start the install once the dialog is RUNNING.
+         * Route "gamedata" reads RUNNING from GetStatus before that Update. Route
+         * "gamedata-update" makes the Update the first call after the vblank that ends INIT, as a
+         * game that calls Update before GetStatus each frame does: the Update itself has to see
+         * the dialog settle to RUNNING and stop. The parent prepared the Memory Stick
+         * (test_gamedata_install_update_stops_by_name). */
+        const int update_first = strcmp(route, "gamedata-update") == 0;
         char ms[MAX_PATH], events[MAX_PATH];
         const char *root = colon + 1;
-        if (snprintf(ms, sizeof(ms), "%s/texdump_stop_gamedata_ms", root) >= (int)sizeof(ms) ||
-            snprintf(events, sizeof(events), "%s/texdump_stop_gamedata.events", root) >=
+        if (snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
+            snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
                 (int)sizeof(events))
             return 96;
         hle_test_setenv("SR_MEMSTICK", ms);
@@ -73960,7 +73965,7 @@ static int run_texdump_stop_child(const char *arg) {
         utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
         if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u ||
             utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u ||
-            utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u)
+            (!update_first && utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u))
             return 95;
         /* InitStart cleared the result word; any later write by the dialog replaces this. */
         MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
@@ -74129,18 +74134,29 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
  * creating PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR. Now the Update that would
  * start the install stops the run by name (status 7) on the production NID path: the guest never
  * gets an answer, the block's result word is never written, the Memory Stick is byte for byte as
- * it was, and the named line and the semantic-boundary event appear once each. */
-static void test_gamedata_install_update_stops_by_name(const char *self) {
+ * it was, and the named line and the semantic-boundary event appear once each.
+ *
+ * Both orders a title can poll in are run, because the stop must not depend on GetStatus having
+ * settled the dialog first. Route "gamedata" reads RUNNING from GetStatus before the Update;
+ * route "gamedata-update" makes the Update the first call after the vblank that ends INIT. In that
+ * order only the settle in h_GamedataDialogUpdate moves the dialog to RUNNING before its guard
+ * reads the status: without it the guard reads INIT, falls through to utility_dialog_update,
+ * which settles to RUNNING itself and does the old work (PSP/SAVEDATA created, FINISHED with
+ * result 0 at the next Update). Review of #3495 found that deleting that settle left every check
+ * passing; the Update-first case is the one that fails then. */
+static void gamedata_install_stop_case(const char *self, const char *route, const char *order) {
     static char text[65536], before[8192], after[8192];
     char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
-        log[MAX_PATH], leftover[MAX_PATH];
+        log[MAX_PATH], leftover[MAX_PATH], what[320];
+#define GAMEDATA_EXPECT(cond, fmt) \
+    (snprintf(what, sizeof(what), fmt " (%s)", order), expect((cond), what))
     if (!hle_scratch_root(root, sizeof(root)) ||
-        snprintf(ms, sizeof(ms), "%s/texdump_stop_gamedata_ms", root) >= (int)sizeof(ms) ||
+        snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
         snprintf(marker, sizeof(marker), "%s/MARKER.BIN", ms) >= (int)sizeof(marker) ||
-        snprintf(events, sizeof(events), "%s/texdump_stop_gamedata.events", root) >=
+        snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
             (int)sizeof(events) ||
-        !texdump_stop_paths(probe, log, sizeof(probe), root, "gamedata")) {
-        expect(0, "gamedata install stop: the selftest knows its scratch root");
+        !texdump_stop_paths(probe, log, sizeof(probe), root, route)) {
+        GAMEDATA_EXPECT(0, "gamedata install stop: the selftest knows its scratch root");
         return;
     }
     /* A Memory Stick holding one file, and nothing left from an earlier run. */
@@ -74158,31 +74174,43 @@ static void test_gamedata_install_update_stops_by_name(const char *self) {
     before[0] = after[0] = '\0';
     gamedata_tree_snapshot(ms, "ms0:", before, sizeof(before));
 
-    const int status = run_end_child(self, root, "gamedata", text, sizeof(text));
+    const int status = run_end_child(self, root, route, text, sizeof(text));
     gamedata_tree_snapshot(ms, "ms0:", after, sizeof(after));
     char probed[256], logged[1024];
+    probed[0] = logged[0] = '\0';
     (void)run_end_read_file(probe, probed, sizeof(probed));
     (void)run_end_read_file(events, logged, sizeof(logged));
 
-    expect(m != NULL && strstr(before, "F ms0:/MARKER.BIN") != NULL,
-           "gamedata install stop: the Memory Stick fixture holds its one file");
-    expect(status == 7,
-           "sceUtilityGamedataInstallUpdate while RUNNING stops the run (status 7) instead of "
-           "reporting an install it did not perform");
-    expect(strstr(text, "GAMEDATA_UPDATE_RETURNED") == NULL,
-           "the guest never gets an answer from the install Update: no FINISHED, no result");
-    expect(strcmp(probed, "result=0xdeadbeef\n") == 0,
-           "the gamedata block's result word is never written: no success (0) reaches the guest");
-    expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
-                                   "would install PSP_GAME/INSDIR") == 1,
-           "the refused install is named once in the log");
-    expect(count_occurrences(logged, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                                     "boundary=gamedata-install-unmeasured issue=3387\n") == 1,
-           "the stop writes the player's semantic-boundary event line once");
-    expect(strcmp(before, after) == 0,
-           "the gamedata install stop leaves the Memory Stick byte for byte unchanged: no "
-           "PSP/SAVEDATA directory, no PARAM.SFO, no file");
+    GAMEDATA_EXPECT(m != NULL && strstr(before, "F ms0:/MARKER.BIN") != NULL,
+                    "gamedata install stop: the Memory Stick fixture holds its one file");
+    GAMEDATA_EXPECT(status == 7,
+                    "sceUtilityGamedataInstallUpdate while RUNNING stops the run (status 7) "
+                    "instead of reporting an install it did not perform");
+    GAMEDATA_EXPECT(strstr(text, "GAMEDATA_UPDATE_RETURNED") == NULL,
+                    "the guest never gets an answer from the install Update: no FINISHED, no "
+                    "result");
+    GAMEDATA_EXPECT(strcmp(probed, "result=0xdeadbeef\n") == 0,
+                    "the gamedata block's result word is never written: no success (0) reaches "
+                    "the guest");
+    GAMEDATA_EXPECT(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: "
+                                            "sceUtilityGamedataInstallUpdate would install "
+                                            "PSP_GAME/INSDIR") == 1,
+                    "the refused install is named once in the log");
+    GAMEDATA_EXPECT(count_occurrences(logged, "BOOT_EVENT phase=stop reason=semantic-boundary "
+                                              "boundary=gamedata-install-unmeasured "
+                                              "issue=3387\n") == 1,
+                    "the stop writes the player's semantic-boundary event line once");
+    GAMEDATA_EXPECT(strcmp(before, after) == 0,
+                    "the gamedata install stop leaves the Memory Stick byte for byte unchanged: "
+                    "no PSP/SAVEDATA directory, no PARAM.SFO, no file");
+#undef GAMEDATA_EXPECT
     remove(events);
+}
+
+static void test_gamedata_install_update_stops_by_name(const char *self) {
+    gamedata_install_stop_case(self, "gamedata", "GetStatus reads RUNNING before the Update");
+    gamedata_install_stop_case(self, "gamedata-update",
+                               "the Update is the first call after the vblank that ends INIT");
 }
 
 static void test_texdump_finished_by_run_stops(const char *self) {
