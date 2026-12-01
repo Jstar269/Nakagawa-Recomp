@@ -1218,6 +1218,18 @@ def _j_word(index: int, op: int = 2) -> int:
     return (op << 26) | (((_WALK_BASE >> 2) + index) & 0x3FFFFFF)
 
 
+def _restore_set(target: set[int], before: set[int]) -> None:
+    """Put a module-level set back as a test found it."""
+    target.clear()
+    target.update(before)
+
+
+def _restore_totals(target: dict[str, int], before: dict[str, int]) -> None:
+    """Put a module-level table of run totals back as a test found it."""
+    target.clear()
+    target.update(before)
+
+
 class _StraddlingRelocations:
     """A relocatable module's model with one relocation site at ``at`` (a byte address)."""
 
@@ -1242,11 +1254,9 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
     def setUp(self) -> None:
         previous = codegen.ADDRESS_SPACE
         self.addCleanup(setattr, codegen, "ADDRESS_SPACE", previous)
-        saved = set(codegen.GUEST_SP_ENTRIES)
-        self.addCleanup(lambda: (codegen.GUEST_SP_ENTRIES.clear(),
-                                 codegen.GUEST_SP_ENTRIES.update(saved)))
+        self.addCleanup(_restore_set, codegen.GUEST_SP_ENTRIES, set(codegen.GUEST_SP_ENTRIES))
         for table in self._STATS:
-            self.addCleanup(lambda t=table, before=dict(table): (t.clear(), t.update(before)))
+            self.addCleanup(_restore_totals, table, dict(table))
 
     _STATS = (codegen.PROMOTION_STATS, codegen.SV_STATS, codegen.STATE_RESUME_STATS)
 
