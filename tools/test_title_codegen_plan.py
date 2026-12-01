@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import title_codegen_plan
 import title_manifest
 import test_public_title_isolation
+from test_codegen_runtime_modules import OVERLAY_LINK, basic_code_overlay
 from test_import_name_safety import build_synthetic_import_prx
 from import_fixtures import build_module_elf
 import nk_cli
@@ -1054,6 +1056,37 @@ class TitleCodegenPlanTests(unittest.TestCase):
             self.assertIsNone(title_codegen_plan._analysis_base(runtime, image))
             self.assertEqual(title_codegen_plan._analysis_base(
                 {"name": "fixed.prx", "load_address": 0x08C00000}, prx), 0x08C00000)
+
+    def test_package_analysis_reports_a_refused_overlay_and_continues(self) -> None:
+        manifest = copy.deepcopy(self.synthetic)
+        manifest["modules"] = [
+            {"name": name, "required": True, "role": "guest-prx", "placement": "runtime"}
+            for name in ("Bad.ovl", "Good.ovl")
+        ]
+        base = manifest["executable"]["base"]
+        executable, _ = build_synthetic_import_prx(b"sceUntrackedSynthetic", base)
+        overlay, _, ctor, _ = basic_code_overlay(constructors_after_data=True)
+        slot = ctor + 24
+        refused = bytearray(overlay)
+        struct.pack_into("<I", refused, slot - OVERLAY_LINK, 0x09000000)
+        reason = f"code overlay cannot be translated: MWo3 invalid init-array target 0x09000000 at 0x{slot:08x}"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "EBOOT.elf"
+            main.write_bytes(executable)
+            (root / "Bad.ovl").write_bytes(refused)
+            (root / "Good.ovl").write_bytes(overlay)
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                sources, _summary, _imports, diagnostics = title_codegen_plan._make_input_images(
+                    manifest, main, root, None, set()
+                )
+
+        self.assertEqual([source["name"] for source in sources], ["executable", "Good.ovl"])
+        self.assertIn((ctor, slot), sources[1]["ranges"])
+        self.assertIn({"module": "Bad.ovl", "message": reason}, diagnostics)
+        self.assertIn(f"Bad.ovl: {reason}", log.getvalue())
 
     def test_runtime_module_fallbacks_are_attributed_by_name(self) -> None:
         class FakeElf:

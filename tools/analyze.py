@@ -352,6 +352,10 @@ def code_overlay_layout(data):
     return layout
 
 
+class InvalidCodeOverlayInitTarget(ValueError):
+    """A valid MWo3 header whose init array names a target outside its code."""
+
+
 def code_overlay_constructor_lo(data, layout):
     """Where an MWo3 overlay's code after the data starts: its init_lo when there is none.
 
@@ -363,7 +367,9 @@ def code_overlay_constructor_lo(data, layout):
     for slot in range(layout.init_lo, layout.init_hi, 4):
         target, = struct.unpack_from("<I", data, slot - layout.load)
         if target & 3 or not layout.text_lo <= target < layout.init_lo:
-            raise ValueError(f"MWo3 invalid init-array target 0x{target:08x} at 0x{slot:08x}")
+            raise InvalidCodeOverlayInitTarget(
+                f"MWo3 invalid init-array target 0x{target:08x} at 0x{slot:08x}"
+            )
         if target >= layout.data_lo:
             ctor_lo = min(ctor_lo, target)
     return ctor_lo

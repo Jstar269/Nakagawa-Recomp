@@ -1500,6 +1500,7 @@ def _make_input_images(
             })
 
         registry = build_hle_manifest()
+        analyzed_sources: list[dict[str, Any]] = []
         analysis_summary = {"analyzed_functions": 0, "executable_regions": 0}
         unsupported_imports: list[dict[str, Any]] = []
         diagnostics: list[dict[str, str]] = []
@@ -1512,7 +1513,17 @@ def _make_input_images(
 
         for source in sources:
             base = source["base"]
-            elf = analyze.Elf(str(source["path"]), base=base)
+            try:
+                elf = analyze.Elf(str(source["path"]), base=base)
+            except analyze.InvalidCodeOverlayInitTarget as exc:
+                # Only runtime-placed code overlays have a codegen refusal descriptor.
+                if source["module_name"] is None or base is not None:
+                    raise
+                name = source["name"]
+                reason = f"code overlay cannot be translated: {exc}"
+                diagnostics.append({"module": name, "message": reason})
+                print(f"PACKAGE_OVERLAY_REFUSED: {name}: {reason}", flush=True)
+                continue  # The Make plan still passes the overlay to codegen.
             try:
                 starts, ranges = analyze.analyze(
                     elf,
@@ -1570,11 +1581,12 @@ def _make_input_images(
                         "status": "in the works",
                         "tracking_issue": 308,
                     })
-        unsupported_imports = _imports_no_source_exports(unsupported_imports, sources)
+            analyzed_sources.append(source)
+        unsupported_imports = _imports_no_source_exports(unsupported_imports, analyzed_sources)
         unsupported_imports.sort(
             key=lambda row: (row["module"], row["library"], row["nid"])
         )
-        return sources, analysis_summary, unsupported_imports, diagnostics
+        return analyzed_sources, analysis_summary, unsupported_imports, diagnostics
     except PackageRouteError:
         raise
     except ImportTableError as exc:

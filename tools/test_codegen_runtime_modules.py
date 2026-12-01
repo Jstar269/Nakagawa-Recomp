@@ -652,20 +652,34 @@ class RuntimeModuleBoundaries(unittest.TestCase):
             symbol = f"l{digest:016x}_{target:08x}"
             self.assertIn(f"    {{ 0x{target:08x}u, 3u, {symbol} }},", dispatch)
             self.assertIn(f"void {symbol}(CpuState *s) {{", library)
-        self.assertEqual(exec_ranges(Elf(data)), [(entry, entry + 0x20), (ctor, ctor + 24)])
+        init_lo = ctor + 24
+        self.assertEqual(exec_ranges(Elf(data)), [(entry, entry + 0x20), (ctor, init_lo)])
+        spans = registration.split("static const SrModuleSpan sr_m0_spans[] = {\n", 1)[1]
+        spans = spans.split("\n};", 1)[0]
+        self.assertIn(f"    {{ 0x{ctor:08x}u, 0x{init_lo:08x}u }},", spans)
 
     def test_code_overlay_refuses_invalid_init_array_targets_by_name(self):
         data, entry, ctor, _memsz = basic_code_overlay(constructors_after_data=True)
         init_lo = ctor + 24
         last_entry = init_lo + 8
-        for target in (0, entry - 4, entry + 1, ctor + 2, init_lo, last_entry + 4):
-            with self.subTest(target=f"0x{target:08x}"):
+        targets = {
+            "null": 0,
+            "header": entry - 4,
+            "unaligned_text": entry + 1,
+            "unaligned_constructor": ctor + 2,
+            "init_array": init_lo,
+            "trailing_data": last_entry + 4,
+            "bss": last_entry + 8,
+            "outside_overlay": 0x09000000,
+        }
+        for region, target in targets.items():
+            with self.subTest(region=region, target=f"0x{target:08x}"):
                 image = bytearray(data)
                 struct.pack_into("<I", image, last_entry - OVERLAY_LINK, target)
                 image = bytes(image)
                 reason = f"MWo3 invalid init-array target 0x{target:08x} at 0x{last_entry:08x}"
-                # The header is sound, so the disc scan and the package route still accept
-                # the file; the refusal belongs to the analysis, which names it.
+                # The disc scan accepts the sound header. The package keeps building and
+                # records the analysis refusal by module name.
                 analyzer.check_code_overlay(image)
                 with self.assertRaisesRegex(ValueError, re.escape(reason)):
                     Elf(image)
