@@ -159,13 +159,100 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  * SR_FLIGHT_TRIGGER=checkpoint:KIND:N:AFTER that makes the next replay keep the first events
  * after that checkpoint. These SR_FLIGHT lines are not verdicts. */
 
+/* ---- save states, stage 1 (#2146): a state is the run's own recording ---------------------
+ *
+ * A save state needs no host state captured: a run on the deterministic clock is a function of
+ * its input, so a state is the recording from boot to the save VBLANK plus the checkpoint of that
+ * VBLANK, and a load replays it in a fresh run and checks every guest byte before going live.
+ *
+ * SR_SAVESTATE_DIR=<folder> turns it on. It needs SR_DETERMINISTIC_CLOCK=1 (otherwise the run
+ * stops at once with SAVESTATE_REFUSED reason=clock-not-deterministic) and a build with an
+ * executable and a runtime identity (SR_BUILD_ID), and cannot be combined with SR_RECORD or
+ * SR_REPLAY. The run keeps the recording in memory from boot: the same NKREC, NKPAD and NKANSW
+ * lines SR_RECORD writes, but no periodic checkpoints, so nothing is hashed while it plays.
+ * F2 (sr_savestate_request) or SR_SAVESTATE_AT=<vblank>[,<vblank>...] (at most 8, ascending)
+ * saves at the next VBLANK, before that VBLANK's pad sample, into <folder>/<disc>.nkstate
+ * (<disc> is SR_DISC_ID, or NODISC), written whole or not at all (nkstate_write_file):
+ *
+ *   SAVESTATE_SAVED frame=<f> bytes=<n> path=<file>
+ *   SAVESTATE_REFUSED reason=<name> frame=<f> detail=<why>   the run goes on; nothing is written
+ *
+ * Refusals: not-quiet (a state still loading, or the on-screen keyboard open), user-file-write
+ * (the run wrote the Memory Stick or another user file, sr_savestate_user_write), too-many-threads
+ * (the checkpoint does not fit), out-of-memory, io-error, and the nkstate capture's own names.
+ *
+ * The file is an NKSTATE1 state (nkstate.h, kind 2, the deterministic-clock flag) with one
+ * segment, "RPLY" version NKSTATE_RPLY_VERSION: the recording text, ending with the checkpoint of
+ * the save VBLANK (every thread's CpuState, the scheduler digest, all of VRAM and RAM) and
+ * NKREC_END at that frame. A state saved after a load also holds the checkpoints of the states
+ * it came from, so its load checks each of them.
+ *
+ * SR_LOADSTATE=<file> loads one in a fresh run of the same executable: the container's checks
+ * first (nkstate_restore: executable, runtime, ABI, disc, clock, the hashes), then the run replays
+ * the recording and checks each checkpoint at its own frame. One verdict on stderr:
+ *
+ *   LOADSTATE_REFUSED reason=<name> ...      exit 1: the file is not this build's state, or is
+ *                                            damaged; nothing is replayed
+ *   LOADSTATE_MISMATCH frame=<f> index=<i> kind=<k> digest=<name>
+ *                                            exit 1: the replay did not reach the saved state
+ *                                            (for example a setting the game reads changed);
+ *                                            nothing runs live
+ *   LOADSTATE_STOPPED reason=user-file-write frame=<f> op=<what>
+ *                                            exit 1: the replay reached a Memory Stick or
+ *                                            user-file write before its check; nothing is
+ *                                            written (sr_savestate_user_write)
+ *   LOADSTATE_MISSING_ANSWER ...             exit 1, as REPLAY_MISSING_ANSWER
+ *   LOADSTATE_COMPLETE frame=<f> checkpoints=<n> answers=<k>
+ *                                            RAM, VRAM, every thread's CpuState and the
+ *                                            scheduler digest equal the saved ones (kernel
+ *                                            objects, descriptors and host GE and audio state
+ *                                            are rebuilt by the replay, not compared); the
+ *                                            run is live from here
+ *   LOADSTATE_NOT_RUN ...                    at exit, when the run stopped first; never a pass
+ *
+ * With SR_SAVESTATE_DIR also set, the loaded run goes on recording, so a later save holds the
+ * whole run from boot. Live play in this mode (sched_set_savestate_host_paced) waits for the host at
+ * each VBLANK (sched.c), and the load's replay does not wait (gui.c), which only the host sees. */
+
+#define NKSTATE_RPLY_TAG "RPLY"
+#define NKSTATE_RPLY_VERSION 1u
+
+/* Every guest-driven write to the Memory Stick or another user file passes here first, before
+ * the host file changes (sceIoOpen with write access, sceIoRemove, sceIoRename, sceIoMkdir,
+ * sceIoRmdir, sceIoChstat, a savedata save, delete, recovery or directory creation, a registry
+ * flush); `what` names the operation. While a load replays, nothing is proven yet, so the run
+ * stops here by name, with nothing written:
+ *
+ *   LOADSTATE_STOPPED reason=user-file-write frame=<f> op=<what>    exit 1
+ *
+ * In save-state mode it notes the first such write: a later save is refused as
+ * user-file-write, since loading it would have to replay the write. Otherwise it does nothing. */
+void sr_savestate_user_write(const char *what);
+#if defined(SR_HLE_THREAD_SELFTEST)
+#include <setjmp.h>
+/* Test seams (the HLE selftest only): pretend a state is loading, and stop by longjmp instead of
+ * exit. */
+void sr_replay_test_set_loading(int on);
+void sr_replay_test_set_stop(jmp_buf *stop);
+#endif
+
+/* The presenter's save key (F2): saves at the next VBLANK. With SR_SAVESTATE_DIR unset it only
+ * says, once, that save states are off. */
+void sr_savestate_request(void);
+/* 1 when this run is in save-state mode (SR_SAVESTATE_DIR or SR_LOADSTATE). */
+int sr_savestate_mode(void);
+/* Implemented in sched.c: from now on, nonzero makes each delivered VBLANK wait for the host (live
+ * play in save-state mode on the deterministic clock); 0 is the default. replay_checkpoint.c sets
+ * it once the run is live, so sched.c needs nothing from this module. */
+void sched_set_savestate_host_paced(int on);
+
 /* sr_ctrl_sample's entry points (hle_route.c). At its top, sr_replay_pad_skip(live_skip)
  * says whether this sample is skipped: the live answer, written down under SR_RECORD; the
  * recorded one under SR_REPLAY. Once the sample is final, sr_replay_pad_sample records it, or
  * replaces it with the recorded one; keyboard_took is whether the on-screen keyboard took it. */
 int sr_replay_pad_skip(int live_skip);
-/* 1 when the pad is neither recorded nor replayed (SR_RECORD and SR_REPLAY are unset): only then
- * may late pad sampling refresh a latched sample (ace.h). */
+/* 1 when the pad is neither recorded nor replayed (SR_RECORD, SR_REPLAY, SR_SAVESTATE_DIR and
+ * SR_LOADSTATE are unset): only then may late pad sampling refresh a latched sample (ace.h). */
 int sr_replay_pad_live(void);
 void sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyboard_took);
 

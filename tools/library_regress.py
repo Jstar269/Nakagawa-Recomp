@@ -101,6 +101,11 @@ ENVIRONMENT_CLASSES = frozenset({
     "RUNTIME_ARGUMENT_FAILURE",
 })
 CRASH_CLASSES = frozenset({"NATIVE_RUNTIME_CRASH", "LAUNCH_FAILED"})
+# A launch its time limit stopped: older runs name it LAUNCH_TIMEOUT, newer ones say whether the
+# game was still presenting (#3382). The ladder places all three by the frames it presented.
+TIME_LIMIT_CLASSES = frozenset({
+    "LAUNCH_TIMEOUT", "LAUNCH_TIMEOUT_PRESENTING", "LAUNCH_TIMEOUT_NO_NEW_FRAMES",
+})
 # Titles that have not ended in this run (still to build, building, or a copy of another disc).
 UNTESTED_OUTCOMES = frozenset({"PENDING", "RUNNING", "DUPLICATE", "REPLACED"})
 
@@ -188,7 +193,7 @@ def classify(record: dict[str, Any], frames_threshold: int = DEFAULT_FRAMES) -> 
             end = "exited"
         else:
             end, stop = "guest_exit", "GUEST_EXIT"
-    elif failure == "LAUNCH_TIMEOUT":
+    elif failure in TIME_LIMIT_CLASSES:
         end = _live_end(presented, frames, frames_threshold)
     elif failure in CRASH_CLASSES:
         end = "crash"
