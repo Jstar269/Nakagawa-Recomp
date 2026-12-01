@@ -5891,26 +5891,20 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
     free(image);
 }
 
-/* Issue #3386: a title that knows the movie's size and still puts fewer packets than the header
- * counts, then calls sceMpegRingbufferPut with no packets while the ring has room, as Patapon 3
- * does. That put closes the feed short of the header's count: after it, the second GetAvcAu that
- * finds no unit lets the last access unit and the last audio frame out, the video ends and the
- * ring reads empty. The header here counts two packets more than the movie has.
- * mode 0: the ring has room when the put of nothing comes.
- * mode 1: the ring is exactly full when it first comes, which says only that the ring is full:
- *         the feed stays open until a put of nothing finds room.
- * mode 2: a packet is put after the put of nothing, and the feed is open again. */
-/* Takes and decodes access units, and audio frames beside them, until GetAvcAu finds no unit. */
+/* Takes access units, and audio frames beside them, until GetAvcAu finds no unit. With `decode`
+ * each unit is decoded too; sceMpegAvcDecode needs the stream size the header gives, so the case
+ * without it only takes them. */
 static void short_feed_drain(uint32_t desc, uint32_t avc, uint32_t atrac, uint32_t au, uint32_t attr,
-                             uint32_t aau, uint32_t ptr, uint32_t init, uint32_t out, int *blocks) {
+                             uint32_t aau, uint32_t ptr, uint32_t init, uint32_t out, int decode,
+                             int *blocks) {
     for (int guard = 0; guard < 8 * AV_PICTURES; guard++) {
         uint32_t r = mpeg_get_avc_au(desc, avc, au, attr);
-        if (r == 0u) {
+        if (r == 0u && decode) {
             MEM_W32(init, 0u);
             uint32_t d = mpeg_avc_decode(desc, au, 512u, ptr, init);
             CHECK(d == 0u || d == SCE_MPEG_ERROR_NO_DATA,
                   "mpeg-short: an access unit decodes, or its picture comes later");
-        } else {
+        } else if (r != 0u) {
             CHECK(r == SCE_MPEG_ERROR_NO_DATA, "mpeg-short: GetAvcAu only ever says there is no data");
         }
         if (mpeg_get_atrac_au(desc, atrac, aau, attr) == 0u) {
@@ -5922,8 +5916,24 @@ static void short_feed_drain(uint32_t desc, uint32_t avc, uint32_t atrac, uint32
     }
 }
 
+/* Issue #3386: a title that knows the movie's size and still puts fewer packets than the header
+ * counts, then calls sceMpegRingbufferPut with no packets while the ring has room, as Patapon 3
+ * does. That put closes the feed short of the header's count: after it, the second GetAvcAu that
+ * finds no unit lets the last access unit and the last audio frame out, the video ends and the
+ * ring reads empty. The header here counts two packets more than the movie has.
+ * mode 0: the ring has room when the put of nothing comes.
+ * mode 1: the ring is exactly full when it first comes, which says only that the ring is full:
+ *         the feed stays open until a put of nothing finds room.
+ * mode 2: a packet is put after the put of nothing, and the feed is open again.
+ * mode 3: no QueryStreamOffset, so the size is unknown: a put of nothing ends nothing (#286 has
+ *         its own signal for that case).
+ * mode 4: sceMpegQueryStreamOffset forgets the put of nothing.
+ * mode 5: sceMpegFlushAllStream forgets it.
+ * In every mode a put of nothing comes first, before any packet: it closes nothing, and the audio
+ * getter that follows it does not end the audio stream. */
 static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
-    static const char *const tag[3] = {"room", "full ring", "put after"};
+    static const char *const tag[6] = {"room", "full ring", "put after", "no size",
+                                       "new offset forgets", "flush forgets"};
     enum {
         SP_DESC = 0x08600000u, SP_DATA = 0x08610000u, SP_RING = 0x08630000u, SP_HDR = 0x08640000u,
         SP_AU = 0x08641000u, SP_ATTR = 0x08641100u, SP_OFF = 0x08641110u, SP_INIT = 0x08641120u,
@@ -5961,13 +5971,17 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
     EF_CHECK(mpeg_ringbuffer_construct(SP_RING, ring_packets, SP_RING_DATA,
                                        ring_packets * MPEG_RING_BYTES_PER_PKT, 0u, 0u) == 0u &&
                  mpeg_create(SP_DESC, SP_DATA, 0x10000u, SP_RING, 512u, 0u, 0u) == 0u &&
-                 mpeg_query_stream_offset(SP_DESC, SP_HDR, SP_OFF) == 0u,
+                 (mode == 3 || mpeg_query_stream_offset(SP_DESC, SP_HDR, SP_OFF) == 0u),
              "mpeg-short (%s): the ring, the context and the header are set up");
     uint32_t avc = mpeg_regist_stream(SP_DESC, MPEG_AVC_STREAM, 0u);
     uint32_t atrac = mpeg_regist_stream(SP_DESC, MPEG_ATRAC_STREAM, 0u);
     Mpeg *ctx = mpeg_find(SP_DESC);
-    EF_CHECK(ctx && ctx->totalPackets == packets + 2u,
+    EF_CHECK(ctx && ctx->totalPackets == (mode == 3 ? 0u : packets + 2u),
              "mpeg-short (%s): the header counts two packets more than the movie has");
+    /* Before the first packet a put of nothing is not the end of anything. */
+    EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, 0u, ring_packets) == 0u &&
+                 mpeg_get_atrac_au(SP_DESC, atrac, SP_AAU, SP_ATTR) != 0u && ctx && !ctx->audioDemuxEos,
+             "mpeg-short (%s): a put of nothing before the first packet closes no stream");
     EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, packets, packets) == packets,
              "mpeg-short (%s): the whole movie goes in");
     if (!ctx || ctx->h264 < 0) {
@@ -5982,30 +5996,52 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
         EF_CHECK(rb_get(SP_RING, RB_packetsAvail) == ring_packets &&
                      mpeg_ringbuffer_put(NULL, SP_RING, 0u, 0u) == 0u,
                  "mpeg-short (%s): a put of no packets into the full ring returns 0");
+    else   /* a put the title sized for no room is not a put of nothing */
+        EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, 1u, 0u) == 0u,
+                 "mpeg-short (%s): a put of one packet with no room named returns 0");
     /* GetAvcAu finds no unit twice over, with the last one still open in the demux. */
-    short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, &blocks);
-    short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, &blocks);
+    short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, mode != 3, &blocks);
+    short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, mode != 3, &blocks);
     EF_CHECK(!ctx->streamEnded && !ctx->videoEnd && rb_get(SP_RING, RB_packetsAvail) != 0u &&
                  ctx->h264Units == AV_PICTURES - 1,
              "mpeg-short (%s): short of the header's count, the feed is open and the last unit stays in");
     const uint32_t room = ring_packets - rb_get(SP_RING, RB_packetsAvail);
     EF_CHECK(room != 0u && mpeg_ringbuffer_put(NULL, SP_RING, 0u, room) == 0u,
              "mpeg-short (%s): a put of no packets with room in the ring returns 0");
+    if (mode >= 3) {
+        if (mode == 4)
+            EF_CHECK(ctx->feedEmptyPut && mpeg_query_stream_offset(SP_DESC, SP_HDR, SP_OFF) == 0u &&
+                         !ctx->feedEmptyPut,
+                     "mpeg-short (%s): the put of nothing is noted, then forgotten");
+        if (mode == 5)
+            EF_CHECK(ctx->feedEmptyPut && mpeg_flush_all_stream(SP_DESC) == 0u && !ctx->feedEmptyPut,
+                     "mpeg-short (%s): the put of nothing is noted, then forgotten");
+        if (mode == 3) {
+            short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, mode != 3, &blocks);
+            short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, mode != 3, &blocks);
+            EF_CHECK(!ctx->streamEnded && !ctx->videoEnd && ctx->h264Units == AV_PICTURES - 1,
+                     "mpeg-short (%s): with the size unknown a put of nothing ends nothing");
+        }
+        mpeg_finish();
+        free(image);
+        return;
+    }
     if (mode == 2) {
         EF_CHECK(mpeg_get_avc_au(SP_DESC, avc, SP_AU, SP_ATTR) == SCE_MPEG_ERROR_NO_DATA &&
                      mpeg_ringbuffer_put(NULL, SP_RING, 1u, 1u) == 1u,
                  "mpeg-short (%s): one more packet goes in after the put of nothing");
-        short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, &blocks);
-        short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, &blocks);
+        short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, mode != 3, &blocks);
+        short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, mode != 3, &blocks);
         EF_CHECK(!ctx->streamEnded && !ctx->videoEnd,
                  "mpeg-short (%s): a packet put after the put of nothing opens the feed again");
         EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, 0u, 1u) == 0u,
                  "mpeg-short (%s): the next put of no packets returns 0");
     }
+    s_mpeg_feed_closed_short_reported = 0;
     EF_CHECK(mpeg_get_avc_au(SP_DESC, avc, SP_AU, SP_ATTR) == SCE_MPEG_ERROR_NO_DATA && !ctx->streamEnded,
              "mpeg-short (%s): the first GetAvcAu after the put of nothing ends nothing");
     for (int guard = 0; guard < 16 && !ctx->videoEnd; guard++)
-        short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, &blocks);
+        short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, mode != 3, &blocks);
     /* What the audio demux still held when the video ended. */
     for (int guard = 0; guard < 4 * AV_AUDIO_BLOCKS; guard++) {
         if (mpeg_get_atrac_au(SP_DESC, atrac, SP_AAU, SP_ATTR) == 0u) {
@@ -6021,6 +6057,8 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
              "mpeg-short (%s): the video ends and the ring reads empty");
     EF_CHECK(blocks == AV_AUDIO_BLOCKS && ctx->audioDemuxEos,
              "mpeg-short (%s): every audio frame comes out and the audio stream is closed too");
+    EF_CHECK(s_mpeg_feed_closed_short_reported,
+             "mpeg-short (%s): the end short of the header's count is named on stderr");
     mpeg_finish();
     free(image);
 }
@@ -7487,6 +7525,9 @@ int main(int argc, char **argv) {
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(0);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(1);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(2);
+    test_mpeg_empty_put_closes_a_feed_short_of_the_header(3);
+    test_mpeg_empty_put_closes_a_feed_short_of_the_header(4);
+    test_mpeg_empty_put_closes_a_feed_short_of_the_header(5);
     test_mpeg_put_rereads_ring_after_callback();
     test_mpeg_put_refusals_are_named();
     test_mpeg_atrac_second_substream_is_not_spliced();

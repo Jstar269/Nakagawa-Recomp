@@ -173,7 +173,7 @@ typedef struct {
     int videoEnd;
     uint32_t totalPackets;       /* streamSize/packetSize: whole-movie packet count */
     uint32_t fedPackets;         /* cumulative packets the game has put into the ring */
-    int streamEnded;             /* the fed stream ran out with the whole movie in: nothing follows */
+    int streamEnded;             /* the feed stopped (mpeg_feed_stopped): nothing follows */
     /* A put whose fill callback returned fewer packets than it was asked for, and fedPackets after
      * it: with no stream size known, that and no put since is the end of the feed (#286). */
     int feedShort;
@@ -411,11 +411,22 @@ static void mpeg_audio_feed(Mpeg *ctx, const uint8_t *bytes, uint32_t len) {
  * project found, and then puts nothing. Its sceMpegRingbufferPut of no packets while the ring has
  * room says the source has run out, as a fill callback that returns fewer packets than it was asked
  * for says it when the size is unknown (#286). With no put since, the feed is closed short of the
- * header's count. A put of nothing into a full ring says only that the ring is full. Reference:
- * PPSSPP reads end of data as end of stream; no PSP measurement covers this yet. */
+ * header's count. A put of nothing into a full ring says only that the ring is full, and one
+ * before any packet has been put says only that the title has not started. The signal is this
+ * project's reading of that call; no PSP measurement covers it. */
 static int mpeg_feed_closed_short(const Mpeg *ctx) {
-    return ctx->totalPackets && ctx->fedPackets < ctx->totalPackets &&
+    return ctx->totalPackets && ctx->fedPackets && ctx->fedPackets < ctx->totalPackets &&
            ctx->feedEmptyPut && ctx->feedEmptyPutAt == ctx->fedPackets;
+}
+
+/* A movie that ends short of its header is named once per run, so an early end can be traced. */
+static int s_mpeg_feed_closed_short_reported;
+static void mpeg_report_feed_closed_short(const Mpeg *ctx) {
+    if (s_mpeg_feed_closed_short_reported) return;
+    s_mpeg_feed_closed_short_reported = 1;
+    fprintf(stderr, "MPEG_FEED: a movie ends at %" PRIu32 " of the %" PRIu32 " packets its header counts, "
+                    "after a sceMpegRingbufferPut of no packets with room in the ring "
+                    "(unmeasured model, #3386)\n", ctx->fedPackets, ctx->totalPackets);
 }
 
 /* The last unit of a stream stays open in the demux, since only the next one would end it. Every
@@ -1140,6 +1151,7 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
         int64_t auPts = -1;
         int r = sr_h264_au_take(ctx->h264, 0, &psConsumed, &auPts);
         if (r == 0 && !ctx->streamEnded && mpeg_feed_stopped(ctx, &ctx->videoDryAt)) {
+            if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
             ctx->streamEnded = 1;
             r = sr_h264_au_take(ctx->h264, 1, &psConsumed, &auPts);
         }
