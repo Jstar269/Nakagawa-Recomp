@@ -579,6 +579,23 @@ def _dir_record(name: bytes, extent_lba: int, size_bytes: int, is_dir: bool) -> 
     return bytes(rec)
 
 
+def _write_directory_image(path: Path, sector_count: int, directories: dict[int, list[bytes]]) -> None:
+    """Write an image whose root directory is the one-sector extent at LBA 18, with each
+    of ``directories`` (LBA: records) packed into its sector."""
+    sector = 2048
+    image = bytearray(sector_count * sector)
+    pvd = 16 * sector
+    image[pvd:pvd + 7] = b"\x01CD001\x01"
+    image[pvd + 156:pvd + 190] = _dir_record(b"\0", 18, sector, True)
+    image[17 * sector:17 * sector + 7] = b"\xffCD001\x01"
+    for lba, records in directories.items():
+        payload = b"".join(records)
+        if len(payload) > sector:
+            raise ValueError("a fixture directory must fit one sector")
+        image[lba * sector:lba * sector + len(payload)] = payload
+    path.write_bytes(image)
+
+
 def create_custom_sfo_iso(path: Path, sfo_bytes: bytes, volume_id: str = "CUSTOM_VOL") -> None:
     create_test_iso(path, volume_id=volume_id, sfo_bytes=sfo_bytes)
 
@@ -5788,6 +5805,51 @@ class GuestModuleElfRuleTests(unittest.TestCase):
         )
 
         self.assertEqual(checklist["results"][0]["reason"], "encrypted")
+
+    def test_module_walk_refuses_a_directory_naming_its_own_extent(self) -> None:
+        # SYSDIR holds 60 directories that each name SYSDIR's own extent (#3425).
+        iso = self.temp_dir / "cyclic-module-directory.iso"
+        _write_directory_image(iso, 21, {
+            18: [_dir_record(b"\0", 18, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"PSP_GAME", 19, 2048, True)],
+            19: [_dir_record(b"\0", 19, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"SYSDIR", 20, 2048, True)],
+            20: [_dir_record(b"A", 20, 2048, True)] * 60,
+        })
+        original_read_directory = iso_inspect._read_iso_directory_entries
+        reads = 0
+
+        def counted_read_directory(*args, **kwargs):
+            nonlocal reads
+            reads += 1
+            return original_read_directory(*args, **kwargs)
+
+        with patch.object(
+            iso_inspect, "_read_iso_directory_entries", side_effect=counted_read_directory
+        ), self.assertRaisesRegex(
+            IsoInspectionError, "DISC_MODULE_TREE_INVALID: module directory PSP_GAME/SYSDIR/A "
+        ):
+            list(iso_inspect.walk_disc_module_entries(iso))
+        self.assertLessEqual(reads, 4)
+
+    def test_module_walk_lists_sibling_directories_sharing_an_extent(self) -> None:
+        # Two siblings naming one extent are not a cycle: both are walked.
+        iso = self.temp_dir / "shared-module-directory.iso"
+        _write_directory_image(iso, 24, {
+            18: [_dir_record(b"\0", 18, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"PSP_GAME", 19, 2048, True)],
+            19: [_dir_record(b"\0", 19, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"USRDIR", 20, 2048, True)],
+            20: [_dir_record(b"\0", 20, 2048, True), _dir_record(b"\1", 19, 2048, True),
+                 _dir_record(b"X", 21, 2048, True), _dir_record(b"Y", 21, 2048, True)],
+            21: [_dir_record(b"\0", 21, 2048, True), _dir_record(b"\1", 20, 2048, True),
+                 _dir_record(b"M.PRX;1", 22, 4, False)],
+        })
+        walked = [
+            "/".join(directory + (entry.name,))
+            for directory, entry in iso_inspect.walk_disc_module_entries(iso)
+        ]
+        self.assertEqual(walked, ["PSP_GAME/USRDIR/X/M.PRX", "PSP_GAME/USRDIR/Y/M.PRX"])
 
     def test_module_walk_reads_each_directory_from_one_open_iso_stream(self) -> None:
         iso = self.temp_dir / "single-stream-module-walk.iso"
