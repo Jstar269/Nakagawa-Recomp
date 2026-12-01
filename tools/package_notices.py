@@ -290,6 +290,34 @@ def bundled_package_version(toolchain_root: Path | None, package: str | None, bi
     )
 
 
+# What a user does about build tools installed before #3450, in the player's own words
+# (Settings > "Remove build tools"; the next build downloads them again).
+OLD_PREREQUISITES_REMEDY = (
+    "These build tools were installed by an older Nakagawa Recomp, which did not record "
+    "which package each DLL came from. To fix it, open Settings, choose Remove build tools, "
+    "and build again: Nakagawa Recomp then offers to download them again. If these build tools "
+    "came with a release zip, extract a newer release zip instead."
+)
+
+
+def prerequisites_lack_package_records(toolchain_root: Path | None) -> bool:
+    """True when the toolchain is a pinned-prerequisite install (its ``installed.json``
+    exists) that carries no package records: one staged before #3450, without pacman."""
+    if toolchain_root is None or (toolchain_root.parent / "var" / "lib" / "pacman" / "local").is_dir():
+        return False
+    try:
+        record = json.loads(
+            (toolchain_root.parent.parent / PREREQUISITE_INSTALL_RECORD).read_text(encoding="utf-8")
+        )
+        installed = record["installed"]
+        return isinstance(installed, dict) and not any(
+            isinstance(entry, dict) and isinstance(entry.get("package"), dict)
+            for entry in installed.values()
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def package_version(toolchain_root: Path | None, package: str | None, binary: Path) -> str:
     """The MSYS2 package version of a copied DLL: pacman's database when the toolchain has
     one, otherwise the pinned prerequisites' own install record (#3450)."""
@@ -1061,10 +1089,15 @@ def generate_package_notices(
                 or not isinstance(upstream_origin, str)
                 or not upstream_origin.startswith("https://")
             ):
+                remedy = (
+                    f". {OLD_PREREQUISITES_REMEDY}"
+                    if prerequisites_lack_package_records(toolchain_root) else ""
+                )
                 raise PackageRouteError(
                     "PACKAGE_LICENSE_RECORD_MISSING",
                     f"LICENSE_RECORD_INCOMPLETE: {bin_name!r} needs its exact MSYS2 package "
-                    "version and an HTTPS upstream source URL for the written source offer",
+                    "version and an HTTPS upstream source URL for the written source offer"
+                    f"{remedy}",
                 )
         else:
             version = str(record.get("version") or "")
