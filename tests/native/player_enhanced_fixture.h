@@ -33,7 +33,7 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Clean pitched sound", "Off",
      "Sounds played at a changed pitch come out cleaner. The game reads the changed sound too."},
     {"Finer patches", "Off",
-     "Rounder curved surfaces. Slower, and can change the game's timing. Save pictures show it too."},
+     "Rounder curved surfaces. Slower. Save pictures show it too."},
     {"Wider culling", "Off", "Ace only, with Widescreen, in games that have a culling build. The game's "
                              "memory changes."},
     {"Sharper enlarging", "Off", "AMD FSR 1 sharpens what you see and record. Screenshots "
@@ -58,8 +58,8 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Smart 2D filter", "Off",
      "Sharp HUD art above 1x, but soft text turns blocky. Save pictures show it too."},
     {"32-bit depth", "Off",
-     "Far surfaces that nearly touch flicker less, but details drawn flat on a surface can "
-     "speckle. Uses more GPU memory. Save pictures show it too."},
+     "Far surfaces flicker less, but decals can speckle. Uses more GPU memory. Save pictures show "
+     "it too."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

@@ -1359,8 +1359,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 11.3.7) that alters GE timing (SR_GE_TIMING): off by default
        and in no preset, with its own off switch in the library and each title. */
     {"tess", "Finer patches",
-     "Rounder curved surfaces. Slower, and can change the game's timing. Save pictures show it "
-     "too.",
+     "Rounder curved surfaces. Slower. Save pictures show it too.",
      4, k_part_tess_values, k_part_tess_labels, k_part_tess_words, 0, false},
     /* A guest-visible item (contract 11.3.6): off by default; it matters only for a title whose own
        package carries the culling hook, and only with Widescreen on. */
@@ -1435,8 +1434,8 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
        item 4), with its own off switch in the library and each title (item 2). On, the line
        carries depth=32 (10.20). */
     {"depth", "32-bit depth",
-     "Far surfaces that nearly touch flicker less, but details drawn flat on a surface can "
-     "speckle. Uses more GPU memory. Save pictures show it too.",
+     "Far surfaces flicker less, but decals can speckle. Uses more GPU memory. Save pictures show "
+     "it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_depth_words, 0, false},
 };
 

@@ -12538,9 +12538,10 @@ static void test_ssaa_guard(void) {
     }
     assert(strcmp(PLAYER_SSAA_WARNING, "About 16 times the graphics work at this resolution; may stutter. "
                                        "Runs at 2x; pick 4x anyway.") == 0);
-    /* As long as the longest sentence a row has (Finer patches'), so it keeps to two lines. */
-    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
-    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
+    /* No longer than the longest sentence a Picture row has (32-bit depth's), so it takes no more
+       lines than a row already does. */
+    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
+    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
 
     /* A file from before the guard: the library at 4x, the Resolution row at 4x. One title has 4x
        anyway, one its own plain 4x, one is Ace, one Authentic; TEST96100 follows the library. */
@@ -13211,8 +13212,7 @@ static void test_play_mode_tess_settings(void) {
     player_app_settings_init_default(&app->settings);
     assert(app->settings.enhanced.part[PLAYER_PART_TESS] == 0);
     assert(player_enhanced_part(PLAYER_PART_TESS)->fresh == 0);
-    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence,
-                  "can change the game's timing") != NULL);
+    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence, "Slower.") != NULL);
     app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++) {
         player_app_apply_graphics_preset(app, preset);

@@ -328,8 +328,7 @@ static int test_wrapped_lines_fit_their_box(void) {
         "The game's speed and frame rate in a corner, over its HUD.",
         "Applies to every game in Enhanced and Ace, not in Authentic. A game's own part choices "
         "come first.",
-        "Rounder curved surfaces. Slower, and can change the game's timing. Save pictures show it "
-        "too.",
+        "Rounder curved surfaces. Slower. Save pictures show it too.",
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour on. "
         "Authentic uses your settings. This build smooths only 30 FPS games. The choice here "
         "applies when this game's 60 FPS game logic is off. Shows more 3D space; the HUD keeps "
