@@ -1108,6 +1108,7 @@ endif
 # sceNetInet and sceNetApctl only their Init and Term calls (sceNetInet with the libc glue's four,
 # as for 161). No ad hoc library, UMD call or other dialog can be linked.
 ifeq ($(CASE),hle-utility-attended-netconf)
+LIBS += -lpspgu
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x4DB1E739,0x6332AA39,0x91E70E35,0xF88155F6,0x1579A159,0x64D50C56
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x17943399,0xA9ED66B9,0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
@@ -1121,7 +1122,7 @@ endif
 # sceNet, sceNetAdhoc and sceNetAdhocctl only their Init and Term calls. No apctl, UMD or other
 # dialog call can be linked.
 ifeq ($(CASE),hle-utility-attended-sharing)
-LIBS += -lpspnet_adhocctl -lpspnet_adhoc
+LIBS += -lpspgu -lpspnet_adhocctl -lpspnet_adhoc
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0xC492F751,0x946963F3,0x7853182D,0xEFC6F80F,0x1579A159,0x64D50C56
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
@@ -1135,6 +1136,7 @@ endif
 # hle-utility-attended-gamedata (191): the gamedata install dialog's four calls, the UMD presence
 # check of its precheck, and no net call or other dialog.
 ifeq ($(CASE),hle-utility-attended-gamedata)
+LIBS += -lpspgu
 LIBS += -lpspumd
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x24AC31EB,0xB57E95D9,0x4AECD179,0x32E32DCB
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729

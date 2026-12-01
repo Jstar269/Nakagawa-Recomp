@@ -4095,7 +4095,67 @@ static void hle_ud_states(const char *init_id, const char *running_id, const cha
 
 #if HLE_UD_ATTENDED
 #define HLE_UD_ATTEND_POLLS 5400u    /* the attended window: about 90 s of vblanks */
-#define HLE_UD_ATTEND_RUN_PROBE 30u  /* the RUNNING poll that gets the RUNNING ShutdownStart */
+/* The RUNNING poll that would get a ShutdownStart while the dialog is RUNNING. 0: none. On a PSP-3000
+   (2026-12-01, boot 276, game context) netconf's RUNNING ShutdownStart at poll 30 never returned and the
+   console powered itself off, so the attended runs no longer make that call. */
+#define HLE_UD_ATTEND_RUN_PROBE 0u
+
+/* A display for the dialog. A utility dialog draws on top of the program's own frame through the GE and
+   shows only when the program scans one out; standalone PSPLink (the game context) has none, so on boot
+   276 the netconf dialog ran but the screen stayed black and nobody could press it. The attended runs set
+   up an 8888 frame pair at VRAM 0 and 0x88000 and a depth buffer at 0x110000, and every poll draws a cleared
+   frame, then (in the drive) Update(1), the vblank and the buffer swap, as a game's dialog loop does. */
+#include <pspgu.h>
+static unsigned int __attribute__((aligned(16))) s_ud_gu_list[1024];
+static int s_ud_display_on;
+
+static void hle_ud_display_init(void)
+{
+    sceGuInit();
+    sceGuStart(GU_DIRECT, s_ud_gu_list);
+    sceGuDrawBuffer(GU_PSM_8888, (void *)0, 512);
+    sceGuDispBuffer(480, 272, (void *)0x88000, 512);
+    sceGuDepthBuffer((void *)0x110000, 512);
+    sceGuOffset(2048 - 240, 2048 - 136);
+    sceGuViewport(2048, 2048, 480, 272);
+    sceGuDepthRange(0xc350, 0x2710);
+    sceGuScissor(0, 0, 480, 272);
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuFinish();
+    sceGuSync(0, 0);
+    (void)sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_TRUE);
+    s_ud_display_on = 1;
+}
+
+static void hle_ud_frame_begin(void)
+{
+    if (!s_ud_display_on) {
+        return;
+    }
+    sceGuStart(GU_DIRECT, s_ud_gu_list);
+    sceGuClearColor(0xff302010u);
+    sceGuClearDepth(0);
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    sceGuFinish();
+    sceGuSync(0, 0);
+}
+
+static void hle_ud_frame_end(void)
+{
+    if (s_ud_display_on) {
+        (void)sceGuSwapBuffers();
+    }
+}
+
+static void hle_ud_display_term(void)
+{
+    if (s_ud_display_on) {
+        sceGuDisplay(GU_FALSE);
+        sceGuTerm();
+        s_ud_display_on = 0;
+    }
+}
 #define HLE_UD_ATTEND_SLOTS 5u       /* one per status, NONE to SHUTDOWN */
 #define HLE_UD_ATTEND_SLOT_WORDS 4u
 #define HLE_UD_ATTEND_SD_WORDS 20u
@@ -4146,6 +4206,7 @@ static void hle_ud_attend_drive(HleUdRun *r)
     int shutdown_probed = 0;
     r->outcome = HLE_UD_OUT_STUCK;
     for (uint32_t i = 0; i < HLE_UD_ATTEND_POLLS; i++) {
+        hle_ud_frame_begin();
         const int status = hle_ud_poll(r);
         if (status < 0) {
             r->outcome = HLE_UD_OUT_STATUS_ERROR;
@@ -4160,7 +4221,7 @@ static void hle_ud_attend_drive(HleUdRun *r)
             }
         } else if (status == HLE_UD_STATUS_RUNNING) {
             running++;
-            if (running == HLE_UD_ATTEND_RUN_PROBE && !r->accepted) {
+            if (HLE_UD_ATTEND_RUN_PROBE != 0u && running == HLE_UD_ATTEND_RUN_PROBE && !r->accepted) {
                 hle_ud_attend_shutdown(r, status);
             } else {
                 (void)r->t->update(1);
@@ -4178,6 +4239,7 @@ static void hle_ud_attend_drive(HleUdRun *r)
             }
         }
         (void)sceDisplayWaitVblankStart();
+        hle_ud_frame_end();
     }
     /* The window ended with the dialog still up: one more ShutdownStart in the status it is
        stuck in, as case 166's stuck dialog got, and the run is recorded as stuck. */
@@ -4203,6 +4265,7 @@ static void hle_ud_attended(const char *case_id, const char *shutdown_id, const 
     memset(s_ud_probe_made, 0, sizeof(s_ud_probe_made));
     hle_ud_begin(&r, t);
     t->fill(t->first);
+    hle_ud_display_init();
     hle_step(case_id);
     r.v0 = sceDisplayGetVcount();
     r.init_rc = t->init(t->first);
@@ -4213,6 +4276,7 @@ static void hle_ud_attended(const char *case_id, const char *shutdown_id, const 
         hle_ud_attend_drive(&r);
     }
     hle_ud_settle(&r);
+    hle_ud_display_term();
     out[0] = (uint32_t)r.init_rc;
     out[1] = r.outcome;
     out[2] = r.polls;
