@@ -13,18 +13,18 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep the SDL3 revision and build options in sync with docs/LINUX_DEVELOPMENT.md.
-RUN git init /tmp/SDL \
-    && git -C /tmp/SDL remote add origin https://github.com/libsdl-org/SDL.git \
-    && git -C /tmp/SDL fetch --depth 1 origin f00dc919ca35b9756316e86c4777392de442f9b2 \
-    && git -C /tmp/SDL checkout --detach FETCH_HEAD \
-    && cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+RUN git init /opt/SDL \
+    && git -C /opt/SDL remote add origin https://github.com/libsdl-org/SDL.git \
+    && git -C /opt/SDL fetch --depth 1 origin f00dc919ca35b9756316e86c4777392de442f9b2 \
+    && git -C /opt/SDL checkout --detach FETCH_HEAD \
+    && cmake -S /opt/SDL -B /opt/SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
         -DSDL_VULKAN=ON -DCMAKE_INSTALL_PREFIX=/usr/local \
-    && cmake --build /tmp/SDL/build --parallel 4 \
-    && cmake --install /tmp/SDL/build \
+    && cmake --build /opt/SDL/build --parallel 4 \
+    && cmake --install /opt/SDL/build \
     && ldconfig \
     && test "$(pkg-config --modversion sdl3)" = 3.4.20 \
-    && rm -rf /tmp/SDL
+    && rm -rf /opt/SDL
 
 # contrib-check runs markdownlint through npx --no-install.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
@@ -32,8 +32,8 @@ COPY --from=node /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
 RUN ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && ln -s ../lib/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs /usr/local/bin/markdownlint-cli2
 
-COPY tools/requirements-lock.txt /tmp/requirements-lock.txt
+COPY tools/requirements-lock.txt /opt/requirements-lock.txt
 ENV PATH="/opt/nakagawa-venv/bin:${PATH}"
 RUN python3.14 -m venv /opt/nakagawa-venv \
-    && pip install --no-cache-dir --require-hashes -r /tmp/requirements-lock.txt \
-    && rm /tmp/requirements-lock.txt
+    && pip install --no-cache-dir --require-hashes -r /opt/requirements-lock.txt \
+    && rm /opt/requirements-lock.txt
