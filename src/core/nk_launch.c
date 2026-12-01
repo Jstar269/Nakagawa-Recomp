@@ -86,9 +86,8 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
    So the launcher asks the executable: a runtime that reads the switch holds the name of the
    variable its file comes from in its data. An executable that cannot be read (or no memory
    to read it with) answers true, so the launch itself reports what is wrong with it. */
-bool nk_launch_runtime_reads_cheats(const char *executable_path) {
-    static const char marker[] = "SR_CHEATS_" "FILE";
-    const size_t marker_len = sizeof(marker) - 1u;
+static bool launch_runtime_names(const char *executable_path, const char *marker) {
+    const size_t marker_len = strlen(marker);
     const size_t block_size = 65536u;
     unsigned char *block;
     size_t kept = 0u;
@@ -122,26 +121,37 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path) {
     return found;
 }
 
+bool nk_launch_runtime_reads_cheats(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_CHEATS_" "FILE");
+}
+
+/* The same question for the Cheats panel's saved choices: a runtime built before them reads the
+   cheat file and ignores the choices, so it would run a cheat the user turned off. */
+bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
    does. False, with `out_path` empty, when the session names none and has no per-user
    data directory or no PSP disc ID, or the path does not fit; the runtime then says that no
    file is named and applies nothing. */
-static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, size_t out_size) {
+static bool launch_cheats_file_for(const char *named, const char *user_data_root, const char *disc_id,
+                                   char *out_path, size_t out_size) {
     int written;
     if (!out_path || out_size == 0u) return false;
     out_path[0] = '\0';
-    if (session->config.cheats_file[0]) {
-        written = snprintf(out_path, out_size, "%s", session->config.cheats_file);
+    if (named && named[0]) {
+        written = snprintf(out_path, out_size, "%s", named);
     } else {
         char disc[NK_MAX_DISC_ID_LEN + 8];
         char sep = nk_platform_path_separator();
-        if (!session->user_data_root[0] ||
-            !nk_title_manifest_package_dir_name(session->disc_id, NULL, disc, sizeof(disc))) {
+        if (!user_data_root || !user_data_root[0] || !disc_id ||
+            !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
             return false;
         }
-        written = snprintf(out_path, out_size, "%s%ccheats%c%s.ini", session->user_data_root, sep,
+        written = snprintf(out_path, out_size, "%s%ccheats%c%s.ini", user_data_root, sep,
                            sep, disc);
         /* No file of the title's own, but a cheat database (cheats/cheat.db, which Settings
            downloads or imports; src/player/cheat_db.h): the runtime reads this disc's _S
@@ -149,7 +159,7 @@ static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, s
         if (written >= 0 && (size_t)written < out_size && !nk_platform_file_exists(out_path)) {
             char database[NK_MAX_PATH];
             int db_written = snprintf(database, sizeof(database), "%s%ccheats%ccheat.db",
-                                      session->user_data_root, sep, sep);
+                                      user_data_root, sep, sep);
             if (db_written > 0 && (size_t)db_written < sizeof(database) &&
                 (size_t)db_written < out_size && nk_platform_file_exists(database)) {
                 memcpy(out_path, database, (size_t)db_written + 1u);
@@ -157,6 +167,35 @@ static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, s
             }
         }
     }
+    if (written < 0 || (size_t)written >= out_size) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, size_t out_size) {
+    return launch_cheats_file_for(session->config.cheats_file, session->user_data_root, session->disc_id,
+                                  out_path, out_size);
+}
+
+bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id, char *out_path,
+                                 size_t out_size) {
+    return launch_cheats_file_for(NULL, user_data_root, disc_id, out_path, out_size);
+}
+
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
+                                  size_t out_size) {
+    char disc[NK_MAX_DISC_ID_LEN + 8];
+    char sep = nk_platform_path_separator();
+    int written;
+    if (!out_path || out_size == 0u) return false;
+    out_path[0] = '\0';
+    if (!user_data_root || !user_data_root[0] || !disc_id ||
+        !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
+        return false;
+    }
+    written = snprintf(out_path, out_size, "%s%ccheats%c%s.choices", user_data_root, sep, sep, disc);
     if (written < 0 || (size_t)written >= out_size) {
         out_path[0] = '\0';
         return false;
@@ -1797,6 +1836,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     char env_adhoc_off_file[NK_MAX_PATH + 32];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
+    char env_cheats_choices[NK_MAX_PATH + 24];
     char sep = nk_platform_path_separator();
 
     if (!memchr(session->config.guest_memory_channel, '\0',
@@ -2064,12 +2104,14 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     snprintf(env_guest_memory_channel, sizeof env_guest_memory_channel,
              "SR_GUEST_MEMORY_CHANNEL=%s", session->config.guest_memory_channel);
     envp[env_count++] = env_guest_memory_channel;
-    /* Cheats (#2639, src/rt/cheats.h): the switch and the file, both always exported so an
-       inherited value cannot turn them on or name a file. The acceptance checkpoint is evidence
+    /* Cheats (#2639, src/rt/cheats.h): the switch, the file and the saved choices, all always
+       exported so an inherited value cannot turn them on or name a file. The acceptance checkpoint is evidence
        of the game as it is, so a session with one refuses to launch with cheats on. */
     {
         char cheats_file[NK_MAX_PATH];
+        char cheats_choices[NK_MAX_PATH];
         cheats_file[0] = '\0';
+        cheats_choices[0] = '\0';
         if (session->config.cheats) {
             if (session->config.headless_accept_presented_frames > 0u) {
                 snprintf(session->last_error, sizeof(session->last_error),
@@ -2085,10 +2127,29 @@ NkResult nk_launch_start(NkLaunchSession *session) {
                 return NK_ERROR_GENERIC;
             }
             (void)launch_cheats_file(session, cheats_file, sizeof(cheats_file));
+            /* The Cheats panel's saved choices for the title (nk_cheats.h), when it has any and
+               the file is the title's own or the database's: a file the session names
+               (--cheats-file) is read as it is written. A package built before the choices
+               existed would read the cheat file and ignore them. It is not started that way. */
+            if (session->config.cheats_file[0] ||
+                !nk_launch_cheat_choices_path(session->user_data_root, session->disc_id, cheats_choices,
+                                              sizeof(cheats_choices)) ||
+                !nk_platform_file_exists(cheats_choices)) {
+                cheats_choices[0] = '\0';
+            }
+            if (cheats_choices[0] && !nk_launch_runtime_reads_cheat_choices(session->executable_path)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "Cheats are on with choices from the Cheats panel, but this game's package was "
+                         "built before the panel existed and would ignore them. Rebuild the package, or "
+                         "turn cheats off.");
+                return NK_ERROR_GENERIC;
+            }
         }
         envp[env_count++] = session->config.cheats ? "SR_CHEATS=1" : "SR_CHEATS=0";
         snprintf(env_cheats_file, sizeof(env_cheats_file), "SR_CHEATS_FILE=%s", cheats_file);
         envp[env_count++] = env_cheats_file;
+        snprintf(env_cheats_choices, sizeof(env_cheats_choices), "SR_CHEATS_CHOICES=%s", cheats_choices);
+        envp[env_count++] = env_cheats_choices;
     }
     /* What the pause overlay shows and draws with, beside the game's name (SR_GAME_TITLE
      * below): the disc ID and the player's folder for the UI fonts. Always exported, so an

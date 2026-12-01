@@ -1344,8 +1344,41 @@ Online and developer options > **Cheat database** fills it in either of two ways
   checks it the same way without a download pin.
 
 Any downloaded or imported database that contains an enabled code is refused by name
-(`CHEAT_DB_NOT_A_DATABASE`). Turning a code on later means changing its `_C0` to `_C1` in
-the file, or copying the game's section into its own `<DISC_ID>.ini` and editing that.
+(`CHEAT_DB_NOT_A_DATABASE`). Every code in a database starts off; the
+[Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+
+#### The Cheats panel
+
+**Cheats** on a game's page lists the cheats a start would read for that game, from its own
+`<DISC_ID>.ini` or, without one, from its section of the database, four to a page. Each cheat
+shows On or Off and has **Turn on** or **Turn off**. A cheat that cannot run says so and gives
+the reason with the file's line (an unsupported code type, for example); its **Turn on** is off,
+so it is never applied in part. The panel's own **Cheats: On / Off** is the same setting as the
+one in Settings, and a line says what a start will apply: nothing while the setting is off, or
+how many cheats while it is on. A change applies the next time the game starts.
+
+What you choose is remembered for that game in a small text file beside the cheat files, and
+your cheat file is never rewritten:
+
+```text
+<user data>/cheats/<DISC_ID>.choices      for example  <user data>/cheats/ULUS12345.choices
+```
+
+- Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
+  and `_C1` decide, as described under **The file** below.
+- Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
+  choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
+  new cheat and starts off. Delete the file to go back to the cheat file's own `_C` lines.
+- The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
+  choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
+  rather than guess which were on; the panel says so and saves new choices at your next change.
+- A package built before the panel existed would ignore your choices, so the launcher refuses to
+  start it with cheats on and choices saved, and says to rebuild the package.
+- `--cheats-file=<path>` reads the file you name as it is written; choices do not apply to it.
+
+The panel checks each cheat for a PSP's memory layout. Two refusals are known only to a running
+game and appear in its window's marker and its log, not in the panel: a write into code the
+recompiler translated, and an address in a game whose image is not where a PSP has it.
 
 **Turning them on.** Either of:
 
@@ -1354,9 +1387,10 @@ the file, or copying the game's section into its own `<DISC_ID>.ini` and editing
 - `nakagawa_player --cheats`, for that session only, or `nakagawa_player --cheats-file=<path>`
   to read one file you name instead of the game's own (the file must exist). Neither is saved.
 
-The launcher then starts the game with `SR_CHEATS=1` and `SR_CHEATS_FILE=<the file>`. It
-exports both for every game it starts (`SR_CHEATS=0` and an empty file name while cheats are off),
-so a value left in your environment never turns cheats on. With cheats off the runtime opens no
+The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>` and
+`SR_CHEATS_CHOICES=<the game's choices file, when it has one>`. It exports all three for every
+game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
+environment never turns cheats on. With cheats off the runtime opens no
 cheat file and writes nothing.
 
 **The file.**
@@ -1374,8 +1408,9 @@ _L 0x10001238 0x00000063
 no `_S` line is for the game it is read for, and cheats under another disc's `_S` are counted
 and left out). `_G` is the game's name and is not read. `_C0` starts a cheat that is off and
 `_C1` one that is on; each `_L` line under it is one code line of two hexadecimal words. `//`
-and `#` start a comment. To turn a cheat on or off, change its `_C0` or `_C1` and start the
-game again. A `_C0` or `_C1` line with no name after it starts no cheat, as in PPSSPP: the log
+and `#` start a comment. To turn a cheat on or off, use the [Cheats panel](#the-cheats-panel),
+or change its `_C0` or `_C1` (which decides while the panel has saved no choices for the game)
+and start the game again. A `_C0` or `_C1` line with no name after it starts no cheat, as in PPSSPP: the log
 notes it, and the `_L` lines after it stay with the cheat before it.
 
 **While a cheat is on** the game's window shows a marker at its top left, `Cheats on: 2`, or

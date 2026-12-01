@@ -404,6 +404,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_STEAM, FLOW_PAGE_STEAM, FLOW_PAGE_STEAM_ACCOUNTS,
                FLOW_PAGE_STEAM_BLOCKED, FLOW_PAGE_TITLE_TALL,
                FLOW_PAGE_QUEUE, FLOW_PAGE_QUEUE_PAUSED, FLOW_PAGE_QUEUE_HELD,
+               FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
                FLOW_PAGE_TITLE_LONGEST_ACE,
                FLOW_CONSENT_FULL, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
@@ -1393,6 +1394,54 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         saves.logical_width = g_flow_width;
         saves.logical_height = g_flow_height;
         return player_ui_screen_saves(ui, &saves);
+    }
+    if (which == FLOW_PAGE_CHEATS || which == FLOW_PAGE_CHEATS_OFF ||
+        which == FLOW_PAGE_CHEATS_NONE) {
+        /* #2639: a full page of made-up cheats in every state a row has, with Previous and
+           Next, the note of what a launch applies and a refused change; the same list with
+           the Cheats setting off; and a game with no cheat file. */
+        static const PlayerUiCheatsRow rows[PLAYER_UI_CHEATS_ROW_CAP] = {
+            {"Synthetic counter stays full", "On", NULL, true, true},
+            {"Synthetic timer stops", "Off", NULL, false, true},
+            {"Synthetic patch", "Cannot run",
+             "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is "
+             "not supported.", false, false},
+            {"Synthetic table fill", "On, cannot run",
+             "Line 22 of the file would bring what the file's cheats do in one frame past the limit "
+             "(16384 writes, 1048576 bytes, 16384 codes); turn another cheat off to use this one.",
+             true, false}
+        };
+        PlayerUiCheatsModel cheats;
+        memset(&cheats, 0, sizeof(cheats));
+        cheats.title = "Synthetic Untested Fixture";
+        cheats.title_index = 0u;
+        cheats.switch_on = which != FLOW_PAGE_CHEATS_OFF;
+        if (which == FLOW_PAGE_CHEATS_NONE) {
+            cheats.lead = "No cheats for this game yet. Put your own CWCheat file at cheats/TEST00001.ini "
+                          "in the user data folder, or get a cheat database in Settings > Online and "
+                          "developer options.";
+            cheats.note = "Cheats are on, and no cheat is turned on for this game.";
+        } else {
+            cheats.lead = "From your file cheats/TEST00001.ini. A change applies the next time the game "
+                          "starts.";
+            cheats.rows = rows;
+            cheats.row_count = PLAYER_UI_CHEATS_ROW_CAP;
+            cheats.first_row = 4u;
+            cheats.total = 12u;
+            if (which == FLOW_PAGE_CHEATS) {
+                cheats.note = "Cheats on for this game: 1, and 1 more that cannot run. The game shows a "
+                              "marker while they apply.";
+                cheats.note_kind = PLAYER_UI_NOTE_WARNING;
+                cheats.status = "This cheat cannot run: line 14 is code type 0xA (PPSSPP's vibration "
+                                "and shader codes), which is not supported.";
+                cheats.status_kind = PLAYER_UI_NOTE_WARNING;
+            } else {
+                cheats.note = "Cheats are off. Nothing here applies until you turn Cheats on.";
+            }
+        }
+        cheats.logical_width = g_flow_width;
+        cheats.logical_height = g_flow_height;
+        return player_ui_screen_cheats(ui, &cheats);
     }
     if (which == FLOW_PAGE_TITLE_STEAM) {
         /* #2152: a disc's title page with all three of Add to Steam, Report a problem
@@ -9751,7 +9800,11 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_ACE, "settings-enhanced-texture-scaling",
              ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
             {FLOW_SETTINGS_ACE_TITLE, "settings-enhanced-title-texture-scaling",
-             ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)}
+             ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
+            /* #2639: the Cheats panel with every row state, with the setting off, and empty. */
+            {FLOW_PAGE_CHEATS, "flow-cheats", PLAYER_UI_ID_CHEATS_SWITCH},
+            {FLOW_PAGE_CHEATS_OFF, "flow-cheats-off", PLAYER_UI_ID_CHEATS_SWITCH},
+            {FLOW_PAGE_CHEATS_NONE, "flow-cheats-none", PLAYER_UI_ID_CHEATS_SWITCH}
         };
         g_enhanced_value[PLAYER_PART_TEXSCALE] = "4x";
         g_enhanced_value[PLAYER_PART_SMART2D] = "On";
@@ -10866,6 +10919,158 @@ static void test_add_to_steam_dialog(void) {
         CHECK(flow_case_shows(FLOW_PAGE_STEAM_ACCOUNTS, 960, 540, "Steam is running") &&
                   flow_case_shows(FLOW_PAGE_STEAM, 960, 540, "nakagawa-backup-20261108"),
               "at 960 x 540 the result, with its backup's name, is on screen");
+    }
+}
+
+static PlayerUiAction activate_cheats_button(NkUiId id, const PlayerUiCheatsModel *model) {
+    NkUiConfig config;
+    NkUiEvent activate;
+    NkUi *ui;
+    PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return result;
+    set_test_viewport(ui, 1280, 800);
+    nk_ui_focus(ui, id);
+    memset(&activate, 0, sizeof(activate));
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    result = player_ui_screen_cheats(ui, model);
+    (void)end_frame(ui);
+    nk_ui_destroy(ui);
+    return result;
+}
+
+static unsigned cheats_op(PlayerUiAction action) {
+    return action.kind == PLAYER_UI_ACTION_CHEATS ? (unsigned)action.primary : 0u;
+}
+
+/* #2639: the Cheats panel lists a game's cheats with each one's state in words, its switches
+   say what they ask for, a cheat that cannot run gives its reason and cannot be turned on,
+   and the note says what a launch applies. The cheats are made up. */
+static void test_cheats_panel(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const PlayerUiCheatsRow rows[] = {
+        {"Synthetic counter stays full", "On", NULL, true, true},
+        {"Synthetic timer stops", "Off", NULL, false, true},
+        {"Synthetic patch", "Cannot run",
+         "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is not "
+         "supported.", false, false},
+        {"Synthetic table fill", "On, cannot run", "Line 22 of the file has no code lines.", true, false}
+    };
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiCheatsModel cheats;
+    PlayerUiAction action;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the Cheats UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    memset(&cheats, 0, sizeof(cheats));
+    cheats.title = "Synthetic Untested Fixture";
+    cheats.title_index = 2u;
+    cheats.switch_on = true;
+    cheats.lead = "From your file cheats/TEST00001.ini.";
+    cheats.note = "Cheats on for this game: 1, and 1 more that cannot run.";
+    cheats.note_kind = PLAYER_UI_NOTE_WARNING;
+    cheats.rows = rows;
+    cheats.row_count = 4u;
+    cheats.total = 4u;
+    cheats.logical_width = 1280.0f;
+    cheats.logical_height = 800.0f;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL && strstr(dump, "CHEATS: ON") != NULL &&
+              strstr(dump, "TEST00001.ini") != NULL,
+          "the panel names the game, the file and the Cheats setting");
+    CHECK(strstr(dump, "Synthetic counter stays full") != NULL && strstr(dump, "Synthetic timer stops") != NULL &&
+              strstr(dump, "TURN OFF") != NULL && strstr(dump, "TURN ON") != NULL &&
+              strstr(dump, "CHEATS 1-4 OF 4") != NULL,
+          "the panel lists each cheat with a switch for it");
+    CHECK(strstr(dump, "Cannot run") != NULL && strstr(dump, "On, cannot run") != NULL &&
+              strstr(dump, "Line 14 of the file is code type 0xA") != NULL &&
+              strstr(dump, "Line 22 of the file has no code lines.") != NULL,
+          "a cheat that cannot run says so in words, with the file's line and the reason");
+    CHECK(strstr(dump, "Cheats on for this game: 1, and 1 more that cannot run.") != NULL,
+          "the note says what a launch applies while a cheat is on");
+    CHECK(strstr(dump, "\"PREVIOUS\"") == NULL && strstr(dump, "\"NEXT\"") == NULL,
+          "one page of cheats offers no Previous or Next");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_SWITCH, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_SWITCH && action.title_index == 2u,
+          "the Cheats switch asks for the setting, for this game's panel");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 0u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 0u, "Turn off asks for its row");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 1u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 1u, "Turn on asks for its row");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 2u, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a cheat that cannot run has no Turn on to press");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 3u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 3u,
+          "a cheat that is on and cannot run can still be turned off");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_BACK, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the panel");
+
+    /* A middle page of a longer list: both page buttons, each asking for its page. */
+    cheats.first_row = 4u;
+    cheats.total = 12u;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHEATS 5-8 OF 12") != NULL && strstr(dump, "\"PREVIOUS\"") != NULL &&
+              strstr(dump, "\"NEXT\"") != NULL,
+          "a middle page says which cheats it shows and offers both pages");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_PREVIOUS, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_PREVIOUS, "Previous asks for the page before");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_NEXT, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_NEXT, "Next asks for the page after");
+
+    /* The setting off: the switch says so, and so does the note. No file: no list. */
+    cheats.switch_on = false;
+    cheats.note = "Cheats are off. Nothing here applies until you turn Cheats on.";
+    cheats.note_kind = PLAYER_UI_NOTE_NEUTRAL;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHEATS: OFF") != NULL && strstr(dump, "Nothing here applies") != NULL,
+          "with the setting off the panel says nothing here applies");
+    cheats.rows = NULL;
+    cheats.row_count = 0u;
+    cheats.first_row = 0u;
+    cheats.total = 0u;
+    cheats.lead = "No cheats for this game yet.";
+    cheats.problem = "The saved choices for this game cannot be used.";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "No cheats for this game yet.") != NULL && strstr(dump, "TURN O") == NULL &&
+              strstr(dump, "CHEATS 1-") == NULL &&
+              strstr(dump, "The saved choices for this game cannot be used.") != NULL,
+          "a game with no cheats shows where they go, a warning when there is one, and no list");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 0u, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "an empty list has no row to press");
+    nk_ui_destroy(ui);
+
+    {
+        static const FlowCase cases[] = {FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE};
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
+                  "the Cheats panel, full, off and empty, fits the 960 x 540 minimum window");
+        }
+        CHECK(flow_case_shows(FLOW_PAGE_CHEATS, 960, 540, "turn another cheat off to use this one") &&
+                  flow_case_shows(FLOW_PAGE_CHEATS, 960, 540, "NEXT"),
+              "at 960 x 540 the longest reason and the page buttons are on screen");
     }
 }
 
@@ -12754,6 +12959,7 @@ int main(int argc, char **argv) {
     test_setting_label_holds_a_long_value();
     test_remove_from_library();
     test_saves_dialog();
+    test_cheats_panel();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_wizard_refused_pick_is_not_chosen();
