@@ -5,17 +5,18 @@
 #   make -j4 -f mk/lite_3ds.mk lite-3ds
 # The installed PSPDEV supplies the corpus's pinned gu-cube. SDL3 is a
 # build-time dependency compiled for 3DS; never use the host SDL installation.
-BUILD_ROOT ?= build/lite-3ds
-BUILD_DIR ?= $(BUILD_ROOT)/cube/generated
+BUILD_ROOT ?= build
+LITE_ROOT := $(BUILD_ROOT)/lite-3ds
+BUILD_DIR ?= $(LITE_ROOT)/cube/generated
 GAME_NAME := cube
 GAME_BASE := 0x08804000
-GAME_ELF := $(BUILD_ROOT)/cube/input/cube.elf
+GAME_ELF := $(LITE_ROOT)/cube/input/cube.elf
 PSPDEV ?= /usr/local/pspdev
 DEVKITPRO ?= /opt/devkitpro
-LITE_SDL_PREFIX ?= $(BUILD_ROOT)/sdk/sdl3-3ds-3.4.20-ctru2.7.1
-LITE_OUT := $(BUILD_ROOT)/cube
+LITE_SDL_PREFIX ?= $(LITE_ROOT)/sdk/sdl3-3ds-3.4.20-ctru2.7.1
+LITE_OUT := $(LITE_ROOT)/cube
 LITE_ARM := $(DEVKITPRO)/devkitARM/bin/arm-none-eabi
-LITE_CTRU ?= $(BUILD_ROOT)/sdk/libctru-2.7.1-prefix
+LITE_CTRU ?= $(LITE_ROOT)/sdk/libctru-2.7.1-prefix
 LITE_SDL := $(LITE_SDL_PREFIX)/lib/libSDL3.a
 LITE_TOOLS := $(DEVKITPRO)/tools/bin
 
@@ -67,13 +68,26 @@ LITE_ELF := $(LITE_OUT)/gu-cube.elf
 LITE_SMDH := $(LITE_OUT)/gu-cube.smdh
 LITE_3DSX := $(LITE_OUT)/gu-cube.3dsx
 
-$(LITE_OUT)/arm/src/rt/driver.o: private LITE_CFLAGS += -Dmain=nk_lite_driver_main
-$(LITE_OUT)/arm/%.o: %.c mk/lite_3ds.mk $(TITLE_CONFIG_HEADER)
+LITE_DRIVER_CFLAGS := -Dmain=nk_lite_driver_main
+LITE_GENERATED_CFLAGS := -fno-var-tracking -ftrack-macro-expansion=0
+# A change to the compiler or its flags recompiles the objects. A correction
+# confined to the link or package recipes only relinks/repackages the title.
+LITE_COMPILE_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(LITE_ARM)-gcc" \
+	--entry "flags=$(LITE_CFLAGS)" --entry "driver=$(LITE_DRIVER_CFLAGS)" --entry "generated=$(LITE_GENERATED_CFLAGS)")
+ifeq ($(strip $(LITE_COMPILE_HASH)),)
+$(error Could not calculate the Lite ARM compile profile)
+endif
+LITE_COMPILE_STAMP := $(LITE_OUT)/arm/.lite-compile-$(LITE_COMPILE_HASH)
+$(LITE_COMPILE_STAMP): $(BUILD_PROFILE_TOOL)
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".lite-compile-*" --value "$(LITE_COMPILE_HASH)"
+
+$(LITE_OUT)/arm/src/rt/driver.o: private LITE_CFLAGS += $(LITE_DRIVER_CFLAGS)
+$(LITE_OUT)/arm/%.o: %.c $(LITE_COMPILE_STAMP) $(TITLE_CONFIG_HEADER)
 	@mkdir -p "$(@D)"
 	$(LITE_ARM)-gcc $(LITE_CFLAGS) -MMD -MP -c "$<" -o "$@"
-$(LITE_OUT)/arm/generated/%.o: $(BUILD_DIR)/%.c mk/lite_3ds.mk
+$(LITE_OUT)/arm/generated/%.o: $(BUILD_DIR)/%.c $(LITE_COMPILE_STAMP) $(BUILD_DIR)/$(GAME_NAME)_recomp_opt.mk
 	@mkdir -p "$(@D)"
-	$(LITE_ARM)-gcc $(LITE_CFLAGS) $(RECOMP_UNIT_OPT) -fno-var-tracking -ftrack-macro-expansion=0 -MMD -MP -c "$<" -o "$@"
+	$(LITE_ARM)-gcc $(LITE_CFLAGS) $(RECOMP_UNIT_OPT) $(LITE_GENERATED_CFLAGS) -MMD -MP -c "$<" -o "$@"
 -include $(LITE_OBJS:.o=.d) $(LITE_GUEST_OBJS:.o=.d)
 
 # The SDK's generic 3dsx.specs selects the ARMv7 DMB instruction. ARM11 uses
@@ -81,7 +95,7 @@ $(LITE_OUT)/arm/generated/%.o: $(BUILD_DIR)/%.c mk/lite_3ds.mk
 # object with the original SDK link script; its .crt0 is first in .text.
 LITE_CRT0 := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx_crt0.o)
 LITE_SCRIPT := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx.ld)
-$(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a $(LITE_CRT0) $(LITE_SCRIPT)
+$(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a $(LITE_CRT0) $(LITE_SCRIPT) mk/lite_3ds.mk
 	$(LITE_ARM)-gcc $(LITE_ARCH) -specs=sync-cp15dmb.specs \
 		-Wl,-T,"$(LITE_SCRIPT)",-d,--emit-relocs,--use-blx,--gc-sections \
 		-Wl,--require-defined=__sync_synchronize_cp15dmb,-Map,"$(@:.elf=.map)" \
