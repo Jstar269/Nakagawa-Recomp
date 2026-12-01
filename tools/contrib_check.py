@@ -868,12 +868,40 @@ def _tools_data_tests_for_paths(paths: list[str], root: Path | None = None) -> s
     return modules
 
 
+def _doc_reader_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
+    """Select ``tools/test_*.py`` modules that name a changed document's file name (#3361).
+
+    Hosted CI runs the Python suite for a document (``ci_paths._is_docs``) whose file name a
+    tools module names (``ci_paths._is_test_read_doc``).  This selects the test modules among
+    those readers with the same whole-name match (``ci_paths._names_file``) over the same
+    readers (``ci_paths._DOCS_READER_EXCLUDED`` left out), so like hosted routing it errs
+    toward selecting.  A ``tools/`` data file and a file under ``SOURCE_TEST_ROOTS`` are left
+    to the path-exact reader scans of ``_tools_data_tests_for_paths`` and
+    ``_source_tests_for_paths``, whose exclusions hold for them."""
+    active_root = ROOT if root is None else root
+    names = {
+        PurePosixPath(path).name
+        for path in (_normalise_repo_path(raw) for raw in paths)
+        if ci_paths._is_docs(path) and not _is_tools_data(path)
+        and not path.startswith(SOURCE_TEST_ROOTS)
+    }
+    if not names:
+        return set()
+    return {
+        module_name
+        for module_name, module_path, text in _test_module_texts(active_root)
+        if f"tools/{module_path.name}" not in ci_paths._DOCS_READER_EXCLUDED
+        and any(ci_paths._names_file(text, name) for name in names)
+    }
+
+
 def python_test_modules(paths: list[str]) -> list[str]:
     """Map changed ``tools/``, ``src/``, and ``tests/native/`` paths onto covering test modules.
 
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
-    that name it, as hosted CI runs the Python job for it.  ``README.md`` and ``docs/images/``
-    route as documentation, so ``DOC_TESTS`` selects their test module (#3351)."""
+    that name it, as hosted CI runs the Python job for it.  A changed document selects the
+    test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
+    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
@@ -894,6 +922,7 @@ def python_test_modules(paths: list[str]) -> list[str]:
             modules.add(f"tools.test_{name[:-3]}")
     modules.update(_source_tests_for_paths(paths, ROOT))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
+    modules.update(_doc_reader_tests_for_paths(paths, ROOT))
     return sorted(modules)
 
 
