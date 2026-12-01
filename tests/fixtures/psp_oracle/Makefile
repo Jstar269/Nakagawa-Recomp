@@ -1059,6 +1059,7 @@ ifeq ($(CASE),hle-io-trunc)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
 endif
 ifeq ($(CASE),hle-savedata-nodata)
+LIBS += -lpspgu
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
 endif
 # hle-utility-none: GetStatus, Update and ShutdownStart of five dialogs and no InitStart, so no

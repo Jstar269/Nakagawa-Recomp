@@ -2383,6 +2383,62 @@ static uint32_t hle_nd_nibble(int status)
     return (status >= 0 && status <= 4) ? (uint32_t)status : 0xEu;
 }
 
+/* A display for the savedata dialogs: LOAD and DELETE may show a system dialog, which draws on top of the
+   program's frame and shows only when the program scans one out (standalone PSPLink has none; the attended
+   dialog cases found the same on 2026-12-01). Every poll draws a cleared frame, then Update(1), the vblank
+   and the buffer swap. */
+#include <pspgu.h>
+static unsigned int __attribute__((aligned(16))) s_nd_gu_list[1024];
+static int s_nd_display_on;
+
+static void hle_nd_display_init(void)
+{
+    sceGuInit();
+    sceGuStart(GU_DIRECT, s_nd_gu_list);
+    sceGuDrawBuffer(GU_PSM_8888, (void *)0, 512);
+    sceGuDispBuffer(480, 272, (void *)0x88000, 512);
+    sceGuDepthBuffer((void *)0x110000, 512);
+    sceGuOffset(2048 - 240, 2048 - 136);
+    sceGuViewport(2048, 2048, 480, 272);
+    sceGuDepthRange(0xc350, 0x2710);
+    sceGuScissor(0, 0, 480, 272);
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuFinish();
+    sceGuSync(0, 0);
+    (void)sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_TRUE);
+    s_nd_display_on = 1;
+}
+
+static void hle_nd_frame_begin(void)
+{
+    if (!s_nd_display_on) {
+        return;
+    }
+    sceGuStart(GU_DIRECT, s_nd_gu_list);
+    sceGuClearColor(0xff302010u);
+    sceGuClearDepth(0);
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    sceGuFinish();
+    sceGuSync(0, 0);
+}
+
+static void hle_nd_frame_end(void)
+{
+    if (s_nd_display_on) {
+        (void)sceGuSwapBuffers();
+    }
+}
+
+static void hle_nd_display_term(void)
+{
+    if (s_nd_display_on) {
+        sceGuDisplay(GU_FALSE);
+        sceGuTerm();
+        s_nd_display_on = 0;
+    }
+}
+
 /* One dialog on the block hle_nd_param built; out1-out7 of the record. */
 static int hle_nd_run(const char *step, uint32_t polls, uint32_t *w)
 {
@@ -2399,6 +2455,7 @@ static int hle_nd_run(const char *step, uint32_t polls, uint32_t *w)
     uint32_t outcome = init >= 0 ? HLE_ND_OUTCOME_TIMEOUT : HLE_ND_OUTCOME_INIT_REFUSED;
     const uint32_t bound = init >= 0 ? polls : 1u;
     for (uint32_t i = 0; i < bound; i++) {
+        hle_nd_frame_begin();
         const int status = sceUtilitySavedataGetStatus();
         w[3]++;
         w[6] = (uint32_t)status;
@@ -2425,6 +2482,7 @@ static int hle_nd_run(const char *step, uint32_t polls, uint32_t *w)
             break;
         }
         (void)sceDisplayWaitVblankStart();
+        hle_nd_frame_end();
     }
     if (outcome == HLE_ND_OUTCOME_TIMEOUT) {
         /* No later cell makes a savedata call. A dialog still VISIBLE gets one ShutdownStart. */
@@ -2853,6 +2911,7 @@ static int hle_run(void)
         s_nd_data[i] = (uint8_t)(i * 7u + 0x4eu);
     }
     hle_nd_precheck();
+    hle_nd_display_init();
     /* State A: no directory. */
     hle_nd_load_cell("nodir-autoload", PSP_UTILITY_SAVEDATA_AUTOLOAD, HLE_ND_NODIR,
                      HLE_ND_POLL_VBLANKS);
@@ -2909,6 +2968,7 @@ static int hle_run(void)
                      HLE_ND_DIALOG_POLL_VBLANKS);
     hle_nd_erase_cell("nodir-delete", SCE_UTILITY_SAVEDATA_DELETE, HLE_ND_NODIR, HLE_ND_DATA_FILE,
                       HLE_ND_DIALOG_POLL_VBLANKS);
+    hle_nd_display_term();
     return !s_nd_skip && !s_nd_stuck && s_nd_bad == 0u;
 }
 
