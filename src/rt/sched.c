@@ -700,6 +700,10 @@ static int stack_range_alloc(uint32_t size, uint32_t *base_out) {
         StackRange *range = &s_stack_free[i];
         if (range->size < size) continue;
         uint32_t base = range->base + range->size - size;
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* The ELF can fill the stack arena before the HLE partition exists. */
+        if ((base & ~0xfffu) < sr_loaded_end()) return 0;
+#endif
         range->size -= size;
         if (range->size == 0u) {
             for (int j = i + 1; j < s_stack_free_count; j++)
@@ -810,6 +814,9 @@ int sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_o
         if (end > ceiling) end = ceiling;
         if (end <= range->base || end - range->base < size) continue;
         uint32_t base = end - size;
+#ifdef SR_LITE_COMPACT_MEMORY
+        if ((base & ~0xfffu) < sr_loaded_end()) return 0;
+#endif
         if (s_stack_range_refusal && s_stack_range_refusal(base, base + size)) return 0;
         uint32_t range_end = range->base + range->size;
         if (base + size < range_end) {

@@ -357,6 +357,11 @@ void user_partition_init(void) {
     const char *et = getenv("SR_PARTITION_TOP");
     uint32_t loaded_end = sr_loaded_end();
     uint32_t minimum_base = (loaded_end + 0xFFFu) & ~0xFFFu;
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* Partition 2 starts above kernel and volatile RAM. An image entirely
+     * in eDRAM or scratchpad still obtains its allocations from user RAM. */
+    if (minimum_base < 0x08800000u) minimum_base = 0x08800000u;
+#endif
     uint32_t base = eb ? (uint32_t)strtoul(eb, NULL, 16) : minimum_base;
     if (loaded_end == 0u || minimum_base < loaded_end) {
         fprintf(stderr, "user_partition_init: invalid loaded image end 0x%08x\n", loaded_end);
@@ -377,6 +382,15 @@ void user_partition_init(void) {
     sched_set_partition_hole_allocator(partition_hole_alloc_high, partition_hole_release);
     sched_set_arena_release_hook(partition_arena_released);
     s_part_top = et ? (uint32_t)strtoul(et, NULL, 16) : 0x0A000000u;
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (s_part_top > SR_GUEST_RAM_END) s_part_top = SR_GUEST_RAM_END;
+    /* Equality is a valid empty partition when the image fills user RAM. */
+    if (s_part_top < s_heap) {
+        fprintf(stderr, "LITE_PARTITION_UNAVAILABLE: partition top 0x%08x below heap base 0x%08x\n",
+                s_part_top, s_heap);
+        exit(2);
+    }
+#else
     if (s_part_top <= s_heap) {
         fprintf(stderr,
                 "user_partition_init: partition top 0x%08x is not above heap base 0x%08x\n",
@@ -384,6 +398,7 @@ void user_partition_init(void) {
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_HOST, 0u, (uint32_t)s_part_top, (uint32_t)s_heap);
         abort();
     }
+#endif
     fprintf(stderr,
             "user_partition_init: loaded_end=0x%08x heap_base=0x%08x top=0x%08x\n",
             loaded_end, s_heap, s_part_top);

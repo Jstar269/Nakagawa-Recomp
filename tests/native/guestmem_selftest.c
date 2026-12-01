@@ -33,7 +33,7 @@
 #else
 #define ARENA_END 0x0c000000u
 #endif
-#define TEST_RAM_BYTES ARENA_END - 0x08000000u
+#define TEST_RAM_BYTES (ARENA_END - 0x08000000u)
 #define PHYS_MASK 0x1fffffffu
 
 static int g_fail = 0;

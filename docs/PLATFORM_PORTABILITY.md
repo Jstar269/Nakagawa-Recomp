@@ -109,6 +109,8 @@ python3 -m unittest -v tools.test_guestmem_c tools.test_native_driver_hardening
 compact=(CC=gcc LITE_COMPACT_MEMORY=1 GAME_NAME=ci BUILD_ROOT=build/lite-memory-pc)
 make -j4 "${compact[@]}" videocodec-selftest hle-thread-selftest-build
 build/lite-memory-pc/ci/hle_thread_selftest.exe --display-static-scanout
+build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-exit-dump
+build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-partition-bounds
 ```
 
 The display case uses the HLE harness's in-memory presenter. For the Vulkan VRAM viewer

@@ -62278,7 +62278,31 @@ static void exit_game_atexit_probe(void) { _Exit(EXITGAME_ATEXIT); }
 #define EXITGAME_NO_CHEATS 94  /* the child could not start a held cheat (SR_TEST_EXITGAME_CHEATS) */
 static int exit_game_cheats_held(const char *log_path);   /* with the cheats tests below */
 
+#ifdef SR_LITE_COMPACT_MEMORY
+static int run_compact_exit_dump(const char *view) {
+    CpuState cpu = {0};
+    uint32_t base = strcmp(view, "scratchpad") == 0 ? 0x00010000u : 0x04600000u;
+    uint32_t size = base == 0x00010000u ? 0x4000u : 0x10000u;
+    g_mem = calloc(1u, SR_GUEST_ARENA_SIZE);
+    if (!g_mem) return 2;
+    s_cpu = &s_cpu_store;
+    sched_init(s_cpu);
+    sr_hle_init();
+    for (uint32_t i = 0; i < size; ++i)
+        *SR_HOST(base + i) = (uint8_t)((i >> 5) + (i & 31u));
+    cpu.r[29] = base + size - 4u;
+    cpu.pc = 0x09fffffcu;  /* the second instruction would cross the end of RAM */
+    s_cur = -1;             /* print the interrupt-context instruction diagnostics */
+    (void)sr_syscall(&cpu, 0x05572a5fu);
+    return EXITGAME_RETURNED;
+}
+#endif
+
 static int run_exit_game_poisoned(void) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    const char *view = getenv("SR_TEST_COMPACT_EXIT_DUMP");
+    if (view) return run_compact_exit_dump(view);
+#endif
     if (getenv("SR_TEST_EXITGAME_ATEXIT")) atexit(exit_game_atexit_probe);
     CpuState cpu;
     g_mem_base = (uint8_t *)calloc(1, 0x0c000000u);
@@ -62548,6 +62572,71 @@ static void test_exit_game_dump_is_opt_in(const char *self) {
     free(dump);
     free(flag);
 }
+
+#ifdef SR_LITE_COMPACT_MEMORY
+static void test_compact_partition_bounds(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
+    extern uint32_t alloc_block(uint32_t size);
+    extern uint32_t block_addr(uint32_t uid);
+    extern uint32_t alloc_block_high(uint32_t size);
+    const uint32_t ends[] = {0x00014000u, 0x04200000u, 0x08803111u, 0x09fff000u, 0x0a000000u};
+    const uint32_t floors[] = {0x08800000u, 0x08800000u, 0x08804000u, 0x09fff000u, 0x0a000000u};
+    hle_test_setenv("SR_HEAP_BASE", NULL);
+    hle_test_setenv("SR_PARTITION_TOP", "0c000000");
+    for (size_t i = 0; i < sizeof ends / sizeof ends[0]; ++i) {
+        sr_hle_test_partition_reset();
+        s_fixture_loaded_end = ends[i];
+        expect(sr_hle_test_partition_heap_ptr() == floors[i], "compact heap starts in mapped user RAM");
+        uint32_t uid = alloc_block(0x1000u);
+        if (floors[i] == SR_GUEST_RAM_END) {
+            uint32_t stack = 0u;
+            expect(uid == UINT32_MAX, "empty compact partition refuses allocation");
+            expect(alloc_block_high(0x1000u) == UINT32_MAX, "empty compact partition refuses High");
+            expect(!stack_range_alloc(0x1000u, &stack), "compact stack cannot overlap a full image");
+        } else
+            expect(uid != UINT32_MAX && block_addr(uid) == floors[i], "compact allocation lands at expected floor");
+        expect(sr_alloc_block_at(SR_GUEST_RAM_END - 4u, 8u, "crossing") == UINT32_MAX,
+               "compact fixed block cannot cross RAM end under an oversized override");
+    }
+    hle_test_setenv("SR_PARTITION_TOP", NULL);
+}
+
+static void test_compact_exit_dump(const char *self) {
+    char *dump = exit_game_artifact_path(L"crash_dump.bin");
+    char *flag = exit_game_artifact_path(L"exited.flag");
+    expect(dump != NULL && flag != NULL, "compact exit artifact paths resolved");
+    if (!dump || !flag) { free(dump); free(flag); return; }
+    const struct { const char *view; uint32_t base, size; } cases[] = {
+        {"scratchpad", 0x00010000u, 0x4000u},
+        {"swizzled", 0x04600000u, 0x10000u},
+    };
+    hle_test_setenv("SR_EXIT_DUMP", "1");
+    for (size_t n = 0; n < sizeof cases / sizeof cases[0]; ++n) {
+        remove(dump);
+        remove(flag);
+        hle_test_setenv("SR_TEST_COMPACT_EXIT_DUMP", cases[n].view);
+        expect(exit_game_spawn_child(self) == 0, "compact exit tolerates diagnostic window edges");
+        FILE *f = sr_fopen_utf8(dump, L"rb");
+        uint32_t header[6];
+        CpuState state;
+        int ok = f && fread(header, sizeof header, 1, f) == 1 &&
+                 header[0] == 0x44435253u && header[1] == 1u && header[2] == SR_CPUSTATE_ABI_VERSION &&
+                 header[3] == sizeof state && header[4] == cases[n].base && header[5] == cases[n].size &&
+                 fread(&state, sizeof state, 1, f) == 1 && state.r[29] == header[4] + header[5] - 4u;
+        for (uint32_t i = 0; ok && i < cases[n].size; ++i)
+            ok = fgetc(f) == (uint8_t)((i >> 5) + (i & 31u));
+        expect(ok && fgetc(f) == EOF && feof(f), cases[n].view);
+        if (f) fclose(f);
+    }
+    hle_test_setenv("SR_TEST_COMPACT_EXIT_DUMP", NULL);
+    hle_test_setenv("SR_EXIT_DUMP", NULL);
+    remove(dump);
+    remove(flag);
+    free(dump);
+    free(flag);
+}
+#endif
 
 static void test_exit_game_ignores_argument_registers(const char *self) {
     intptr_t rc;
@@ -74131,6 +74220,18 @@ static int hle_selftest_main(int argc, char **argv) {
         return run_psp_oracle(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--exit-game-poisoned") == 0)
         return run_exit_game_poisoned();
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (argc > 1 && strcmp(argv[1], "--compact-partition-bounds") == 0) {
+        test_compact_partition_bounds();
+        fprintf(stderr, "compact-partition-bounds: %d checks, %d failures\n", s_checks, s_failures);
+        return s_failures ? 1 : 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--compact-exit-dump") == 0) {
+        test_compact_exit_dump(argv[0]);
+        fprintf(stderr, "compact-exit-dump: %d checks, %d failures\n", s_checks, s_failures);
+        return s_failures ? 1 : 0;
+    }
+#endif
     g_mem_base = (uint8_t *)calloc(1, 0x0c000000u);
     if (!g_mem_base) {
         fprintf(stderr, "hle_thread_selftest: cannot allocate guest arena\n");
