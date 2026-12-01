@@ -80,7 +80,9 @@
  *   }
  *
  * - "disc_id" is the file's own name without ".json"; a record that names another is damaged.
- * - "game_names" are the gameName strings the game passed to savedata, in any mode.
+ * - "game_names" are the gameName strings of saves the game wrote: a savedata mode that writes,
+ *   and a write that succeeded. A name the game only read, listed or sized is never recorded,
+ *   so a game never owns another game's save by reading it (#3375 review finding 11).
  * - "paths" are the files the game created on ms0: outside PSP/SAVEDATA, relative to the stick,
  *   with '/'. Opening a file that already exists adds nothing.
  * - Every name is 1 to NK_MEMSTICK_CLAIMS_*_MAX_BYTES of printable ASCII with no '/', '\' or ':',

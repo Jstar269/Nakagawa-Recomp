@@ -40532,7 +40532,14 @@ static void test_savedata_thread_ended_inside_a_parked_save(void) {
 #define CLAIMS_PATH_ADDR 0x09037000u
 #define CLAIMS_DATA_ADDR 0x09037400u
 
+static uint32_t claims_test_call(const char *game, uint32_t mode);
+
 static uint32_t claims_test_save(const char *game) {
+    return claims_test_call(game, 3u);   /* SAVE */
+}
+
+/* One savedata dialog run of `mode` with this gameName and slot SLOT0; its result. */
+static uint32_t claims_test_call(const char *game, uint32_t mode) {
     CpuState cpu;
     static const char data[] = "CLAIMS-SAVE";
     utility_param_block(UTILITY_SAVEDATA_PARAM_ADDR, 0x600u);
@@ -40540,7 +40547,7 @@ static uint32_t claims_test_save(const char *game) {
     fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x4cu, "SLOT0", sizeof("SLOT0"));
     fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
     fd_guest_copy(CLAIMS_DATA_ADDR, data, sizeof(data) - 1u);
-    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x30u, 3u);   /* SAVE */
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x30u, mode);
     MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x74u, CLAIMS_DATA_ADDR);
     MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x78u, sizeof(data) - 1u);
     MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x7cu, sizeof(data) - 1u);
@@ -40671,6 +40678,30 @@ static void test_saves_claims_record(void) {
     expect(before_length > 0 && before_length == after_length && memcmp(before, after,
                                                                         (size_t)after_length) == 0,
            "reopening an existing file adds nothing: the claims record is byte-identical");
+
+    /* A game that only reads a save never claims it (#3375 review finding 11): LOAD of another
+     * game's save (NKCLAIMA's, just written) under its gameName, and LOAD and SIZES under a
+     * gameName of its own, leave the record byte-identical. Only a mode that writes, and a write
+     * that succeeded, names a game. MUTANT: record every mode's gameName, or record before the
+     * write's result is known -- the record gains NKREADER or a failed write's name. */
+    /* A save another game wrote while nothing recorded it: its gameName is not in the record,
+     * so a LOAD that succeeds and named it would add it. */
+    hle_test_setenv("SR_SAVES_CLAIMS", NULL);
+    sr_hle_test_saves_claims_reset();
+    uint32_t other_save = claims_test_save("NKOTHERG");
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
+    sr_hle_test_saves_claims_reset();
+    uint32_t read_unrecorded = claims_test_call("NKOTHERG", 2u);      /* LOAD */
+    uint32_t read_other = claims_test_call("NKCLAIMA", 2u);           /* LOAD */
+    (void)claims_test_call("NKREADER", 2u);                           /* LOAD, no such save */
+    (void)claims_test_call("NKREADER", 8u);                           /* SIZES */
+    long read_length = claims_test_read(record, after, sizeof(after));
+    expect(other_save == save_plain && read_unrecorded == 0u && read_other == 0u,
+           "LOADs of saves other gameNames wrote succeed");
+    expect(read_length > 0 && read_length == before_length &&
+               memcmp(before, after, (size_t)read_length) == 0 && !strstr(after, "NKREADER") &&
+               !strstr(after, "NKOTHERG"),
+           "a game that only reads saves is not recorded as their owner");
 
     /* A damaged record stays exactly as it was, with one named note. */
     static const char damaged_text[] = "{\"schema_version\": 1, \"disc_id\": ";

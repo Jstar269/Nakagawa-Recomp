@@ -436,15 +436,23 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
     }
     dialog_unlock();
     if (param) {
-        /* The gameName this call names (char[13] at +0x3c, inside the block InitStart proved),
-         * for the saves claims record (#2744); recording it never changes the call's result. */
+        /* The saves claims record (#2744) names a game only for a save it wrote: the gameName
+         * (char[13] at +0x3c) of a mode that writes (+0x30: AUTOSAVE 1, SAVE 3, LISTSAVE 5,
+         * MAKEDATASECURE 13, MAKEDATA 14, WRITEDATASECURE 17, WRITEDATA 18, as savedata.c's SD_*
+         * modes), and only when the write succeeded. A game that only reads, lists or sizes
+         * another game's save never becomes its owner, so Remove with saves never deletes it
+         * (#3375 review finding 11). Both fields lie inside the block InitStart proved, and are
+         * read before the call; recording never changes the call's result. */
+        const uint32_t mode = MEM_R32(param + 0x30u);
+        const bool writes = mode == 1u || mode == 3u || mode == 5u || mode == 13u ||
+                            mode == 14u || mode == 17u || mode == 18u;
         char game_name[14];
         size_t length = 0u;
         while (length < 13u && (game_name[length] = (char)MEM_R8(param + 0x3cu + length)) != '\0')
             length++;
         game_name[length] = '\0';
-        sr_saves_claims_game_name(game_name);
         uint32_t result = sr_savedata_execute_sized(param, size);
+        if (writes && result == 0u) sr_saves_claims_game_name(game_name);
         dialog_lock();
         if (generation == s_dlg_generation) {
             s_dlg_result = result;

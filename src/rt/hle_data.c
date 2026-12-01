@@ -2096,9 +2096,9 @@ int data_archive_guest_path_allowed(const char *guest_path) {
 /* ---- The saves claims record (#2744, nk_memstick_layout.h) ----
  *
  * With SR_SAVES_CLAIMS naming <saves>/.nakagawa-claims/<DISC_ID>.json, the runtime records the
- * names this game uses on the shared Memory Stick: each savedata gameName (hle_utility.c) and
- * each file it creates on ms0: outside PSP/SAVEDATA (h_io_open_path_stock). Names only, never
- * save contents. The record is read once, and rewritten only when a new name appears. Unset or
+ * names this game uses on the shared Memory Stick: each savedata gameName of a save it wrote
+ * (hle_utility.c) and each file it creates on ms0: outside PSP/SAVEDATA
+ * (h_io_open_path_stock). Names only, never save contents. The record is read once, and rewritten only when a new name appears. Unset or
  * empty, nothing is recorded and nothing is printed.
  *
  * Nothing here changes what the guest's call returns: every outcome is a note on stderr, printed
