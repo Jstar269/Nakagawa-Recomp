@@ -5721,10 +5721,14 @@ def bringup_time_limit_record(output: str, seconds_since_last_frame: float | Non
     watchdog = None
     threads: list[dict] = []
     omitted = 0
-    stall = max((index for index, line in enumerate(after) if _RUNTIME_STALL_EVENT.fullmatch(line)),
-                default=None)
-    if stall is not None:
-        fields = _RUNTIME_STALL_EVENT.fullmatch(after[stall]).groups()
+    stall = -1
+    stall_event = None
+    for index, line in enumerate(after):
+        found = _RUNTIME_STALL_EVENT.fullmatch(line)
+        if found:
+            stall, stall_event = index, found
+    if stall_event is not None:
+        fields = stall_event.groups()
         busy_import = fields[6] if fields[6] and _RUNTIME_IMPORT_NAME.fullmatch(fields[6]) else None
         watchdog = {
             "no_frame_vblanks": int(fields[0]),
