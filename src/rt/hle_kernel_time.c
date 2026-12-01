@@ -299,60 +299,68 @@ static uint32_t h_GetSystemTime(CpuState *s) {
     (void)s;
     return rtc_write_u64(A0, now_usec()) ? 0u : RTC_ILLEGAL_ADDR;
 }
-/* PPSSPP-derived, not PSP-measured for the pointer API or other Wide input
- * values: hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
- * Core/HLE/sceKernelTime.cpp, sceKernelSysClock2USec and sceKernelSysClock2USecWide.
- * This is the unsigned clock bit pattern split with 32-bit output truncation.
- * Signed behavior for high-bit inputs has no PSP measurement here. */
-static void sysclock_split_usec(uint64_t clock, uint32_t *sec, uint32_t *usec) {
-    *sec = (uint32_t)(clock / 1000000u);
-    *usec = (uint32_t)(clock % 1000000u);
+/* The unsigned clock bit pattern split into whole seconds and remaining
+ * microseconds, both cut to 32 bits. It follows hrydgard/ppsspp
+ * 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceKernelTime.cpp,
+ * sceKernelSysClock2USec and sceKernelSysClock2USecWide. PSP-3000 measured for
+ * both forms, case sysclock-null (#3429), at 1234567890, 2^32,
+ * 0x8000000000000001 and all-ones microseconds; other clocks are
+ * PPSSPP-derived, not PSP-measured. */
+static int sysclock_clock_measured(uint64_t clock) {
+    return clock == UINT64_C(1234567890) || clock == UINT64_C(0x100000000) ||
+           clock == UINT64_C(0x8000000000000001) || clock == UINT64_MAX;
 }
 
-static void sysclock_note_derived(const char *name, int *noted) {
-    if (*noted) return;
+static void sysclock_note_derived(const char *name, uint64_t clock, int *noted) {
+    if (*noted || sysclock_clock_measured(clock)) return;
     *noted = 1;
     fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: %s clock arithmetic\n", name);
 }
 
-/* Both outputs must be writable before either is changed. This is the
- * runtime's safety policy. Read both clock words before the two ordered writes
- * so input/output overlap uses a complete snapshot. */
-static uint32_t h_SysClock2USec(CpuState *s) {
-    (void)s;
-    if (!A0 || !sr_guest_span_readable(A0, 8u) ||
-        !A1 || !A2 || !sr_guest_span_writable(A1, 4u) ||
-        !sr_guest_span_writable(A2, 4u))
+/* Shared by both forms once the clock is read. PSP-3000 measured, case
+ * sysclock-null (#3429): with one output NULL the call returns 0 and writes the
+ * other; with the seconds output NULL the microseconds output gets the whole
+ * microsecond count, not the remainder. Those NULL cells were measured at
+ * 1234567890 us only; a NULL microseconds output at other clocks follows the
+ * issue's reading ("With the microseconds output NULL, the seconds output gets
+ * the whole seconds"), extrapolated from that one value. Unmeasured, so refused as before: both
+ * outputs NULL, and a NULL seconds output with a clock of 2^32 us or more.
+ * Every non-NULL output is validated before either write. */
+static uint32_t sysclock_store(const char *name, int *noted, uint64_t clock,
+                               uint32_t sec_out, uint32_t usec_out) {
+    if ((!sec_out && !usec_out) ||
+        (sec_out && !sr_guest_span_writable(sec_out, 4u)) ||
+        (usec_out && !sr_guest_span_writable(usec_out, 4u)) ||
+        (!sec_out && (clock >> 32) != 0u))
         return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
-    static int noted;
-    sysclock_note_derived("sceKernelSysClock2USec", &noted);
-    uint64_t clock = (uint64_t)MEM_R32(A0) | ((uint64_t)MEM_R32(A0 + 4u) << 32);
-    uint32_t sec, usec;
-    sysclock_split_usec(clock, &sec, &usec);
-    MEM_W32(A1, sec);
-    MEM_W32(A2, usec);
+    sysclock_note_derived(name, clock, noted);
+    if (sec_out) MEM_W32(sec_out, (uint32_t)(clock / 1000000u));
+    if (usec_out) MEM_W32(usec_out, sec_out ? (uint32_t)(clock % 1000000u) : (uint32_t)clock);
     return 0;
 }
 
+/* A NULL or unreadable clock pointer is unmeasured and keeps the runtime's
+ * refusal. Both clock words are read before either write, so outputs aliasing
+ * the input see the whole clock (measured in sysclock-null for
+ * &clock.low/&clock.hi at 1234567890 us). */
+static uint32_t h_SysClock2USec(CpuState *s) {
+    (void)s;
+    if (!A0 || !sr_guest_span_readable(A0, 8u))
+        return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    static int noted;
+    uint64_t clock = (uint64_t)MEM_R32(A0) | ((uint64_t)MEM_R32(A0 + 4u) << 32);
+    return sysclock_store("sceKernelSysClock2USec", &noted, clock, A1, A2);
+}
+
 /* The Wide ABI passes the clock in $a0/$a1 and output pointers in $a2/$a3.
- * PSP-KERNEL-MISC-001 sysclock-wide (public confirmation on PR #3078):
- * 1234567890 us returned 0 and wrote 1234 s and 567890 us to valid outputs.
- * That one by-value call is the measured arithmetic cell. Pointer validity
- * and alias handling retain the runtime's policy and remain unmeasured. */
+ * PSP-KERNEL-MISC-001 sysclock-wide (public confirmation on PR #3078) measured
+ * 1234567890 us with valid outputs; sysclock-null (#3429) measured the NULL
+ * outputs and the split cells named at sysclock_clock_measured. */
 static uint32_t h_SysClock2USecWide(CpuState *s) {
     (void)s;
-    if (!A2 || !A3 || !sr_guest_span_writable(A2, 4u) || !sr_guest_span_writable(A3, 4u))
-        return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    static int noted;
     uint64_t clock = (uint64_t)A0 | ((uint64_t)A1 << 32);
-    if (clock != UINT64_C(1234567890)) {
-        static int noted;
-        sysclock_note_derived("sceKernelSysClock2USecWide", &noted);
-    }
-    uint32_t sec, usec;
-    sysclock_split_usec(clock, &sec, &usec);
-    MEM_W32(A2, sec);
-    MEM_W32(A3, usec);
-    return 0;
+    return sysclock_store("sceKernelSysClock2USecWide", &noted, clock, A2, A3);
 }
 
 /* The runtime models SceKernelSysClock as a microsecond count split into low/high

@@ -100,10 +100,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SysClock2USec": {
         "status": "partial",
         "evidence": [
+            "PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other (1234567890 us gives 1234 s, or the whole 1234567890 us when the seconds output is NULL); the unsigned split at 2^32, 0x8000000000000001 and all-ones us; outputs aliasing the input clock",
             "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USec, unsigned split with 32-bit outputs",
             "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_sysclock_conversion",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured. Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. Both output spans are required by the runtime safety policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.",
+        "limitation": "Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other, the whole microsecond count when the seconds output is NULL (measured at 1234567890 us only; a NULL microseconds output at other clocks is extrapolated from that value); the split at 1234567890, 2^32, 0x8000000000000001 and all-ones us; outputs aliasing the input clock. Other clocks are PPSSPP-derived, not PSP-measured. A NULL or unreadable clock pointer, both outputs NULL, a NULL seconds output with a clock of 2^32 us or more, and an unwritable output keep the runtime's refusal, unmeasured.",
     },
     "h_USec2SysClock": {
         "status": "partial",
@@ -147,10 +148,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSP-KERNEL-MISC-001 sysclock-wide, public confirmation in PR #3078: by-value 1234567890 us returned 0 and wrote 1234 and 567890 to valid outputs",
-            "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured value",
+            "PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other (1234567890 us gives 1234 s, or the whole 1234567890 us when the seconds output is NULL); the split at 2^32, 0x8000000000000001 and all-ones us matches the pointer form",
+            "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured values",
             "tests/native/hle_thread_selftest.c:test_unregistered_batch_sysclock_wide",
         ],
-        "limitation": "PSP-KERNEL-MISC-001 measures only by-value 1234567890 us with valid outputs. It returns 0 and writes seconds 1234 and remaining microseconds 567890. Other clock arithmetic is PPSSPP-derived, not PSP-measured. Required output spans and ordered alias writes are runtime policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.",
+        "limitation": "PSP-KERNEL-MISC-001 measures by-value 1234567890 us with valid outputs: it returns 0 and writes seconds 1234 and remaining microseconds 567890. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other, the whole microsecond count when the seconds output is NULL (measured at 1234567890 us only; a NULL microseconds output at other clocks is extrapolated from that value); the split at 2^32, 0x8000000000000001 and all-ones us. Other clocks are PPSSPP-derived, not PSP-measured. Both outputs NULL, a NULL seconds output with a clock of 2^32 us or more, and an unwritable output keep the runtime's refusal, unmeasured. Ordered alias writes are runtime policy.",
     },
     # sceMp3 low-level pair (#2640): the second tier of AGENTS.md section 7.
     "h_Mp3LowLevelInit": {
