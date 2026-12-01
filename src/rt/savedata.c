@@ -25,6 +25,7 @@
  * the descriptor-relative primitives it needs are hidden and the seam would
  * silently fall back to its fail-closed backend. */
 #include "vfs_contained.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "recomp.h"
 #include "vfs_path.h"
 #include "../core/nk_shared_helpers.h"
@@ -256,7 +257,9 @@ static int ms_canonical_root(wchar_t *out, size_t cap) {
 }
 #endif
 
+static int dir_exists(const char *dir);
 static int mkdirs(const char *path) {
+    if (!dir_exists(path)) sr_savestate_user_write("savedata-mkdir");
 #ifdef _WIN32
     /* F114-2 ordering: resolve the canonical ROOT first, then create owned
      * components top-down with a containment verdict before anything deeper is
@@ -937,6 +940,7 @@ static int sd_content(SavedataDir *d, const char *name, SdContent *c) {
  * volume. One fault step. */
 static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, uint32_t n,
                         int64_t mtime, int *nospace) {
+    sr_savestate_user_write("savedata-write");
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if ((n > 0 && !data) || !path_sanitize(name)) return 0;
@@ -985,6 +989,7 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
  * is refused) and checked to be in this very directory; POSIX: sr_cd_rename_file_ex. One fault
  * step. */
 static int sd_rename(SavedataDir *d, const char *from, const char *to, int replace) {
+    sr_savestate_user_write("savedata-rename");
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(from) || !path_sanitize(to)) return 0;
@@ -1055,6 +1060,7 @@ static int sd_rename(SavedataDir *d, const char *from, const char *to, int repla
  * is deleted too where the host allows it (FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE): a
  * member a game made read-only must not leave its previous version stuck. One fault step. */
 static int sd_delete(SavedataDir *d, const char *name) {
+    sr_savestate_user_write("savedata-delete");
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(name)) return 0;
@@ -2353,6 +2359,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
  * unsafe by-name fallback -- it gets SR_CD_UNSUPPORTED_HOST and deletes
  * nothing. See vfs_contained.h for the per-backend anchoring proofs. */
 static uint32_t do_delete(const char *game, const char *save) {
+    sr_savestate_user_write("savedata-delete");
     char rel[SR_CD_REL_MAX], dir[PATH_MAX];
     if (!save_rel(rel, sizeof(rel), game, save) || !save_dir(dir, sizeof(dir), game, save))
         return ERR_DELETE_NO_DATA;
@@ -2388,6 +2395,7 @@ static uint32_t do_delete(const char *game, const char *save) {
 
 /* ERASE/ERASESECURE: remove just the named data file inside the save dir (PPSSPP DeleteData). */
 static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
+    sr_savestate_user_write("savedata-erase");
     char rel[SR_CD_REL_MAX], dir[PATH_MAX], fileName[16];
     rd_cstr(param + SDP_fileName, fileName, SDP_FILENAME_CAP);
     if (!fileName[0] || !path_sanitize(fileName) || savedata_is_reserved_name(fileName))

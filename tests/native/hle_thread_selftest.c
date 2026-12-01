@@ -4208,6 +4208,87 @@ static void test_enhancement_logic_speed(void) {
     sr_enhancement_register_updates(NULL);
 }
 
+/* Save states (#2146): while a load replays, nothing is proven until the state's checkpoint
+ * matches, so no guest write may reach the Memory Stick. The production sceIoRemove and sceIoOpen
+ * handlers stop the run by name before the host file changes (the selftest's stop seam longjmps
+ * instead of exiting); a read-only open is not a write; and with no load the same remove deletes
+ * the file, which is what the replay would have done to the player's save before this gate. */
+static void test_loadstate_replay_writes_nothing(void) {
+    static const char guest[] = "ms0:/PSP/SAVEDATA/NKSS00001/DATA.BIN";
+    static const char guest_new[] = "ms0:/PSP/SAVEDATA/NKSS00001/NEW.BIN";
+    static const uint8_t bytes[] = {'t', 'h', 'e', ' ', 's', 'a', 'v', 'e'};
+    const uint32_t path_at = 0x09010000u;
+    char host[512], host_new[512], saved_ms[512] = "";
+    const char *old_ms = getenv("SR_MEMSTICK");
+    const int had_ms = old_ms != NULL;
+    if (old_ms) snprintf(saved_ms, sizeof saved_ms, "%s", old_ms);
+    nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_loadstate_ms/PSP/SAVEDATA/NKSS00001");
+    hle_test_setenv("SR_MEMSTICK", HLE_BUILD_ROOT "/hle_loadstate_ms");
+    fd_host_path(host, sizeof host, guest);
+    fd_host_path(host_new, sizeof host_new, guest_new);
+    FILE *f = fopen(host, "wb");
+    if (f) {
+        fwrite(bytes, 1, sizeof bytes, f);
+        fclose(f);
+    }
+    remove(host_new);
+    CpuState cpu;
+    jmp_buf stop;
+    volatile int stopped;
+    sr_replay_test_set_stop(&stop);
+
+    stopped = 0;
+    sr_replay_test_set_loading(1);
+    if (setjmp(stop) == 0) {
+        fd_set_path(&cpu, path_at, guest);
+        (void)sr_hle_test_io_remove(&cpu);
+    } else {
+        stopped = 1;
+    }
+    sr_replay_test_set_loading(0);
+    expect(stopped && fd_host_bytes_equal(host, bytes, sizeof bytes),
+           "loadstate: sceIoRemove during a load's replay stops the run and the save stays byte for byte");
+
+    stopped = 0;
+    sr_replay_test_set_loading(1);
+    if (setjmp(stop) == 0) {
+        fd_set_path(&cpu, path_at, guest_new); /* PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC */
+        (void)sr_hle_test_io_open(&cpu);
+    } else {
+        stopped = 1;
+    }
+    sr_replay_test_set_loading(0);
+    FILE *created = fopen(host_new, "rb");
+    expect(stopped && created == NULL,
+           "loadstate: sceIoOpen to create a file during a load's replay stops the run and creates nothing");
+    if (created) fclose(created);
+
+    stopped = 0;
+    sr_replay_test_set_loading(1);
+    uint32_t fd = 0xffffffffu;
+    if (setjmp(stop) == 0) {
+        fd_set_path(&cpu, path_at, guest);
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        fd = sr_hle_test_io_open(&cpu);
+    } else {
+        stopped = 1;
+    }
+    sr_replay_test_set_loading(0);
+    expect(!stopped && fd < 64u, "loadstate: a read-only open during a load's replay is not a write");
+    if (!stopped && fd < 64u) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        (void)sr_hle_test_io_close(&cpu);
+    }
+
+    fd_set_path(&cpu, path_at, guest);
+    FILE *gone;
+    expect(sr_hle_test_io_remove(&cpu) == 0u && (gone = fopen(host, "rb")) == NULL,
+           "loadstate: with no load, the same sceIoRemove deletes the save (the write the gate stops)");
+    sr_replay_test_set_stop(NULL);
+    hle_test_setenv("SR_MEMSTICK", had_ms ? saved_ms : NULL);
+}
+
 static void test_io_async_and_path_imports(void) {
     enum {
         PATH_ADDR = 0x09010000u,
@@ -6423,6 +6504,7 @@ static void test_fd_namespace(void) {
            "the descriptor reused after async close closes cleanly");
 
     test_io_async_and_path_imports();
+    test_loadstate_replay_writes_nothing();
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();

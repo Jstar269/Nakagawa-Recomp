@@ -334,14 +334,12 @@ static int present_slot_due(void) {
  * at each VBLANK while live (sched.c) and does not wait while it replays a state it loads. Either
  * way gui_present adds no sleep of its own, and a busy display may skip a frame rather than hold
  * the run back. */
+#ifndef SR_GUI_PRESENT_SELFTEST
 static int gui_host_paced(void) {
     extern int sched_vbl_paced(void);
-#ifdef SR_GUI_PRESENT_SELFTEST
-    return sched_vbl_paced();
-#else
     return sched_vbl_paced() || sr_savestate_mode();
-#endif
 }
+#endif
 
 #ifdef SR_SDL3VK
 /* Whether a game-frame present may return DISPLAY_BUSY instead of waiting for the display

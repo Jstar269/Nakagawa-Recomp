@@ -1691,10 +1691,22 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
   changed byte, is `LOADSTATE_REFUSED reason=<name>` and exit 1, with nothing replayed. Then the run
   replays the recording as fast as the host can, with no window pacing, and checks the guest state
   at each checkpoint the state holds: `LOADSTATE_COMPLETE frame=<f> checkpoints=<n> answers=<k>`
-  means every byte matched and the game is live from there. A difference is
+  means RAM, VRAM, every thread's `CpuState` and the scheduler digest equal the saved ones, and the
+  game is live from there. Kernel objects, open files and the GE and audio state the host holds are
+  rebuilt by the replay, not compared. A difference is
   `LOADSTATE_MISMATCH frame=<f> index=<i> kind=<k> digest=<name>` and exit 1: nothing runs live
   from a state that did not match. `LOADSTATE_MISSING_ANSWER` and `LOADSTATE_NOT_RUN` mean what
   their `REPLAY_` twins mean.
+- **Your saves are never touched by a load.** Nothing is proven until a checkpoint matches, so
+  every guest write to the Memory Stick or another user file (an `sceIoOpen` with write access,
+  `sceIoRemove`, `sceIoRename`, `sceIoMkdir`, `sceIoRmdir`, `sceIoChstat`, a savedata save, delete
+  or recovery, a registry flush) passes one gate first (`sr_savestate_user_write`). While a load
+  replays, the gate stops the run before the host file changes:
+  `LOADSTATE_STOPPED reason=user-file-write frame=<f> op=<what>`, exit 1, nothing written. In
+  save-state mode it notes the first such write, and every later save is refused as
+  `SAVESTATE_REFUSED reason=user-file-write`, since loading that state would have to replay the
+  write. So in stage 1 a state can only be saved before the game first writes its save data or
+  settings; stage 2 carries the Memory Stick in the state.
 - **Saving after a load.** With `SR_SAVESTATE_DIR` also set, the loaded run goes on recording, so a
   later save holds the whole run from boot and the checkpoints of the states before it, and its
   load checks each of them.
@@ -1703,16 +1715,20 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
   That wait is the host's only: no value the guest reads comes from the host clock. A load's replay
   does not wait. Cheats are refused in this mode, as for `SR_RECORD`.
 - `SR_SAVESTATE_DIR` refuses to start without `SR_DETERMINISTIC_CLOCK=1`, in a build with no
-  `SR_BUILD_ID` (`no-runtime-identity`), or with `SR_RECORD` or `SR_REPLAY`.
+  `SR_BUILD_ID` (`no-runtime-identity`), or with `SR_RECORD` or `SR_REPLAY`. `SR_BUILD_ID` comes
+  from the Makefile build in a Git checkout (or `SR_SOURCE_COMMIT`); a CMake build and a Makefile
+  build outside Git have none, so only the Makefile build in a checkout can use save states.
 
 What stage 1 does not do, by design or not yet:
 
 - A state needs the run to have started in this mode: there is nothing to save from a run on the
   paced clock.
 - Loading takes as long as replaying the session unpaced.
-- The Memory Stick is not in the state. A load replays against the stick as it is now, so if the
-  game's save data changed since the saved run started, the replay stops with `LOADSTATE_MISMATCH`
-  at the first checkpoint after the game read it.
+- The Memory Stick is not in the state. A session that wrote save data or settings cannot be
+  saved (above), and a load reads the stick as it is now: if that differs from what the saved run
+  read at boot, the replay goes another way and stops at its first write (`LOADSTATE_STOPPED`) or at
+  the save frame (`LOADSTATE_MISMATCH`), with nothing written either way. A stage 1 state holds no
+  checkpoint before its save frame.
 - One slot per disc, no in-game load key, no launcher switch and no rewind. The key is in the
   SDL3/Vulkan window only.
 

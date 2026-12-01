@@ -874,6 +874,9 @@ static char *s_ss_dir;             /* SR_SAVESTATE_DIR */
 static uint32_t s_ss_at[SS_AT_MAX]; /* SR_SAVESTATE_AT */
 static size_t s_ss_at_count, s_ss_at_next;
 static volatile int s_ss_key;      /* the save key: save at the next VBLANK */
+static int s_ss_wrote;             /* the run wrote a user file (sr_savestate_user_write) */
+static uint32_t s_ss_wrote_vcount;
+static char s_ss_wrote_what[32];
 static int s_ss_have_ckpt;         /* the recording holds a checkpoint line, the last at: */
 static uint64_t s_ss_last_ckpt;
 
@@ -1149,6 +1152,13 @@ static void ss_save(uint32_t vcount) {
         ss_refused("not-quiet", vcount, "the on-screen keyboard is open");
         return;
     }
+    if (s_ss_wrote) {
+        snprintf(detail, sizeof detail,
+                 "the game wrote the Memory Stick or a user file (%s) at frame %" PRIu32 "; a load would "
+                 "have to replay that write, which stage 1 never does", s_ss_wrote_what, s_ss_wrote_vcount);
+        ss_refused("user-file-write", vcount, detail);
+        return;
+    }
     if (!ckpt_take(vcount) || !nk_ckpt_format(&s_ckpt, s_ckpt_line, sizeof s_ckpt_line)) {
         ss_refused("too-many-threads", vcount, "this VBLANK's checkpoint does not fit");
         return;
@@ -1207,6 +1217,38 @@ static void ss_vblank(uint32_t vcount) {
         want = 1;
     }
     if (want) ss_save(vcount);
+}
+
+#if defined(SR_HLE_THREAD_SELFTEST)
+static jmp_buf *s_test_stop;
+void sr_replay_test_set_loading(int on) {
+    s_rr = on ? RR_REPLAY : RR_OFF;
+    s_rep_state = on != 0;
+    s_verdict = on ? "LOADSTATE" : "REPLAY";
+}
+void sr_replay_test_set_stop(jmp_buf *stop) { s_test_stop = stop; }
+#endif
+
+void sr_savestate_user_write(const char *what) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    if (s_rr == RR_REPLAY && s_rep_state) {
+        /* Nothing is proven until the state's checkpoint matches: stop before the host file
+         * changes. */
+        s_rr = RR_OFF;
+        fprintf(stderr, "LOADSTATE_STOPPED reason=user-file-write frame=%" PRIu32 " op=%s detail=the replay "
+                        "reached a write to the Memory Stick or a user file before its check; nothing was "
+                        "written\n", s_rr_vcount, what && what[0] ? what : "-");
+        fflush(stderr);
+#if defined(SR_HLE_THREAD_SELFTEST)
+        if (s_test_stop) longjmp(*s_test_stop, 1);
+#endif
+        exit(1);
+    }
+    if (s_ss_on && !s_ss_wrote) {
+        s_ss_wrote = 1;
+        s_ss_wrote_vcount = s_rr_vcount;
+        snprintf(s_ss_wrote_what, sizeof s_ss_wrote_what, "%s", what && what[0] ? what : "-");
+    }
 }
 
 void sr_savestate_request(void) {

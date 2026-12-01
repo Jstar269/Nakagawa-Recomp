@@ -1013,7 +1013,8 @@ static void test_checkpoint_stream(void) {
  * Each answer is folded into guest memory, so it decides the rest of the run. person=<n> starts
  * the fake person at request n, as a person who answered the earlier requests before a state was
  * saved would be. Test-only
- * options: perturb=<frame> writes one guest word after that frame; hostclock reports the host
+ * options: userwrite=<frame> writes a user file through the save-state gate before that frame's
+ * VBLANK; perturb=<frame> writes one guest word after that frame; hostclock reports the host
  * clock; hardexit=<frame> stops with _Exit after that frame's VBLANK; crowd=<frame> makes the
  * scheduler report 300 more threads after that frame, more than a checkpoint holds.
  * At a normal end it prints CHILD_FINAL with the machine's state and the live keyboard calls. */
@@ -1030,9 +1031,10 @@ typedef struct {
     unsigned pad_seed;
     int pause;
     int crowd;
+    int user_write;
 } ChildOptions;
 
-static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1};
+static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1, -1};
 
 /* "--rr-child" alone, or followed by ":" and comma-separated options. Returns 0 on a bad one. */
 static int parse_child_options(const char *arg) {
@@ -1052,6 +1054,7 @@ static int parse_child_options(const char *arg) {
         else if (strncmp(opt, "perturb=", 8) == 0) g_child.perturb = atoi(opt + 8);
         else if (strncmp(opt, "hardexit=", 9) == 0) g_child.hard_exit = atoi(opt + 9);
         else if (strncmp(opt, "crowd=", 6) == 0) g_child.crowd = atoi(opt + 6);
+        else if (strncmp(opt, "userwrite=", 10) == 0) g_child.user_write = atoi(opt + 10);
         else if (strcmp(opt, "extra") == 0) g_child.osk_extra = 1;
         else if (strcmp(opt, "osk-unavailable") == 0) g_child.osk_unavailable = 1;
         else if (strncmp(opt, "pad=", 4) == 0) g_child.pad_seed = (unsigned)atoi(opt + 4);
@@ -1148,6 +1151,9 @@ static int rr_child(void) {
                 (void)sr_replay_osk_poll(L"name", L"init", out, 64, 0u, fake_live);
             }
         }
+        /* userwrite=<frame>: the guest writes a user file before this VBLANK, through the gate
+         * every Memory Stick, savedata and registry write passes (replay_checkpoint.h). */
+        if ((int)f == g_child.user_write) sr_savestate_user_write("test-write");
         sr_replay_checkpoint_vblank(f);
         if ((int)f == hard_exit) {
             fflush(stderr);
@@ -1807,6 +1813,59 @@ static void ss_live_part(const char *log, char *out, size_t cap) {
     if (pid) *pid = '\0';
 }
 
+/* A state's RPLY payload rewritten under the same identity, with valid segment and file hashes,
+ * so that only the replay's own checks of the payload can refuse it. */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+} SsBytes;
+
+static NkStateStatus ss_bytes_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
+    const SsBytes *b = (const SsBytes *)ctx;
+    (void)detail;
+    (void)detail_cap;
+    return nkstate_buf_put(out, b->data, b->len) ? NKSTATE_OK : NKSTATE_NO_MEMORY;
+}
+
+static NkStateStatus ss_bytes_load(void *ctx, const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
+    (void)ctx;
+    (void)payload;
+    (void)len;
+    (void)detail;
+    (void)detail_cap;
+    return NKSTATE_OK;
+}
+
+static uint32_t ss_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int ss_restate(const char *src, const char *dst, const char *payload, size_t len) {
+    size_t flen = 0;
+    char *file = slurp(src, &flen);
+    NkStateIdentity id;
+    char detail[160];
+    if (!file || flen < NKSTATE_HEADER_SIZE) {
+        free(file);
+        return 0;
+    }
+    memset(&id, 0, sizeof id);
+    id.kind = ss_rd32((const uint8_t *)file + 12u);
+    memcpy(id.executable, file + SS_OFF_EXE, 32u);
+    memcpy(id.runtime, file + SS_OFF_RUNTIME, NKSTATE_RUNTIME_ID_LEN);
+    memcpy(id.disc_id, file + SS_OFF_RUNTIME + NKSTATE_RUNTIME_ID_LEN, NKSTATE_DISC_ID_LEN);
+    id.flags = ss_rd32((const uint8_t *)file + SS_OFF_RUNTIME + NKSTATE_RUNTIME_ID_LEN + NKSTATE_DISC_ID_LEN);
+    free(file);
+    SsBytes bytes = {(const uint8_t *)(len ? payload : ""), len};
+    const NkStateExporter rply = {NKSTATE_RPLY_TAG, "replay", NKSTATE_RPLY_VERSION, ss_bytes_save, ss_bytes_load, &bytes};
+    const NkStateRequirement required = {NKSTATE_RPLY_TAG, "replay"};
+    NkStateBuf image = {0};
+    if (nkstate_capture(&id, &required, 1u, &rply, 1u, &image, detail, sizeof detail) != NKSTATE_OK) return 0;
+    const int ok = spit(dst, (const char *)image.data, image.len);
+    nkstate_buf_free(&image);
+    return ok;
+}
+
 static unsigned ss_count(const char *text, const char *needle) {
     unsigned n = 0;
     for (const char *p = text; (p = strstr(p, needle)) != NULL; p++) n++;
@@ -2036,6 +2095,87 @@ static void test_save_load(void) {
               strstr(log, "LOADSTATE_COMPLETE") == NULL,
           "short load: exit %d: %.300s", st, log);
     free(log);
+
+    /* The Memory Stick and the user's other files (#2146 review): a session that wrote one cannot be
+     * saved, since loading it would replay the write; and a load's replay stops by name at the first
+     * such write, before the host file changes. A write after LOADSTATE_COMPLETE is the live game's. */
+    remove(SS_FILE);
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "12");
+    rr_opt("userwrite=5");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=user-file-write frame=12 detail=the game wrote the Memory "
+                                 "Stick or a user file (test-write) at frame 4;") != NULL &&
+              strstr(log, "SAVESTATE_SAVED") == NULL,
+          "save after a user-file write: exit %d: %.400s", st, log);
+    free(log);
+    {
+        FILE *left = fopen(SS_FILE, "rb");
+        CHECK(left == NULL, "a save refused for a user-file write wrote %s", SS_FILE);
+        if (left) fclose(left);
+    }
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    rr_opt("person=2");
+    rr_opt("userwrite=5");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "LOADSTATE_STOPPED reason=user-file-write frame=4 op=test-write ") != NULL &&
+              strstr(log, "LOADSTATE_COMPLETE") == NULL && strstr(log, "LOADSTATE_NOT_RUN") == NULL &&
+              strstr(log, "CHILD_FINAL") == NULL,
+          "a user-file write during a load's replay: exit %d: %.400s", st, log);
+    free(log);
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    rr_opt("person=2");
+    rr_opt("userwrite=15");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "LOADSTATE_COMPLETE frame=12 ") != NULL && strstr(log, "LOADSTATE_STOPPED") == NULL &&
+              strstr(log, "CHILD_FINAL") != NULL,
+          "a user-file write after the load completed: exit %d: %.400s", st, log);
+    free(log);
+
+    /* Payloads the container accepts (valid hashes) that the load must still refuse: an empty one,
+     * one with a NUL inside, and a recording that ends after its last checkpoint, which would replay
+     * unchecked frames and then go live. */
+    payload = ss_payload(SS_STATE12);
+    CHECK(payload != NULL, "no payload in %s", SS_STATE12);
+    if (payload) {
+        const size_t n = strlen(payload);
+        static const char end12[] = "\nNKREC_END frame=12\n";
+        char *edited = (char *)malloc(n + 1u);
+        CHECK(edited != NULL, "payload copy");
+        if (edited) {
+            static const struct {
+                const char *what, *want;
+            } cases[] = {
+                {"an empty recording", "LOADSTATE_REFUSED reason=segment-payload "},
+                {"a NUL inside the recording", "LOADSTATE_REFUSED reason=segment-payload "},
+                {"a recording that ends after its last checkpoint", "LOADSTATE_REFUSED reason=not-a-state "},
+            };
+            for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+                size_t len = n;
+                memcpy(edited, payload, n + 1u);
+                if (i == 0u) len = 0u;
+                else if (i == 1u) edited[n / 2u] = '\0';
+                else {
+                    CHECK(n > sizeof end12 && strcmp(edited + n - (sizeof end12 - 1u), end12) == 0,
+                          "the state does not end at frame 12");
+                    edited[n - 3u] = '2'; /* "frame=12\n" -> "frame=22\n" */
+                }
+                CHECK(ss_restate(SS_STATE12, SS_EDIT, edited, len), "restate %s", cases[i].what);
+                rr_env("", "");
+                set_env("SR_LOADSTATE", SS_EDIT);
+                log = rr_run(&st);
+                CHECK(st == 1 && strstr(log, cases[i].want) != NULL && strstr(log, "LOADSTATE_COMPLETE") == NULL &&
+                          strstr(log, "CHILD_FINAL") == NULL,
+                      "%s: exit %d: %.300s", cases[i].what, st, log);
+                free(log);
+            }
+            free(edited);
+        }
+        free(payload);
+    }
 
     /* What save-state mode refuses at the start. */
     rr_env("", "");
