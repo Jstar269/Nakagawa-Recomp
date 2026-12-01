@@ -126,6 +126,8 @@ void sched_for_each_thread_cpu(SrSchedThreadVisit visit, void *ctx) {
 uint64_t sched_vtime_us(void) { return 1234u; }
 static int g_child_host_clock; /* the record/replay child's host-clock case */
 int sched_clock_deterministic(void) { return !g_child_host_clock; }
+/* The scheduler's host pacing for save-state play (sched.c); this harness has no scheduler. */
+void sched_set_savestate_host_paced(int on) { (void)on; }
 
 /* ---- harness ---------------------------------------------------------------------- */
 

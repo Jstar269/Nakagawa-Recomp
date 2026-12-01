@@ -996,6 +996,8 @@ static void rr_setup(void) {
         /* The header's cadence: a state's recording takes no periodic checkpoints. */
         s_rr_cadence.every = read_every();
         if (saving) savestate_setup(dir, at);
+        /* A run that loads a state is paced from LOADSTATE_COMPLETE on (rr_complete). */
+        if (saving && !loading) sched_set_savestate_host_paced(1);
     }
     if (atexit(rr_exit) != 0) die("replay: could not register the exit handler");
 }
@@ -1005,6 +1007,7 @@ static void rr_complete(uint32_t vcount) {
             s_rep_ckpt_count, s_rep_answ_count);
     fflush(stderr);
     s_rr = RR_COMPLETE;
+    if (s_rep_state) sched_set_savestate_host_paced(1);
 }
 
 static void record_answer(uint32_t request, uint32_t pending, AnswResult result, const wchar_t *text, int cap) {
@@ -1224,8 +1227,6 @@ int sr_savestate_mode(void) {
     if (s_rr == RR_UNREAD) rr_setup();
     return s_ss_on || s_rep_state;
 }
-
-int sr_savestate_host_paced(void) { return sr_savestate_mode() && s_rr != RR_REPLAY; }
 
 void sr_replay_checkpoint_vblank(uint32_t vcount) {
     s_ckpt_taken = 0; /* the guest ran since the last call */

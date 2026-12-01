@@ -227,8 +227,6 @@ static uint64_t g_test_vcount;
 void sr_display_advance_vcount(uint32_t elapsed_periods) { g_test_vcount += elapsed_periods; }
 uint32_t sr_display_vcount(void) { return (uint32_t)g_test_vcount; }
 int sr_pause_script_input_pending(uint32_t target_vcount) { (void)target_vcount; return 0; }
-/* Save states (replay_checkpoint.c) are not linked: no run here is in save-state mode. */
-int sr_savestate_host_paced(void) { return 0; }
 static int g_test_savedata_busy;
 int sr_savedata_pause_busy(void) { return g_test_savedata_busy; }
 void sr_callback_unregister_owner(uint32_t thread_uid) { (void)thread_uid; }

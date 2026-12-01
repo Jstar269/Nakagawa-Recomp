@@ -2266,9 +2266,12 @@ static int sched_cbsnap_on(void) {
  * wait. It is a host wait and nothing else: under SR_DETERMINISTIC_CLOCK=1 no value the guest reads
  * comes from the host clock. A host more than four periods behind (a pause, a slow stretch) starts
  * the grid again from now rather than hurrying to catch up. */
+static int s_savestate_host_paced; /* set by replay_checkpoint.c (sched_set_savestate_host_paced) */
 static uint64_t s_det_pace_next_ns;
 static uint32_t s_det_pace_rem;
 static uint32_t s_det_pace_vcount;
+
+void sched_set_savestate_host_paced(int on) { s_savestate_host_paced = on != 0; }
 
 static void det_host_pace(void) {
     const uint32_t vcount = sr_display_vcount();
@@ -2420,7 +2423,7 @@ static void deliver_vblank(void) {
      * pad sample. Check the pause script after that work so a same-VBLANK press
      * can be deferred until the guest reads it and queues its audio stimulus. */
     sr_vblank_tick();
-    if (s_det_clock && sr_savestate_host_paced()) det_host_pace();
+    if (s_det_clock && s_savestate_host_paced) det_host_pace();
     if (s_vblank_host) s_vblank_host();
     sched_pause_script_maybe_request();
 }

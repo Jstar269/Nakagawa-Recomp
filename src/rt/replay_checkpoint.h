@@ -203,7 +203,7 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  *   LOADSTATE_NOT_RUN ...                    at exit, when the run stopped first; never a pass
  *
  * With SR_SAVESTATE_DIR also set, the loaded run goes on recording, so a later save holds the
- * whole run from boot. Live play in this mode (sr_savestate_host_paced) waits for the host at
+ * whole run from boot. Live play in this mode (sched_set_savestate_host_paced) waits for the host at
  * each VBLANK (sched.c), and the load's replay does not wait (gui.c), which only the host sees. */
 
 #define NKSTATE_RPLY_TAG "RPLY"
@@ -214,8 +214,10 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
 void sr_savestate_request(void);
 /* 1 when this run is in save-state mode (SR_SAVESTATE_DIR or SR_LOADSTATE). */
 int sr_savestate_mode(void);
-/* 1 when save-state mode is on and the run is live (not replaying a state it loads). */
-int sr_savestate_host_paced(void);
+/* Implemented in sched.c: from now on, nonzero makes each delivered VBLANK wait for the host (live
+ * play in save-state mode on the deterministic clock); 0 is the default. replay_checkpoint.c sets
+ * it once the run is live, so sched.c needs nothing from this module. */
+void sched_set_savestate_host_paced(int on);
 
 /* sr_ctrl_sample's entry points (hle_route.c). At its top, sr_replay_pad_skip(live_skip)
  * says whether this sample is skipped: the live answer, written down under SR_RECORD; the
