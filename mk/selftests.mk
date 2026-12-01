@@ -2254,7 +2254,21 @@ ge-first-bad-draw-selftest: ge-replay
 			echo "FAIL ge-first-bad-draw-selftest: replay $$n of the stalled list is not the frame the live GE drew" >&2; exit 1; fi; \
 	done; \
 	echo "ge-first-bad-draw-selftest: the stalled list stops at each stall address and stays stalled; three replays draw the live frame"
+	@# Capture header: two GE states, list addresses, then 16-byte run records. Run 0's count is at +8.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<I', data, h + 2 * state + 4 * lists + 8, 13); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-mismatch.ngef
+	@log=$(GE_FBD_DIR)/stall-mismatch.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-mismatch.ngef --output $(GE_FBD_DIR)/stall-mismatch.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 3 || ! grep -Fq 'GE_REPLAY_RUN_MISMATCH: list 0 stopped at 0x08800038 after 14 commands; the captured run stopped at 0x08800038 after 13' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the altered run count must exit 3 and name the mismatch" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: the altered run count exits 3 and names the mismatch"
 	@$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_FBD_DIR)/synthetic.ngef
+	@# Version 2 has the same payload except for the run records and its magic and version fields.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); runs = h + 2 * state + 4 * lists; del data[runs:runs + 16 * lists]; struct.pack_into('<8sI', data, 0, b'NGEF0002', 2); output.write_bytes(data)" $(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-v2.ngef
+	@log=$(GE_FBD_DIR)/synthetic-v2.log; \
+	if ! $(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic-v2.ngef --runs --output $(GE_FBD_DIR)/synthetic-v2.ppm > $$log 2>&1 || \
+	   ! grep -Eq '^GE_REPLAY_RUN list=0 .* end=0x00000000 commands=[1-9][0-9]*$$' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the version 2 capture must replay to END" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"
 	@for mode in linear bisect; do \
 		log=$(GE_FBD_DIR)/clean-$$mode.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --first-bad-draw --mode $$mode \
