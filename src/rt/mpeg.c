@@ -445,7 +445,10 @@ static int mpeg_feed_stopped(const Mpeg *ctx, uint32_t *dryAt) {
      * of the last-unit behaviour needs a game-context AV load on the PSP. */
     if (!ctx->totalPackets) return ctx->feedShort && ctx->feedShortAt == ctx->fedPackets;
     if (ctx->fedPackets < ctx->totalPackets && !mpeg_feed_closed_short(ctx)) return 0;
-    if (*dryAt == ctx->fedPackets) return 1;
+    if (*dryAt == ctx->fedPackets) {
+        if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
+        return 1;
+    }
     *dryAt = ctx->fedPackets;
     return 0;
 }
@@ -1151,7 +1154,6 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
         int64_t auPts = -1;
         int r = sr_h264_au_take(ctx->h264, 0, &psConsumed, &auPts);
         if (r == 0 && !ctx->streamEnded && mpeg_feed_stopped(ctx, &ctx->videoDryAt)) {
-            if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
             ctx->streamEnded = 1;
             r = sr_h264_au_take(ctx->h264, 1, &psConsumed, &auPts);
         }

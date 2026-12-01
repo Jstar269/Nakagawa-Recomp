@@ -5630,6 +5630,7 @@ static void test_mpeg_last_unit_keeps_its_ring_packets(void) {
     }
     MEM_W32(LU_PTR, LU_FRAME);
     sr_movie_set_tracking(1);   /* movie provenance (#2111) on sceMpegAvcDecode, checked below */
+    s_mpeg_feed_closed_short_reported = 0;
     int pictures = 0, dryEarly = 0;
     for (int guard = 0; guard < 8 * AV_PICTURES && !ctx->videoEnd; guard++) {
         uint32_t r = mpeg_get_avc_au(LU_DESC, avc, LU_AU, LU_ATTR);
@@ -5642,6 +5643,7 @@ static void test_mpeg_last_unit_keeps_its_ring_packets(void) {
     CHECK(pictures == AV_PICTURES, "mpeg-last: every picture comes out");
     CHECK(!dryEarly, "mpeg-last: the ring is not empty while an access unit is still to come");
     CHECK(ctx->videoEnd && rb_get(LU_RING, RB_packetsAvail) == 0u, "mpeg-last: the last one empties the ring");
+    CHECK(!s_mpeg_feed_closed_short_reported, "mpeg-last: a movie put whole is not named as ended short");
     SrMoviePicture pic;
     CHECK(sr_movie_find_pixel(LU_FRAME, 512u, 3u, &pic, NULL, NULL) && pic.addr == LU_FRAME &&
               pic.stride == 512u && pic.width == ctx->streamWidth && pic.height == ctx->streamHeight &&
@@ -5892,8 +5894,8 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
 }
 
 /* Takes access units, and audio frames beside them, until GetAvcAu finds no unit. With `decode`
- * each unit is decoded too; sceMpegAvcDecode needs the stream size the header gives, so the case
- * without it only takes them. */
+ * each unit is decoded too; sceMpegAvcDecode needs what sceMpegQueryStreamOffset reads from the
+ * header, so the case without that call only takes them. */
 static void short_feed_drain(uint32_t desc, uint32_t avc, uint32_t atrac, uint32_t au, uint32_t attr,
                              uint32_t aau, uint32_t ptr, uint32_t init, uint32_t out, int decode,
                              int *blocks) {
