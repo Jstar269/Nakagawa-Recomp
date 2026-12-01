@@ -12,6 +12,7 @@ body:
         Submit improvements that fall short of the rules as Experimental. Say which rule each one still needs to meet. Experimental improvements are labelled and off by default.
         Any material you use must have a licence compatible with GPL-3.0-or-later.
         Read the [enhancement rules for play modes](https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace).
+        Do not paste disassembly, decompiled code or data copied from the game.
         Keep game files, extracted assets, keys, private paths, and raw captures out of the proposal.
 
   - type: input
@@ -61,4 +62,4 @@ body:
       label: Link to a demo video
       description: Paste a link to your demo. Do not attach the video to this repository.
     validations:
-      required: true
+      required: false
