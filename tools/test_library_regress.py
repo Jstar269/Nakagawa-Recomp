@@ -122,6 +122,15 @@ class LadderTests(unittest.TestCase):
                     newer["launch"]["exit_classification"] = "EXITED_ZERO"
                     self.assertEqual(self.place(newer), self.place(older))
 
+    def test_the_named_time_limit_ends_place_as_the_older_timeout_does(self) -> None:
+        """#3382: a newer run names its time-limit ends; against an older run's LAUNCH_TIMEOUT
+        the same frames are the same place, not a new named stop."""
+        for frames in (0, 1, 59, 60):
+            older = self.place(built(frames, "LAUNCH_TIMEOUT"))
+            for failure in ("LAUNCH_TIMEOUT_PRESENTING", "LAUNCH_TIMEOUT_NO_NEW_FRAMES"):
+                with self.subTest(frames=frames, failure=failure):
+                    self.assertEqual(self.place(built(frames, failure)), older)
+
     def test_a_frame_count_without_presentation_evidence_is_no_frame(self) -> None:
         place = self.place(built(80, presentation="NO_FRAME_SUBMISSIONS"))
         assert place is not None

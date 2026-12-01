@@ -362,6 +362,11 @@ static uint32_t h_NetResolverTerm(CpuState *s) {
 #define ADHOC_PUMP_INTERVAL_US 2000u
 #define ADHOC_POLL_WAIT_STEP_US 1000u
 
+/* The id type a game passes to sceNetAdhocctlInit before it shares its Game Sharing version with
+ * another console, with the product "000000001": PPSSPP rev 3bc60270 Core/HLE/proAdhoc.h names
+ * type 2 PSP_ADHOCCTL_TYPE_SYSTEM ("Used for GameSharing?", seen in Air Conflicts), and Hot Shots
+ * Tennis's Game Sharing path makes this call before its network dialog (#3365). */
+#define ADHOCCTL_ID_TYPE_GAME_SHARING 2u
 #define ADHOCCTL_STACK_MIN       0xc00u
 #define ADHOCCTL_HANDLERS        4      /* adhocctl.expected:34-36: ids 0 and 1, two more, then full */
 #define ADHOCCTL_CREATE_US       1116728u
@@ -1123,6 +1128,13 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
         return hle_unmodelled_stop("sceNetAdhocctlInit", "with an unreadable id 0x%08x (UNMEASURED)", id);
     const uint32_t type = MEM_R32(id);
     if (type == 3u) return ADHOCCTL_ERROR_INVALID_ARG;                     /* adhocctl.expected:17 */
+    /* Game Sharing's id (ADHOCCTL_ID_TYPE_GAME_SHARING). What a PSP answers is UNMEASURED, and
+     * Game Sharing sends a program from the game disc to another console, which Nakagawa never
+     * does (AGENTS.md section 5), so the run stops by that name. */
+    if (type == ADHOCCTL_ID_TYPE_GAME_SHARING)
+        return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type 2 (UNMEASURED), the system "
+                                   "id games pass for Game Sharing, which sends a program from the "
+                                   "game disc to another console; Nakagawa never shares one");
     if (type != 0u)
         return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type %u (UNMEASURED: 0 is accepted "
                                    "and 3 refused)", type);
@@ -1404,6 +1416,85 @@ static uint32_t h_NetAdhocctlJoin(CpuState *s) {
     if (!A0 || !sr_guest_span_readable(A0, ADHOCCTL_SCAN_INFO_SIZE))
         return ADHOCCTL_ERROR_INVALID_ARG;
     return adhocctl_start("sceNetAdhocctlJoin", ADHOCCTL_REQ_CONNECT, A0 + 8u, 1);
+}
+
+/* ---- sceUtilityNetconf's ad hoc actions (hle_utility.c, #3365) -----------------------------
+ * Given an ad hoc action, a PSP's network dialog runs this library itself and stays RUNNING
+ * until the console is in the group its ad hoc parameter names: Connect (action 2) and Create
+ * (4) ask for that group; Join (5) scans until the group is listed, then joins it. The game's
+ * own handlers get the library's events, as for calls the game made. PPSSPP-derived, not
+ * PSP-measured: PPSSPP rev 3bc60270, Core/Dialog/PSPNetconfDialog.cpp, PSPNetconfDialog::Update
+ * (lines 217-353), which calls sceNetAdhocctlConnect, Create, or Scan, GetScanInfo and Join, and
+ * finishes once the state is CONNECTED. It runs only on the online tier: hle_utility.c refuses an
+ * ad hoc action by name while Online play is off. Where PPSSPP keeps a dialog whose request
+ * failed on screen until a person presses Back, nobody can press anything here, so a failure
+ * ends the step (HLE_NETCONF_ADHOC_FAILED) and hle_utility.c finishes the dialog the way a person
+ * backing out does; that ending is this project's model, UNMEASURED on a PSP. */
+enum { NETCONF_PHASE_START = 0, NETCONF_PHASE_SCANNING, NETCONF_PHASE_JOINING };
+
+int hle_net_online_play(void) { return adhoc_online_mode(); }
+
+static int adhocctl_scan_lists(const uint8_t group[8]) {
+    for (int i = 0; i < s_adhoc_scan_count; i++)
+        if (memcmp(s_adhoc_scans[i].group, group, 8u) == 0) return 1;
+    return 0;
+}
+
+int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint32_t *error) {
+    static const char name[] = "sceUtilityNetconfUpdate";
+    *error = 0u;
+    if (!s_adhocctl.inited || !s_adhocctl.online_active) {
+        /* PPSSPP asks again on every Update and shows its error after 15 s for a person to
+         * dismiss; with nobody to dismiss it, the dialog ends now. */
+        *error = SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED;
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    if (s_adhocctl.state == 1 && s_adhocctl.request == ADHOCCTL_REQ_NONE)
+        return HLE_NETCONF_ADHOC_IN_GROUP;
+    if (*phase == NETCONF_PHASE_JOINING) {
+        if (s_adhocctl.request == ADHOCCTL_REQ_CREATE || s_adhocctl.request == ADHOCCTL_REQ_CONNECT)
+            return HLE_NETCONF_ADHOC_WAITING;
+        /* The request ended without the console in the group: it timed out or the lobby was
+         * lost, and the game's handlers were told (adhoc_pump_lobby). *error stays 0. */
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    uint8_t group[8];
+    const int bad = adhocctl_check_group(name, group_addr, group);
+    if (bad) {
+        *error = bad < 0 ? HLE_KERNEL_ERROR_NOT_IMPLEMENTED : ADHOCCTL_ERROR_INVALID_ARG;
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    int request = action == HLE_NETCONF_ADHOC_CREATE ? ADHOCCTL_REQ_CREATE : ADHOCCTL_REQ_CONNECT;
+    if (action == HLE_NETCONF_ADHOC_JOIN) {
+        if (*phase == NETCONF_PHASE_SCANNING) {
+            if (s_adhocctl.request == ADHOCCTL_REQ_SCAN) return HLE_NETCONF_ADHOC_WAITING;
+            /* The scan ended. A group it did not list is looked for again by a new scan
+             * (PPSSPP's scanStep goes back to 0), on the next Update; the log says so once. */
+            *phase = NETCONF_PHASE_START;
+            if (!adhocctl_scan_lists(group)) {
+                static int unlisted_logged;
+                if (!unlisted_logged) {
+                    unlisted_logged = 1;
+                    fprintf(stderr, "HLE: %s: the ad hoc join's group is not listed yet; the dialog "
+                                    "scans again until it is\n", name);
+                }
+                return HLE_NETCONF_ADHOC_WAITING;
+            }
+        } else {
+            request = ADHOCCTL_REQ_SCAN;
+        }
+    }
+    const uint32_t rc = request == ADHOCCTL_REQ_SCAN ? adhocctl_start(name, request, 0u, 0)
+                                                     : adhocctl_start(name, request, group_addr, 1);
+    /* BUSY: another request is in flight; PPSSPP asks again on the next Update (connResult
+     * stays negative until a call is accepted). */
+    if (rc == ADHOCCTL_ERROR_BUSY) return HLE_NETCONF_ADHOC_WAITING;
+    if (rc != 0u) {
+        *error = rc;
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    *phase = request == ADHOCCTL_REQ_SCAN ? NETCONF_PHASE_SCANNING : NETCONF_PHASE_JOINING;
+    return HLE_NETCONF_ADHOC_WAITING;
 }
 
 /* sceNetAdhocctlGetAdhocId(SceNetAdhocctlAdhocId *id): the type and product Init received
@@ -3965,7 +4056,12 @@ void hle_register_unregistered_import_network_1(void) {
      * FUNCTION_NOT_SUPPORTED): their answers with no network are not modelled yet. */
     sr_hle_register_unsupported(0x50647530u, "sceNetFreeThreadinfo", 0x80010086u);
     sr_hle_register_unsupported(0xcc393e48u, "sceNetGetMallocStat", 0x80010086u);
+    sr_hle_register_unsupported(0x941b3877u, "sceNetAdhocDiscoverInitStart", 0x80010086u);
+    sr_hle_register_unsupported(0x52de1b97u, "sceNetAdhocDiscoverUpdate", 0x80010086u);
+    sr_hle_register_unsupported(0x944ddbc6u, "sceNetAdhocDiscoverGetStatus", 0x80010086u);
+    sr_hle_register_unsupported(0xa423a21bu, "sceNetAdhocDiscoverRequestSuspend", 0x80010086u);
     sr_hle_register_unsupported(0xf7d13214u, "sceNetAdhocDiscoverStop", 0x80010086u);
+    sr_hle_register_unsupported(0xa2246614u, "sceNetAdhocDiscoverTerm", 0x80010086u);
     /* sceHttpsEnd follows the offline HTTP policy of sceHttpEnd and sceHttpInit: no network stack. */
     sr_hle_register_unsupported(0xf9d8eb63u, "sceHttpsEnd", 0x80010086u);
     /* The SSL library has no handler in this runtime, which has no network stack. sceSslEnd follows

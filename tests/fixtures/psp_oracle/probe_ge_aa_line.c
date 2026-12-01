@@ -41,7 +41,11 @@
 //
 // Geometry (drawing coordinates, in sixteenths of a pixel so no float-to-subpixel rounding is
 // in question): h, v, sh (shallow), st (steep), d45, rev (sh reversed) and strip (a five-vertex
-// line strip), all inside the 16x16 read-back window x 34..49, y 4..19. Through-mode cells give
+// line strip); for #3340's end-pixel rule py14, py13, py15, px14, ny2, nx2 and pyb (lines whose last
+// major-axis pixel is their end vertex's own pixel, by direction and end fraction; pyb's first pixel
+// centre lies before its start), strip-r (strip reversed) and strip2; and for #3325 the short
+// lines s1..s9, the short-segment strips sk1 and sk2, and the zero-length s0, last. All lie inside the
+// 16x16 read-back window x 34..49, y 4..19. Through-mode cells give
 // these positions as they are (offset 0). Transform-mode cells use identity world, view and
 // projection matrices, the viewport scale 256 and centre 2048 in x and y and the screen offset
 // 1792 in both, so the vertex x = (X - 256) / 256 lands at drawing X exactly, z = 0, w = 1.
@@ -179,6 +183,12 @@ enum { GAL_B_OFF, GAL_B_RD, GAL_B_SA, GAL_B_FIX };
 #define GAL_G_REV 0x20u
 #define GAL_G_STRIP 0x40u
 #define GAL_G_LINES 0x3fu
+/* #3340: lines whose last major pixel is their end vertex's own pixel, by
+   direction and end fraction, one whose first pixel centre lies before its start, and two strips. */
+#define GAL_G_RULE 0xff80u
+/* #3325: short lines and strips of short segments (the game's lines are mostly under
+   3 px), a zero-length line last. */
+#define GAL_G_SHORT 0x0fff0000u
 
 /* One line or strip, in drawing coordinates (sixteenths of a pixel). */
 struct gal_geom {
@@ -186,7 +196,7 @@ struct gal_geom {
     uint32_t n;
     float p[GAL_VTX_MAX][2];
 };
-#define GAL_GEOM_COUNT 7u
+#define GAL_GEOM_COUNT 28u
 static const struct gal_geom gal_geoms[GAL_GEOM_COUNT] = {
     {"h", 2u, {{36.25f, 12.3125f}, {47.75f, 12.3125f}}},
     {"v", 2u, {{40.6875f, 6.25f}, {40.6875f, 17.75f}}},
@@ -196,6 +206,28 @@ static const struct gal_geom gal_geoms[GAL_GEOM_COUNT] = {
     {"rev", 2u, {{47.6875f, 13.375f}, {36.125f, 9.5625f}}},
     {"strip", 5u, {{36.5f, 16.25f}, {40.25f, 7.5f}, {44.75f, 15.875f}, {47.5f, 6.75f},
                    {38.0625f, 11.4375f}}},
+    {"py14", 2u, {{40.3125f, 6.25f}, {41.3125f, 15.875f}}},
+    {"py13", 2u, {{38.3125f, 6.25f}, {39.3125f, 16.8125f}}},
+    {"py15", 2u, {{42.3125f, 5.25f}, {43.3125f, 17.9375f}}},
+    {"px14", 2u, {{36.25f, 10.3125f}, {46.875f, 11.3125f}}},
+    {"ny2", 2u, {{44.3125f, 17.75f}, {45.3125f, 7.125f}}},
+    {"nx2", 2u, {{47.75f, 14.3125f}, {38.125f, 15.3125f}}},
+    {"pyb", 2u, {{37.3125f, 6.75f}, {38.3125f, 13.25f}}},
+    {"strip-r", 5u, {{38.0625f, 11.4375f}, {47.5f, 6.75f}, {44.75f, 15.875f}, {40.25f, 7.5f},
+                     {36.5f, 16.25f}}},
+    {"strip2", 4u, {{36.25f, 6.25f}, {39.3125f, 15.875f}, {47.875f, 17.3125f}, {44.3125f, 7.125f}}},
+    {"s1", 2u, {{40.3125f, 10.3125f}, {40.5625f, 10.4375f}}},
+    {"s2", 2u, {{40.3125f, 10.3125f}, {40.8125f, 10.5f}}},
+    {"s3", 2u, {{40.3125f, 10.3125f}, {41.0625f, 10.625f}}},
+    {"s4", 2u, {{40.3125f, 10.3125f}, {41.3125f, 10.5625f}}},
+    {"s5", 2u, {{40.6875f, 10.3125f}, {42.1875f, 10.75f}}},
+    {"s6", 2u, {{40.4375f, 10.4375f}, {42.4375f, 11.1875f}}},
+    {"s7", 2u, {{40.125f, 10.125f}, {42.625f, 11.375f}}},
+    {"s8", 2u, {{40.3125f, 10.3125f}, {40.6875f, 11.5625f}}},
+    {"s9", 2u, {{40.6875f, 11.5625f}, {40.3125f, 10.3125f}}},
+    {"sk1", 5u, {{36.25f, 12.25f}, {37.75f, 12.875f}, {39.0625f, 11.6875f}, {40.5f, 12.5f}, {41.25f, 13.875f}}},
+    {"sk2", 5u, {{44.25f, 8.25f}, {44.8125f, 8.5f}, {45.25f, 8.9375f}, {45.5f, 9.625f}, {45.9375f, 10.0f}}},
+    {"s0", 2u, {{40.3125f, 10.3125f}, {40.3125f, 10.3125f}}},
 };
 _Static_assert(sizeof(gal_geoms) / sizeof(gal_geoms[0]) == GAL_GEOM_COUNT, "GAL_GEOM_COUNT");
 
@@ -214,24 +246,26 @@ struct gal_family {
     uint8_t atest;  /* alpha test GREATER 0 (else ALWAYS) */
     uint8_t dither; /* dithering with the 4x4 matrix of gal_build */
     uint8_t mark;   /* the stencil marker */
-    uint8_t geoms;  /* GAL_G_* */
+    uint32_t geoms; /* GAL_G_* */
 };
-#define GAL_FAMILY_COUNT 36u
+#define GAL_FAMILY_COUNT 37u
 static const struct gal_family gal_families[GAL_FAMILY_COUNT] = {
-    /* Coverage: untextured, through mode, 8888, white vertices, the marker on. */
-    {"c-rd", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 1, 255, 0, 0, 1, GAL_G_LINES},
+    /* Coverage: untextured, through mode, 8888, white vertices, the marker on. (c-rd, c-sa,
+       n-rd, t-u512-n, gm and s-off-n also draw the strip, for its
+       vertex pixels: drawn set, coverage, texel source and a double draw at a shared vertex.) */
+    {"c-rd", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 1, 255, 0, 0, 1, GAL_G_LINES | GAL_G_STRIP | GAL_G_RULE | GAL_G_SHORT},
     {"c-rd-a64", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 1, 64, 0, 0, 1, GAL_G_LINES},
     {"c-rd-a0", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 1, 0, 0, 0, 1, GAL_G_LINES},
     {"c-off", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
-    {"c-sa", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_SA, 1, 255, 0, 0, 1, GAL_G_LINES},
+    {"c-sa", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_SA, 1, 255, 0, 0, 1, GAL_G_LINES | GAL_G_STRIP | GAL_G_RULE | GAL_G_SHORT},
     {"c-fix", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_FIX, 1, 255, 0, 0, 1, GAL_G_LINES},
-    {"n-rd", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 0, 255, 0, 0, 1, GAL_G_LINES},
+    {"n-rd", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 0, 255, 0, 0, 1, GAL_G_LINES | GAL_G_STRIP},
     {"n-sa", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_SA, 0, 255, 0, 0, 1, GAL_G_LINES},
     {"c-rd-gt", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 1, 255, 1, 0, 1, GAL_G_LINES},
     {"xc-rd", 1, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 1, 255, 0, 0, 1, GAL_G_LINES},
     {"c-sa-5551", 0, GAL_FB_5551, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_SA, 1, 255, 0, 0, 1, GAL_G_LINES},
     /* Texel source: RAM textures, REPLACE RGB, blend off, 8888, the marker on. */
-    {"t-u512-n", 0, GAL_FB_8888, GAL_T_U512, 0, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
+    {"t-u512-n", 0, GAL_FB_8888, GAL_T_U512, 0, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES | GAL_G_STRIP},
     {"t-u512-l", 0, GAL_FB_8888, GAL_T_U512, 1, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
     {"t-v512-n", 0, GAL_FB_8888, GAL_T_V512, 0, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
     {"t-v512-l", 0, GAL_FB_8888, GAL_T_V512, 1, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
@@ -256,11 +290,15 @@ static const struct gal_family gal_families[GAL_FAMILY_COUNT] = {
     {"g", 1, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_SA, 1, 255, 1, 1, 0,
      GAL_G_LINES | GAL_G_STRIP},
     {"gn", 1, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_SA, 0, 255, 1, 1, 0, GAL_G_LINES},
-    {"gm", 1, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_SA, 1, 255, 1, 1, 1, GAL_G_LINES},
+    {"gm", 1, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_SA, 1, 255, 1, 1, 1, GAL_G_LINES | GAL_G_STRIP},
     {"gd0", 1, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_SA, 1, 255, 1, 0, 0, GAL_G_LINES},
-    {"s-off-n", 1, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
+    {"s-off-n", 1, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES | GAL_G_STRIP},
     {"s-off-l", 1, GAL_FB_5551, GAL_T_SELF, 1, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
     {"st-off-n", 0, GAL_FB_5551, GAL_T_SELF, 0, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1, GAL_G_LINES},
+    /* No antialiasing, vertex alpha 64, SRC_ALPHA over 1 - SRC_ALPHA, so a pixel drawn twice
+       shows without coverage. */
+    {"n-sa-a64", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_SA, 0, 64, 0, 0, 1,
+     GAL_G_STRIP | GAL_G_RULE | GAL_G_SHORT},
     /* Repeats of earlier draws, last: the launch checked against itself. */
     {"rep-c-rd", 0, GAL_FB_8888, GAL_T_NONE, 0, GAL_F_RGB, GAL_B_RD, 1, 255, 0, 0, 1, GAL_G_SH},
     {"rep-t-u512-l", 0, GAL_FB_8888, GAL_T_U512, 1, GAL_F_RGB, GAL_B_OFF, 1, 255, 0, 0, 1,

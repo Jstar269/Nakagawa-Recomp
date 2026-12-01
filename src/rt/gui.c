@@ -37,6 +37,7 @@
 #include "osk_overlay_paint.h"
 #include "ace.h"             /* Ace Mode: crisp keyboard; refused by the acceptance checkpoint */
 #include "cheats.h"          /* the user's cheats: read at start, their marker drawn (#2639) */
+#include "replay_checkpoint.h" /* save states: F2, and who paces the run (#2146) */
 #include "ge_shared.h"       /* the software renderer's twin rows (#2050) and the VRAM viewer's
                                 decoders (#314) */
 #ifdef SR_SDL3VK
@@ -328,6 +329,18 @@ static int present_slot_due(void) {
     return present_slot_due_at(SDL_GetTicksNS());
 }
 
+/* Whether the run is paced to real time by someone other than gui_present: the scheduler's paced
+ * clock, or a save-state run on the deterministic clock (#2146, replay_checkpoint.h), which waits
+ * at each VBLANK while live (sched.c) and does not wait while it replays a state it loads. Either
+ * way gui_present adds no sleep of its own, and a busy display may skip a frame rather than hold
+ * the run back. */
+#ifndef SR_GUI_PRESENT_SELFTEST
+static int gui_host_paced(void) {
+    extern int sched_vbl_paced(void);
+    return sched_vbl_paced() || sr_savestate_mode();
+}
+#endif
+
 #ifdef SR_SDL3VK
 /* Whether a game-frame present may return DISPLAY_BUSY instead of waiting for the display
  * (sdl3vk_set_present_nowait). Only while the scheduler paces the guest to real time: a
@@ -552,6 +565,7 @@ typedef struct {
     NkRenderFallback fallback;   /* what the run reported at start; NONE: nothing to say */
     int unavailable;             /* this run cannot draw it (no in-game UI): said once at start */
     int dismissed;               /* the person hid it, for the rest of the run */
+    int draw_failed;             /* a present that drew it failed after start: said once */
 } RenderNotice;
 
 static RenderNotice s_render_notice;
@@ -608,6 +622,29 @@ static void gui_render_notice_dismiss(void) {
     if (render_notice_dismiss(&s_render_notice))
         fprintf(stderr, "RENDER_NOTICE: hidden for the rest of this run\n");
 }
+
+#if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
+/* A present's UI pass handed the notice over (`asked`) and did or did not draw it. The first
+ * present after start that asked and drew nothing (the pass, its targets or its vertex data could
+ * not be made) writes the line to say into `line` and returns 1, so the run says once that the
+ * notice it announced at start is not on the window; every other present, and a run with nothing
+ * to say, returns 0. It changes no other state: a later present still tries, and a pause still
+ * hides it. */
+static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char *line,
+                                     size_t line_size) {
+    const char *head, *text, *hint;
+    const char *name = nk_render_fallback_name(n->fallback);
+    if (!asked || drawn || n->draw_failed || !name ||
+        !render_notice_words(n->fallback, &head, &text, &hint))
+        return 0;
+    n->draw_failed = 1;
+    snprintf(line, line_size,
+             "RENDER_NOTICE: fallback=%s could not be drawn over the picture after start: the "
+             "in-game UI pass drew nothing; the render_path boot event still names it",
+             name);
+    return 1;
+}
+#endif
 #endif
 
 #ifdef _WIN32
@@ -1245,9 +1282,15 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.swapchain_gen = p->swapchain_gen;
     {
         const int drawn = ace_ui_record(s_ace_ui, &t, &f);
+        char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
+        /* The same for the render notice: the run said at start that it is shown, so it says
+         * once when a present could not draw it (#2151). */
+        if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
+                                      sizeof(notice_line)))
+            fprintf(stderr, "%s\n", notice_line);
         return drawn;
     }
 }
@@ -1793,6 +1836,10 @@ void gui_init(const char *title) {
                 sdl3vk_set_audio_active_cb(sr_audio_is_active);
 #endif
                 sdl3vk_set_logic_slowed_cb(sr_enhancement_logic_slowed);
+#ifndef SR_GUI_PRESENT_SELFTEST
+                /* F2 saves a state (#2146); outside save-state mode it says they are off. */
+                sdl3vk_set_savestate_key_cb(sr_savestate_request);
+#endif
                 s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
                 if (!s_px) {
                     /* No frame copy, so nothing can be presented: the presenter just created
@@ -2309,11 +2356,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         /* While the scheduler paces the guest to real time (the default), a game frame never
          * waits for the display: a FIFO (VSync) swapchain that still holds every image returns
          * DISPLAY_BUSY instead of holding back the guest's VBLANK clock (gui_frame_may_skip_busy_display). */
-        {
-            extern int sched_vbl_paced(void);
-            sdl3vk_set_present_nowait(gui_frame_may_skip_busy_display(sched_vbl_paced(), sr_capture_is_armed(),
-                                                         sr_capture_pending_is_probe()));
-        }
+        sdl3vk_set_present_nowait(gui_frame_may_skip_busy_display(gui_host_paced(), sr_capture_is_armed(),
+                                                                  sr_capture_pending_is_probe()));
         /* While the on-screen keyboard is open the frame must pass through the host copy the
          * keyboard is drawn on, so the GPU fast path steps aside (the CPU path below). The
          * decision is taken once: osk_open also gates the guest-VRAM sync before that copy. */
@@ -2465,10 +2509,7 @@ pace:
     /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
      * already paces vblanks to real time (the default): pacing twice on unaligned grids makes
      * frames miss their vblank and costs a whole extra period (30/20 fps quantization). */
-    {
-        extern int sched_vbl_paced(void);
-        if (sched_vbl_paced()) { s_last_ns = SDL_GetTicksNS(); return accepted; }
-    }
+    if (gui_host_paced()) { s_last_ns = SDL_GetTicksNS(); return accepted; }
     uint64_t now_ns = SDL_GetTicksNS();
     const uint64_t period_ns = 1000000000u / 60u;
     if (now_ns - s_last_ns < period_ns)
@@ -4505,6 +4546,34 @@ static void selftest_render_notice(void) {
     n.unavailable = 1;
     assert(!render_notice_shows(&n, 0));
     assert(!render_notice_dismiss(&n) && !n.dismissed);
+
+    /* After start (#2151): a present whose UI pass was handed the notice and drew nothing says
+     * so once, by name; one that drew it, or was not handed it, says nothing. Saying so changes
+     * nothing else: the next present still draws it and a pause still hides it. */
+    for (int f = NK_RENDER_FALLBACK_GDI_PRESENTER; f < NK_RENDER_FALLBACK_COUNT; f++) {
+        char line[256];
+        char want[64];
+        memset(&n, 0, sizeof(n));
+        n.fallback = (NkRenderFallback)f;
+        memset(line, 0, sizeof(line));
+        assert(!render_notice_draw_result(&n, 1, 1, line, sizeof(line)) && !line[0]);
+        assert(!render_notice_draw_result(&n, 0, 0, line, sizeof(line)) && !line[0]);
+        assert(!n.draw_failed);
+        assert(render_notice_draw_result(&n, 1, 0, line, sizeof(line)) && n.draw_failed);
+        snprintf(want, sizeof(want), "RENDER_NOTICE: fallback=%s could not be drawn",
+                 nk_render_fallback_name((NkRenderFallback)f));
+        assert(strncmp(line, want, strlen(want)) == 0 && strstr(line, "render_path") != NULL);
+        memset(line, 0, sizeof(line));
+        assert(!render_notice_draw_result(&n, 1, 0, line, sizeof(line)) && !line[0]);
+        assert(!render_notice_draw_result(&n, 1, 1, line, sizeof(line)) && !line[0]);
+        assert(render_notice_shows(&n, 0));
+        assert(render_notice_dismiss(&n) && n.dismissed && n.fallback == (NkRenderFallback)f);
+    }
+    {
+        char line[64] = "";
+        memset(&n, 0, sizeof(n));
+        assert(!render_notice_draw_result(&n, 1, 0, line, sizeof(line)) && !line[0] && !n.draw_failed);
+    }
 }
 
 #ifdef _WIN32

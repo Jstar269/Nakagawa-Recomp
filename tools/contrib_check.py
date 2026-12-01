@@ -403,6 +403,16 @@ SHARED_TOOL_TESTS = {
     "tests/fixtures/cosim/mutate.py": ("tools.test_cosim_mutation_gate_outcome",),
 }
 
+#: Documents and media a test module checks that hosted CI routes as documentation only
+#: (``ci_paths._is_docs``), so no module named after them is selected.  A change under one
+#: of these paths selects the module on a local run, and the hosted quick checks run it too
+#: (``quick_checks`` in ``.github/workflows/ci.yml``).  Entries are exact paths or ``dir/``
+#: prefixes.
+DOC_TESTS = {
+    "README.md": ("tools.test_readme_images",),
+    "docs/images/": ("tools.test_readme_images",),
+}
+
 #: Source trees whose files may be read, compiled, or mutated directly by a
 #: ``tools/test_*.py`` module.
 SOURCE_TEST_ROOTS = ("src/", "tests/native/")
@@ -862,13 +872,17 @@ def python_test_modules(paths: list[str]) -> list[str]:
     """Map changed ``tools/``, ``src/``, and ``tests/native/`` paths onto covering test modules.
 
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
-    that name it, as hosted CI runs the Python job for it."""
+    that name it, as hosted CI runs the Python job for it.  ``README.md`` and ``docs/images/``
+    route as documentation, so ``DOC_TESTS`` selects their test module (#3351)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
         name = PurePosixPath(path).name
         # A shared or differently named module outside tools/ still selects its tests.
         modules.update(SHARED_TOOL_TESTS.get(path, ()))
+        for doc, doc_modules in DOC_TESTS.items():
+            if path == doc or (doc.endswith("/") and path.startswith(doc)):
+                modules.update(doc_modules)
         if not path.startswith("tools/") or not name.endswith(".py"):
             continue
         if name.startswith("test_"):
@@ -1188,6 +1202,10 @@ def _bounded_process(command: list[str], *, timeout: int) -> subprocess.Complete
         with _UNIT_LIVE_LOCK:
             _UNIT_LIVE.add(test)
         try:
+            # An interrupt that came while the process was being created stopped only the
+            # processes registered then, so this one is stopped here, by the finally below.
+            if _UNIT_INTERRUPTED.is_set():
+                raise _UnitInterrupted
             try:
                 returncode = test.process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:

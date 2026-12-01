@@ -246,6 +246,86 @@ def installed_package_version(toolchain_root: Path | None, package: str | None) 
     return "unknown"
 
 
+PREREQUISITE_INSTALL_RECORD = "installed.json"
+
+
+def bundled_package_version(toolchain_root: Path | None, package: str | None, binary: Path) -> str:
+    """Return the version of the pinned MSYS2 package that installed `binary`, or "unknown".
+
+    The release ZIP's ``prereqs/`` and the per-user prerequisite install unpack the pinned
+    packages without pacman, so they have no pacman database (#3450). For each package,
+    tools/nk_core/prereq_fetcher.py records the name and version from its ``.PKGINFO`` and
+    the SHA-256 of every DLL it installed in ``<install root>/installed.json``, where the
+    toolchain root is ``<install root>/msys64/<prefix>``. "unknown" means no record names
+    the package. A record that names it but holds other bytes for ``<prefix>/bin/<binary>``
+    (or none) is refused by name: the version would not describe the DLL being shipped.
+    """
+    if toolchain_root is None or not package:
+        return "unknown"
+    try:
+        record = json.loads(
+            (toolchain_root.parent.parent / PREREQUISITE_INSTALL_RECORD).read_text(encoding="utf-8")
+        )
+        installed = record["installed"]
+        packages = [entry["package"] for entry in installed.values()
+                    if isinstance(entry, dict) and isinstance(entry.get("package"), dict)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "unknown"
+    wanted = re.compile(rf"^mingw-w64-[a-z0-9_]+-x86_64-{re.escape(package)}$")
+    key = f"{toolchain_root.name}/bin/{binary.name}".lower()
+    named = [entry for entry in packages if wanted.match(str(entry.get("name", "")))]
+    if not named:
+        return "unknown"
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    for entry in named:
+        dlls = entry.get("dlls")
+        recorded = {str(path).lower(): value for path, value in dlls.items()} if isinstance(dlls, dict) else {}
+        if recorded.get(key) == digest and isinstance(entry.get("version"), str) and entry["version"]:
+            return str(entry["version"])
+    raise PackageRouteError(
+        "PACKAGE_LICENSE_RECORD_MISMATCH",
+        f"LICENSE_RECORD_MISMATCH: {binary.name!r} is not the {toolchain_root.name}/bin/{binary.name} "
+        f"that the prerequisite record says {named[0].get('name')} {named[0].get('version')} installed; "
+        "its package version cannot be stated",
+    )
+
+
+# What a user does about build tools installed before #3450, in the player's own words
+# (Settings > "Remove build tools"; the next build downloads them again).
+OLD_PREREQUISITES_REMEDY = (
+    "These build tools were installed by an older Nakagawa Recomp, which did not record "
+    "which package each DLL came from. To fix it, open Settings, choose Remove build tools, "
+    "and build again: Nakagawa Recomp then offers to download them again. If these build tools "
+    "came with a release zip, extract a newer release zip instead."
+)
+
+
+def prerequisites_lack_package_records(toolchain_root: Path | None) -> bool:
+    """True when the toolchain is a pinned-prerequisite install (its ``installed.json``
+    exists) that carries no package records: one staged before #3450, without pacman."""
+    if toolchain_root is None or (toolchain_root.parent / "var" / "lib" / "pacman" / "local").is_dir():
+        return False
+    try:
+        record = json.loads(
+            (toolchain_root.parent.parent / PREREQUISITE_INSTALL_RECORD).read_text(encoding="utf-8")
+        )
+        installed = record["installed"]
+        return isinstance(installed, dict) and not any(
+            isinstance(entry, dict) and isinstance(entry.get("package"), dict)
+            for entry in installed.values()
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def package_version(toolchain_root: Path | None, package: str | None, binary: Path) -> str:
+    """The MSYS2 package version of a copied DLL: pacman's database when the toolchain has
+    one, otherwise the pinned prerequisites' own install record (#3450)."""
+    if toolchain_root is not None and (toolchain_root.parent / "var" / "lib" / "pacman" / "local").is_dir():
+        return installed_package_version(toolchain_root, package)
+    return bundled_package_version(toolchain_root, package, binary)
+
+
 def is_system_dll(name: str) -> bool:
     """Check if a DLL name is a standard Windows system DLL."""
     clean = name.strip()
@@ -992,27 +1072,42 @@ def generate_package_notices(
         target_lic_name = clean_slug
         rel_src = make_relative_path(bundled_sources[0][0], toolchain_root, repo_root)
 
-        version = record.get("version") or installed_package_version(
-            toolchain_root, record.get("pacman_package")
-        )
         msys2_package = record.get("pacman_package")
         spdx_id = str(record["spdx_id"])
         requires_source_offer = "LGPL" in spdx_id or "GPL-" in spdx_id
         upstream_origin = record.get("upstream_origin", "NOASSERTION")
-        if record.get("disposition") == "copied_into_package" and requires_source_offer:
-            package_version = installed_package_version(toolchain_root, msys2_package)
+        source_offer_copy = (
+            record.get("disposition") == "copied_into_package" and requires_source_offer
+        )
+        if source_offer_copy:
+            # The written source offer names the exact package the shipped bytes came
+            # from: a pacman database, or the pinned prerequisites' record of the DLL.
+            version = package_version(toolchain_root, msys2_package, binary)
             if (
                 not msys2_package
-                or package_version == "unknown"
+                or version == "unknown"
                 or not isinstance(upstream_origin, str)
                 or not upstream_origin.startswith("https://")
             ):
+                remedy = (
+                    f". {OLD_PREREQUISITES_REMEDY}"
+                    if prerequisites_lack_package_records(toolchain_root) else ""
+                )
                 raise PackageRouteError(
                     "PACKAGE_LICENSE_RECORD_MISSING",
                     f"LICENSE_RECORD_INCOMPLETE: {bin_name!r} needs its exact MSYS2 package "
-                    "version and an HTTPS upstream source URL for the written source offer",
+                    "version and an HTTPS upstream source URL for the written source offer"
+                    f"{remedy}",
                 )
-            version = package_version
+        else:
+            version = str(record.get("version") or "")
+            if not version:
+                try:
+                    version = package_version(toolchain_root, msys2_package, binary)
+                except PackageRouteError:
+                    # A permissive DLL's notice only reports the version: bytes that no
+                    # record describes leave it unknown, as a missing record does.
+                    version = "unknown"
         components.append({
             "name": record["name"],
             "binary": bin_name,
@@ -1023,7 +1118,7 @@ def generate_package_notices(
             "upstream_origin": upstream_origin,
             "disposition": record.get("disposition", "bundled_binary"),
         })
-        if record.get("disposition") == "copied_into_package" and requires_source_offer:
+        if source_offer_copy:
             components[-1]["msys2_package"] = msys2_package
             components[-1]["msys2_package_version"] = version
         # A credit a licence requires in the distribution documentation (the FTL's

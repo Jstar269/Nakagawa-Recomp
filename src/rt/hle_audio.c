@@ -777,6 +777,13 @@ static uint32_t h_AudioOutput2Release(CpuState *s) {
     s_audio_len[AUDIO_OUTPUT2_CHANNEL] = 0;
     return 0;
 }
+/* sceAudioOutput2ChangeLength(samples): the reserved Output2 channel takes a new block length of
+ * 17..4111 samples, which the next sceAudioOutput2OutputBlocking plays; an unreserved channel
+ * answers 0x80260008 and a length outside the range 0x80260006, leaving the length as it was
+ * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp,
+ * sceAudioOutput2ChangeLength; PPSSPP-derived, not PSP-measured).  PPSSPP checks the length
+ * first; which of the two a call failing both returns is unmeasured, and the reservation check
+ * stays first here, as it does in sceAudioOutput2Reserve. */
 static uint32_t h_AudioOutput2ChangeLength(CpuState *s) {
     if (!audio_output2_reserved()) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (A0 < 17u || A0 > 4111u) return SCE_AUDIO_ERROR_INVALID_SIZE;
@@ -990,6 +997,17 @@ void hle_register_output2_audio_handlers(void) {
 #define SAS_ADSR_RELEASE 0x8u
 #define SAS_ADSR_ALL     (SAS_ADSR_ATTACK | SAS_ADSR_DECAY | SAS_ADSR_SUSTAIN | SAS_ADSR_RELEASE)
 
+/* __sceSasInit's argument codes, which pspsascore.h does not name.  pspautotests
+ * tests/audio/sascore/sascore.expected (recorded on a PSP, rev
+ * ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by this project) records
+ * them: a bad grain 0x80420001, a bad voice count 0x80420002, a bad output mode 0x80420003 and a
+ * sample rate other than 44100 0x80420004.  PPSSPP names them SCE_SAS_ERROR_INVALID_GRAIN,
+ * _MAX_VOICES, _OUTPUT_MODE and _SAMPLE_RATE (hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/ErrorCodes.h). */
+#define SAS_ERROR_INVALID_GRAIN       0x80420001u
+#define SAS_ERROR_INVALID_MAX_VOICES  0x80420002u
+#define SAS_ERROR_INVALID_OUTPUT_MODE 0x80420003u
+#define SAS_ERROR_INVALID_SAMPLE_RATE 0x80420004u
 /* PSPSDK's public error values (pspsascore.h).  Keep these in one place so a rejected
  * call is distinguishable from a successful no-op in both production and selftests. */
 #define SAS_ERROR_ADDRESS       0x80420005u
@@ -1594,10 +1612,13 @@ static uint32_t h_SasInit(CpuState *s) {
     int32_t grain = (int32_t)A1, max_voices = (int32_t)A2;
     int32_t output_mode = (int32_t)A3, sample_rate = (int32_t)stack_arg(s, 0);
     if (e) return e;
-    if (!sas_grain_valid(grain)) return SAS_ERROR_ADPCM_SIZE;
-    if (max_voices < 1 || max_voices > SAS_VOICES) return SAS_ERROR_VOICE_INDEX;
-    if (output_mode != 0 && output_mode != 1) return SAS_ERROR_INVALID_STATE;
-    if (sample_rate != SAS_SAMPLE_RATE) return SAS_ERROR_INVALID_STATE;
+    /* The codes are the ones pspautotests sascore.expected records (SAS_ERROR_INVALID_GRAIN
+     * above); they were 0x80420014, 0x80420010 and 0x80420016.  Each cell there has one bad
+     * argument, so the order of these checks when several are bad is not measured. */
+    if (!sas_grain_valid(grain)) return SAS_ERROR_INVALID_GRAIN;
+    if (max_voices < 1 || max_voices > SAS_VOICES) return SAS_ERROR_INVALID_MAX_VOICES;
+    if (output_mode != 0 && output_mode != 1) return SAS_ERROR_INVALID_OUTPUT_MODE;
+    if (sample_rate != SAS_SAMPLE_RATE) return SAS_ERROR_INVALID_SAMPLE_RATE;
     memset(&s_sas_core, 0, sizeof(s_sas_core));
     s_sas_core.initialized = 1; s_sas_core.core = A0; s_sas_core.grain = grain;
     s_sas_core.output_mode = output_mode;
@@ -1797,6 +1818,14 @@ static uint32_t h_SasGetAllEnvelopeHeights(CpuState *s) {
     return 0;
 }
 
+/* __sceSasSetPause(core, voiceBits, pause) pauses (pause != 0) or resumes each voice whose bit is
+ * set; __sceSasGetPauseFlag reads the paused voices back as a bit mask.  pspautotests
+ * tests/audio/sascore/pause.expected (recorded on a PSP, rev ea71108f; corroborative, not measured
+ * by this project): pause values 1, 2, -1 and 0x80000000 all pause, 0 resumes, either call twice
+ * changes nothing, and a playing voice paused across a __sceSasCore keeps its envelope height.
+ * A paused voice is not mixed (the mixer skips it) and refuses __sceSasSetKeyOn with 0x80420016,
+ * as PPSSPP's SCE_SAS_ERROR_VOICE_PAUSED (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceSas.cpp; PPSSPP-derived, not PSP-measured). */
 static uint32_t h_SasGetPauseFlag(CpuState *s) {
     uint32_t e = sas_require_core(A0), m = 0;
     if (e) return e;
@@ -1812,11 +1841,15 @@ static uint32_t h_SasSetPause(CpuState *s) {
     return 0;
 }
 
+/* __sceSasSetGrain takes the grains __sceSasInit takes and refuses the others with the same code,
+ * leaving the grain as it was (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceSas.cpp, sceSasSetGrain: "the same bounds sceSasInit uses"; PPSSPP-derived, not
+ * PSP-measured).  The new grain is how many frames each __sceSasCore writes. */
 static uint32_t h_SasSetGrain(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     int32_t grain = (int32_t)A1;
     if (e) return e;
-    if (!sas_grain_valid(grain)) return SAS_ERROR_ADPCM_SIZE;
+    if (!sas_grain_valid(grain)) return SAS_ERROR_INVALID_GRAIN;
     s_sas_core.grain = grain; return 0;
 }
 

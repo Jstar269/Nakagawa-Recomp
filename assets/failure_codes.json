@@ -803,6 +803,12 @@
         "route"
       ]
     },
+    "PACKAGE_LICENSE_RECORD_MISMATCH": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_LICENSE_TEXT_MISSING": {
       "stage": "package",
       "in": [
@@ -960,6 +966,18 @@
       ]
     },
     "LAUNCH_TIMEOUT": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "LAUNCH_TIMEOUT_NO_NEW_FRAMES": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "LAUNCH_TIMEOUT_PRESENTING": {
       "stage": "run",
       "in": [
         "report"

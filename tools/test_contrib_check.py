@@ -156,6 +156,17 @@ class TestRouting(unittest.TestCase):
         # Path(__file__).resolve().parent / "README.md" is tools/README.md.
         self.assertIn("tools.test_lint_docs", contrib_check.python_test_modules(["tools/README.md"]))
 
+    def test_a_readme_or_docs_image_change_selects_the_readme_image_tests(self) -> None:
+        """Failing-before (#3351): README.md and docs/images/ route as documentation only, so a
+        remote image added to the README selected no module and contrib-check missed it."""
+        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card-2.png"):
+            with self.subTest(path=path):
+                self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
+        # The match has edges: other READMEs, other docs and a sibling directory do not select it.
+        for path in ("docs/SETUP.md", "tools/README.md", "docs/README.md", "docs/images-old/x.png"):
+            with self.subTest(refused=path):
+                self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
+
     def test_synthetic_root_selects_the_readers_of_a_tools_data_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)
@@ -780,6 +791,156 @@ class TestUnittestFailureReporting(unittest.TestCase):
                 self.assertIn("contrib-check: FAIL (python-unittest)", output)
                 self.assertIn(f"    exited with status {code} before unittest's result; the last test it "
                               "started: tools.test_reporting_dies.Dies.test_dies", output)
+
+    def test_a_non_zero_exit_after_unittests_ok_line_fails(self) -> None:
+        """#3296: a module whose process exits non-zero after unittest printed OK fails the gate.
+
+        Mutation pinned: passing a module on its OK line alone, whatever its exit status.
+        """
+        status, output = self.invoke({
+            "test_reporting_late_exit": """
+                import atexit
+                import os
+                import unittest
+
+                # Runs after unittest has printed its summary and OK.
+                atexit.register(os._exit, 3)
+
+
+                class Passes(unittest.TestCase):
+                    def test_pass(self):
+                        pass
+            """,
+        })
+        self.assertEqual(status, 1, output)
+        self.assertIn("contrib-check: FAIL (python-unittest)", output)
+        self.assertNotIn("  PASS           python-unittest", output)
+
+    def test_a_failed_stop_of_a_timed_out_module_is_reported(self) -> None:
+        """#3296: when a timed-out module's processes cannot be stopped, the failure says so.
+
+        Mutation pinned: reporting "its processes were stopped" whatever the stop returned.
+        """
+        real_stop = contrib_check._TestProcess.stop
+        calls: list[object] = []
+
+        def stop_fails_first(test: contrib_check._TestProcess) -> str | None:
+            calls.append(test)
+            if len(calls) == 1:
+                return "simulated stop failure"
+            # The stop at the module's end, so nothing is left running.
+            stopped: str | None = real_stop(test)
+            return stopped
+
+        with (
+            mock.patch.object(contrib_check._TestProcess, "stop", stop_fails_first),
+            mock.patch.object(contrib_check, "UNIT_MIN_TIMEOUT", 3),
+            mock.patch.object(contrib_check, "UNIT_STOP_SECONDS", 1),
+        ):
+            status, output = self.invoke({
+                "test_reporting_stuck": """
+                    import time
+                    import unittest
+
+
+                    class Stuck(unittest.TestCase):
+                        def test_waits(self):
+                            time.sleep(600)
+                """,
+            })
+        self.assertEqual(status, 1, output)
+        self.assertIn("did not finish within 3s of its own start; "
+                      "stopping its processes failed (simulated stop failure)", output)
+        self.assertNotIn("its processes were stopped", output)
+
+
+class TestModuleProcessLifecycle(unittest.TestCase):
+    """#3296: follow-ups to the per-module process stops of #3278."""
+
+    def tearDown(self) -> None:
+        contrib_check._UNIT_INTERRUPTED.clear()
+
+    def test_an_interrupt_while_a_module_process_is_created_stops_it(self) -> None:
+        """An interrupt between the start check and the process's registration still stops it.
+
+        The interrupt (what the gate's main thread does on Ctrl+C or SIGTERM: set the flag, stop
+        the processes registered) comes after the process is created and before it is
+        registered.  Failing before: the new module was missed and ran on to its limit, so the
+        step reported a time limit instead of the interrupt.
+        """
+        real_init = contrib_check._TestProcess.__init__
+        created: list[contrib_check._TestProcess] = []
+
+        def interrupted_while_created(test: contrib_check._TestProcess, *args: object, **kwargs: object) -> None:
+            real_init(test, *args, **kwargs)  # type: ignore[arg-type]
+            created.append(test)
+            contrib_check._UNIT_INTERRUPTED.set()
+            contrib_check._stop_live_test_processes()
+
+        started = time.monotonic()
+        with (
+            mock.patch.object(contrib_check._TestProcess, "__init__", interrupted_while_created),
+            mock.patch.object(contrib_check, "UNIT_STOP_SECONDS", 5),
+            self.assertRaises(contrib_check._UnitInterrupted),
+        ):
+            contrib_check._bounded_process([sys.executable, "-c", "import time; time.sleep(600)"], timeout=8)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertEqual(len(created), 1)
+        try:
+            created[0].process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            created[0].process.kill()
+            self.fail("the module's process is still running after the interrupt")
+
+    def test_a_module_that_ends_normally_leaves_no_process_behind(self) -> None:
+        """A process a module leaves behind in its own group (POSIX) or job (Windows) is stopped
+        when the module ends.
+
+        Mutation pinned on POSIX: no stop at a module's normal end.  On Windows closing the job
+        also ends it.
+        """
+        starter = (
+            "import pathlib, subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]],\n"
+            "                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "beat = pathlib.Path(sys.argv[2])\n"
+            "deadline = time.monotonic() + 30\n"
+            "while not beat.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+        )
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            heartbeat = Path(directory) / "heartbeat"
+            self.addCleanup(_kill_heartbeat, heartbeat)
+            result = contrib_check._bounded_process(
+                [sys.executable, "-c", starter, _HEARTBEAT_CHILD, str(heartbeat)], timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(heartbeat.is_file(), "the child never started")
+            self.assertTrue(_heartbeat_stopped(heartbeat), "the module's leftover child is still running")
+
+    def test_the_step_restores_the_signal_handlers_it_replaced(self) -> None:
+        """SIGTERM (and SIGBREAK on Windows) are the caller's own again once the step ends.
+
+        Mutation pinned: leaving the step's interrupt handler installed.
+        """
+        handled = [sig for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGBREAK", None)) if sig]
+        self.assertTrue(handled)
+
+        def caller_handler(_signum: int, _frame: object) -> None:
+            pass
+
+        for sig in handled:
+            self.addCleanup(signal.signal, sig, signal.signal(sig, caller_handler))
+        data = contrib_check.ci_test_shards.parse_weight_data(
+            {"default_seconds": 0.5, "weights": {"test_a": 1.0}, "separate": []})
+        with (
+            mock.patch.object(contrib_check.ci_test_shards, "load_weight_data", return_value=data),
+            mock.patch.object(contrib_check, "_bounded_process", return_value=_Completed(0, "", _PASSED)),
+            redirect_stdout(io.StringIO()),
+        ):
+            gate = contrib_check.unit_gate(["tools.test_a"])
+        self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+        for sig in handled:
+            self.assertIs(signal.getsignal(sig), caller_handler, sig)
 
 
 class TestInterruptStopsTheStep(unittest.TestCase):

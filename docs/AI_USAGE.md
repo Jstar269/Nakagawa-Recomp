@@ -112,6 +112,10 @@ Assisted-by: Example Tool (example-model-name)
   adds their own `Signed-off-by:` after reviewing the final diff, and no tool adds it for them.
 - A commit written entirely by a person carries no `Assisted-by:` line.
 
+This rule dates from 2026-10-08 ([#758](https://github.com/Jstar269/Nakagawa-Recomp/pull/758)). Every commit since
+2026-10-31 carries an `Assisted-by:` line naming the AI tools that helped with it; earlier commits name them in an
+`Assisted-by:` or `Co-Authored-By:` line, or not at all. The history is not rewritten to change that.
+
 ## How each tool reads these rules
 
 [`AGENTS.md`](../AGENTS.md) holds the rules. Codex, Cursor, Jules and most other agents read it on

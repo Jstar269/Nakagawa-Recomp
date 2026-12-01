@@ -758,7 +758,7 @@ class SiteBrowserTests(unittest.TestCase):
             """,
             SITE_URL,
         )
-        self.assertIn(self.origin + "/images/brand/og-card.png", statuses, "the share card is not checked")
+        self.assertIn(self.origin + "/images/brand/og-card-2.png", statuses, "the share card is not checked")
         self.assertEqual({url: code for url, code in statuses.items() if code != 200}, {})
         for url in statuses:
             path = unquote(urlsplit(url).path).lstrip("/")

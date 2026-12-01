@@ -1571,6 +1571,12 @@ _register_campaign_probe(
      "global-profiler": 2, "vtimer-basic": 13, "display-basic": 4,
      "impose-basic": 5},
 )
+_register_campaign_probe(
+    "sysclock-null", "PSP-KERNEL-SYSCLOCK-001",
+    {cell: 4 for cell in (
+        "ptr-1234567890", "ptr-2pow32", "ptr-hibit", "ptr-allones", "wide-2pow32", "wide-hibit",
+        "wide-allones", "ptr-alias", "ptr-null-usec", "ptr-null-sec", "wide-null-usec", "wide-null-sec")},
+)
 # vfpu-compare: 15 operand pairs for each of vscmp.s, vsge.s and vslt.s, emitted
 # op-major (every vscmp.s cell, then vsge.s, then vslt.s), each with three
 # words: the model word, then the two operands. PASS means the compare wrote its
@@ -2983,7 +2989,30 @@ GE_AA_LINE_GEOMS: tuple[tuple[str, tuple[tuple[float, float], ...]], ...] = (
     ("d45", ((36.3125, 6.3125), (47.3125, 17.3125))),
     ("rev", ((47.6875, 13.375), (36.125, 9.5625))),
     ("strip", ((36.5, 16.25), (40.25, 7.5), (44.75, 15.875), (47.5, 6.75), (38.0625, 11.4375))),
+    ("py14", ((40.3125, 6.25), (41.3125, 15.875))),
+    ("py13", ((38.3125, 6.25), (39.3125, 16.8125))),
+    ("py15", ((42.3125, 5.25), (43.3125, 17.9375))),
+    ("px14", ((36.25, 10.3125), (46.875, 11.3125))),
+    ("ny2", ((44.3125, 17.75), (45.3125, 7.125))),
+    ("nx2", ((47.75, 14.3125), (38.125, 15.3125))),
+    ("pyb", ((37.3125, 6.75), (38.3125, 13.25))),
+    ("strip-r", ((38.0625, 11.4375), (47.5, 6.75), (44.75, 15.875), (40.25, 7.5), (36.5, 16.25))),
+    ("strip2", ((36.25, 6.25), (39.3125, 15.875), (47.875, 17.3125), (44.3125, 7.125))),
+    ("s1", ((40.3125, 10.3125), (40.5625, 10.4375))),
+    ("s2", ((40.3125, 10.3125), (40.8125, 10.5))),
+    ("s3", ((40.3125, 10.3125), (41.0625, 10.625))),
+    ("s4", ((40.3125, 10.3125), (41.3125, 10.5625))),
+    ("s5", ((40.6875, 10.3125), (42.1875, 10.75))),
+    ("s6", ((40.4375, 10.4375), (42.4375, 11.1875))),
+    ("s7", ((40.125, 10.125), (42.625, 11.375))),
+    ("s8", ((40.3125, 10.3125), (40.6875, 11.5625))),
+    ("s9", ((40.6875, 11.5625), (40.3125, 10.3125))),
+    ("sk1", ((36.25, 12.25), (37.75, 12.875), (39.0625, 11.6875), (40.5, 12.5), (41.25, 13.875))),
+    ("sk2", ((44.25, 8.25), (44.8125, 8.5), (45.25, 8.9375), (45.5, 9.625), (45.9375, 10.0))),
+    ("s0", ((40.3125, 10.3125), (40.3125, 10.3125))),
 )
+_GAL_SHORT = tuple(name for name, _p in GE_AA_LINE_GEOMS[16:])
+_GAL_RULE = ("py14", "py13", "py15", "px14", "ny2", "nx2", "pyb", "strip-r", "strip2")
 _GAL_LINES = ("h", "v", "sh", "st", "d45", "rev")
 # Texture name: (width, height, the UV mapping's v base). u = x + 128.25 and v = base - y.
 GE_AA_LINE_TEXTURES = {"u512": (512, 64, 64.25), "v512": (512, 64, 64.25),
@@ -3016,18 +3045,18 @@ def _gal(name: str, xf: int, fb: str, tex: str, lin: int, tfunc: str, blend: str
 
 
 GE_AA_LINE_FAMILIES = (
-    _gal("c-rd", 0, "8888", "none", 0, "rgb", "rd", 1, 255, 0, 0, 1),
+    _gal("c-rd", 0, "8888", "none", 0, "rgb", "rd", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip", *_GAL_RULE, *_GAL_SHORT)),
     _gal("c-rd-a64", 0, "8888", "none", 0, "rgb", "rd", 1, 64, 0, 0, 1),
     _gal("c-rd-a0", 0, "8888", "none", 0, "rgb", "rd", 1, 0, 0, 0, 1),
     _gal("c-off", 0, "8888", "none", 0, "rgb", "off", 1, 255, 0, 0, 1),
-    _gal("c-sa", 0, "8888", "none", 0, "rgb", "sa", 1, 255, 0, 0, 1),
+    _gal("c-sa", 0, "8888", "none", 0, "rgb", "sa", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip", *_GAL_RULE, *_GAL_SHORT)),
     _gal("c-fix", 0, "8888", "none", 0, "rgb", "fix", 1, 255, 0, 0, 1),
-    _gal("n-rd", 0, "8888", "none", 0, "rgb", "rd", 0, 255, 0, 0, 1),
+    _gal("n-rd", 0, "8888", "none", 0, "rgb", "rd", 0, 255, 0, 0, 1, (*_GAL_LINES, "strip")),
     _gal("n-sa", 0, "8888", "none", 0, "rgb", "sa", 0, 255, 0, 0, 1),
     _gal("c-rd-gt", 0, "8888", "none", 0, "rgb", "rd", 1, 255, 1, 0, 1),
     _gal("xc-rd", 1, "8888", "none", 0, "rgb", "rd", 1, 255, 0, 0, 1),
     _gal("c-sa-5551", 0, "5551", "none", 0, "rgb", "sa", 1, 255, 0, 0, 1),
-    _gal("t-u512-n", 0, "8888", "u512", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("t-u512-n", 0, "8888", "u512", 0, "rgb", "off", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip")),
     _gal("t-u512-l", 0, "8888", "u512", 1, "rgb", "off", 1, 255, 0, 0, 1),
     _gal("t-v512-n", 0, "8888", "v512", 0, "rgb", "off", 1, 255, 0, 0, 1),
     _gal("t-v512-l", 0, "8888", "v512", 1, "rgb", "off", 1, 255, 0, 0, 1),
@@ -3044,11 +3073,12 @@ GE_AA_LINE_FAMILIES = (
     _gal("a-mod", 0, "8888", "white", 0, "mod", "rd", 1, 255, 0, 0, 1, ("sh", "d45")),
     _gal("g", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 1, 0, (*_GAL_LINES, "strip")),
     _gal("gn", 1, "5551", "self", 0, "rgb", "sa", 0, 255, 1, 1, 0),
-    _gal("gm", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 1, 1),
+    _gal("gm", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 1, 1, (*_GAL_LINES, "strip")),
     _gal("gd0", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 0, 0),
-    _gal("s-off-n", 1, "5551", "self", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("s-off-n", 1, "5551", "self", 0, "rgb", "off", 1, 255, 0, 0, 1, (*_GAL_LINES, "strip")),
     _gal("s-off-l", 1, "5551", "self", 1, "rgb", "off", 1, 255, 0, 0, 1),
     _gal("st-off-n", 0, "5551", "self", 0, "rgb", "off", 1, 255, 0, 0, 1),
+    _gal("n-sa-a64", 0, "8888", "none", 0, "rgb", "sa", 0, 64, 0, 0, 1, ("strip", *_GAL_RULE, *_GAL_SHORT)),
     _gal("rep-c-rd", 0, "8888", "none", 0, "rgb", "rd", 1, 255, 0, 0, 1, ("sh",)),
     _gal("rep-t-u512-l", 0, "8888", "u512", 1, "rgb", "off", 1, 255, 0, 0, 1, ("d45",)),
     _gal("rep-g", 1, "5551", "self", 0, "rgb", "sa", 1, 255, 1, 1, 0, ("sh",)),
