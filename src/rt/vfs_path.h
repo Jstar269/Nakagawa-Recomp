@@ -305,8 +305,31 @@ static inline int sr_ms0_classify(const char *guest, const char **rel) {
     return SR_MS0_FOREIGN;
 }
 
+/* 1 when a component of the relative Memory Stick path `rel` ends in '.' or ' ' (the
+ * component "." alone excepted, which both host forms resolve alike). Windows gives such a name two
+ * host forms: the "\\?\" form sceIoMkdir and sceIoRename use keeps "X." literally, while the
+ * classic form sceIoOpen and sceIoRemove use strips the tail and addresses "X" (#3423).
+ * sr_vfs_is_safe_component already refuses the tail for sceIoRmdir, sceIoChstat and savedata
+ * on every host, so the Memory Stick refuses it on every host too: one guest name, one host
+ * entry, and nothing the runtime creates that it then cannot remove. */
+static inline int sr_vfs_rel_has_aliasing_tail(const char *rel) {
+    if (!rel) return 0;
+    for (const char *c = rel; *c != '\0'; ) {
+        const char *start = c;
+        while (*c != '\0' && *c != '/' && *c != '\\') c++;
+        size_t comp_len = (size_t)(c - start);
+        if (comp_len > 0u && !(comp_len == 1u && start[0] == '.') &&
+            (start[comp_len - 1u] == '.' || start[comp_len - 1u] == ' ')) {
+            return 1;
+        }
+        while (*c == '/' || *c == '\\') c++;
+    }
+    return 0;
+}
+
 /* Resolve an owned guest path under the unified Memory Stick root.
- * Returns 0 for foreign devices / NULL inputs (caller must fail closed);
+ * Returns 0 for foreign devices / NULL inputs / a component ending in '.' or ' '
+ * (sr_vfs_rel_has_aliasing_tail; caller must fail closed);
  * otherwise writes the host path and returns its length (> 0). Empty or
  * root-only relatives resolve to the root directory itself. */
 static inline int sr_ms0_resolve(const char *root, const char *guest, char *out,
@@ -316,6 +339,7 @@ static inline int sr_ms0_resolve(const char *root, const char *guest, char *out,
     if (sr_ms0_classify(guest, &rel) != SR_MS0_OWNED) return 0;
     if (!rel) return 0;
     while (*rel == '/' || *rel == '\\') rel++;
+    if (sr_vfs_rel_has_aliasing_tail(rel)) return 0;
     if (*rel == '\0') {
         size_t root_len = strlen(root);
         if (root_len + 1u > max) return 0;

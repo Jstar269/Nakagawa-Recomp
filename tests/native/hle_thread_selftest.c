@@ -4033,6 +4033,60 @@ static void test_data_guest_key_keeps_sjis_pairs(void) {
     }
 }
 
+/* #3428: sceIoRead's decrypt-on-read (PGD) branch clamps without wrapping, checks the whole
+ * guest destination before writing, and turns a block size of 0 into a named I/O error. The
+ * linked backend is the fail-closed one (block size 0), so a read that passes the clamp and
+ * the span check ends at that error; a wrapped clamp or a missing span check shows up as
+ * 0x80010016 or a division fault instead. No guest byte changes on any of these refusals. */
+static void test_io_pgd_read_checks(void) {
+    extern int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off);
+    enum { PATH_ADDR = 0x09018000u, BUF_ADDR = 0x09018800u, PGD_SIZE = 0x100u, PGD_OFF = 0x10u };
+    static const char guest[] = "ms0:/NKPGD/VIEW.BIN";
+    char host[256];
+    CpuState cpu;
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms/NKPGD");
+    fd_host_path(host, sizeof(host), guest);
+    nk_remove_utf8(host);
+    fd_set_path(&cpu, PATH_ADDR, guest);
+    cpu.r[5] = 0x0603u; /* PSP_O_RDWR | PSP_O_CREAT | PSP_O_TRUNC */
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd >= 3u && fd < 64u, "PGD read checks: the fixture file opens");
+    if (fd >= 64u) return;
+    int attached = sr_hle_test_io_pgd_view(fd, 1, PGD_SIZE, PGD_OFF);
+    expect(attached == 1, "PGD read checks: the fail-closed backend takes a test view");
+    if (attached == 1) {
+        for (uint32_t i = 0; i < PGD_SIZE; i++) MEM_W8(BUF_ADDR + i, 0xA5u);
+        static const struct {
+            uint32_t dst, count, want;
+            const char *what;
+        } cases[] = {
+            {BUF_ADDR, 0x40u, 0x80010005u,
+             "a PGD read with block size 0 is a named I/O error, not a division fault"},
+            {BUF_ADDR, 0xFFFFFFF8u, 0x80010005u,
+             "a PGD read count that would wrap off + count clamps to the logical size"},
+            {0x0BFFFFFCu, 0x40u, 0x80010016u,
+             "a PGD read whose destination leaves guest memory is refused before any write"},
+            {BUF_ADDR, 0u, 0u, "a zero-length PGD read returns 0"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = fd;
+            cpu.r[5] = cases[i].dst;
+            cpu.r[6] = cases[i].count;
+            expect(sr_hle_test_io_read(&cpu) == cases[i].want, cases[i].what);
+        }
+        int untouched = 1;
+        for (uint32_t i = 0; untouched && i < PGD_SIZE; i++) untouched = MEM_R8(BUF_ADDR + i) == 0xA5u;
+        expect(untouched, "PGD read checks: no refused read wrote guest memory");
+        (void)sr_hle_test_io_pgd_view(fd, 0, 0u, 0u);
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = fd;
+    (void)sr_hle_test_io_close(&cpu);
+    nk_remove_utf8(host);
+}
+
 /* An enhancement data file is served rewritten only when the stock bytes it replaces match
  * (docs/ENHANCEMENT_CONTRACT.md section 9.6); other paths are untouched. */
 static void test_io_enhancement_data_file(void) {
@@ -6003,6 +6057,50 @@ static void test_fd_namespace(void) {
     expect(sr_hle_test_io_mkdir(&cpu) == 0x80010016u,
            "sceIoMkdir of a DOS device name returns 0x80010016");
 
+    /* #3423: a name ending in '.' or ' ' has two Windows host forms (the "\\?\" form
+     * sceIoMkdir and sceIoRename used keeps "X.", the classic form sceIoOpen and sceIoRemove
+     * use addresses "X"). Mkdir and a rename destination refuse it as an illegal path, as
+     * sceIoRmdir already did, and the rename source stays where it was. The POSIX branch
+     * refused it before; this pins the same codes on every host. */
+    {
+        static const char *const tail_dirs[] = {"ms0:/PSP/TRAILDOT.", "ms0:/PSP/TRAILSP "};
+        static const char *const tail_dsts[] = {"ms0:/PSP/RN.", "ms0:/PSP/RN "};
+        static const char rn_guest[] = "ms0:/PSP/RN";
+        const uint32_t tail_dst_addr = path_addr + 0x200u;
+        nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms/PSP");
+        for (size_t i = 0; i < 2u; i++) {
+            fd_set_path(&cpu, path_addr, tail_dirs[i]);
+            expect(sr_hle_test_io_mkdir(&cpu) == 0x80010016u,
+                   "sceIoMkdir of a name ending in '.' or ' ' returns 0x80010016");
+        }
+        fd_set_path(&cpu, path_addr, rn_guest);
+        uint32_t rn_tail_fd = sr_hle_test_io_open(&cpu);
+        expect(rn_tail_fd >= 3u && rn_tail_fd < 64u, "the rename-tail source file is created");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = rn_tail_fd;
+        (void)sr_hle_test_io_close(&cpu);
+        for (size_t i = 0; i < 2u; i++) {
+            fd_guest_copy(tail_dst_addr, tail_dsts[i], strlen(tail_dsts[i]) + 1u);
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = path_addr;
+            cpu.r[5] = tail_dst_addr;
+            expect(sr_hle_test_io_rename(&cpu) == 0x80010016u,
+                   "sceIoRename to a name ending in '.' or ' ' returns 0x80010016");
+        }
+        fd_set_path(&cpu, path_addr, rn_guest);
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        rn_tail_fd = sr_hle_test_io_open(&cpu);
+        expect(rn_tail_fd >= 3u && rn_tail_fd < 64u,
+               "a refused rename leaves its source where the guest named it");
+        if (rn_tail_fd < 64u) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = rn_tail_fd;
+            (void)sr_hle_test_io_close(&cpu);
+        }
+        fd_set_path(&cpu, path_addr, rn_guest);
+        (void)sr_hle_test_io_remove(&cpu);
+    }
+
     /* Out-of-range / Negative descriptors (0xFFFFFFFFu = -1) */
     fd_set_write(&cpu, 0xffffffffu, payload_addr, (uint32_t)(sizeof(payload) - 1u));
     expect(sr_hle_test_io_write(&cpu) == SCE_KERNEL_ERROR_BAD_FILE_DESCRIPTOR,
@@ -6428,6 +6526,7 @@ static void test_fd_namespace(void) {
     test_io_ioctl_disc0_seek_range_and_position();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
+    test_io_pgd_read_checks();
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
     test_enhancement_logic_speed();

@@ -529,9 +529,17 @@ static uint32_t io_read_payload(CpuState *s) {
     if (f->pgd) {
         /* Decrypt-on-read: f->off/f->size are the logical (decrypted) view; the
          * ciphertext is read from f->host at physical block offsets by pgd.c. */
-        if (f->off >= f->size) return 0;
-        if (f->off + count > f->size) count = f->size - f->off;
+        if (f->off >= f->size || count == 0u) return 0u;
+        /* #3428: the clamp subtracts so a large count cannot wrap past it, the whole guest
+         * destination is checked before any byte is written, and a backend that reports
+         * block size 0 is a named I/O error, never a division by zero. */
+        if (count > f->size - f->off) count = f->size - f->off;
+        if (!sr_guest_span_writable_any_view(dst, count)) return 0x80010016u;
         uint32_t bs = sr_pgd_block_size(f->pgd), done = 0;
+        if (bs == 0u) {
+            fprintf(stderr, "sceIoRead: PGD backend reports block size 0 for fd=%u\n", fd);
+            return 0x80010005u;
+        }
         while (done < count) {
             uint32_t L = f->off + done, bidx = L / bs, boff = L % bs;
             const uint8_t *blk = sr_pgd_block(f->pgd, f->host, bidx);
@@ -2394,6 +2402,25 @@ uint32_t sr_hle_test_io_set_async_callback(CpuState *s) {
 uint32_t sr_hle_test_io_rename(CpuState *s) { return h_IoRename(s); }
 uint32_t sr_hle_test_io_mkdir(CpuState *s) { return h_IoMkdir(s); }
 uint32_t sr_hle_test_io_remove(CpuState *s) { return h_IoRemove(s); }
+/* #3428: give an open file a PGD view so sceIoRead takes the decrypt-on-read branch. The
+ * handle is a sentinel, valid only with the fail-closed backend (pgd_unavailable.c), which
+ * never dereferences it and reports block size 0; the seam refuses under any other backend.
+ * Detach (attach = 0) before the descriptor closes. Returns 1 when the view changed. */
+int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off) {
+    static unsigned char sentinel;
+    uint32_t fd = hle_io_guest_fd(guest_fd);
+    if (!hle_fd_is_file(fd)) return 0;
+    Fd *f = &s_fds[fd];
+    if (!attach) {
+        f->pgd = NULL;
+        return 1;
+    }
+    if (strcmp(sr_pgd_keys_path(), "PGD backend excluded") != 0) return 0;
+    f->pgd = (SrPgd *)(void *)&sentinel;
+    f->size = size;
+    f->off = off;
+    return 1;
+}
 #endif
 /* A regular file in the data-file shape: mode 0x2124 (regular, r-x), attr 0x0005, the size, and
  * st_private[0] (+0x40) the physical UMD start LBN of a disc file, 0 for a host-backed one. */
