@@ -512,6 +512,47 @@ static void gui_ace_presented(int accepted, int display_busy) {
  * gui-present-selftest drives this code with the counts stubbed. */
 static NkRenderFallbackWindow s_render_window;
 static int s_render_stats = -1;   /* SR_GPU_STATS: a line for each present that fell back; -1 unread */
+static GeGpuColorTestCounts s_render_ctest_last;   /* SR_GPU_STATS: the color-test causes' last sample */
+
+/* One present's share of the color-test causes' counts: `now` less `last`, then `last` = `now`. A
+ * count below its last sample started over (the GPU GE restarted, or its replay stats were reset):
+ * its share is 0. */
+static void render_ctest_step(GeGpuColorTestCounts *last, const GeGpuColorTestCounts *now,
+                              GeGpuColorTestCounts *delta) {
+    for (int c = 0; c < GEGPU_CTEST_CAUSES; c++) {
+        delta->sw_prims[c] = now->sw_prims[c] >= last->sw_prims[c] ? now->sw_prims[c] - last->sw_prims[c] : 0u;
+        delta->readbacks[c] = now->readbacks[c] >= last->readbacks[c] ? now->readbacks[c] - last->readbacks[c] : 0u;
+    }
+    *last = *now;
+}
+
+/* The SR_GPU_STATS line of a present, into `line`: `GEGPU_FALLBACK present gpu=<n>`, then
+ * `<reason>=<software primitives>/<readbacks>` for each reason it had, then, when the color test
+ * was one, its causes (GEGPU_CTEST_*, #3283) in a token of their own,
+ * `color_test_cause=<cause>:<software primitives>/<readbacks>,...`, each cause it had in their order.
+ * Returns 1 when the present handed anything to the software renderer, 0 (nothing to print) when
+ * not. */
+static int render_fallback_line(char *line, size_t cap, const NkRenderFallbackDelta *d,
+                                const GeGpuColorTestCounts *ct) {
+    int used = snprintf(line, cap, "GEGPU_FALLBACK present gpu=%lu", (unsigned long)d->gpu_prims);
+    int fell = 0;
+    for (int r = 0; r < GEGPU_FALLBACK_REASONS && used > 0 && (size_t)used < cap; r++) {
+        if (!d->sw_prims[r] && !d->readbacks[r]) continue;
+        fell = 1;
+        used += snprintf(line + used, cap - (size_t)used, " %s=%llu/%llu", gegpu_fallback_token(r),
+                         (unsigned long long)d->sw_prims[r], (unsigned long long)d->readbacks[r]);
+    }
+    if (d->sw_prims[GEGPU_FALLBACK_COLOR_TEST] || d->readbacks[GEGPU_FALLBACK_COLOR_TEST]) {
+        const char *sep = " color_test_cause=";
+        for (int c = 0; c < GEGPU_CTEST_CAUSES && used > 0 && (size_t)used < cap; c++) {
+            if (!ct->sw_prims[c] && !ct->readbacks[c]) continue;
+            used += snprintf(line + used, cap - (size_t)used, "%s%s:%llu/%llu", sep, gegpu_ctest_token(c),
+                             (unsigned long long)ct->sw_prims[c], (unsigned long long)ct->readbacks[c]);
+            sep = ",";
+        }
+    }
+    return fell;
+}
 
 /* After each gui_present: an accepted present steps the windows. With SR_GPU_STATS, a present
  * that handed anything to the software renderer also prints its counts, the figures the rule is
@@ -527,18 +568,11 @@ static void gui_render_fallback_presented(int accepted) {
         s_render_stats = st && st[0] && strcmp(st, "0") != 0;
     }
     if (s_render_stats) {
-        char line[512];
-        int used = snprintf(line, sizeof(line), "GEGPU_FALLBACK present gpu=%lu",
-                            (unsigned long)delta.gpu_prims);
-        int fell = 0;
-        for (int r = 0; r < GEGPU_FALLBACK_REASONS && used > 0 && (size_t)used < sizeof(line); r++) {
-            if (!delta.sw_prims[r] && !delta.readbacks[r]) continue;
-            fell = 1;
-            used += snprintf(line + used, sizeof(line) - (size_t)used, " %s=%llu/%llu",
-                             gegpu_fallback_token(r), (unsigned long long)delta.sw_prims[r],
-                             (unsigned long long)delta.readbacks[r]);
-        }
-        if (fell) fprintf(stderr, "%s\n", line);
+        GeGpuColorTestCounts ct_now, ct_delta;
+        gegpu_color_test_counts(&ct_now);
+        render_ctest_step(&s_render_ctest_last, &ct_now, &ct_delta);
+        char line[640];
+        if (render_fallback_line(line, sizeof(line), &delta, &ct_delta)) fprintf(stderr, "%s\n", line);
     }
     for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) {
         if (!(crossed & (1u << r))) continue;
@@ -4308,6 +4342,8 @@ static void selftest_consecutive_flips_are_not_held(void) {
  * them is tested as it stands. */
 static GeGpuFallbackCounts s_stub_fallback;
 void gegpu_fallback_counts(GeGpuFallbackCounts *out) { *out = s_stub_fallback; }
+static GeGpuColorTestCounts s_stub_ctest;
+void gegpu_color_test_counts(GeGpuColorTestCounts *out) { *out = s_stub_ctest; }
 
 static char s_fallback_events_path[1024];
 
@@ -4446,6 +4482,83 @@ static void selftest_render_fallback_rule(int argc, char **argv) {
     assert(fallback_events(ev, 8) == 1 && ev[0].reason == NK_RENDER_EFFECT_MIPS);
 
     remove(s_fallback_events_path);
+}
+
+/* The SR_GPU_STATS line (render_fallback_line) and its color-test causes (#3283): the causes come
+ * in a token of their own after the reasons, so the color_test=<n>/<n> token a reader parses stays
+ * as it was; the token appears only in a present the color test handed primitives or readbacks
+ * to ge.c in; and a cause count that started over adds nothing (render_ctest_step). */
+static void selftest_render_fallback_line(void) {
+    char line[640];
+    NkRenderFallbackDelta d;
+    GeGpuColorTestCounts ct;
+
+    /* Each cause has a name of its own, none a reason's. */
+    for (int c = 0; c < GEGPU_CTEST_CAUSES; c++) {
+        assert(gegpu_ctest_token(c) && gegpu_ctest_token(c)[0]);
+        for (int k = 0; k < c; k++) assert(strcmp(gegpu_ctest_token(c), gegpu_ctest_token(k)) != 0);
+        for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++)
+            assert(strcmp(gegpu_ctest_token(c), gegpu_fallback_token(r)) != 0);
+    }
+    assert(!gegpu_ctest_token(-1) && !gegpu_ctest_token(GEGPU_CTEST_CAUSES));
+
+    memset(&d, 0, sizeof(d));
+    memset(&ct, 0, sizeof(ct));
+    d.gpu_prims = 7u;
+    d.sw_prims[GEGPU_FALLBACK_STENCIL] = 3u;
+    d.sw_prims[GEGPU_FALLBACK_COLOR_TEST] = 9u;
+    d.readbacks[GEGPU_FALLBACK_COLOR_TEST] = 1u;
+    ct.sw_prims[GEGPU_CTEST_GOURAUD] = 2u;
+    ct.readbacks[GEGPU_CTEST_GOURAUD] = 1u;
+    ct.sw_prims[GEGPU_CTEST_MIPS] = 4u;
+    ct.sw_prims[GEGPU_CTEST_RUN] = 3u;
+    assert(render_fallback_line(line, sizeof(line), &d, &ct) == 1);
+    assert(strcmp(line, "GEGPU_FALLBACK present gpu=7 stencil=3/0 color_test=9/1 "
+                        "color_test_cause=gouraud:2/1,mip_levels:4/0,run:3/0") == 0);
+
+    /* Every cause, in their order. */
+    for (int c = 0; c < GEGPU_CTEST_CAUSES; c++) ct.sw_prims[c] = (uint64_t)c + 1u;
+    memset(ct.readbacks, 0, sizeof(ct.readbacks));
+    d.sw_prims[GEGPU_FALLBACK_STENCIL] = 0u;
+    d.sw_prims[GEGPU_FALLBACK_COLOR_TEST] = 21u;
+    d.readbacks[GEGPU_FALLBACK_COLOR_TEST] = 0u;
+    assert(render_fallback_line(line, sizeof(line), &d, &ct) == 1);
+    assert(strcmp(line, "GEGPU_FALLBACK present gpu=7 color_test=21/0 color_test_cause=gouraud:1/0,"
+                        "fog:2/0,mip_levels:3/0,filter:4/0,line_func:5/0,run:6/0") == 0);
+
+    /* Readbacks alone name their cause. */
+    memset(&ct, 0, sizeof(ct));
+    d.sw_prims[GEGPU_FALLBACK_COLOR_TEST] = 0u;
+    d.readbacks[GEGPU_FALLBACK_COLOR_TEST] = 2u;
+    ct.readbacks[GEGPU_CTEST_FILTER] = 2u;
+    assert(render_fallback_line(line, sizeof(line), &d, &ct) == 1);
+    assert(strcmp(line, "GEGPU_FALLBACK present gpu=7 color_test=0/2 color_test_cause=filter:0/2") == 0);
+
+    /* No color test in the present: no cause token. Nothing at all: nothing to print. */
+    memset(&d, 0, sizeof(d));
+    d.sw_prims[GEGPU_FALLBACK_LINE] = 5u;
+    assert(render_fallback_line(line, sizeof(line), &d, &ct) == 1);
+    assert(strcmp(line, "GEGPU_FALLBACK present gpu=0 line=5/0") == 0);
+    memset(&d, 0, sizeof(d));
+    assert(render_fallback_line(line, sizeof(line), &d, &ct) == 0);
+
+    /* render_ctest_step: each present's share, and a count that started over adds nothing. */
+    GeGpuColorTestCounts last, now, delta;
+    memset(&last, 0, sizeof(last));
+    memset(&now, 0, sizeof(now));
+    now.sw_prims[GEGPU_CTEST_GOURAUD] = 10u;
+    now.readbacks[GEGPU_CTEST_RUN] = 1u;
+    render_ctest_step(&last, &now, &delta);
+    assert(delta.sw_prims[GEGPU_CTEST_GOURAUD] == 10u && delta.readbacks[GEGPU_CTEST_RUN] == 1u);
+    now.sw_prims[GEGPU_CTEST_GOURAUD] = 14u;
+    render_ctest_step(&last, &now, &delta);
+    assert(delta.sw_prims[GEGPU_CTEST_GOURAUD] == 4u && delta.readbacks[GEGPU_CTEST_RUN] == 0u);
+    now.sw_prims[GEGPU_CTEST_GOURAUD] = 3u;
+    render_ctest_step(&last, &now, &delta);
+    assert(delta.sw_prims[GEGPU_CTEST_GOURAUD] == 0u && last.sw_prims[GEGPU_CTEST_GOURAUD] == 3u);
+    now.sw_prims[GEGPU_CTEST_GOURAUD] = 5u;
+    render_ctest_step(&last, &now, &delta);
+    assert(delta.sw_prims[GEGPU_CTEST_GOURAUD] == 2u);
 }
 
 /* The person's own pause request (Esc, F1 or Guide) hides the render notice through the input
@@ -4770,6 +4883,7 @@ int main(int argc, char **argv) {
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
+    selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
 #endif
     return 0;
