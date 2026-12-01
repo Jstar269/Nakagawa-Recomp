@@ -10,6 +10,32 @@
 enum { NK_LITE_WIDTH = 400, NK_LITE_HEIGHT = 240, NK_LITE_PICTURE_HEIGHT = 226,
        NK_LITE_BAR = 7, NK_LITE_SCREEN_BYTES = 400 * 240 * 3 };
 
+enum { NK_LITE_SAMPLE_COLS = 16, NK_LITE_SAMPLE_ROWS = 9 };
+typedef struct {
+    uint32_t hash;
+    unsigned nonblack, different;
+} NkLitePixelSample;
+
+/* Sample the centres of 16 x 9 cells in the picture, excluding letterbox bars.
+ * Hash the B,G,R bytes in logical screen row order using 32-bit FNV-1a. */
+static inline NkLitePixelSample nk_lite_sample_top(const uint8_t *screen) {
+    NkLitePixelSample sample = { .hash = UINT32_C(2166136261) };
+    const uint8_t *first = NULL;
+    for (unsigned row = 0; row < NK_LITE_SAMPLE_ROWS; ++row) {
+        unsigned y = NK_LITE_BAR + (2 * row + 1) * NK_LITE_PICTURE_HEIGHT / (2 * NK_LITE_SAMPLE_ROWS);
+        for (unsigned col = 0; col < NK_LITE_SAMPLE_COLS; ++col) {
+            unsigned x = (2 * col + 1) * NK_LITE_WIDTH / (2 * NK_LITE_SAMPLE_COLS);
+            const uint8_t *p = screen + 3 * (x * NK_LITE_HEIGHT + NK_LITE_HEIGHT - 1 - y);
+            if (!first) first = p;
+            sample.nonblack += (p[0] | p[1] | p[2]) != 0;
+            sample.different += memcmp(p, first, 3) != 0;
+            for (unsigned channel = 0; channel < 3; ++channel)
+                sample.hash = (sample.hash ^ p[channel]) * UINT32_C(16777619);
+        }
+    }
+    return sample;
+}
+
 /* libctru HID low 12 key bits, in the order checked against hid.h in lite_present.c. */
 static inline uint32_t nk_lite_buttons(uint32_t raw) {
     static const uint32_t psp[] = {

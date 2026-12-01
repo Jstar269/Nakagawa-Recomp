@@ -20,7 +20,7 @@
 uint32_t __stacksize__ = SR_LITE_MAIN_STACK_BYTES;
 
 static NkLiteFrameLog frame_log;
-static uint64_t boot_tick, total_ge_ticks, total_present_ticks;
+static uint64_t boot_tick, total_present_ticks;
 static NkLiteExit outcome;
 static int result = EXIT_FAILURE;
 static int mounted, log_open;
@@ -39,11 +39,11 @@ void nk_lite_frame_presented(uint64_t start, uint64_t end) {
  * such call once; the scheduler runs outside this interval. */
 uint32_t __real_ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop, int *stopped);
 uint32_t __wrap_ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop, int *stopped) {
+    nk_lite_ge_enter(&frame_log, stderr, addr, resume);
     uint64_t start = svcGetSystemTick();
     uint32_t next = __real_ge_run_list_until(addr, resume, stop, stopped);
     uint64_t elapsed = svcGetSystemTick() - start;
-    total_ge_ticks += elapsed;
-    frame_log.ge_ticks += elapsed;
+    nk_lite_ge_return(&frame_log, stderr, SYSCLOCK_ARM11, next, elapsed);
     return next;
 }
 
@@ -56,6 +56,11 @@ _Noreturn void __wrap_exit(int status) {
 static void finish_log(void) {
     if (log_open) {
         log_open = 0;
+        const uint64_t elapsed = svcGetSystemTick() - boot_tick;
+        nk_lite_log_tail(&frame_log, stderr, SYSCLOCK_ARM11);
+        fprintf(stderr, "LITE_HLE_AT_EXIT current_uid=0x%08" PRIx32
+                " last_dispatched_nid=0x%08" PRIx32 " import_active=%d active_nid=0x%08" PRIx32 "\n",
+                sched_current_uid(), sr_last_nid, sr_import_active, sr_import_active ? sr_import_nid : 0u);
         SrCoro3dsStackStats stacks;
         sr_coro_3ds_stack_stats(&stacks);
         fprintf(stderr, "LITE_STACK guest_budget=%zu guest_peak=%zu guest_min_free=%zu guest_samples=%lu"
@@ -65,8 +70,8 @@ static void finish_log(void) {
         fprintf(stderr, "LITE_EXIT reason=%s status=%d frames=%" PRIu64
                 " elapsed_ms=%.3f ge_ms=%.3f present_ms=%.3f\n",
                 outcome.reason[0] ? outcome.reason : "runtime_exit", result, frame_log.frames,
-                nk_lite_ms(svcGetSystemTick() - boot_tick, SYSCLOCK_ARM11),
-                nk_lite_ms(total_ge_ticks, SYSCLOCK_ARM11), nk_lite_ms(total_present_ticks, SYSCLOCK_ARM11));
+                nk_lite_ms(elapsed, SYSCLOCK_ARM11), nk_lite_ms(frame_log.ge_total_ticks, SYSCLOCK_ARM11),
+                nk_lite_ms(total_present_ticks, SYSCLOCK_ARM11));
         fflush(stderr);
     }
     if (mounted) {

@@ -40,11 +40,16 @@ int main(void) {
         nk_lite_status(&exit_state, 7) != 7) return 2;
     NkLiteFrameLog stats = {0};
     uint64_t ticks = 40;
-    for (unsigned frame = 1; frame <= 120; ++frame) {
+    for (unsigned frame = 1; frame <= 123; ++frame) {
         ticks += frame == 2 ? 30 : 10;
-        stats.ge_ticks += 2;
+        nk_lite_ge_enter(&stats, stdout, 0x08800000u + 4u * frame, frame > 1);
+        nk_lite_ge_return(&stats, stdout, 1000, 0x08800008u, 2);
         nk_lite_log_present(&stats, stdout, 1000, ticks - 3, ticks);
     }
+    nk_lite_ge_enter(&stats, stdout, 0x08801000u, 0);
+    nk_lite_ge_return(&stats, stdout, 1000, 0x08801004u, 5);
+    nk_lite_ge_enter(&stats, stdout, 0x08801004u, 1);
+    nk_lite_log_tail(&stats, stdout, 1000);
     return 0;
 }
 """
@@ -58,8 +63,15 @@ int main(void) {
             )
             lines = subprocess.check_output([str(exe)], text=True).splitlines()
         self.assertEqual(lines, [
+            "LITE_GE_FIRST_ENTER addr=0x08800004 resume=0",
+            "LITE_GE_FIRST_RETURN next=0x08800008 ge_ms=2.000",
+            "LITE_FIRST_PRESENT frames=1 ge_calls=1 ge_ms=2.000 present_ms=3.000",
             "LITE_FRAME frames=60 intervals=59 avg_ms=10.339 worst_ms=30.000"
             " ge_avg_ms=2.000 present_avg_ms=3.000 guest_aot_ms=NOT_MEASURED",
             "LITE_FRAME frames=120 intervals=60 avg_ms=10.000 worst_ms=10.000"
             " ge_avg_ms=2.000 present_avg_ms=3.000 guest_aot_ms=NOT_MEASURED",
+            "LITE_FRAME_TAIL frames=123 window_frames=3 intervals=3 interval_ms=30.000 worst_ms=10.000"
+            " ge_calls=3 ge_ms=6.000 present_ms=9.000",
+            "LITE_GE_SUMMARY calls_entered=125 calls_returned=124 first_addr=0x08800004 last_addr=0x08801004"
+            " calls_returned_after_last_present=1 ge_ms_after_last_present=5.000",
         ])

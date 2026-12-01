@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
 #include <3ds.h>
+#include <inttypes.h>
 #include "lite_frame.h"
-#include "../../rt/recomp.h"
-#include "../../rt/gpu_sdl3vk/ge_gpu.h"
+#include "../../rt/hle_internal.h"  /* active scanout at the guest flip, including display-off */
 
 void nk_lite_frame_presented(uint64_t started_ticks, uint64_t completed_ticks);
 void nk_lite_exit_reason(const char *reason, int failure);
@@ -16,12 +16,15 @@ _Static_assert(KEY_A == 1 && KEY_B == 2 && KEY_SELECT == 4 && KEY_START == 8 &&
 static int s_gfx, s_hid, s_ready, s_quit, s_immediate;
 static uint64_t s_poll_ns;
 static NkLitePad s_pad = { .lx = 128, .ly = 128 };
+static unsigned s_probe_frame;
+static int s_early_varied;
 
 typedef enum { LITE_GUEST_QUIT, LITE_OS_QUIT, LITE_FAILURE } LiteStop;
 
 static void lite_quit(const char *reason, LiteStop mode) {
     if (!s_quit || mode == LITE_FAILURE) {
         s_quit = 1;
+        if (mode == LITE_FAILURE) fprintf(stderr, "LITE_PRESENTER_FAILURE reason=%s\n", reason);
         nk_lite_exit_reason(reason, mode == LITE_FAILURE);
     }
     s_immediate |= mode != LITE_GUEST_QUIT;
@@ -72,7 +75,17 @@ void gui_pump(void) {
     hidScanInput();
     circlePosition circle;
     hidCircleRead(&circle);
-    int chord = nk_lite_pad_sample(&s_pad, hidKeysHeld(), hidKeysDown(), circle.dx, circle.dy);
+    uint32_t held = hidKeysHeld(), down = hidKeysDown();
+    int chord = nk_lite_pad_sample(&s_pad, held, down, circle.dx, circle.dy);
+    static int polled, saw_press;
+    if (!polled || (!saw_press && nk_lite_buttons(down)) || chord) {
+        fprintf(stderr, "LITE_HID event=%s hid_held=%08" PRIx32 " hid_down=%08" PRIx32
+                " psp_held=%08" PRIx32 " lx=%u ly=%u\n",
+                chord ? "exit_chord" : polled ? "first_button" : "first_poll",
+                held, down, s_pad.held, (unsigned)s_pad.lx, (unsigned)s_pad.ly);
+        polled = 1;
+        if (nk_lite_buttons(down)) saw_press = 1;
+    }
     s_poll_ns = sched_host_now_ns();
     if (chord) lite_quit("LITE_START_SELECT_EXIT", LITE_GUEST_QUIT);
 }
@@ -123,11 +136,27 @@ static int lite_display_readable(uint32_t address, uint32_t bytes) {
     return bytes <= limit - phys && sr_guest_span_readable_current(address, bytes);
 }
 
+static void lite_probe_completed(const uint8_t *screen, uint32_t address, int format, uint32_t stride) {
+    unsigned frame = ++s_probe_frame;
+    if (frame != 60 && (frame > 8 || s_early_varied)) return;
+    NkLitePixelSample sample = nk_lite_sample_top(screen);
+    if (frame == 1 || frame == 60 || sample.different) {
+        fprintf(stderr, "LITE_SCANOUT frame=%u accepted=1 guest_configured=%d address=0x%08" PRIx32
+                " format=%d stride=%" PRIu32 " grid=16x9_picture_centres"
+                " nonblack=%u different_from_first=%u fnv1a32_bgr=%08" PRIx32 "\n",
+                frame, s_display_configured, address, format, stride,
+                sample.nonblack, sample.different, sample.hash);
+    }
+    if (sample.different) s_early_varied = 1;
+}
+
 int gui_present(uint32_t address, int format, uint32_t stride) {
     if (!s_ready || s_quit) return 0;
     const uint64_t started = svcGetSystemTick();
     uint32_t bytes = nk_lite_frame_bytes((unsigned)format, stride);
     if (!lite_display_readable(address, bytes)) {
+        fprintf(stderr, "LITE_FB_SKIP reason=invalid_span address=0x%08" PRIx32
+                " format=%d stride=%" PRIu32 " bytes=%" PRIu32 "\n", address, format, stride, bytes);
         lite_quit("LITE_FRAME_GUEST_SPAN_INVALID", LITE_FAILURE);
         return 0;
     }
@@ -137,13 +166,31 @@ int gui_present(uint32_t address, int format, uint32_t stride) {
         lite_quit("LITE_TOP_FRAMEBUFFER_UNAVAILABLE", LITE_FAILURE);
         return 0;
     }
-    return nk_lite_present_pixels(SR_HOST(address), bytes, (unsigned)format, stride,
+    int accepted = nk_lite_present_pixels(SR_HOST(address), bytes, (unsigned)format, stride,
             buffer, NK_LITE_SCREEN_BYTES, started, lite_submit, nk_lite_frame_presented);
+    if (accepted && s_probe_frame < 60) lite_probe_completed(buffer, address, format, stride);
+    return accepted;
 }
 
-/* Software GE writes the guest backing directly. Its per-flip GPU texture
- * budget does not exist on this presenter. */
-void gegpu_note_guest_flip(void) {}
+/* Called after the guest's immediate or latched descriptor becomes active,
+ * before display_present_frame skips a null address. */
+void gegpu_note_guest_flip(void) {
+    static int first_seen, blank_seen, unavailable_seen;
+    if (!first_seen) {
+        fprintf(stderr, "LITE_FB_DESCRIPTOR source=first_active_guest_flip vcount=%" PRIu32
+                " address=0x%08" PRIx32 " format=%" PRId32 " stride=%" PRId32 "\n",
+                s_vcount, s_display_active.addr, s_display_active.fmt, s_display_active.stride);
+        first_seen = 1;
+    }
+    if (!s_display_active.addr && !blank_seen) {
+        fprintf(stderr, "LITE_FB_SKIP reason=guest_disabled_scanout vcount=%" PRIu32 "\n", s_vcount);
+        blank_seen = 1;
+    } else if ((!s_ready || s_quit) && !unavailable_seen) {
+        fprintf(stderr, "LITE_FB_SKIP reason=%s vcount=%" PRIu32 "\n",
+                s_quit ? "stopping" : "presenter_not_ready", s_vcount);
+        unavailable_seen = 1;
+    }
+}
 
 int gegpu_sync_guest_fb(const GeGpuFbDescriptor *desc) {
     SrGuestRectSpan rect;

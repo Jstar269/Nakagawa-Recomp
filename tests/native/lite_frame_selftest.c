@@ -75,6 +75,24 @@ static void test_frame(unsigned format, unsigned stride) {
     CHECK(submissions == attempts && records == baseline + 1);
 }
 
+static void test_scanout_sample(void) {
+    uint8_t *top = screen + 1;
+    memset(top, 0, NK_LITE_SCREEN_BYTES);
+    /* An unsampled picture pixel and the letterbox bars cannot change the probe. */
+    top[3 * (12 * 240 + 239 - 18)] = 0xfe;
+    top[3 * (12 * 240 + 239 - 6)] = 0xff;
+    NkLitePixelSample s = nk_lite_sample_top(top);
+    CHECK(s.nonblack == 0 && s.different == 0 && s.hash == UINT32_C(0x25ea4d85));
+    /* The first and last 16-by-9 cell centres in the 400-by-226 picture. */
+    memcpy(top + 3 * (12 * 240 + 239 - 19), "\x11\x32\x57", 3);
+    memcpy(top + 3 * (387 * 240 + 239 - 220), "\x85\x21\x74", 3);
+    s = nk_lite_sample_top(top);
+    CHECK(s.nonblack == 2 && s.different == 143 && s.hash == UINT32_C(0xeccfdb8b));
+    memset(top, 0x80, NK_LITE_SCREEN_BYTES);
+    s = nk_lite_sample_top(top);
+    CHECK(s.nonblack == 144 && s.different == 0);
+}
+
 static void test_pad(void) {
     const uint32_t masks[] = {0x2000,0x4000,0x0001,0x0008,0x0020,0x0080,
                               0x0010,0x0040,0x0200,0x0100,0x1000,0x8000};
@@ -103,7 +121,9 @@ int main(void) {
         test_frame(format, 513);
     }
     test_pad();
+    test_scanout_sample();
     printf("PASS: 4 formats x 4 strides, 6 anchors and 5600 bar pixels each, "
-           "%u accepted/%u submitted; keys, pulses, stick and quit chord\n", records, submissions);
+           "%u accepted/%u submitted; 16x9 scanout probe, keys, pulses, stick and quit chord\n",
+           records, submissions);
     return 0;
 }

@@ -382,6 +382,7 @@ int sr_coro_thread_stack_calls_switch(void) { return 0; }
 #include <3ds/result.h>
 #include <3ds/svc.h>
 #include <3ds/synchronization.h>
+#include <limits.h>
 #include <malloc.h>
 #else
 #if !defined(SR_CORO_ASM)
@@ -589,6 +590,19 @@ static _Thread_local size_t s_retired_peak;
 static _Thread_local size_t s_guest_min_free = SIZE_MAX;
 static _Thread_local unsigned long s_guest_observations, s_main_observations;
 static _Thread_local int s_on_main_call;
+static _Thread_local struct {
+    unsigned long created, entered, scheduler_switches, scheduler_resumes;
+    unsigned long teardown_started, released;
+} s_coro_lifetime;
+
+static void ctr_note_coro_event(unsigned long *count, const char *event) {
+    if (*count == 0) {
+        fprintf(stderr, "LITE_CORO_FIRST event=%s\n", event);
+        fflush(stderr);
+    }
+    if (*count < ULONG_MAX) ++*count;
+}
+
 /* A synchronous host call needs at least the dispatcher's established
  * report/unwind headroom on the main stack as well. */
 #define SR_CTR_MAIN_CALL_HEADROOM ((size_t)128u << 10)
@@ -783,6 +797,12 @@ void sr_coro_3ds_stack_stats(SrCoro3dsStackStats *out) {
         out->main_min_free = s_main->stack_size - s_main->observed_peak;
         out->main_observations = s_main_observations;
     }
+    /* Lite takes this snapshot from its exit log handler. */
+    fprintf(stderr, "LITE_CORO_TOTAL created=%lu entered=%lu scheduler_switches=%lu scheduler_resumes=%lu"
+                    " teardown_started=%lu released=%lu live=%zu\n",
+            s_coro_lifetime.created, s_coro_lifetime.entered, s_coro_lifetime.scheduler_switches,
+            s_coro_lifetime.scheduler_resumes, s_coro_lifetime.teardown_started,
+            s_coro_lifetime.released, out->guest_live);
 }
 #endif
 
@@ -856,6 +876,9 @@ int sr_coro_stack_top(uintptr_t *top_out) {
  * is running from s_current (set by sr_coro_switch immediately before the first resume). */
 static void coro_trampoline(void) {
     SrCoro *c = s_current;
+#if defined(__3DS__)
+    ctr_note_coro_event(&s_coro_lifetime.entered, "entered");
+#endif
     c->fn(c->arg);
     /* A body returning violates the sr_coro contract (sched.c's coro_body never returns).
      * Spinning here would burn a host core and falling off the trampoline would resume an
@@ -1001,6 +1024,7 @@ SrCoro *sr_coro_create(SrCoroFn fn, void *arg, size_t stack_size) {
 #if defined(__3DS__)
     c->next = s_children;
     s_children = c;
+    ctr_note_coro_event(&s_coro_lifetime.created, "created");
 #endif
 #else
     if (getcontext(&c->ctx) != 0) { munmap(c->map, c->map_size); free(c); return NULL; }
@@ -1021,11 +1045,17 @@ void sr_coro_switch(SrCoro *to) {
 #if defined(__3DS__)
     size_t remaining;
     (void)sr_coro_stack_remaining(&remaining);
+    if (from == s_main)
+        ctr_note_coro_event(&s_coro_lifetime.scheduler_switches, "scheduler_switch");
 #endif
     LC_SWITCH(from, to, 1);
     s_current = to;
 #if defined(SR_CORO_ASM)
     sr_coro_stack_switch(&from->sp, to->sp);
+#if defined(__3DS__)
+    if (from == s_main)
+        ctr_note_coro_event(&s_coro_lifetime.scheduler_resumes, "scheduler_resume");
+#endif
 #else
     swapcontext(&from->ctx, &to->ctx);
 #endif
@@ -1039,10 +1069,13 @@ void sr_coro_destroy(SrCoro *c) {
     SrCoro **link = &s_children;
     while (*link && *link != c) link = &(*link)->next;
     if (!*link) return;
+    ctr_note_coro_event(&s_coro_lifetime.teardown_started, "teardown");
     *link = c->next;
     size_t peak = ctr_observe_peak(c);
     if (peak > s_retired_peak) s_retired_peak = peak;
     ctr_release_stack(c);
+    ctr_note_coro_event(&s_coro_lifetime.released,
+                        "released alias_state=free alias_perm=0 backing_state=private backing_perm=3");
 #else
     if (c->map && c->map != MAP_FAILED && !c->is_main) munmap(c->map, c->map_size);
 #endif
