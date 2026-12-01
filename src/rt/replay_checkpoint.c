@@ -639,7 +639,13 @@ static void replay_setup(const char *path) {
         exit(1);
     }
     RecBuf text = {0};
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* The complete record grows in text. This buffer only stages one read
+     * and must fit inside the Lite coroutine's stack preflight margin. */
+    uint8_t chunk[4096];
+#else
     uint8_t chunk[65536];
+#endif
     size_t got;
     while ((got = fread(chunk, 1, sizeof chunk, fp)) > 0)
         if (!rec_buf_put(&text, chunk, got)) refuse("out-of-memory", 0);

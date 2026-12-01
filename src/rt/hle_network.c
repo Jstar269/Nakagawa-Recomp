@@ -398,11 +398,18 @@ typedef struct AdhocScanEntry {
     int mode;
 } AdhocScanEntry;
 
+#ifndef __3DS__
 static NkAdhocTransport *s_adhoc_test_transport;
 static NkAdhocRelayClient *s_adhoc_relay_client;
+#endif
 static NkAdhocTransport *s_adhoc_active_transport;
 static int s_adhoc_exit_hooked;
 
+/* Lite has no relay host or transport injection. Route every guest call through
+ * its normal offline path, even if a desktop launch environment is present. */
+#ifdef __3DS__
+#define adhoc_online_mode() 0
+#else
 void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t) {
     s_adhoc_test_transport = t;
 }
@@ -464,6 +471,8 @@ static int adhoc_online_mode(void) {
     if (!en || strcmp(en, "1") != 0) return 0;
     return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL) ? 1 : 0;
 }
+
+#endif
 
 static uint32_t hle_adhoc_refuse_offline(CpuState *s) {
     return hle_controlled_refusal(s, 0x80010086u);
@@ -585,6 +594,9 @@ static void adhoc_detach_transport_slots(void);
  * lost lobby (#1139). The lobby pump, the socket pump and each socket open call this. Once it has
  * run, the relay client opens nothing again (its opens and login answer NK_NET_DEAD) and every
  * socket the game holds answers DISCONNECTED. */
+#ifdef __3DS__
+#define adhoc_apply_turn_off() ((void)0)
+#else
 static void adhoc_apply_turn_off(void) {
     if (!s_adhoc_relay_client || nk_relay_client_is_shut_down(s_adhoc_relay_client)) return;
     if (!adhoc_turned_off()) return;
@@ -595,16 +607,20 @@ static void adhoc_apply_turn_off(void) {
                     "the game's sockets answer DISCONNECTED and no new one is opened\n");
 }
 
+#endif
+
 static void adhoc_release_transport(void) {
     adhoc_detach_transport_slots();
     if (s_adhoc_active_transport && s_adhoc_active_transport->ops &&
         s_adhoc_active_transport->ops->logout) {
         (void)s_adhoc_active_transport->ops->logout(s_adhoc_active_transport);
     }
+#ifndef __3DS__
     if (s_adhoc_relay_client) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
     }
+#endif
     s_adhoc_active_transport = NULL;
     memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
     memset(s_adhoc_scans, 0, sizeof(s_adhoc_scans));
@@ -771,6 +787,7 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
     }
 }
 
+#ifndef __3DS__
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
@@ -936,6 +953,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
 /* The library's thread: shows a scan's state, delivers each event when it is due, and otherwise
  * waits. Handlers registered when an event is delivered receive it, in handler-id order (with
  * more than one handler the order is UNMEASURED). */
+#endif
 static void adhocctl_thread_body(CpuState *s, void *arg) {
     const uint32_t gen = (uint32_t)(uintptr_t)arg;
     const uint32_t sp = s->r[29], gp = s->r[28];
@@ -952,6 +970,7 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
             s_adhocctl.scan_shown = 1;
             s_adhocctl.state = 2;
         }
+#ifndef __3DS__
         if (s_adhocctl.online_active) {
             if (s_adhocctl.request == ADHOCCTL_REQ_DISCONNECT &&
                 sched_vtime_us() >= s_adhocctl.request_due) {
@@ -970,6 +989,7 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
             }
             continue;
         }
+#endif
         if (s_adhocctl.request != ADHOCCTL_REQ_NONE && sched_vtime_us() >= s_adhocctl.request_due) {
             int event;
             switch (s_adhocctl.request) {
@@ -1019,6 +1039,7 @@ static void adhoc_log_ppsspp_tier_once(void) {
 }
 
 /* PPSSPP-derived, not PSP-measured: attach NkAdhocTransport and log in using profile MAC/nick. */
+#ifndef __3DS__
 static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *out_err) {
     adhoc_log_ppsspp_tier_once();
     if (out_err) *out_err = SCE_NET_ERROR_INTERNAL;
@@ -1095,6 +1116,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
 }
 
 /* sceNetAdhocctlInit(int stacksize, int priority, const SceNetAdhocctlAdhocId *id). */
+#endif
 static uint32_t h_NetAdhocctlInit(CpuState *s) {
     const uint32_t stack = A0, id = A2;
     const int priority = (int)A1;
@@ -1129,9 +1151,11 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     const int online = adhoc_online_mode();
     uint8_t id_bytes[13];
     for (uint32_t i = 0; i < 13u; i++) id_bytes[i] = MEM_R8(id + i);
+#ifndef __3DS__
     uint32_t attach_err = SCE_NET_ERROR_INTERNAL;
     if (online && !adhocctl_attach_online_transport(id_bytes, &attach_err)) return attach_err;
 
+#endif
     /* The product is not checked: an upper-case and a lower-case first letter are both accepted
      * (adhocctl.expected:13, 18); other spellings are UNMEASURED and accepted the same way. */
     const uint32_t gen = s_adhocctl.gen + 1u;
@@ -1310,6 +1334,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
         memcpy(s_adhocctl.group, group, sizeof(group));
         s_adhocctl.group_null = group_addr == 0u;
     }
+#ifndef __3DS__
     if (s_adhocctl.online_active && s_adhoc_active_transport && s_adhoc_active_transport->ops) {
         NkAdhocTransport *t = s_adhoc_active_transport;
         int trc = NK_NET_OK;
@@ -1338,6 +1363,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
         sched_service_kick(s_adhocctl.thread_uid);
         return 0u;
     }
+#endif
     const uint32_t delay = request == ADHOCCTL_REQ_CREATE  ? ADHOCCTL_CREATE_US
                          : request == ADHOCCTL_REQ_CONNECT ? ADHOCCTL_CONNECT_US
                                                            : ADHOCCTL_SCAN_US;
@@ -3919,12 +3945,14 @@ void hle_net_reset(void) {
     const uint32_t gen = s_adhocctl.gen + 1u;
     memset(&s_adhocctl, 0, sizeof(s_adhocctl));
     s_adhocctl.gen = gen;
+#ifndef __3DS__
     /* A run reads SR_ADHOC_OFF_FILE again (the selftests change it between cases). */
     free(s_adhoc_off_path);
     s_adhoc_off_path = NULL;
     s_adhoc_off_state = 0;
     s_adhoc_turned_off = 0;
     s_adhoc_off_next_ms = 0u;
+#endif
 }
 int sr_hle_test_adhocctl_state(void) { return s_adhocctl.inited ? s_adhocctl.state : -1; }
 uint32_t sr_hle_test_adhocctl_thread(void) { return s_adhocctl.thread_uid; }

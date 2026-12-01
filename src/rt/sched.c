@@ -1932,6 +1932,33 @@ static uint64_t scheduler_deadline_after(uint64_t delta) {
     return delta > UINT64_MAX - s_vtime_us ? UINT64_MAX : s_vtime_us + delta;
 }
 
+#if defined(__3DS__) || defined(SR_SCHED_TEST_DISPLAY_MATH)
+/* Three periods are exactly 50050 us. Split the phase before multiplication so
+ * even UINT64_MAX periods advance the remainder correctly at a saturated clock. */
+static uint64_t scheduler_vblank_delta_64(uint64_t count, uint32_t rem,
+                                         uint32_t *new_rem) {
+    uint64_t phase = (uint64_t)rem + (count % 3u) * 20000u;
+    uint64_t carry = count / 3u + phase / 60000u;
+    if (new_rem) *new_rem = (uint32_t)(phase % 60000u);
+    if (count > (UINT64_MAX - carry) / SR_DISPLAY_PERIOD_US) return UINT64_MAX;
+    return count * SR_DISPLAY_PERIOD_US + carry;
+}
+
+/* For a normalized phase, delta(n) = floor((50050*n + rem/20000)/3).
+ * Count the edges through distance by solving delta(n) > distance for the
+ * first n. Divide distance first so 3*distance never overflows. */
+static uint64_t scheduler_vblank_count_64(uint64_t distance, uint32_t rem) {
+    const uint32_t three_periods = 3u * SR_DISPLAY_PERIOD_US + 1u;
+    uint32_t tail = (uint32_t)(distance % three_periods) * 3u + 2u - rem / 20000u;
+    return (distance / three_periods) * 3u + tail / three_periods + 1u;
+}
+#endif
+
+#ifdef __3DS__
+typedef uint64_t SchedulerVblankDelta;
+#define scheduler_vblank_delta scheduler_vblank_delta_64
+#else
+typedef __uint128_t SchedulerVblankDelta;
 /* Return the exact rational 59.94-Hz guest-time increment for `count` source
  * periods, preserving the carry phase used by the one-period path.  The 128-bit
  * intermediate is available in the supported GCC/Clang builds and keeps a
@@ -1943,12 +1970,13 @@ static __uint128_t scheduler_vblank_delta(uint64_t count, uint32_t rem,
     if (new_rem) *new_rem = (uint32_t)(phase % 60000u);
     return (__uint128_t)count * SR_DISPLAY_PERIOD_US + phase / 60000u;
 }
+#endif
 
 static void scheduler_advance_vblank_deadlines(uint64_t count) {
     if (!count || s_vbl_next_us == UINT64_MAX) return;
     uint32_t new_rem;
-    __uint128_t delta = scheduler_vblank_delta(count, s_vbl_event_period_rem, &new_rem);
-    if (delta >= (__uint128_t)(UINT64_MAX - s_vbl_next_us))
+    SchedulerVblankDelta delta = scheduler_vblank_delta(count, s_vbl_event_period_rem, &new_rem);
+    if (delta >= (UINT64_MAX - s_vbl_next_us))
         s_vbl_next_us = UINT64_MAX;
     else
         s_vbl_next_us += (uint64_t)delta;
@@ -1968,6 +1996,9 @@ static void scheduler_latch_due_events(void) {
     while (s_vtime_us >= s_vbl_next_us && s_vbl_next_us != UINT64_MAX) {
         sched_raise_interrupt(SCHED_INTR_VBLANK);
         uint64_t distance = s_vtime_us - s_vbl_next_us;
+#ifdef __3DS__
+        uint64_t count = scheduler_vblank_count_64(distance, s_vbl_event_period_rem);
+#else
         const __uint128_t period_numerator = (__uint128_t)1001000000u;
         __uint128_t numerator = ((__uint128_t)distance + 1u) * 60000u;
         uint64_t count = (uint64_t)((numerator + period_numerator - 1u) /
@@ -1981,6 +2012,7 @@ static void scheduler_latch_due_events(void) {
         while (count > 1u &&
                scheduler_vblank_delta(count - 1u, s_vbl_event_period_rem, NULL) > distance)
             count--;
+#endif
         /* Separate the two concepts the source owns: the elapsed display period
          * count (guest-visible VCOUNT, advanced at source-latch boundaries)
          * advances by `count`, and the serviced VBLANK event is a COUNT of
@@ -2004,10 +2036,10 @@ static void scheduler_latch_due_events(void) {
          * a quarter of a display period up to three.  No N-period catch-up is
          * applied, and no increment at all when no period became pending. */
         if (s_interrupts_enabled) {
-            __uint128_t last_edge_offset = scheduler_vblank_delta(
+            SchedulerVblankDelta last_edge_offset = scheduler_vblank_delta(
                 count - 1u, s_vbl_event_period_rem, NULL);
             s_vbl_edge_us = last_edge_offset >
-                                    (__uint128_t)(UINT64_MAX - s_vbl_next_us)
+                                    (UINT64_MAX - s_vbl_next_us)
                                 ? UINT64_MAX
                                 : s_vbl_next_us + (uint64_t)last_edge_offset;
             s_vbl_edge_valid = 1;
@@ -5094,11 +5126,24 @@ void sched_vtime_refresh(void) {
  * measured band. See sched_display_is_vblank(). */
 #define SCHED_DISPLAY_VBLANK_WINDOW_US 729u
 
+#if defined(__3DS__) || defined(SR_SCHED_TEST_DISPLAY_MATH)
+static uint64_t scheduler_hcount_total_64(uint64_t time_us) {
+    const uint32_t scale = 60u * SCHED_DISPLAY_HCOUNT_PER_FRAME;
+    /* scale < denominator, so the full result fits, as does the scaled remainder. */
+    return (time_us / SCHED_DISPLAY_FRAME_NUMERATOR) * scale +
+           (time_us % SCHED_DISPLAY_FRAME_NUMERATOR) * scale / SCHED_DISPLAY_FRAME_NUMERATOR;
+}
+#endif
+
 static uint64_t scheduler_display_hcount_total(void) {
+#ifdef __3DS__
+    return scheduler_hcount_total_64(s_vtime_us);
+#else
     __uint128_t numerator = (__uint128_t)s_vtime_us * 60u *
                             SCHED_DISPLAY_HCOUNT_PER_FRAME;
     __uint128_t total = numerator / SCHED_DISPLAY_FRAME_NUMERATOR;
     return total > UINT64_MAX ? UINT64_MAX : (uint64_t)total;
+#endif
 }
 
 uint32_t sched_display_current_hcount(void) {
@@ -6226,6 +6271,12 @@ static int sched_pause_run(void) {
  * loop ends, and SCHED_RUN_NO_ENTRY_THREAD when the entry thread could not be created, so the
  * driver ends that run with a failure status instead of a clean exit. */
 int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
+#ifdef __3DS__
+    if (!s_sched_coro) {
+        fprintf(stderr, "LITE_SCHEDULER_STACK_UNAVAILABLE\n");
+        return SCHED_RUN_NO_ENTRY_THREAD;
+    }
+#endif
     sched_pause_script_load();
     uint32_t uid = sched_create_thread_ex(entry, s_module_start_priority,
                                           s_module_start_stack_size, s_module_start_attr,
@@ -6381,7 +6432,13 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                         "-- cannot continue\n",
                         t->uid, t->entry);
                 fflush(stderr);
+#ifdef __3DS__
+                fprintf(stderr, "LITE_GUEST_STACK_UNAVAILABLE uid=0x%x bytes=%zu\n",
+                        t->uid, SR_GUEST_CORO_STACK_SIZE);
+                exit(EXIT_FAILURE);
+#else
                 abort();
+#endif
             }
             /* The new stack may reuse the range of one released earlier, which a cached
              * direct-call host-stack window could still describe (#855, recomp.h). */

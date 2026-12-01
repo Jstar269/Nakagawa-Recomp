@@ -765,6 +765,111 @@ class NativeHostSetupGuardTests(unittest.TestCase):
         self.assertFalse(objects.exists(), "a failed setUpClass left its object directory in temp")
 
 
+class LiteCoroutineGuardTests(unittest.TestCase):
+    """Exercise the guard backend against a synthetic same-process page map."""
+
+    def test_guard_creation_refusal_and_release(self) -> None:
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not compiler:
+            self.skipTest("C compiler unavailable")
+        source = (ROOT / "src/rt/sr_coro.c").read_text(encoding="utf-8")
+        helpers = "\n".join(_function_body(source, head) for head in (
+            "static int ctr_check_span(", "static void ctr_release_stack(",
+            "static int ctr_allocate_stack(", "static size_t ctr_observe_peak(",
+        ))
+        harness = r"""
+#include "sr_coro.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { SR_CTR_PAGE_BYTES = 4096, SR_CTR_STACK_PATTERN = 0xab, MEMPERM_READWRITE = 3 };
+enum { MEMOP_MAP, MEMOP_UNMAP };
+typedef enum { MEMSTATE_PRIVATE, MEMSTATE_ALIAS, MEMSTATE_ALIASED } MemState;
+typedef struct { uintptr_t base_addr; size_t size; uint32_t perm; MemState state; } MemInfo;
+typedef int PageInfo;
+typedef int Result;
+#define R_FAILED(x) ((x) < 0)
+struct SrCoro { void *map, *stack, *guard_alias; size_t map_size, stack_size, observed_peak; };
+static size_t s_guest_min_free = SIZE_MAX;
+static unsigned long s_guest_observations;
+static unsigned char storage[SR_CORO_STACK_GUARD_BYTES + SR_CTR_PAGE_BYTES];
+static uintptr_t alias = 0x10000000u;
+static int mapped, released, defect;
+static void *memalign(size_t alignment, size_t bytes) {
+    return alignment == SR_CTR_PAGE_BYTES && bytes == sizeof storage ? storage : NULL;
+}
+static void release_bytes(void *p) { if (p != storage || mapped) exit(7); ++released; }
+#define free release_bytes
+static void *mappableAlloc(size_t n) { return n == SR_CORO_STACK_GUARD_BYTES ? (void *)alias : NULL; }
+static void mappableFree(void *p) { if ((uintptr_t)p != alias || mapped) exit(8); }
+static Result svcControlMemory(uint32_t *out, uintptr_t dst, uintptr_t src, size_t n, int op, int perm) {
+    if (dst != alias || src != (uintptr_t)storage || n != SR_CORO_STACK_GUARD_BYTES) return -1;
+    if (op == MEMOP_MAP && (mapped || perm != MEMPERM_READWRITE || defect == 1)) return -1;
+    if (op == MEMOP_UNMAP && (!mapped || defect == 4 || (defect == 6 && perm != 0))) return -1;
+    *out = defect == 5 && op == MEMOP_MAP ? 0 : (uint32_t)dst;
+    mapped = op == MEMOP_MAP;
+    return 0;
+}
+static Result svcQueryMemory(MemInfo *info, PageInfo *page, uintptr_t p) {
+    (void)page;
+    size_t offset = p - (uintptr_t)storage;
+    if (p >= alias && p - alias < SR_CORO_STACK_GUARD_BYTES && mapped) {
+        *info = (MemInfo){alias, SR_CORO_STACK_GUARD_BYTES, MEMPERM_READWRITE, MEMSTATE_ALIAS};
+        return 0;
+    }
+    if (offset >= sizeof storage) return -1;
+    /* Return one page at a time, including a single unprotected last guard page. */
+    info->base_addr = (uintptr_t)storage + (offset / SR_CTR_PAGE_BYTES) * SR_CTR_PAGE_BYTES;
+    info->size = SR_CTR_PAGE_BYTES;
+    info->perm = MEMPERM_READWRITE;
+    info->state = MEMSTATE_PRIVATE;
+    if (defect == 3 && offset >= SR_CORO_STACK_GUARD_BYTES) info->state = MEMSTATE_ALIAS;
+    if (mapped && offset < SR_CORO_STACK_GUARD_BYTES) {
+        info->state = MEMSTATE_ALIASED;
+        if (!(defect == 2 && offset == SR_CORO_STACK_GUARD_BYTES - SR_CTR_PAGE_BYTES)) info->perm = 0;
+    }
+    return 0;
+}
+"""
+        main = r"""
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    defect = atoi(argv[1]);
+    SrCoro c = {0};
+    c.stack_size = SR_CTR_PAGE_BYTES;
+    if (ctr_allocate_stack(&c)) {
+        if (defect == 1 || defect == 2 || defect == 3) return 3;
+        if (c.stack != storage + SR_CORO_STACK_GUARD_BYTES || !mapped) return 5;
+        ((uint8_t *)c.stack)[c.stack_size - 192] = 0;
+        if (ctr_observe_peak(&c) != 192 || s_guest_min_free != c.stack_size - 192) return 6;
+        ctr_release_stack(&c);
+    } else if (!defect || defect >= 4) return 9;
+    return released == 1 && !mapped ? 0 : 10;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            code = directory / "guard.c"
+            exe = directory / "guard.exe"
+            code.write_text(harness + helpers + main, encoding="utf-8")
+            build = subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                                    f"-I{ROOT / 'src/rt'}", str(code), "-o", str(exe)],
+                                   capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            for defect, status, diagnostic in (
+                (0, 0, ""), (1, 0, "LITE_STACK_GUARD_MAPPING_UNAVAILABLE"),
+                (2, 0, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE"),
+                (3, 0, "LITE_STACK_BACKING_PERMISSIONS_UNAVAILABLE"),
+                (4, 1, "LITE_STACK_GUARD_UNMAP_FAILED"), (5, 0, ""), (6, 0, ""),
+            ):
+                with self.subTest(defect=defect):
+                    run = subprocess.run([str(exe), str(defect)], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, status, run.stderr)
+                    self.assertIn(diagnostic, run.stderr)
+
+
 class CoroutineAsmTargetTests(unittest.TestCase):
     """The stack-switch routine in src/rt/sr_coro.c, assembled for each object format it
     serves: ELF for Linux and Android, Mach-O for macOS (#329). Mach-O prefixes C names with an
@@ -776,6 +881,7 @@ class CoroutineAsmTargetTests(unittest.TestCase):
     asks for the routine, as `make coro-selftest-asm` does."""
 
     TARGETS = {
+        "armv6k-none-eabihf": ("sr_coro_stack_switch", "sr_coro_call_with_stack"),
         "arm64-apple-macos11": ("_sr_coro_stack_switch", "_sr_coro_call_with_stack"),
         "x86_64-apple-macos11": ("_sr_coro_stack_switch", "_sr_coro_call_with_stack"),
         "aarch64-linux-android29": ("sr_coro_stack_switch", "sr_coro_call_with_stack"),
@@ -810,6 +916,8 @@ class CoroutineAsmTargetTests(unittest.TestCase):
             (stubs / header).parent.mkdir(parents=True, exist_ok=True)
             (stubs / header).touch()
         selection = ["-DSR_CORO_BACKEND_ASM"] if target.endswith("-linux-gnu") else []
+        if target == "armv6k-none-eabihf":
+            selection = ["-D__3DS__", "-mfpu=vfp", "-mfloat-abi=hard"]
         completed = subprocess.run(
             [self.clang, f"--target={target}", "-E", "-P", "-nostdinc", f"-I{stubs}",
              f"-I{ROOT / 'src' / 'rt'}", *selection, str(source)],
@@ -831,7 +939,8 @@ class CoroutineAsmTargetTests(unittest.TestCase):
                 self.assertTrue(assembly, f"{target} selects no stack-switch routine")
                 (directory / "coro.s").write_text(assembly, encoding="utf-8")
                 assembled = subprocess.run(
-                    [self.clang, f"--target={target}", "-c", str(directory / "coro.s"),
+                    [self.clang, f"--target={target}", *(["-mfpu=vfp"] if target.startswith("armv6k") else []),
+                     "-c", str(directory / "coro.s"),
                      "-o", str(directory / "coro.o")],
                     capture_output=True, text=True, check=False,
                 )

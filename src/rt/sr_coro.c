@@ -364,19 +364,32 @@ int sr_coro_thread_stack_calls_switch(void) { return 0; }
  * marks all three deprecated, so Android and macOS (#329) use the stack-switch routine below.
  * SR_CORO_BACKEND_ASM selects it on another POSIX host too, which is how a Linux build exercises
  * that path (make coro-selftest-asm). */
-#if defined(__ANDROID__) || defined(__APPLE__) || defined(SR_CORO_BACKEND_ASM)
+#if defined(__3DS__)
+#if !defined(__arm__) || !defined(__ARM_PCS_VFP)
+#error "The New 3DS coroutine backend requires the ARM hard-float ABI"
+#endif
+#define SR_CORO_ASM 1
+#elif defined(__ANDROID__) || defined(__APPLE__) || defined(SR_CORO_BACKEND_ASM)
 #define SR_CORO_ASM 1
 #if !defined(__x86_64__) && !defined(__aarch64__)
 #error "sr_coro: the stack-switch backend supports x86-64 (System V ABI) and AArch64 (AAPCS64) only"
 #endif
 #endif
 
+#if defined(__3DS__)
+#include <3ds/allocator/mappable.h>
+#include <3ds/os.h>
+#include <3ds/result.h>
+#include <3ds/svc.h>
+#include <malloc.h>
+#else
 #if !defined(SR_CORO_ASM)
 #include <ucontext.h>
 #endif
 #include <sys/mman.h>
 #include <pthread.h>
 #include <unistd.h>
+#endif
 #include <string.h>
 
 #if defined(SR_CORO_ASM)
@@ -451,6 +464,39 @@ __asm__(
     "    popq %rbp\n"
     "    ret\n"
     SR_CORO_ASM_END(sr_coro_call_with_stack));
+#elif defined(__3DS__)
+/* AAPCS32 frame (104 bytes, 8-byte aligned): d8-d15, FPSCR, r4-r11, lr. */
+#define SR_CORO_FRAME_BYTES 104u
+__asm__(
+    ".pushsection .text.sr_coro_switch_arm,\"ax\",%progbits\n"
+    ".syntax unified\n.arm\n.p2align 2\n"
+    SR_CORO_ASM_BEGIN(sr_coro_stack_switch, "%function")
+    "    push {r4-r11,lr}\n"
+    "    vmrs r2, fpscr\n"
+    "    push {r2}\n"
+    "    vpush {d8-d15}\n"
+    "    str sp, [r0]\n"
+    "    mov sp, r1\n"
+    "    vpop {d8-d15}\n"
+    "    pop {r2}\n"
+    "    vmsr fpscr, r2\n"
+    "    pop {r4-r11,pc}\n"
+    SR_CORO_ASM_END(sr_coro_stack_switch)
+    SR_CORO_ASM_BEGIN(sr_coro_call_with_stack, "%function")
+    "    push {r4,lr}\n"
+    "    mov r4, sp\n"
+    "    mov ip, r0\n"
+    "    mov r0, r1\n"
+    "    mov sp, r2\n"
+    "    blx ip\n"
+    "    mov sp, r4\n"
+    "    pop {r4,pc}\n"
+    SR_CORO_ASM_END(sr_coro_call_with_stack)
+    ".popsection\n"
+#ifdef __thumb__
+    ".thumb\n"
+#endif
+);
 #else
 /* Frame, from the saved stack pointer up: x19..x28, x29 (frame pointer), x30 (return address),
  * d8..d15, FPCR, padding to keep the stack pointer 16-byte aligned. */
@@ -520,6 +566,11 @@ struct SrCoro {
     size_t    stack_size;  /* usable bytes */
     void     *map;         /* the whole mapping, guard band included (created coroutines) */
     size_t    map_size;
+#if defined(__3DS__)
+    void     *guard_alias;
+    size_t    observed_peak;
+    struct SrCoro *next;
+#endif
     int       is_main;
 };
 
@@ -528,6 +579,140 @@ static _Thread_local SrCoro *s_main;    /* the adopted scheduler coroutine (park
 
 SrCoro *sr_coro_current(void) { return s_current; }
 
+#if defined(__3DS__)
+/* The SDK's initSystem places its main stack at __ctru_heap and rounds its
+ * high end up to eight bytes before installing the newlib heap cursor. */
+extern uint32_t __ctru_heap, __stacksize__;
+static _Thread_local SrCoro *s_children;
+static _Thread_local size_t s_retired_peak;
+static _Thread_local size_t s_guest_min_free = SIZE_MAX;
+static _Thread_local unsigned long s_guest_observations, s_main_observations;
+static _Thread_local int s_on_main_call;
+/* A synchronous host call needs at least the dispatcher's established
+ * report/unwind headroom on the main stack as well. */
+#define SR_CTR_MAIN_CALL_HEADROOM ((size_t)128u << 10)
+#define SR_CTR_PAGE_BYTES 0x1000u
+#define SR_CTR_STACK_PATTERN 0xabu
+_Static_assert(SR_CORO_STACK_GUARD_BYTES % SR_CTR_PAGE_BYTES == 0, "guard must span whole pages");
+_Static_assert(SR_GUEST_CORO_STACK_SIZE > SR_CTR_MAIN_CALL_HEADROOM, "guest stack must fit the dispatch unwind margin");
+
+static int ctr_check_span(uintptr_t first, size_t bytes, uint32_t permissions, MemState state) {
+    if (bytes && bytes - 1u > UINTPTR_MAX - first) return 0;
+    while (bytes) {
+        MemInfo info;
+        PageInfo page;
+        if (R_FAILED(svcQueryMemory(&info, &page, first)) || info.perm != permissions ||
+            info.state != state || first < info.base_addr || first - info.base_addr >= info.size)
+            return 0;
+        size_t in_region = info.size - (first - info.base_addr);
+        if (in_region >= bytes) return 1;
+        bytes -= in_region;
+        first += in_region;
+    }
+    return 1;
+}
+
+static void ctr_release_stack(SrCoro *c) {
+    if (c->guard_alias) {
+        uint32_t out;
+        uintptr_t alias = (uintptr_t)c->guard_alias, source = (uintptr_t)c->map;
+        size_t guard = SR_CORO_STACK_GUARD_BYTES;
+        Result rc = svcControlMemory(&out, alias, source, guard, MEMOP_UNMAP, MEMPERM_READWRITE);
+        /* libctru also documents zero as the unmapping permission. Retry only
+         * if the unsuccessful call left our original mirror intact. */
+        if (R_FAILED(rc) && ctr_check_span(source, guard, 0, MEMSTATE_ALIASED) &&
+            ctr_check_span(alias, guard, MEMPERM_READWRITE, MEMSTATE_ALIAS))
+            rc = svcControlMemory(&out, alias, source, guard, MEMOP_UNMAP, 0);
+        if (R_FAILED(rc) || !ctr_check_span((uintptr_t)c->map, SR_CORO_STACK_GUARD_BYTES,
+                                            MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
+            fprintf(stderr, "LITE_STACK_GUARD_UNMAP_FAILED rc=0x%08lx\n", (unsigned long)rc);
+            exit(EXIT_FAILURE);
+        }
+        mappableFree(c->guard_alias);
+    }
+    free(c->map);
+}
+
+static int ctr_allocate_stack(SrCoro *c) {
+    const size_t guard = SR_CORO_STACK_GUARD_BYTES;
+    if (!c->stack_size || c->stack_size > SIZE_MAX - guard - (SR_CTR_PAGE_BYTES - 1u)) {
+        fprintf(stderr, "LITE_STACK_SIZE_INVALID bytes=%zu\n", c->stack_size);
+        return 0;
+    }
+    c->map_size = (guard + c->stack_size + SR_CTR_PAGE_BYTES - 1u) & ~(SR_CTR_PAGE_BYTES - 1u);
+    c->map = memalign(SR_CTR_PAGE_BYTES, c->map_size);
+    if (!c->map) {
+        fprintf(stderr, "LITE_STACK_ALLOCATION_FAILED bytes=%zu\n", c->map_size);
+        return 0;
+    }
+    /* MAP takes previously unaliased RW regular-heap pages. While the alias
+     * lives the original lower band must have no access. Verify the reported
+     * state of every region before a single guest frame can run here. */
+    void *alias = mappableAlloc(guard);
+    uint32_t out;
+    if (!alias || !ctr_check_span((uintptr_t)c->map, c->map_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
+        fprintf(stderr, "%s\n", alias ? "LITE_STACK_BACKING_PERMISSIONS_UNAVAILABLE" :
+                                      "LITE_STACK_GUARD_ADDRESS_UNAVAILABLE");
+        free(c->map);
+        return 0;
+    }
+    Result rc = svcControlMemory(&out, (uintptr_t)alias, (uintptr_t)c->map,
+                                 guard, MEMOP_MAP, MEMPERM_READWRITE);
+    if (R_FAILED(rc)) {
+        fprintf(stderr, "LITE_STACK_GUARD_MAPPING_UNAVAILABLE rc=0x%08lx\n", (unsigned long)rc);
+        free(c->map);
+        return 0;
+    }
+    /* MAP targets the specified virtual address. The descriptor queries
+     * establish the result even when the SVC's auxiliary output is unused. */
+    c->guard_alias = alias;
+    if (!ctr_check_span((uintptr_t)alias, guard, MEMPERM_READWRITE, MEMSTATE_ALIAS) ||
+        !ctr_check_span((uintptr_t)c->map, guard, 0, MEMSTATE_ALIASED) ||
+        !ctr_check_span((uintptr_t)c->map + guard, c->stack_size, MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
+        fprintf(stderr, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE\n");
+        ctr_release_stack(c);
+        return 0;
+    }
+    c->stack = (unsigned char *)c->map + guard;
+    memset(c->stack, SR_CTR_STACK_PATTERN, c->stack_size);
+    return 1;
+}
+
+/* Painted bytes and SP observations are high-water evidence for the running
+ * workload. Neither establishes a bound on future calls. */
+static size_t ctr_observe_peak(SrCoro *c) {
+    const unsigned char *p = c->stack;
+    size_t clean = 0, limit = c->stack_size - c->observed_peak;
+    while (clean < limit && p[clean] == SR_CTR_STACK_PATTERN) ++clean;
+    c->observed_peak = c->stack_size - clean;
+    if (clean < s_guest_min_free) s_guest_min_free = clean;
+    ++s_guest_observations;
+    return c->observed_peak;
+}
+
+void sr_coro_3ds_stack_stats(SrCoro3dsStackStats *out) {
+    if (!out) return;
+    size_t remaining;
+    (void)sr_coro_stack_remaining(&remaining);
+    *out = (SrCoro3dsStackStats){0};
+    out->guest_budget = SR_GUEST_CORO_STACK_SIZE;
+    out->guest_peak = s_retired_peak;
+    for (SrCoro *c = s_children; c; c = c->next) {
+        size_t peak = ctr_observe_peak(c);
+        if (peak > out->guest_peak) out->guest_peak = peak;
+        ++out->guest_live;
+    }
+    out->guest_min_free = s_guest_min_free == SIZE_MAX ? 0 : s_guest_min_free;
+    out->guest_observations = s_guest_observations;
+    if (s_main) {
+        out->main_budget = s_main->stack_size;
+        out->main_peak = s_main->observed_peak;
+        out->main_min_free = s_main->stack_size - s_main->observed_peak;
+        out->main_observations = s_main_observations;
+    }
+}
+#endif
+
 int sr_coro_stack_remaining(size_t *remaining_out) {
     volatile unsigned char marker = 0;
     uintptr_t current = (uintptr_t)&marker;
@@ -535,6 +720,12 @@ int sr_coro_stack_remaining(size_t *remaining_out) {
     size_t stack_size = 0;
     if (!remaining_out || !s_current) return 0;
     *remaining_out = 0;
+#if defined(__3DS__)
+    __asm__ __volatile__("mov %0, sp" : "=r"(current));
+    SrCoro *measured = s_on_main_call ? s_main : s_current;
+    low = (uintptr_t)measured->stack;
+    stack_size = measured->stack_size;
+#else
     if (!s_current->is_main) {
         low = (uintptr_t)s_current->stack;
         stack_size = s_current->stack_size;
@@ -560,12 +751,28 @@ int sr_coro_stack_remaining(size_t *remaining_out) {
         low = (uintptr_t)s_current->stack;
         stack_size = s_current->stack_size;
     }
+#endif
     if (stack_size == 0 || current <= low || current - low > stack_size) return 0;
     *remaining_out = (size_t)(current - low);
+#if defined(__3DS__)
+    size_t used = stack_size - *remaining_out;
+    if (used > measured->observed_peak) measured->observed_peak = used;
+    if (measured->is_main) ++s_main_observations;
+    else {
+        ++s_guest_observations;
+        if (*remaining_out < s_guest_min_free) s_guest_min_free = *remaining_out;
+    }
+#endif
     return 1;
 }
 
 int sr_coro_stack_top(uintptr_t *top_out) {
+#if defined(__3DS__)
+    if (s_on_main_call && s_main && top_out) {
+        *top_out = (uintptr_t)s_main->stack + s_main->stack_size;
+        return 1;
+    }
+#endif
     /* The main coroutine's bounds are known once sr_coro_stack_remaining has read them. */
     if (!top_out || !s_current || !s_current->stack || s_current->stack_size == 0) return 0;
     *top_out = (uintptr_t)s_current->stack + s_current->stack_size;
@@ -609,6 +816,16 @@ static int coro_initial_frame(SrCoro *c) {
         void (*entry)(void) = coro_trampoline;
         memcpy(frame + 56, &entry, sizeof entry);   /* popped by ret; rsp = top - 8 after it */
     }
+#elif defined(__3DS__)
+    unsigned char *frame = (unsigned char *)(top - SR_CORO_FRAME_BYTES);
+    uint32_t fpscr, platform_r9;
+    void (*entry)(void) = coro_trampoline;
+    __asm__ __volatile__("vmrs %0, fpscr" : "=r"(fpscr));
+    __asm__ __volatile__("mov %0, r9" : "=r"(platform_r9));
+    memset(frame, 0, SR_CORO_FRAME_BYTES);
+    memcpy(frame + 64, &fpscr, sizeof fpscr);
+    memcpy(frame + 88, &platform_r9, sizeof platform_r9);
+    memcpy(frame + 100, &entry, sizeof entry);
 #else
     unsigned char *frame = (unsigned char *)(top - SR_CORO_FRAME_BYTES);
     uint64_t fpcr = 0;
@@ -632,6 +849,27 @@ SrCoro *sr_coro_main(void) {
     SrCoro *c = (SrCoro *)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->is_main = 1;
+#if defined(__3DS__)
+    uintptr_t marker = (uintptr_t)&c;
+    uintptr_t low = __ctru_heap;
+    size_t bytes = (__stacksize__ + 7u) & ~7u;
+    if (bytes <= SR_CTR_MAIN_CALL_HEADROOM + SR_CORO_THREAD_CALL_GAP + SR_CORO_FRAME_BYTES) {
+        fprintf(stderr, "LITE_MAIN_STACK_BUDGET_TOO_SMALL bytes=%zu\n", bytes);
+        free(c);
+        return NULL;
+    }
+    if (low != OS_HEAP_AREA_BEGIN || bytes < __stacksize__ || marker <= low || marker - low > bytes ||
+        !ctr_check_span(low - SR_CORO_STACK_GUARD_BYTES, SR_CORO_STACK_GUARD_BYTES, 0, MEMSTATE_FREE) ||
+        !ctr_check_span(low, bytes, MEMPERM_READWRITE, MEMSTATE_PRIVATE)) {
+        fprintf(stderr, "LITE_MAIN_STACK_BOUNDS_UNAVAILABLE\n");
+        free(c);
+        return NULL;
+    }
+    c->stack = (void *)low;
+    c->stack_size = bytes;
+    c->observed_peak = bytes - (marker - low);
+    ++s_main_observations;
+#endif
     /* The main context is captured on the first swapcontext away from it (sr_coro_switch saves
      * the caller's context into its own ctx), so nothing else is needed here. */
     LC_ADOPT(c, s_current);
@@ -652,6 +890,12 @@ SrCoro *sr_coro_create(SrCoroFn fn, void *arg, size_t stack_size) {
     c->arg = arg;
     c->stack_size = stack_size;
     /* The guard band (see sr_coro.h) sits below the usable range, page aligned. */
+#if defined(__3DS__)
+    if (!ctr_allocate_stack(c)) {
+        free(c);
+        return NULL;
+    }
+#else
     long page = sysconf(_SC_PAGESIZE);
     size_t guard = SR_CORO_STACK_GUARD_BYTES;
     if (page > 0) guard = (guard + (size_t)page - 1u) / (size_t)page * (size_t)page;
@@ -669,8 +913,22 @@ SrCoro *sr_coro_create(SrCoroFn fn, void *arg, size_t stack_size) {
         return NULL;
     }
     c->stack = (unsigned char *)c->map + guard;
+#endif
 #if defined(SR_CORO_ASM)
-    if (!coro_initial_frame(c)) { munmap(c->map, c->map_size); free(c); return NULL; }
+    if (!coro_initial_frame(c)) {
+#if defined(__3DS__)
+        fprintf(stderr, "LITE_STACK_INITIAL_FRAME_TOO_SMALL bytes=%zu\n", stack_size);
+        ctr_release_stack(c);
+#else
+        munmap(c->map, c->map_size);
+#endif
+        free(c);
+        return NULL;
+    }
+#if defined(__3DS__)
+    c->next = s_children;
+    s_children = c;
+#endif
 #else
     if (getcontext(&c->ctx) != 0) { munmap(c->map, c->map_size); free(c); return NULL; }
     c->ctx.uc_stack.ss_sp = c->stack;
@@ -687,6 +945,10 @@ void sr_coro_switch(SrCoro *to) {
      * a switch to the current coroutine is a no-op by definition. */
     if (!to || to == s_current) { LC_SWITCH(s_current, to, 0); return; }
     SrCoro *from = s_current;
+#if defined(__3DS__)
+    size_t remaining;
+    (void)sr_coro_stack_remaining(&remaining);
+#endif
     LC_SWITCH(from, to, 1);
     s_current = to;
 #if defined(SR_CORO_ASM)
@@ -699,7 +961,18 @@ void sr_coro_switch(SrCoro *to) {
 void sr_coro_destroy(SrCoro *c) {
     if (!c) return;
     if (!LC_DESTROY_OK(c)) return;   /* instrumented builds: refuse an invalid destroy */
+#if defined(__3DS__)
+    if (c == s_current || c->is_main) return;
+    SrCoro **link = &s_children;
+    while (*link && *link != c) link = &(*link)->next;
+    if (!*link) return;
+    *link = c->next;
+    size_t peak = ctr_observe_peak(c);
+    if (peak > s_retired_peak) s_retired_peak = peak;
+    ctr_release_stack(c);
+#else
     if (c->map && c->map != MAP_FAILED && !c->is_main) munmap(c->map, c->map_size);
+#endif
     free(c);
 }
 
@@ -711,7 +984,19 @@ void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
          * s_main->sp, and nothing runs below it until it resumes, which cannot happen during
          * fn (fn does not switch). */
         uintptr_t top = ((uintptr_t)s_main->sp - SR_CORO_THREAD_CALL_GAP) & ~(uintptr_t)15u;
+#if defined(__3DS__)
+        if (s_on_main_call) { fn(arg); return; }
+        if ((uintptr_t)s_main->sp < (uintptr_t)s_main->stack + SR_CORO_THREAD_CALL_GAP ||
+            top - (uintptr_t)s_main->stack < SR_CTR_MAIN_CALL_HEADROOM) {
+            fprintf(stderr, "LITE_MAIN_STACK_EXHAUSTED\n");
+            exit(EXIT_FAILURE);
+        }
+        s_on_main_call = 1;
+#endif
         sr_coro_call_with_stack(fn, arg, top);
+#if defined(__3DS__)
+        s_on_main_call = 0;
+#endif
         return;
     }
 #endif

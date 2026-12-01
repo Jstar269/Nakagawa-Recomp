@@ -11,6 +11,9 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+#include "../platform/n3ds/lite_log.h"
+#endif
 #include "ge_scene.h"
 #include "cheats.h"            /* the cheats' end-of-run counts at sceKernelExitGame (#2639) */
 
@@ -1518,6 +1521,9 @@ static void exit_print_word(uint32_t base, uint32_t offset) {
 
 /* sceKernelExitGame terminates the guest process in thread and interrupt contexts. */
 static uint32_t h_ExitGame(CpuState *s) {
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+    nk_lite_exit_reason("sceKernelExitGame", 0);
+#endif
     sched_auto_load_quit();
     /* sceKernelExitGame takes no argument (PSPSDK psploadexec.h declares
      * `void sceKernelExitGame(void)`; PPSSPP registers NID 0x05572a5f with the

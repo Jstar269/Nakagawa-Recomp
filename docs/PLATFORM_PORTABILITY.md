@@ -138,6 +138,32 @@ is present, an absent or zero integer `MEMSIZE` allows the loader to continue. A
 `LITE_64M_RAM_REQUIRED`. A malformed memory declaration or a missing required sidecar stops
 with `LITE_METADATA_UNREADABLE`.
 
+### Building the New 3DS homebrew cube
+
+The Lite bring-up target compiles the pinned PSPSDK `gu-cube` sample to native ARMv6K and
+uses the software GE for the top screen. The sample source and its lock are described in
+[Homebrew corpus](COMPATIBILITY.md#homebrew-corpus). Build from the repository root in a
+POSIX shell with devkitARM, 3dstools and the pinned PSPDEV installed. The Make variables
+`LITE_CTRU` and `LITE_SDL_PREFIX` select the target SDK libraries. This build uses libctru
+2.7.1 and the 3DS build of SDL 3.4.20. Both prefixes need their `include` and `lib`
+directories. The libctru prefix also supplies the SMDH icon.
+
+```sh
+make -j4 -f mk/lite_3ds.mk lite-3ds
+```
+
+The PC scaler, button mapping and frame-log tests run with `python3 -m unittest tools.test_lite_3ds`.
+The target checks the application memory budget before creating `gu-cube.3dsx`. Copy that
+file and `gu-cube.smdh` from `build/lite-3ds/cube/` to `sdmc:/3ds/gu-cube/` and
+start the application in Homebrew Launcher on a New 3DS. START+SELECT requests exit.
+The physical B/A/Y/X buttons map to PSP Cross/Circle/Square/Triangle. The circle pad
+drives the PSP analog stick. Audio uses the existing null output.
+
+The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
+available memory and records interval and presentation times every 60 presented frames.
+The exit record includes the frame total, reason and observed stack use. Return the log
+to qualify the device run.
+
 ## H.264 backend decision record
 
 **Status: decided and built.** The FFmpeg H.264 decoder subset is the chosen decoder

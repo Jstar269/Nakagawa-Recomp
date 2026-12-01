@@ -40,6 +40,7 @@ static void sched_selftest_delay_precise(uint64_t ns);
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
+#define SR_SCHED_TEST_DISPLAY_MATH
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
@@ -7418,8 +7419,52 @@ static void test_ace_readout_auto_load_detached_backlog(void) {
     reset_sched();
 }
 
+static void test_compact_display_math(void) {
+    const uint64_t boundary[] = {
+        0, 1, 16682, 16683, 16684, 50049, 50050, 50051,
+        1000999, 1001000, 1001001, UINT32_MAX, (uint64_t)UINT32_MAX + 1u,
+        UINT64_MAX / 50050u * 3u, UINT64_MAX / 50050u * 3u + 1u,
+        UINT64_MAX - 1u, UINT64_MAX
+    };
+    const uint32_t phase[] = { 0, 1, 19999, 20000, 20001, 39999, 40000, 40001, 59999 };
+    const size_t boundaries = sizeof(boundary) / sizeof(boundary[0]);
+    uint64_t saved_time = s_vtime_us;
+    uint64_t random = 1;
+    for (size_t i = 0; i < boundaries + 4096; ++i) {
+        random = random * UINT64_C(6364136223846793005) + 1u;
+        uint64_t value = i < boundaries ? boundary[i] : random;
+        s_vtime_us = value;
+        if (scheduler_hcount_total_64(value) != scheduler_display_hcount_total()) {
+            expect(0, "compact horizontal count matches the full-width scheduler calculation");
+            s_vtime_us = saved_time;
+            return;
+        }
+        for (size_t p = 0; p < sizeof(phase) / sizeof(phase[0]); ++p) {
+            uint32_t rem = phase[p], actual_rem, expected_rem;
+            __uint128_t wide = scheduler_vblank_delta(value, rem, &expected_rem);
+            uint64_t clipped = wide >= UINT64_MAX ? UINT64_MAX : (uint64_t)wide;
+            uint64_t elapsed = scheduler_vblank_delta_64(value, rem, &actual_rem);
+            uint64_t due = scheduler_vblank_count_64(value, rem);
+            /* Bound the returned count by its two adjacent wide deadlines, even
+             * at UINT64_MAX, where a saturating comparison alone is ambiguous. */
+            if (elapsed != clipped || actual_rem != expected_rem || !due ||
+                scheduler_vblank_delta(due - 1u, rem, NULL) > value ||
+                scheduler_vblank_delta(due, rem, NULL) <= value) {
+                fprintf(stderr, "compact display mismatch at value=%" PRIu64 " phase=%u\n",
+                        value, rem);
+                expect(0, "compact elapsed time, phase and due count match wide deadlines");
+                s_vtime_us = saved_time;
+                return;
+            }
+        }
+    }
+    s_vtime_us = saved_time;
+    expect(1, "compact display arithmetic matches wide time, deadlines and phase");
+}
+
 int main(int argc, char **argv) {
     g_self_path = argv[0];
+    test_compact_display_math();
     if (argc > 1 && strcmp(argv[1], "--test-pace-setup") == 0) {
         s_pace_on = -1;
         pace_setup();
