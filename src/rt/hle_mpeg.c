@@ -819,10 +819,16 @@ static uint32_t h_PsmfDelete(CpuState *s) {
     sched_delay_current(PSMF_CREATE_DELETE_DELAY_US);
     return 0;
 }
+/* scePsmfPlayerSetTempBuf(player, buf, size).  pspautotests
+ * tests/video/psmfplayer/settempbuf.expected (recorded on a PSP, rev ea71108f; corroborative, not
+ * measured by this project): a player still INIT takes the buffer, a deleted player or one whose
+ * PSMF is set answers 0x80616001, a size below 0x10000 answers 0x80616008, and the buffer
+ * pointer is not checked: NULL and 0xDEADBEEF are both accepted.  The player never reads the
+ * buffer here, so nothing is dereferenced. */
 static uint32_t h_PsmfSetTempBuf(CpuState *s) {
     SrPsmfPlayer *p = psmf_find(A0, 0);
     if (!p || p->status != PSMF_STATUS_INIT) return PSMF_ERR_STATUS;
-    if (!A1 || A2 < PSMF_TEMP_BUF_MIN_BYTES) return PSMF_ERR_PARAM;
+    if (A2 < PSMF_TEMP_BUF_MIN_BYTES) return PSMF_ERR_PARAM;
     p->tempBuf = A1;
     p->tempSize = A2;
     return 0;
@@ -863,6 +869,13 @@ static uint32_t psmf_set_psmf(CpuState *s) {
 }
 static uint32_t h_PsmfSetPsmf(CpuState *s){return psmf_set_psmf(s);}
 static uint32_t h_PsmfSetPsmfCB(CpuState *s){return psmf_set_psmf(s);}
+/* scePsmfPlayerConfigPlayer(player, key, value).  pspautotests
+ * tests/video/psmfplayer/configplayer.expected (recorded on a PSP, rev ea71108f; corroborative, not
+ * measured by this project): any live player takes it (INIT, STANDBY, PLAYING, FINISHED) and a
+ * deleted one answers 0x80616001; a key other than 0 (loop) or 1 (pixel mode) answers
+ * 0x80616006; a loop value other than 0 or 1 and a pixel mode outside -1..3 answer 0x80616008;
+ * pixel mode -1 gives the 8888 picture (3), and loop 0 keeps the player playing past the end of
+ * the stream while loop 1 finishes it. */
 static uint32_t h_PsmfConfig(CpuState *s) {
     SrPsmfPlayer *p = psmf_find(A0, 0);
     if (!p) return PSMF_ERR_STATUS;
@@ -872,7 +885,7 @@ static uint32_t h_PsmfConfig(CpuState *s) {
         return 0;
     }
     if (A1 == 1) {  /* pixel mode; -1 keeps the default, 3 */
-        if ((int32_t)A2 < -1 || A2 > 3) return PSMF_ERR_PARAM;
+        if ((int32_t)A2 < -1 || (int32_t)A2 > 3) return PSMF_ERR_PARAM;
         p->pixelMode = (A2 == (uint32_t)-1) ? 3 : A2;
         return 0;
     }
@@ -946,6 +959,10 @@ static uint32_t h_PsmfStop(CpuState *s) {
     sched_delay_current(PSMF_STOP_DELAY_US);
     return 0;
 }
+/* scePsmfPlayerBreak(player).  pspautotests tests/video/psmfplayer/break.expected (recorded on a
+ * PSP, rev ea71108f; corroborative, not measured by this project): any live player answers 0 and
+ * keeps its status (INIT, STANDBY, PLAYING, FINISHED), a second call too, and a deleted player
+ * answers 0x80616001; a playing player goes on delivering later pictures after it. */
 static uint32_t h_PsmfBreak(CpuState *s) {
     SrPsmfPlayer *p = psmf_find(A0, 0);
     if (!p) return PSMF_ERR_STATUS;
@@ -1384,6 +1401,18 @@ static void hle_register_mpeg_ring_handlers(void) {
     sr_hle_register(0xb5f6dc87, "sceMpegRingbufferAvailableSize", h_MpegRingbufferAvailable);
     sr_hle_register(0xfe246728, "sceMpegGetAvcAu", h_MpegGetAvcAu);
 }
+static void hle_register_mpeg_stream_size_handlers(void) {
+    sr_hle_register(0x611e9e11, "sceMpegQueryStreamSize", h_MpegQueryStreamSize);
+    sr_hle_register(0xd7a29f46, "sceMpegRingbufferQueryMemSize", h_MpegRingbufferQueryMemSize);
+    sr_hle_register(0x769bebb6, "sceMpegRingbufferQueryPackNum", h_MpegRingbufferQueryPackNum);
+}
+static void hle_register_mpeg_es_buffer_handlers(void) {
+    sr_hle_register(0x740fccd1, "sceMpegAvcDecodeStop", h_MpegAvcDecodeStop);
+    sr_hle_register(0xa780cf7e, "sceMpegMallocAvcEsBuf", h_MpegMallocAvcEsBuf);
+    sr_hle_register(0xceb870b1, "sceMpegFreeAvcEsBuf", h_MpegFreeAvcEsBuf);
+    sr_hle_register(0x167afd9e, "sceMpegInitAu", h_MpegInitAu);
+    sr_hle_register(0xf8dcb679, "sceMpegQueryAtracEsSize", h_MpegQueryAtracEsSize);
+}
 #endif
 #ifndef SR_MPEG_MEDIA_SELFTEST
 /* Registration groups shared by hle_register_init_mpeg() and the thread fixture, for its
@@ -1411,6 +1440,12 @@ void sr_hle_test_register_mpeg_ring_handlers(void) {
     hle_register_mpeg_stream_offset_handler();
     hle_register_mpeg_ring_handlers();
 }
+/* The ES-buffer and stream-size queries, so the fixture enters them through sr_syscall with the
+ * production argument marshalling. */
+void sr_hle_test_register_mpeg_es_handlers(void) {
+    hle_register_mpeg_stream_size_handlers();
+    hle_register_mpeg_es_buffer_handlers();
+}
 #endif
 
 #ifndef SR_MPEG_MEDIA_SELFTEST
@@ -1423,9 +1458,7 @@ void hle_register_init_mpeg(void) {
     sr_hle_register(0x42560f23, "sceMpegRegistStream", h_MpegRegistStream);
     sr_hle_register(0x591a4aa2, "sceMpegUnRegistStream", h_MpegUnRegistStream);
     hle_register_mpeg_stream_offset_handler();
-    sr_hle_register(0x611e9e11, "sceMpegQueryStreamSize", h_MpegQueryStreamSize);
-    sr_hle_register(0xd7a29f46, "sceMpegRingbufferQueryMemSize", h_MpegRingbufferQueryMemSize);
-    sr_hle_register(0x769bebb6, "sceMpegRingbufferQueryPackNum", h_MpegRingbufferQueryPackNum);
+    hle_register_mpeg_stream_size_handlers();
     hle_register_mpeg_ycbcr_handlers();
     sr_hle_register(0xc02cf6b5, "sceMpegQueryPcmEsSize", h_MpegQueryPcmEsSize);
     sr_hle_register(0x8c1e027d, "sceMpegGetPcmAu", h_MpegGetPcmAu);
@@ -1439,11 +1472,7 @@ void hle_register_init_mpeg(void) {
     hle_register_mpeg_avc_decode_handler();
     hle_register_mpeg_userdata_handlers();
     sr_hle_register(0x800c44df, "sceMpegAtracDecode", h_MpegAtracDecode);
-    sr_hle_register(0x740fccd1, "sceMpegAvcDecodeStop", h_MpegAvcDecodeStop);
-    sr_hle_register(0xa780cf7e, "sceMpegMallocAvcEsBuf", h_MpegMallocAvcEsBuf);
-    sr_hle_register(0xceb870b1, "sceMpegFreeAvcEsBuf", h_MpegFreeAvcEsBuf);
-    sr_hle_register(0x167afd9e, "sceMpegInitAu", h_MpegInitAu);
-    sr_hle_register(0xf8dcb679, "sceMpegQueryAtracEsSize", h_MpegQueryAtracEsSize);
+    hle_register_mpeg_es_buffer_handlers();
 }
 #endif
 #endif

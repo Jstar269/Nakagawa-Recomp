@@ -583,6 +583,43 @@ ge-list-window-mutants: $(RT_GE_O)
 		echo "ge-list-window-mutants: mutant $$m killed ($$kill)"; \
 	done
 
+native-core-tests: ge-aa-line-mutants
+
+# ge-aa-line-mutants — the selftest's antialiased-line cases (#3325, PSP-GE-AALINE-001) must kill
+# each SR_GE_AA_LINE_MUTANT in ge.c: 1 ignores ANTIALIASENABLE, 2 keeps the vertex alpha, 3 moves
+# the texel point the other way across the line, 4 moves a pixel centre on the line +1, 5 forces
+# bilinear filtering, 6 samples at the pixel's centre, 7 drops the size / 512 scale, 8 moves the
+# texel point along the line, 9 applies the coverage after the texture function, 10 measures the
+# distance to the line in float32 instead of on the 1/16 grid, 11 scales u by the texture's height,
+# 12 flips the side of a line drawn in reverse and 13 applies the coverage before flat shading
+# picks the alpha. Each builds its own ge.c object and binary in its own subdirectory and must fail
+# with its own message.
+ge-aa-line-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-aa-line-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
+		case $$m in \
+			1|2) kill="FAIL aa_line\[alpha-through\]: a coverage alpha is not the measured one";; \
+			3|5|8) kill="FAIL aa_line\[texel-nearest-through\]: a texel is not the measured one";; \
+			4) kill="FAIL aa_line\[texel-on-line\]: a texel is not the measured one";; \
+			6|7) kill="FAIL aa_line\[texel-bilinear\]: a bilinear texel is not the measured one";; \
+			10) kill="FAIL aa_line\[texel-diagonal\]: a texel is not the measured rule's";; \
+			11) kill="FAIL aa_line\[texel-256\]: a texel is not the measured one";; \
+			12) kill="FAIL aa_line\[texel-reverse\]: a texel is not the measured one";; \
+			13) kill="FAIL aa_line\[alpha-flat-shading\]: a coverage alpha is not the rule's";; \
+			*) kill="FAIL aa_line\[replace-rgba\]: a pixel's alpha after the texture function is not the measured one";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_AA_LINE_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "antialiased-line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "antialiased-line mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "ge-aa-line-mutants: mutant $$m killed ($$kill)"; \
+	done
+
 # ge-tnl-census-selftest -- why ge.c keeps its own T&L for a PRIM it could offer to the GPU T&L
 # route (#318): the production ge.o with SR_GPU_TNL's switch on and a backend stand-in, one
 # source-owned list per reason (clear, flat, texgen, matrix, viewport, texcoord, fog, specular,
@@ -1250,6 +1287,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	done
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
+	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
+	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
@@ -1688,13 +1728,14 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
 # sees only a texture that starts inside the framebuffer, 11 skips the footprint of a transform-mode
-# line's last pixel, and 12 calls exactly one texel per pixel minified (fallback-reasons catches 9 to
-# 12). Each builds its own binary and must fail
+# line's last pixel, 12 calls exactly one texel per pixel minified, 13 draws an antialiased line on the
+# GPU (fallback-reasons catches 9 to 13), and 14 has hook_line ask the textured rule alone instead of
+# line_forced, so the lines case's antialiased list reaches the GPU. Each builds its own binary and must fail
 # with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with
 # status 77.
 gpu-line-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do \
 		args="--case lines"; \
 		case $$m in \
 			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
@@ -1705,6 +1746,8 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
 			11) args="--case fallback-reasons"; kill="fallback-reasons\]: line transform, minified at its last pixel only gave -1";; \
 			12) args="--case fallback-reasons"; kill="fallback-reasons\]: line one texel per pixel, min linear gave [0-9]";; \
+			13) args="--case fallback-reasons"; kill="fallback-reasons\]: antialiased line, untextured gave -1";; \
+			14) kill="lines\]: aa-8888 list took the software fallback for 0 primitives";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \

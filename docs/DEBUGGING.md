@@ -982,7 +982,11 @@ window's keyboard and its frame capture without a visible window. The GDI window
 is made hidden too, but it draws no keyboard. The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
 `mk/selftests.mk`) and the display smoke's windowed runs use it by default, so a gate run opens no
 window on the desktop; `make SR_WINDOW_HIDDEN=0 <target>`, or `SR_WINDOW_HIDDEN=0` in the
-environment, shows it. Under the offscreen presenter, and in a hidden window that draws no keyboard,
+environment, shows it. The player honours it too: under `SR_WINDOW_HIDDEN=1` it opens no message box
+(a refused `--launch-title`, the quit confirmation, a launcher that cannot start). It writes the box's
+title and text to stderr on one `[PLAYER] DIALOG_HIDDEN` line and goes on as if the box had been
+dismissed, with its Escape answer (Cancel for the quit confirmation, OK for the others), which the
+line names. Under the offscreen presenter, and in a hidden window that draws no keyboard,
 the overlay is not drawn and no input box opens. Without a configured script, the field stays open
 while the title continues.
 Otherwise Windows uses its native input box when the presenter cannot draw the keyboard. On a host without

@@ -17,10 +17,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import analyze  # noqa: E402
+import analyze_cfg  # noqa: E402
 import title_codegen_plan  # noqa: E402
 from test_codegen_entry_semantics import _synthetic_elf  # noqa: E402
 
@@ -127,6 +129,98 @@ class StaticCoverageTests(unittest.TestCase):
         with self.assertRaises(title_codegen_plan.PackageRouteError):
             title_codegen_plan._read_static_coverage(bad)
         self.assertTrue(title_codegen_plan._is_aot_output("game_recomp_coverage.json", "game"))
+
+
+class _Words:
+    """A flat run of words from SHARED_BASE, read as the CFG reads an image."""
+
+    def __init__(self, words):
+        self.words = words
+
+    def read_at_vaddr(self, address, size):
+        index = (address - SHARED_BASE) >> 2
+        if size % 4 or address & 3 or index < 0 or index + size // 4 > len(self.words):
+            return None
+        return b"".join(w.to_bytes(4, "little") for w in self.words[index:index + size // 4])
+
+
+SHARED_BASE = 0x08900000
+
+
+def _reference_static_coverage(state, translated, interpreted):
+    """static_coverage's word counts as written before #3462: the sorted owners of each node."""
+    interpreted = frozenset(interpreted) - frozenset(translated)
+    classes, translated_words, interpreter_words = {}, 0, 0
+    for index in range(state.node_count):
+        name = state._classification(index)
+        classes[name] = classes.get(name, 0) + 1
+        owners = state._owners_for_index(index)
+        if not owners:
+            continue
+        if any(owner in translated for owner in owners):
+            translated_words += 1
+        elif all(owner in interpreted for owner in owners):
+            interpreter_words += 1
+    return classes, translated_words, interpreter_words
+
+
+class SharedOwnersCoverageTests(unittest.TestCase):
+    """Words that many entries own (#3462): one module of a title had words with hundreds of
+    owners each, and static_coverage sorted each word's owners twice."""
+
+    @staticmethod
+    def _image(entries):
+        """Each entry branches into one shared run of words, so every entry owns all of it; one
+        word no entry reaches, and a zero word, close the image."""
+        words = []
+        for k in range(entries):
+            words += [0x10000000 | ((2 * (entries - k) - 1) & 0xFFFF), 0]  # b shared; nop
+        words += [0x24020001] * 30 + [0x03E00008, 0]                       # shared: ...; jr ra
+        words += [0x24020002, 0]                                           # unowned; padding
+        image = _Words(words)
+        starts = [SHARED_BASE + 8 * k for k in range(entries)]
+        ranges = [(SHARED_BASE, SHARED_BASE + 4 * len(words))]
+        return image, starts, ranges
+
+    def test_shared_words_count_as_before(self):
+        import random
+        rng = random.Random(3462)
+        image, starts, ranges = self._image(40)
+        state = analyze_cfg.canonical_cfg_state(image, ranges=ranges, entries=starts)
+        self.assertEqual(len(state.multi_owner_masks), 32)
+        for _ in range(40):
+            translated = set(rng.sample(starts, rng.randint(0, 3)))
+            interpreted = set(rng.sample(starts, rng.randint(0, 40)))
+            with self.subTest(translated=sorted(translated), interpreted=sorted(interpreted)):
+                cov = analyze.static_coverage(image, ranges, starts, translated=translated,
+                                              interpreted=interpreted)
+                classes, translated_words, interpreter_words = _reference_static_coverage(
+                    state, translated, interpreted)
+                self.assertEqual(
+                    (cov["owner_conflict_words"], cov["interior_entry_words"],
+                     cov["unowned_words"], cov["padding_words"], cov["owned_words"]),
+                    (classes.get("owner-conflict", 0), classes.get("interior-entry", 0),
+                     classes.get("unowned-executable", 0), classes.get("padding", 0),
+                     sum(classes.get(c, 0) for c in ("owned", "interior-entry", "owner-conflict"))))
+                self.assertEqual((cov["translated_words"], cov["interpreter_words"]),
+                                 (translated_words, interpreter_words))
+
+    def test_no_word_sorts_its_owners(self):
+        image, starts, ranges = self._image(40)
+        sorted_owners = []
+        stock = analyze_cfg.CanonicalCfgState._owners_for_index
+
+        def counting(state, index):
+            sorted_owners.append(index)
+            return stock(state, index)
+
+        with unittest.mock.patch.object(analyze_cfg.CanonicalCfgState, "_owners_for_index",
+                                        counting):
+            cov = analyze.static_coverage(image, ranges, starts, translated={starts[0]},
+                                          interpreted=set(starts[1:]))
+        # Before #3462 every node sorted its owners twice: 2 x 114 calls here.
+        self.assertEqual(sorted_owners, [])
+        self.assertEqual((cov["translated_words"], cov["interpreter_words"]), (32 + 2, 78))
 
 
 if __name__ == "__main__":

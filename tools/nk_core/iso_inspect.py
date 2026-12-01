@@ -2129,9 +2129,15 @@ def walk_disc_module_entries(
     at most 1024 directories, and excludes every subtree named ``KMODULE``.
     Returned paths are ISO member components; callers apply their own format
     and executable checks to the files.
+
+    A queued directory holds only its extent and is listed when it is visited,
+    so the walk keeps one listing at a time. A directory whose extent starts
+    where one of its ancestors' does is a cycle and is refused as
+    ``DISC_MODULE_TREE_INVALID`` (#3425).
     """
+    # (path, depth, extent LBA, extent size, the LBAs of its ancestors' extents)
     directories: deque[
-        tuple[tuple[str, ...], int, list[IsoDirectoryEntry]]
+        tuple[tuple[str, ...], int, int, int, tuple[int, ...]]
     ] = deque()
     visited = 0
     discovered = 0
@@ -2150,6 +2156,14 @@ def walk_disc_module_entries(
                 "DISC_MODULE_TREE_INVALID: module directory "
                 f"{'/'.join(directory)} could not be listed safely: {exc}"
             ) from exc
+
+    def refuse_cycle(directory: tuple[str, ...], lba: int, ancestors: tuple[int, ...]) -> None:
+        if lba in ancestors:
+            cause = IsoInspectionError("ISO directory extent is one of its ancestors' (a cycle)")
+            raise IsoInspectionError(
+                "DISC_MODULE_TREE_INVALID: module directory "
+                f"{'/'.join(directory)} could not be listed safely: {cause}"
+            ) from cause
 
     with path.open("rb") as stream:
         try:
@@ -2191,12 +2205,13 @@ def walk_disc_module_entries(
                         "DISC_MODULE_TREE_INVALID: module directory "
                         f"{'/'.join(root)} could not be listed safely: {cause}"
                     ) from cause
-                entries = read_directory(stream, root, root_entry.lba, root_entry.size)
+                root_ancestors = (root_lba, psp_game.lba)
+                refuse_cycle(root, root_entry.lba, root_ancestors)
                 discovered += 1
-                directories.append((root, 0, entries))
+                directories.append((root, 0, root_entry.lba, root_entry.size, root_ancestors))
 
         while directories:
-            directory, depth, entries = directories.popleft()
+            directory, depth, lba, size, ancestors = directories.popleft()
             visited += 1
             if visited > MAX_MODULE_DIRECTORIES:
                 raise IsoInspectionError(
@@ -2204,6 +2219,8 @@ def walk_disc_module_entries(
                     f"{MAX_MODULE_DIRECTORIES} directories; more directories "
                     "aren't supported yet."
                 )
+            entries = read_directory(stream, directory, lba, size)
+            lineage = ancestors + (lba,)
             for entry in entries:
                 if entry.is_directory:
                     if entry.name.casefold() == "kmodule":
@@ -2216,6 +2233,8 @@ def walk_disc_module_entries(
                                 "DISC_MODULE_TREE_INVALID: module directory "
                                 f"{'/'.join(child)} could not be listed safely: {cause}"
                             ) from cause
+                        child_directory = directory + (entry.name,)
+                        refuse_cycle(child_directory, entry.lba, lineage)
                         discovered += 1
                         if discovered > MAX_MODULE_DIRECTORIES:
                             raise IsoInspectionError(
@@ -2223,11 +2242,9 @@ def walk_disc_module_entries(
                                 f"exceeds {MAX_MODULE_DIRECTORIES} directories; "
                                 "more directories aren't supported yet."
                             )
-                        child_directory = directory + (entry.name,)
-                        child_entries = read_directory(
-                            stream, child_directory, entry.lba, entry.size
+                        directories.append(
+                            (child_directory, depth + 1, entry.lba, entry.size, lineage)
                         )
-                        directories.append((child_directory, depth + 1, child_entries))
                     continue
                 yield directory, entry
 

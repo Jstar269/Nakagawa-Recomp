@@ -306,7 +306,6 @@ uint32_t sr_savedata_prepare_utility(unsigned kind) {
     const char *leaf;
     switch (kind) {
         case 1: leaf = "PSP/SAVEDATA"; break; /* gamedata-install persistence */
-        case 2: leaf = "PSP/GAME"; break;     /* game-sharing destination */
         default: return 0x80110004u;           /* SCE_ERROR_UTILITY_INVALID_PARAM */
     }
     if (snprintf(path, sizeof(path), "%s/%s", ms_root(), leaf) >= (int)sizeof(path))
