@@ -17781,16 +17781,15 @@ static void test_memstick_stock_restart(const char *self) {
     player_app_sync_library(app);
     player_app_set_runtime_root(app, root);
     snprintf(app->player_version, sizeof(app->player_version), "test-player");
-    /* The seam exists only in the player-state test build (NK_PLAYER_STATE_TEST_SEAMS), which is
-       the build that runs this test; contrib-check's strict compile of this unit has no seams. */
+    /* The change during the copy comes through the player-state test seam
+       (NK_PLAYER_STATE_TEST_SEAMS). A build without the seams (contrib-check's strict compile,
+       tools/test_native_host_backends.py) cannot make that change, so it skips this case and says
+       so; the Makefile's player-state test build, which has the seams, runs it. */
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     g_player_state_test_stick_move_step = memstick_change_step;
-#endif
     memstick_change_at(1u, retired);
     assert(!player_app_launch_game(app, 0));
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
     g_player_state_test_stick_move_step = NULL;
-#endif
     assert(strcmp(app->last_error.error_code, "SAVES_NOT_MOVED") == 0);
     assert(strcmp(app->last_error.leave_out_saves, "TEST01234") == 0);
     assert(strstr(app->last_error.message, "TEST01234") && !strstr(app->last_error.message, saves));
@@ -17816,6 +17815,9 @@ static void test_memstick_stock_restart(const char *self) {
     assert(player_app_launch_game(app, 0));
     memstick_restart_end(&app->launch_session, &paths);
     app->is_game_running = false;
+#else
+    puts("[PLAYER_STATE_TEST] NOT_RUN: a change during the copy needs NK_PLAYER_STATE_TEST_SEAMS");
+#endif
 
     /* The collisions the first move resolved are named: two old folders both hold COMMON01
        with different bytes. The newer copy goes on the stick, this game's to Kept copies; the
