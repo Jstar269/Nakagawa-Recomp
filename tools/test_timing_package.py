@@ -420,9 +420,9 @@ def _resolve(pkg: dict[str, Any], words: dict[int, int], data: bytes = b"", **kw
 
 # A function whose every site has a version-1 form at R = 2.
 V1_FORM_WORDS = {
-    0x2000: SLTI_45, 0x2004: COUNTDOWN, 0x2008: lui(0.25), 0x200C: NOP, 0x2010: JAL_3000, 0x2014: NOP,
-    0x2018: LWC1, 0x201C: SLTI_12, 0x2020: SLTIU_WAIT | 2, 0x2024: lui(0.75), 0x2028: NOP,
-}
+    0x2000: SLTI_45, 0x2004: COUNTDOWN, 0x2008: 0x3C013E80, 0x200C: NOP, 0x2010: JAL_3000, 0x2014: NOP,
+    0x2018: LWC1, 0x201C: SLTI_12, 0x2020: SLTIU_WAIT | 2, 0x2024: 0x3C013F40, 0x2028: NOP,
+}  # 0x2008: lui at, 0x3e80 (0.25); 0x2024: lui at, 0x3f40 (0.75)
 V1_FORM_SITES = [
     ("C1", "count", 0x00, {"bound": "first_at"}, "count_x2"),
     ("C2", "count", 0x04, {}, "count_x2"),
