@@ -580,6 +580,22 @@ word checked, 4: no check, 5: no window, the old per-word load, 6 to 9: window k
 VAP, a patch, BOUNDINGBOX, or TRANSFERSTART and LOADCLUT, 10: the word past the window served,
 11: one word less checked than served) and requires each to fail with its own message.
 
+The same selftest draws antialiased lines (ANTIALIASENABLE, #3325) in through and transform mode
+and requires the values the PSP measurement of PSP-GE-AALINE-001 published (PSP-3000, system
+software 6.61): each pixel's coverage alpha, the texel a nearest and a bilinear texture give at the
+pixel's coordinate moved one pixel across the line (on both sides of it and on it), on a 512- and a
+256-texel-wide texture, the line drawn from either end, the texture function applied after the
+coverage, and the game's state on a target textured from itself. It also holds every pixel of long
+exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: flat shading keeps
+the coverage alpha. `ge-aa-line-mutants` compiles `src/rt/ge.c`
+thirteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
+3: the texel moved the other way, 4: a centre on the line moved +1, 5: bilinear forced, 6: the
+pixel's centre sampled, 7: no size / 512 scale, 8: the texel moved along the line, 9: the coverage
+applied after the texture function, 10: the distance to the line measured in float32 instead of on
+the 1/16-pixel grid, 11: u scaled by the texture's height, 12: the side of a reversed line flipped,
+13: the coverage applied before flat shading picks the alpha) and requires each to fail with its
+own message.
+
 ### Ubuntu packages and mirror outages
 
 Every step that installs Ubuntu packages (the native parts' dependencies, and
@@ -826,11 +842,13 @@ operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op b
 fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
 in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
 sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
-textured line path twelve ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
+textured line path fourteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
 line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
-gate's last pixel in transform mode, and its threshold at exactly one texel per pixel).
+gate's last pixel in transform mode, its threshold at exactly one texel per pixel, an antialiased line
+drawn on the GPU, and `hook_line` asking the textured rule alone, so an antialiased list drawn through the
+hook reaches the GPU).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
