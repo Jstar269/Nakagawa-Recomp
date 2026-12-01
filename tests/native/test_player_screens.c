@@ -9082,6 +9082,67 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
+static void test_wizard_summary_fits_the_card(void) {
+    static const int widths[] = {960, 1280};
+    static const int text_sizes[] = {90, 100, 125, 150};
+    static char dump[CASE_DUMP_CAP];
+    const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x000010u);
+    const NkUiId summary_id = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001002u);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    PlayerUiWizardModel wizard = {0};
+    char summary[128];
+    text.measure = screen_test_wide_measure;
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the wizard summary layout");
+    if (ui == NULL) return;
+    set_still_prefs(ui, nk_ui_prompt_style(ui));
+    wizard.step = WIZARD_STEP_READY_LAUNCH;
+    wizard.logical_width = 1280.0f;
+    wizard.logical_height = 720.0f;
+    wizard.title_name = "Synthetic Showcase Scene";
+    wizard.disc_id = "TEST00007";
+    wizard.summary_line = summary;
+    for (int ready = 0; ready < 2; ++ready) {
+        wizard.runtime_ready = ready != 0;
+        snprintf(summary, sizeof(summary), NK_UI_EN_ADAPTER_DISC_SUMMARY,
+                 NK_UI_EN_ADAPTER_RESOLUTION_NATIVE, NK_UI_EN_ADAPTER_WINDOWED, 80,
+                 wizard.runtime_ready ? NK_UI_EN_ADAPTER_PACKAGE_READY
+                                      : NK_UI_EN_ADAPTER_PACKAGE_NOT_BUILT);
+        for (size_t w = 0u; w < sizeof(widths) / sizeof(widths[0]); ++w) {
+            for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                NkUiViewport viewport = launcher_viewport(widths[w], widths[w] * 9 / 16, 1.0f);
+                viewport.text_size_pct = text_sizes[t];
+                nk_ui_set_viewport(ui, &viewport);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_wizard(ui, &wizard);
+                const NkUiDrawList *draw = end_frame(ui);
+                const NkUiDrawCmd *card = find_command(draw, card_id, NK_UI_DRAW_RECTANGLE, 0u);
+                int inset = (int)floorf(16.0f * nk_ui_scale_for_viewport(&viewport).density);
+                bool whole = card != NULL && find_command(draw, summary_id, NK_UI_DRAW_TEXT, 0u) != NULL &&
+                             nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                             dump_says(dump, summary);
+                for (uint32_t i = 0u; whole && i < draw->ncmd; ++i) {
+                    const NkUiDrawCmd *line = &draw->cmd[i];
+                    if (line->element_id != summary_id || line->kind != NK_UI_DRAW_TEXT) continue;
+                    whole = line->bounds[0] >= card->bounds[0] + inset - 1 &&
+                            line->bounds[2] <= card->bounds[2] - inset + 1 &&
+                            line->bounds[1] >= card->bounds[1] && line->bounds[3] <= card->bounds[3] &&
+                            memcmp(line->bounds, line->clip, sizeof(line->bounds)) == 0;
+                }
+                if (!whole) {
+                    fprintf(stderr, "  wizard summary at %d x %d with %d%% text: %s\n",
+                            viewport.pixel_w, viewport.pixel_h, viewport.text_size_pct, summary);
+                }
+                CHECK(whole, "the final wizard step draws the whole summary inside its card");
+            }
+        }
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_design_system_layout(void) {
     NkUiConfig config;
     NkUi *ui;
@@ -12733,6 +12794,7 @@ int main(int argc, char **argv) {
     test_online_page_on_state_and_lead();
     test_psp_fonts_page();
     test_wizard_actions();
+    test_wizard_summary_fits_the_card();
     test_flow_dumps_fail_closed();
     test_plain_cards();
     test_disc_cards();
