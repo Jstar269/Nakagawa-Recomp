@@ -1072,13 +1072,15 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
                 "sha256": hashlib.sha256(source).hexdigest(),
             }],
         }
-        manifest_path = self.root / "prereq_manifest.json"
+        base = Path(tempfile.mkdtemp(prefix="stage-", dir=self.root))
+        manifest_path = base / "prereq_manifest.json"
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        cache = self.root / "cache"
+        self.manifest = manifest_path
+        cache = base / "cache"
         (cache / self.PACKAGE).mkdir(parents=True)
         # Checked by its pinned size and SHA-256 and reused: nothing is downloaded.
         (cache / self.PACKAGE / filename).write_bytes(body)
-        bundle = self.root / "release" / "prereqs"
+        bundle = base / "release" / "prereqs"
         prereq_fetcher.stage_bundle(manifest_path, bundle, cache, required_files=())
         return bundle
 
@@ -1173,24 +1175,19 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
     def test_bundle_verification_refuses_a_record_naming_another_package_or_version(self) -> None:
         from nk_core.prereq_fetcher import PrerequisiteFetchError, verify_bundle
 
-        bundle = self.stage_bundle()
-        manifest = self.root / "prereq_manifest.json"
-        verify_bundle(manifest, bundle)
         for field, value in (("version", "1.18-1"), ("name", "mingw-w64-ucrt-x86_64-zlib")):
             with self.subTest(field=field):
-                original = {}
+                bundle = self.stage_bundle()
+                verify_bundle(self.manifest, bundle)
 
-                def change(installed, field=field, value=value, original=original):
-                    original[field] = installed[self.PACKAGE]["package"][field]
+                def change(installed, field=field, value=value):
                     installed[self.PACKAGE]["package"][field] = value
 
                 self.edit_record(bundle, change)
                 with self.assertRaises(PrerequisiteFetchError) as ctx:
-                    verify_bundle(manifest, bundle)
+                    verify_bundle(self.manifest, bundle)
                 self.assertIn(f"the package record of {self.PACKAGE} does not name the pinned package",
                               str(ctx.exception))
-                self.edit_record(bundle, lambda installed, field=field: installed[self.PACKAGE]["package"]
-                                 .__setitem__(field, original[field]))
 
     def test_notices_step_refuses_an_empty_recorded_version(self) -> None:
         bundle = self.stage_bundle()
@@ -1232,7 +1229,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         record_path.write_text(json.dumps(record), encoding="utf-8")
 
         with self.assertRaises(PrerequisiteFetchError) as ctx:
-            verify_bundle(self.root / "prereq_manifest.json", bundle)
+            verify_bundle(self.manifest, bundle)
         self.assertIn(f"msys64/ucrt64/bin/{self.DLL} is not the DLL {self.PACKAGE} installed",
                       str(ctx.exception))
 
