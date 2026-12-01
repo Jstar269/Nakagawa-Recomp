@@ -446,10 +446,17 @@ static inline bool nk_guest_memory_notification_set_loaded(const char *text,
    with LockFileEx, which excludes Python's msvcrt.locking on it; POSIX uses
    flock, which excludes Python's fcntl.flock. The file is created when missing
    and left in place. The OS releases the lock when its holder exits. */
+typedef enum {
+    NK_FILE_LOCK_OK = 0,  /* held, or never tried */
+    NK_FILE_LOCK_HELD,    /* another holder kept it for the whole wait */
+    NK_FILE_LOCK_IO       /* the file could not be opened or locked at all */
+} NkFileLockFailure;
+
 typedef struct {
     void *native_handle;  /* Win32 */
     int fd;               /* POSIX */
     bool held;
+    NkFileLockFailure failure; /* why the last acquire returned false */
 } NkFileLock;
 
 /* One running program per name (#2006): the player takes one per data folder, so a second
@@ -479,8 +486,8 @@ NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance,
 void nk_platform_single_instance_release(NkSingleInstance *instance);
 
 /* Take the lock on path, trying again every 50 ms for up to timeout_ms (0 tries
-   once). False when another holder keeps it that long or the file cannot be
-   opened. */
+   once). False when another holder keeps it that long (lock->failure HELD) or the file
+   cannot be opened or locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);

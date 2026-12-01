@@ -592,6 +592,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     if (!lock) return false;
     memset(lock, 0, sizeof(*lock));
     lock->fd = -1;
+    lock->failure = NK_FILE_LOCK_IO;
     if (!path || !*path) return false;
     int flags = O_RDWR | O_CREAT;
 #ifdef O_CLOEXEC
@@ -632,6 +633,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                                (now.tv_nsec - start.tv_nsec) / 1000000L;
         if (error != EWOULDBLOCK || elapsed_ms >= (long long)timeout_ms) {
             close(fd);
+            if (error == EWOULDBLOCK) lock->failure = NK_FILE_LOCK_HELD;
             return false;
         }
         struct timespec pause = {0, 50L * 1000000L};
@@ -639,6 +641,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     }
     lock->fd = fd;
     lock->held = true;
+    lock->failure = NK_FILE_LOCK_OK;
     return true;
 }
 

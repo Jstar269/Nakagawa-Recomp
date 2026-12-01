@@ -214,6 +214,15 @@ typedef struct {
        one per line, for the card that offers to start without them; "" otherwise. Names only,
        never a path. */
     char stick_move_folders[1024];
+    /* This start set an unfinished first move aside and planned it again
+       (MIGRATION_RESTARTED): the old folders no longer matched its frozen plan, or the user
+       chose to start without folders that changed during its copy. At most once a start. */
+    bool stick_move_restarted;
+    /* When this start finished the first move: each save two old folders held with different
+       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder kept
+       in Kept copies>", as many as fit; stick_kept_count counts all of them. Names only. */
+    char stick_kept[2048];
+    size_t stick_kept_count;
     char title_id[64];
     char disc_id[NK_MAX_DISC_ID_LEN];
     /* PARAM.SFO TITLE of the selected disc; handed to the runtime as SR_GAME_TITLE for the caption

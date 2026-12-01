@@ -1663,6 +1663,10 @@ typedef struct {
     size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t units_more;          /* the game's saves there not listed */
     const char *units_note;     /* how many saves there belong to no game, or NULL */
+    const char *const *kept;    /* the game's kept copies from the first move, relative to the
+                                   saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
+    size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t kept_more;           /* the game's kept copies not listed */
     const char *units_problem;  /* why the game's saves there could not be told, or NULL */
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;

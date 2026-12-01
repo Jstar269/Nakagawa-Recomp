@@ -1016,6 +1016,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     memset(lock, 0, sizeof(*lock));
     lock->fd = -1;
     WCHAR wpath[32768];
+    lock->failure = NK_FILE_LOCK_IO;
     if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
@@ -1047,14 +1048,17 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
             }
             break;
         }
-        if (GetLastError() != ERROR_LOCK_VIOLATION || GetTickCount64() - start >= timeout_ms) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_LOCK_VIOLATION || GetTickCount64() - start >= timeout_ms) {
             CloseHandle(handle);
+            if (error == ERROR_LOCK_VIOLATION) lock->failure = NK_FILE_LOCK_HELD;
             return false;
         }
         Sleep(50);
     }
     lock->native_handle = handle;
     lock->held = true;
+    lock->failure = NK_FILE_LOCK_OK;
     return true;
 }
 

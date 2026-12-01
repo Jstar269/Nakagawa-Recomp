@@ -1366,6 +1366,11 @@ struct PlayerApp {
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
     char drop_notice[256];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
+    /* After a start that finished the first move to the shared stick (#2744): the saves two
+     * old folders held with different bytes, which copy is on the stick and where the other
+     * is kept, as the library shows it once. */
+    char kept_copies_notice[1024];
+    bool kept_copies_notice_visible; /* the library has shown it; leaving it clears it */
 
     /* Window & layout metrics */
     int window_width;
@@ -1658,6 +1663,9 @@ typedef struct {
    after its live read of the session file and before it checks whether the child
    still runs, so a test can append what a child wrote between those two points. */
 extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
+/* Test seam: the first move's step callback of a start whose caller sets none (a start
+   through player_app_launch_game), so a test can change an old folder during the copy. */
+extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -1700,6 +1708,13 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
    problem names a reader's refusal). Only reads. Returns the number written to out. */
 size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
                                   size_t cap, PlayerSaveUnitSummary *summary);
+/* The title's kept copies from the first move on a READY shared stick: each save of the
+   title's old folder (its disc ID or title ID) that another old folder also held with
+   different bytes, whose other copy is on the stick. Each is named relative to the saves
+   folder, with '/': "Kept copies/ULUS10001/PSP/SAVEDATA/COMMON01". Up to `cap` in out, in
+   plan order, and only those still there; *total counts all of them. Only reads. */
+size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
+                                   char (*out)[NK_MAX_PATH], size_t cap, size_t *total);
 /* The title's backup folder (not created). False without a disc ID that names a folder. */
 bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out_size);
 /* Why the title's saves can't be changed now, or NULL: a disc ID that can't name a folder,

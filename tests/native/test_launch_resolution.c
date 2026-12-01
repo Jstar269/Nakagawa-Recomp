@@ -5687,6 +5687,148 @@ static void test_developer_executable_path_fit(const char *base, const char *iso
     assert(nk_platform_remove_tree(container, NULL));
 }
 
+static bool memstick_set_aside_entry(const char *name, bool is_dir, void *ctx) {
+    size_t *count = ctx;
+    if (is_dir && strncmp(name, "set-aside-", 10) == 0) ++*count;
+    return true;
+}
+
+/* #2744: an unfinished first move is set aside whole, by renames, and the next plan starts
+   from the old folders; the frozen plan's rescan names a changed folder; and the first move's
+   kept copies are named from its plan, after promotion too. Synthetic folders only. */
+static void test_memstick_set_aside_unfinished_move(const char *base) {
+    puts("[LAUNCH_TEST] An unfinished first move is set aside and planned again");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], own[NK_MAX_PATH], other[NK_MAX_PATH];
+    char name[64], again[64], error[512];
+    memstick_fixture_path(saves, base, "memstick-set-aside");
+    memstick_fixture_path(path, saves, "TEST06001/PSP/SAVEDATA/COMMON01");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(own, path, "DATA.BIN");
+    memstick_write_aged_file(own, "older copy", 1700000000u);
+    memstick_fixture_path(path, saves, "TEST06002/PSP/SAVEDATA/COMMON01");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(other, path, "DATA.BIN");
+    memstick_write_aged_file(other, "newer copy", 1700005000u);
+    memstick_fixture_path(path, saves, "TEST06001/PSP/SAVEDATA/TEST06001ZZ");
+    assert(nk_platform_mkdir_p(path));
+    char second[NK_MAX_PATH];
+    memstick_fixture_path(second, path, "DATA.BIN");
+    memstick_write_aged_file(second, "second group", 1700001000u);
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+
+    /* Nothing to set aside yet, and no record: refused by name. */
+    assert(nk_memstick_savedata_move_set_aside(saves, name, sizeof(name), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_ABSENT);
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    bool complete = true;
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+           NK_MEMSTICK_COLLISION_COPIED && !complete);
+
+    /* The kept copy is named from the frozen plan: the newer copy is on the stick. */
+    NkMemstickKeptCopy *kept = NULL;
+    size_t kept_count = 0u;
+    assert(nk_memstick_first_move_kept(saves, &kept, &kept_count) ==
+           NK_MEMSTICK_COLLISION_COPIED && kept_count == 1u);
+    assert(!strcmp(kept[0].path, "PSP/SAVEDATA/COMMON01") &&
+           !strcmp(kept[0].stick_slot, "TEST06002") && !strcmp(kept[0].kept_slot, "TEST06001"));
+    free(kept);
+    memstick_fixture_path(path, paths.kept_copies, "TEST06001/PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(path, "older copy");
+
+    /* The rescan names the folder that changed since the plan, and only it. */
+    memstick_write_aged_file(own, "older copy, edited", 1700000000u);
+    NkMemstickSavePlan frozen, now;
+    assert(nk_memstick_savedata_move_rescan(saves, &frozen, &now) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(frozen.source_count == now.source_count && frozen.unit_count == now.unit_count);
+    size_t differ = 0u;
+    for (size_t i = 0; i < frozen.unit_count; ++i) {
+        for (size_t j = 0; j < now.unit_count; ++j) {
+            if (!strcmp(frozen.units[i].slot, now.units[j].slot) &&
+                !strcmp(frozen.units[i].name, now.units[j].name) &&
+                memcmp(frozen.units[i].digest, now.units[j].digest, 32u) != 0) {
+                assert(!strcmp(frozen.units[i].slot, "TEST06001"));
+                ++differ;
+            }
+        }
+    }
+    assert(differ == 1u);
+    nk_memstick_save_plan_free(&frozen);
+    nk_memstick_save_plan_free(&now);
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+           NK_MEMSTICK_COLLISION_SOURCE_CHANGING);
+
+    /* Set aside: the staged stick, the journal and the kept copies move whole into one folder,
+       by renames; the record stays MOVING and the old folders are untouched. */
+    assert(nk_memstick_savedata_move_set_aside(saves, name, sizeof(name), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(!strncmp(name, "set-aside-", 10));
+    assert(nk_platform_path_missing(paths.staging) && nk_platform_path_missing(paths.kept_copies));
+    memstick_fixture_path(path, paths.migration, "psp-savedata");
+    assert(nk_platform_path_missing(path));
+    char aside[NK_MAX_PATH], inside[NK_MAX_PATH];
+    memstick_fixture_path(aside, paths.migration, name);
+    memstick_fixture_path(inside, aside, "Memory Stick.moving/PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(inside, "newer copy");
+    memstick_fixture_path(inside, aside, "Kept copies/TEST06001/PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(inside, "older copy");
+    memstick_fixture_path(inside, aside, "psp-savedata/plan.json");
+    assert(!nk_platform_path_missing(inside));
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING);
+    nk_memstick_layout_free(&layout);
+    assert_file_text(own, "older copy, edited");
+    assert_file_text(other, "newer copy");
+
+    /* With nothing left of the attempt, setting aside does nothing, and the stick needs a plan
+       again: the next plan starts from the old folders as they are now. */
+    assert(nk_memstick_savedata_move_set_aside(saves, again, sizeof(again), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_OK &&
+           !again[0]);
+    assert(nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_NEEDS_PLAN);
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+
+    /* A second attempt set aside in the same second gets its own folder. */
+    assert(nk_memstick_savedata_move_set_aside(saves, again, sizeof(again), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(again[0] && strcmp(again, name) != 0);
+    size_t folders = 0u;
+    assert(nk_platform_list_dir(paths.migration, memstick_set_aside_entry, &folders));
+    assert(folders == 2u);
+
+    /* Finished, the move is promoted, the kept copies are still named, and nothing is set
+       aside any more: the stick is the saves now. */
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_MOVING);
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_memstick_savedata_move_resume(saves, 0u, &complete) ==
+           NK_MEMSTICK_COLLISION_COPIED && complete);
+    assert(nk_memstick_prepare_shared(saves, NULL, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    assert(nk_memstick_first_move_kept(saves, &kept, &kept_count) ==
+           NK_MEMSTICK_COLLISION_COPIED && kept_count == 1u);
+    free(kept);
+    assert(nk_memstick_savedata_move_set_aside(saves, again, sizeof(again), error,
+                                               sizeof(error)) == NK_MEMSTICK_LAYOUT_INVALID);
+    assert(strstr(error, "SAVES_LAYOUT_INVALID"));
+    nk_platform_file_lock_release(&lock);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -5733,6 +5875,7 @@ int main(int argc, char **argv) {
     test_memstick_first_move_names_a_damaged_journal(base);
     test_memstick_promotion_verifies_the_whole_stick(base);
     test_memstick_first_move_names_a_stale_plan(base);
+    test_memstick_set_aside_unfinished_move(base);
     test_memstick_stock_plan_source_limit(base);
 #if !defined(_WIN32) && !defined(_WIN64)
     test_memstick_stock_discovery_reports_a_linked_slot(base);

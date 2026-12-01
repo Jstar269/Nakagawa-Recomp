@@ -292,6 +292,10 @@ struct PlayerUiNk {
     size_t saves_units_more;
     char saves_units_note[160];
     char saves_units_problem[256];
+    char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
+    const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
+    size_t saves_kept_count;
+    size_t saves_kept_more;
     NkMemstickPlanUnit saves_bring_in;
     char saves_bring_in_problem[160];
     char saves_status[NK_MAX_PATH + 200];
@@ -319,7 +323,7 @@ struct PlayerUiNk {
     char rebuild_text[256];
     char rebuild_notice[96];
     /* the data folder notice, the library file's notice and the drop summary together */
-    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 4u];
+    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 1024u + 5u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -2660,6 +2664,8 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     player->saves_units_more = 0u;
     player->saves_units_note[0] = '\0';
     player->saves_units_problem[0] = '\0';
+    player->saves_kept_count = 0u;
+    player->saves_kept_more = 0u;
     /* A READY shared stick (#2744): the game's saves are its units there. */
     listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
     player->saves_place = summary.place;
@@ -2694,6 +2700,14 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
             player->saves_has = true;
             player->saves_bytes = summary.bytes;
         }
+        /* The game's kept copies from the first move, under their own heading. */
+        size_t kept_total = 0u;
+        player->saves_kept_count = player_app_list_kept_copies(
+            app, index, player->saves_kept_text, PLAYER_UI_SAVES_UNIT_CAP, &kept_total);
+        for (size_t i = 0u; i < player->saves_kept_count; ++i)
+            player->saves_kept[i] = player->saves_kept_text[i];
+        player->saves_kept_more = kept_total > player->saves_kept_count
+            ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
         (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                        NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
@@ -4944,11 +4958,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The data folder notice (#324), the library file's notice and the one summary of files
-           dropped together (#2007), in that order. */
-        const char *notices[3] = {app->data_folder_notice, app->library_notice, app->drop_notice};
+        /* The data folder notice (#324), the library file's notice, the one summary of files
+           dropped together (#2007) and the first move's kept copies (#2744), in that order. */
+        const char *notices[4] = {app->data_folder_notice, app->library_notice, app->drop_notice,
+                                  app->kept_copies_notice};
         player->library_notice[0] = '\0';
-        for (size_t i = 0u; i < 3u; ++i) {
+        for (size_t i = 0u; i < 4u; ++i) {
             if (notices[i][0] == '\0') continue;
             size_t used = strlen(player->library_notice);
             snprintf(player->library_notice + used, sizeof(player->library_notice) - used, "%s%s",
@@ -5391,6 +5406,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.unit_count = player->saves_unit_count;
                 model.units_more = player->saves_units_more;
                 model.units_note = player->saves_units_note;
+                model.kept = player->saves_kept;
+                model.kept_count = player->saves_kept_count;
+                model.kept_more = player->saves_kept_more;
             }
             model.units_problem = player->saves_units_problem;
             model.status = player->saves_status;

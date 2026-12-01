@@ -361,6 +361,41 @@ NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
                                                      const char *reason, const char *written_by,
                                                      char *err, size_t err_size);
 
+/* Set an unfinished first move aside, with the caller holding the stick lock. Before
+ * promotion (a MOVING record and no Memory Stick folder) everything the move wrote is a copy:
+ * the staged stick, its frozen plan and progress log (.nakagawa-migration/psp-savedata), and
+ * its Kept copies (Restore, Add a save and Bring In write there only on a READY stick). Each
+ * that exists is renamed, never deleted, into .nakagawa-migration/set-aside-<UTC stamp>[-n]/,
+ * whose name goes to `name` (when given). The layout record and the left-by-choice records
+ * stay, and the old folders are never touched, so the next plan starts from them as they are.
+ * OK with an empty name when there was nothing to set aside; NK_MEMSTICK_LAYOUT_INVALID once
+ * the stick is in place. */
+NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_root, char *name,
+                                                           size_t name_size, char *err,
+                                                           size_t err_size);
+
+/* The frozen first-move plan, and the same old folders scanned again now, as the copy's own
+ * check scans them: for naming the folders that changed or cannot be read since the plan was
+ * frozen. Reads only. COPIED with both plans filled (free each); otherwise neither is. */
+NkMemstickCollisionResult nk_memstick_savedata_move_rescan(const char *saves_root,
+                                                           NkMemstickSavePlan *frozen,
+                                                           NkMemstickSavePlan *now);
+
+/* A save the first move found in two old folders with different bytes: the copy of
+ * `stick_slot` is on the stick at `path`, and the copy of `kept_slot` is in
+ * Kept copies/<kept_slot>/<path>. */
+typedef struct {
+    char path[NK_MAX_PATH];        /* relative to the stick, with '/': "PSP/SAVEDATA/COMMON01" */
+    char stick_slot[NK_MAX_PATH];
+    char kept_slot[NK_MAX_PATH];
+} NkMemstickKeptCopy;
+
+/* Every such save of the first move, in plan order, from its frozen plan, which stays after
+ * promotion. Reads only. COPIED with *out (free it) and *count set, possibly to none;
+ * JOURNAL_MISSING when there was no first move. */
+NkMemstickCollisionResult nk_memstick_first_move_kept(const char *saves_root,
+                                                      NkMemstickKeptCopy **out, size_t *count);
+
 typedef enum {
     NK_MEMSTICK_STATE_MOVING = 0,
     NK_MEMSTICK_STATE_READY

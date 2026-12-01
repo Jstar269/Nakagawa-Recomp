@@ -5642,6 +5642,13 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (view == VIEW_LIBRARY && app->drop_notice[0] && app->drop_next >= app->drop_count) {
         app->drop_notice_visible = true;
     }
+    /* The first move's kept copies are named once too. */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
+        app->kept_copies_notice_visible) {
+        app->kept_copies_notice[0] = '\0';
+        app->kept_copies_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->kept_copies_notice[0]) app->kept_copies_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
     if (view == VIEW_BUILD_CACHE) player_app_refresh_cover_art_cache_size(app);
@@ -6005,9 +6012,6 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
     {"LAUNCH_DETAILS_UNAVAILABLE", "Game not started"},
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
-    {"STICK_IN_USE", NK_UI_STR(ERROR_STICK_IN_USE_BADGE)},
-    {"HOMEBREW_FOLDER_TAKEN", NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_BADGE)},
-    {"SAVES_NOT_MOVED", NK_UI_STR(ERROR_SAVES_NOT_MOVED_BADGE)},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
     {"PACKAGE_REBUILD_NOT_INCOMPATIBLE", "Rebuild not needed"},
     {"LIBRARY_WRITE_FAILED", "Library not saved"},
@@ -7228,6 +7232,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
              work->stick_leave_out);
     session->stick_move_step = work->stick_move_step;
     session->stick_move_context = work->stick_move_context;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (!session->stick_move_step) session->stick_move_step = g_player_state_test_stick_move_step;
+#endif
     work->result = nk_launch_start(session);
     session->stick_move_step = NULL;
     session->stick_move_context = NULL;
@@ -7235,6 +7242,48 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         printf("[PLAYER] Runtime process spawn failed: %s\n", session->last_error);
         work->failed_step = PLAYER_LAUNCH_STEP_START;
     }
+}
+
+/* The first move's kept copies (#2744), named once on the library: at most three saves, then
+   how many more. Names only: the old folders and the save's place on the stick, never a path
+   on this computer. */
+#define PLAYER_KEPT_NOTICE_LINES 3u
+static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSession *session) {
+    if (!session->stick_kept_count) return;
+    char *notice = app->kept_copies_notice;
+    const size_t size = sizeof(app->kept_copies_notice);
+    size_t shown = 0u;
+    snprintf(notice, size, "%s", NK_UI_STR(STICK_KEPT_NOTICE_LEAD));
+    for (const char *line = session->stick_kept; *line && shown < PLAYER_KEPT_NOTICE_LINES;) {
+        char row[sizeof(session->stick_kept)];
+        size_t span = strcspn(line, "\n");
+        if (span >= sizeof(row)) break;
+        memcpy(row, line, span);
+        row[span] = '\0';
+        line += span + (line[span] ? 1u : 0u);
+        char *stick = strchr(row, '\t');
+        char *kept = stick ? strchr(stick + 1, '\t') : NULL;
+        if (!kept) break;
+        *stick++ = '\0';
+        *kept++ = '\0';
+        size_t used = strlen(notice);
+        char text[sizeof(app->kept_copies_notice)];
+        int n = snprintf(text, sizeof(text), NK_UI_STR(STICK_KEPT_NOTICE_LINE_FORMAT), row, stick,
+                         kept, kept, row);
+        if (n < 0 || (size_t)n + 1u >= size - used) break;
+        snprintf(notice + used, size - used, " %s", text);
+        ++shown;
+    }
+    if (session->stick_kept_count > shown) {
+        size_t used = strlen(notice);
+        char more[96];
+        snprintf(more, sizeof(more), NK_UI_STR(STICK_KEPT_NOTICE_MORE_FORMAT),
+                 (unsigned long)(session->stick_kept_count - shown));
+        if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
+    }
+    app->kept_copies_notice_visible = app->active_view == VIEW_LIBRARY;
+    printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the first move are kept beside the shared "
+           "Memory Stick\n", (unsigned long)session->stick_kept_count);
 }
 
 static bool player_launch_code_is(const char *reason, const char *code) {
@@ -7442,6 +7491,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             }
         }
     }
+    player_app_set_kept_copies_notice(app, &app->launch_session);
     printf("[PLAYER] Game started successfully (PID: %d)!\n", app->launch_session.process.process_id);
     player_dev_log_add(app, "launch", "started %s (%s)", work->game.disc_id,
                        work->game.title_name);
@@ -8196,6 +8246,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 void (*g_player_state_test_after_live_read)(PlayerApp *app) = NULL;
+bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total) = NULL;
 #endif
 
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
@@ -10272,6 +10323,51 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     summary->unit_count = stick.units.unit_count;
     summary->unclaimed_count = stick.units.unclaimed_count;
     player_stick_close(&stick);
+    return written;
+}
+
+static bool player_kept_slot_is(const char *slot, const char *name) {
+    if (!name || !name[0]) return false;
+    while (*slot && nk_ascii_lower((unsigned char)*slot) == nk_ascii_lower((unsigned char)*name)) {
+        ++slot;
+        ++name;
+    }
+    return *slot == '\0' && *name == '\0';
+}
+
+size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
+                                   char (*out)[NK_MAX_PATH], size_t cap, size_t *total) {
+    size_t written = 0u, found = 0u;
+    char saves[NK_MAX_PATH];
+    NkMemstickKeptCopy *kept = NULL;
+    size_t count = 0u;
+    if (total) *total = 0u;
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        player_app_saves_place(NULL) != PLAYER_SAVES_SHARED_STICK ||
+        !nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
+        nk_memstick_first_move_kept(saves, &kept, &count) != NK_MEMSTICK_COLLISION_COPIED)
+        return 0u;
+    const GameRecord *game = &app->games[game_index];
+    const char sep = nk_platform_path_separator();
+    for (size_t i = 0; i < count; ++i) {
+        /* This game's old folders, as the first move named them: its disc ID and title ID. */
+        if (!player_kept_slot_is(kept[i].kept_slot, game->disc_id) &&
+            !player_kept_slot_is(kept[i].kept_slot, game->title_id)) continue;
+        char relative[NK_MAX_PATH], path[NK_MAX_PATH * 2];
+        int n = snprintf(relative, sizeof(relative), "%s/%s/%s", NK_MEMSTICK_KEPT_COPIES_NAME,
+                         kept[i].kept_slot, kept[i].path);
+        if (n < 0 || (size_t)n >= sizeof(relative)) continue;
+        snprintf(path, sizeof(path), "%s%c%s", saves, sep, relative);
+        for (char *at = path + strlen(saves) + 1u; *at; ++at) {
+            if (*at == '/') *at = sep;
+        }
+        /* Only a copy that is still there. */
+        if (nk_platform_path_missing(path)) continue;
+        ++found;
+        if (out && written < cap) memcpy(out[written++], relative, (size_t)n + 1u);
+    }
+    free(kept);
+    if (total) *total = found;
     return written;
 }
 

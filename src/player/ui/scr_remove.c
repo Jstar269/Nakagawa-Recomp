@@ -335,6 +335,24 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                             nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S, theme->muted);
         }
     }
+    /* The game's kept copies from the first move, under a short heading. */
+    if (model->kept != NULL && model->kept_count + model->kept_more > 0u) {
+        size_t kept = model->kept_count < PLAYER_UI_SAVES_UNIT_CAP ? model->kept_count
+                                                                   : PLAYER_UI_SAVES_UNIT_CAP;
+        const NkUiId first = FLOW_ID_LOG + (NkUiId)PLAYER_UI_SAVES_UNIT_CAP + 1u;
+        nk_ui_text_role(ui, first, NK_UI_STR(REMOVE_SAVES_KEPT_HEADING), NK_UI_TYPE_LABEL_S,
+                        theme->muted);
+        for (size_t i = 0u; i < kept; ++i) {
+            nk_ui_text_role(ui, first + 1u + (NkUiId)i, safe_text(model->kept[i], ""),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+        }
+        if (model->kept_more > 0u) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_UNITS_MORE_FORMAT),
+                           (unsigned long)model->kept_more);
+            nk_ui_text_role(ui, first + 1u + (NkUiId)PLAYER_UI_SAVES_UNIT_CAP,
+                            nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S, theme->muted);
+        }
+    }
     if (model->units_note != NULL && model->units_note[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, model->units_note, NK_UI_TYPE_BODY_S,
                         theme->muted);

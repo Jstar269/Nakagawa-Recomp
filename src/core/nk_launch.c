@@ -1960,11 +1960,30 @@ static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
     }
 }
 
+/* A refusal of the frozen plan's copy because old folders changed or cannot be read: it names
+   them, for the card that offers to start without them. */
+static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session,
+                                                        const NkMemstickPaths *paths,
+                                                        const char *code) {
+    NkMemstickSavePlan frozen, now;
+    session->stick_move_folders[0] = '\0';
+    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) ==
+        NK_MEMSTICK_COLLISION_COPIED) {
+        launch_stick_changed(&frozen, &now, session->stick_move_folders,
+                             sizeof(session->stick_move_folders));
+        nk_memstick_save_plan_free(&now);
+        nk_memstick_save_plan_free(&frozen);
+    }
+    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
+    return NK_MEMSTICK_SHARED_REFUSED;
+}
+
 /* The frozen plan's copy, one group at a time, with the step callback between groups, then the
-   promotion. */
+   promotion. When `restart` is given and the first check of this copy finds the old folders no
+   longer as the plan froze them, it asks for one restart instead of refusing. */
 static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
-                                                const NkMemstickPaths *paths) {
-    for (;;) {
+                                                const NkMemstickPaths *paths, bool *restart) {
+    for (bool first = true;; first = false) {
         size_t done = 0u, total = 0u;
         (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
         if (session->stick_move_step &&
@@ -1975,6 +1994,14 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
         bool complete = false;
         NkMemstickCollisionResult result = nk_memstick_savedata_move_resume(paths->saves, 1u,
                                                                             &complete);
+        if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
+            result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
+            if (first && restart) {
+                *restart = true;
+                return NK_MEMSTICK_SHARED_REFUSED;
+            }
+            return launch_stick_copy_refused(session, paths, launch_stick_copy_code(result));
+        }
         if (result != NK_MEMSTICK_COLLISION_COPIED) {
             snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s",
                      launch_stick_copy_code(result));
@@ -1982,9 +2009,82 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
         }
         if (complete) break;
     }
-    return nk_memstick_prepare_shared(paths->saves, NULL,
-                                      launch_stick_written_by(session),
-                                      session->last_error, sizeof(session->last_error));
+    NkMemstickSharedResult promoted = nk_memstick_prepare_shared(
+        paths->saves, NULL, launch_stick_written_by(session), session->last_error,
+        sizeof(session->last_error));
+    /* The promotion checks the old folders once more. */
+    if (promoted == NK_MEMSTICK_SHARED_REFUSED) {
+        if (strstr(session->last_error, "MIGRATION_SOURCE_CHANGING"))
+            return launch_stick_copy_refused(session, paths, "MIGRATION_SOURCE_CHANGING");
+        if (strstr(session->last_error, "MIGRATION_SOURCE_UNREADABLE"))
+            return launch_stick_copy_refused(session, paths, "MIGRATION_SOURCE_UNREADABLE");
+    }
+    return promoted;
+}
+
+/* Set the unfinished first move aside so the next plan starts from the old folders as they are
+   now (nk_memstick_savedata_move_set_aside). NEEDS_PLAN on success. */
+static NkMemstickSharedResult launch_stick_set_aside(NkLaunchSession *session,
+                                                     const NkMemstickPaths *paths) {
+    if (nk_memstick_savedata_move_set_aside(paths->saves, NULL, 0u, session->last_error,
+                                            sizeof(session->last_error)) != NK_MEMSTICK_LAYOUT_OK)
+        return NK_MEMSTICK_SHARED_REFUSED;
+    session->stick_move_restarted = true;
+    session->last_error[0] = '\0';
+    /* One named note, with no path. */
+    fprintf(stderr, "[nakagawa] MIGRATION_RESTARTED: the old save folders no longer match the "
+            "unfinished first move, so it was set aside and the move planned again from them\n");
+    return NK_MEMSTICK_SHARED_NEEDS_PLAN;
+}
+
+/* "Start without these saves" after a refusal during the copy: the frozen plan still lists the
+   folders, so the attempt is set aside and they are recorded as left by choice before the move
+   is planned again. */
+static NkMemstickSharedResult launch_stick_leave_out_frozen(NkLaunchSession *session,
+                                                            const NkMemstickPaths *paths) {
+    NkMemstickSharedResult ready = launch_stick_set_aside(session, paths);
+    if (ready != NK_MEMSTICK_SHARED_NEEDS_PLAN) return ready;
+    const char *slots[64];
+    char copy[sizeof(session->stick_leave_out)];
+    size_t count = 0u;
+    snprintf(copy, sizeof(copy), "%s", session->stick_leave_out);
+    session->stick_leave_out[0] = '\0';
+    for (char *line = copy; *line && count < sizeof(slots) / sizeof(slots[0]);) {
+        size_t span = strcspn(line, "\n");
+        char *next = line + span + (line[span] ? 1u : 0u);
+        line[span] = '\0';
+        if (*line) slots[count++] = line;
+        line = next;
+    }
+    if (count && nk_memstick_leave_out_sources(paths->saves, slots, count,
+                                               "MIGRATION_SOURCE_CHANGING",
+                                               launch_stick_written_by(session),
+                                               session->last_error,
+                                               sizeof(session->last_error)) !=
+                     NK_MEMSTICK_LAYOUT_OK)
+        return NK_MEMSTICK_SHARED_REFUSED;
+    return NK_MEMSTICK_SHARED_NEEDS_PLAN;
+}
+
+/* What this start's first move kept beside the stick, for the player's notice. */
+static void launch_stick_report_kept(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    NkMemstickKeptCopy *kept = NULL;
+    size_t count = 0u;
+    if (nk_memstick_first_move_kept(paths->saves, &kept, &count) != NK_MEMSTICK_COLLISION_COPIED)
+        return;
+    session->stick_kept_count = count;
+    size_t used = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        size_t room = sizeof(session->stick_kept) - used;
+        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s", used ? "\n" : "",
+                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot);
+        if (n < 0 || (size_t)n >= room) {
+            session->stick_kept[used] = '\0';
+            break;
+        }
+        used += (size_t)n;
+    }
+    free(kept);
 }
 
 /* A separate hint lets a contender name the holder without touching the locked file. A damaged
@@ -2039,10 +2139,16 @@ static void launch_stick_keep_codes(char *text) {
    move, plan it when it has not begun, copy it in bounded steps and promote it. */
 static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
     session->stick_move_folders[0] = '\0';
+    session->stick_move_restarted = false;
+    session->stick_kept[0] = '\0';
+    session->stick_kept_count = 0u;
     /* Refuse an unreadable or newer record before making any launch metadata. */
     NkMemstickLayout existing;
     NkMemstickLayoutResult read = nk_memstick_layout_read(paths->saves, &existing,
                                       session->last_error, sizeof(session->last_error));
+    const bool first_move = read == NK_MEMSTICK_LAYOUT_ABSENT ||
+                            (read == NK_MEMSTICK_LAYOUT_OK &&
+                             existing.state == NK_MEMSTICK_STATE_MOVING);
     nk_memstick_layout_free(&existing);
     if (read != NK_MEMSTICK_LAYOUT_ABSENT && read != NK_MEMSTICK_LAYOUT_OK) {
         launch_stick_keep_codes(session->last_error);
@@ -2050,6 +2156,12 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
     }
     session->last_error[0] = '\0';
     if (!nk_platform_file_lock_acquire(&session->shared_stick_lock, paths->lock, 0u)) {
+        /* Only another holder is "in use": a lock file that cannot be opened is the saves
+           folder's own failure. */
+        if (session->shared_stick_lock.failure != NK_FILE_LOCK_HELD) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            return false;
+        }
         char title[NK_MAX_TITLE_LEN];
         launch_stick_read_owner(paths->owner, title, sizeof(title));
         snprintf(session->last_error, sizeof(session->last_error), "STICK_IN_USE%s%s",
@@ -2058,16 +2170,43 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
     }
     NkMemstickSharedResult ready = nk_memstick_open_shared(
         paths->saves, NULL, NULL, session->last_error, sizeof(session->last_error));
+    /* "Start without these saves" after a refusal during the copy. */
+    if (ready == NK_MEMSTICK_SHARED_MOVING && session->stick_leave_out[0])
+        ready = launch_stick_leave_out_frozen(session, paths);
     if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
-    if (ready == NK_MEMSTICK_SHARED_MOVING) ready = launch_stick_copy(session, paths);
+    if (ready == NK_MEMSTICK_SHARED_MOVING) {
+        /* One restart a start at most: an attempt whose frozen plan no longer matches the old
+           folders is set aside and planned again from them, which loses nothing, since the old
+           folders stay the saves until the promotion. */
+        bool restart = false;
+        ready = launch_stick_copy(session, paths,
+                                  session->stick_move_restarted ? NULL : &restart);
+        if (restart) {
+            ready = launch_stick_set_aside(session, paths);
+            if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
+            if (ready == NK_MEMSTICK_SHARED_MOVING) ready = launch_stick_copy(session, paths, NULL);
+        }
+    }
     if (ready != NK_MEMSTICK_SHARED_READY) {
         launch_stick_keep_codes(session->last_error);
         return false;
     }
+    if (first_move) launch_stick_report_kept(session, paths);
     session->last_error[0] = '\0';
     launch_stick_write_owner(paths->owner,
                              session->game_title[0] ? session->game_title : session->disc_id);
     return true;
+}
+
+/* Give the stick back. Its holder clears the owner hint first, so no later contender names a
+   game that has ended. */
+static void launch_stick_give_back(NkLaunchSession *session) {
+    NkMemstickPaths paths;
+    if (session->shared_stick_lock.held && session->shared_stick_saves[0] &&
+        nk_memstick_layout_paths(session->shared_stick_saves, &paths) &&
+        !nk_platform_path_missing(paths.owner))
+        (void)nk_remove_utf8(paths.owner);
+    nk_platform_file_lock_drop(&session->shared_stick_lock);
 }
 
 static NkResult launch_start_child(NkLaunchSession *session) {
@@ -2715,7 +2854,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     }
     NkResult result = launch_start_child(session);
     /* Every start that did not leave a child running gives the stick back. */
-    if (result != NK_OK) nk_platform_file_lock_drop(&session->shared_stick_lock);
+    if (result != NK_OK) launch_stick_give_back(session);
     return result;
 }
 
@@ -2749,7 +2888,7 @@ bool nk_launch_is_running(NkLaunchSession *session) {
            reported every runtime exit as 0. */
         session->exit_code = nk_platform_wait_process(&session->process, 0);
         session->is_running = false;
-        nk_platform_file_lock_drop(&session->shared_stick_lock);
+        launch_stick_give_back(session);
     }
     return running;
 }
@@ -2785,7 +2924,7 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
 
     session->exit_code = code;
     session->is_running = false;
-    nk_platform_file_lock_drop(&session->shared_stick_lock);
+    launch_stick_give_back(session);
     return code;
 }
 
@@ -2796,7 +2935,7 @@ void nk_launch_stop(NkLaunchSession *session) {
         session->is_running = false;
     }
     nk_platform_close_process(&session->process);
-    nk_platform_file_lock_drop(&session->shared_stick_lock);
+    launch_stick_give_back(session);
 }
 
 static bool launch_run_log_disc_id_ok(const char *disc_id) {
