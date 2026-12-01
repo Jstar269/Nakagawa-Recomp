@@ -1726,9 +1726,11 @@ def _frame_walk_discarded(elf, insns, options):
     refuses it, so the raw words decide. An earlier word may refuse first; that is the refusal
     either way, because what the loop refuses, and in what order, never depends on the walk's
     answer: guest_exits, resumable, stack_census and sp_kept only choose the text of an exit, and
-    the $sp-load checks only wrap a line's text (register promotion reads them to choose a word's
-    form, so a body it may promote keeps the walk). Nothing of the answer outlives a refusal in a
-    runtime-placed module: GUEST_SP_ENTRIES records primary-image entries only.
+    the $sp-load checks only wrap a line's text. Register promotion reads the checks too (it never
+    promotes a checked word), and its try_line and flush count what they do in PROMOTION_STATS,
+    which outlives a refusal (the CODEGEN_PROMOTION line), so a body it may promote keeps the walk.
+    Nothing else of the answer outlives a refusal in a runtime-placed module: GUEST_SP_ENTRIES
+    records primary-image entries only.
 
     The walk itself can refuse in one place, the relocation of a pseudo-direct `jal .+8`
     (AddressSpace.unrelocated_jump), and it meets the words in its own order. A body with such a

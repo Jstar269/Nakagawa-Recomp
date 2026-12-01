@@ -1245,18 +1245,28 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         saved = set(codegen.GUEST_SP_ENTRIES)
         self.addCleanup(lambda: (codegen.GUEST_SP_ENTRIES.clear(),
                                  codegen.GUEST_SP_ENTRIES.update(saved)))
+        for table in self._STATS:
+            self.addCleanup(lambda t=table, before=dict(table): (t.clear(), t.update(before)))
 
-    @staticmethod
-    def _emission(elf, start, span, known, options):
-        """What emit_function gives: its text, or the refusal or stop it raised, and whether
-        the entry joined GUEST_SP_ENTRIES."""
+    _STATS = (codegen.PROMOTION_STATS, codegen.SV_STATS, codegen.STATE_RESUME_STATS)
+
+    @classmethod
+    def _emission(cls, elf, start, span, known, options):
+        """What emit_function gives: its text, or the refusal or stop it raised, whether the
+        entry joined GUEST_SP_ENTRIES, and what it added to the run's totals (PROMOTION_STATS,
+        which the CODEGEN_PROMOTION line prints, SV_STATS and STATE_RESUME_STATS), all of
+        which outlive a refusal."""
         codegen.GUEST_SP_ENTRIES.clear()
+        for table in cls._STATS:
+            for key in table:
+                table[key] = 0
         try:
             result = ("text", tuple(codegen.emit_function(elf, start, span, known,
                                                           options=options)))
         except Exception as exc:  # every stop must match, not only Unsupported
             result = (type(exc).__name__, str(exc))
-        return result, start in codegen.GUEST_SP_ENTRIES
+        return (result, start in codegen.GUEST_SP_ENTRIES,
+                tuple(tuple(sorted(table.items())) for table in cls._STATS))
 
     def _module_entries(self):
         """Six entries that each branch into one shared region (ten-word blocks with labels,
@@ -1290,7 +1300,8 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         refusal = ("Unsupported", f"control in delay slot at 0x{slot:08x}")
         with unittest.mock.patch.object(codegen, "_sp_exit_walk", counting_walk):
             outcomes = [self._emission(elf, e, span, set(entries), options) for e in entries]
-            self.assertEqual(outcomes, [(refusal, False)] * len(entries))
+            self.assertEqual([outcome[:2] for outcome in outcomes],
+                             [(refusal, False)] * len(entries))
             # Before #3462 each entry walked its body: 6 walks, every answer thrown away.
             self.assertEqual(walked, [])
             # With the walk, emission refuses the same way, at the same word.
@@ -1303,21 +1314,27 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
 
     def test_a_relocation_the_walk_refuses_first_keeps_the_walk(self):
         """The walk refuses the relocation of a `jal .+8` the moment it meets it, in its own
-        order: here before emission would reach the transfer in a delay slot at word 4."""
-        words = [_beq_words(0, 10), 0, 0x8C9D0000, 0x03E00008, _j_word(0)] + [0] * 5
-        words += [_j_word(12, op=3), 0, 0x03E00008, 0]   # 10: jal .+8 (reads the PC)
-        elf = _WalkElf(words)
-        span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
-        codegen.ADDRESS_SPACE = codegen.AddressSpace(
-            "sr_test_module_base", "m0", relocations=_StraddlingRelocations(_WALK_BASE + 42))
-        refusal = f"relocation straddles the instruction at 0x{_WALK_BASE + 40:08x}"
-        outcome = self._emission(elf, _WALK_BASE, span, {_WALK_BASE}, codegen.CodegenOptions())
-        self.assertEqual(outcome, (("Unsupported", refusal), False))
+        order: here before emission would reach the transfer in a delay slot at word 4. The
+        `jal` moves through many words, so the body's words come in many orders: the answer
+        must not depend on whether the refused word or the `jal` is met first."""
+        for at in range(6, 60):
+            words = [_beq_words(0, at), 0, 0x8C9D0000, 0x03E00008, _j_word(0)] + [0] * (at - 5)
+            words += [_j_word(at + 2, op=3), 0, 0x03E00008, 0]   # jal .+8 (reads the PC)
+            elf = _WalkElf(words)
+            span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
+            jal = _WALK_BASE + 4 * at
+            codegen.ADDRESS_SPACE = codegen.AddressSpace(
+                "sr_test_module_base", "m0", relocations=_StraddlingRelocations(jal + 2))
+            refusal = f"relocation straddles the instruction at 0x{jal:08x}"
+            with self.subTest(jal_word=at):
+                outcome = self._emission(elf, _WALK_BASE, span, {_WALK_BASE},
+                                         codegen.CodegenOptions())
+                self.assertEqual(outcome[:2], (("Unsupported", refusal), False))
 
     def test_every_body_gets_the_emitters_own_answer(self):
         """Random bodies, in the primary image and in a runtime-placed module, with and
-        without register promotion: the text, the refusal or stop, and GUEST_SP_ENTRIES are
-        the same as with the walk run every time."""
+        without register promotion: the text, the refusal or stop, GUEST_SP_ENTRIES and the
+        run's totals are the same as with the walk run every time."""
         rng = random.Random(3462)
         decided = {"discarded": 0, "kept": 0}
         stock_decision = codegen._frame_walk_discarded
@@ -1331,7 +1348,7 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                      _j_word(2), _j_word(5, op=3), 0x42000018]
         sp_words = [0x8C9D0000, 0x8FDD0008, 0xAFDD0008, 0x8FBD0008, 0x27BDFFE0, 0x03A0F021]
         spaces = [codegen.AddressSpace(), codegen.AddressSpace("sr_test_module_base", "m0")]
-        refused = 0
+        refused = promoted_refusals = 0
         for _ in range(1500):
             size = rng.randint(4, 40)
             words: list[int] = []
@@ -1354,7 +1371,7 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
             span = [(_WALK_BASE, _WALK_BASE + 4 * size)]
             known = {_WALK_BASE} | {_WALK_BASE + 4 * rng.randrange(size)
                                     for _ in range(rng.randint(0, 2))}
-            options = codegen.CodegenOptions(promote_registers=rng.random() < 0.2)
+            options = codegen.CodegenOptions(promote_registers=rng.random() < 0.3)
             for space in spaces:
                 codegen.ADDRESS_SPACE = space
                 with self.subTest(words=[f"{w:08x}" for w in words],
@@ -1368,10 +1385,16 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                         walked = self._emission(elf, _WALK_BASE, span, known, options)
                     self.assertEqual(fast, walked)
                     refused += fast[0][0] != "text"
-        # The bodies exercise both answers, and many refusals.
+                    # A refused module body that promotion worked on before the refusal: its
+                    # PROMOTION_STATS outlive the refusal.
+                    promotion = fast[2][0]
+                    promoted_refusals += (space.runtime_module and fast[0][0] != "text"
+                                          and any(count for _, count in promotion))
+        # The bodies exercise both answers, many refusals, and refusals after promotion.
         self.assertGreater(decided["discarded"], 150, decided)
         self.assertGreater(decided["kept"], 1000, decided)
         self.assertGreater(refused, 500)
+        self.assertGreater(promoted_refusals, 50)
 
 
 def _minimal_elf_path(words, entry, *, e_type=2, reloc_section=None):
