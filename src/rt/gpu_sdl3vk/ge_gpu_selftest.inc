@@ -6461,8 +6461,10 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * leaves. Each list holds hashed lines over a hashed background: shallow and steep, in both
  * directions, axis-aligned and diagonal, endpoints on pixel centres and edges, and lines shorter
  * than a pixel. Kinds: flat and Gouraud colour on 8888, Gouraud on 5650 and 4444, Gouraud under a
- * GEQUAL depth test with depth writes over a striped depth buffer, a line strip, and lines under
- * the color test. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
+ * GEQUAL depth test with depth writes over a striped depth buffer, a line strip, lines under
+ * the color test, and antialiased lines (ANTIALIASENABLE, #3325; Gouraud, blended by source alpha),
+ * which hook_line must hand to ge.c (line_forced), every one of them for the line reason, so that
+ * only ge.c draws the coverage alpha. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
  * texel ge.c picked): nearest with the texture repeated, with coordinates over three repeats and,
  * on the pixel-centre lines, one texel per pixel from a texel edge, which lands each pixel's
  * coordinate on or a few ulps below an edge; nearest clamped, with coordinates beyond both edges;
@@ -6480,13 +6482,15 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * screen, which no line draws, and the odd ones the pixel below and to the right of their own,
  * which this line or an earlier one may have drawn). */
 enum { LTP_FLAT_8888, LTP_GOURAUD_8888, LTP_GOURAUD_5650, LTP_GOURAUD_4444, LTP_DEPTH_8888,
-       LTP_STRIP_8888, LTP_CTEST_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888, LTP_TEXMAG_8888,
+       LTP_STRIP_8888, LTP_CTEST_8888, LTP_AA_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888, LTP_TEXMAG_8888,
        LTP_TEXMIN_8888, LTP_TEXXFORM_8888, LTP_TEXBLEND_5551, LTP_TEXFEEDBACK_8888, LTP_TEXLIN_8888,
        LTP_KINDS };
 #define LTP_LINES 160u
 
 static int ltp_textured(int kind) { return kind >= LTP_TEX_8888; }
-static int ltp_stays(int kind) { return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888; }
+static int ltp_stays(int kind) {
+    return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888 || kind == LTP_AA_8888;
+}
 
 static uint32_t ltp_fmt(int kind) {
     return kind == LTP_GOURAUD_5650 ? 0u : kind == LTP_TEXBLEND_5551 ? 1u : kind == LTP_GOURAUD_4444 ? 2u : 3u;
@@ -6595,6 +6599,10 @@ static uint32_t ltp_list(uint32_t base, int kind) {
         stp_emit(&l, 0x22, 1);
         stp_emit(&l, 0xDB, 6u | (0x10u << 8) | (0xFFu << 16));   /* alpha > 16 */
     }
+    if (kind == LTP_AA_8888) {
+        stp_emit(&l, 0x25, 1);                           /* antialiased */
+        stp_emit(&l, 0x21, 1);                           /* source alpha, 1 - source alpha */
+    }
     if (textured) {
         ltp_texture(&l, kind, base);
         if (transform) ptp_transform_setup(&l, 0);
@@ -6642,6 +6650,7 @@ static uint32_t ltp_list(uint32_t base, int kind) {
         }
         stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
         stp_emit(&l, 0x04, ((strip ? 2u : 1u) << 16) | n);
+        if (kind == LTP_AA_8888) { stp_emit(&l, 0x25, 0); stp_emit(&l, 0x21, 0); }
     }
     stp_emit(&l, 0x27, 0);
     stp_emit(&l, 0x50, 1);
@@ -6654,7 +6663,7 @@ static int dro_interlock_refused(void);
 static int coherence_run_lines(void) {
     static const char *const names[LTP_KINDS] = { "flat-8888", "gouraud-8888", "gouraud-5650",
                                                   "gouraud-4444", "depth-8888", "strip-8888",
-                                                  "color-test-8888", "textured-8888", "tex-clamp-8888",
+                                                  "color-test-8888", "aa-8888", "textured-8888", "tex-clamp-8888",
                                                   "tex-min-linear-8888", "tex-mag-linear-8888",
                                                   "tex-transform-8888", "tex-blend-twice-5551",
                                                   "tex-feedback-8888", "tex-linear-8888" };
@@ -6748,8 +6757,8 @@ static int coherence_run_lines(void) {
         return 0;
     }
     printf("gpu coherence selftest: PASS %-22s lists=%d on the GPU: fallback_prims=0, exact (depth too "
-           "where written); linear-textured and own-framebuffer-textured lists on ge.c; min drawn=%u\n",
-           "lines", LTP_KINDS - 2, min_drawn);
+           "where written); linear-textured, own-framebuffer-textured and antialiased lists on ge.c; "
+           "min drawn=%u\n", "lines", LTP_KINDS - 3, min_drawn);
     return 1;
 }
 

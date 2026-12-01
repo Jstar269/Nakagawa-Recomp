@@ -4680,9 +4680,18 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  *     axis, in through and transform mode alike;
  *   - the texture's own filter samples that point (nearest: one texel; bilinear: a texel
  *     boundary on a 512-texel axis, so the two texels either side).
+ * d and its sign come from the vertices on the GE's 1/16-pixel grid in integer arithmetic
+ * (line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
+ * long exact diagonal land a hair to either side and would move their texel the wrong way.
  * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
- * those drawn, clear mode, mip levels and line strips are not measured. Rounding to the nearest
- * unit is this file's choice within the measured +-1.
+ * those drawn, clear mode, flat shading, mip levels and the joins of a line strip are not measured
+ * (each strip segment takes the single-segment rule). Rounding to the nearest unit is this file's
+ * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
+ * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
+ * alpha flat shading picks. How the GE rounds a transformed vertex to the 1/16 grid for a line is
+ * not measured either (nearest here). An immediate-mode line (VAP, ge_imm_draw) takes
+ * antialiasing from 0x25 like any other: VAP's own antialias flag is not applied, and how the PSP
+ * combines the two is not measured.
  *
  * SR_GE_AA_LINE_MUTANT (ge-aa-line-mutants in mk/selftests.mk) breaks the rule one way per value,
  * each of which ge-cpu-profile-validate-selftest's antialiased-line cases must catch; 0, the
@@ -4726,10 +4735,27 @@ static void line_aa_texel(int x, int y, int xmajor, float dist, float *u, float 
 #endif
 #if SR_GE_AA_LINE_MUTANT == 7
     *u = px; *v = py;                           /* not scaled by size / 512 */
+#elif SR_GE_AA_LINE_MUTANT == 11
+    *u = px * (float)ge.tex_h / 512.0f;         /* u scaled by the height */
+    *v = py * (float)ge.tex_h / 512.0f;
 #else
     *u = px * (float)ge.tex_w / 512.0f;
     *v = py * (float)ge.tex_h / 512.0f;
 #endif
+}
+
+/* A line coordinate on the GE's 1/16-pixel grid. */
+static long long line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
+
+/* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through
+ * (amaj, amin) with deltas (dmaj, dmin), all on the 1/16 grid: positive below or right of the line,
+ * and exactly 0 on it. Positions are within GE_RASTER_COORD_LIMIT (2^28 on the grid), so each
+ * product stays inside 64 bits. */
+static float line_aa_dist(long long amaj, long long amin, long long dmaj, long long dmin, int p, int q) {
+    const long long cmaj = 16LL * p + 8, cmin = 16LL * q + 8;
+    if (dmaj == 0) return (float)(cmin - amin) / 16.0f;
+    const long long num = (cmin - amin) * dmaj - dmin * (cmaj - amaj);   /* 16 * dmaj * d */
+    return (float)((double)num / (16.0 * (double)dmaj));
 }
 
 /* Line rasterizer (DDA), used for prim types 1/2 in both modes. */
@@ -4763,6 +4789,10 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
     float a_minor = xmajor ? A->y : A->x, d_minor = xmajor ? dy : dx;
     int p0 = (int)floorf(a_major), dir = d_major < 0.0f ? -1 : 1;
+    /* The antialiased line on the 1/16 grid (line_aa_dist). */
+    const long long g_amaj = line_aa_grid(a_major), g_amin = line_aa_grid(a_minor);
+    const long long g_dmaj = line_aa_grid(xmajor ? B->x : B->y) - g_amaj;
+    const long long g_dmin = line_aa_grid(xmajor ? B->y : B->x) - g_amin;
     for (int i=0; i<steps; i++) {
         int p = p0 + i * dir;
         float t = d_major != 0.0f ? ((float)p + 0.5f - a_major) / d_major : 0.0f;
@@ -4774,7 +4804,14 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         float rho2 = 0.0f, lq = 1.0f;
         /* An antialiased line's coverage alpha and texel point (line_aa_texel): the distance of
          * the pixel's centre from the line along the minor axis, positive below or right of it. */
-        const float aa_dist = (float)q + 0.5f - minor_at;
+#if SR_GE_AA_LINE_MUTANT == 10
+        const float aa_dist = (float)q + 0.5f - minor_at;                 /* float32, not the grid */
+        (void)g_amaj; (void)g_amin; (void)g_dmaj; (void)g_dmin; (void)line_aa_dist;
+#elif SR_GE_AA_LINE_MUTANT == 12
+        const float aa_dist = (float)dir * line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q);   /* side flipped in reverse */
+#else
+        const float aa_dist = aa ? line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
+#endif
         if (aa && textured) {
             line_aa_texel(x, y, xmajor, aa_dist, &u, &fv);
         } else if (textured) {
@@ -4797,10 +4834,13 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         }
         int r=(int)(A->r+(B->r-A->r)*t), g=(int)(A->g+(B->g-A->g)*t);
         int b=(int)(A->b+(B->b-A->b)*t), a=(int)(A->a+(B->a-A->a)*t);
+#if SR_GE_AA_LINE_MUTANT == 13
+        if (aa) a = line_aa_alpha(aa_dist);         /* before flat shading picks the alpha */
+#endif
         if (!ge.shade_gouraud) { r=B->r; g=B->g; b=B->b; a=B->a; }
 #if SR_GE_AA_LINE_MUTANT == 2
         if (aa) (void)line_aa_alpha(aa_dist);       /* the vertex alpha kept */
-#elif SR_GE_AA_LINE_MUTANT != 9
+#elif SR_GE_AA_LINE_MUTANT != 9 && SR_GE_AA_LINE_MUTANT != 13
         if (aa) a = line_aa_alpha(aa_dist);
 #endif
         float lz = A->z+(B->z-A->z)*t;
@@ -8255,7 +8295,10 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
  * previous vertices across other commands and every primitive is drawn with the state
  * in effect when its last vertex is submitted. Vertices go to the same raster entry
  * points (and GPU hooks) as through-mode PRIM data. Not modelled: perspective Q (VTCQ),
- * the secondary colour (VSCV), fog on these vertices, and the VAP clip flags (17:12). */
+ * the secondary colour (VSCV), fog on these vertices, the VAP clip flags (17:12), and VAP's
+ * antialias flag (bit 11 in that model): an immediate line takes antialiasing from command
+ * 0x25 like any other line (draw_line_vtx, #3325), and how the PSP combines the two is not
+ * measured. */
 #define GE_IMM_SHADING     0x00040000u
 #define GE_IMM_CULLENABLE  0x00080000u
 #define GE_IMM_CULLFACE    0x00100000u

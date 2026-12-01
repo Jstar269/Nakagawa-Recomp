@@ -9739,7 +9739,12 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+#if SR_GPU_LINE_MUTANT == 14
+    /* the hook asks the textured rule alone, as before line_forced */
+    const int fb = fallback_hook_result(software_fallback_begin(textured ? line_tex_forced(A, B, persp) : -1));
+#else
     const int fb = fallback_hook_result(software_fallback_begin(line_forced(A, B, persp)));
+#endif
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */

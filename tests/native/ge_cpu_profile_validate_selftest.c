@@ -1719,17 +1719,34 @@ static void test_ge_raster_stride_bounds(void) {
  *   self-texture   the game's state of #3325 on an 8888 target textured from itself (nearest, REPLACE
  *                  RGB, source-alpha blend, alpha test above 0): coverage * neighbour + (1 - coverage) *
  *                  own, truncated, within 2 for the alpha's measured +-1;
- *   off            with the bit off the vertex alpha and the vertex texture coordinate apply.
+ *   off            with the bit off the vertex alpha and the vertex texture coordinate apply;
+ *   *-reverse      the steep line drawn from its other end, at rows 7 to 16, which both draws light:
+ *                  the measurement found a line drawn both ways gives the same alpha at the pixels
+ *                  both draws share (it says so of a shallow line), and the texel rule it fitted to
+ *                  every pixel of its textured draws depends only on which side of the line a centre
+ *                  lies;
+ *   texel-256      nearest on a 256x64 texture, one of the measured shapes: u = (x - sign(d)) * 256 /
+ *                  512 and v = y * 64 / 512, truncated;
+ *   texel-diagonal the on-the-line rule (-1) at every pixel of long exact 45-degree lines through pixel
+ *                  centres, where float32 arithmetic puts some centres a hair to either side. The move
+ *                  is along y because ge.c steps a 45-degree line along x; the published texel table
+ *                  holds no 45-degree line, so that axis is this file's line rule, not a measurement.
+ * alpha-flat-shading pins a choice of ge.c, not a PSP measurement (flat shading is unmeasured): the
+ * coverage replaces the alpha flat shading picks (the second vertex's), as the published rule
+ * replaces the vertex alpha outright.
  * Through and transform mode draw the same steep line at the same drawing coordinates. Not covered:
  * the measured steep line's pixel (41, 17), which the PSP lights and this file's line rule
- * (PSP-GE-RASTER-001 e-line0..2) leaves out, a line strip (drawn on the PSP but not analysed), clear
- * mode, mip levels and wrap modes. ge-aa-line-mutants requires these cases to kill each
+ * (PSP-GE-RASTER-001 e-line0..2) leaves out (#3340), the joins of a line strip (each segment is a
+ * single line; the measured strip was not analysed), mip levels, wrap modes, and clear mode, which
+ * is unmeasured and where ge.c's choice (the bit off) cannot show yet: a clear-mode line there
+ * writes no fragment alpha (#3249). ge-aa-line-mutants requires these cases to kill each
  * SR_GE_AA_LINE_MUTANT in ge.c. */
 #define AAL_FB     0x04000000u   /* 8888, 512 wide, 512 rows (the self-texture case reads all of them) */
 #define AAL_ZB     0x04180000u
 #define AAL_COORD  0x09000000u   /* 512x512 8888: R = u & 255, G = v & 255, B = u >> 8 | (v >> 8) << 1 */
 #define AAL_ROWS   0x09100000u   /* 512x64 8888: B = 32 v + 16, the centre of row v in 1/32 texels */
 #define AAL_WHITE  0x09140000u   /* 16x16 8888 opaque white */
+#define AAL_NARROW 0x09150000u   /* 256x64 8888: R = u, G = v */
 #define AAL_VT     (3u | (7u << 2) | (3u << 7))   /* float texcoord, 8888 colour, float position */
 
 static int s_aal_transform;
@@ -1743,13 +1760,17 @@ static void aal_vtx(uint32_t color, float u, float v, float x, float y) {
     s_wide_vc += 24u;
 }
 
-/* One line, vertex UVs (7, 3) and (9, 5) that the antialiased rule must ignore. */
-static void aal_line(uint32_t color, float x0, float y0, float x1, float y1) {
+/* One line, vertex UVs (7, 3) and (9, 5) that the antialiased rule must ignore, colours c0 and c1. */
+static void aal_line2(uint32_t c0, uint32_t c1, float x0, float y0, float x1, float y1) {
     const uint32_t at = s_wide_vc;
-    aal_vtx(color, 7.0f, 3.0f, x0, y0);
-    aal_vtx(color, 9.0f, 5.0f, x1, y1);
+    aal_vtx(c0, 7.0f, 3.0f, x0, y0);
+    aal_vtx(c1, 9.0f, 5.0f, x1, y1);
     W(0x01, at & 0x00FFFFFFu);
     W(0x04, (1u << 16) | 2u);
+}
+
+static void aal_line(uint32_t color, float x0, float y0, float x1, float y1) {
+    aal_line2(color, color, x0, y0, x1, y1);
 }
 
 /* The texture at `addr` (in RAM or VRAM), 8888, 2^wl x 2^hl texels with stride 2^wl; tfilter is
@@ -1880,12 +1901,24 @@ static void aal_textures(void) {
         const uint32_t c = 0xFFFFFFFFu;
         memcpy(SR_HOST(AAL_WHITE + i * 4u), &c, 4);
     }
+    for (uint32_t v = 0; v < 64u; v++)
+        for (uint32_t u = 0; u < 256u; u++) {
+            const uint32_t c = u | v << 8 | 0xFF000000u;
+            memcpy(SR_HOST(AAL_NARROW + (v * 256u + u) * 4u), &c, 4);
+        }
+}
+
+/* The texel (u, v) a pixel of a line drawn over AAL_COORD shows. */
+static void aal_coord_at(int x, int y, int *u, int *v) {
+    const uint32_t c = aal_px(x, y);
+    *u = (int)(c & 0xFFu) | (int)((c >> 16) & 1u) << 8;
+    *v = (int)((c >> 8) & 0xFFu) | (int)((c >> 17) & 1u) << 8;
 }
 
 /* The steep line's alphas (R of the readout) against the measurement; every other pixel of the
  * window x 30..50, y 0..24 stays black, except (41, 17) (see above). want_r overrides the expected R
- * of a drawn pixel when nonnegative. */
-static void aal_check_steep_alpha(const char *scenario, int want_r) {
+ * of a drawn pixel when nonnegative; msg, when set, replaces the failure text of a wrong alpha. */
+static void aal_check_steep_alpha_msg(const char *scenario, int want_r, const char *msg) {
     for (int y = 0; y < 25; y++)
         for (int x = 30; x < 51; x++) {
             if (x == 41 && y == 17) continue;
@@ -1903,12 +1936,20 @@ static void aal_check_steep_alpha(const char *scenario, int want_r) {
             if (r < want - (want_r >= 0 ? 0 : 1) || r > want + (want_r >= 0 ? 0 : 1)) {
                 fprintf(stderr, "%s: pixel (%d,%d) d=%+.3f alpha %d, measured %d\n", scenario, x, y,
                         (double)m->d, r, want);
-                expect(0, scenario, want_r >= 0 ? "a pixel's alpha after the texture function is not the measured one"
-                                                : "a coverage alpha is not the measured one");
+                expect(0, scenario, msg ? msg
+                                        : want_r >= 0 ? "a pixel's alpha after the texture function is not the measured one"
+                                                      : "a coverage alpha is not the measured one");
                 return;
             }
         }
 }
+
+static void aal_check_steep_alpha(const char *scenario, int want_r) {
+    aal_check_steep_alpha_msg(scenario, want_r, NULL);
+}
+
+/* The texel step across the line the measured rule takes at a pixel whose centre lies d from it. */
+static int aal_step(float d) { return d < 0.0f ? 1 : -1; }
 
 static void test_ge_aa_lines_mode(int transform) {
     char name[64];
@@ -2099,11 +2140,99 @@ static void test_ge_aa_lines(void) {
     if ((aal_px(100, 12) & 0xFFFFu) != (7u | 3u << 8))
         expect(0, "aa_line[off]", "a line with antialiasing off did not sample its vertex texture coordinate");
 
+    /* the steep line drawn from its other end: alpha and texel at rows 7 to 16 */
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    aal_alpha_readout();
+    aal_line(0xFFFFFFFFu, 42.0625f, 17.8125f, 38.375f, 6.1875f);
+    aal_end("aa_line[alpha-reverse]");
+    for (int i = 0; i < AAL_NSTEEP; i++) {
+        const AalPx *m = &k_aal_steep[i];
+        const int r = (int)(aal_px(m->x, m->y) & 0xFFu);
+        if (m->y < 7 || m->y > 16) continue;
+        if (r < m->alpha - 1 || r > m->alpha + 1) {
+            fprintf(stderr, "aa_line[alpha-reverse]: pixel (%d,%d) d=%+.3f alpha %d, measured %d\n", m->x, m->y,
+                    (double)m->d, r, m->alpha);
+            expect(0, "aa_line[alpha-reverse]", "a coverage alpha is not the measured one");
+            break;
+        }
+    }
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    aal_texture(AAL_COORD, 9u, 9u, 0u, 0x103u);
+    aal_line(0xFFFFFFFFu, 42.0625f, 17.8125f, 38.375f, 6.1875f);
+    aal_end("aa_line[texel-reverse]");
+    for (size_t i = 0; i < sizeof k_aal_steep_u / sizeof k_aal_steep_u[0]; i++) {
+        const int x = k_aal_steep_u[i][0], y = k_aal_steep_u[i][1];
+        int u, v;
+        if (y < 7 || y > 16) continue;
+        aal_coord_at(x, y, &u, &v);
+        if (u != k_aal_steep_u[i][2] || v != y) {
+            fprintf(stderr, "aa_line[texel-reverse]: pixel (%d,%d) read texel (%d,%d), measured (%d,%d)\n", x, y, u,
+                    v, k_aal_steep_u[i][2], y);
+            expect(0, "aa_line[texel-reverse]", "a texel is not the measured one");
+            break;
+        }
+    }
+
+    /* nearest on the 256x64 texture: u = (x - sign(d)) * 256 / 512, v = y * 64 / 512, truncated */
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    aal_texture(AAL_NARROW, 8u, 6u, 0u, 0x103u);
+    aal_steep(0xFFFFFFFFu);
+    aal_end("aa_line[texel-256]");
+    for (int i = 0; i < AAL_NSTEEP; i++) {
+        const AalPx *m = &k_aal_steep[i];
+        const uint32_t c = aal_px(m->x, m->y);
+        const int want_u = (m->x + aal_step(m->d)) / 2, want_v = m->y / 8;
+        if ((int)(c & 0xFFu) != want_u || (int)((c >> 8) & 0xFFu) != want_v) {
+            fprintf(stderr, "aa_line[texel-256]: pixel (%d,%d) read texel (%u,%u), want (%d,%d)\n", m->x, m->y,
+                    c & 0xFFu, (c >> 8) & 0xFFu, want_u, want_v);
+            expect(0, "aa_line[texel-256]", "a texel is not the measured one");
+            break;
+        }
+    }
+
+    /* long exact 45-degree lines through pixel centres, down-right and up-right: every pixel is on
+     * the line, so its texel is (x, y - 1) (see the header for the axis) */
+    static const float diag[2][4] = { {0.5f, 0.5f, 271.5f, 271.5f}, {0.5f, 270.5f, 270.5f, 0.5f} };
+    for (int k = 0; k < 2; k++) {
+        aal_fill(aal_black, 272);
+        aal_begin(1);
+        aal_texture(AAL_COORD, 9u, 9u, 0u, 0x103u);
+        aal_line(0xFFFFFFFFu, diag[k][0], diag[k][1], diag[k][2], diag[k][3]);
+        aal_end("aa_line[texel-diagonal]");
+        for (int x = 1; x < 270; x++) {
+            const int y = k == 0 ? x : 270 - x;
+            int u, v;
+            if (y < 1) continue;
+            aal_coord_at(x, y, &u, &v);
+            if (u != x || v != y - 1) {
+                fprintf(stderr, "aa_line[texel-diagonal]: line %d pixel (%d,%d) read texel (%d,%d), want (%d,%d)\n", k,
+                        x, y, u, v, x, y - 1);
+                expect(0, "aa_line[texel-diagonal]", "a texel is not the measured rule's");
+                break;
+            }
+        }
+    }
+
+    /* flat shading (unmeasured; this file's choice): the coverage replaces the alpha flat shading
+     * picks, the second vertex's */
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    W(0x50, 0u);
+    aal_alpha_readout();
+    aal_line2(0xC0FFFFFFu, 0x20FFFFFFu, 38.375f, 6.1875f, 42.0625f, 17.8125f);
+    W(0x50, 1u);
+    aal_end("aa_line[alpha-flat-shading]");
+    aal_check_steep_alpha_msg("aa_line[alpha-flat-shading]", -1, "a coverage alpha is not the rule's");
+
     /* leave the memory this case used as it found it */
     memset(SR_HOST(AAL_FB), 0, 512u * 512u * 4u);
     memset(SR_HOST(AAL_COORD), 0, 512u * 512u * 4u);
     memset(SR_HOST(AAL_ROWS), 0, 512u * 64u * 4u);
     memset(SR_HOST(AAL_WHITE), 0, 256u * 4u);
+    memset(SR_HOST(AAL_NARROW), 0, 256u * 64u * 4u);
 }
 
 static void print_mask(FILE *out, uint32_t mask) {
