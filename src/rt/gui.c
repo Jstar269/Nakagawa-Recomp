@@ -822,8 +822,10 @@ static void sr_gui_take_pause_request(void) {
     int request = sdl3vk_take_pause_request();
     if (request == SDL3VK_PAUSE_REQUEST_USER) gui_render_notice_dismiss();
     if (request == SDL3VK_PAUSE_REQUEST_NONE || !sr_sched_on) return;
-    (void)sched_pause_request(request == SDL3VK_PAUSE_REQUEST_PAD_LOST
-                                  ? SR_PAUSE_SRC_PAD_LOST : SR_PAUSE_SRC_USER);
+    SrPauseSource source = SR_PAUSE_SRC_USER;
+    if (request == SDL3VK_PAUSE_REQUEST_PAD_LOST) source = SR_PAUSE_SRC_PAD_LOST;
+    else if (request == SDL3VK_PAUSE_REQUEST_BACKGROUND) source = SR_PAUSE_SRC_BACKGROUND;
+    (void)sched_pause_request(source);
 }
 
 /* Copies the presenter's input state. Only a copy after the presenter polled the host input
@@ -4563,10 +4565,15 @@ static void selftest_render_notice_pause_request_hides(void) {
     assert(render_notice_shows(&s_render_notice, 0));
     assert(s_stub_sched_pause_calls == 1u && s_stub_sched_pause_source == SR_PAUSE_SRC_PAD_LOST);
 
+    s_stub_pause_request = SDL3VK_PAUSE_REQUEST_BACKGROUND;
+    sync_sdl_input_state();
+    assert(render_notice_shows(&s_render_notice, 0));
+    assert(s_stub_sched_pause_calls == 2u && s_stub_sched_pause_source == SR_PAUSE_SRC_BACKGROUND);
+
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_USER;
     sync_sdl_input_state();
     assert(s_render_notice.dismissed && !render_notice_shows(&s_render_notice, 0));
-    assert(s_stub_sched_pause_calls == 2u && s_stub_sched_pause_source == SR_PAUSE_SRC_USER);
+    assert(s_stub_sched_pause_calls == 3u && s_stub_sched_pause_source == SR_PAUSE_SRC_USER);
     assert(s_render_notice.fallback == NK_RENDER_FALLBACK_SOFTWARE_GE);   /* the fact stays */
 
     /* Without the scheduler no pause opens; the request still hides the notice. */
@@ -4575,7 +4582,7 @@ static void selftest_render_notice_pause_request_hides(void) {
     sr_sched_on = 0;
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_USER;
     sync_sdl_input_state();
-    assert(s_render_notice.dismissed && s_stub_sched_pause_calls == 2u);
+    assert(s_render_notice.dismissed && s_stub_sched_pause_calls == 3u);
     sr_sched_on = 1;
 
     s_render_notice.fallback = NK_RENDER_FALLBACK_NONE;
@@ -4583,7 +4590,7 @@ static void selftest_render_notice_pause_request_hides(void) {
     s_stub_sched_pause_expected = 1;
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_USER;
     sync_sdl_input_state();
-    assert(!s_render_notice.dismissed && s_stub_sched_pause_calls == 3u);
+    assert(!s_render_notice.dismissed && s_stub_sched_pause_calls == 4u);
     s_stub_sched_pause_expected = 0;
 }
 #endif /* SR_SDL3VK */

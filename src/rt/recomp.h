@@ -2557,7 +2557,8 @@ typedef enum {
 typedef enum {
     SR_PAUSE_SRC_USER = 1,
     SR_PAUSE_SRC_PAD_LOST,
-    SR_PAUSE_SRC_SCRIPT
+    SR_PAUSE_SRC_SCRIPT,
+    SR_PAUSE_SRC_BACKGROUND
 } SrPauseSource;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
