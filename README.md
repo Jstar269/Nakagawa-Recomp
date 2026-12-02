@@ -77,11 +77,21 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
   instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It ships for Hot Shots
   Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes are unchanged
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
+- **Control parts in Ace.** Two opt-in parts, both off by default: Late pad sampling reads the controller later in
+  each 60 FPS update, so a press reaches the screen sooner, and Stick dead zone makes small pushes of the stick count
+  in a game that ignores part of its travel, as Hot Shots Tennis does. Late pad sampling changes the game's timing,
+  and Stick dead zone changes its feel
+  ([release notes](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
 - **Ultrawide for 3D scenes.** On a screen wider than 16:9, the Widescreen option shows more of a game's 3D scene;
   objects a game skips off screen can pop in at the edges, and it can't be combined with Smooth motion.
+- **Matching decompilations.** Hot Shots Tennis and LittleBigPlanet each have a public
+  [matching decompilation](#matching-decompilations-for-contributors). No decomp source is copied into Nakagawa;
+  what a decompilation shows about a game guides the work on it.
 - **Open PSP research.** Project-written test programs measure a real PSP, and the
   [measured results](docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize) are public,
   for emulator developers too.
+
+Other people's projects already build on Nakagawa: [Built with Nakagawa](#built-with-nakagawa) lists three.
 
 Like PPSSPP, Nakagawa is free software (GPL-3.0-or-later). It works offline by default, with no telemetry
 ([network use](docs/SETUP.md#network-use)).
