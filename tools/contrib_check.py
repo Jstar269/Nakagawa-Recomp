@@ -145,6 +145,9 @@ class StrictUnit:
     #: source's warning-audited build.  Only the ones this source needs.
     warnings: tuple[str, ...] = ()
     generated: tuple[GeneratedHeader, ...] = ()
+    #: The build compiles this source only for a POSIX host, and the source refuses a Windows
+    #: compiler with ``#error``; on a Windows host the strict compile is ``NOT_RUN``.
+    posix_only: bool = False
 
 
 #: Sources the Makefile compiles with more than the common flags.  A selftest
@@ -162,6 +165,20 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
     "tests/native/nkstate_selftest.c": StrictUnit(
         recipes=("nkstate-selftest",),
         defines=("NK_NKSTATE_TEST_SEAMS",),
+    ),
+    # The test-only SDL3 stand-in (NK_HEADLESS_SDL3=1). Its selftest includes <SDL3/SDL.h>
+    # through the forwarding headers sdl3-headless-shim writes, never the real SDL3's.
+    "tests/native/sdl3_headless.c": StrictUnit(
+        recipes=("sdl3-headless-shim",),
+        posix_only=True,
+    ),
+    "tests/native/sdl3_headless_selftest.c": StrictUnit(
+        recipes=("sdl3-headless-selftest",),
+        posix_only=True,
+        generated=(GeneratedHeader(
+            "SDL3/SDL.h", "{build_root}/sdl3-headless/include", "-I$(NK_HEADLESS_SDL3_DIR)/include",
+            "make NK_HEADLESS_SDL3=1 sdl3-headless-selftest",
+        ),),
     ),
     "tests/native/sched_selftest.c": StrictUnit(
         recipes=("sched-selftest-one",),
@@ -1453,6 +1470,11 @@ def vulkan_include_flags() -> tuple[list[str], str]:
     return [f"-I{root}/include"], ""
 
 
+def _windows_host() -> bool:
+    """Whether this host compiles for Windows (native Python, or MSYS2's and Cygwin's)."""
+    return os.name == "nt" or sys.platform.startswith(("cygwin", "msys"))
+
+
 def strict_compile_command(compiler: str, source: str, vulkan_flags: list[str]) -> tuple[list[str] | None, str]:
     """The strict compile line for *source*, or ``None`` and why it cannot run.
 
@@ -1466,6 +1488,8 @@ def strict_compile_command(compiler: str, source: str, vulkan_flags: list[str]) 
     unit = STRICT_C_UNITS.get(source)
     extra: list[str] = []
     leading = [f"-I{include}" for include in unit.leading_includes] if unit is not None else []
+    if unit is not None and unit.posix_only and _windows_host():
+        return None, "the build compiles it only for a POSIX host"
     if unit is not None:
         extra.extend(f"-D{define}" for define in unit.defines)
         extra.extend(f"-I{include}" for include in unit.includes)

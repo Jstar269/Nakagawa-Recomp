@@ -39,8 +39,8 @@ typedef uint32_t Uint32;
 typedef int64_t Sint64;
 typedef uint64_t Uint64;
 
-#define SDL_NS_PER_SECOND 1000000000ULL
-#define SDL_NS_PER_MS     1000000ULL
+#define SDL_NS_PER_SECOND 1000000000LL
+#define SDL_NS_PER_MS     1000000
 #define SDL_MS_TO_NS(ms)  (((Uint64)(ms)) * SDL_NS_PER_MS)
 #define SDL_NS_TO_MS(ns)  ((ns) / SDL_NS_PER_MS)
 

@@ -16,15 +16,12 @@
 # links the shim in place of -lSDL3 (its functions are weak, so a selftest's own SDL_GetTicksNS
 # still wins, as it does over the shared library), and drops -lvulkan, which none of them uses.
 # tests/native/sdl3_headless_selftest.c checks the shim's SDL3 contracts before any of them runs.
-# It is opt-in and changes nothing unless set: no other target, and no build with a real SDL3,
-# ever sees the shim. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, and
-# off POSIX.
+# It is opt-in: everything it defines sits inside the ifeq below, so a build without it evaluates
+# as before. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, off POSIX,
+# and beside a clean goal, which skips SDL3 discovery.
 # A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
 # which links the presenter) is not in the list and still needs SDL3.
-NK_HEADLESS_SDL3 ?=
-NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
-                            vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
-                            dispatch-isolation-selftest-one
+# tools/test_sdl3_headless.py checks the refusals and runs the shim's own selftest.
 ifeq ($(NK_HEADLESS_SDL3),1)
 ifneq ($(NK_TARGET_OS),posix)
 $(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
@@ -32,9 +29,15 @@ endif
 ifeq ($(NK_REQUIRE_SDL3),1)
 $(error NK_HEADLESS_SDL3=1 and NK_REQUIRE_SDL3=1 contradict each other: the first stands in for SDL3, the second requires it)
 endif
+ifneq ($(filter clean distclean clean-preview,$(MAKECMDGOALS)),)
+$(error NK_HEADLESS_SDL3=1 cannot share a command line with $(filter clean distclean clean-preview,$(MAKECMDGOALS)), which skips SDL3 discovery; run the clean on its own)
+endif
 ifneq ($(and $(filter-out none,$(SDL3_PROVIDER)),$(if $(strip $(SDL3_ERROR)),,yes)),)
 $(error NK_HEADLESS_SDL3=1 is refused: build discovery found SDL3 ($(SDL3_PROVIDER) $(SDL3_VERSION)), and a build with SDL3 uses it; drop NK_HEADLESS_SDL3)
 endif
+NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
+                            vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
+                            dispatch-isolation-selftest-one
 NK_HEADLESS_SDL3_DIR := $(BUILD_ROOT)/sdl3-headless
 NK_HEADLESS_SDL3_HEADERS := SDL.h SDL_atomic.h SDL_error.h SDL_mutex.h SDL_stdinc.h SDL_thread.h SDL_timer.h SDL_video.h
 $(NK_HEADLESS_SDL3_TARGETS): override CFLAGS += -I$(NK_HEADLESS_SDL3_DIR)/include

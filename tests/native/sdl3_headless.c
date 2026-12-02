@@ -6,8 +6,15 @@
 // Test-only: no production target links it. Each function keeps the documented SDL3 contract
 // the selftests rely on: a mutex is recursive, a NULL object is ignored, a condition wait with a
 // negative timeout waits forever and reports whether it was signalled, a detached thread frees
-// itself when it ends, and the tick clock starts at its first read. What differs from SDL3 is
-// said where it differs (thread priority, below).
+// itself when it ends, a created thread blocks the main thread's signals, and the tick clock
+// starts at its first read. What still differs from SDL3: thread priority (below), and a failed
+// lock or an unlock by a thread that does not hold the mutex aborts, where SDL3's release
+// builds ignore it.
+//
+// Written for this project. Two behaviours follow SDL3's zlib-licensed implementation (release
+// 3.4.x), which was read for them, not its API documentation: the Linux nice values that
+// SDL_SetCurrentThreadPriority sets, and SDL_GetTicks reading the clock directly rather than
+// through the exported SDL_GetTicksNS.
 
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
@@ -18,6 +25,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -282,8 +290,20 @@ struct SDL_Thread {
     char name[16];        /* the longest name a Linux thread can carry */
 };
 
+/* As SDL3 does in each thread it creates, block the signals that belong to the main thread, so
+ * a SIGPIPE in a created thread fails the write with EPIPE instead of ending the process. */
+static void block_main_thread_signals(void) {
+    static const int signals[] = { SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGALRM, SIGTERM, SIGWINCH,
+                                   SIGVTALRM, SIGPROF };
+    sigset_t mask;
+    sigemptyset(&mask);
+    for (size_t i = 0; i < sizeof signals / sizeof signals[0]; i++) sigaddset(&mask, signals[i]);
+    pthread_sigmask(SIG_BLOCK, &mask, NULL);
+}
+
 static void *thread_main(void *arg) {
     SDL_Thread *thread = arg;
+    block_main_thread_signals();
 #if defined(__linux__)
     if (thread->name[0]) pthread_setname_np(pthread_self(), thread->name);
 #endif
@@ -305,7 +325,10 @@ NK_SDL3_SHIM SDL_Thread *SDL_CreateThread(SDL_ThreadFunction fn, const char *nam
 }
 
 NK_SDL3_SHIM void SDL_WaitThread(SDL_Thread *thread, int *status) {
-    if (!thread) return;
+    if (!thread) {
+        if (status) *status = -1; /* as SDL3 reports a NULL thread */
+        return;
+    }
     pthread_join(thread->handle, NULL);
     if (status) *status = thread->status;
     free(thread);
