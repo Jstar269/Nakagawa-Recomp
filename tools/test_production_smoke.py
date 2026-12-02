@@ -4585,6 +4585,20 @@ class TestSanitizedBringup(unittest.TestCase):
                          {"state": "PRESENTING", "frame_window_seconds": 10.0,
                           "seconds_since_last_frame": 0.1})
 
+    def test_a_wait_on_a_uid_with_no_kernel_object_reads_as_an_unknown_object(self):
+        """#3551: the runtime prints a wait on a uid no kernel object has as `on uid 0x...`;
+        that is an unknown object, not a kind of object called "uid"."""
+        threads, omitted = nk_cli._runtime_thread_waits([
+            "--- threads (1) cur=0 tick=1 ---",
+            "uid=0x117 entry=0x08804000 pc=0x08804000 WAIT_OBJ   pri=32 wait_obj=0x117 wake=0 "
+            "why=object in=INF cb=0 wakeups=0 join=0x0 susp=0 deleted=0",
+            "uid=0x117 waits on uid 0x117 (no kernel object has this uid) in sceKernelWaitSema; "
+            "no import returned yet",
+        ])
+        self.assertEqual(omitted, 0)
+        self.assertEqual([(t["waits_on"], t["blocked_in"]) for t in threads],
+                         [("unknown object", "sceKernelWaitSema")])
+
     _TIME_LIMIT_FRAME_LINES = (
         "BOOT_EVENT phase=frame_present backend=offscreen frame={n}\n"
         "HOST_PRESENT_SUBMITTED f={n} buf=0x04000000 fmt=3 stride=512\n"
