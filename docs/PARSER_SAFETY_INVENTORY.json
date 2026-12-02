@@ -363,7 +363,7 @@
       "boundary": "Canonical title-manifest JSON",
       "entry": "src/core/nk_title_manifest.c:nk_title_manifest_parse_buffer",
       "max_input": "262144 bytes.",
-      "tables_nesting": "JSON depth 16; modules 32, compatibility IDs 16, executable spans 64, device prefixes 16, feature requirements 64, dispatch aliases 32.",
+      "tables_nesting": "JSON depth 16; modules 32, compatibility IDs 16, executable spans 64, device prefixes 16, feature requirements 64.",
       "arithmetic": {
         "safe": "SAFE",
         "evidence": [

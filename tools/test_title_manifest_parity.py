@@ -820,8 +820,8 @@ class TitleManifestParityTests(unittest.TestCase):
             (lambda d: d["executable"].update({"entry": 0x100000000}), "overflow entry"),
             # 6. Malformed hex
             (lambda d: d["executable"].update({"entry": "0xNOT_A_HEX"}), "malformed hex"),
-            # 7. Reserved VFPU target range
-            (lambda d: d.update({"runtime_bindings": {"schema_version": 1, "dispatch_aliases": [{"from": 0x40001000, "to": 0x08801000}]}}), "vfpu reserved range"),
+            # 7. The retired dispatch-alias collection (#363), well formed
+            (lambda d: d.update({"runtime_bindings": {"schema_version": 1, "dispatch_aliases": [{"from": 0x08802000, "to": 0x08801000}]}}), "retired dispatch aliases"),
             # 8. Duplicate module name, at a distinct valid user-RAM base so only the
             #    case-insensitive name check can refuse it (checked by message below).
             (lambda d: d["modules"].append({"name": "BOOT.PRX", "load_address": 0x08C10000, "required": True, "role": "guest-prx"}), "duplicate module"),
