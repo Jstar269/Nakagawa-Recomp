@@ -639,6 +639,97 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         with self.assertRaisesRegex(EnhancementPackageError, r"^status:.*experimental"):
             validate_package(dict(self.valid_hook_pkg, status="normal"))
 
+    def test_schema_aid_states_the_experimental_lane(self) -> None:
+        """The version 1 part of the schema aid holds the Experimental lane's names and rules (section
+        5.2), and the version 2 part none of them (section 9.11)."""
+        ep = enhancement_package
+        aid = schema_aid(1)
+        lane_keys = {"status", "experimental_reason", "guest_addresses", "frame_input_writes"}
+        self.assertLessEqual(lane_keys, set(aid["properties"]))
+        self.assertFalse(lane_keys & set(schema_aid(2)["properties"]))
+        self.assertEqual(aid["properties"]["status"]["const"], "experimental")
+        access = aid["$defs"]["guest_access"]
+        self.assertIs(access["additionalProperties"], False)
+        self.assertEqual(set(access["required"]), ep.EXPERIMENTAL_ADDRESS_KEYS)
+        self.assertEqual(set(access["properties"]), ep.EXPERIMENTAL_ADDRESS_KEYS)
+        self.assertEqual(access["properties"]["width"]["enum"], [1, 2, 4])
+        self.assertEqual(access["properties"]["access"]["enum"], ["read", "write"])
+        for field in ("guest_addresses", "frame_input_writes"):
+            self.assertEqual(aid["properties"][field]["items"]["$ref"], "#/$defs/version_1/$defs/guest_access")
+        self.assertEqual(aid["properties"]["frame_input_writes"]["items"]["properties"]["access"], {"const": "write"})
+        lane = [rule for rule in aid["allOf"] if rule.get("if") == {"required": ["status"]}]
+        self.assertEqual(len(lane), 1)
+        self.assertEqual(set(lane[0]["then"]["required"]), {"experimental_reason", "executable_sha256"})
+        self.assertIs(lane[0]["then"]["properties"]["published_package"], False)
+        self.assertIs(lane[0]["then"]["properties"]["sites"]["items"]["properties"]["stock_values"], False)
+        self.assertEqual(lane[0]["else"]["properties"], dict.fromkeys(lane_keys - {"status"}, False))
+        memory = [rule for rule in aid["allOf"] if rule.get("if") == {
+            "anyOf": [{"required": ["guest_addresses"]}, {"required": ["frame_input_writes"]}]}]
+        self.assertEqual(len(memory), 1)
+        self.assertEqual(set(memory[0]["then"]["properties"]["category"]["enum"]), ep.EXPERIMENTAL_MEMORY_CATEGORIES)
+
+    def test_schema_aid_agrees_on_the_experimental_lane(self) -> None:
+        """Checked with a JSON Schema validator: the aid accepts the Experimental packages the validator
+        accepts, and refuses each Experimental form the validator refuses that a schema can state."""
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("NOT_RUN: the jsonschema package is not installed")
+        checker = jsonschema.Draft202012Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+
+        def errors(doc: Any) -> list[str]:
+            return [f"{list(error.absolute_path)}: {error.message}" for error in checker.iter_errors(doc)]
+
+        def changed(change: Any) -> dict[str, Any]:
+            package = copy.deepcopy(self._experimental_package())
+            change(package)
+            return package
+
+        def without(*keys: str) -> dict[str, Any]:
+            return {key: value for key, value in copy.deepcopy(self._experimental_package()).items()
+                    if key not in keys}
+
+        timing = dict(
+            self.valid_hook_pkg, category="timing_frame_presentation", game_version="1.00",
+            executable_sha256="a" * 64, rng_policy={"mode": "subtick_30hz", "reason": "Synthetic fixture"},
+            sites=[{"id": "yaw_step", "function": "update_yaw", "insn_offset": 0, "stock_digest": "b" * 64,
+                    "transform": "step_x0.5", "stock_values": [1.0]}],
+        )
+        accepted = {
+            "code hook": self._experimental_package(),
+            "camera": changed(lambda p: p.update(category="camera_projection_override")),
+            "last word of each region": changed(lambda p: p.update(guest_addresses=[
+                {"address": address, "width": 4, "access": "read", "purpose": "Last word"}
+                for address in ("0x00013ffc", "0x041ffffc", "0x09fffffc")])),
+            "status alone": without("guest_addresses", "frame_input_writes"),
+            "stock values in a normal package": timing,
+        }
+        write = "frame_input_writes"
+        refused = {
+            "another status": changed(lambda p: p.update(status="normal")),
+            "no reason": without("experimental_reason"),
+            "blank reason": changed(lambda p: p.update(experimental_reason=" \n ")),
+            "no executable": without("executable_sha256"),
+            "published": changed(lambda p: p.update(published_package=1)),
+            "other category": changed(lambda p: p.update(category="presentation_only")),
+            "read among the frame input writes": changed(lambda p: p[write][0].update(access="read")),
+            "short address": changed(lambda p: p[write][0].update(address="0x8801000")),
+            "width 3": changed(lambda p: p[write][0].update(width=3)),
+            "two-line purpose": changed(lambda p: p[write][0].update(purpose="first\nsecond")),
+            "machine code": changed(lambda p: p[write][0].update(machine_code="00000000")),
+            "addresses without status": without("status", "experimental_reason"),
+            "stock values": dict(timing, status="experimental", experimental_reason="Still under review."),
+        }
+        for name, doc in accepted.items():
+            with self.subTest(name):
+                validate_package(copy.deepcopy(doc))
+                self.assertEqual(errors(doc), [])
+        for name, doc in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(EnhancementPackageError):
+                    validate_package(copy.deepcopy(doc))
+                self.assertNotEqual(errors(doc), [])
+
     def test_capabilities_validation(self) -> None:
         """Capabilities list must be non-empty array of unique valid identifiers."""
         # Empty array
@@ -9674,6 +9765,12 @@ class TestFormatVersion2(unittest.TestCase):
             "version 1 boundary": ("_towers", lambda p: p.update(update_boundary=interval(p)["boundary"]),
                                    "declares each interval's boundary under logic"),
             "hooks": ("_towers", lambda p: p.update(hooks=[]), r"version 2 package: \['hooks'\]"),
+            # The Experimental lane (section 5.2) is a version 1 format: its fields are version 1 names.
+            "Experimental lane": ("_towers", lambda p: p.update(
+                status="experimental", experimental_reason="No symbolic site yet.",
+                guest_addresses=[{"address": "0x08801004", "width": 1, "access": "read", "purpose": "Read mode"}],
+                frame_input_writes=[{"address": "0x08801000", "width": 4, "access": "write", "purpose": "Set yaw"}]),
+                r"version 2 package: \['experimental_reason', 'frame_input_writes', 'guest_addresses', 'status'\]"),
             "missing logic": ("_towers", lambda p: p.pop("logic"), "Missing required property 'logic'"),
             "missing rng_policy": ("_towers", lambda p: p.pop("rng_policy"), "Missing required property 'rng_policy'"),
             "missing executable": ("_towers", lambda p: p.pop("executable_sha256"),
@@ -10411,6 +10508,8 @@ class TestFormatVersion2(unittest.TestCase):
             "tier of another kind": changed("_towers", lambda p: p.update(tier="full")),
             "any title": changed("_towers", lambda p: p.update(target_title_id="*")),
             "published scaffold": {**self._publish(self._towers()), "tier": "scaffold"},
+            "Experimental status": changed("_towers", lambda p: p.update(
+                status="experimental", experimental_reason="No symbolic site yet.")),
         }
         for name, doc in refused.items():
             with self.subTest(name):
