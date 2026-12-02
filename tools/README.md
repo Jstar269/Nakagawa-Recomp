@@ -543,6 +543,7 @@ in issue #317. The measured result snapshot is in
 | `test_hardware_runner_protocol.py` | Executable conformance suite for the hardware runner autonomy design. |
 | `test_incident_regression_private.py` | Exact-incident regression against preserved private evidence. |
 | `test_intr_waits_matrix.py` | Guards for the interrupt and dispatch-context conformance matrix. |
+| `test_lite_profile.py` | Nakagawa Lite's build-time settings: an inherited Enhanced environment becomes an Authentic run, in step with the launcher. |
 | `test_library_build.py` | Regressions for the resumable whole-folder library build and its disc check. |
 | `test_compat_table.py` | The whole-library summary's tier rules, and that no title, disc ID, file name or hash reaches it. |
 | `test_disc_verify.py` | Whole-image hashing, the Redump datafile reader (Redump's zip, refused entity-bearing lists), the bundled list against its pin, the verified retail / modified / unknown tiers, and bring-up library records keyed by disc ID plus hash. |

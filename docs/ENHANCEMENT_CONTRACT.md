@@ -800,6 +800,15 @@ presets leave it to the library.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
+A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
+fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
+(`src/rt/ace.h`) sets each variable an Authentic launch exports to its Authentic value: `SR_ACE=off` and the other
+play-mode variables above, native resolution and frame rate, both upscalers off, the retired part switches empty,
+and online play, cheats and developer mode off. A variable the environment set to another value is replaced, and one
+`LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line follows. A Lite run is
+therefore Authentic whatever it inherits. `tools/test_lite_profile.py` keeps the table equal to the launcher's
+Authentic exports and to the retired switches.
+
 ### 10.2. Authentic Is Untouched
 
 With `SR_ACE=off` (the default: players opt in) every Ace branch sits behind one switch that stays false: the Vulkan

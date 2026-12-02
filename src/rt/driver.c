@@ -520,6 +520,11 @@ int main(int argc, char **argv) {
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
+#ifdef SR_LITE_PROFILE
+    /* Nakagawa Lite (#3492): no launcher starts this build, so it fixes the settings an Authentic
+     * launch exports (ace.h) before anything below reads one. */
+    if (ace_lite_profile_apply() < 0) return 1;
+#endif
     sr_flight_init();
     /* The run recorder records only on the scheduler's deterministic clock (videorec.h). */
     sr_videorec_set_clock(sched_clock_deterministic);

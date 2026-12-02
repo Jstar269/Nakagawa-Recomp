@@ -4,6 +4,11 @@
  * ace.c - Ace Mode's launch line, stamps, 30 Hz detector, speed readout and per-run report
  * (contract in ace.h). C library only.
  */
+/* setenv (ace_lite_profile_apply) is POSIX: a strict C11 compile declares it only on request. */
+#if !defined(_WIN32) && defined(__STRICT_ANSI__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ace.h"
 #include "../core/nk_input_profile.h"   /* nk_input_profile_axis_byte: the host's stick byte map */
 
@@ -669,6 +674,71 @@ int ace_retired_env_named(const char *name, const char *value, char *why, size_t
 
 int ace_retired_env(const char *glyphs, char *why, size_t why_cap) {
     return ace_retired_env_named("SR_GLYPHS", glyphs, why, why_cap);
+}
+
+/* Nakagawa Lite's fixed settings (ace.h). Each is what src/core/nk_launch.c exports for an
+   Authentic launch at native resolution and native frame rate, offline, with no cheats and no
+   developer tools; a name the launcher adds for an Authentic launch is considered here. */
+static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
+    {"SR_ACE", "off"},                 /* Authentic: no Enhanced or Ace part (10.1) */
+    {"SR_ACE_LOAD_AUTO", "0"},
+    {"SR_ACE_REPORT", ""},
+    {"SR_EXPERIMENTAL_60HZ", "0"},     /* no 60 FPS game logic package (9.4) */
+    {"SR_PRESENT_UPSCALE", "off"},     /* no presentation upscaler (10.1) */
+    {"SR_MOVIE_UPSCALE", "off"},
+    {"SR_GPU_SCALE", ""},              /* native resolution: SR_GPU_SCALE is read first */
+    {"SR_RESOLUTION_SCALE", "1"},
+    {"SR_FPS_CAP", "native"},          /* the guest's own frame rate */
+    {"SR_TEX_DUMP", ""},
+    {"SR_TEX_REPLACE", ""},
+    {"SR_GLYPHS", ""},                 /* the retired part switches (k_ace_retired_env) */
+    {"SR_TEX_SCALE", ""},
+    {"SR_SMART_2D", ""},
+    {"SR_ADHOC_ENABLED", "0"},         /* offline: no online play */
+    {"SR_CHEATS", "0"},
+    {"SR_DEVELOPER_MODE", "0"},
+};
+
+size_t ace_lite_fixed_count(void) { return sizeof(k_ace_lite_fixed) / sizeof(k_ace_lite_fixed[0]); }
+
+const char *ace_lite_fixed_name(size_t i) {
+    return i < ace_lite_fixed_count() ? k_ace_lite_fixed[i].name : NULL;
+}
+
+const char *ace_lite_fixed_value(size_t i) {
+    return i < ace_lite_fixed_count() ? k_ace_lite_fixed[i].value : NULL;
+}
+
+static int ace_lite_setenv(const char *name, const char *value) {
+#if defined(_WIN32)
+    /* An empty value removes the variable, which every reader takes as unset, as it takes "". */
+    return _putenv_s(name, value) == 0;
+#else
+    return setenv(name, value, 1) == 0;
+#endif
+}
+
+int ace_lite_profile_apply(void) {
+    int replaced = 0;
+    for (size_t i = 0; i < ace_lite_fixed_count(); i++) {
+        const char *name = k_ace_lite_fixed[i].name, *value = k_ace_lite_fixed[i].value;
+        const char *had = getenv(name);
+        /* Each reader takes unset as this table's value (Authentic, native, off), so only a value
+           the environment set, and set otherwise, is replaced and named. */
+        if (had && had[0] && strcmp(had, value) != 0) {
+            fprintf(stderr, "LITE_PROFILE: %s ignored: this build fixes it to '%s'\n", name, value);
+            replaced++;
+        }
+        if (!ace_lite_setenv(name, value)) {
+            fprintf(stderr, "LITE_PROFILE: refused: the host would not set %s\n", name);
+            fflush(stderr);
+            return -1;
+        }
+    }
+    fprintf(stderr, "LITE_PROFILE: on (%lu settings fixed at build time, %d inherited value%s replaced)\n",
+            (unsigned long)ace_lite_fixed_count(), replaced, replaced == 1 ? "" : "s");
+    fflush(stderr);
+    return replaced;
 }
 
 int ace_init_from_env(void) {
