@@ -6503,6 +6503,37 @@ def shared_library_source_text(module, texts, options=None):
     return "\n".join(lines) + "\n" + "\n\n".join(texts) + "\n"
 
 
+def _replace_if_changed(staged, path):
+    """Move ``staged`` over ``path`` unless ``path`` already holds the same bytes.
+
+    A regeneration rewrites every chunk, and Make rebuilds each chunk object from its source
+    and the shared header, so keeping a file whose bytes are unchanged keeps its time and
+    recompiles only the units that did change (#3399). Returns whether ``path`` was replaced.
+    """
+    try:
+        with open(path, "rb") as current, open(staged, "rb") as fresh:
+            same = current.read() == fresh.read()
+    except FileNotFoundError:
+        same = False
+    if same:
+        os.remove(staged)
+        return False
+    os.replace(staged, path)
+    return True
+
+
+def _write_generated(path, text):
+    """Write generated ASCII ``text`` to ``path`` through a staged copy, keeping an identical file."""
+    staged = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(staged, "w", encoding="ascii", newline="\n") as f:
+            f.write(text)
+        return _replace_if_changed(staged, path)
+    finally:
+        if os.path.exists(staged):
+            os.remove(staged)
+
+
 def write_shared_library_sources(out_dir, module_translations, options=None):
     """Write each shared module's translation units and remove ones a previous run left.
 
@@ -6518,8 +6549,8 @@ def write_shared_library_sources(out_dir, module_translations, options=None):
             row = fallback_unit_row(name[:-2], texts)
             if row is not None:
                 fallbacks.append(row)
-            with open(os.path.join(out_dir, name), "w", encoding="ascii", newline="\n") as f:
-                f.write(shared_library_source_text(module, texts, options=options))
+            _write_generated(os.path.join(out_dir, name),
+                             shared_library_source_text(module, texts, options=options))
     for entry in os.listdir(out_dir):
         stem, suffix = os.path.splitext(entry)
         source = stem + ".c"
@@ -7581,14 +7612,12 @@ def _write_chunks(base_name, boundaries, renames, backend, llvm_lowered, llvm_fa
                     parts.append(f"    sr_resume_register_body(0x{a_val:08x}u, "
                                  f"{prefix}_{a_val:08x});\n")
         parts.append("}\n")
-        with open(f"{base_name}_{i}.c", "w", encoding="ascii", newline="\n") as f:
-            f.write(rename_generated_entries("".join(parts), renames))
+        _write_generated(f"{base_name}_{i}.c", rename_generated_entries("".join(parts), renames))
         llvm_bodies = [ft for ft in chunk if isinstance(ft, codegen_llvm.LLVMBody)]
         llvm_path = f"{base_name}_{i}.ll"
         if llvm_bodies:
             module = codegen_llvm.chunk_module(os.path.basename(llvm_path), llvm_bodies, renames)
-            with open(llvm_path, "w", encoding="ascii", newline="\n") as f:
-                f.write(module.render())
+            _write_generated(llvm_path, module.render())
         else:
             for stale in (llvm_path, f"{base_name}_{i}_ll.o", f"{base_name}_{i}_ll.bc"):
                 if os.path.exists(stale):
@@ -8189,7 +8218,9 @@ def _translate(argv):
     # The main Make targets publish only after every chunk, report and stale-file cleanup has
     # succeeded. Stage each file beside its destination so a failed write never truncates a
     # previously complete translation; .DELETE_ON_ERROR handles a failure between the two
-    # final replacements in mk/pipeline.mk.
+    # final replacements in mk/pipeline.mk. The shared header keeps its time when its bytes
+    # are unchanged, so the chunks that include it do not all recompile (#3399); <game>_recomp.c
+    # is always replaced, because it is the target that tells Make this run happened.
     funcs_h_tmp = f"{funcs_h_path}.tmp.{os.getpid()}"
     out_c_tmp = f"{out_c}.tmp.{os.getpid()}"
     try:
@@ -8197,7 +8228,7 @@ def _translate(argv):
                            enhancement=ENHANCEMENT_PKG_META is not None, options=options)
         with open(out_c_tmp, "w", encoding="ascii", newline="\n") as f:
             f.write(rename_generated_entries("\n".join(main_out), renames))
-        os.replace(funcs_h_tmp, funcs_h_path)
+        _replace_if_changed(funcs_h_tmp, funcs_h_path)
         os.replace(out_c_tmp, out_c)
     finally:
         for temporary in (funcs_h_tmp, out_c_tmp):

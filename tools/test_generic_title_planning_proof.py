@@ -874,11 +874,15 @@ class DirectMakeRetirementTests(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertRegex(makefile, r"(?m)^CODEGEN_PROFILE_ARG \?=")
         pipeline = (ROOT / "mk" / "pipeline.mk").read_text(encoding="utf-8")
-        self.assertRegex(pipeline, r"(?m)^\t.*\$\(CODEGEN_TOOL\) .*\$\(CODEGEN_PROFILE_ARG\)")
+        self.assertRegex(pipeline, r"(?m)^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: [^\n]*\n\t\$\(CODEGEN_RUN\)$")
+        self.assertRegex(pipeline, r"(?m)^CODEGEN_RUN = .*\$\(CODEGEN_TOOL\) .*\$\(CODEGEN_PROFILE_ARG\)")
         stamps = (ROOT / "mk" / "smoke_gates.mk").read_text(encoding="utf-8")
         self.assertIn("CODEGEN_PROFILE_ARG=$(CODEGEN_PROFILE_ARG)", stamps)
         self.assertEqual(self._get("CODEGEN_PROFILE_ARG", "hst", "CODEGEN_PROFILE_ARG=--profile=probe"),
                          "--profile=probe")
+        # The command codegen runs, expanded by Make, carries the value the probe was given.
+        self.assertIn("--profile=probe",
+                      self._get("CODEGEN_RUN", "hst", "CODEGEN_PROFILE_ARG=--profile=probe").split())
 
     def test_hst_name_has_no_direct_make_title_defaults(self) -> None:
         self.assertEqual(self._get("CODEGEN_PROFILE_ARG", "hst"), "")

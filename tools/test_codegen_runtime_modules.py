@@ -1547,5 +1547,62 @@ class RegistrationFileIsWrittenLastTest(unittest.TestCase):
         self.assertEqual(Path(out_c).read_bytes(), before)
 
 
+def _three_function_elf(result):
+    """An ET_EXEC whose entry at 0x1000 calls two leaves; the second returns ``result``."""
+    words = {
+        0x1000: 0x0C000000 | (0x1100 >> 2), 0x1004: 0,        # jal 0x1100; nop
+        0x1008: 0x0C000000 | (0x1200 >> 2), 0x100C: 0,        # jal 0x1200; nop
+        0x1010: 0x03E00008, 0x1014: 0,                        # jr $ra; nop
+        0x1100: 0x03E00008, 0x1104: 0x24020001,               # jr $ra; addiu $v0, $zero, 1
+        0x1200: 0x03E00008, 0x1204: 0x24020000 | result,      # jr $ra; addiu $v0, $zero, result
+    }
+    size = 0x1208
+    blob = bytearray(84 + size)
+    blob[:8] = b"\x7fELF\x01\x01\x01\x00"
+    struct.pack_into("<HHIIIIIHHHHHH", blob, 16, 2, 8, 1, 0x1000, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+    struct.pack_into("<8I", blob, 52, 1, 84, 0, 0, size, size, 5, 4)
+    for address, word in words.items():
+        struct.pack_into("<I", blob, 84 + address, word)
+    return bytes(blob)
+
+
+class UnchangedOutputsKeepTheirTimesTest(unittest.TestCase):
+    """A regeneration replaces only the generated files whose bytes changed, so Make recompiles
+    only those units (#3399). <game>_recomp.c, the target Make reads the run from, is always
+    written (mk/pipeline.mk)."""
+
+    _write = MainModuleRecordTest._write
+    OLD = 1_000_000_000
+
+    def _codegen(self, elf, out_c):
+        status, _stdout, err = run_codegen([elf, str(out_c), "--base=0", "--funcs-per-chunk=1"])
+        self.assertEqual(status, 0, err)
+
+    def test_a_regeneration_rewrites_only_the_units_that_changed(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        out_c = out_dir / "g_recomp.c"
+        elf = self._write(_three_function_elf(2))
+        self._codegen(elf, out_c)
+        generated = sorted(out_dir.glob("g_recomp_[0-9]*.c")) + [out_dir / "g_recomp_funcs.h"]
+        self.assertGreaterEqual(len(generated), 4, "one chunk per function, and the header")
+        for path in (*generated, out_c):
+            os.utime(path, ns=(self.OLD, self.OLD))
+        before = {path.name: path.read_bytes() for path in generated}
+
+        self._codegen(elf, out_c)
+        self.assertEqual({path.name: path.stat().st_mtime_ns for path in generated},
+                         dict.fromkeys(before, self.OLD))
+        self.assertNotEqual(out_c.stat().st_mtime_ns, self.OLD)
+
+        self._codegen(self._write(_three_function_elf(3)), out_c)
+        changed = [path.name for path in generated if path.read_bytes() != before[path.name]]
+        rewritten = [path.name for path in generated if path.stat().st_mtime_ns != self.OLD]
+        self.assertEqual(len(changed), 1)
+        self.assertIn("void f_00001200(CpuState *s)", (out_dir / changed[0]).read_text(encoding="ascii"))
+        self.assertEqual(rewritten, changed)
+        self.assertEqual([path.name for path in out_dir.iterdir() if ".tmp." in path.name], [])
+
+
 if __name__ == "__main__":
     unittest.main()
