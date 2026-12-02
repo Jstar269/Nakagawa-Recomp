@@ -334,7 +334,7 @@ class ImportStubTraceTests(unittest.TestCase):
     def test_trace_attributes_import_syscall_to_stub_pc_and_traces_delay_slot_once(self):
         gcc = shutil.which("gcc")
         if gcc is None:
-            self.skipTest("gcc not on PATH")
+            self.skipTest("TOOLCHAIN_MISSING: gcc not on PATH to build the import-stub trace harness")
         stub_pc = 0x08802000
         stub_c = codegen.import_stub_text(stub_pc, "ThreadManForUser", 0x27A6B7CD)
         harness = f"""
