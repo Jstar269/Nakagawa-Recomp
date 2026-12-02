@@ -489,8 +489,11 @@ gate runs in exactly one part with the command it had in the serial job:
   It also runs the parser mutation fuzzers under AddressSanitizer and UndefinedBehaviorSanitizer
   with recovery off (`make CC=gcc FUZZ_ITERS=5000 fuzz-parsers`, audit finding F-6cc53528): the
   `tests/native/test_fuzz_parsers.c` harness from its fixed seed with its per-stage caps, then
-  the PSMF producer and media selftests' mutation loops at the same depth. The run is bounded
-  and deterministic and reads no outside input; `native-core-tests` runs the same harness at 100
+  the PSMF producer and media selftests' mutation loops at the same depth, and the same
+  `fuzz-parsers` suite under clang UBSan in trap mode (`-fsanitize=undefined -fsanitize-trap=all`,
+  #3523), which catches `pointer-overflow` on `NULL + 0` without needing a sanitizer runtime. The
+  run is bounded and deterministic and reads no outside input; `native-core-tests` runs the same
+  harness at 100
   iterations without a sanitizer.
 - `translation`: the HLE, scheduler and dispatch selftests, cosimulation and its mutation
   corpus, the interpreter, VFPU, strbuf and ATRAC3+
