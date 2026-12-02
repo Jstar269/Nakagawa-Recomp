@@ -18871,6 +18871,7 @@ static uint32_t sd_ui_frame(CpuState *cpu, uint32_t pad) {
     s_osk_test_pulse = pad;
     sr_ctrl_sample();
     (void)utility_call(cpu, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+    if (s_test_dialog_host && sr_dialog_ui_active()) sr_dialog_ui_drawn(1);
     return utility_status(cpu, NID_SAVEDATA_DIALOG_STATUS);
 }
 
@@ -19135,6 +19136,34 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && !strcmp(sdt_loaded(), "ONE") &&
                sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
            "draw-fail: later LISTLOAD answers at once without opening an overlay");
+    sr_hle_test_osk_slot_reset();
+
+    /* 3. Blind-delete regression (#3507): a keyboard burst (Select, Left, Select) queued before
+     * any confirmation frame is presented must not transition LISTDELETE to CHOSEN; an injected
+     * draw failure must still abandon the list, finish CANCELLED (result 1), and leave the save
+     * intact on disk. */
+    sr_dialog_ui_reset_draw_failed();
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_savelist_overlay_active(),
+           "draw-fail blind-delete: LISTDELETE opens");
+    sr_dialog_ui_drawn(1); /* presents OPEN only, before entering CONFIRM */
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    expect(sr_savelist_overlay_active() &&
+               sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+               sr_savelist_overlay_view()->confirm.cursor == 1,
+           "draw-fail blind-delete: queued Select/Left/Select before confirm frame does not commit Yes");
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_savelist_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail blind-delete: draw failure abandons the unconfirmed LISTDELETE");
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "draw-fail blind-delete: LISTDELETE finishes CANCELLED (result 1) and the synthetic save survives");
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u,
+           "draw-fail blind-delete: savedata dialog shuts down cleanly to NONE");
 
     sr_dialog_ui_reset_draw_failed();
     dialog_draw_fail_clear_pause();

@@ -391,7 +391,7 @@ msgdialog-overlay-selftest:
 # with no window, no SDL and no game data.
 native-core-tests: dialog-ui-selftest
 dialog-ui-selftest:
-	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -DSR_DIALOG_UI_SELFTEST -Isrc/rt \
 		-o $(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT) \
 		tests/native/dialog_ui_selftest.c src/rt/dialog_ui.c src/rt/msgdialog_overlay.c
 	$(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT)

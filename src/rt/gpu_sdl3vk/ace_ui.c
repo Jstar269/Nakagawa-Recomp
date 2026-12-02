@@ -1141,8 +1141,12 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
     rbi.renderPass = ui->pass;
     rbi.framebuffer = ui->fbs[t->image_index];
     rbi.renderArea.extent = t->extent;
+    NkUiVkStats before_stats, after_stats;
+    nk_ui_vk_get_stats(ui->vk, &before_stats);
     ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     int drew = nk_ui_vk_render(ui->vk, list, cmd, t->extent.width, t->extent.height) ? 1 : 0;
     ui->CmdEndRenderPass(t->cmd);
+    nk_ui_vk_get_stats(ui->vk, &after_stats);
+    if (drew && after_stats.draws_recorded == before_stats.draws_recorded) drew = 0;
     return drew;
 }

@@ -45,15 +45,15 @@
 #include "gpu_sdl3vk/ge_gpu.h"
 #include "gpu_sdl3vk/ace_smooth.h" /* Ace Mode's in-between frames */
 #include "gpu_sdl3vk/ace_hud.h"    /* ... and the HUD mask and depth they read */
+#include "gpu_sdl3vk/ace_ui.h"     /* Ace Mode's in-game UI: notice, readout, crisp keyboard, dialogs */
 #include "gpu_sdl3vk/fsr1_pass.h"  /* the presentation upscaler (SR_PRESENT_UPSCALE) */
 #include "gpu_sdl3vk/anime4k_pass.h" /* the movie upscaler (SR_MOVIE_UPSCALE) */
+#include "nk_platform.h"           /* the system's Reduce motion, and SR_UI_ROOT in UTF-8 */
+#include "nk_ui_image.h"           /* an achievement toast's badge picture (#1316) */
 #endif
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 #include "nk_ui_theme.h"         /* the pause overlay's scrim token */
 #include "overlay/overlay_host.h" /* the pause overlay's pages (C9c) */
-#include "gpu_sdl3vk/ace_ui.h"   /* Ace Mode's in-game UI: notice, readout, crisp keyboard */
-#include "nk_platform.h"         /* the system's Reduce motion, and SR_UI_ROOT in UTF-8 */
-#include "nk_ui_image.h"         /* an achievement toast's badge picture (#1316) */
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_render.h>
 /* The per-user data folder the launcher named (hle_host.c): the player's badge folder is in it. */
@@ -61,6 +61,9 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #endif
 #ifdef SR_GUI_PRESENT_SELFTEST
 #include "overlay/nk_overlay.h"  /* the pause display rows' actions and pacing choices */
+#ifdef SR_SDL3VK
+bool nk_overlay_reduce_motion(const char *choice, bool system);
+#endif
 #endif
 #ifdef _WIN32
 #include <windows.h>
@@ -689,9 +692,10 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
 static int s_dialog_ui_unavailable;
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
 /* A present's UI pass asked to draw an open message dialog or save list (`asked`) and did or did
- * not draw it (`drawn`, ace_ui_record; #3507). On a failed draw, mark the dialog UI unavailable
- * so gui_dialog_host answers 0 for later dialogs, and abandon the open dialog at once so the pad
- * returns to the title and the pause is no longer refused. */
+ * not record draws for it (`drawn`, ace_ui_record; #3507). On a failed draw, mark the dialog UI
+ * unavailable so gui_dialog_host answers 0 for later dialogs, and abandon the open dialog at once
+ * so the pad returns to the title and the pause is no longer refused. A successful record is
+ * acknowledged to dialog_ui only after vkQueuePresentKHR succeeds (gui_ace_ui_done). */
 static void gui_dialog_draw_result(int asked, int drawn) {
     if (!asked || drawn) return;
     s_dialog_ui_unavailable = 1;
@@ -1133,8 +1137,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 #if defined(SR_SDL3VK) || defined(_WIN32)
 static void gui_release_presenter(void);
+#endif
+#endif /* !SR_GUI_PRESENT_SELFTEST */
 
-#if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
+#ifdef SR_SDL3VK
 /* ---- Ace Mode's in-game UI (ace.h, gpu_sdl3vk/ace_ui.h) ---------------------------------------
  * Made once at start in an Ace run that shows any of it, for the render notice (#2151) when
  * one is due, or for the cheats marker (#2639) in a run that applies cheats; an authentic run
@@ -1143,9 +1149,11 @@ static void gui_release_presenter(void);
  * once, and the keyboard keeps today's path; cheats are then refused (gui_cheats_marker_init). */
 #define ACE_NOTICE_NS 3000000000ull              /* the launch notice stays 3 s */
 #define HOST_TOAST_NS 3000000000ull              /* a local host message stays 3 s */
+#ifndef SR_GUI_PRESENT_SELFTEST
 static NkOverlayFonts *s_ace_fonts;
-static AceUi *s_ace_ui;
 static int s_ui_ready;                            /* the UI exists and its pass is registered */
+#endif
+static AceUi *s_ace_ui;
 static int s_ace_ui_ready;                        /* ... and it is Ace Mode's: its features are on */
 static int s_ace_keyboard_now;                    /* this present's keyboard is the UI pass's */
 static uint64_t s_ace_first_frame_ns;             /* the first accepted present: the notice starts */
@@ -1172,6 +1180,9 @@ static char s_host_toast_game_title[NK_GUEST_MEMORY_NOTIFICATION_TITLE_MAX];
 static char s_host_toast_detail[64];
 static NkUiImage s_host_toast_badge;
 static int s_host_toast_has_badge;
+static int s_ui_dialog_asked; /* the in-progress present asked to draw a dialog (#3507) */
+static int s_ui_dialog_drawn; /* ... and ace_ui_record recorded at least one draw for it */
+#ifndef SR_GUI_PRESENT_SELFTEST
 static int s_host_toast_badge_refusal_named;
 static int s_host_toast_worker_missing_named;
 
@@ -1411,12 +1422,16 @@ static bool sr_host_notification(char *out, size_t out_size) {
                                                                out, out_size);
 }
 
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
 static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     const AceConfig *ace = ace_effective();
     AceUiFrame f;
     AceReadoutView view;
     char logic[64];
     uint64_t now = SDL_GetTicksNS();
+    s_ui_dialog_asked = 0;
+    s_ui_dialog_drawn = 0;
     memset(&f, 0, sizeof(f));
     f.pixel_w = (int)p->width;
     f.pixel_h = (int)p->height;
@@ -1512,13 +1527,17 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.swapchain_gen = p->swapchain_gen;
     {
         const int drawn = ace_ui_record(s_ace_ui, &t, &f);
+        const int dialog_asked = f.dialog != NULL || f.save_list != NULL;
         char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
         /* The same for an open message dialog or save list (#3507): an undrawable dialog must
-         * not hold the pad or refuse the pause, and later dialogs answer at once. */
-        gui_dialog_draw_result(f.dialog != NULL || f.save_list != NULL, drawn);
+         * not hold the pad or refuse the pause, and later dialogs answer at once. A drawn dialog
+         * is acknowledged only after vkQueuePresentKHR succeeds (gui_ace_ui_done). */
+        s_ui_dialog_asked = dialog_asked;
+        s_ui_dialog_drawn = dialog_asked && drawn;
+        gui_dialog_draw_result(dialog_asked, drawn);
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
         if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
@@ -1528,6 +1547,17 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
 }
 
+static void gui_ace_ui_done(int presented) {
+    const int drawn = s_ui_dialog_asked && s_ui_dialog_drawn;
+    s_ui_dialog_asked = 0;
+    s_ui_dialog_drawn = 0;
+    if (drawn && presented) sr_dialog_ui_drawn(1);
+}
+#endif /* SR_SDL3VK */
+
+#ifndef SR_GUI_PRESENT_SELFTEST
+#if defined(SR_SDL3VK) || defined(_WIN32)
+#ifdef SR_SDL3VK
 static void gui_ace_ui_off(const char *why) {
     char reason[200];
     snprintf(reason, sizeof(reason), "the in-game UI is unavailable: %s", why);
@@ -1574,6 +1604,7 @@ static int gui_ui_create(char *error, size_t error_size) {
         return 0;
     }
     sdl3vk_set_ui_pass(gui_ace_ui_pass);
+    sdl3vk_set_ui_done(gui_ace_ui_done);
     s_ui_ready = 1;
     return 1;
 }
@@ -1927,16 +1958,21 @@ static void gui_ace_smooth_release(void) {
 }
 
 static void gui_ace_ui_release(void) {
-    if (s_ui_ready) sdl3vk_set_ui_pass(NULL);
+    if (s_ui_ready) {
+        sdl3vk_set_ui_pass(NULL);
+        sdl3vk_set_ui_done(NULL);
+    }
     gui_host_toast_release();
     s_ui_ready = 0;
     s_ace_ui_ready = 0;
+    s_ui_dialog_asked = 0;
+    s_ui_dialog_drawn = 0;
     ace_ui_destroy(s_ace_ui);
     s_ace_ui = NULL;
     nk_overlay_fonts_destroy(s_ace_fonts);
     s_ace_fonts = NULL;
 }
-#endif
+#endif /* SR_SDL3VK */
 
 #endif
 
@@ -3244,15 +3280,6 @@ int gui_pause_presenter(void) {
 #endif
 }
 
-int gui_pause_busy_reason(void) {
-    if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
-    if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
-#ifdef SR_SDL3VK
-    if (s_sdl3 && sdl3vk_renderer_terminal()) return SR_PAUSE_REFUSED_STOPPING;
-#endif
-    return 0;
-}
-
 void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
@@ -3415,6 +3442,15 @@ static void gui_release_presenter(void) {
 }
 #endif
 #endif /* !SR_GUI_PRESENT_SELFTEST */
+
+int gui_pause_busy_reason(void) {
+    if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
+    if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
+#ifdef SR_SDL3VK
+    if (s_sdl3 && sdl3vk_renderer_terminal()) return SR_PAUSE_REFUSED_STOPPING;
+#endif
+    return 0;
+}
 
 /* SR_WINDOW_HIDDEN, read as sdl3vk.c reads it: the window was made hidden for a headless route. */
 static int gui_window_hidden_env(void) {
@@ -3889,8 +3925,6 @@ int sdl3vk_take_pause_request(void) {
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
 }
-int sr_osk_overlay_active(void) { return 0; }
-int sr_dialog_ui_active(void) { return 0; }
 void sr_dialog_ui_key(MsgDialogKey key) { (void)key; selftest_unexpected("sr_dialog_ui_key"); }
 void sr_osk_overlay_key(OskKey key) { (void)key; selftest_unexpected("sr_osk_overlay_key"); }
 void sr_osk_overlay_type(uint32_t codepoint) { (void)codepoint; selftest_unexpected("sr_osk_overlay_type"); }
@@ -5303,10 +5337,63 @@ static void selftest_dialog_env(const char *name, const char *value) {
 #endif
 }
 
+static int s_stub_msg_active;
+static int s_stub_list_active;
 static unsigned s_stub_dialog_draw_fails;
+static unsigned s_stub_dialog_draw_oks;
+int sr_osk_overlay_active(void) { return 0; }
+int sr_dialog_ui_active(void) { return s_stub_msg_active || s_stub_list_active; }
 void sr_dialog_ui_drawn(int drawn) {
-    if (!drawn) s_stub_dialog_draw_fails++;
+    if (drawn) {
+        s_stub_dialog_draw_oks++;
+        return;
+    }
+    s_stub_dialog_draw_fails++;
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
 }
+
+#ifdef SR_SDL3VK
+static MsgDialogOverlay s_stub_msg_view;
+static SaveListOverlay s_stub_list_view;
+static int s_stub_ace_ui_record_result = 1;
+static unsigned s_stub_ace_ui_record_calls;
+static int s_stub_ace_ui_last_had_dialog;
+static int s_stub_ace_ui_last_had_list;
+
+int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
+const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
+int sr_savelist_overlay_active(void) { return s_stub_list_active; }
+const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
+const OskOverlay *sr_osk_overlay_view(void) { return NULL; }
+const char *sr_cheats_marker(void) { return NULL; }
+void sr_cheats_marker_drawn(int drawn) { (void)drawn; }
+int sdl3vk_window_scales(float *display_scale, float *pixels_per_point) {
+    if (display_scale) *display_scale = 1.0f;
+    if (pixels_per_point) *pixels_per_point = 1.0f;
+    return 1;
+}
+int sdl3vk_hud_mode(void) { return SDL3VK_HUD_OFF; }
+const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
+    (void)rate;
+    if (buf && cap) buf[0] = '\0';
+    return NULL;
+}
+bool nk_platform_prefers_reduced_motion(void) { return false; }
+bool nk_overlay_reduce_motion(const char *choice, bool system) { (void)choice; return system; }
+int ace_ui_frame_wants(const AceUiFrame *frame) {
+    return frame && (frame->dialog != NULL || frame->save_list != NULL ||
+                     frame->host_notice != NULL || frame->cheats_marker != NULL);
+}
+int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame) {
+    (void)ui;
+    (void)target;
+    s_stub_ace_ui_record_calls++;
+    s_stub_ace_ui_last_had_dialog = frame && frame->dialog != NULL;
+    s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
+    return s_stub_ace_ui_record_result;
+}
+#endif
 
 static void selftest_dialog_host_wiring(void) {
     static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
@@ -5369,16 +5456,75 @@ static void selftest_dialog_host_wiring(void) {
     }
     s_dialog_ui_unavailable = 0;
 
-    /* A present that asked for a dialog and failed to draw it (#3507) marks the UI unavailable
-     * and notifies the dialog session; a present that did not ask, or drew it, changes nothing. */
+    /* A present that asked for a dialog and failed to draw it (#3507) marks the UI unavailable,
+     * notifies the dialog session, and releases the production pause busy check; a present that
+     * did not ask, or drew it, changes nothing until presentation completes. */
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
     s_stub_dialog_draw_fails = 0u;
+    s_stub_dialog_draw_oks = 0u;
+    assert(gui_pause_busy_reason() == 0);
     gui_dialog_draw_result(0, 0);
     assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u);
     gui_dialog_draw_result(1, 1);
-    assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u && s_stub_dialog_draw_oks == 0u);
+    s_stub_msg_active = 1;
+    assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
     gui_dialog_draw_result(1, 0);
-    assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u);
+    assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
+           gui_pause_busy_reason() == 0);
     s_dialog_ui_unavailable = 0;
+
+#ifdef SR_SDL3VK
+    /* Exercise the production UI pass (gui_ace_ui_pass) and post-present callback
+     * (gui_ace_ui_done) end-to-end against stubbed ace_ui_record, so disconnecting either from
+     * dialog_ui fails this selftest. */
+    {
+        Sdl3VkUiPass pass;
+        memset(&pass, 0, sizeof(pass));
+        pass.width = 480u;
+        pass.height = 272u;
+        s_stub_dialog_draw_fails = 0u;
+        s_stub_dialog_draw_oks = 0u;
+        s_stub_ace_ui_record_calls = 0u;
+
+        /* Recorded draw is not acknowledged until vkQueuePresentKHR succeeds (gui_ace_ui_done(1));
+         * a failed present (gui_ace_ui_done(0)) neither acknowledges nor latches unavailability. */
+        s_stub_msg_active = 1;
+        s_stub_ace_ui_record_result = 1;
+        assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_ace_ui_record_calls == 1u &&
+               s_stub_ace_ui_last_had_dialog && !s_stub_ace_ui_last_had_list);
+        assert(s_stub_dialog_draw_oks == 0u && s_stub_dialog_draw_fails == 0u);
+        gui_ace_ui_done(0);
+        assert(s_stub_dialog_draw_oks == 0u && s_stub_dialog_draw_fails == 0u &&
+               gui_dialog_host() == 1 && gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
+
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_dialog_draw_oks == 0u);
+        gui_ace_ui_done(1);
+        assert(s_stub_dialog_draw_oks == 1u && s_stub_dialog_draw_fails == 0u &&
+               gui_dialog_host() == 1);
+
+        /* Failed UI record for an open message dialog abandons it and releases pause at once. */
+        s_stub_ace_ui_record_result = 0;
+        assert(gui_ace_ui_pass(&pass) == 0);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
+               gui_pause_busy_reason() == 0);
+        gui_ace_ui_done(1);
+        assert(s_stub_dialog_draw_oks == 1u);
+
+        /* Same for an open save list. */
+        s_dialog_ui_unavailable = 0;
+        s_stub_list_active = 1;
+        assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
+        assert(gui_ace_ui_pass(&pass) == 0 && s_stub_ace_ui_last_had_list);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 2u &&
+               gui_pause_busy_reason() == 0);
+        gui_ace_ui_done(0);
+        s_dialog_ui_unavailable = 0;
+        s_stub_ace_ui_record_result = 1;
+    }
+#endif
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
 }
 

@@ -37,7 +37,7 @@ does not make this file stale. `--details` prints them to stdout.
 ## Summary
 
 - helpers: **560** (declared in `recomp.h`: 475)
-- reach class: emitter-reached 91, production-runtime-only 428, selftest-only 0, address-only 8, none 33
+- reach class: emitter-reached 91, production-runtime-only 429, selftest-only 0, address-only 7, none 33
 - provenance class of the home definition: declared-only 1, project_authored_attested 54, upstream_derived 505
 
 ## Helpers
@@ -107,7 +107,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_on` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_pad_present` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_pad_pulses_take` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_pause_busy_reason` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |
+| `gui_pause_busy_reason` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_pause_enter` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |
 | `gui_pause_frame` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |
 | `gui_pause_leave` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |

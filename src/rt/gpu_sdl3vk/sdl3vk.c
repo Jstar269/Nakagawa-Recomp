@@ -322,6 +322,7 @@ const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
 }
 
 static int (*s_ui_pass)(const Sdl3VkUiPass *frame);
+static void (*s_ui_done)(int presented);
 static Sdl3VkShowPass s_show_pass;
 static Sdl3VkShowDone s_show_done;
 static uint64_t s_present_submitted;  /* present submissions made, the newest one's serial */
@@ -377,6 +378,10 @@ void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass) {
 
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame)) {
     s_ui_pass = pass;
+}
+
+void sdl3vk_set_ui_done(void (*done)(int presented)) {
+    s_ui_done = done;
 }
 
 static uint32_t s_buttons;
@@ -2947,6 +2952,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     int quit = 0;
     int presented = 0;
     int pass_ran = 0;                /* the show pass recorded into this present (Sdl3VkShowDone) */
+    int ui_ran = 0;                  /* the UI pass ran during this present (sdl3vk_set_ui_done) */
     uint64_t pass_submission = 0;
     poll_input(&quit);
     if (quit) { why = "window closed during present"; goto fail_quit; }
@@ -3197,6 +3203,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.swapchain_gen = s_swapchain_gen;
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
+            ui_ran = 1;
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
         if (slowed && !hud_drawn && !slowed_shown && f->hud_staging_map) {
@@ -3406,6 +3413,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             sr_capture_publish_recorded(s_cap.map, s_cap_w * 4u, s_cap_order);
     }
     if (pass_ran && s_show_done) s_show_done(1, pass_submission);
+    if (ui_ran && s_ui_done) s_ui_done(1);
     return 1;
 
 display_busy:
@@ -3429,6 +3437,7 @@ fail:
         terminal_line("sdl3vk: %s; the renderer is terminal\n", why ? why : "present failed");
     sr_capture_fail(why);
     if (pass_ran && s_show_done) s_show_done(-1, pass_submission);
+    if (ui_ran && s_ui_done) s_ui_done(0);
     return -1;
 fail_quit:
     sr_capture_fail(why);
