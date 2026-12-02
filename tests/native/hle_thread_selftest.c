@@ -22939,17 +22939,90 @@ static void test_kernel_import_sweep_sysclock_conversion(void) {
                MEM_R32(low_out) == sentinel && MEM_R32(high_out) == sentinel,
            "sceKernelSysClock2USec rejects an incomplete input span before writing outputs");
 
-    /* Existing local all-or-nothing pointer policy. Neither reference
-     * emulator establishes the PSP's null pointer result. */
-    for (int missing = 4; missing <= 6; ++missing) {
+    /* PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes
+     * the other. With the seconds output NULL the microseconds output gets the whole count. */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = clock; /* still 1234567890 us */
+    cpu.r[5] = low_out;
+    cpu.r[6] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
+               MEM_R32(low_out) == 1234u && MEM_R32(high_out) == sentinel,
+           "sysclock-null: SysClock2USec(&clock, &s, NULL) returns 0 and writes 1234 s");
+    /* sr_syscall poisons $a0-$a3 after each handler, so every call sets all of them. */
+    MEM_W32(low_out, sentinel);
+    cpu.r[4] = clock;
+    cpu.r[5] = 0u;
+    cpu.r[6] = high_out;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
+               MEM_R32(high_out) == 1234567890u && MEM_R32(low_out) == sentinel,
+           "sysclock-null: SysClock2USec(&clock, NULL, &us) returns 0 and writes the whole 1234567890 us");
+
+    /* The NULL clock pointer was not measured. Both outputs NULL hung the PSP in boot 292. */
+    MEM_W32(high_out, sentinel);
+    cpu.r[4] = 0u;
+    cpu.r[5] = low_out;
+    cpu.r[6] = high_out;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0x800200d3u &&
+               MEM_R32(low_out) == sentinel && MEM_R32(high_out) == sentinel,
+           "SysClock2USec keeps the refusal for an unmeasured NULL clock pointer");
+    cpu.r[4] = clock;
+    cpu.r[5] = 0u;
+    cpu.r[6] = 0u;
+    const uint32_t null_output_stops = sr_hle_test_unmodelled_stops();
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC);
+    expect(sr_hle_test_unmodelled_stops() == null_output_stops + 1u,
+           "SysClock2USec stops by name when both output pointers are NULL");
+    /* An unwritable non-NULL output refuses the whole call before either write (runtime
+     * policy, unmeasured), with the other output valid or NULL. */
+    {
+        const uint32_t bad_out = 0x0bfffffeu; /* 4-byte output crosses the guest-memory end */
+        const uint32_t pairs[4][2] = {
+            {bad_out, high_out}, {low_out, bad_out}, {bad_out, 0u}, {0u, bad_out},
+        };
+        for (size_t i = 0; i < 4u; ++i) {
+            cpu.r[4] = clock;
+            cpu.r[5] = pairs[i][0];
+            cpu.r[6] = pairs[i][1];
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0x800200d3u &&
+                       MEM_R32(low_out) == sentinel && MEM_R32(high_out) == sentinel,
+                   "SysClock2USec refuses an unwritable seconds or microseconds output and writes neither");
+        }
+    }
+    /* PSP-3000 measured, case sysclock-null (#3429): the unsigned split with both outputs
+     * cut to 32 bits. The alias cell uses seconds at clock.low and microseconds at clock.hi. */
+    static const struct { uint32_t lo, hi, sec, usec; } split[] = {
+        {0x00000000u, 0x00000001u, 4294u, 967296u},           /* 2^32 */
+        {0x00000001u, 0x80000000u, 0x7bd05af6u, 775809u},     /* 0x8000000000000001 */
+        {0xffffffffu, 0xffffffffu, 0xf7a0b5edu, 551615u},     /* all ones */
+    };
+    for (size_t i = 0; i < sizeof split / sizeof split[0]; ++i) {
+        MEM_W32(clock, split[i].lo);
+        MEM_W32(clock + 4u, split[i].hi);
+        MEM_W32(low_out, sentinel);
+        MEM_W32(high_out, sentinel);
         cpu.r[4] = clock;
         cpu.r[5] = low_out;
         cpu.r[6] = high_out;
-        cpu.r[missing] = 0u;
-        expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0x800200d3u &&
-                   MEM_R32(low_out) == sentinel && MEM_R32(high_out) == sentinel,
-               "SysClock2USec null input or output preserves both output words");
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
+                   MEM_R32(low_out) == split[i].sec && MEM_R32(high_out) == split[i].usec,
+               "sysclock-null: SysClock2USec splits the measured high clocks unsigned");
+        MEM_W32(low_out, sentinel);
+        MEM_W32(high_out, sentinel);
+        cpu.r[4] = clock;
+        cpu.r[5] = 0u;
+        cpu.r[6] = high_out;
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
+                   MEM_R32(low_out) == sentinel && MEM_R32(high_out) == split[i].lo,
+               "sysclock-null boot 292: SysClock2USec with NULL seconds writes the low word");
     }
+    MEM_W32(clock, 1234567890u);
+    MEM_W32(clock + 4u, 0u);
+    cpu.r[4] = clock;
+    cpu.r[5] = clock;
+    cpu.r[6] = clock + 4u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
+               MEM_R32(clock) == 1234u && MEM_R32(clock + 4u) == 567890u,
+           "sysclock-null: SysClock2USec(&clock, &clock.low, &clock.hi) writes 1234 and 567890");
 
     MEM_W32(clock, 42u);
     MEM_W32(clock + 4u, 1u);
@@ -22960,21 +23033,20 @@ static void test_kernel_import_sweep_sysclock_conversion(void) {
                MEM_R32(clock + 4u) == 4294u && MEM_R32(clock) == 967338u,
            "SysClock2USec snapshots both input words before aliased output writes");
 
-    /* PPSSPP unsigned interpretation of the bit pattern. PSP signed-input
-     * semantics are not implied by this fixture. */
+    /* PSP-3000 measured, case sysclock-null (#3429): all ones splits unsigned. */
     MEM_W32(clock, 0xffffffffu);
     MEM_W32(clock + 4u, 0xffffffffu);
     cpu.r[4] = clock;
     cpu.r[5] = low_out;
     cpu.r[6] = high_out;
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
-               MEM_R32(low_out) == 4154504685u && MEM_R32(high_out) == 551615u,
-           "SysClock2USec splits a high-bit clock using the pinned unsigned reference");
+               MEM_R32(low_out) == 0xf7a0b5edu && MEM_R32(high_out) == 551615u,
+           "sysclock-null: SysClock2USec splits all-ones us into 0xf7a0b5ed s and 551615 us");
 }
 
 /* sceKernelSysClock2USecWide takes the 64-bit clock by value ($a0 low word, $a1 high word)
- * and writes its two words through $a2/$a3. A missing output pointer refuses the whole call,
- * so the valid low output is not written. */
+ * and writes its two words through $a2/$a3. One NULL output is accepted as PSP-3000 case
+ * sysclock-null measured it (#3429); the unmeasured NULL combinations keep the refusal. */
 static void test_unregistered_batch_sysclock_wide(void) {
     enum {
         NID_SYS_CLOCK_TO_USEC_WIDE = 0xe1619d7cu,
@@ -23008,24 +23080,82 @@ static void test_unregistered_batch_sysclock_wide(void) {
                MEM_R32(WIDE_LOW_OUT) == 1234u && MEM_R32(WIDE_HIGH_OUT) == 567890u,
            "sceKernelSysClock2USecWide turns 1234567890 us into 1234 s and 567890 us");
 
+    /* PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes
+     * the other; with the seconds output NULL the microseconds output gets the whole count. */
     MEM_W32(WIDE_LOW_OUT, sentinel);
-    memset(&cpu, 0, sizeof(cpu));
-    cpu.r[4] = 0x89abcdefu;
-    cpu.r[5] = 0x12345678u;
-    cpu.r[6] = WIDE_LOW_OUT;
-    cpu.r[7] = 0u; /* missing high-output pointer */
-    expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0x800200d3u &&
-               MEM_R32(WIDE_LOW_OUT) == sentinel,
-           "sceKernelSysClock2USecWide refuses a missing output pointer before writing the low word");
-
     MEM_W32(WIDE_HIGH_OUT, sentinel);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 1234567890u;
+    cpu.r[5] = 0u;
+    cpu.r[6] = WIDE_LOW_OUT;
+    cpu.r[7] = 0u;
+    expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0u &&
+               MEM_R32(WIDE_LOW_OUT) == 1234u && MEM_R32(WIDE_HIGH_OUT) == sentinel,
+           "sysclock-null: SysClock2USecWide(clock, &s, NULL) returns 0 and writes 1234 s");
+    /* sr_syscall poisons $a0-$a3 after each handler, so every call sets all of them. */
+    MEM_W32(WIDE_LOW_OUT, sentinel);
     cpu.r[4] = 1234567890u;
     cpu.r[5] = 0u;
     cpu.r[6] = 0u;
     cpu.r[7] = WIDE_HIGH_OUT;
-    expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0x800200d3u &&
-               MEM_R32(WIDE_HIGH_OUT) == sentinel,
-           "SysClock2USecWide null seconds follows the local whole-call refusal policy");
+    expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0u &&
+               MEM_R32(WIDE_HIGH_OUT) == 1234567890u && MEM_R32(WIDE_LOW_OUT) == sentinel,
+           "sysclock-null: SysClock2USecWide(clock, NULL, &us) returns 0 and writes the whole 1234567890 us");
+
+    /* The PSP hung in the corresponding pointer call. The Wide both-NULL cell was not run. */
+    MEM_W32(WIDE_HIGH_OUT, sentinel);
+    cpu.r[4] = 1234567890u;
+    cpu.r[5] = 0u;
+    cpu.r[6] = 0u;
+    cpu.r[7] = 0u;
+    const uint32_t null_output_stops = sr_hle_test_unmodelled_stops();
+    (void)sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE);
+    expect(sr_hle_test_unmodelled_stops() == null_output_stops + 1u,
+           "SysClock2USecWide stops by name when both output pointers are NULL");
+    /* An unwritable non-NULL output refuses the whole call before either write (runtime
+     * policy, unmeasured), with the other output valid or NULL. */
+    {
+        const uint32_t bad_out = 0x0bfffffeu; /* 4-byte output crosses the guest-memory end */
+        const uint32_t pairs[4][2] = {
+            {bad_out, WIDE_HIGH_OUT}, {WIDE_LOW_OUT, bad_out}, {bad_out, 0u}, {0u, bad_out},
+        };
+        for (size_t i = 0; i < 4u; ++i) {
+            cpu.r[4] = 1234567890u;
+            cpu.r[5] = 0u;
+            cpu.r[6] = pairs[i][0];
+            cpu.r[7] = pairs[i][1];
+            expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0x800200d3u &&
+                       MEM_R32(WIDE_LOW_OUT) == sentinel && MEM_R32(WIDE_HIGH_OUT) == sentinel,
+                   "SysClock2USecWide refuses an unwritable seconds or microseconds output and writes neither");
+        }
+    }
+    /* PSP-3000 measured, case sysclock-null (#3429): the Wide form splits as the pointer form. */
+    static const struct { uint32_t lo, hi, sec, usec; } split[] = {
+        {0x00000000u, 0x00000001u, 4294u, 967296u},           /* 2^32 */
+        {0x00000001u, 0x80000000u, 0x7bd05af6u, 775809u},     /* 0x8000000000000001 */
+        {0xffffffffu, 0xffffffffu, 0xf7a0b5edu, 551615u},     /* all ones */
+    };
+    for (size_t i = 0; i < sizeof split / sizeof split[0]; ++i) {
+        MEM_W32(WIDE_LOW_OUT, sentinel);
+        MEM_W32(WIDE_HIGH_OUT, sentinel);
+        cpu.r[4] = split[i].lo;
+        cpu.r[5] = split[i].hi;
+        cpu.r[6] = WIDE_LOW_OUT;
+        cpu.r[7] = WIDE_HIGH_OUT;
+        expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0u &&
+                   MEM_R32(WIDE_LOW_OUT) == split[i].sec && MEM_R32(WIDE_HIGH_OUT) == split[i].usec,
+               "sysclock-null: SysClock2USecWide splits the measured high clocks unsigned");
+        MEM_W32(WIDE_LOW_OUT, sentinel);
+        MEM_W32(WIDE_HIGH_OUT, sentinel);
+        cpu.r[4] = split[i].lo;
+        cpu.r[5] = split[i].hi;
+        cpu.r[6] = 0u;
+        cpu.r[7] = WIDE_HIGH_OUT;
+        expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0u &&
+                   MEM_R32(WIDE_LOW_OUT) == sentinel && MEM_R32(WIDE_HIGH_OUT) == split[i].lo,
+               "sysclock-null boot 292: SysClock2USecWide with NULL seconds writes the low word");
+    }
+    MEM_W32(WIDE_HIGH_OUT, sentinel);
 
     cpu.r[4] = 1000007u;
     cpu.r[5] = 0u;
@@ -23040,8 +23170,8 @@ static void test_unregistered_batch_sysclock_wide(void) {
     cpu.r[6] = WIDE_LOW_OUT;
     cpu.r[7] = WIDE_HIGH_OUT;
     expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0u &&
-               MEM_R32(WIDE_LOW_OUT) == 4154504685u && MEM_R32(WIDE_HIGH_OUT) == 551615u,
-           "SysClock2USecWide splits a high-bit clock using the pinned unsigned reference");
+               MEM_R32(WIDE_LOW_OUT) == 0xf7a0b5edu && MEM_R32(WIDE_HIGH_OUT) == 551615u,
+           "sysclock-null: SysClock2USecWide splits all-ones us into 0xf7a0b5ed s and 551615 us");
 }
 
 static void test_kernel_usec_sysclock_conversions(void) {
