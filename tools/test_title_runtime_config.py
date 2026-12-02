@@ -614,6 +614,13 @@ class DispatchAddressCensus(unittest.TestCase):
     """
 
     SELFTEST = "tests/native/dispatch_isolation_selftest.c"
+    #: Python harnesses that link recomp.c for its guest-memory helpers alone: each links with
+    #: section garbage collection and calls no dispatch, so nothing it keeps reaches the
+    #: interpreter floor in guest_interp.c. The census checks both conditions still hold.
+    MEMORY_ONLY_HARNESSES = {
+        "test_guestmem_c.py": "TestCompactGuestmemRuntimeC drives sr_mem_init, sr_guest_fill and "
+                              "the scalar accessors in the compact layout (#3492)",
+    }
 
     def test_generic_runtime_sources_name_no_retired_dispatch_address(self) -> None:
         for relative in GENERIC_RUNTIME_SOURCES:
@@ -774,6 +781,7 @@ class DispatchAddressCensus(unittest.TestCase):
             "no CI compile command was examined -- the parser has gone stale and "
             "this assertion is vacuous")
 
+        memory_only_seen: set[str] = set()
         for py in sorted((ROOT / "tools").glob("*.py")):
             text = py.read_text(encoding="utf-8", errors="replace")
             links_recomp = (
@@ -782,6 +790,15 @@ class DispatchAddressCensus(unittest.TestCase):
             )
             if not links_recomp:
                 continue
+            if py.name in self.MEMORY_ONLY_HARNESSES:
+                memory_only_seen.add(py.name)
+                with self.subTest(surface="python-harness", path=py.name, memory_only=True):
+                    self.assertTrue("--gc-sections" in text,
+                                    f"{py.name} no longer links with section garbage collection, so "
+                                    "recomp.c's dispatch and its guest_interp.c references stay linked")
+                    self.assertIsNone(re.search(r"\b(?:dispatch|sr_lookup)\s*\(", text),
+                                      f"{py.name} now calls dispatch, so it needs src/rt/guest_interp.c")
+                continue
             with self.subTest(surface="python-harness", path=py.name):
                 self.assertIn(
                     "guest_interp.c", text,
@@ -789,6 +806,8 @@ class DispatchAddressCensus(unittest.TestCase):
                     "never references src/rt/guest_interp.c; if this surface really "
                     "links the runtime it will fail to resolve sr_exec_span_owns_fetch"
                     "/sr_guest_interp_run, and if it does not, tighten this scan")
+        self.assertEqual(sorted(set(self.MEMORY_ONLY_HARNESSES) - memory_only_seen), [],
+                         "MEMORY_ONLY_HARNESSES names a harness that no longer links recomp.c")
 
     def test_ci_compiles_dispatch_the_same_way_the_makefile_does(self) -> None:
         """The Makefile is not the only place that compiles these translation units.
