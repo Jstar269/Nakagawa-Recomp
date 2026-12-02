@@ -686,6 +686,7 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_EXPERIMENTAL_60HZ", "0"},     /* no 60 FPS game logic package (9.4) */
     {"SR_PRESENT_UPSCALE", "off"},     /* no presentation upscaler (10.1) */
     {"SR_MOVIE_UPSCALE", "off"},
+    {"SR_GPU_GE", "1"},                /* the GPU GE, which every launch asks for (gui.c) */
     {"SR_GPU_SCALE", ""},              /* native resolution: SR_GPU_SCALE is read first */
     {"SR_RESOLUTION_SCALE", "1"},
     {"SR_FPS_CAP", "native"},          /* the guest's own frame rate */
