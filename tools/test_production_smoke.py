@@ -32,6 +32,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import analyze  # noqa: E402
+import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
 import nk_cli  # noqa: E402
 import prxload  # noqa: E402
@@ -3164,8 +3165,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ASLEEP"][0]), "asleep")
         for tag in ("GUEST_THREADS_ENDED", "GUEST_THREADS_ASLEEP"):
             self.assertIsNone(nk_cli.runtime_stop(rendered[tag][0]), tag)
-        exit_game = (ROOT / "src" / "rt" / "hle_kernel_module.c").read_text(encoding="utf-8")
-        self.assertIn('"GAMELOG: Guest requested exit (sceKernelExitGame()) uid=', exit_game)
+        self.assertIn('"GAMELOG: Guest requested exit (sceKernelExitGame()) uid=', hle_sources.text())
 
     def test_zero_exit_after_hle_before_framebuffer_setup_is_a_named_boundary(self):
         status, report = self._run_case(
