@@ -721,6 +721,28 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("s_pause_host_tried = 0;", release)
 
 
+    def test_pause_notice_is_wired_when_the_menu_is_unavailable(self) -> None:
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        compose = _function_body(gui, "static int gui_pause_compose(int w, int h, int rgba) {")
+        self.assertIn("    if (s_pause_host) {", compose)
+        pages_end = "        if (!drawn) return 0;\n    } else {\n"
+        self.assertIn(pages_end, compose)
+        notice = compose.split(pages_end, 1)[1]
+        self.assertIn("pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)", notice)
+        self.assertIn("if (!pause_notice_paint(s_pause_ren, &notice)) {", notice)
+        self.assertIn("SDL_BlitSurface(s_pause_base, NULL, s_pause_surface, NULL)) return 0;\n"
+                      "            return 1;", notice)
+
+        enter = _function_body(gui, "void gui_pause_enter(void) {")
+        create = enter.index("nk_overlay_host_create(")
+        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", enter[create:enter.index(";", create)])
+
+        route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
+        opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")
+        after_host = route.index("        return;\n    }\n", opened)
+        self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
+
+
 class NativeHostSetupGuardTests(unittest.TestCase):
     """The compiler gate covers only what compiles, and a failed setup cleans up after itself."""
 
