@@ -745,21 +745,38 @@ void nk_input_gate_apply(NkInputGate *gate, uint32_t *held, uint32_t *pressed,
                          uint8_t *lx, uint8_t *ly);
 
 /* ---- touch controls (#3444 stage 5, #360) ----------------------------------
- * Maps normalised SDL_EVENT_FINGER_* screen coordinates [0, 1] x [0, 1] in a
- * landscape PSP layout (L/R triggers, D-pad, virtual analog stick, face
- * buttons, Select/Start) to PSP button bits and analog stick bytes (0..255,
- * centre 128). Supports multi-touch and resets cleanly on focus loss,
- * background entry, or overlay claim so no touch ever sticks.
+ * Maps finger positions in the window's normalised coordinates, [0, 1] x [0, 1]
+ * as SDL_EVENT_FINGER_* reports them, to PSP button bits and analog stick bytes
+ * (0..255, centre 128) in a landscape layout: L and R in the top corners, the
+ * D-pad and the stick on the left, the face buttons on the right, Select and
+ * Start either side of the bottom middle.
+ *
+ * `aspect` is the window's width divided by its height. The layout is measured
+ * in window heights, so every zone keeps its shape in pixels on any landscape
+ * screen, and a drag of the same length moves the stick as far along either
+ * axis. The left-hand zones keep their distance from the left edge, the
+ * right-hand ones from the right edge. An aspect that is not above 0 stands for
+ * the PSP screen's, NK_TOUCH_DEFAULT_ASPECT.
+ *
+ * The first finger to go down in the stick zone is the stick until it lifts,
+ * wherever it moves; another finger there presses nothing. Up to
+ * NK_TOUCH_MAX_FINGERS fingers are tracked at once, and a further finger is
+ * ignored. A DOWN for a finger already down (its UP was lost) starts that
+ * finger over. A finger whose UP never comes stays down until the next DOWN
+ * with its id or the next nk_touch_controls_init; the caller clears every
+ * finger with nk_touch_controls_init whenever the window stops getting the
+ * touches, such as on a focus loss.
  * -------------------------------------------------------------------------- */
 
 #define NK_TOUCH_MAX_FINGERS 10
+#define NK_TOUCH_DEFAULT_ASPECT (480.0f / 272.0f)
 
 typedef struct {
     bool active;
     bool is_stick;
     int64_t finger_id;
-    float x;
-    float y;
+    float x;            /* window heights from the left edge */
+    float y;            /* window heights from the top edge */
     uint32_t buttons;
 } NkTouchFinger;
 
@@ -768,9 +785,10 @@ typedef struct {
 } NkTouchControls;
 
 void nk_touch_controls_init(NkTouchControls *tc);
-void nk_touch_controls_reset(NkTouchControls *tc);
-void nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y);
-void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y);
+void nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
+                                   float aspect);
+void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y,
+                                     float aspect);
 void nk_touch_controls_finger_up(NkTouchControls *tc, int64_t finger_id);
 void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
                               uint8_t *out_lx, uint8_t *out_ly);
