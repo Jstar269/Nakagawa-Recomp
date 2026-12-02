@@ -490,7 +490,10 @@ refuses if a hook would change a byte. Run `python -m pre_commit run --files <ne
 changes before asking for admission. The
 maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
 attestation** check stays red until the admission, which is expected: a pull request that is otherwise green with
-only this check red is ready for review. Edits to existing files need no admission.
+only this check red is ready for review. Edits to existing files need no admission. Until the admission, the commit
+and push hooks print an `ADMISSION_PENDING` warning for each new file and let the commit and the push go ahead;
+every other finding still stops them
+([Pushing before admission](docs/PUBLICATION_READINESS.md#pushing-before-admission)).
 
 ## Governance and roles
 

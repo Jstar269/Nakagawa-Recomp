@@ -1148,7 +1148,10 @@ byte-identical and two path-adding pull requests do not conflict on it. Regenera
 them in the working tree is not enough — they have to be **staged and committed**
 with the change they describe (a refresh after merging `main` is its own commit; see
 `.github/REVIEW.md`), or the commit ships a new path without the evidence for it and fails
-with `POLICY_UNCLASSIFIED`, `UNRESOLVED_PUBLIC` and `PROVENANCE_MISSING` together.
+with `POLICY_UNCLASSIFIED`, `UNRESOLVED_PUBLIC` and `PROVENANCE_MISSING` together. For a path
+the branch adds, the local hooks report these three as an `ADMISSION_PENDING` warning and let
+the commit through; `make readiness` and the hosted attestation still fail
+([Pushing before admission](PUBLICATION_READINESS.md#pushing-before-admission)).
 
 `make readiness` re-runs the export generator at the end and fails if that
 changes anything, which catches precisely this.

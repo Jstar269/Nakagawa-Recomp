@@ -1915,7 +1915,9 @@ python -m pre_commit run --all-files
 `install` sets up both the commit and the push hook (`default_install_hook_types` in
 `.pre-commit-config.yaml`). The publication audit runs at both stages on purpose: the push stage
 audits the index, not each pushed commit, and a pushed branch is public, so only the commit stage
-checks every commit before it can leave the machine.
+checks every commit before it can leave the machine. A file the branch adds that the maintainer has
+not admitted yet gets an `ADMISSION_PENDING` warning there, not a failure
+([Pushing before admission](PUBLICATION_READINESS.md#pushing-before-admission)).
 
 Invoked as `python -m pre_commit` rather than the bare `pre-commit` console script: pip
 installs that script into a user `Scripts/` directory that is frequently absent from `PATH` on

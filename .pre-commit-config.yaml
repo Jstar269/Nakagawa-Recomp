@@ -103,7 +103,13 @@ repos:
         # before the audit so the failure names the missing decision rather than
         # surfacing as a generic audit finding. Adding a file to the public
         # surface is a publication decision and must be made deliberately.
-        entry: python tools/policy_sync.py
+        # --admission-pending-base: a path the branch adds (absent from
+        # merge-base(HEAD, origin/main)) with a name that is not high-risk is
+        # reported as awaiting the maintainer's admission and does not fail the
+        # hook, so a pull request can be opened first (owner decision
+        # 2026-12-01). The hosted Trusted provenance attestation still fails
+        # until the admission. Without an origin/main nothing counts as new.
+        entry: python tools/policy_sync.py --admission-pending-base origin/main
         language: system
         pass_filenames: false
         always_run: true
@@ -118,7 +124,10 @@ repos:
         # (coverage, resolution, content hashes) and explicitly does not attest authenticity.
         # Attestation is asserted only by the release flow via --provenance-ledger; a bare audit
         # without either flag fails with PROVENANCE_UNVERIFIED rather than self-authorizing.
-        entry: python tools/publish_audit.py --tracked-only --public-scope --provenance-self-consistency
+        # --admission-pending-base: the findings that only say a path the branch adds is not
+        # admitted yet (POLICY_UNCLASSIFIED, UNRESOLVED_PUBLIC, PROVENANCE_MISSING) are a
+        # warning; every other finding, and any finding of a high-risk name, stays fatal.
+        entry: python tools/publish_audit.py --tracked-only --public-scope --provenance-self-consistency --admission-pending-base origin/main
         language: system
         pass_filenames: false
         always_run: true

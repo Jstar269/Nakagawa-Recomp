@@ -2375,6 +2375,145 @@ class TestVerifyWorktreeTruth(unittest.TestCase):
         self.assertEqual(publish_audit.main(["--worktree", "--candidate-root", str(publish_audit.ROOT)]), 2)
 
 
+class AdmissionPendingTests(unittest.TestCase):
+    """The local hooks let a branch with an unadmitted new path be pushed; nothing else gets through.
+
+    Owner decision 2026-12-01 (rules relief, change 1). Failing-before: the commit and push hooks refused
+    a tree whose only findings were ``POLICY_UNCLASSIFIED`` and ``UNRESOLVED_PUBLIC`` for a file the
+    branch adds, so a pull request could not be opened before the maintainer's admission.
+    """
+
+    HOOK = ["--tracked-only", "--public-scope", "--provenance-self-consistency"]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        _make_publication_fixture_repo(self.repo)
+        run_git(["commit", "-qm", "base"], cwd=self.repo, check=True, capture_output=True)
+        self.base = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
+                            text=True).stdout.strip()
+
+    def add(self, path: str, data: bytes) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        run_git(["add", "-f", "--", path], cwd=self.repo, check=True, capture_output=True)
+
+    def audit(self, *extra: str) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(publish_audit, "ROOT", self.repo), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = publish_audit.main([*self.HOOK, *extra])
+        return code, out.getvalue() + err.getvalue()
+
+    def pending(self, *extra: str) -> tuple[int, str]:
+        return self.audit("--admission-pending-base", self.base, *extra)
+
+    def test_a_new_path_the_branch_adds_warns_and_the_push_passes(self) -> None:
+        self.add("docs/new_page.md", b"# New page\n\nPlain text.\n")
+        self.add("src/new_helper.py", SAFE_SOURCE.encode("utf-8"))
+        code, text = self.audit()
+        self.assertEqual(code, 1, text)
+        self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", text)
+        code, text = self.pending()
+        self.assertEqual(code, 0, text)
+        for path in ("docs/new_page.md", "src/new_helper.py"):
+            self.assertIn(f"ADMISSION_PENDING (warning): {path}: POLICY_UNCLASSIFIED, UNRESOLVED_PUBLIC", text)
+        self.assertIn("not admitted it yet", text)
+        self.assertIn("2 new path(s) awaiting admission", text)
+        code, text = self.pending("--json")
+        self.assertEqual(code, 0, text)
+        report, _ = json.JSONDecoder().raw_decode(text, text.index("{"))
+        self.assertEqual(report["findings"], [])
+        self.assertEqual({item["path"] for item in report["admission_pending"]},
+                         {"docs/new_page.md", "src/new_helper.py"})
+
+    def test_game_data_and_private_paths_still_fail(self) -> None:
+        cases = {
+            "EBOOT.PBP": b"\x00PBP\x00\x00\x01\x00" + bytes(64),   # game-data shaped: name, magic, extension
+            "assets/disc.iso": b"CD001" + bytes(64),
+            "keys/console.txt": b"not a key\n",                   # a private input directory
+            "src/leak.py": UNSAFE_SOURCE.encode("utf-8"),         # a private local path in the bytes
+            "tools/token_cache.py": SAFE_SOURCE.encode("utf-8"),  # a high-risk name, nothing else wrong
+        }
+        for path, data in cases.items():
+            with self.subTest(path=path):
+                self.add(path, data)
+                code, text = self.pending()
+                self.assertEqual(code, 1, text)
+                self.assertIn(f"POLICY_UNCLASSIFIED: {path}:", text)
+                self.assertNotIn(f"ADMISSION_PENDING (warning): {path}:", text)
+                run_git(["rm", "-q", "--cached", "--", path], cwd=self.repo, check=True, capture_output=True)
+                (self.repo / path).unlink()
+
+    def test_an_unclassified_path_the_base_already_carries_stays_fatal(self) -> None:
+        self.add("docs/old_page.md", b"# Old page\n")
+        run_git(["commit", "-qm", "an unclassified path on main"], cwd=self.repo, check=True, capture_output=True)
+        self.base = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
+                            text=True).stdout.strip()
+        code, text = self.pending()
+        self.assertEqual(code, 1, text)
+        self.assertIn("POLICY_UNCLASSIFIED: docs/old_page.md", text)
+
+    def test_a_base_that_cannot_be_read_fails_closed(self) -> None:
+        self.add("docs/new_page.md", b"# New page\n")
+        for ref in ("refs/heads/no-such-branch", "-x", ""):
+            with self.subTest(ref=ref):
+                code, text = self.audit(f"--admission-pending-base={ref}")
+                self.assertEqual(code, 1, text)
+                self.assertIn("every finding stays fatal", text)
+                self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", text)
+
+    def test_the_hosted_audit_refuses_the_option_and_still_fails_the_same_tree(self) -> None:
+        """The attest job's command (provenance-attestation.yml, "Audit the candidate tree with the trusted
+        publication audit") fails the head that the hooks let through, and refuses the option outright."""
+        self.add("docs/new_page.md", b"# New page\n\nPlain text.\n")
+        run_git(["commit", "-qm", "head"], cwd=self.repo, check=True, capture_output=True)
+        self.assertEqual(self.pending()[0], 0)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        profile = Path(scratch.name) / "candidate.profile.json"
+        profile.write_bytes((self.repo / "assets" / "public_source_profile.json").read_bytes())
+        hosted = ["--repo-root", str(self.repo), "--committed-tree", "HEAD", "--trusted-base", self.base,
+                  "--policy", str(profile), "--public-scope", "--provenance-self-consistency"]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(publish_audit.main(hosted), 1)
+            self.assertEqual(publish_audit.main([*hosted, "--admission-pending-base", self.base]), 2)
+            self.assertEqual(publish_audit.main(["--candidate-root", str(self.repo),
+                                                 "--admission-pending-base", self.base]), 2)
+        self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", err.getvalue())
+        self.assertIn("for the local hooks only", err.getvalue())
+
+    def test_only_the_admission_findings_of_a_new_path_are_pending(self) -> None:
+        """Every other finding code the audit can raise stays fatal, and takes the path's admission findings
+        with it; ``UNRESOLVED_PUBLIC`` is pending only beside the ``POLICY_UNCLASSIFIED`` that causes it."""
+        source = Path(publish_audit.__file__).read_text(encoding="utf-8")
+        codes = set(re.findall(r'Finding\(\s*"([A-Z_]+)"', source))
+        self.assertLessEqual(publish_audit.ADMISSION_PENDING_CODES, codes)
+        self.assertGreater(len(codes - publish_audit.ADMISSION_PENDING_CODES), 40)
+        new = "docs/new_page.md"
+        F = publish_audit.Finding
+        for code in sorted(codes - publish_audit.ADMISSION_PENDING_CODES):
+            with self.subTest(code=code):
+                findings = [F("POLICY_UNCLASSIFIED", new, "x"), F("UNRESOLVED_PUBLIC", new, "x"), F(code, new, "x")]
+                self.assertEqual(publish_audit.split_admission_pending(findings, frozenset()), (findings, []))
+        for found, pending in (
+            ({"POLICY_UNCLASSIFIED", "UNRESOLVED_PUBLIC"}, True),
+            ({"POLICY_UNCLASSIFIED"}, True),
+            ({"PROVENANCE_MISSING"}, True),   # the profile lists the path, the ledger does not yet
+            ({"UNRESOLVED_PUBLIC"}, False),   # unresolved for a reason other than the missing classification
+            ({"UNRESOLVED_PUBLIC", "PROVENANCE_MISSING"}, False),
+        ):
+            with self.subTest(found=sorted(found)):
+                findings = [F(code, new, "x") for code in sorted(found)]
+                fatal, waiting = publish_audit.split_admission_pending(findings, frozenset())
+                self.assertEqual((fatal, waiting), ([], findings) if pending else (findings, []))
+                # The same findings on a path the base carries are never pending.
+                self.assertEqual(publish_audit.split_admission_pending(findings, frozenset({new})), (findings, []))
+
+
 class TextHygieneTests(unittest.TestCase):
     """Encoding and line-ending drift must be named, not discovered as hash noise.
 

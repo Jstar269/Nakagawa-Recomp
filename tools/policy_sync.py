@@ -17,6 +17,12 @@ decision, with a rationale, and they show up in the review diff either way.
 The friction is the point. Adding a file to the public surface is a publication
 decision. It was the absence of any such moment -- new paths under ``src/`` and
 ``tools/`` being assumed publishable -- that produced the 2026-08-11 breach.
+
+``--admission-pending-base REF`` (the local commit and push hooks) reports an
+unclassified path that ``merge-base(HEAD, REF)`` does not carry, and whose name
+is not high-risk, as awaiting the maintainer's admission, and passes when every
+unclassified path is such a one (rules relief, owner decision 2026-12-01). The
+hosted Trusted provenance attestation still fails until the admission.
 """
 
 from __future__ import annotations
@@ -64,6 +70,21 @@ def is_high_risk(path: str) -> bool:
     return any(pattern.search(path) for pattern in HIGH_RISK)
 
 
+def base_paths(repo_root: Path, ref: str) -> frozenset[str] | None:
+    """Every path of ``merge-base(HEAD, ref)``, or ``None`` when that base cannot be read."""
+    if not ref.strip() or ref.startswith("-"):
+        return None
+    base = subprocess.run(["git", "merge-base", "HEAD", ref], cwd=repo_root, capture_output=True, check=False)
+    sha = base.stdout.decode("ascii", errors="replace").strip()
+    if base.returncode != 0 or not sha:
+        return None
+    listing = subprocess.run(["git", "ls-tree", "-r", "-z", "--full-tree", "--name-only", f"{sha}^{{tree}}"],
+                             cwd=repo_root, capture_output=True, check=False)
+    if listing.returncode != 0:
+        return None
+    return frozenset(item.decode("utf-8", errors="surrogateescape") for item in listing.stdout.split(b"\0") if item)
+
+
 def _regen_export(policy) -> None:
     """Regenerate the committed export control from the current policy.
 
@@ -98,6 +119,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="add low-risk drifted paths to include_paths (high-risk paths are refused)")
     parser.add_argument("--regen-export", action="store_true",
                         help="regenerate the committed PUBLIC_EXPORT.json control from the current policy")
+    parser.add_argument("--admission-pending-base", metavar="REF", default=None,
+                        help="local hooks: an unclassified path absent from merge-base(HEAD, REF) with a name "
+                             "that is not high-risk awaits admission and does not fail the check")
     args = parser.parse_args(argv)
 
     policy = load_policy(args.policy)
@@ -118,6 +142,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  unclassified: {path}")
     for path in risky:
         print(f"  unclassified (HIGH RISK - hand-edit required): {path}")
+
+    if not args.apply and args.admission_pending_base is not None:
+        carried = base_paths(ROOT, args.admission_pending_base)
+        if carried is None:
+            print(f"\nno admission-pending base (merge-base of HEAD and {args.admission_pending_base!r} "
+                  "cannot be read); every unclassified path stays a failure", file=sys.stderr)
+        elif all(path not in carried for path in routine) and not risky:
+            for path in routine:
+                print(f"ADMISSION_PENDING (warning): {path}: new on this branch and not admitted yet; the push may "
+                      "go ahead, and the pull request's Trusted provenance attestation stays red until the "
+                      "maintainer admits it")
+            return 0
 
     if not args.apply:
         print("\nAdd each path to include_paths as a reviewed publication decision, "
