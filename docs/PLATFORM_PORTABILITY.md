@@ -25,10 +25,10 @@ Host behaviour goes through one seam, so a new host (Android
 [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)) changes the backends and not every
 caller:
 
-- `src/core/nk_platform.h`, with `nk_platform_win32.c` and `nk_platform_posix.c`, owns paths and
-  the per-user folders, file primitives, process spawn and window fronting, the executable path,
-  UTF-8 `main` arguments, the GUI program's standard streams, the system UI font, the SDL3_ttf
-  library names, path-name comparison, and `nk_platform_host_kind()`.
+- `src/core/nk_platform.h`, with `nk_platform_win32.c`, `nk_platform_posix.c` and, on the New 3DS,
+  `nk_platform_n3ds.c`, owns paths and the per-user folders, file primitives, process spawn and
+  window fronting, the executable path, UTF-8 `main` arguments, the GUI program's standard streams,
+  the system UI font, the SDL3_ttf library names, path-name comparison, and `nk_platform_host_kind()`.
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
   pickers and their filters, showing a folder in the file manager, the window icon, and every
   message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
