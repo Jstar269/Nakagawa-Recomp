@@ -416,9 +416,10 @@ def app_identity_from_env(env: Mapping[str, str] | None = None, *,
 def app_identity_key(identity: AppIdentity) -> str:
     """A short lower-case key for exactly this validated pair, "" for a default build.
 
-    The player's identity stamp (the Makefile) is named by it, so two display names that differ
-    only by a space and an underscore, or by letter case on a file system that ignores case,
-    never share a stamp, and a renamed build's version resource is rebuilt for each.
+    The application identity's stamps (mk/pipeline.mk) are named by it, so two display names
+    that differ only by a space and an underscore, or by letter case on a file system that
+    ignores case, never share a stamp, and the player and the version resources are rebuilt for
+    each.
     """
     if not identity.renamed:
         return ""

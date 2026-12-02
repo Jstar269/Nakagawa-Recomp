@@ -20,6 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import build_profile
 import publication_policy
 import publish_audit
 import nk_cli
@@ -493,6 +494,43 @@ class PackageCacheTests(unittest.TestCase):
         built, current = cli_key("Example Port"), cli_key("Example_Port")
         self.assertEqual(package_cache.compare_cache_keys(built, built).action, "reuse")
         self.assertEqual(package_cache.compare_cache_keys(built, current).action, "native-recompile")
+
+    def test_both_spellings_of_the_default_identity_share_one_key(self) -> None:
+        # Nakagawa Recomp's own name and ID, spelled out, are the default build
+        # (build_profile.app_identity), so the package built with neither set is reused.
+        upstream = build_profile.default_app_identity()
+        spelled = {"NK_APP_NAME": upstream.name, "NK_APP_ID": upstream.user_model_id}
+        default = package_cache.native_compile_flags(environment={})
+        self.assertEqual(package_cache.native_compile_flags(environment=spelled), default)
+        # One differing letter is a renamed pair, or a refused one: never the default's key.
+        for name, app_id in ((upstream.name, upstream.user_model_id + "2"),
+                             (upstream.name.lower(), upstream.user_model_id)):
+            with self.subTest(name=name, app_id=app_id):
+                self.assertNotEqual(
+                    package_cache.native_compile_flags(environment={"NK_APP_NAME": name, "NK_APP_ID": app_id}),
+                    default,
+                )
+
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN",
+            executable_sha256="2" * 64,
+            modules=[],
+        )
+
+        def cli_key(environment: dict[str, str]):
+            with mock.patch.dict(os.environ, environment):
+                for unset in {"NK_APP_NAME", "NK_APP_ID"} - set(environment):
+                    os.environ.pop(unset, None)
+                return nk_cli._current_package_cache_key(
+                    manifest, manifest_path, "2" * 64, None, None, identity
+                )
+
+        decision = package_cache.compare_cache_keys(cli_key({}), cli_key(spelled))
+        self.assertEqual(decision.action, "reuse", decision.reasons)
 
     def test_cache_key_differs_by_public_safe_mode(self) -> None:
         key_public = self.key(compile_flags=package_cache.native_compile_flags(public_safe=True))

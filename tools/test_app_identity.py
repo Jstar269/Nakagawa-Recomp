@@ -117,6 +117,24 @@ def _identity_env(name: str | None, app_id: str | None) -> dict[str, str]:
     return env
 
 
+def _product_name(data: bytes) -> str:
+    """The ProductName a version-resource object holds: the script's line when a stand-in
+    windres copied the script, else the UTF-16 string of the compiled VERSIONINFO."""
+    script = re.search(rb'VALUE\s+"ProductName",\s*"([^"]*)"', data)
+    if script:
+        return script.group(1).decode("utf-8")
+    at = data.find("ProductName\0".encode("utf-16-le"))
+    if at < 0:
+        raise AssertionError("the version resource holds no ProductName")
+    at += len("ProductName\0".encode("utf-16-le"))
+    while data[at:at + 2] == b"\0\0":  # the padding to the value's 32-bit boundary
+        at += 2
+    end = at
+    while end + 2 <= len(data) and data[end:end + 2] != b"\0\0":
+        end += 2
+    return data[at:end].decode("utf-16-le")
+
+
 def _python(code: str, name: str | None = None, app_id: str | None = None) -> subprocess.CompletedProcess:
     """Run ``code`` in a fresh interpreter whose environment names this identity."""
     return subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=_identity_env(name, app_id),
@@ -547,6 +565,8 @@ class MakefileTests(unittest.TestCase):
         self.assertRegex(values["PLAYER_IDENTITY_STAMP"], r"\.player-identity-[^-]+-[^-]+\Z")
         for name in ("NK_APP_IDENTITY_FLAGS", "NK_APP_IDENTITY_ANSWER", "NK_APP_NAME", "NK_APP_ID"):
             self.assertNotIn(name, values, "a default build never asks, exports or defines")
+        self.assertEqual(values.get("NK_APP_IDENTITY_STAMPS", ""), "",
+                         "a folder no renamed build used gets no identity stamp")
 
     def test_the_upstreams_own_values_on_the_command_line_are_the_default_build(self):
         code, values, output = self._database("APP_NAME=Nakagawa Recomp", "APP_ID=Nakagawa.Recomp")
@@ -566,7 +586,15 @@ class MakefileTests(unittest.TestCase):
                 self.assertIn("$(NK_APP_IDENTITY_FLAGS)", values["CFLAGS"])
                 self.assertIn("$(NK_APP_IDENTITY_FLAGS)", values["PLAYER_NK_UI_DEFS"])
                 key = build_profile.app_identity_key(build_profile.app_identity(FORK_NAME, FORK_ID))
-                self.assertTrue(values["PLAYER_IDENTITY_STAMP"].endswith(f"-Example.Fork-{key}"))
+                stamps = values["NK_APP_IDENTITY_STAMPS"].split()
+                self.assertEqual(len(stamps), 2, stamps)  # the build root's and the title folder's
+                self.assertTrue(all(stamp.endswith(f"/.app-identity-{key}") for stamp in stamps), stamps)
+                # The player's commit stamp keeps its name, the one staging reads (stage_install
+                # player_build_identity), so a renamed player's build commit is still checked.
+                import stage_install  # reads this process's identity: none is set here
+
+                self.assertIsNotNone(stage_install._PLAYER_IDENTITY_STAMP.fullmatch(
+                    Path(values["PLAYER_IDENTITY_STAMP"]).name), values["PLAYER_IDENTITY_STAMP"])
                 self.assertEqual((values["NK_APP_NAME"], values["NK_APP_ID"]), (FORK_NAME, FORK_ID))
 
     def test_app_name_and_app_id_in_the_environment_do_not_rename_the_build(self):
@@ -577,39 +605,76 @@ class MakefileTests(unittest.TestCase):
         self.assertNotIn("NK_APP_IDENTITY_FLAGS", values)
         self.assertNotIn("NK_APP_IDENTITY", values["CFLAGS"])
 
-    def test_each_display_name_has_its_own_player_stamp(self):
+    def test_each_display_name_has_its_own_identity_stamp(self):
         """Names that differ only by a space and an underscore, or by case, must not share the
         stamp the player and the Windows version resource are rebuilt from (#3498 review)."""
         stamps = {}
         for name in ("Example Fold", "Example_Fold", "Example fold"):
             code, values, output = self._database(f"APP_NAME={name}", "APP_ID=Example.Fold")
             self.assertEqual(code, 0, output[-2000:])
-            stamps[name] = values["PLAYER_IDENTITY_STAMP"]
+            stamps[name] = values["NK_APP_IDENTITY_STAMPS"]
         self.assertEqual(len(set(stamps.values())), 3, stamps)
         self.assertEqual(len({stamp.lower() for stamp in stamps.values()}), 3,
                          "a file system that ignores case would merge two stamps")
 
-    def test_a_second_name_in_the_same_build_root_is_not_up_to_date(self):
-        """Two successive renamed builds in one build folder: after the first name's stamp is
-        made, the second name's is still to be made, so its resources are rebuilt."""
-        # The stamp is named after the commit and date too, which a "help" parse does not look up:
-        # both are fixed, so the parse and the build name the same file.
-        fixed = ("SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567", "SR_SOURCE_DATE_EPOCH=1764000000")
-        first = ("APP_NAME=Example Fold", "APP_ID=Example.Fold", *fixed)
-        second = ("APP_NAME=Example_Fold", "APP_ID=Example.Fold", *fixed)
-        _code, values, output = self._database(*first)
-        stamp = values["PLAYER_IDENTITY_STAMP"]
-        made = subprocess.run([self.make, "--no-print-directory", f"BUILD_ROOT={self.build_root.as_posix()}",
-                               *first, stamp], cwd=ROOT, env=_identity_env(None, None),
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
-        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
-        self.assertTrue(Path(stamp).is_file())
-        _code, values, output = self._database(*second)
-        next_stamp = values["PLAYER_IDENTITY_STAMP"]
-        asked = subprocess.run([self.make, "--no-print-directory", "-q", f"BUILD_ROOT={self.build_root.as_posix()}",
-                                *second, next_stamp], cwd=ROOT, env=_identity_env(None, None),
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-        self.assertEqual(asked.returncode, 1, "the second name's stamp must not be up to date")
+    def _build_version_resources(self, *settings: str, env: dict[str, str] | None = None) -> dict[str, str]:
+        """Make the player's and a title's version-resource objects (the ones the player and the
+        title link) in this build root, and return the ProductName each holds.
+
+        Off Windows the Makefile is told it is on Windows and windres is a stand-in that copies
+        the generated script into the object; on Windows a real windres is used when there is
+        one, and the name is read from the compiled VERSIONINFO."""
+        windres = shutil.which("windres") if os.name == "nt" else None
+        if windres is None:
+            stand_in = self.build_root / "stand_in_windres.py"
+            stand_in.write_text("import sys\n"
+                                "a = sys.argv[1:]\n"
+                                "open(a[a.index('-o') + 1], 'wb').write(open(a[a.index('-i') + 1], 'rb').read())\n",
+                                encoding="utf-8")
+            windres = f'"{Path(sys.executable).as_posix()}" "{stand_in.as_posix()}"'
+        objects = {"player": self.build_root / "nakagawa_icon.o", "title": self.build_root / "ci" / "nakagawa_icon.o"}
+        result = subprocess.run(
+            [self.make, "--no-print-directory", f"BUILD_ROOT={self.build_root.as_posix()}", "GAME_NAME=ci",
+             "OS=Windows_NT", f"WINDRES={windres}", "SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567",
+             "SR_SOURCE_DATE_EPOCH=1764000000", *settings, *(path.as_posix() for path in objects.values())],
+            cwd=ROOT, env=env if env is not None else _identity_env(None, None),
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-3000:])
+        return {kind: _product_name(path.read_bytes()) for kind, path in objects.items()}
+
+    def test_each_identity_change_rebuilds_the_version_resources_in_one_build_root(self):
+        """Successive builds in one build folder: each identity's resources say its own name, the
+        player and its UI test built under another identity are removed (so they are linked
+        again), and a default build takes the folder back (#3498 review: .SECONDARY let Make
+        skip the missing stamp and keep the first name's ProductName)."""
+        upstream = build_profile.default_app_identity().name
+        players = [self.build_root / "nakagawa_player.exe", self.build_root / "nakagawa_player_ui_test.exe"]
+        for settings, expected in ((("APP_NAME=Example Fold", "APP_ID=Example.Fold"), "Example Fold"),
+                                   (("APP_NAME=Example_Fold", "APP_ID=Example.Fold"), "Example_Fold"),
+                                   ((), upstream),
+                                   (("APP_NAME=Example_Fold", "APP_ID=Example.Fold"), "Example_Fold")):
+            with self.subTest(settings=settings):
+                for player in players:
+                    player.write_bytes(b"linked under the previous identity")
+                names = self._build_version_resources(*settings)
+                self.assertEqual(names, {"player": expected, "title": expected})
+                self.assertEqual([player.exists() for player in players], [False, False])
+        # The same identity again is a no-op: nothing it built is removed.
+        for player in players:
+            player.write_bytes(b"linked under this identity")
+        self.assertEqual(self._build_version_resources("APP_NAME=Example_Fold", "APP_ID=Example.Fold"),
+                         {"player": "Example_Fold", "title": "Example_Fold"})
+        self.assertEqual([player.exists() for player in players], [True, True])
+
+    def test_an_explicit_default_pair_replaces_an_inherited_identity(self):
+        """APP_NAME and APP_ID naming Nakagawa Recomp itself select the default build even when
+        NK_APP_NAME and NK_APP_ID in the environment name another; no recipe may see those."""
+        upstream = build_profile.default_app_identity()
+        names = self._build_version_resources(f"APP_NAME={upstream.name}", f"APP_ID={upstream.user_model_id}",
+                                              env=_identity_env("Ambient Port", "Ambient.Port"))
+        self.assertEqual(names, {"player": upstream.name, "title": upstream.name})
+        self.assertEqual(list(self.build_root.glob(".app-identity-*")), [],
+                         "a default build in a fresh folder gets no identity stamp")
 
     def test_a_dollar_sign_or_a_blank_setting_is_refused_by_name(self):
         """Make reads each setting as written: a "$" is not taken for a variable, and a setting

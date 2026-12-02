@@ -359,13 +359,17 @@ override CFLAGS += $(NK_APP_IDENTITY_FLAGS)
 # make read the same two values.
 export NK_APP_NAME := $(NK_APP_NAME_SETTING)
 export NK_APP_ID := $(NK_APP_ID_SETTING)
-# Part of the player's identity stamp (mk/pipeline.mk), so the player and the version
-# resources are rebuilt when the build is renamed, again when it is not, and for every other
-# pair: the key is the validated pair's (build_profile.app_identity_key), so "Example Port"
-# and "Example_Port", or two spellings that differ only in case, never share a stamp.
-NK_APP_IDENTITY_STAMP_SUFFIX := -$(NK_APP_ID_SETTING)-$(NK_APP_IDENTITY_KEY)
+else
+# APP_NAME and APP_ID name Nakagawa Recomp itself: the default build. Its recipes must not
+# inherit another identity from NK_APP_NAME or NK_APP_ID in the environment, which those two
+# settings replace; a nested make gets the two settings again and decides the same.
+ifneq ($(filter environment%,$(origin NK_APP_NAME) $(origin NK_APP_ID)),)
+unexport NK_APP_NAME NK_APP_ID
 endif
 endif
+endif
+# NK_APP_IDENTITY_KEY ("" for a default build) names the identity stamp in mk/pipeline.mk,
+# which takes the player and the version resources back from another identity.
 # The extracted HST archive tree has a title-specific extracted-data census
 # (HST: 56,672 files). The generic build has no census (0 = disabled); a
 # title-configured build carries the expectation via runtime_bindings

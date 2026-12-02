@@ -1238,12 +1238,30 @@ def native_compile_flags(
     # A renamed build (#3395) compiles its display name and application ID in, from NK_APP_NAME
     # and NK_APP_ID (the Makefile reads them, and a renamed player hands them to the builds it
     # starts). Two names with one application ID share the package folder, so the key carries
-    # the exact pair; it is appended only when either is set, so a default build's key stays
-    # exactly what it was.
-    name, app_id = env.get("NK_APP_NAME", ""), env.get("NK_APP_ID", "")
-    if name or app_id:
-        flags += "|APP_IDENTITY=" + json.dumps([name, app_id])
+    # the exact pair.
+    identity = _renamed_app_identity(env.get("NK_APP_NAME", ""), env.get("NK_APP_ID", ""))
+    if identity is not None:
+        flags += "|APP_IDENTITY=" + json.dumps(identity)
     return flags
+
+
+def _renamed_app_identity(name: str, app_id: str) -> list[str] | None:
+    """The pair a renamed build's key carries, or ``None`` for a default build.
+
+    Nothing set, or Nakagawa Recomp's own two values spelled out, is the default build
+    (build_profile.app_identity), so either spelling keeps a default build's key exactly what
+    it was. A pair the validator refuses is carried as given: Make refuses that build by name,
+    and its key must not be a default build's.
+    """
+    if not name and not app_id:
+        return None
+    import build_profile  # tools/build_profile.py; only a build that sets either value needs it
+
+    try:
+        identity = build_profile.app_identity(name, app_id)
+    except build_profile.AppIdentityError:
+        return [name, app_id]
+    return [identity.name, identity.user_model_id] if identity.renamed else None
 
 
 def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
