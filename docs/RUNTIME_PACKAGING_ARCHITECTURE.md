@@ -851,12 +851,15 @@ each row says whether it falls back or is created.
 | Release asset set (`docs/PREVIEW_RELEASE.md:494-534`; `--check-assets`, `tools/stage_install.py:960-1010`, `:1239`) | SemVer `<version>` in every name; one version across the set | The updater parses a tag as SemVer, accepts an optional leading `v` and ignores build metadata; pre-releases count and drafts or invalid tags are skipped (`src/player/update_check.h:66-77`, `:116-118`) | A missing player ZIP is `ASSET_PLAYER_MISSING`; a missing checksum is `ASSET_CHECKSUM_MISSING`; `--check-assets` exits 1 with the named problem (`docs/PREVIEW_RELEASE.md:522-529`) | A second archive for a platform, a mixed version, an orphan, an installer without its ZIP, or a name a filter drops is refused with its own `ASSET_*` name (`docs/PREVIEW_RELEASE.md:522-529`; `tools/stage_install.py:994-1002`) | No backup: a published asset is never replaced or edited; a changed file is a new version (`docs/PREVIEW_RELEASE.md:518-520`). Signing is scoped to the in-player Windows ZIP download, not the whole asset set: `src/player/update_check.c:379-416` looks only for `<zip>.sha256` and `<zip>.sha256.minisig`, and `docs/RELEASE_SIGNING.md:12-14` defines one signature over that checksum file; the ZIP itself is not signed. Missing key, missing signature, unknown key or invalid signature are `UPDATE_NO_SIGNING_KEY`, `UPDATE_SIGNATURE_MISSING`, `UPDATE_SIGNATURE_UNKNOWN_KEY`, `UPDATE_SIGNATURE_INVALID` (`src/player/update_check.h:139-150`; `src/player/update_check.c:557-590`; `src/core/nk_sig.c:143`, `nk_minisign_verify`). `--check-assets` checks names and versions only (`tools/stage_install.py:957-1010`) and verifies no signature; the installer, source archive and other assets are outside the in-player check. |
 
 **Save states are not a stable format.** A save state (`src/rt/nkstate.h`;
-[issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)) is bound to the exact build that wrote it:
-its header names the executable, the runtime build (`SR_BUILD_ID`), the disc and the `CpuState` ABI
-(`SR_CPUSTATE_ABI_VERSION` in `src/rt/recomp.h`), and a load refuses any difference by name
-(`LOADSTATE_REFUSED reason=executable-identity`, `runtime-identity`, `disc-id` or `abi-version`) rather than
-migrate it, so a player update or a rebuilt package does not load an earlier build's states and no release
-carries them forward.
+[issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)), and the `CpuState` ABI it holds, is
+bound to the exact build that wrote it: its header names the executable, the runtime build (`SR_BUILD_ID`), the
+disc and the `CpuState` ABI (`SR_CPUSTATE_ABI_VERSION`, `src/rt/recomp.h:48`). A load checks each of them before
+any loader runs and refuses any difference by name (`LOADSTATE_REFUSED reason=executable-identity`,
+`runtime-identity`, `disc-id` or `abi-version`; `src/rt/nkstate.h:63-79`, `src/rt/replay_checkpoint.h:190-195`)
+rather than migrate it. The executable binding is there because a resume frame names a generated body and a
+point inside it (`src/rt/nkstate.h:236-241`). So a player update or a rebuilt package does not load an earlier
+build's states, and no release carries them forward. Save states are not in the v0.1.0 player, and this policy
+promises nothing about their layout or about a state surviving a rebuild.
 
 ### Ace package files
 
@@ -884,14 +887,6 @@ SemVer. The file name and `id` are names, not versions.
 
 Logs, the update download (kept only when its SHA-256 matches) and the
 content-addressed package cache (section 6) hold no state a user could lose.
-
-**Save states are not a stable format.** A save state, and the `CpuState` ABI it holds, is
-bound to the exact build that wrote it: `nkstate` stamps `SR_CPUSTATE_ABI_VERSION`
-(`src/rt/recomp.h:48`) and refuses a state from another build by name, as `abi-version` or
-`executable-identity`, before any loader runs (`src/rt/nkstate.h:63-77`, `:239-241`), because a
-resume frame names a generated body and a point inside it. Save states are not in the v0.1.0
-player, and this policy promises nothing about their layout or about a state surviving a
-rebuild.
 
 `tests/fixtures/user_data/` holds each of these files as an earlier player's own writer
 wrote it, and `tests/native/test_player_state.c`,
