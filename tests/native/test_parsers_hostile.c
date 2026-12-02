@@ -3016,7 +3016,7 @@ static void test_iso_stage_collisions_by_content(const char *test_dir) {
         const char *second;
         const char *kept_host_name;
     } pairs[] = {
-        { "FOO;1", "FOO.;1", "FOO" },    /* trailing dot */
+        { "FOO;1", "FOO..;1", "FOO" },   /* trailing dot (the reader drops one separator '.') */
         { "FOO;1", "FOO ;1", "FOO" },    /* trailing space */
         { "foo;1", "FOO;1", "foo" },     /* letter case */
         { "FOO;1", "FOO;2", "FOO" },     /* two versions of one member */
@@ -3156,11 +3156,12 @@ static void test_iso_stage_refuses_xb_folder_names(const char *test_dir) {
     char iso_path[700], host_root[700], probe[800], tag[40];
 
     /* A file member that takes the folder's host name, in any letter case, after the
-     * trailing dots the host drops, for any ".xb<N>" archive. */
+     * trailing dots the host drops, for any ".xb<N>" archive. The reader drops one ECMA-119
+     * separator dot, so "FOO.XB12.D..;1" reaches the check as "FOO.XB12.D.". */
     static const StageDataFile refused[][2] = {
         { { "FOO.XB;1", "archive" }, { "FOO.XB.d;1", "loose" } },
         { { "foo.xb;1", "archive" }, { "FOO.XB.D;1", "loose" } },
-        { { "FOO.XB12;1", "archive" }, { "FOO.XB12.D.;1", "loose" } },
+        { { "FOO.XB12;1", "archive" }, { "FOO.XB12.D..;1", "loose" } },
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
         snprintf(tag, sizeof(tag), "xb_file_%u", (unsigned)i);
@@ -3201,6 +3202,19 @@ static void test_iso_stage_refuses_xb_folder_names(const char *test_dir) {
     assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_OK);
     snprintf(probe, sizeof(probe), "%s%cDATA%cFOO.BIN.D%cM.BIN", host_root, sep, sep, sep);
     assert(host_file_holds(probe, "loose"));
+    remove(iso_path);
+
+    /* Control: a directory named like an archive is never unpacked, so a "FOO.XB.d" member
+     * beside it stages normally. */
+    StageDataFile folder_file = { "FOO.XB.d;1", "loose" };
+    snprintf(iso_path, sizeof(iso_path), "%s%cxb_dir_named_archive.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_xb_dir_named_archive", test_dir, sep);
+    build_stage_data_dir_iso_test(iso_path, &folder_file, 1, "FOO.XB", "inner");
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_OK);
+    snprintf(probe, sizeof(probe), "%s%cDATA%cFOO.XB.d", host_root, sep, sep);
+    assert(host_file_holds(probe, "loose"));
+    snprintf(probe, sizeof(probe), "%s%cDATA%cFOO.XB%cM.BIN", host_root, sep, sep, sep);
+    assert(host_file_holds(probe, "inner"));
     remove(iso_path);
     printf("[HOSTILE_TEST] ISO staging refuses a member named like an XB archive's folder.\n");
 }
