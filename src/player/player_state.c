@@ -9298,7 +9298,7 @@ static void player_save_backup_before_launch(PlayerLaunchWork *work) {
     if (!player_app_save_folder(&work->game, managed, sizeof(managed)) ||
         !nk_platform_real_path(managed, expected, sizeof(expected)) ||
         !nk_platform_real_path(folder, actual, sizeof(actual)) ||
-        !player_path_within(actual, expected) || !player_path_within(expected, actual)) {
+        strcmp(actual, expected) != 0) {
         player_saves_error(error, error_size, "This launch uses a different save folder from the game's Saves page.");
         return;
     }

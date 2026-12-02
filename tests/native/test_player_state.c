@@ -16987,6 +16987,24 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
 #endif
 
+#if !defined(_WIN32)
+    /* A backslash can end a directory name on POSIX. A sibling stick with
+       that spelling still belongs outside the game's managed restore slot. */
+    char redirected[NK_MAX_PATH + 2], other_save[NK_MAX_PATH * 2];
+    snprintf(redirected, sizeof(redirected), "%s\\", saves);
+    assert(nk_platform_mkdir_p(redirected));
+    removal_test_path(other_save, sizeof(other_save), redirected, "OTHER.BIN", NULL, NULL);
+    write_text_file(other_save, "redirected save");
+    set_environment_value("SR_MEMSTICK", redirected);
+    size_t redirects_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+    saves_test_launch(app, redirected);
+    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == redirects_before + 1u);
+    assert(dev_log_contains(app, "different save folder"));
+    assert(saves_test_has_text(other_save, "redirected save"));
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    puts("AUTO_SAVE_BACKUP redirected slot PASS");
+#endif
+
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
     restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);
     free(old_memstick_env);
