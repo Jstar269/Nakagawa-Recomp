@@ -222,8 +222,9 @@ ENHANCEMENT_STORE_KEY: bytes | None = None
 # None, without the part, which keeps the output byte-identical.
 ENHANCEMENT_SOFT_SHADOWS: list[tuple[str, int, str]] = []
 ENHANCEMENT_SOFT_SHADOW_KEY: bytes | None = None
-# Callable entries whose body loads $sp (guest_owns_entry_sp): no exit restores their entry
-# $sp, so the stack census leaves them unwrapped, as it leaves resume bodies.
+# Callable entries whose body loads $sp or writes it from registers (guest_owns_entry_sp): no
+# exit restores their entry $sp, so the stack census leaves them unwrapped, as it leaves resume
+# bodies.
 GUEST_SP_ENTRIES: set[int] = set()
 # The $sp loads of the body emit_function is emitting that carry their run-time verdict
 # (_sp_load_check, #1935); delay_slot_lines reads it, so its many call sites stay as they are.
@@ -1551,6 +1552,16 @@ _STORE_OPCODES = frozenset({0x28, 0x29, 0x2A, 0x2B, 0x2E, 0x39, 0x3A, 0x3D, 0x3E
 #: A pseudo-register the walk keeps while no path to a word has loaded $sp from anything but
 #: the frame's own slot. The meet keeps it only where every path does.
 _OWN_SP = -1
+#: A pseudo-register the walk keeps while, on every path to a word, $sp holds no sum or
+#: difference of registers the walk does not know (`addu sp, sp, v1`, #3576). A later write
+#: of a known value or `move sp, reg` gives it back, as an alloca's epilogue does.
+_HELD_SP = -2
+
+
+def _writes_sp_from_registers(w):
+    """True when ``w`` is add, addu, sub or subu into $sp from two registers, neither $zero."""
+    return (w is not None and w >> 26 == 0 and w & 0x3F in (0x20, 0x21, 0x22, 0x23)
+            and rd(w) == 29 and 0 not in (rs(w), rt(w)))
 
 
 def _frame_step(w, regs, slots):
@@ -1587,6 +1598,11 @@ def _frame_step(w, regs, slots):
         regs.pop(reg, None)
     if target and value is not None:
         regs[target] = value
+    if 29 in written:
+        if _writes_sp_from_registers(w):
+            regs.pop(_HELD_SP, None)
+        elif 29 in regs or (op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w))):
+            regs[_HELD_SP] = 0
     return regs, slots
 
 
@@ -1612,6 +1628,14 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     other exits keep the contract. A frame adjustment (`addiu sp, sp, imm`) or `move sp, fp`
     keeps it too.
 
+    A sum or difference of two registers written to $sp (_writes_sp_from_registers) leaves $sp
+    to the guest at the exits it reaches, as such a load does: the `addu sp, sp, v1` in the
+    delay slot of GCC's eh_return epilogue moves $sp by the unwinder's adjustment (#3576). A
+    later write of a value known here, or `move sp, reg`, gives the contract back, as the
+    `move sp, fp` after an alloca's `subu sp, sp, v0` does. Nothing checks such a write when it
+    runs: a guest-owned exit after it returns as the guest left $sp, and a tail transfer still
+    owes the entry $sp (_sp_kept).
+
     So does freeing an alloca: the body binds $fp from $sp, saves $sp in its frame and
     reloads it through $fp. It must record the entry $sp at its tail transfers, because the
     pieces of the function that follow are entries entered at a lowered $sp, and the first
@@ -1633,6 +1657,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     "skipped".
     """
     if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
+               or _writes_sp_from_registers(read32(elf, addr))
                for addr in insns):
         return frozenset(), frozenset(), frozenset()
     states, pending, guest, exits, foreign = {}, [], set(), set(), set()
@@ -1640,7 +1665,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
 
     def leave(addr, regs):
         exits.add(addr)
-        if _OWN_SP not in regs:
+        if _OWN_SP not in regs or _HELD_SP not in regs:
             guest.add(addr)
 
     def reach(addr, regs, slots, exit_at=None):
@@ -1661,10 +1686,10 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     # label holds a state at or below A, and states only shrink, so every label is at or
     # below hub. A state at or above hub would leave each of them as it is: reach() would
     # return without a push, and for a label outside the body the exit is recorded already,
-    # guest-owned too when _OWN_SP (always 0 while present) is missing, since then it was
-    # missing from a state fanned out before.
+    # guest-owned too when _OWN_SP or _HELD_SP (each always 0 while present) is missing, since
+    # then it was missing from a state fanned out before.
     hub = None
-    reach(start, {29: 0, _OWN_SP: 0}, {})
+    reach(start, {29: 0, _OWN_SP: 0, _HELD_SP: 0}, {})
     while pending:
         addr = pending.pop()
         regs, slots = states[addr]
@@ -1704,7 +1729,8 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
         elif pc_read:
             reach(addr + 8, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or is_link(w):
-            kept = {k: v for k, v in after[0].items() if k in _CALL_SAVED_GPRS or k == _OWN_SP}
+            kept = {k: v for k, v in after[0].items()
+                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP)}
             reach(addr + 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
@@ -5337,8 +5363,9 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             elf, start, ranges, known, resume_owners=resume_owners,
             dispatch_boundaries=dispatch_boundaries, options=options)
     insns, labels, continuations = flow
-    # An exit that a load of $sp reaches leaves $sp to the guest, as a resume body's do. A body
-    # whose emission is certain to be refused gives the same refusal without the walk.
+    # An exit that a load of $sp, or a write of it from registers, reaches leaves $sp to the
+    # guest, as a resume body's do. A body whose emission is certain to be refused gives the
+    # same refusal without the walk.
     guest_exits, exits, foreign_loads = (
         (frozenset(), frozenset(), frozenset())
         if resumable or _frame_walk_discarded(elf, insns, options)

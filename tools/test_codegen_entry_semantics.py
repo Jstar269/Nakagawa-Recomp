@@ -896,10 +896,12 @@ class _WalkElf:
 
 
 def _stock_sp_exit_walk(elf, start, insns, labels):
-    """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference."""
+    """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference, with
+    the register-sourced $sp writes of #3576 (_HELD_SP) added as the walk has them."""
     read32, rt, rs, rd = codegen.read32, codegen.rt, codegen.rs, codegen.rd
-    own_sp = codegen._OWN_SP
+    own_sp, held_sp = codegen._OWN_SP, codegen._HELD_SP
     if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
+               or codegen._writes_sp_from_registers(read32(elf, addr))
                for addr in insns):
         return frozenset(), frozenset(), frozenset()
     states: dict = {}
@@ -910,7 +912,7 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
 
     def leave(addr, regs):
         exits.add(addr)
-        if own_sp not in regs:
+        if own_sp not in regs or held_sp not in regs:
             guest.add(addr)
 
     def reach(addr, regs, slots, exit_at=None):
@@ -926,7 +928,7 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
         states[addr] = (regs, slots)
         work.append(addr)
 
-    reach(start, {29: 0, own_sp: 0}, {})
+    reach(start, {29: 0, own_sp: 0, held_sp: 0}, {})
     while work:
         addr = work.pop()
         regs, slots = states[addr]
@@ -952,7 +954,7 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
                     reach(label, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or codegen.is_link(w):
             kept = {k: v for k, v in after[0].items()
-                    if k in codegen._CALL_SAVED_GPRS or k == own_sp}
+                    if k in codegen._CALL_SAVED_GPRS or k in (own_sp, held_sp)}
             reach(addr + 8, kept, after[1])
         else:
             reach(codegen.branch_target(addr, w), *after, exit_at=addr)
@@ -1228,6 +1230,112 @@ def _restore_totals(target: dict[str, int], before: dict[str, int]) -> None:
     """Put a module-level table of run totals back as a test found it."""
     target.clear()
     target.update(before)
+
+
+class RegisterSpWriteExitTests(unittest.TestCase):
+    """An exit after `addu sp, sp, reg` leaves $sp as the guest set it (#3576).
+
+    GCC's MIPS eh_return epilogue adds the unwinder's stack adjustment in $v1 to $sp in the
+    delay slot of its `jr ra`. Restoring the entry $sp at that exit undid the adjustment. A
+    sum or difference of two registers written to $sp makes the exits it reaches the guest's,
+    as a $sp load does (#1935), until the body writes $sp a known value or `move sp, reg`
+    again, as an alloca's epilogue does, so such a body keeps its restore.
+    """
+
+    _ADDU_SP_SP_V1 = 0x03A3E821  # addu sp, sp, v1
+    _SUBU_SP_SP_V1 = 0x03A3E823  # subu sp, sp, v1
+
+    @staticmethod
+    def _walk(words: list[int]) -> list[list[int]]:
+        elf, insns, labels = _walk_flow(words)
+        return [[(a - _WALK_BASE) // 4 for a in sorted(part)]
+                for part in codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels)]
+
+    def test_an_exit_after_a_register_sp_write_keeps_the_guest_sp(self):
+        """The issue's body: the exit returns with no restore, and the entry is the guest's."""
+        owner = 0x00001000
+        for name, write in (("addu", self._ADDU_SP_SP_V1), ("subu", self._SUBU_SP_SP_V1)):
+            words = {
+                owner: 0x27BDFFF0,       # addiu sp, sp, -16
+                owner + 4: 0x27BD0010,   # addiu sp, sp, 16
+                owner + 8: 0x03E00008,   # jr ra
+                owner + 12: write,       # the stack adjustment, in the delay slot
+            }
+            previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)
+            try:
+                codegen.GUEST_SP_ENTRIES.clear()
+                with self.subTest(name), \
+                        scratch_dir.TemporaryDirectory(prefix="sp_register_") as tmp:
+                    path = Path(tmp) / "sp_register.elf"
+                    path.write_bytes(_synthetic_elf(words, owner))
+                    elf = analyze.Elf(os.fspath(path))
+                    starts, ranges = analyze.analyze(elf)
+                    body = "\n".join(codegen.emit_function(elf, owner, ranges, starts))
+                    slot = body.index(f"sr_begin(s, 0x{owner + 12:08x}u, 0x{write:08x}u);")
+                    self.assertTrue(
+                        body[slot:].split("\n", 2)[1].strip()
+                        == "sr_tail_note_exit(_sp_kept, _sp_named); return; }", body)
+                    self.assertNotIn("s->r[29] = _sp_entry; return;", body)
+                    self.assertEqual(codegen.GUEST_SP_ENTRIES, {owner})
+            finally:
+                _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
+
+    def test_only_the_exits_the_write_reaches_are_the_guests(self):
+        """The other path writes no $sp at all and makes a call before its exit: that exit
+        keeps the restore."""
+        words = [
+            _beq_words(0, 4, 4, 0),     # 0 beq   a0, zero, 4
+            0x00000000,                 # 1 nop
+            0x03E00008,                 # 2 jr    ra
+            self._ADDU_SP_SP_V1,        # 3 addu  sp, sp, v1
+            0x0320F809,                 # 4 jalr  t9
+            0x00000000,                 # 5 nop
+            0x03E00008,                 # 6 jr    ra
+            0x00000000,                 # 7 nop
+        ]
+        self.assertEqual(self._walk(words), [[2], [2, 6], []])
+
+    def test_move_sp_from_an_unknown_fp_gives_the_contract_back(self):
+        """A piece of a function frees an alloca through the $fp its head bound: $sp is not a
+        known offset after `move sp, fp`, but the move keeps the contract, as it did before."""
+        words = [
+            0x03A2E823,                 # 0 subu  sp, sp, v0
+            0x03C0E821,                 # 1 addu  sp, fp, zero
+            0x8FBF001C,                 # 2 lw    ra, 28(sp)
+            0x03E00008,                 # 3 jr    ra
+            0x27BD0020,                 # 4 addiu sp, sp, 32
+        ]
+        self.assertEqual(self._walk(words), [[], [3], []])
+
+    def test_an_alloca_freed_through_fp_keeps_the_restore(self):
+        """`subu sp, sp, v0` allocates; `move sp, fp` frees it, and a call on either side of
+        the free keeps the verdict. The body is an ordinary one: no exit is the guest's."""
+        words = [
+            0x27BDFFE0,                 # 0  addiu sp, sp, -32
+            0x03A0F021,                 # 1  addu  fp, sp, zero
+            0x03A2E823,                 # 2  subu  sp, sp, v0
+            0x0320F809,                 # 3  jalr  t9
+            0x00000000,                 # 4  nop
+            0x03C0E821,                 # 5  addu  sp, fp, zero
+            0x0320F809,                 # 6  jalr  t9
+            0x00000000,                 # 7  nop
+            0x03E00008,                 # 8  jr    ra
+            0x27BD0020,                 # 9  addiu sp, sp, 32
+        ]
+        self.assertEqual(self._walk(words), [[], [8], []])
+        start = _WALK_BASE
+        elf = _WalkElf(words)
+        previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)
+        try:
+            codegen.GUEST_SP_ENTRIES.clear()
+            body = "\n".join(codegen.emit_function(
+                elf, start, [(start, start + 4 * len(words))], {start},
+                options=codegen.CodegenOptions(region_split_threshold=None)))
+            self.assertIn("s->r[29] = _sp_entry; return;", body)
+            self.assertNotIn("_sp_kept", body)
+            self.assertEqual(codegen.GUEST_SP_ENTRIES, set())
+        finally:
+            _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
 
 
 class _StraddlingRelocations:
