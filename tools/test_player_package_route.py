@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -42,12 +43,14 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
 from typing import ClassVar
 import unittest
 from unittest.mock import patch
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +64,7 @@ import scratch_dir  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
 from nk_core import package_cache  # noqa: E402
+from nk_core import prereq_fetcher  # noqa: E402
 from nk_core import report_bundle  # noqa: E402
 import prxload  # noqa: E402
 from import_fixtures import BASE_VADDR, _elf  # noqa: E402
@@ -222,6 +226,64 @@ def build_homebrew_eboot(out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> 
     if not eboot.is_file():
         raise AssertionError(f"PSPDEV did not produce {eboot}")
     return eboot
+
+
+#: A release ZIP's prereqs/ folder, staged by the release's own command
+#: (``python -m tools.nk_core.prereq_fetcher --bundle-dest``, docs/PREVIEW_RELEASE.md), for the
+#: route that builds a title with nothing but that folder's tools (#3458). Hosted CI's Windows
+#: homebrew part stages one on full-matrix events. Unset, the route is NOT_RUN; with
+#: NK_RELEASE_PREREQS_REQUIRED=1 it fails instead.
+RELEASE_PREREQS = "NK_RELEASE_PREREQS_DIR"
+RELEASE_PREREQS_REQUIRED = "NK_RELEASE_PREREQS_REQUIRED"
+#: Programs a PATH entry outside the bundle must not hold: the build would run them in place
+#: of the bundle's own, and pwsh in place of the Windows PowerShell 5.1 a user has.
+OUTSIDE_TOOLCHAIN_PROGRAMS = ("gcc.exe", "mingw32-make.exe", "make.exe", "python.exe", "python3.exe",
+                              "pwsh.exe")
+#: What a user's Windows session gives the player besides PATH and the profile folders. Nothing
+#: else from the runner (CC, VULKAN_SDK, MSYS*, PYTHON*, MAKEFLAGS, BUILD_ROOT) reaches the route.
+WINDOWS_SESSION_VARIABLES = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "OS",
+                             "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "TEMP", "TMP",
+                             "LOCALAPPDATA", "APPDATA", "USERPROFILE", nk_powershell.CACHE_PATH_ENV)
+
+
+def windows_system_path() -> list[str]:
+    """The folders every Windows session has on PATH, Windows PowerShell 5.1's included."""
+    root = os.environ.get("SystemRoot", "C:\\Windows")
+    system32 = os.path.join(root, "System32")
+    return [system32, root, os.path.join(system32, "Wbem"),
+            os.path.join(system32, "WindowsPowerShell", "v1.0")]
+
+
+def release_layout_problems(release: Path, manifest: Path, path_value: str) -> list[str]:
+    """Why ``release``, an extracted Windows ZIP's top folder, would not build with its own prereqs/.
+
+    The player finds the CLI at bin/../source/tools/nk_cli.py and its bundle at bin/../prereqs
+    (package_builder_find_cli, package_builder_bundled_prerequisites_root), refuses a bundle the
+    source's pinned manifest does not describe, and runs Python and the compiler from it. A
+    toolchain elsewhere on PATH could stand in for a missing bundle program and hide the kind
+    of gap #3450 shipped. Each problem names its rule; an empty list is the layout a ZIP gives.
+    """
+    problems = [f"RELEASE_LAYOUT_MISSING: {relative}"
+                for relative in ("bin", "source/tools/nk_cli.py", "prereqs/installed.json")
+                if not (release / relative).exists()]
+    if problems:
+        return problems
+    prereqs = release / "prereqs"
+    try:
+        prereq_fetcher.verify_bundle(manifest, prereqs)
+    except prereq_fetcher.PrerequisiteFetchError as error:
+        problems.append(str(error))
+    problems.extend(f"RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/{program}"
+                    for program in prereq_fetcher.BUNDLE_REQUIRED_FILES
+                    if not (prereqs / program).is_file())
+    bundle = prereqs.resolve()
+    for entry in filter(None, path_value.split(os.pathsep)):
+        folder = Path(entry)
+        if folder.resolve().is_relative_to(bundle):
+            continue
+        problems.extend(f"RELEASE_PATH_LEAK: {entry} holds {program}"
+                        for program in OUTSIDE_TOOLCHAIN_PROGRAMS if (folder / program).is_file())
+    return problems
 
 
 def synthetic_manifest() -> dict:
@@ -644,6 +706,119 @@ class TestRouteToolchainProbe(unittest.TestCase):
             self._probe("error: the SDL3 dependency is missing; install it")
 
 
+class TestReleaseLayoutRules(unittest.TestCase):
+    """Each rule release_layout_problems holds a release folder to, on a synthetic bundle (#3458).
+
+    The bundle is staged by the release's own prereq_fetcher.stage_bundle from archives already
+    in its download cache, so nothing is downloaded; its programs are stand-ins and never run.
+    Each case breaks one rule of a layout that passes and checks that the problem names it.
+    """
+
+    PROGRAMS = ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe")
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="nk-release-layout-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.manifest = self.write_manifest("pinned", self.PROGRAMS)
+        self.release = self.lay_out("release", self.manifest)
+        self.prereqs = self.release / "prereqs"
+
+    def write_manifest(self, name: str, programs: tuple[str, ...]) -> Path:
+        """A pinned manifest of two artifacts, a toolchain and a Python, cached under name/cache."""
+        base = self.root / name
+        cache = base / "cache"
+        toolchain = io.BytesIO()
+        with tarfile.open(fileobj=toolchain, mode="w:gz") as archive:
+            for member in programs:
+                data = f"synthetic {member}\n".encode()
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        python = io.BytesIO()
+        with zipfile.ZipFile(python, "w") as archive:
+            archive.writestr("python.exe", b"synthetic python\n")
+        artifacts, sources = [], []
+        for item_id, subdir, kind, body in (("toolchain", "msys64", "tar.gz", toolchain.getvalue()),
+                                            ("python", "python", "zip", python.getvalue())):
+            filename = f"{item_id}.{kind}"
+            (cache / item_id).mkdir(parents=True)
+            (cache / item_id / filename).write_bytes(body)
+            source = f"{item_id} source\n".encode()
+            artifacts.append({
+                "id": item_id, "name": item_id, "version": "1.0", "url": f"https://repo.invalid/{filename}",
+                "allowed_hosts": ["repo.invalid"], "filename": filename, "size_bytes": len(body),
+                "sha256": hashlib.sha256(body).hexdigest(), "license": "MIT", "archive_format": kind,
+                "install_subdir": subdir, "source": f"{item_id}-src", "status": "ready",
+            })
+            sources.append({
+                "id": f"{item_id}-src", "name": f"{item_id}-src", "version": "1.0",
+                "url": f"https://repo.invalid/{item_id}.src.tar.gz", "allowed_hosts": ["repo.invalid"],
+                "filename": f"{item_id}.src.tar.gz", "size_bytes": len(source),
+                "sha256": hashlib.sha256(source).hexdigest(),
+            })
+        manifest = base / "prereq_manifest.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "artifacts": artifacts, "sources": sources}),
+                            encoding="utf-8")
+        return manifest
+
+    def lay_out(self, name: str, manifest: Path) -> Path:
+        """A release folder as the ZIP extracts it: bin/, source/ with the CLI, the staged prereqs/."""
+        release = self.root / name
+        (release / "bin").mkdir(parents=True)
+        cli = release / "source" / "tools" / "nk_cli.py"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("# synthetic\n", encoding="utf-8")
+        prereq_fetcher.stage_bundle(manifest, release / "prereqs", manifest.parent / "cache", required_files=())
+        return release
+
+    @staticmethod
+    def bundle_path(release: Path) -> str:
+        """The PATH the Windows route gives the build: the bundle's UCRT64 bin and its Python."""
+        return os.pathsep.join([str(release / "prereqs" / "msys64" / "ucrt64" / "bin"),
+                                str(release / "prereqs" / "python")])
+
+    def problems(self, release: Path | None = None, manifest: Path | None = None,
+                 path_value: str | None = None) -> list[str]:
+        release = release or self.release
+        return release_layout_problems(release, manifest or self.manifest,
+                                       self.bundle_path(release) if path_value is None else path_value)
+
+    def test_a_layout_as_the_zip_extracts_passes(self) -> None:
+        self.assertEqual(self.problems(), [])
+
+    def test_prereqs_away_from_bin_is_refused(self) -> None:
+        self.prereqs.rename(self.release / "bin" / "prereqs")
+        self.assertEqual(self.problems(), ["RELEASE_LAYOUT_MISSING: prereqs/installed.json"])
+
+    def test_source_away_from_bin_is_refused(self) -> None:
+        (self.release / "source").rename(self.release / "src")
+        self.assertEqual(self.problems(), ["RELEASE_LAYOUT_MISSING: source/tools/nk_cli.py"])
+
+    def test_a_partly_extracted_bundle_is_refused(self) -> None:
+        (self.prereqs / "msys64" / "ucrt64" / "bin" / "mingw32-make.exe").unlink()
+        self.assertIn("BUNDLE_INVALID: msys64/ucrt64/bin/mingw32-make.exe is missing.", self.problems())
+
+    def test_a_bundle_staged_from_another_manifest_is_refused(self) -> None:
+        other = self.write_manifest("other", ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe",
+                                              "ucrt64/bin/ld.exe"))
+        self.assertEqual(self.problems(manifest=other),
+                         ["BUNDLE_INVALID: the bundle was staged from a different manifest."])
+
+    def test_a_bundle_without_a_program_build_package_runs_is_refused(self) -> None:
+        manifest = self.write_manifest("no-make", ("ucrt64/bin/gcc.exe",))
+        release = self.lay_out("release-no-make", manifest)
+        self.assertEqual(self.problems(release, manifest),
+                         ["RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/msys64/ucrt64/bin/mingw32-make.exe"])
+
+    def test_a_toolchain_outside_the_bundle_on_path_is_refused(self) -> None:
+        outside = self.root / "msys64" / "ucrt64" / "bin"
+        outside.mkdir(parents=True)
+        (outside / "gcc.exe").write_bytes(b"another gcc\n")
+        self.assertEqual(self.problems(path_value=os.pathsep.join([self.bundle_path(self.release), str(outside)])),
+                         [f"RELEASE_PATH_LEAK: {outside} holds gcc.exe"])
+
+
 class TestReleaseDocumentation(unittest.TestCase):
     def test_release_docs_match_current_player_boundaries(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -1055,6 +1230,29 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 ) from skipped
             raise
 
+    def require_release_prereqs(self) -> Path:
+        """The staged prereqs/ that NK_RELEASE_PREREQS_DIR names, with the route's binaries built.
+
+        Its programs are Windows ones, so it runs on Windows. Without the folder, on another
+        host or without the route's tools the case is NOT_RUN, and a failure under
+        NK_RELEASE_PREREQS_REQUIRED=1. The checks live here rather than in the test's own top
+        level, so tools/ci_test_shards.py --windows-only leaves the case to the homebrew part's
+        step that stages the folder.
+        """
+        staged = os.environ.get(RELEASE_PREREQS, "")
+        required = os.environ.get(RELEASE_PREREQS_REQUIRED) == "1"
+        try:
+            if not staged:
+                raise unittest.SkipTest(f"NOT_RUN: {RELEASE_PREREQS} names no staged release prereqs/ folder")
+            if os.name != "nt":
+                raise unittest.SkipTest("NOT_RUN: a release prereqs/ folder holds Windows programs")
+            self.skip_if_toolchain_unavailable()
+        except unittest.SkipTest as skipped:
+            if required:
+                raise AssertionError(f"{RELEASE_PREREQS_REQUIRED}=1, but the route cannot run: {skipped}") from skipped
+            raise
+        return Path(staged)
+
     def skip_if_toolchain_unusable(self, run) -> None:
         output = run.stdout + run.stderr
         if run.returncode != 0 and "sdl3 dependency is missing" in output.lower():
@@ -1426,6 +1624,62 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
         self.assert_prepare_progress(completed.stdout)
         self.assertFalse((self.user_root / "packages" / "TEST00007" / "package.json").exists())
+
+    def test_release_zip_builds_a_title_with_only_its_own_prereqs(self):
+        """A release ZIP's layout builds a title with the tools its prereqs/ carries (#3458).
+
+        bin/, source/ and the prereqs/ folder the release stages sit side by side as the ZIP
+        extracts, and the player's BUILD PACKAGE route builds with only the bundle's UCRT64
+        bin and Python and the Windows system folders on PATH, as on a fresh user's machine.
+        The other hosted Windows routes build with setup-msys2's full MSYS2 and its pacman
+        database, which is how #3450's notices step reached a release candidate green. The
+        package's runtime DLLs must be the bundle's bytes and libiconv's notice must carry the
+        bundle record's version, so a build that reached any other toolchain fails.
+        """
+        import stage_install
+
+        staged = self.require_release_prereqs()
+        release = self.root / "release"
+        (release / "bin").mkdir(parents=True)
+        shutil.copy2(self.player, release / "bin" / self.player.name)
+        stage_install.export_source(ROOT, release / "source")
+        prereqs = release / "prereqs"
+        shutil.copytree(staged, prereqs)
+        toolchain_bin = prereqs / "msys64" / "ucrt64" / "bin"
+        path_value = os.pathsep.join([str(toolchain_bin), str(prereqs / "python"), *windows_system_path()])
+        manifest = release / "source" / "assets" / "prereq_manifest.json"
+        self.assertEqual(release_layout_problems(release, manifest, path_value), [])
+
+        session = {name.casefold() for name in WINDOWS_SESSION_VARIABLES}
+        environment = {key: value for key, value in self._isolated_profile_env().items()
+                       if key.casefold() in session}
+        environment.update(PATH=path_value, NK_BUILD_ROOT=str(self.root / "b"),
+                           SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+        built = subprocess.run(
+            [str(self.harness), "--build-package", str(release / "bin"), str(self.user_root), DISC_ID,
+             str(self.user_root / "logs")],
+            cwd=release, env=environment, capture_output=True, text=True, timeout=1800,
+        )
+        self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
+        route = dict(re.findall(r"^PACKAGE_BUILD_ROUTE (bundle|python|cli)=(.+)$", built.stdout, re.M))
+        self.assertEqual(Path(route.get("bundle", "")).resolve(), prereqs.resolve(), built.stdout)
+        self.assertEqual(Path(route["python"]).resolve(), (prereqs / "python" / "python.exe").resolve())
+        self.assertEqual(Path(route["cli"]).resolve(), (release / "source" / "tools" / "nk_cli.py").resolve())
+        validated = self.run_validator()
+        self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
+
+        package_dir = self.user_root / "packages" / DISC_ID
+        for name in ("SDL3.dll", "libiconv-2.dll"):
+            self.assertEqual((package_dir / name).read_bytes(), (toolchain_bin / name).read_bytes(),
+                             f"the package's {name} is not the bundle's")
+        record = json.loads((prereqs / "installed.json").read_text(encoding="utf-8"))
+        versions = {relative: entry["package"]["version"]
+                    for entry in record["installed"].values() if entry.get("package")
+                    for relative in entry["package"]["dlls"]}
+        index = json.loads((package_dir / "THIRD_PARTY_NOTICES" / "index.json").read_text(encoding="utf-8"))
+        notice = next(item for item in index["components"] if item.get("binary") == "libiconv-2.dll")
+        self.assertEqual(notice["msys2_package_version"], versions["ucrt64/bin/libiconv-2.dll"])
 
     def homebrew_folder(self, eboot: Path, folder: str, files: dict[str, bytes]) -> Path:
         """Put the built package in its own folder, as on a PSP's Memory Stick, beside files."""

@@ -1091,6 +1091,10 @@ _WINDOWS_SERIAL_GATES = {
     "Fetch the homebrew fixtures built from source": "name: homebrew-fixtures",
     "Run the homebrew import routes on the fixtures built from source":
         "test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+    "Restore the pinned prerequisite archives":
+        "key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}",
+    "Build a title with only the release ZIP's prerequisites":
+        "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs",
     "Build and run display presentation smoke": "VULKAN_SDK=/ucrt64 display-smoke-run",
     "Build and run AOT/interpreter cosimulation gate": "VULKAN_SDK=/ucrt64 cosim-selftest",
     "Prove the cosimulation comparator is load-bearing": "VULKAN_SDK=/ucrt64 cosim-mutants",
@@ -1152,12 +1156,12 @@ _WINDOWS_GROUPS = {
 }
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
-#: limit of every step in its parts: the homebrew import routes' 15 (#2143) and the
-#: Windows-only Python tests' 20.
+#: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20.
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 25,
-    "homebrew": 40,
+    "homebrew": 75,
     "routes": 25,
     "cosim": 25,
     "selftests": 45,
@@ -1182,6 +1186,8 @@ _WINDOWS_PART_STEPS = {
     "homebrew": (
         "Fetch the homebrew fixtures built from source",
         "Run the homebrew import routes on the fixtures built from source",
+        "Restore the pinned prerequisite archives",
+        "Build a title with only the release ZIP's prerequisites",
     ),
     "ladder": ("Build and run the full platform ladder",),
     "routes": (
@@ -1265,8 +1271,11 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         if not conditions:
             return None
         self.assertEqual(len(conditions), 1, name)
+        # A part's step may also run only nightly, or on the classifier's release-prerequisites
+        # events (#3458).
         match = re.fullmatch(
-            r"if: contains\(matrix\.parts, '([A-Za-z0-9_-]+)'\)(?: && github\.event_name == 'schedule')?",
+            r"if: contains\(matrix\.parts, '([A-Za-z0-9_-]+)'\)(?: && (?:github\.event_name == 'schedule'"
+            r"|needs\.classify\.outputs\.run_release_prereqs == 'true'))?",
             conditions[0],
         )
         self.assertIsNotNone(match, f"{name}: a part condition must name exactly one part")
@@ -1294,7 +1303,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                 self.assertIsNotNone(part, f"{name}: a step with its own limit must be in a part")
                 required_part = _required(part, f"{name}: a step with its own limit must be in a part")
                 step_limits[required_part] = step_limits.get(required_part, 0) + int(limit.group(1))
-        self.assertEqual(step_limits, {"homebrew": 15, "selftests": 20})
+        self.assertEqual(step_limits, {"homebrew": 50, "selftests": 20})
         entries = _windows_matrix_entries(self.block)
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
@@ -1560,6 +1569,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
             ("Build and run full production pipeline smoke",
              "Stage and run production smoke outside its build directory"),
             ("Fetch the profile-zero fixture built from source", "Build and run profile-zero production routes"),
+            ("Restore the pinned prerequisite archives", "Build a title with only the release ZIP's prerequisites"),
         ]
         for builder, reader in pairs:
             with self.subTest(builder=builder, reader=reader):

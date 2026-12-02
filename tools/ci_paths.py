@@ -1150,6 +1150,11 @@ def _parse_changed_paths(output: str) -> list[str]:
 FULL_MATRIX_EVENTS = frozenset({"workflow_dispatch", "merge_group", "schedule"})
 # Events whose run on main may write the persisted Windows compiler cache (#735).
 COMPILER_CACHE_WRITE_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
+#: Events that build a title with only the release ZIP's prerequisites (#3458): the nightly
+#: schedule and a manual run. The route stages about 290 MB of pinned archives on a cache
+#: miss and builds the player and a package, so it stays off pull requests, pushes and a
+#: merge group's path to main.
+RELEASE_PREREQS_EVENTS = frozenset({"schedule", "workflow_dispatch"})
 
 #: Where the Linux jobs that read ``linux_runner`` run. The self-hosted pool (``nk-wsl``)
 #: is a set of ephemeral, one-job runner containers on the maintainer's PC (docs/CI.md,
@@ -1962,6 +1967,7 @@ def classify(
         "run_native": str(run_native).lower(),
         "run_windows": str(run_windows).lower(),
         "run_installer": str(run_installer).lower(),
+        "run_release_prereqs": str(event_name in RELEASE_PREREQS_EVENTS).lower(),
         "run_markdown": str(markdown).lower(),
         "run_main_smoke": str(run_main_smoke).lower(),
         "save_compiler_cache": str(save_compiler_cache).lower(),

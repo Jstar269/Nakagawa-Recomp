@@ -33,9 +33,9 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above plus the main smoke steps | none of the substantive public gates |
-| Manual `workflow_dispatch` | the full matrix, Windows installer, full Python tier and C coverage, regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier and C coverage | none |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, regardless of paths; every required check reports on the group commit | none |
+| Manual `workflow_dispatch` | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route, regardless of paths | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route | none |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
 
 ### What else starts on a pull request push
 
@@ -185,6 +185,26 @@ The jobs:
   Each install runs with Setup's `/LOG=`, and a failed one reports Setup's PrepareToInstall message
   (or the log's last lines) beside its exit code. The job requires
   `allow_substantive == true`, so quick runs skip this heavy gate.
+- **Release prerequisites route (#3458).** On the nightly schedule and a manual run (the classifier's
+  `run_release_prereqs`, `RELEASE_PREREQS_EVENTS` in `tools/ci_paths.py`), the `homebrew` part also builds a title the way a user of the Windows ZIP does. Every other Windows
+  route builds with `setup-msys2`'s full MSYS2 and its pacman database, which is how the notices
+  step of #3450 reached a release candidate green. The step stages `prereqs/` with the release's
+  own command (`python -m tools.nk_core.prereq_fetcher --bundle-dest`, as in
+  [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md)), from an Actions cache of the downloaded archives
+  keyed by `assets/prereq_manifest.json`; staging checks each archive's pinned size and SHA-256
+  before use. A cache miss downloads about 290 MB: the binaries from `repo.msys2.org` and
+  `www.python.org`, and the sources whose licence files the bundle copies from `repo.msys2.org`,
+  `github.com`, `sourceware.org` and `www.bytereef.org`. It then runs
+  `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
+  (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
+  that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
+  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which takes a valid
+  `prereqs/` beside its install root as the player does) with only the bundle's UCRT64 bin and Python
+  and the Windows system folders on `PATH`. The package's `SDL3.dll` and `libiconv-2.dll` must be the
+  bundle's bytes, and libiconv's notice must carry the bundle record's version.
+  `TestReleaseLayoutRules` checks each layout rule on a synthetic bundle in every Python run.
+  A pull request with the `ci-full-matrix` label does not run the step; a maintainer starts a
+  manual run on its branch instead.
 
 `CI required` needs `classify`, `hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`,
 `windows_runtime`, `windows_installer` and `android_build`. The installer result is required
@@ -196,8 +216,8 @@ it through `public_export` while it was a step there; the separate `profile_zero
 before that reached it only through the gates that needed it. Each merged job's `timeout-minutes`
 covers its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
 fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 per part plus the own
-limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 40 with the homebrew import
-routes' 15, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
+limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 75 with the homebrew import
+routes' 15 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
