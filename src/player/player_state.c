@@ -11737,7 +11737,7 @@ static bool player_scan_module_entry(const char *member_path,
                                      const NkIsoDirEntry *entry,
                                      void *userdata) {
     PlayerModuleScanContext *context = (PlayerModuleScanContext *)userdata;
-    unsigned char header[0x64];
+    unsigned char header[0x64] = {0};
     uint32_t header_size;
     bool encrypted = false;
     if (entry->multi_extent || !player_module_name_is_safe(entry->name)) return true;
@@ -11746,7 +11746,7 @@ static bool player_scan_module_entry(const char *member_path,
     if (player_module_name_is_executable(entry->name, context->selected_name)) {
         return true;
     }
-    if (entry->size == 0 || entry->size > 64u * 1024u * 1024u) return true;
+    if (entry->size < 4u || entry->size > 64u * 1024u * 1024u) return true;
     header_size = entry->size < (uint32_t)sizeof(header)
                       ? entry->size : (uint32_t)sizeof(header);
     if (nk_iso_reader_read(context->reader, entry->lba, 0, header, header_size) !=

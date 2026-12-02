@@ -368,6 +368,24 @@ static size_t test_iso_add_node(TestIsoNode *nodes, size_t *node_count,
  * small user libraries do. */
 static bool s_module_scan_empty_data_segment = false;
 
+/* When set, synthetic module members are 2-byte "~S" files (#3424). */
+static bool s_module_scan_short_sce_member = false;
+
+/* Seed the stack below this frame with repeated "~SCE" bytes so an uninitialised
+ * header[0x64] in player_scan_module_entry sees "CE" in bytes 2..3 (#3424). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void poison_stack_with_sce_magic(void) {
+    volatile unsigned char buf[131072];
+    for (size_t i = 0; i < sizeof(buf); i += 4) {
+        buf[i + 0] = '~';
+        buf[i + 1] = 'S';
+        buf[i + 2] = 'C';
+        buf[i + 3] = 'E';
+    }
+}
+
 static void write_module_scan_iso(const char *path, size_t candidate_count,
                                   bool duplicate_name, size_t child_directories,
                                   bool malformed_usrdir) {
@@ -418,7 +436,7 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
     for (size_t i = 0; i < node_count; i++) {
         if (nodes[i].is_directory) continue;
         nodes[i].lba = next_lba++;
-        nodes[i].size = TEST_ISO_MODULE_BYTES;
+        nodes[i].size = s_module_scan_short_sce_member ? 2u : TEST_ISO_MODULE_BYTES;
     }
     size_t image_size = (size_t)next_lba * TEST_ISO_SECTOR_BYTES;
     uint8_t *image = (uint8_t *)calloc(1, image_size);
@@ -469,9 +487,14 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
             }
         } else {
             uint8_t *module = image + (size_t)nodes[i].lba * TEST_ISO_SECTOR_BYTES;
-            memcpy(module, "~PSP", 4);
-            module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
-            module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            if (s_module_scan_short_sce_member) {
+                module[0] = '~';
+                module[1] = 'S';
+            } else {
+                memcpy(module, "~PSP", 4);
+                module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
+                module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            }
         }
     }
 
@@ -17836,6 +17859,21 @@ int main(int argc, char **argv) {
         check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
         assert(check != NULL && strstr(check->message, "0 of 1 ready") != NULL);
         assert(strstr(check->message, "module-000.prx") != NULL);
+        assert(remove(module_iso_path) == 0);
+
+        /* #3424: a 1-3 byte .PRX member ("~S") must not match "~SCE" via
+         * uninitialised stack bytes in player_scan_module_entry. */
+        snprintf(module_iso_path, sizeof(module_iso_path), "%s%cmodules-short-sce.iso",
+                 preflight_root, nk_platform_path_separator());
+        s_module_scan_short_sce_member = true;
+        write_module_scan_iso(module_iso_path, 1, false, 0, false);
+        s_module_scan_short_sce_member = false;
+        assert(strlen(module_iso_path) < sizeof(wiz->inspecting_game.iso_path));
+        memcpy(wiz->inspecting_game.iso_path, module_iso_path, strlen(module_iso_path) + 1);
+        poison_stack_with_sce_magic();
+        player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+        check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
+        assert(check == NULL);
         assert(remove(module_iso_path) == 0);
         wiz->inspecting_game.iso_path[0] = '\0';
 
