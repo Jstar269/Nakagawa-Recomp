@@ -1920,7 +1920,7 @@ and each token's remaining budget.
 
 | Code | Fails when |
 | --- | --- |
-| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow runs, without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
+| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
 | `CI_DEFINITION_BEHIND` | `main` changed one of those files after the branch point; the integrator merges `main` when it lands the pull request; the author merges it only for a real conflict in content that is not generated, or when asked (`AGENTS.md` section 10). No label waives it |
 | `CI_CONTEXT_COLLISION` | another workflow names `Trusted CI verdict`, or a check run uses that name |
 | `FOREIGN_PRODUCER` | a check run or status under an intended context is not from the intended workflow path and event at this head |
@@ -1981,8 +1981,30 @@ read back: GitHub starts its run with the others', so the candidate deleted the 
 its triggers, and the head is judged (`CI_CHANGE_UNAPPROVED` for an unapproved change, otherwise
 `pending` for that producer). Label events are read
 only when the `ci-change-approved` label is on the pull request. The protected `tools/`
-list is derived on each run from the default branch's workflows (a path named outside a
-comment line), so it follows the workflows as they change.
+list is derived on each run from the default branch's workflows, so it follows the workflows
+as they change.
+
+**Which `tools/` files are protected.** The rule is mechanical, and `protected_paths` in
+`tools/ci_trust_verdict.py` is its only statement:
+
+- a `tools/` file is protected when it is in `PROTECTED_EXTRA` (the CI tools, the verdict and
+  the attestation's producer choice, and the publication gate with every module it loads or
+  runs), when it is named like a standard-library module, or when a default-branch workflow
+  names it on a line that is not a comment;
+- a test module, a `test_*.py` file under `tools/`, is not protected because a workflow names
+  it. A test is candidate code that review judges, like every other test, and a workflow that
+  names one (a path filter, a `unittest` run) does not make it a gate's decision. The owner
+  made this choice on 2026-12-01. Before it, `pages.yml`'s path filter made every edit of
+  `tools/test_site_mobile.py` need the CI-change approval;
+- `GateCodeTests` in `tools/test_ci_trust_verdict.py` still walks every module the verdict,
+  the attestation and the publication audit load, and fails when one of them is not
+  protected, a test module included;
+- the approval digest uses the same rule for the tools a head's own workflows name, so editing
+  a test module withdraws no approval.
+
+No data file is exempted by its suffix. A table a gate reads (a baseline, a weight list) can
+decide what the gate passes, so it stays protected whenever a workflow names it or
+`PROTECTED_EXTRA` lists it.
 
 **The attestation's two routes.** The provenance attestation is accepted from either of:
 
@@ -2139,10 +2161,10 @@ uses for `CI_CHANGE_UNAPPROVED`: the protected paths above, listed by `protected
 
 - *The digest.* `approval_digest` is a SHA-256 over the mode and SHA-256 of the bytes of every
   protected path present in the head's tree, in path order, under a version tag. The path set is
-  the verdict's own, plus every `tools/` file that a workflow or action of the head itself names
-  outside a comment, so a gate tool that only the candidate's workflow runs (a new tool, or an
-  existing one newly run) is hashed, and a later push that turns it into `exit 0` withdraws the
-  label. A protected path added to or removed from the head changes it, so an added workflow or action file, a
+  the verdict's own, plus every `tools/` file other than a test module that a workflow or action
+  of the head itself names outside a comment. So a gate tool that only the candidate's workflow
+  runs (a new tool, or an existing one newly run) is hashed, and a later push that turns it into
+  `exit 0` withdraws the label; editing a test module does not. A protected path added to or removed from the head changes it, so an added workflow or action file, a
   deleted gate tool and a rename (a removal plus an addition) all change it. A mode change
   changes it. The candidate's copy of `tools/ci_trust_verdict.py`, `tools/ci_paths.py`, the
   verdict workflow and the other gate files are protected paths, so changing the
