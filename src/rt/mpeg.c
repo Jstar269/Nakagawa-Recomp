@@ -196,6 +196,7 @@ typedef struct {
      * it (ycbcr_carry_held), and its size; NULL when none. */
     uint8_t *ycbcrCarry;
     SrH264FrameInfo ycbcrCarryInfo;
+    int feedUnitsWrittenOff;   /* units a reopen wrote off with no picture, each one named */
     /* The times of the access units sceMpegAvcDecodeYCbCr took whose pictures have not come out,
      * oldest first: a picture carries the time of the unit it was decoded from (SR_MPEGAV). */
     int64_t ycbcrAuPts[8];
@@ -1038,16 +1039,22 @@ static int mpeg_feed_cannot_reopen(const Mpeg *ctx) {
 
 static void mpeg_feed_reopen(Mpeg *ctx) {
     int sets = 0;   /* sr_h264_reopen: 1 when the parameter sets go to the decoder again */
-    int lost = 0;   /* the decoder gave no picture for the last unit before its reset */
 #if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
-        if (sr_h264_drain_requested(ctx->h264) && !ycbcr_carry_held(ctx)) {
+        const int carried = sr_h264_drain_requested(ctx->h264) ? ycbcr_carry_held(ctx) : 1;
+        if (carried <= 0) {
             /* Written off with its time, as the end writes off a unit whose picture never came,
              * so each later picture keeps its own unit's time. */
             ctx->h264Units--;
             ctx->ycbcrWant--;
             (void)ycbcr_au_pop(ctx);
-            lost = 1;
+            ctx->feedUnitsWrittenOff++;
+            fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 " packets opens again "
+                            "without the picture of its last unit before the end: %s, so that unit "
+                            "is written off with its time (unmeasured model, #3588)\n",
+                    ctx->fedPackets,
+                    carried < 0 ? "there was no memory to keep it across the decoder's reset"
+                                : "the decoder gave none");
         }
         sets = sr_h264_reopen(ctx->h264);
         if (sets < 0) ctx->h264DemuxFailed = 1;
@@ -1067,13 +1074,11 @@ static void mpeg_feed_reopen(Mpeg *ctx) {
         s_mpeg_feed_reopen_reported = 1;
         fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 " of the %" PRIu32 " packets "
                         "its header counts goes on: packets were put after its end, so its feed "
-                        "opens again there%s%s (unmeasured model, #3588)\n",
+                        "opens again there%s (unmeasured model, #3588)\n",
                 ctx->fedPackets, ctx->totalPackets,
                 sets > 0 ? ", and the SPS and PPS its stream gave go to the decoder again ahead "
                            "of the next unit"
-                         : "",
-                lost ? "; the decoder gave no picture for its last unit before the end, and that "
-                       "unit is written off" : "");
+                         : "");
     }
     if (ctx->audioDemux && ctx->audioDemuxEos && !ctx->audioDemuxFailed) {
         sr_psmf_producer_reset(ctx->audioDemux);
@@ -1673,15 +1678,22 @@ static void ycbcr_au_push(Mpeg *ctx, int64_t pts) {
  * more input arrives): those are counted here and dropped as they come, with their times.  The
  * model uses only the guest's own calls.  What a PSP does after a stop or a flush in mid-stream is
  * not measured: a probe needs a game-context AV load on the PSP. */
+static void ycbcr_carry_drop(Mpeg *ctx);
+
 static void ycbcr_drop_held(Mpeg *ctx) {
     const int owed = ctx->ycbcrWant - ctx->h264Frames;
     ctx->ycbcrStale = owed > 0 ? owed : 0;
     ctx->ycbcrAuCount = 0u;
-    if (ctx->ycbcrCarry) {   /* a carried picture of a unit taken before the call goes too */
-        free(ctx->ycbcrCarry);
-        ctx->ycbcrCarry = NULL;
-        ctx->picStale++;
-    }
+    ycbcr_carry_drop(ctx);   /* a carried picture of a unit taken before the call goes too */
+}
+
+/* Drop the picture a reopen carried (ycbcr_carry_held), counted as stale: it is a picture of a
+ * unit taken before a stop or a flush, which the guest no longer gets. */
+static void ycbcr_carry_drop(Mpeg *ctx) {
+    if (!ctx->ycbcrCarry) return;
+    free(ctx->ycbcrCarry);
+    ctx->ycbcrCarry = NULL;
+    ctx->picStale++;
 }
 
 #ifdef SR_SDL3VK
@@ -1705,7 +1717,9 @@ static void ycbcr_scratch_target(SrH264FrameTarget *target) {
  * sceMpegAvcDecodeStopYCbCr hands over. A reopen resets that decoder (sr_h264_reopen), so the
  * picture is taken out first and kept here until one of those calls hands it over: no picture is
  * lost, and every later one keeps its own unit's time. Returns 1 when no picture was owed or it
- * is kept, 0 when the decoder gave none or it could not be kept. */
+ * is kept, 0 when the decoder gave none, and -1 when there was no memory to keep it (the picture
+ * is then dropped and not counted, so the unit the caller writes off leaves frames and units
+ * level). */
 #if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
 static int ycbcr_carry_held(Mpeg *ctx) {
     if (!ctx->ycbcrLag || ctx->h264Frames >= ctx->h264Units) return 1;
@@ -1721,7 +1735,10 @@ static int ycbcr_carry_held(Mpeg *ctx) {
             continue;
         }
         uint8_t *carry = (uint8_t *)malloc(sizeof(s_ycbcr_y) + sizeof(s_ycbcr_cb) + sizeof(s_ycbcr_cr));
-        if (!carry) return 0;
+        if (!carry) {
+            ctx->h264Frames--;
+            return -1;
+        }
         memcpy(carry, s_ycbcr_y, sizeof(s_ycbcr_y));
         memcpy(carry + sizeof(s_ycbcr_y), s_ycbcr_cb, sizeof(s_ycbcr_cb));
         memcpy(carry + sizeof(s_ycbcr_y) + sizeof(s_ycbcr_cb), s_ycbcr_cr, sizeof(s_ycbcr_cr));
@@ -2556,7 +2573,10 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
      * packets of the old position, and the feed's end and its packet accounting belong to the
      * old position too.  PPSSPP reloads its media engine at the first put after a flush (its
      * packetsRead is 0 again).  The per-position counters of the pictures report start over,
-     * after a line for the position that ends (SR_MPEGAV). */
+     * after a line for the position that ends (SR_MPEGAV).  A picture a reopen carried
+     * (ycbcr_carry_held) belongs to the old position: it is dropped and counted in that line, so
+     * the first sceMpegAvcDecodeYCbCr after the flush is a first call after the decoder starts. */
+    ycbcr_carry_drop(ctx);
     mpeg_pictures_report(ctx, "flush");
 #if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->h264Init && ctx->h264 >= 0 && sr_h264_reset(ctx->h264) < 0) ctx->h264DemuxFailed = 1;

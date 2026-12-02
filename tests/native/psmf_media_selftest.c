@@ -6229,6 +6229,14 @@ static void short_feed_drain(uint32_t desc, uint32_t avc, uint32_t atrac, uint32
  *         the movie's pictures is handed over.
  * mode 11: as mode 7, but the drained decoder cannot be reset: the put names that its video stops
  *         there and does not claim the feed opens again.
+ * mode 12: as mode 10, but the decoder gives no picture when the reopen asks for the one it
+ *         holds: that unit is written off with its time, by name, and every other picture is
+ *         handed over.
+ * mode 13: as mode 10, then sceMpegFlushAllStream before any decode: the carried picture belongs
+ *         to the old position, so the first sceMpegAvcDecodeYCbCr after the flush hands over
+ *         nothing (init 0), as the first call after the decoder starts does.
+ * mode 14: as mode 10, then sceMpegAvcDecodeFlush: the carried picture is dropped and counted
+ *         stale, as that call counts every picture of a unit taken before it.
  * In every mode a put of nothing comes first, before any packet: it closes nothing, and the audio
  * getter that follows it does not end the audio stream. */
 
@@ -6263,8 +6271,9 @@ static int sp_submit(int id, const SrH264AccessUnit *au) {
     if (au) s_sp_sps_units += sp_unit_sps_count(au->data, au->size);
     return s_sp_platform->submit_au(id, au);
 }
+static int s_sp_hold_frames;  /* the decoder gives no picture, as one that holds its last */
 static int sp_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
-    return s_sp_platform->frame(id, eos, target, info);
+    return s_sp_hold_frames ? 0 : s_sp_platform->frame(id, eos, target, info);
 }
 static const SrH264Backend s_sp_backend = {"count-sps", sp_create, sp_destroy, sp_reset, sp_submit,
                                            sp_frame};
@@ -6392,10 +6401,12 @@ static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k) {
 }
 
 static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
-    static const char *const tag[12] = {"room", "full ring", "put after", "no size",
+    static const char *const tag[15] = {"room", "full ring", "put after", "no size",
                                         "new offset forgets", "flush forgets", "halves meet in a packet",
                                         "halves meet at a picture", "put while decoding out",
-                                        "no parameter sets", "YCbCr", "reset fails"};
+                                        "no parameter sets", "YCbCr", "reset fails",
+                                        "YCbCr unit written off", "YCbCr flush after a reopen",
+                                        "YCbCr decode flush after a reopen"};
     enum {
         SP_DESC = 0x08600000u, SP_DATA = 0x08610000u, SP_RING = 0x08630000u, SP_HDR = 0x08640000u,
         SP_AU = 0x08641000u, SP_ATTR = 0x08641100u, SP_OFF = 0x08641110u, SP_INIT = 0x08641120u,
@@ -6407,7 +6418,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
     uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
     if (!image) { CHECK(0, "mpeg-short: the A/V container builds"); return; }
     const uint32_t movie = size - 2048u;
-    /* Modes 7 to 11 cut the movie where its middle picture begins and pad the cut out to a
+    /* Modes 7 to 14 cut the movie where its middle picture begins and pad the cut out to a
      * whole ring packet. */
     const uint32_t cut = mode >= 7 ? av_split_picture_at(image + 2048u, movie, AV_PICTURES / 2) : 0u;
     uint32_t gap = cut % MPEG_PACKET_SIZE ? MPEG_PACKET_SIZE - cut % MPEG_PACKET_SIZE : 0u;
@@ -6438,6 +6449,8 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
                 ((ring_data[at + 3] & 0x1fu) == 7u || (ring_data[at + 3] & 0x1fu) == 8u))
                 ring_data[at + 3] = 0x0cu;
     const int reopens = mode >= 6;
+    const int ycbcr = mode == 10 || mode >= 12;
+    const int pictures = mode == 12 ? AV_PICTURES - 1 : AV_PICTURES;   /* mode 12 writes one off */
     const char *backend_before = sr_h264_selected_backend();
     if (reopens && s_sp_platform) {
         s_sp_sps_units = 0;
@@ -6477,7 +6490,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
     if (reopens) {
         const uint32_t rest = packets - first;
         uint32_t room = ring_packets - rb_get(SP_RING, RB_packetsAvail);
-        if (mode == 10) {
+        if (ycbcr) {
             EF_CHECK(mpeg_avc_init_ycbcr(SP_DESC, 1u, 480u, 272u, SP_YCBCR) == 0u,
                      "mpeg-short (%s): the YCbCr buffer is set up");
             MEM_W32(SP_YCPTR, SP_YCBCR);
@@ -6510,7 +6523,9 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
         else if (mode != 9)
             EF_CHECK(ctx->streamEnded && ctx->h264Units == AV_PICTURES / 2,
                      "mpeg-short (%s): the movie ends at the cut, every picture before it out");
-        s_mpeg_feed_reopen_reported = 0;
+        /* Mode 12's reopen is a later one in the run: the once-per-run line is already out, and the
+         * unit it writes off is still named. */
+        s_mpeg_feed_reopen_reported = mode == 12;
         if (mode == 9) {
             const uint32_t fed = ctx->fedPackets, avail = rb_get(SP_RING, RB_packetsAvail);
             EF_CHECK(ctx->streamEnded && s_sp_sps_units == 0,
@@ -6542,10 +6557,49 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
             free(image);
             return;
         }
+        const int written_off = ctx->feedUnitsWrittenOff;
+        s_sp_hold_frames = mode == 12;
         EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, rest, rest) == rest && !ctx->streamEnded &&
                      !ctx->videoEnd && s_mpeg_feed_reopen_reported == (mode != 6),
                  "mpeg-short (%s): the second half goes in and the feed is open, opened again by "
                  "name after an end");
+        s_sp_hold_frames = 0;
+        EF_CHECK(ctx->feedUnitsWrittenOff - written_off == (mode == 12) &&
+                     (ctx->ycbcrCarry != NULL) == (ycbcr && mode != 12),
+                 "mpeg-short (%s): the reopen carries the picture the YCbCr decoder holds, or writes "
+                 "its unit off by name when the decoder gives none");
+        if (mode == 14) {
+            const uint64_t stale = ctx->picStale;
+            EF_CHECK(mpeg_avc_decode_flush(SP_DESC) == 0u && !ctx->ycbcrCarry &&
+                         ctx->picStale == stale + 1u,
+                     "mpeg-short (%s): sceMpegAvcDecodeFlush drops the carried picture, counted stale");
+            s_sfd_ycbcr = 0;
+            mpeg_finish();
+            sp_backend_restore(backend_before);
+            free(image);
+            return;
+        }
+        if (mode == 13) {
+            EF_CHECK(mpeg_flush_all_stream(SP_DESC) == 0u && !ctx->ycbcrCarry,
+                     "mpeg-short (%s): sceMpegFlushAllStream drops the carried picture");
+            EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, first, first) == first,
+                     "mpeg-short (%s): the movie's first packets go in again after the flush");
+            MEM_W32(SP_INIT, 0xffffffffu);
+            EF_CHECK(mpeg_get_avc_au(SP_DESC, avc, SP_AU, SP_ATTR) == 0u &&
+                         mpeg_avc_decode_ycbcr(SP_DESC, SP_AU, SP_YCPTR, SP_INIT) == 0u &&
+                         MEM_R32(SP_INIT) == 0u,
+                     "mpeg-short (%s): the first sceMpegAvcDecodeYCbCr after the flush hands over no "
+                     "picture (init 0)");
+            EF_CHECK(ctx->h264Units == 1 && ctx->h264Frames == 0 && ctx->ycbcrWant == 1 &&
+                         ctx->picDelivered == 0 && ctx->picStale == 0 && !ctx->ycbcrCarry,
+                     "mpeg-short (%s): after the flush the counts start over: one unit taken, no "
+                     "picture given or dropped");
+            s_sfd_ycbcr = 0;
+            mpeg_finish();
+            sp_backend_restore(backend_before);
+            free(image);
+            return;
+        }
         for (int guard = 0; guard < 16 && !ctx->videoEnd; guard++)
             short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, 1, &blocks);
         for (int guard = 0; guard < 4 * AV_AUDIO_BLOCKS; guard++) {
@@ -6556,24 +6610,25 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
                 break;
             }
         }
-        if (mode == 10) {   /* the stop hands over the picture the decoder still holds */
+        if (ycbcr) {   /* the stop hands over the picture the decoder still holds */
             MEM_W32(SP_INIT, 0u);
             EF_CHECK(mpeg_avc_decode_stop_ycbcr(SP_DESC, SP_YCPTR, SP_INIT) == 0u,
                      "mpeg-short (%s): the YCbCr stop call succeeds");
             s_sfd_pictures += MEM_R32(SP_INIT) == 1u;
             s_sfd_ycbcr = 0;
-            EF_CHECK(s_sfd_pictures == AV_PICTURES,
-                     "mpeg-short (%s): every picture of the movie is handed over through YCbCr");
+            EF_CHECK(s_sfd_pictures == pictures,
+                     "mpeg-short (%s): every picture of the movie is handed over through YCbCr, but "
+                     "the one written off in mode 12");
         }
-        if (ctx->h264Units != AV_PICTURES || ctx->h264Frames != AV_PICTURES || blocks != AV_AUDIO_BLOCKS)
+        if (ctx->h264Units != pictures || ctx->h264Frames != pictures || blocks != AV_AUDIO_BLOCKS)
             fprintf(stderr, "mpeg-short (%s): units %d, frames %d of %d, audio blocks %d of %d, "
                             "SPS sent %d, streamEnded %d, videoEnd %d\n", tag[mode], ctx->h264Units,
-                    ctx->h264Frames, AV_PICTURES, blocks, AV_AUDIO_BLOCKS, s_sp_sps_units,
+                    ctx->h264Frames, pictures, blocks, AV_AUDIO_BLOCKS, s_sp_sps_units,
                     ctx->streamEnded, ctx->videoEnd);
-        EF_CHECK(ctx->h264Units == AV_PICTURES && ctx->h264Frames == AV_PICTURES &&
+        EF_CHECK(ctx->h264Units == pictures && ctx->h264Frames == pictures &&
                      blocks == AV_AUDIO_BLOCKS,
                  "mpeg-short (%s): every access unit of the movie is handed out once and decoded, "
-                 "and every audio frame comes out");
+                 "but the one written off in mode 12, and every audio frame comes out");
         EF_CHECK(ctx->streamEnded && ctx->videoEnd && rb_get(SP_RING, RB_packetsAvail) == 0u &&
                      ctx->audioDemuxEos,
                  "mpeg-short (%s): the movie ends at its real end and the ring reads empty");
@@ -8281,6 +8336,9 @@ int main(int argc, char **argv) {
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(9);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(10);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(11);
+    test_mpeg_empty_put_closes_a_feed_short_of_the_header(12);
+    test_mpeg_empty_put_closes_a_feed_short_of_the_header(13);
+    test_mpeg_empty_put_closes_a_feed_short_of_the_header(14);
     test_h264_reopen_after_end(1);
     test_h264_reopen_after_end(0);
     test_mpeg_put_rereads_ring_after_callback();
