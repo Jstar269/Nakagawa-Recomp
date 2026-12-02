@@ -142,6 +142,34 @@ class AnalysisIrTests(unittest.TestCase):
         slot = next(i for i in ir["instructions"] if i["address"] == 0x1008)
         self.assertEqual(slot["delay_slot_of"], 0x1004)
 
+    def test_delay_slot_annulment_survives_the_ir_round_trip(self):
+        slot_address = BASE + 0x14
+        field = "delay_slot_annulled_when_not_taken"
+        likely = CALL_LOOP_WORDS[:4] + (0x5485FFFE,) + CALL_LOOP_WORDS[5:]  # bnel a0, a1, 0x100c
+        for words, annulled in ((CALL_LOOP_WORDS, False), (likely, True)):
+            with self.subTest(annulled=annulled):
+                report = self._report(words, f"annulled-{annulled}")
+                report_slot = next(i for i in report["instructions"] if i["address"] == slot_address)
+                self.assertIs(report_slot[field], annulled)
+
+                ir = analysis_ir.load_ir(analysis_ir.canonical_json(analysis_ir.build_ir(report)))
+                instructions = {i["address"]: i for i in ir["instructions"]}
+                slot = instructions[slot_address]
+                self.assertEqual(slot["delay_slot_of"], BASE + 0x10)
+                self.assertIs(slot[field], annulled)
+                self.assertIs(instructions[BASE + 0x10][field], False)
+                self.assertEqual(analysis_ir.ownership_parity(ir, report), [])
+
+                delay_line = "  delay slot of 0x00001010"
+                if annulled:
+                    delay_line += " (annulled when the branch is not taken)"
+                self.assertIn(delay_line, analysis_ir.explain(ir, slot_address))
+
+                # Existing v1 IR on disk omitted this field.
+                del slot[field]
+                legacy = analysis_ir.load_ir(analysis_ir.canonical_json(ir))
+                self.assertIn("  delay slot of 0x00001010", analysis_ir.explain(legacy, slot_address))
+
     def test_codegen_report_ignores_ambient_title_spans(self):
         baseline = self._report(CALL_LOOP_WORDS, "clean-environment")
         with mock.patch.dict(os.environ, {"TITLE_EXTRA_SPANS": "0x2000,0x2008"}):
