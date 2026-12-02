@@ -147,6 +147,13 @@ class TestSubprocessBound(unittest.TestCase):
 class TestEnhancementPackageSchema(unittest.TestCase):
     """Test enhancement package schema validation and fail-closed rules."""
 
+    def test_non_utf8_package_has_a_named_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "malformed.json"
+            path.write_bytes(b'{"id":"\xff"}')
+            with self.assertRaisesRegex(EnhancementPackageError, "Package JSON is not valid UTF-8"):
+                load_package(path)
+
     def setUp(self) -> None:
         self.valid_presentation_pkg: dict[str, Any] = {
             "schema_version": 1,

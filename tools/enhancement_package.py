@@ -451,6 +451,8 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
             data = json.load(f, object_pairs_hook=(
                 _unique_package_members if reject_duplicate_keys else None
             ))
+    except UnicodeDecodeError as exc:
+        raise EnhancementPackageError(f"Package JSON is not valid UTF-8 in {package_path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise EnhancementPackageError(f"Failed to parse JSON in {package_path}: {exc}") from exc
     if not isinstance(data, dict):
