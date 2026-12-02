@@ -19,7 +19,11 @@
  * NK_PSP_ERR_FIRMWARE before any key lookup.  Two of those tags are also the
  * tags of library modules games ship on their own disc; only
  * nk_container_decrypt_disc_member, which reads the file out of the game's
- * disc image itself, opens them (issue #3235).
+ * disc image itself, opens them (issue #3235).  Bytes the caller holds are
+ * also refused when their ~PSP header declares the VSH attribute (bit 0x0800
+ * of the module attribute at 0x04; issue #3485): nk_container_probe and
+ * nk_container_decrypt refuse it, nk_container_decrypt_disc_member judges a
+ * file it read from a disc image by its tag and path.
  */
 
 #ifndef NK_PSP_CONTAINER_H
@@ -101,7 +105,8 @@ int nk_container_decrypt(NkPspCtx *ctx, const uint8_t *data, size_t size,
  *     decrypt mode 4) and it is not inside a PBP package.  The KeyStore must
  *     hold those recipes (nk_keystore_load_builtin_disc_libraries).
  * Every other firmware form and tag is refused exactly as
- * nk_container_decrypt refuses it.
+ * nk_container_decrypt refuses it.  The VSH-attribute rule for bytes the
+ * caller holds does not apply to a file this call read from the image.
  */
 int nk_container_decrypt_disc_member(NkPspCtx *ctx, const NkPsarSource *disc,
                                      const char *member_path, uint8_t **out,

@@ -579,6 +579,23 @@ def _dir_record(name: bytes, extent_lba: int, size_bytes: int, is_dir: bool) -> 
     return bytes(rec)
 
 
+def _write_directory_image(path: Path, sector_count: int, directories: dict[int, list[bytes]]) -> None:
+    """Write an image whose root directory is the one-sector extent at LBA 18, with each
+    of ``directories`` (LBA: records) packed into its sector."""
+    sector = 2048
+    image = bytearray(sector_count * sector)
+    pvd = 16 * sector
+    image[pvd:pvd + 7] = b"\x01CD001\x01"
+    image[pvd + 156:pvd + 190] = _dir_record(b"\0", 18, sector, True)
+    image[17 * sector:17 * sector + 7] = b"\xffCD001\x01"
+    for lba, records in directories.items():
+        payload = b"".join(records)
+        if len(payload) > sector:
+            raise ValueError("a fixture directory must fit one sector")
+        image[lba * sector:lba * sector + len(payload)] = payload
+    path.write_bytes(image)
+
+
 def create_custom_sfo_iso(path: Path, sfo_bytes: bytes, volume_id: str = "CUSTOM_VOL") -> None:
     create_test_iso(path, volume_id=volume_id, sfo_bytes=sfo_bytes)
 
@@ -1431,6 +1448,137 @@ int main(int argc, char **argv) {
             iso_file, {"modules": declared}, work / "package", None,
         )
         self.assertEqual((copied / f"{extents[1]}.prx").read_bytes(), prx)
+
+    def _archive_of_prx_headers(
+        self, sectors: int, header_sectors: tuple[int, ...] | range, *,
+        image_sectors: int | None = None, table_only: bool = False,
+    ) -> bytes:
+        """A disc file of ``sectors`` sectors where each of ``header_sectors`` starts a PRX.
+
+        Each image is ``image_sectors`` long, or runs to the end of the file, and ends with
+        its section table: one string-table section. With ``table_only`` a header is no
+        module: its program table fills the image and the layout rule refuses it, after
+        reading that table."""
+        archive = bytearray(sectors * 2048)
+        for sector in header_sectors:
+            start = sector * 2048
+            image_size = (image_sectors or sectors - sector) * 2048
+            prx = bytearray(self._build_prx_without_module_info())
+            struct.pack_into("<I", prx, 0x20, image_size - 40)
+            struct.pack_into("<HH", prx, 0x2E, 40, 1)
+            if table_only:
+                struct.pack_into("<H", prx, 0x2C, (image_size - 52 - 40) // 32)
+                del prx[52:]
+            archive[start:start + len(prx)] = prx
+            archive[start + image_size - 40:start + image_size] = struct.pack(
+                "<10I", 0, 3, 0, 0, 84, 4, 0, 0, 1, 0)
+        return bytes(archive)
+
+    @contextlib.contextmanager
+    def _counted_extent_reads(self):
+        """Counts the bytes module discovery asks the disc image for, in a one-item list.
+
+        nk_cli and the layout rule in iso_inspect each hold the reader under their own name."""
+        requested = [0]
+        read_extent = iso_inspect._read_iso_extent
+
+        def counted(stream, file_size: int, lba: int, size: int, offset: int, count: int) -> bytes:
+            requested[0] += count
+            data: bytes = read_extent(stream, file_size, lba, size, offset, count)
+            return data
+
+        with patch.object(nk_cli, "_read_iso_extent", counted), \
+                patch.object(iso_inspect, "_read_iso_extent", counted):
+            yield requested
+
+    def test_prx_headers_in_every_sector_of_a_disc_file_are_refused_by_name(self) -> None:
+        # Each header claims everything up to the end of the file, and every claimed image
+        # was read in full: about 256 MiB for this 1 MiB file, growing with the square of
+        # its size (#3420). The scan adds the claims up and refuses the file once they
+        # total more than twice its size, before it reads the next image: discovery asks
+        # for less than two file sizes more than it does for a file with no header at all.
+        # Headers that are no modules cost the same, through the layout rule's read of
+        # their program table.
+        plain_iso = self.temp_dir / "embedded-no-header.iso"
+        create_test_iso_with_module_tree(
+            plain_iso, {"PSP_GAME/USRDIR/package.rdp": bytes(512 * 2048)}, disc_id="TEST00086",
+        )
+        with self._counted_extent_reads() as plain:
+            self.assertEqual(nk_cli._discover_iso_module_candidates(plain_iso, "EBOOT.BIN"), [])
+        for table_only in (False, True):
+            with self.subTest(table_only=table_only):
+                archive = self._archive_of_prx_headers(512, range(1, 512), table_only=table_only)
+                iso_file = self.temp_dir / f"embedded-every-sector-{table_only}.iso"
+                create_test_iso_with_module_tree(
+                    iso_file, {"PSP_GAME/USRDIR/package.rdp": archive}, disc_id="TEST00086",
+                )
+                with self._counted_extent_reads() as requested, \
+                        self.assertRaises(nk_cli.PackageBuildError) as refused:
+                    nk_cli._discover_iso_module_candidates(iso_file, "EBOOT.BIN")
+                self.assertLessEqual(requested[0], plain[0] + 2 * len(archive))
+                self.assertRegex(
+                    str(refused.exception),
+                    r"DISC_MODULE_EMBEDDED_OVERLAP: .*PSP_GAME/USRDIR/package\.rdp claim images "
+                    r"that total more than 2 times its 1048576 bytes",
+                )
+                # The bring-up report keeps the refusal's name and the file it names.
+                self.assertEqual(
+                    nk_cli._bringup_import_failure(refused.exception, {}),
+                    ("GUEST_MODULE_DISCOVERY_FAILED", [308], str(refused.exception)),
+                )
+
+    def test_prx_images_totalling_twice_their_disc_file_are_still_declared(self) -> None:
+        # The edge of that refusal. In a six-sector file, the images that start at sectors
+        # 1, 2 and 3 and run to its end total exactly twice its size: all three are
+        # declared, in each of two such files, since the total is one file's. One more
+        # header, in the last sector, takes it past the limit. The scan reads two sectors
+        # at a time here, so the total has to carry from one read to the next.
+        sizes = [(6 - sector) * 2048 for sector in (1, 2, 3)]
+        self.assertEqual(sum(sizes), 2 * 6 * 2048)
+        at_the_limit = self.temp_dir / "embedded-at-the-limit.iso"
+        archive = self._archive_of_prx_headers(6, (1, 2, 3))
+        create_test_iso_with_module_tree(
+            at_the_limit,
+            {"PSP_GAME/USRDIR/package.rdp": archive, "PSP_GAME/USRDIR/second.rdp": archive},
+            disc_id="TEST00087",
+        )
+        with patch.object(nk_cli, "_SECTOR_SCAN_BYTES", 2 * 2048):
+            candidates = nk_cli._discover_iso_module_candidates(at_the_limit, "EBOOT.BIN")
+        self.assertEqual([(c["kind"], c["entry"].size) for c in candidates],
+                         [("plain-elf", size) for size in sizes] * 2)
+        past_the_limit = self.temp_dir / "embedded-past-the-limit.iso"
+        create_test_iso_with_module_tree(
+            past_the_limit,
+            {"PSP_GAME/USRDIR/package.rdp": self._archive_of_prx_headers(6, (1, 2, 3, 5))},
+            disc_id="TEST00088",
+        )
+        with patch.object(nk_cli, "_SECTOR_SCAN_BYTES", 2 * 2048), \
+                self.assertRaisesRegex(nk_cli.PackageBuildError, "DISC_MODULE_EMBEDDED_OVERLAP"):
+            nk_cli._discover_iso_module_candidates(past_the_limit, "EBOOT.BIN")
+        # Headers the layout rule refuses are charged the same and declare nothing.
+        no_modules = self.temp_dir / "embedded-no-modules.iso"
+        create_test_iso_with_module_tree(
+            no_modules,
+            {"PSP_GAME/USRDIR/package.rdp":
+             self._archive_of_prx_headers(6, (1, 2, 3), table_only=True)},
+            disc_id="TEST00087",
+        )
+        self.assertEqual(nk_cli._discover_iso_module_candidates(no_modules, "EBOOT.BIN"), [])
+
+    def test_separate_prx_images_are_charged_their_own_size(self) -> None:
+        # Seven one-sector modules in an eight-sector file claim seven sectors, not the 28
+        # that the room after each header adds up to: an archive of separate modules is
+        # declared whole.
+        iso_file = self.temp_dir / "embedded-separate.iso"
+        create_test_iso_with_module_tree(
+            iso_file,
+            {"PSP_GAME/USRDIR/package.rdp":
+             self._archive_of_prx_headers(8, range(1, 8), image_sectors=1)},
+            disc_id="TEST00086",
+        )
+        candidates = nk_cli._discover_iso_module_candidates(iso_file, "EBOOT.BIN")
+        self.assertEqual([(c["kind"], c["entry"].size) for c in candidates],
+                         [("plain-elf", 2048)] * 7)
 
     def test_code_overlay_is_found_by_its_magic_and_declared_runtime_placed(self) -> None:
         # A game's own code overlays (MWo3) are found by their magic whatever their file
@@ -5657,6 +5805,51 @@ class GuestModuleElfRuleTests(unittest.TestCase):
         )
 
         self.assertEqual(checklist["results"][0]["reason"], "encrypted")
+
+    def test_module_walk_refuses_a_directory_naming_its_own_extent(self) -> None:
+        # SYSDIR holds 60 directories that each name SYSDIR's own extent (#3425).
+        iso = self.temp_dir / "cyclic-module-directory.iso"
+        _write_directory_image(iso, 21, {
+            18: [_dir_record(b"\0", 18, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"PSP_GAME", 19, 2048, True)],
+            19: [_dir_record(b"\0", 19, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"SYSDIR", 20, 2048, True)],
+            20: [_dir_record(b"A", 20, 2048, True)] * 60,
+        })
+        original_read_directory = iso_inspect._read_iso_directory_entries
+        reads = 0
+
+        def counted_read_directory(*args, **kwargs):
+            nonlocal reads
+            reads += 1
+            return original_read_directory(*args, **kwargs)
+
+        with patch.object(
+            iso_inspect, "_read_iso_directory_entries", side_effect=counted_read_directory
+        ), self.assertRaisesRegex(
+            IsoInspectionError, "DISC_MODULE_TREE_INVALID: module directory PSP_GAME/SYSDIR/A "
+        ):
+            list(iso_inspect.walk_disc_module_entries(iso))
+        self.assertLessEqual(reads, 4)
+
+    def test_module_walk_lists_sibling_directories_sharing_an_extent(self) -> None:
+        # Two siblings naming one extent are not a cycle: both are walked.
+        iso = self.temp_dir / "shared-module-directory.iso"
+        _write_directory_image(iso, 24, {
+            18: [_dir_record(b"\0", 18, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"PSP_GAME", 19, 2048, True)],
+            19: [_dir_record(b"\0", 19, 2048, True), _dir_record(b"\1", 18, 2048, True),
+                 _dir_record(b"USRDIR", 20, 2048, True)],
+            20: [_dir_record(b"\0", 20, 2048, True), _dir_record(b"\1", 19, 2048, True),
+                 _dir_record(b"X", 21, 2048, True), _dir_record(b"Y", 21, 2048, True)],
+            21: [_dir_record(b"\0", 21, 2048, True), _dir_record(b"\1", 20, 2048, True),
+                 _dir_record(b"M.PRX;1", 22, 4, False)],
+        })
+        walked = [
+            "/".join(directory + (entry.name,))
+            for directory, entry in iso_inspect.walk_disc_module_entries(iso)
+        ]
+        self.assertEqual(walked, ["PSP_GAME/USRDIR/X/M.PRX", "PSP_GAME/USRDIR/Y/M.PRX"])
 
     def test_module_walk_reads_each_directory_from_one_open_iso_stream(self) -> None:
         iso = self.temp_dir / "single-stream-module-walk.iso"

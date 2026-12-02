@@ -604,6 +604,53 @@ def install_items(
     )
 
 
+# The files pacman keeps in its own database rather than installing: an MSYS2 package
+# carries them at its archive root. Unpacking without pacman must not leave them in the
+# shared prefix, where each package would overwrite the previous one's (#3450).
+PACKAGE_METADATA_MEMBERS = (".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL")
+
+
+def _package_record(item: dict, payload: Path) -> dict | None:
+    """Record an unpacked MSYS2 package's own name and version and the DLLs it installed.
+
+    The pinned toolchain is unpacked without pacman, so it has no pacman database for
+    tools/package_notices.py to read a copied DLL's package version from (#3450). This
+    takes the name and version from the package's ``.PKGINFO`` (the same values pacman
+    would record), refuses a package that is not the pinned one, and records the SHA-256
+    of every ``.dll`` it installs, keyed by its path under the msys64 prefix, so a DLL is
+    tied to the package that installed it by its bytes. pacman's metadata files are
+    removed from the payload. Returns None for an archive with no ``.PKGINFO``.
+    """
+    pkginfo = payload / ".PKGINFO"
+    record: dict | None = None
+    if pkginfo.is_file() and not pkginfo.is_symlink():
+        values: dict[str, str] = {}
+        for line in pkginfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, separator, value = line.partition(" = ")
+            if separator and not key.startswith("#") and key.strip() not in values:
+                values[key.strip()] = value.strip()
+        name, version = values.get("pkgname", ""), values.get("pkgver", "")
+        expected = (item.get("name", item["id"]), item["version"])
+        if (name, version) != expected:
+            raise PrerequisiteFetchError(
+                f"PACKAGE_METADATA_MISMATCH: {item['id']} unpacked as {name or '?'} "
+                f"{version or '?'}, not the pinned {expected[0]} {expected[1]}."
+            )
+        dlls: dict[str, str] = {}
+        for directory, dirnames, filenames in os.walk(payload):
+            dirnames.sort()
+            for filename in sorted(filenames):
+                path = Path(directory) / filename
+                if filename.lower().endswith(".dll") and path.is_file():
+                    dlls[path.relative_to(payload).as_posix()] = _sha256_file(path)
+        record = {"name": name, "version": version, "dlls": dlls}
+    for member in PACKAGE_METADATA_MEMBERS:
+        metadata = payload / member
+        if metadata.is_file() or metadata.is_symlink():
+            metadata.unlink()
+    return record
+
+
 def _install_artifacts(
     manifest: dict,
     install_root: Path,
@@ -672,6 +719,8 @@ def _install_artifacts(
                 raise PrerequisiteFetchError(f"MANIFEST_INVALID: unsupported archive format {format_name!r}.")
             if cancelled and cancelled():
                 raise PrerequisiteFetchError("INSTALL_CANCELLED: extraction cancelled by the user.")
+            package = (_package_record(item, staged_payload)
+                       if format_name in {"tar.gz", "tar.zst"} else None)
             # The native player has already hash-verified and installed this archive
             # before launching its embedded Python. Replacing that running executable
             # or its loaded OpenSSL DLLs fails on Windows, so verify the cached archive
@@ -696,6 +745,8 @@ def _install_artifacts(
                         if install_root in archive.parents else archive.name),
             "notices": notice_paths,
         }
+        if package is not None:
+            records[item["id"]]["package"] = package
         if record_each:
             _write_install_record(install_root / "installed.json", {
                 "schema_version": 1,
@@ -970,6 +1021,23 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
     unlisted = sorted(set(bundle_files) - set(listed))
     if unlisted:
         raise PrerequisiteFetchError(f"BUNDLE_INVALID: {unlisted[0]} is not in the file inventory.")
+    # The package records tools/package_notices.py reads in place of a pacman database
+    # (#3450) must name the pinned package and the exact bytes the bundle ships.
+    for item_id, item in ready.items():
+        package = installed[item_id].get("package")
+        if package is None:
+            continue
+        dlls = package.get("dlls") if isinstance(package, dict) else None
+        if (not isinstance(dlls, dict) or package.get("name") != item.get("name", item_id)
+                or package.get("version") != item["version"]):
+            raise PrerequisiteFetchError(
+                f"BUNDLE_INVALID: the package record of {item_id} does not name the pinned package."
+            )
+        for relative, digest in dlls.items():
+            if listed.get(f"msys64/{relative}", ("",))[0] != digest:
+                raise PrerequisiteFetchError(
+                    f"BUNDLE_INVALID: msys64/{relative} is not the DLL {item_id} installed."
+                )
     if (BUNDLE_SOURCE_NOTICE not in listed or (bundle_root / BUNDLE_SOURCE_NOTICE).read_bytes()
             != _source_notice(manifest_bytes, manifest, sources).encode("utf-8")):
         raise PrerequisiteFetchError(f"BUNDLE_INVALID: {BUNDLE_SOURCE_NOTICE} does not name the pinned sources.")

@@ -164,13 +164,13 @@ static void check_page_fixes(const char *path, const GeState *initial, const GeS
     assert(file_size(path) < 0);
 
     /* A fixture whose page lies in a VRAM mirror is refused: replay would write it over the
-     * eager VRAM copy. The page record follows the header, both states, the list, the depth
-     * buffer and the VRAM. */
+     * eager VRAM copy. The page record follows the header, both states, the list, its run
+     * record, the depth buffer and the VRAM. */
     GeState state = *initial;
     assert(ge_capture_begin(path, 5, 0x00123000u, &state, zbuf));
     ge_capture_note_memory(0x08320000u, 4);
     assert(ge_capture_end(final));
-    long page_record = 68L + 2L * (long)sizeof(GeState) + 4L +
+    long page_record = 68L + 2L * (long)sizeof(GeState) + 4L + (long)sizeof(GeCaptureRun) +
                        (long)(GE_CAPTURE_ZBUF_WORDS * 2u) + (long)GE_CAPTURE_VRAM_SIZE;
     assert(file_size(path) == page_record + 4L + (long)GE_CAPTURE_PAGE_SIZE);
     FILE *file = fopen(path, "r+b");
@@ -201,6 +201,139 @@ static void check_state_validation(const char *path, const GeState *initial, con
     assert(capture_with(path, initial, final, run_nothing) == 1);
     assert(ge_capture_load(path, &fixture));
     ge_capture_free(&fixture);
+    remove(path);
+}
+
+static uint8_t *read_file(const char *path, long *size) {
+    *size = file_size(path);
+    assert(*size > 0);
+    uint8_t *bytes = (uint8_t *)malloc((size_t)*size);
+    FILE *file = fopen(path, "rb");
+    assert(bytes && file && fread(bytes, 1, (size_t)*size, file) == (size_t)*size);
+    fclose(file);
+    return bytes;
+}
+
+static void write_file(const char *path, const uint8_t *head, long head_size,
+                       const uint8_t *rest, long rest_size) {
+    FILE *file = fopen(path, "wb");
+    assert(file && fwrite(head, 1, (size_t)head_size, file) == (size_t)head_size);
+    assert(fwrite(rest, 1, (size_t)rest_size, file) == (size_t)rest_size);
+    assert(fclose(file) == 0);
+}
+
+/* Whether the fixture loads with run record `index` replaced by `run`. */
+static int loads_with_run(const char *path, const uint8_t *bytes, long size, long runs_at,
+                          uint32_t index, const GeCaptureRun *run) {
+    uint8_t *copy = (uint8_t *)malloc((size_t)size);
+    assert(copy);
+    memcpy(copy, bytes, (size_t)size);
+    memcpy(copy + runs_at + (long)index * (long)sizeof(*run), run, sizeof(*run));
+    write_file(path, copy, size, copy, 0);
+    free(copy);
+    GeCaptureFixture fixture;
+    int loaded = ge_capture_load(path, &fixture);
+    if (loaded) ge_capture_free(&fixture);
+    return loaded;
+}
+
+/* #3476: the capture records each GE run of the frame with its stall address and where it
+ * stopped, so a replay stops a stalled list where the live GE did. A version 2 fixture, which
+ * has no run records, still loads: each of its lists is a run with nothing recorded. */
+static void check_run_records(const char *path, const GeState *initial, const GeState *final) {
+    const uint32_t list = 0x08350000u, first = list + 0x38u, second = list + 0x40u;
+    /* The stall address may spell the word through the uncached mirror (ge.c compares 28 bits). */
+    const uint32_t second_stall = second | 0x40000000u;
+    assert(ge_capture_begin(path, 9, list, initial, zbuf));
+    ge_capture_note_stall(first);
+    ge_capture_note_run_end(first, 14u);            /* stalled part-way */
+    ge_capture_note_run_end(0u, 99u);               /* a run ends once: this changes nothing */
+    assert(ge_capture_add_resume(first));           /* the stall address moved: the list goes on */
+    ge_capture_note_stall(second_stall);
+    ge_capture_note_run_end(second, 2u);            /* and stalls again, for the rest of the frame */
+    assert(ge_capture_add_list(0x08360000u));       /* a list that reaches its END */
+    ge_capture_note_stall(0u);
+    ge_capture_note_run_end(0u, 7u);
+    assert(ge_capture_add_resume(0x08370010u));     /* no run of this capture stopped there */
+    ge_capture_note_run_end(0u, (uint64_t)UINT32_MAX + 5u);
+    assert(ge_capture_add_resume(second_stall));    /* the same word as `second`, other mirror */
+    assert(ge_capture_add_list(0x08380000u));       /* no end noted */
+    assert(ge_capture_end(final));
+
+    GeCaptureFixture f;
+    assert(ge_capture_load(path, &f));
+    assert(f.list_count == 6 && f.runs);
+    assert(f.list_addrs[0] == list && f.runs[0].stall_addr == first &&
+           f.runs[0].end_addr == first && f.runs[0].commands == 14u &&
+           f.runs[0].flags == GE_CAPTURE_RUN_ENDED);
+    assert(f.list_addrs[1] == first && f.runs[1].stall_addr == second_stall &&
+           f.runs[1].end_addr == second && f.runs[1].commands == 2u &&
+           f.runs[1].flags == (GE_CAPTURE_RUN_RESUME | GE_CAPTURE_RUN_ENDED));
+    assert(f.list_addrs[2] == 0x08360000u && f.runs[2].stall_addr == 0u &&
+           f.runs[2].end_addr == 0u && f.runs[2].commands == 7u &&
+           f.runs[2].flags == GE_CAPTURE_RUN_ENDED);
+    /* A resume of a list that stopped before the capture began is a replay start. */
+    assert(f.list_addrs[3] == 0x08370010u && f.runs[3].flags == GE_CAPTURE_RUN_ENDED &&
+           f.runs[3].commands == UINT32_MAX);
+    assert(f.list_addrs[4] == second_stall && f.runs[4].flags == GE_CAPTURE_RUN_RESUME);
+    assert(f.list_addrs[5] == 0x08380000u && f.runs[5].flags == 0u &&
+           f.runs[5].end_addr == 0u && f.runs[5].commands == 0u);
+    ge_capture_free(&f);
+
+    long size = 0;
+    uint8_t *bytes = read_file(path, &size);
+    const long lists_at = 68L + 2L * (long)sizeof(GeState);
+    const long runs_at = lists_at + 6L * 4L, runs_size = 6L * (long)sizeof(GeCaptureRun);
+    assert(memcmp(bytes, "NGEF0003", 8) == 0 && bytes[8] == 3);
+
+    /* A run record the capture could not have written is refused. */
+    GeCaptureRun run = { first, first, 14u, GE_CAPTURE_RUN_ENDED };
+    assert(loads_with_run(path, bytes, size, runs_at, 0u, &run));
+    run.flags = GE_CAPTURE_RUN_ENDED | 4u;                      /* a flag that does not exist */
+    assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
+    run.flags = GE_CAPTURE_RUN_ENDED | GE_CAPTURE_RUN_RESUME;   /* the first run resumes nothing */
+    assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
+    assert(loads_with_run(path, bytes, size, runs_at, 1u, &run));
+    run.flags = GE_CAPTURE_RUN_ENDED;
+    run.end_addr = first + 2u;                                  /* not a command word */
+    assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
+    run.end_addr = 0x0c000000u;                                 /* past the arena */
+    assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
+    run.end_addr = first;
+    run.flags = 0u;                                             /* an end with no end recorded */
+    assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
+
+    /* The same fixture as version 2 wrote it: the old magic and version, no run records. */
+    uint8_t *old = (uint8_t *)malloc((size_t)size);
+    assert(old);
+    memcpy(old, bytes, (size_t)size);
+    old[7] = '2';
+    old[8] = 2;
+    write_file(path, old, runs_at, old + runs_at + runs_size, size - runs_at - runs_size);
+    assert(ge_capture_load(path, &f));
+    assert(f.list_count == 6 && f.runs && f.list_addrs[1] == first && f.page_count == 0);
+    for (uint32_t i = 0; i < f.list_count; i++)
+        assert(f.runs[i].stall_addr == 0u && f.runs[i].end_addr == 0u &&
+               f.runs[i].commands == 0u && f.runs[i].flags == 0u);
+    assert(!memcmp(&f.final_state, final, sizeof(*final)));
+    ge_capture_free(&f);
+    /* Version 2 bytes with the run records left in do not load as version 2, and the magic
+     * and the version must name the same layout. */
+    write_file(path, old, size, old, 0);
+    assert(!ge_capture_load(path, &f));
+    old[7] = '3';
+    write_file(path, old, size, old, 0);            /* magic 3, version 2 */
+    assert(!ge_capture_load(path, &f));
+    old[7] = '2';
+    old[8] = 3;
+    write_file(path, old, size, old, 0);            /* magic 2, version 3 */
+    assert(!ge_capture_load(path, &f));
+    old[7] = '3';
+    old[8] = 4;
+    write_file(path, old, size, old, 0);            /* a version this build does not know */
+    assert(!ge_capture_load(path, &f));
+    free(old);
+    free(bytes);
     remove(path);
 }
 
@@ -240,6 +373,8 @@ int main(int argc, char **argv) {
     assert(ge_capture_load(argv[1], &fixture));
     assert(fixture.frame == 77 && fixture.list_count == 2);
     assert(fixture.list_addrs[0] == 0x00123008u && fixture.list_addrs[1] == 0x00124008u);
+    /* Lists recorded with no run notes carry empty run records: a replay runs each to its END. */
+    assert(fixture.runs && fixture.runs[0].flags == 0u && fixture.runs[1].flags == 0u);
     assert(fixture.page_count == 3);
     assert(!memcmp(&fixture.final_state, &final, sizeof(final)));   /* end()'s state, not begin()'s */
     memset(SR_HOST(GE_CAPTURE_VRAM_BASE), 0, GE_CAPTURE_VRAM_SIZE);
@@ -258,6 +393,7 @@ int main(int argc, char **argv) {
     check_page_fixes(argv[1], &initial, &final);
     check_cached_reads(argv[1], &initial, &final);
     check_state_validation(argv[1], &initial, &final);
+    check_run_records(argv[1], &initial, &final);
     free(arena);
     puts("ge capture selftest: OK");
     return 0;

@@ -1714,6 +1714,50 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     return frozenset(guest), frozenset(exits), frozenset(foreign)
 
 
+def _frame_walk_discarded(elf, insns, options):
+    """True when emit_function is certain to throw away the frame walk's answer for a body of a
+    runtime-placed module (#3462), so it need not run.
+
+    Its word loop is certain to refuse the body when some word of it is a transfer other than
+    `eret` whose delay slot holds a transfer (is_control) or cannot be read. The loop meets that
+    word either as a transfer, and delay_slot_lines refuses its slot ("control in delay slot",
+    "unreadable delay slot"), or as the slot of the transfer before it, and delay_slot_lines
+    refuses the word itself. AddressSpace.instruction_word gives such a word back unchanged or
+    refuses it, so the raw words decide. An earlier word may refuse first; that is the refusal
+    either way, because what the loop refuses, and in what order, never depends on the walk's
+    answer: guest_exits, resumable, stack_census and sp_kept only choose the text of an exit, and
+    the $sp-load checks only wrap a line's text. Register promotion reads the checks too (it never
+    promotes a checked word), and its try_line and flush count what they do in PROMOTION_STATS,
+    which outlives a refusal (the CODEGEN_PROMOTION line), so a body it may promote keeps the walk.
+    Nothing else of the answer outlives a refusal in a runtime-placed module: GUEST_SP_ENTRIES
+    records primary-image entries only.
+
+    The walk itself can refuse in one place, the relocation of a pseudo-direct `jal .+8`
+    (AddressSpace.unrelocated_jump), and it meets the words in its own order. A body with such a
+    word whose relocation is refused keeps the walk, so a refusal there comes first as before.
+    """
+    space = ADDRESS_SPACE
+    if not space.runtime_module or options.promote_registers:
+        return False
+    walk_may_refuse = space.relocations is not None and space.relocations.relocatable
+    refused = False
+    for addr in insns:
+        w = read32(elf, addr)
+        if w is None or not is_control(w) or is_eret(w):
+            continue
+        if walk_may_refuse and is_jal_pc_read(addr, w):
+            try:
+                space.unrelocated_jump(addr)
+            except Unsupported:
+                return False
+        if not refused:
+            slot = read32(elf, addr + 4)
+            refused = slot is None or is_control(slot)
+            if refused and not walk_may_refuse:
+                return True
+    return refused
+
+
 def guest_owns_entry_sp(elf, start, insns, labels):
     """True when some exit of a body leaves $sp as the guest set it (guest_sp_exits)."""
     return bool(guest_sp_exits(elf, start, insns, labels))
@@ -5293,9 +5337,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             elf, start, ranges, known, resume_owners=resume_owners,
             dispatch_boundaries=dispatch_boundaries, options=options)
     insns, labels, continuations = flow
-    # An exit that a load of $sp reaches leaves $sp to the guest, as a resume body's do.
-    guest_exits, exits, foreign_loads = (frozenset(), frozenset(), frozenset()) if resumable \
-        else _sp_exit_walk(elf, start, insns, labels)
+    # An exit that a load of $sp reaches leaves $sp to the guest, as a resume body's do. A body
+    # whose emission is certain to be refused gives the same refusal without the walk.
+    guest_exits, exits, foreign_loads = (
+        (frozenset(), frozenset(), frozenset())
+        if resumable or _frame_walk_discarded(elf, insns, options)
+        else _sp_exit_walk(elf, start, insns, labels))
     # Whether a $sp load left the frame is known only when it runs (#1935): a body with
     # guest-owned exits keeps its entry $sp and checks each such load. A TAIL record owes the
     # restore exactly when every load it ran was an alloca free, and releases the restores
@@ -5937,7 +5984,11 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
             layout = code_overlay_layout(data)
             module.overlay_check_len = layout.check_bytes
             module.overlay_check_fnv1a64 = fnv1a64(data[:layout.check_bytes])
-        data = code_overlay_elf(data)
+        try:
+            data = code_overlay_elf(data)
+        except ValueError as exc:
+            module.unsupported_reason = f"code overlay cannot be translated: {exc}"
+            return module
     try:
         relocations = prx_reloc_model.model_relocations(data, name)
     except prx_reloc_model.RelocationModelError as exc:
@@ -6456,6 +6507,37 @@ def shared_library_source_text(module, texts, options=None):
     return "\n".join(lines) + "\n" + "\n\n".join(texts) + "\n"
 
 
+def _replace_if_changed(staged, path):
+    """Move ``staged`` over ``path`` unless ``path`` already holds the same bytes.
+
+    A regeneration rewrites every chunk, and Make rebuilds each chunk object from its source
+    and the shared header, so keeping a file whose bytes are unchanged keeps its time and
+    recompiles only the units that did change (#3399). Returns whether ``path`` was replaced.
+    """
+    try:
+        with open(path, "rb") as current, open(staged, "rb") as fresh:
+            same = current.read() == fresh.read()
+    except FileNotFoundError:
+        same = False
+    if same:
+        os.remove(staged)
+        return False
+    os.replace(staged, path)
+    return True
+
+
+def _write_generated(path, text):
+    """Write generated ASCII ``text`` to ``path`` through a staged copy, keeping an identical file."""
+    staged = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(staged, "w", encoding="ascii", newline="\n") as f:
+            f.write(text)
+        return _replace_if_changed(staged, path)
+    finally:
+        if os.path.exists(staged):
+            os.remove(staged)
+
+
 def write_shared_library_sources(out_dir, module_translations, options=None):
     """Write each shared module's translation units and remove ones a previous run left.
 
@@ -6471,8 +6553,8 @@ def write_shared_library_sources(out_dir, module_translations, options=None):
             row = fallback_unit_row(name[:-2], texts)
             if row is not None:
                 fallbacks.append(row)
-            with open(os.path.join(out_dir, name), "w", encoding="ascii", newline="\n") as f:
-                f.write(shared_library_source_text(module, texts, options=options))
+            _write_generated(os.path.join(out_dir, name),
+                             shared_library_source_text(module, texts, options=options))
     for entry in os.listdir(out_dir):
         stem, suffix = os.path.splitext(entry)
         source = stem + ".c"
@@ -7534,14 +7616,12 @@ def _write_chunks(base_name, boundaries, renames, backend, llvm_lowered, llvm_fa
                     parts.append(f"    sr_resume_register_body(0x{a_val:08x}u, "
                                  f"{prefix}_{a_val:08x});\n")
         parts.append("}\n")
-        with open(f"{base_name}_{i}.c", "w", encoding="ascii", newline="\n") as f:
-            f.write(rename_generated_entries("".join(parts), renames))
+        _write_generated(f"{base_name}_{i}.c", rename_generated_entries("".join(parts), renames))
         llvm_bodies = [ft for ft in chunk if isinstance(ft, codegen_llvm.LLVMBody)]
         llvm_path = f"{base_name}_{i}.ll"
         if llvm_bodies:
             module = codegen_llvm.chunk_module(os.path.basename(llvm_path), llvm_bodies, renames)
-            with open(llvm_path, "w", encoding="ascii", newline="\n") as f:
-                f.write(module.render())
+            _write_generated(llvm_path, module.render())
         else:
             for stale in (llvm_path, f"{base_name}_{i}_ll.o", f"{base_name}_{i}_ll.bc"):
                 if os.path.exists(stale):
@@ -8142,7 +8222,9 @@ def _translate(argv):
     # The main Make targets publish only after every chunk, report and stale-file cleanup has
     # succeeded. Stage each file beside its destination so a failed write never truncates a
     # previously complete translation; .DELETE_ON_ERROR handles a failure between the two
-    # final replacements in mk/pipeline.mk.
+    # final replacements in mk/pipeline.mk. The shared header keeps its time when its bytes
+    # are unchanged, so the chunks that include it do not all recompile (#3399); <game>_recomp.c
+    # is always replaced, because it is the target that tells Make this run happened.
     funcs_h_tmp = f"{funcs_h_path}.tmp.{os.getpid()}"
     out_c_tmp = f"{out_c}.tmp.{os.getpid()}"
     try:
@@ -8150,7 +8232,7 @@ def _translate(argv):
                            enhancement=ENHANCEMENT_PKG_META is not None, options=options)
         with open(out_c_tmp, "w", encoding="ascii", newline="\n") as f:
             f.write(rename_generated_entries("\n".join(main_out), renames))
-        os.replace(funcs_h_tmp, funcs_h_path)
+        _replace_if_changed(funcs_h_tmp, funcs_h_path)
         os.replace(out_c_tmp, out_c)
     finally:
         for temporary in (funcs_h_tmp, out_c_tmp):

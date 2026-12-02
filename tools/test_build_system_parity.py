@@ -871,5 +871,61 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
                 self.assertTrue(target in self.hosted, f"REVIEW.md names {target}, which no hosted gate runs")
 
 
+_COUNT_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+
+
+class GpuCoherenceMutantWiringTests(unittest.TestCase):
+    """gpu-coherence-selftest runs every mutant target docs/CI.md says follows it (#3328).
+
+    Failing-before (review of #3310): dropping gpu-line-mutants or gpu-logic-op-mutants from the
+    recipe survived every unit test, since the catalog check only asks that each target exists.
+    """
+
+    def _recipe_make_targets(self) -> list[str]:
+        """The targets the gpu-coherence-selftest recipe runs through a recursive $(MAKE)."""
+        lines = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8").splitlines()
+        starts = [index for index, line in enumerate(lines) if line.startswith("gpu-coherence-selftest:")]
+        if len(starts) != 1:
+            raise AssertionError(f"mk/selftests.mk has {len(starts)} gpu-coherence-selftest rules, not one")
+        targets = []
+        for line in lines[starts[0] + 1:]:
+            if not line.startswith("\t"):
+                break
+            match = re.match(r"\t@?\$\(MAKE\)(?:\s+-\S+)*\s+([a-z0-9-]+)", line)
+            if match is not None:
+                self.assertNotIn("||", line, f"gpu-coherence-selftest must propagate failures: {line.strip()}")
+                targets.append(match.group(1))
+        return targets
+
+    @staticmethod
+    def _documented_mutant_targets() -> tuple[int, list[str]]:
+        """The count and the names in docs/CI.md's "N mutant targets follow" passage."""
+        text = (ROOT / "docs/CI.md").read_text(encoding="utf-8")
+        match = re.search(r"(?s)\b([A-Za-z]+)\s+mutant\s+targets\s+follow\b(.*?)"
+                          r"\sA\s+mutant\s+target\s+that\s+gets\s+exit\s+77", text)
+        if match is None:
+            raise AssertionError('docs/CI.md has no "<count> mutant targets follow" passage for gpu-coherence-selftest')
+        word = match.group(1).lower()
+        if word not in _COUNT_WORDS:
+            raise AssertionError(f'docs/CI.md counts the mutant targets as "{match.group(1)}", not a number word')
+        names = re.findall(r"`([a-z0-9-]+-mutants?)`", match.group(2))
+        return _COUNT_WORDS[word], names
+
+    def test_recipe_runs_every_mutant_target_ci_md_lists(self) -> None:
+        count, documented = self._documented_mutant_targets()
+        run = [target for target in self._recipe_make_targets() if target.endswith(("-mutant", "-mutants"))]
+        self.assertEqual(len(documented), len(set(documented)), f"docs/CI.md names a mutant target twice: {documented}")
+        self.assertEqual(len(documented), count,
+                         f"docs/CI.md says {count} mutant targets follow but names {len(documented)}: {documented}")
+        for target in documented:
+            with self.subTest(target=target):
+                self.assertIn(target, run, f"docs/CI.md lists {target}, which gpu-coherence-selftest does not run")
+        for target in run:
+            with self.subTest(target=target):
+                self.assertIn(target, documented, f"gpu-coherence-selftest runs {target}, which docs/CI.md does not list")
+        self.assertEqual(len(run), len(set(run)), f"gpu-coherence-selftest runs a mutant target twice: {run}")
+
+
 if __name__ == "__main__":
     unittest.main()

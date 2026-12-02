@@ -305,9 +305,33 @@ static inline int sr_ms0_classify(const char *guest, const char **rel) {
     return SR_MS0_FOREIGN;
 }
 
+/* 1 when a component of the relative Memory Stick path `rel` ends in '.' or ' ' (the
+ * component "." alone excepted, which every host form resolves alike). Windows gives such a
+ * name two host forms: the "\\?\" form sceIoMkdir and sceIoRename use keeps "X." literally,
+ * while the classic form sceIoOpen and sceIoRemove use strips the tail and addresses "X", and
+ * sceIoRmdir and sceIoChstat refuse the name (sr_vfs_is_safe_component), so the runtime could
+ * create what it then cannot open or remove (#3423). The helper is host-neutral so every
+ * host's selftest pins it; sr_ms0_resolve applies it on Windows only, as the contained layer's
+ * host rule does, because a POSIX host stores "X." as one name on every operation. */
+static inline int sr_vfs_rel_has_aliasing_tail(const char *rel) {
+    if (!rel) return 0;
+    for (const char *c = rel; *c != '\0'; ) {
+        const char *start = c;
+        while (*c != '\0' && *c != '/' && *c != '\\') c++;
+        size_t comp_len = (size_t)(c - start);
+        if (comp_len > 0u && !(comp_len == 1u && start[0] == '.') &&
+            (start[comp_len - 1u] == '.' || start[comp_len - 1u] == ' ')) {
+            return 1;
+        }
+        while (*c == '/' || *c == '\\') c++;
+    }
+    return 0;
+}
+
 /* Resolve an owned guest path under the unified Memory Stick root.
- * Returns 0 for foreign devices / NULL inputs (caller must fail closed);
- * otherwise writes the host path and returns its length (> 0). Empty or
+ * Returns 0 for foreign devices / NULL inputs and, on Windows, for a component ending in
+ * '.' or ' ' (sr_vfs_rel_has_aliasing_tail); the caller must fail closed.
+ * Otherwise writes the host path and returns its length (> 0). Empty or
  * root-only relatives resolve to the root directory itself. */
 static inline int sr_ms0_resolve(const char *root, const char *guest, char *out,
                                  size_t max, char sep) {
@@ -316,6 +340,9 @@ static inline int sr_ms0_resolve(const char *root, const char *guest, char *out,
     if (sr_ms0_classify(guest, &rel) != SR_MS0_OWNED) return 0;
     if (!rel) return 0;
     while (*rel == '/' || *rel == '\\') rel++;
+#ifdef _WIN32
+    if (sr_vfs_rel_has_aliasing_tail(rel)) return 0;
+#endif
     if (*rel == '\0') {
         size_t root_len = strlen(root);
         if (root_len + 1u > max) return 0;

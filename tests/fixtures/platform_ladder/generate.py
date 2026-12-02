@@ -1612,7 +1612,14 @@ def build_overlay_asm(spec: OverlaySpec) -> Asm:
     a.i(0x2B, 29, 31, 28)                  # sw ra, 28(sp)
     a.i(0x2B, 29, 16, 24)                  # sw s0, 24(sp)
     a.i(0x2B, 29, 17, 20)                  # sw s1, 20(sp)
-    a.rr(5, 0, 16, 0, 0x25)                # s0 = a1 (argp)
+    # The argument block reaches module_start as a copy on its own thread's stack: the
+    # module manager starts the entry with sceKernelStartThread(thid, argSize, argp) (uOFW
+    # src/kd/modulemgr/modulemgr.c, _StartModule), and sceKernelStartThread copies the
+    # block onto the new stack (recorded on a PSP: pspautotests 2ed7c9c5
+    # tests/threads/threads/start.expected, and docs/HARDWARE_ORACLE.md PSP-NULLCODE-001 for
+    # where the copy lands). So it reports
+    # through the address the block holds, as module_stop does, never into the block itself.
+    a.i(0x23, 5, 16, 0)                    # s0 = *a1: the caller's report area
     a.i(0x23, 28, 8, (OVERLAY_SEED_OFF - OVERLAY_GP_OFF) & 0xFFFF)  # lw t0, seed(gp)
     _overlay_hi_lo(a, 0x09, 9, OVERLAY_SEED_OFF)                     # t1 = &seed
     a.i(0x23, 9, 10, 0)                    # lw t2, 0(t1)
@@ -1626,7 +1633,7 @@ def build_overlay_asm(spec: OverlaySpec) -> Asm:
     a.rr(17, 0, 4, 0, 0x25)                # (delay) a0 = s1
     a.rr(17, 2, 17, 0, 0x21)               # s1 += v0
     a.call_relocated(OVERLAY_STUB_OFF)     # jal import stub (R_MIPS_26)
-    a.i(0x2B, 16, 17, 0)                   # sw s1, 0(s0)
+    a.i(0x2B, 16, 17, 0)                   # sw s1, 0(s0): the caller's report area
     _overlay_hi_lo(a, 0x09, 11, OVERLAY_SLOT_OFF)
     a.i(0x2B, 16, 11, 4)                   # sw t3, 4(s0): where the slot landed
     _overlay_hi_lo(a, 0x09, 14, OVERLAY_TAIL_OFF)                    # t6 = &tail
@@ -1802,8 +1809,9 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
 #
 # Every step stores what the guest observed into a result word -- sixteen, the
 # driver's --expect-u32 capacity. Each start/stop cycle records three: the value
-# module_start left in its argument block, the named export's answer, and the value
-# module_stop reported through its own. Both statuses of every cycle are read from a
+# module_start reported through its argument block, the named export's answer, and the
+# value module_stop reported through its own. Each block holds one word, the address the
+# entry reports into, because the entry thread gets a copy of the block. Both statuses of every cycle are read from a
 # word preset to a sentinel and OR-ed together; the final word is the completion
 # marker XOR that accumulator, so it reads OVERLAY_COMPLETE only when every start
 # and stop reported status 0.
@@ -1811,13 +1819,14 @@ OVERLAY_MAIN_BASE = 0x08804000
 OVERLAY_MAIN_ENTRY_OFF = 0x10
 OVERLAY_PATHS_OFF = 0x400            # three 0x30-byte path strings
 OVERLAY_PAD_NAME_OFF = 0x490
-OVERLAY_ARG_A1_OFF = 0x500           # each argument block is two words
+OVERLAY_ARG_A1_OFF = 0x500           # each start report area is two words
 OVERLAY_ARG_B_OFF = 0x508
 OVERLAY_ARG_C_OFF = 0x510
 OVERLAY_ARG_A2_OFF = 0x518
 OVERLAY_STATUS_OFF = 0x540
 OVERLAY_STOP_ARG_OFF = 0x560         # the word module_stop reports into
-OVERLAY_STOP_PTR_OFF = 0x580         # the argument block: one word holding that address
+OVERLAY_STOP_PTR_OFF = 0x580         # the stop argument block: one word holding that address
+OVERLAY_START_PTR_OFF = 0x590        # the start argument block: one word, the report area's address
 OVERLAY_RESULTS_OFF = 0x600
 OVERLAY_RESULT_COUNT = 16
 OVERLAY_STATUS_SENTINEL = 0xFFFFFFFF
@@ -1910,9 +1919,12 @@ def build_overlay_main(plan: Plan) -> Asm:
     def start_query_stop(uid_reg: int, arg_off: int, query_stub: int, argument: int,
                          result_index: int) -> None:
         preset_status()
+        ref(9, arg_off)
+        ref(10, OVERLAY_START_PTR_OFF)
+        a.i(0x2B, 10, 9, 0)                  # argument block = &report area
         a.rr(uid_reg, 0, 4, 0, 0x25)         # a0 = uid
-        a.i(0x09, 0, 5, 8)                   # a1 = argsize
-        ref(6, arg_off)                      # a2 = argp
+        a.i(0x09, 0, 5, 4)                   # a1 = argsize
+        ref(6, OVERLAY_START_PTR_OFF)        # a2 = argp: module_start reports through it
         ref(7, OVERLAY_STATUS_OFF)           # a3 = &status
         a.i(0x09, 0, 8, 0)                   # t0 = option (none)
         call(STUB_START)

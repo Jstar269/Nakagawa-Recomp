@@ -1045,6 +1045,8 @@ static uint64_t s_write_seq = 0;
 static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_depth_commit = 0;   /* depth_readback_to_guest copies (rtt-1x-reads) */
+static unsigned long s_cnt_target_made = 0;    /* target images made (target_color_acquire) */
+static unsigned long s_cnt_target_rekeyed = 0; /* targets that took another stride or format in place */
 static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could not evict for */
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
@@ -3567,7 +3569,8 @@ static void stats_emit(int final) {
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
             "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
-            "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d "
+            "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu "
+            "targets[made=%lu rekeyed=%lu] pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
             "movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
@@ -3575,7 +3578,7 @@ static void stats_emit(int final) {
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
             s_cnt_rtt, s_cnt_snap,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
-            s_cnt_dirty, s_cnt_xferblit, s_pipe_n, s_tex_n,
+            s_cnt_dirty, s_cnt_xferblit, s_cnt_target_made, s_cnt_target_rekeyed, s_pipe_n, s_tex_n,
             (unsigned long long)s_cnt_tex_invalidations,
             (unsigned long long)s_cnt_shadow_checks, (unsigned long long)s_cnt_shadow_hits,
             (unsigned long long)s_cnt_shadow_misses, (unsigned long long)s_cnt_shadow_bytes,
@@ -4372,6 +4375,33 @@ static Target *target_slot_acquire(void) {
     return old;
 }
 
+/* The GE draws at `t`'s address with another stride or format (#3288): one buffer drawn two ways in a
+ * frame, as a glow pass draws its smaller 8888 copies over the 5650 back buffer before the frame. The
+ * caller has brought guest VRAM up to date with `t`'s pixels and recorded the batches that sample it.
+ * Every target image is the same size and format, so the slot keeps its image, views, descriptor sets,
+ * framebuffers and twin, and only what describes its pixels starts again, as for a new target: it is
+ * seeded from guest VRAM in the new format by the caller (target_upload). Freeing it and making
+ * another drained the device and made every one of those Vulkan objects again, several times a frame. */
+static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
+    /* Ace smooth motion's HUD boxes are per slot: the re-keyed target starts with none. */
+    ace_hud_forget((int)(t - s_tgts));
+    /* A presentation copy still in flight holds pixels of the old format: it must not commit. */
+    readback_discard_target(t);
+    if (s_snap_src == t) s_snap_src = NULL;
+    if (s_tsnap_src == t) s_tsnap_src = NULL;
+    t->stride = stride;
+    t->fmt = fmt;
+    t->gpu_valid = 0;
+    t->cpu_n = 0;
+    t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
+    t->tshow = 0;
+    t->mv_x0 = t->mv_y0 = t->mv_x1 = t->mv_y1 = 0;
+    t->mv_pixels = 0;
+    t->mv_clock = 0;
+    t->mv_closed = 0;
+    s_cnt_target_rekeyed++;
+}
+
 static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt, int seed_from_vram) {
     if (stride == 0) stride = 512;
     /* A stride beyond the image width cannot be represented by these fixed-size
@@ -4387,14 +4417,14 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         if (!target_readback(t)) return target_kept_unsynced(t, "it was re-made at another stride or format");
         if (t == s_cur) { submit_pending(); s_cur = NULL; }
         else target_submit_before_destroy(t);
-        target_destroy(t);
-        t = NULL;
+        target_rekey(t, stride, fmt);
     }
 
     if (!t) {
         t = target_slot_acquire();
         if (!t) return NULL;
         memset(t, 0, sizeof(*t));
+        s_cnt_target_made++;
         t->fba = fba; t->stride = stride; t->fmt = fmt; t->used = 1;
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /* STORAGE_BIT only on the interlock path (#2109): the RMW batches store into the image. */
@@ -7040,15 +7070,17 @@ static int tex_alpha_used(const GeState *g) {
 /* Whether this draw binds entry `e`'s chain: a transformed draw (through-mode HUDs, menus and
  * text keep level 0, as texture filtering's rule has it) that filters linearly when minified,
  * without the color test, and whose texture alpha, if it has any, is used. A color-tested draw
- * with a linear filter is drawn by the software renderer (color_test_colour_inexact), so the
- * color test rule only keeps that true if the GPU path ever takes such a draw: the test keys on
- * the guest's own texels. Rechecked at each bind for a render target that has since met the
- * texture. */
+ * with a linear filter is drawn on the GPU (#3283) and keys on the guest's own texels, the ones
+ * ge.c reads at level 0 (psp.frag ct_bilinear): a smoothed chain's texels would pass or fail the
+ * test at other pixels, so such a draw keeps level 0 (gpu-mips-mutant 5). Rechecked at each bind
+ * for a render target that has since met the texture. */
 static int tex_hm_applies(const TexEnt *e) {
     if (e->hm_levels < 2u || (e->hm_made && !e->hm_set) || s_tex_noscale || (s_ge->vtype & (1u << 23)) ||
         !(tex_filter_variant(s_ge->tex_filter) & 2u))
         return 0;
+#if SR_GPU_MIPS_MUTANT != 5
     if (color_test_active(s_ge)) return 0;
+#endif
     /* The alpha test keeps or drops each fragment by the sampled alpha, and the chain's alpha is a
      * plain mean: a far cut-out (foliage, a fence) would thin out or fill in, and the depth and
      * stencil it writes with it. Such a draw keeps level 0, so coverage is the game's own. */
@@ -8253,6 +8285,12 @@ static void build_state(int persp, int sprite, Batch *b) {
     }
     b->pc.cfg[1] = (int32_t)(((!clear && g->atest_enable) ? (g->atest & 0xFFFFFFu) : 1u /* ALWAYS */) |
                              (lodcfg << 24));
+    /* The color test's exact filter (psp.frag ct_bilinear) clamps or wraps each texel index as
+     * ge.c does: the U and V clamp bits ride in cfg.y bits 24-25, which only F_LODFRAG (never on
+     * under the color test, as mip levels keep it on ge.c) and a direct bind (below, the same
+     * bits) otherwise use. */
+    if ((flags & F_CTEST) && textured && !(flags & F_LODFRAG))
+        b->pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1)) << 24);
     b->pc.cfg[2] = (int32_t)g->minz;
     b->pc.cfg[3] = (int32_t)g->maxz;
     b->pc.texenv[0] = (float)(g->tex_env & 0xFF) / 255.0f;
@@ -8444,6 +8482,7 @@ typedef struct {
     int stencil_enable; uint32_t stencil_test, stencil_op;
     int fog_enable; uint32_t fog_color;
     uint32_t fbfmt;
+    uint32_t fbw;   /* build_state bounds the scissor by the stride (#2193) */
     int dither_enable; int8_t dith[4][4];
     int logic_op_enable; uint32_t logic_op;   /* BL_LOGIC (#3285) */
     int persp, sprite;
@@ -8483,6 +8522,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->stencil_test = g->stencil_test; o->stencil_op = g->stencil_op;
     o->fog_enable = g->fog_enable; o->fog_color = g->fog_color;
     o->fbfmt = g->fbfmt;
+    o->fbw = g->fbw;
     o->dither_enable = g->dither_enable;
     memcpy(o->dith, g->dith, sizeof(o->dith));
 #if SR_GPU_LOGIC_MUTANT != 7
@@ -8770,10 +8810,18 @@ static int interlock_orders(const Batch *b) {
     return s_dst_interlock && s_cur && s_cur->rmw_set && s_cur->fb_rmw && !rmw_refuses(b);
 }
 
+/* Set when ge.c is handed a primitive (software_fallback_handover), cleared when the GPU queues
+ * one (append): ge.c drew the last primitive, into the colour buffer at `fbp`. */
+static struct {
+    int on;
+    uint32_t fbp;
+} s_soft_last;
+
 static void append(Batch *b, uint32_t first, uint32_t count) {
     if (__builtin_expect(s_wing_dst != NULL, 0)) { append_wing(b, first, count); return; }
     if (s_cpu_profile) s_cpu_profile_stats.append_calls++;
     if (b->sw <= 0 || count == 0) return;
+    s_soft_last.on = 0;
     sr_vram_mark_renderer_pending();
     if (g_ace_on && s_cur) ace_note_target_draw(s_cur->fba);
     if ((((uint32_t)b->pc.cfg[0] >> 8) & F_SHBLEND) && sr_perf_enabled)
@@ -8921,26 +8969,44 @@ static int gpu_state_unsupported_reason(void) {
     return -1;
 }
 
-/* psp.frag runs the color test on the colour it stores, which equals ge.c's only where that colour
- * is not computed in floating point: a flat or per-pixel colour, no interpolated fog factor, and
- * either no texture or a nearest-sampled texel passed through unchanged (REPLACE, or DECAL without
- * texture alpha) with no mip levels. Elsewhere (a Gouraud-interpolated triangle colour, fog in
- * transform mode, a modulated, blended or added texel, or a filtered one) the two can differ by 1,
- * and the colour key turns that into a pixel kept or dropped, so such draws stay on ge.c.
+/* psp.frag runs the color test on the colour ge.c's would be: under the test it computes the
+ * texture function in integers as ge.c shade() does, and, where TEXFILTER is linear both ways,
+ * filters the texel as ge.c sample_level_f does, in integers from the four texels (#3283). Three
+ * inputs it cannot reproduce exactly stay on ge.c: a Gouraud-interpolated triangle colour (ge.c
+ * interpolates it in its own float arithmetic and truncates), the fog factor of transform mode
+ * (interpolated the same way), and a filter ge.c chooses per pixel: mip levels, or one TEXFILTER
+ * field linear and the other nearest, which ge.c picks between by the texel footprint. The colour
+ * key turns a colour 1 away into a pixel kept or dropped, so those draws stay on ge.c.
  * `interp`: the primitive's vertex colours differ, so Gouraud shading interpolates them (a
  * triangle: tri_colours_vary; T&L, whose colours the vertex shader computes: always);
- * `persp`: transform mode. */
+ * `persp`: transform mode. Returns the first cause that applies (GEGPU_CTEST_*, in their order),
+ * or -1 when psp.frag draws the colour exactly. */
 static int color_test_colour_inexact(int interp, int persp) {
     const GeState *g = s_ge;
-    if (!color_test_active(g)) return 0;
-    if (interp && g->shade_gouraud) return 1;
-    if (persp && g->fog_enable) return 1;
+    if (!color_test_active(g)) return -1;
+    if (interp && g->shade_gouraud) return GEGPU_CTEST_GOURAUD;
+    if (persp && g->fog_enable) return GEGPU_CTEST_FOG;
     if (g->tex_enable && g->tex_addr) {
-        const uint32_t tf = g->tex_func & 7u;
-        if (ge_tex_mip_active(g) || tex_filter_variant(g->tex_filter) != 0u) return 1;
-        if (!(tf == 3u || (tf == 1u && !(g->tex_func & 0x100u)))) return 1;
+        if (ge_tex_mip_active(g)) return GEGPU_CTEST_MIPS;
+        const unsigned filter = tex_filter_variant(g->tex_filter);
+        if (filter == 1u || filter == 2u) return GEGPU_CTEST_FILTER;
     }
-    return 0;
+    return -1;
+}
+
+/* Whether a primitive under the color test goes to ge.c: one whose colour psp.frag cannot
+ * reproduce (color_test_colour_inexact), and also one it can while ge.c drew the last primitive
+ * into the same colour buffer. ge.c draws that one exactly too, and handing the target back to
+ * the GPU for it would cost a readback at the next inexact one: a mesh whose flat triangles
+ * (exact) and Gouraud ones (not) alternate, or exact sprites between inexact draws, would
+ * otherwise hand the target back and forth, one readback per switch. A primitive the GPU draws
+ * ends the run, so a run of exact draws stays on the GPU. Returns the cause (GEGPU_CTEST_*, RUN
+ * for the run), or -1 when the GPU draws the primitive. */
+static int color_test_soft(int interp, int persp) {
+    if (!color_test_active(s_ge)) return -1;
+    const int cause = color_test_colour_inexact(interp, persp);
+    if (cause >= 0) return cause;
+    return s_soft_last.on && s_soft_last.fbp == s_ge->fbp ? GEGPU_CTEST_RUN : -1;
 }
 
 /* Do a triangle's vertex colours differ? One whose three vertices carry one colour is flat under
@@ -8953,8 +9019,10 @@ static int tri_colours_vary(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
            A->b != C->b || B->b != C->b || A->a != C->a || B->a != C->a;
 }
 
-/* Software primitives by reason, always counted (gegpu_fallback_counts, #2151). */
+/* Software primitives by reason, always counted (gegpu_fallback_counts, #2151), and the
+ * color-test ones by cause (gegpu_color_test_counts, #3283). */
 static unsigned long long s_fallback_sw_prims[GEGPU_FALLBACK_REASONS];
+static unsigned long long s_ctest_sw_prims[GEGPU_CTEST_CAUSES];
 
 /* `forced` is the reason a primitive falls back whatever its fragment state (a textured line, a
  * clear-mode or mip-textured point, a colour test the GPU cannot match), or -1 for one that falls
@@ -8978,15 +9046,18 @@ static int software_fallback_refused(const char *why) {
  * names now (zbp, and zbw or the colour stride, as ge.c's zbuf_stride) is read into ge.c's depth
  * buffer when the GPU holds it. The target's last depth surface is that one only when its key
  * matches: after a zbp or zbw change it is another surface, which stays GPU-resident as it is.
- * `reason` (GEGPU_FALLBACK_*, or -1 for none) counts the readback. Returns 1, or -1 as
+ * `reason` (GEGPU_FALLBACK_*, or -1 for none) counts the readback, and for
+ * GEGPU_FALLBACK_COLOR_TEST `cause` (GEGPU_CTEST_*) too. Returns 1, or -1 as
  * software_fallback_begin_counted does. */
-static int software_fallback_handover(int reason) {
+static int software_fallback_handover(int reason, int cause) {
     if (s_nbatch && !submit_pending()) return software_fallback_refused("the queued GPU batches did not submit");
 
     Target *t=is_vram(s_ge->fbp)?target_find_by_fba(vram_off(s_ge->fbp)):NULL;
     movie_note_write(t, 0, 1, 0.0f, 0.0f, 0.0f, 0.0f);   /* a GE write the GPU does not draw (#2111) */
     if (t&&t->gpu_valid) {
         if (reason >= 0) s_replay_stats.fallback_readbacks[reason]++;
+        if (reason == GEGPU_FALLBACK_COLOR_TEST && cause >= 0 && cause < GEGPU_CTEST_CAUSES)
+            s_replay_stats.color_test_readbacks[cause]++;
         if (!target_readback(t))
             return software_fallback_refused("the target's GPU pixels could not be written back to guest VRAM");
         readback_discard_target(t);
@@ -9005,15 +9076,23 @@ static int software_fallback_handover(int reason) {
         return software_fallback_refused("ge.c's depth buffer could not take the current depth surface");
     if (d && !depth_to_cpu(d))
         return software_fallback_refused("the GPU's depth could not be read back into ge.c's depth buffer");
+    s_soft_last.fbp = s_ge->fbp;
+    s_soft_last.on = 1;
     return 1;
 }
 
-static int software_fallback_begin_counted(int forced, int counted) {
+/* `cause` is the GEGPU_CTEST_* cause when `forced` is GEGPU_FALLBACK_COLOR_TEST (each caller that
+ * forces it passes one), else -1. */
+static int software_fallback_begin_counted(int forced, int cause, int counted) {
     const int reason = forced >= 0 ? forced : gpu_state_unsupported_reason();
     if (reason < 0) return 0;
+    if (reason != GEGPU_FALLBACK_COLOR_TEST) cause = -1;
     s_replay_stats.fallback_prims++;
-    if (counted) s_fallback_sw_prims[reason]++;
-    return software_fallback_handover(reason);
+    if (counted) {
+        s_fallback_sw_prims[reason]++;
+        if (cause >= 0 && cause < GEGPU_CTEST_CAUSES) s_ctest_sw_prims[cause]++;
+    }
+    return software_fallback_handover(reason, cause);
 }
 
 /* A primitive the GPU would draw but has no target for: begin_target failed (a colour target or
@@ -9024,7 +9103,7 @@ static int target_failed_fallback(void) {
     if (!s_cnt_target_failed++)
         fprintf(stderr, "gegpu: a primitive has no GPU target (its colour target or depth surface could "
                 "not be made); ge.c draws it (later ones are counted)\n");
-    return software_fallback_handover(-1) > 0 ? 0 : 1;
+    return software_fallback_handover(-1, -1) > 0 ? 0 : 1;
 }
 
 /* A primitive hook's result for software_fallback_begin's: 0 hands the primitive to ge.c, 1 drops
@@ -9034,7 +9113,13 @@ static int fallback_hook_result(int fallback) {
 }
 
 static int software_fallback_begin(int forced) {
-    return software_fallback_begin_counted(forced, 1);
+    return software_fallback_begin_counted(forced, -1, 1);
+}
+
+/* A primitive under the color test: `cause` (GEGPU_CTEST_*) sends it to ge.c, and -1 leaves it
+ * to the GPU unless its state is one the GPU path cannot draw. */
+static int software_fallback_begin_ctest(int cause) {
+    return software_fallback_begin_counted(cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, cause, 1);
 }
 
 /* ---- primitive hooks ---------------------------------------------------------------------- */
@@ -9262,10 +9347,15 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
     Batch b;
-    /* Under the color test the verdict depends on this triangle's vertex colours, so the cached
-     * state serves only a triangle the test can take on the GPU. */
-    const int soft_ctest = __builtin_expect(s_ge->color_test_enable != 0, 0) &&
-                           color_test_colour_inexact(tri_colours_vary(A, B, C), persp);
+    /* Under the color test the verdict depends on this triangle's vertex colours (and on where the
+     * last primitive went: color_test_soft), so the cached state serves only a triangle the test
+     * can take on the GPU. A wing primitive is dropped rather than handed to ge.c (wing_state), so
+     * it is judged by exactness alone. */
+    const int ctest_on = __builtin_expect(s_ge->color_test_enable != 0, 0);
+    const int vary = ctest_on && tri_colours_vary(A, B, C);
+    const int ctest_cause = !ctest_on ? -1 : s_wing_dst ? color_test_colour_inexact(vary, persp)
+                                                        : color_test_soft(vary, persp);
+    const int soft_ctest = ctest_cause >= 0;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest, &b)) return cpu_profile_hook_leave(1);
     } else if (!soft_ctest && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
@@ -9274,7 +9364,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         b = s_tri_state.batch;
     } else {
         s_tri_state.valid = 0;
-        const int fb = fallback_hook_result(software_fallback_begin(soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : -1));
+        const int fb = fallback_hook_result(software_fallback_begin_ctest(ctest_cause));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         static int nocull = -1;
         if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
@@ -9396,8 +9486,9 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
         return 0;
     }
     cpu_profile_hook_enter();
+    const int ctest_cause = color_test_soft(1, 1);
     const int fb = fallback_hook_result(software_fallback_begin_counted(
-        color_test_colour_inexact(1, 1) ? GEGPU_FALLBACK_COLOR_TEST : -1, 0));
+        ctest_cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, ctest_cause, 0));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     static int nocull = -1;
     if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
@@ -9450,10 +9541,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp), &b)) return cpu_profile_hook_leave(1);
+        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0, &b)) return cpu_profile_hook_leave(1);
     } else {
-        const int fb = fallback_hook_result(software_fallback_begin(color_test_colour_inexact(0, persp)
-                                                                    ? GEGPU_FALLBACK_COLOR_TEST : -1));
+        const int fb = fallback_hook_result(software_fallback_begin_ctest(color_test_soft(0, persp)));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         state_get(persp, 1, &b);
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
@@ -9577,7 +9667,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
  * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
- * exactly (color_test_colour_inexact).
+ * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too
+ * (line_forced).
  *
  * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
@@ -9688,6 +9779,20 @@ static int line_tex_reads_own_fb(void) {
 #endif
 }
 
+/* The color-test cause (GEGPU_CTEST_*) that keeps a textured line on ge.c, or -1. Under the color
+ * test a textured line keeps the texture functions whose texel reaches the test unchanged, REPLACE
+ * and DECAL without texture alpha: the line lists test no other function under it, so the integer
+ * texture functions psp.frag runs for triangles and sprites (#3283) wait for a line cell of their
+ * own (LINE_FUNC). */
+static int line_ctest_cause(int persp) {
+    const GeState *g = s_ge;
+    if (color_test_active(g)) {
+        const uint32_t tf = g->tex_func & 7u;
+        if (!(tf == 3u || (tf == 1u && !(g->tex_func & 0x100u)))) return GEGPU_CTEST_LINE_FUNC;
+    }
+    return color_test_colour_inexact(0, persp);
+}
+
 /* Why a textured line stays on ge.c, or -1 when the GPU draws it exactly: mip levels, a texture
  * that overlaps the line's own framebuffer, a filter pick that is linear on any of its pixels, or a
  * colour test psp.frag cannot match. Each depends on the GE state and the line alone, so the same
@@ -9718,7 +9823,18 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
             if (minified ? min_lin : mag_lin) return GEGPU_FALLBACK_LINE;
         }
     }
-    return color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
+    return line_ctest_cause(persp) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
+}
+
+/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. An antialiased line
+ * (ANTIALIASENABLE outside clear mode, ge.c line_aa_on) replaces its alpha with its coverage and
+ * samples a texel point of its own (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
+static int line_forced(const GeVtx *A, const GeVtx *B, int persp) {
+#if SR_GPU_LINE_MUTANT != 13
+    if (s_ge->line_aa && !s_ge->clear) return GEGPU_FALLBACK_LINE;
+#endif
+    const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+    return textured ? line_tex_forced(A, B, persp) : -1;
 }
 
 static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
@@ -9727,7 +9843,14 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int fb = fallback_hook_result(software_fallback_begin(textured ? line_tex_forced(A, B, persp) : -1));
+#if SR_GPU_LINE_MUTANT == 14
+    /* the hook asks the textured rule alone, as before line_forced */
+    const int forced = textured ? line_tex_forced(A, B, persp) : -1;
+#else
+    const int forced = line_forced(A, B, persp);
+#endif
+    const int fb = fallback_hook_result(software_fallback_begin_counted(
+        forced, forced == GEGPU_FALLBACK_COLOR_TEST ? line_ctest_cause(persp) : -1, 1));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
@@ -9911,9 +10034,10 @@ static int hook_point(const GeVtx *A, int persp) {
     /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
     if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+    const int ctest_cause = color_test_colour_inexact(0, persp);
     const int forced = s_ge->clear || (textured && ge_tex_mip_active(s_ge)) ? GEGPU_FALLBACK_POINT
-                     : color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
-    const int fb = fallback_hook_result(software_fallback_begin(forced));
+                     : ctest_cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
+    const int fb = fallback_hook_result(software_fallback_begin_counted(forced, ctest_cause, 1));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
@@ -10242,6 +10366,16 @@ void gegpu_fallback_counts(GeGpuFallbackCounts *out) {
     for (int i = 0; i < GEGPU_FALLBACK_REASONS; i++) {
         out->sw_prims[i] = s_fallback_sw_prims[i];
         out->readbacks[i] = s_replay_stats.fallback_readbacks[i];
+    }
+}
+
+void gegpu_color_test_counts(GeGpuColorTestCounts *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s_ready) return;
+    for (int i = 0; i < GEGPU_CTEST_CAUSES; i++) {
+        out->sw_prims[i] = s_ctest_sw_prims[i];
+        out->readbacks[i] = s_replay_stats.color_test_readbacks[i];
     }
 }
 

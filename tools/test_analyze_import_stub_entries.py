@@ -266,10 +266,14 @@ class ImportStubNameTest(unittest.TestCase):
         self.assertIn("NAME_IMPORTS_ARG := --name-imports", makefile)
         self.assertIn("NAME_IMPORTS_PREREQ := tools/nid_corpus.json tools/gen_nidnames.py", makefile)
         self.assertIn("NAME_IMPORTS_PROFILE_LINE := $(NEWLINE)NAME_IMPORTS=1", makefile)
-        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c [^\n]*: ([^\n]*)\n\t([^\n]*)",
+        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: ([^\n]*)\n\t\$\(CODEGEN_RUN\)$",
                          makefile, re.M)
+        run = re.search(r"^CODEGEN_RUN = ([^\n]*)", makefile, re.M)
+        self.assertIsNotNone(rule)
+        self.assertIsNotNone(run)
         self.assertIn("$(NAME_IMPORTS_PREREQ)", rule.group(1).split())
-        self.assertIn("$(NAME_IMPORTS_ARG)", rule.group(2).split())
+        self.assertIn("$(CODEGEN_TOOL)", run.group(1).split())
+        self.assertIn("$(NAME_IMPORTS_ARG)", run.group(1).split())
         entries = re.search(r"^export NK_CODEGEN_PROFILE_ENTRIES := ([^\n]*)", makefile, re.M)
         self.assertIn("$(NAME_IMPORTS_PROFILE_LINE)", entries.group(1))
 

@@ -13,7 +13,7 @@ To prevent runtime contamination, title-specific regressions, and untracked beha
 1. **Authentic mode is authoritative:** All canonical correctness suites, hardware-oracle measurements, public acceptance tests, and private fidelity routes execute strictly with all host enhancements disabled.
 2. **Untouched baseline:** In authentic mode, the runtime and recompiled code execute with zero enhancement overhead, zero mutation of guest state, and zero host presentation deviations apart from the render notice (section 10.24), a host-window fact shown only when the run started on a slower drawing path and that changes no guest byte. The instruction trace and hardware-observable behavior remain bit-for-bit identical to standard recompilation.
 3. **Opt-in layering:** Host enhancements (such as HD texture replacement, high-refresh pacing, free cameras, or debug overlays) are explicit, isolated capabilities layered strictly above the authentic baseline.
-4. **No hidden emulator hacks:** Enhancements are never implemented as ad hoc bypasses, magic memory writes, or hardcoded addresses inside the generic runtime core.
+4. **Declared access only:** Keep title addresses out of the generic runtime core. Normal packages use symbolic sites. The Experimental lane allows declared guest addresses under [section 5.2](#52-experimental-packages).
 
 ---
 
@@ -25,9 +25,9 @@ Every enhancement package must declare exactly one primary category. Each catego
 | --- | --- | --- | --- | --- |
 | `asset_replacement` | Textures, audio streams, fonts, UI icons | Asset identifiers, file read requests, texture descriptors | Host GPU texture allocations, host audio stream playback buffers | Cannot read or mutate guest registers, guest execution flow, or game logic |
 | `presentation_only` | Host overlays, FPS counters, aspect-ratio framing, post-shaders | Host swapchain state, frame timings, compositor layout | Host presentation pass, render target compositing, debug overlay draw lists | Zero mutation of guest memory, guest registers, or PSP display list structures |
-| `guest_memory_code_hook` | Intro skipping, symbolic routine interception, gameplay patches | Symbolic function entry/exit, exported milestone events, guest memory | Guest memory values, guest function return registers (`$v0`/`$v1`) at symbolic boundaries | Cannot use raw host or guest numeric address literals; must target symbolic identifiers only |
+| `guest_memory_code_hook` | Intro skipping, symbolic routine interception, gameplay patches | Symbolic function entry/exit, exported milestone events, guest memory | Guest memory values, guest function return registers (`$v0`/`$v1`) at symbolic boundaries. See section 5.2 for Experimental address access. | Host addresses are forbidden. Normal packages use symbolic targets. |
 | `save_data_modification` | Save file converters, save-state slot remapping, progression unlocks | Save serialization calls, savedata header structures | On-disk save payloads during load/save serialization | Cannot modify live guest state during gameplay; strictly restricted to I/O serialization seams |
-| `camera_projection_override` | Ultrawide FOV adjustment, projection aspect ratio, free camera | GE transform matrices, view matrices, camera update calls | Host projection matrices submitted to the graphics backend | Cannot modify guest physics or collision boundaries unless paired with a declared guest hook |
+| `camera_projection_override` | Ultrawide FOV adjustment, projection aspect ratio, free camera | GE transform matrices, view matrices, camera update calls | Host projection matrices submitted to the graphics backend. See section 5.2 for Experimental camera-state access. | Cannot modify guest physics or collision boundaries unless paired with a declared guest hook |
 | `timing_frame_presentation` | High-refresh display (#328), frame interpolation, VBLANK multiplier | VBLANK interrupts, display buffer swap requests, frame intervals | Host presentation swap cadence, presentation interval throttling | Must preserve guest internal game tick rate; cannot silently accelerate gameplay logic |
 
 ### 2.1. Asset Replacement (`asset_replacement`)
@@ -160,6 +160,7 @@ Guest code hooks represent the highest-risk category because they directly alter
 
 - **Allowed:** Intercepting a symbolic function call (e.g., `title_skip_intro_movie`) to set return register `$v0 = 1` and bypass playback; adjusting game progression flags at verified symbolic lifecycle points.
 - **Forbidden:** Specifying raw hex address literals (e.g., `0x08804000`) in hook symbols, capability names or site function names; embedding commercial title binaries, game bytes or patched MIPS machine code inside the package; executing arbitrary unverified host shellcode. A published package may name its sites' addresses in its site map, under the rules of section 5.1.
+- **Experimental access:** Section 5.2 permits a separate guest address allowlist and per-frame writes driven by host input.
 
 ### 2.4. Save-Data Modification (`save_data_modification`)
 
@@ -174,6 +175,7 @@ Camera overrides operate at the 3D projection interface, transforming guest came
 
 - **Allowed:** Calculating 21:9 or 32:9 projection matrices from guest 16:9 aspect ratios; providing host mouse/gamepad camera offsets to view matrices.
 - **Forbidden:** Altering collision meshes, modifying culling logic without declaring a guest hook, or de-syncing game physics from camera motion.
+- **Experimental access:** Section 5.2 permits declared reads and writes of guest camera state, including per-frame writes driven by host input.
 
 ### 2.6. Timing and Frame Presentation (`timing_frame_presentation`)
 
@@ -215,7 +217,7 @@ Enhancements are governed by the following cache rules:
 
 A critical design requirement of Nakagawa Recomp is the complete absence of title-specific guest addresses and title-keyed behaviour from generic code (`TITLE_PROFILE_ARCHITECTURE.md`).
 
-Enhancements must follow the same strict rule:
+Normal packages follow the symbolic rules below. Section 5.2 defines the Experimental lane.
 
 - **Symbolic hook targets and capability names only:** Enhancement packages declare hook points using symbolic function names (e.g., `symbol: "title_init_display"`, `symbol: "stage_load_complete"`) and request capabilities via symbolic names (e.g., `capabilities: ["hud_overlay"]`).
 - **Prohibition of raw address literals:** Enhancement package manifests must not contain raw numerical or hexadecimal addresses in hook symbols or capability names. The validator enforces a uniform rejection rule across all forms: 0x-hex (e.g. `0x08804000`), decompiler-style stems (`sub_`, `loc_`, `func_`), bare 6-8 digit hex strings (including all-letter strings like `deadbeef`), and numeric addresses.
@@ -242,11 +244,53 @@ It holds no game bytes: no instruction words, data, tables, strings or values co
 
 **How a player gets one.** The source tree, which every release carries beside the player, ships these files, so a published package needs no copying. The player and `build-package --experimental-60hz` look for `<user data>/enhancements/<disc_id>-60hz.json` first and, only when that file does not exist, for the same name in `assets/enhancements/` (section 9.4). A file in the user's data folder always comes first, even one that cannot be used, so a package author can try a new declaration; build-package refuses a shipped file that is not in the published form.
 
+### 5.2. Experimental Packages
+
+On 2026-12-01 the maintainer decided that improvements outside the normal rules can start as Experimental
+while they are brought into scope. The native aiming work tracks the first intended use in
+[#1791](https://github.com/Jstar269/nakagawa-recomp/issues/1791).
+
+- **Marking.** Set the top-level `status` to `"experimental"`. Give a non-empty plain-text
+  `experimental_reason` that explains which normal rule the package cannot yet meet. Omitting `status`
+  gives a normal package. The `experimental` flag in section 9.10 still controls the 60 FPS release badge.
+- **Exact executable.** Set `executable_sha256` to the SHA-256 of the exact decrypted executable the package
+  targets. Refuse a mismatch by name before touching any guest state.
+- **Declared guest access.** Only Experimental packages in `guest_memory_code_hook` or
+  `camera_projection_override` may use `guest_addresses` or write guest memory each frame from host input.
+  Each declaration gives an `address` as `0x` and eight lowercase hex digits, a `width` of 1, 2 or 4 bytes,
+  an `access` of `read` or `write`, and a one-line `purpose`. Use `frame_input_writes` for full `write`
+  declarations driven by host input each frame. Use `guest_addresses` for other declarations. Declare each
+  address and access pair once across both lists. Each access must match the declared address, width and
+  direction. The address must be naturally aligned (divisible by its width in bytes). The
+  complete byte range, including the last byte, must fit in one of these canonical PSP regions:
+  RAM `0x08000000`–`0x09ffffff`, VRAM `0x04000000`–`0x041fffff` or scratchpad
+  `0x00010000`–`0x00013fff`. The declaration format excludes extended RAM, uncached aliases
+  and other mirrors, including VRAM mirrors.
+- **Opt-in and evidence.** Experimental packages start off. Wherever the player offers an enable control,
+  show **Experimental** and the reason beside it. These packages cannot apply in Authentic mode, in a
+  hardware-oracle run or in a correctness run. Results with them enabled cannot support a compatibility
+  claim. Experimental packages forbid game bytes, including `stock_values`, as well as patched machine code
+  and host code.
+- **Graduation.** Replace every raw access with a symbolic site and verify its stock-word digest under
+  sections 2.3 and 6. The package must satisfy the normal category and site rules before the author removes
+  `status`, `experimental_reason` and the Experimental memory fields.
+
+The standalone validator accepts Experimental declarations. The current build and player paths refuse them.
+The 60 FPS and culling controls are unavailable when their discovery paths find an Experimental declaration. The
+published site-data format in section 5.1 continues to use symbolic sites. A follow-up can apply declared
+per-frame writes in `sr_vblank_tick()` in `src/rt/hle_display.c`, after the frame's host input is latched by
+`sr_ctrl_sample()`. It must check mode, opt-in, executable and declared access before touching memory.
+
 ---
 
 ## 6. Fail-Closed Validation and Incompatible Packages
 
 Enhancement packages are declared as versioned JSON manifests adhering to `assets/enhancement_package.schema.json` and validated by the normative hand-written validator in `tools/enhancement_package.py`.
+
+Section 5.2 defines `status`, `experimental_reason`, `guest_addresses` and `frame_input_writes`. The schema
+checks their shape, allowed categories and required fields. The validator also checks that each range fits wholly
+within one of the canonical regions in section 5.2, that the start address is divisible by the width, and that
+each address and access pair is unique. Range and alignment errors name the field and address.
 
 The declaration schema is kept lean and focused on core metadata and capability requests:
 
@@ -584,6 +628,8 @@ each keeps its own category, digest and checks.
 
 ### 9.10. Experimental or Released
 
+A 60 FPS release badge under this section is independent of the package lane in section 5.2.
+
 A package is experimental unless it declares `"experimental": false`; the validator refuses any value other than
 `true` or `false`. The player treats a missing or non-boolean value, and a package it cannot use, as experimental.
 The flag changes one thing: the title page's ENHANCEMENTS card tags the title's 60 FPS game logic switch
@@ -769,13 +815,13 @@ line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, 
 `ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
 launch with that part on, `;load=fast`, `;shadow=soft` and `;cull=on` only for an Ace launch with that part on,
+`;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
 `;ssaa=2` or `;ssaa=4` for an Enhanced or Ace launch with supersampling on (the factor after section 10.21's 4x
 guard), `;peak=limit` for an Enhanced or Ace
 launch with the Unclipped sound part on, `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
-Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes `depth`
-(section 11.3.12)
-or `glyphs` (section 11.3.5) yet: a line that carries one is written by hand. A line writes
+Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
+`glyphs` (section 11.3.5) yet: a line that carries it is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
 `texscale` and then `smart2d` after `shadow`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
@@ -1029,7 +1075,7 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   presenter dropped is not counted), plus each in-between by its measured weight (next item). A scene whose
   in-betweens repeat the old frame reads `SMOOTH 30` at sixty presents a second.
 - **What an in-between moved.** Every in-between is measured against its two frames in its own command buffer
-  (`shaders/ace_measure.comp`), on a 480 x 272 grid of the picture, by the largest channel difference in 1/255.
+  (`src/rt/gpu_sdl3vk/shaders/ace_measure.comp`), on a 480 x 272 grid of the picture, by the largest channel difference in 1/255.
   A pixel is moving when the two real frames differ there by more than 40. Over the moving pixels the pass sums
   the in-between's distance to the old frame and to the new one. The phase is the old sum over both: 0 for a
   repeat of the old frame, one half when the changing content sits half-way, 1 for the new frame. The weight is
@@ -1164,7 +1210,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -1216,7 +1262,9 @@ checks supersampling (`"ssaa"`: `2`, `4` or `off`) and its place on the launch l
 checks smooth far textures (`"mips"`: `on` or `off`) and the `mips=on` it adds to the launch line;
 `test_play_mode_texscale_settings` checks texture scaling and the smart 2D filter (`"texscale"`: `2` to `6` or `off`;
 `"smart2d"`: `on` or `off`), their place on the launch line, and that the runtime's parser reads the player's values
-back from the line a session is configured with.
+back from the line a session is configured with; `test_play_mode_depth_settings` checks 32-bit depth (`"depth"`: `32`
+or `off`), the `depth=32` it adds to the launch line after `load` and before `ssaa`, and that the runtime's parser
+reads it back.
 
 ### 10.10. Texture Scaling and the Smart 2D Filter
 
@@ -2183,8 +2231,8 @@ code is `src/rt/gpu_sdl3vk/tex_mips.h` (the chain) and the `tex_hm_*` functions 
   would thin out under a high reference or fill in under a low one, and the depth and stencil it writes would
   follow; with level 0 its coverage stays the game's own. A draw that maps texels 1:1 onto guest pixels (the smart
   2D test of section 10.10), or a sprite that magnifies its texture, is never minified at any render scale, so it
-  binds level 0 too, and sharp game text (10.13) and the smart 2D filter take it as they do with the part off. A colour-tested draw with a linear filter is drawn by the software
-  renderer, as with the part off, so it never samples a chain (the colour test keys on the game's own texels). Each
+  binds level 0 too, and sharp game text (10.13) and the smart 2D filter take it as they do with the part off. A colour-tested draw with a linear filter is drawn on the GPU
+  and keeps level 0, as with the part off, so it never samples a chain (the colour test keys on the game's own texels). Each
   rule is rechecked at every bind, and the exit stamp counts the binds each rule kept at level 0.
 - **How a level is built.** After the palette lookup, from the RGBA8 texels the renderer uploads as level 0, which
   it never changes. Each texel of the next level is the mean of a 2x2 block of the level above in linear light (the
@@ -2251,8 +2299,8 @@ code is `src/rt/gpu_sdl3vk/tex_mips.h` (the chain) and the `tex_hm_*` functions 
     binds level 0 until the next, which guest flips that no host present follows still open; new contents at the
     address in three frames in a row keep level 0 at the third,
     while it streams contents the cache holds bind their chain, contents refused once build when they come back
-    and contents new again keep level 0, and the address held still builds again; a colour-keyed edge blended over black takes no key colour; through-mode and
-    alpha-unused draws keep level 0, and a colour-tested draw stays with the software renderer; the chain bytes
+    and contents new again keep level 0, and the address held still builds again; a colour-keyed edge blended over black takes no key colour; through-mode,
+    alpha-unused and colour-tested draws keep level 0, the colour-tested one drawn on the GPU; the chain bytes
     are 1365 texels an entry. It runs at render
     scales 4, 2 and 1, with 16x texture filtering, and with the part off, where the minified draw must show level
     0's aliasing and no entry may have a chain, and the key-off cell requires the draw the renderer made before
@@ -2280,8 +2328,10 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
 
 - **Setting.** The `depth` key of the `SR_ACE` launch line (section 10.1): `depth=32`, or `depth=off`, the same as no
   key. It is an Enhanced part and needs no `tier=ace`. The renderer reads it once when it starts; there is no
-  environment variable for it. The player has no setting for it yet, so no launcher writes the key (section
-  11.3.12).
+  environment variable for it. The player's part is **32-bit depth** (`"depth"`: `32` or `off`, section 10.9) on the
+  Picture tab of Settings > Enhanced and of each game's own page, so the library and each title can turn it on or
+  off. It is off in a fresh settings file and in every graphics preset, and the launcher writes `depth=32` for an
+  Enhanced or Ace launch with it on.
 - **The buffer.** The depth attachment is `D32_SFLOAT` on the scale the 16-bit buffer uses: a draw at 16-bit depth z
   stores z / 65535 (`psp.vert`, `psp_tnl.vert`), now without rounding it to a step. A device that cannot render to and
   copy that format keeps `D16_UNORM`, and one `ACE_MODE: depth unavailable (...)` line says so. The host twin (section
@@ -2626,12 +2676,17 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 - **When it cannot be drawn.** A run that cannot make the in-game UI (no UI fonts, no SDL3_ttf, a Vulkan object that
   cannot be made) prints `RENDER_NOTICE: fallback=<name> is not shown over the picture: the in-game UI is
   unavailable (<reason>)` and reports nothing hidden at a later pause, and a GDI window too small for one line
-  prints that the notice could not be drawn. A
+  prints that the notice could not be drawn. On the Vulkan presenter, the first present after start whose UI pass
+  was handed the notice and drew nothing (its pass, targets or vertex data could not be made) prints, once,
+  `RENDER_NOTICE: fallback=<name> could not be drawn over the picture after start: the in-game UI pass drew
+  nothing; the render_path boot event still names it`; later presents still try to draw it. A
   host with neither presenter has no window to draw on and reports `window_unavailable`. A run that shows it
   prints `RENDER_NOTICE: fallback=<name> is shown over the picture until hidden`, and
   `RENDER_NOTICE: hidden for the rest of this run` when the person hides it.
 - **Tests.** `gui-present-selftest` checks the words, when the notice shows, that the person's pause request hides
-  it through the input path every present runs and that the pad going away does not, and, on Windows, the GDI frame:
+  it through the input path every present runs and that the pad going away does not, that a present whose UI pass
+  drew nothing says so once by name while one that drew it says nothing (the rule the UI pass calls, not a failing
+  Vulkan pass), and, on Windows, the GDI frame:
   byte for byte the earlier `StretchDIBits` call with nothing to say or after hiding, and only the band differing
   while it shows, at six window sizes. `ace-ui-selftest` lays the chip out at thirteen window sizes and display
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
@@ -3801,8 +3856,8 @@ The feature of section 10.20 (#2051). How it tests is described there; this entr
 
 - **Status: guest-visible, not admitted under section 11.2.** Each present commits the frame it shows to guest VRAM,
   so a frame whose z-fighting the key removed is the frame the guest keeps. Its key and this entry are in place
-  (section 11.2, items 3 and 6). The library and per-title settings of item 2 are not: the player does not write the
-  key yet. The runs of item 4 do not exist.
+  (section 11.2, items 3 and 6), and so are the library and per-title settings of item 2: the player's **32-bit
+  depth** part (section 10.20), off by default, whose launches carry the key. The runs of item 4 do not exist.
 - **Key and off switch.** `depth=32` or `depth=off` on the launch line (section 10.1), an optional key; a line with
   any other value is refused, and the run is Authentic. `depth=off` and a line without the key are off. An authentic
   run has no line, so it never has the 32-bit buffer.

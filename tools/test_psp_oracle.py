@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 171)
+        self.assertEqual(len(routes), 172)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4045,7 +4045,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141}
-                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194},
+                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -15484,6 +15484,58 @@ class GeDepthBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
                 self.assertTrue(access.startswith("GTZ_ZWORD("))
 
 
+class SysclockNullProbeTests(unittest.TestCase):
+    """CASE=sysclock-null (195, PSP-KERNEL-SYSCLOCK-001) in probe.c: sceKernelSysClock2USec and its Wide form
+    with valid outputs over bit-32, bit-63 and all-ones clocks, outputs aliasing the input, then one NULL output
+    at a time (#3429). The C cells, their order and the done count are the registry's; every NULL call comes
+    after every valid-pointer cell and after its own step marker, so a call that does not return is named."""
+
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    body: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1]
+        fixture = root / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = (fixture / "probe.c").read_text(encoding="utf-8")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        section = _matched(re.search(
+            r"#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL\n(.*?)"
+            r"#endif /\* PSP_ORACLE_CASE_SYSCLOCK_NULL \*/",
+            cls.probe, re.S)).group(1)
+        cls.body = section[section.index("static void run_sysclock_null"):]
+
+    def test_route_and_dispatch(self) -> None:
+        self.assertIn("else ifeq ($(CASE),sysclock-null)\nCASE_ID = 195\n", self.makefile)
+        self.assertIn("#define PSP_ORACLE_CASE_SYSCLOCK_NULL 195\n", self.probe)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sysclock_null_log.txt"', self.probe)
+        self.assertIn("#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL\n    run_sysclock_null(emulated);",
+                      self.probe)
+
+    def test_cells_are_the_registry_in_order(self) -> None:
+        spec, counts = parse_golden.CAMPAIGN_PROBE_CASES["sysclock-null"]
+        self.assertEqual(spec.test_id, "PSP-KERNEL-SYSCLOCK-001")
+        cells = re.findall(r'scn_(?:ptr|wide|emit)\(emulated, "([\w-]+)"', self.body)
+        self.assertEqual(tuple(cells), spec.semantic_cases)
+        self.assertTrue(all(counts[cell] == 4 for cell in cells))
+        self.assertEqual(spec.terminal_case, "sysclock-null-done")
+        self.assertIn(f"uint32_t done = {len(cells)};", self.body)
+
+    def test_null_calls_come_last_each_after_its_step(self) -> None:
+        spec, _counts = parse_golden.CAMPAIGN_PROBE_CASES["sysclock-null"]
+        null_cells = [cell for cell in spec.semantic_cases if "-null-" in cell]
+        self.assertEqual(len(null_cells), 4)
+        steps = {cell: self.body.index(f'probe_step(emulated, "sysclock-null", "{cell}")') for cell in null_cells}
+        self.assertNotIn("NULL", self.body[:min(steps.values())])
+        for cell, step in steps.items():
+            with self.subTest(cell=cell):
+                self.assertLess(self.body.index("NULL", step), self.body.index(f'scn_emit(emulated, "{cell}"', step))
+        # Each NULL cell passes exactly one NULL output, never a NULL clock pointer.
+        self.assertEqual(self.body.count("NULL"), 4)
+        self.assertNotIn("sceKernelSysClock2USec(NULL", self.body)
+
+
 class GeAaLineProbeTests(unittest.TestCase):
     """CASE=ge-aa-line (194, PSP-GE-AALINE-001) in probe_ge_aa_line.c: #3325's antialiased-line
     cells. The source, its registration, the stream shape and the host decoders, including the
@@ -15545,7 +15597,7 @@ class GeAaLineProbeTests(unittest.TestCase):
     def test_c_tables_are_the_registry(self) -> None:
         geoms = _matched(re.search(r"gal_geoms\[GAL_GEOM_COUNT\] = \{(.*?)\n\};", self.section, re.S))
         parsed = []
-        for name, count, body in re.findall(r'\{"(\w+)", (\d)u, \{(.*?)\}\},?(?:\n|$)', geoms.group(1), re.S):
+        for name, count, body in re.findall(r'\{"([\w-]+)", (\d)u, \{(.*?)\}\},?(?:\n|$)', geoms.group(1), re.S):
             points = tuple((float(x), float(y)) for x, y in re.findall(r"\{([\d.]+)f, ([\d.]+)f\}", body))
             self.assertEqual(len(points), int(count))
             parsed.append((name, points))
@@ -15566,7 +15618,21 @@ class GeAaLineProbeTests(unittest.TestCase):
                 "GAL_B_RD": "rd", "GAL_B_SA": "sa", "GAL_B_FIX": "fix"}
         bits = {"GAL_G_H": ("h",), "GAL_G_V": ("v",), "GAL_G_SH": ("sh",), "GAL_G_ST": ("st",),
                 "GAL_G_D45": ("d45",), "GAL_G_REV": ("rev",), "GAL_G_STRIP": ("strip",),
-                "GAL_G_LINES": ("h", "v", "sh", "st", "d45", "rev")}
+                "GAL_G_LINES": ("h", "v", "sh", "st", "d45", "rev"),
+                "GAL_G_RULE": ("py14", "py13", "py15", "px14", "ny2", "nx2", "pyb", "strip-r", "strip2"),
+                "GAL_G_SHORT": ("s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "sk1", "sk2", "s0")}
+        # Each mask's value is the set of its geometries' indices in the registry, so a mask that names the
+        # right geometries but holds the wrong bits (the probe would draw what the registry does not expect)
+        # fails here.
+        index = {name: k for k, (name, _points) in enumerate(parse_golden.GE_AA_LINE_GEOMS)}
+        defined = dict(re.findall(r"#define (GAL_G_\w+) 0x([0-9a-f]+)u", self.section))
+        self.assertEqual(set(defined), set(bits))
+        self.assertEqual(sum(1 << k for k in index.values()) & ~int(defined["GAL_G_LINES"], 16)
+                         & ~int(defined["GAL_G_STRIP"], 16) & ~int(defined["GAL_G_RULE"], 16)
+                         & ~int(defined["GAL_G_SHORT"], 16), 0)
+        for mask, mask_geoms in bits.items():
+            with self.subTest(mask=mask):
+                self.assertEqual(int(defined[mask], 16), sum(1 << index[name] for name in mask_geoms))
         rows = []
         for body in re.findall(r'\{("[\w-]+",[^{}]*)\}', " ".join(families.group(1).split())):
             fields = [field.strip() for field in body.split(",")]
@@ -15578,7 +15644,7 @@ class GeAaLineProbeTests(unittest.TestCase):
                 tuple(g for g, _p in parse_golden.GE_AA_LINE_GEOMS if g in names)))
         self.assertEqual(tuple(rows), parse_golden.GE_AA_LINE_FAMILIES)
         self.assertIn(f"#define GAL_FAMILY_COUNT {len(rows)}u", self.section)
-        self.assertEqual(len(parse_golden.GE_AA_LINE_DRAWS), 190)
+        self.assertEqual(len(parse_golden.GE_AA_LINE_DRAWS), 260)
         state = _matched(re.search(r"k_gal_state_cmds\[GAL_STATE_COUNT\] = \{(.*?)\};", self.section, re.S))
         cmds = tuple(int(word, 16) for word in re.findall(r"0x([0-9a-f]{2})u", state.group(1)))
         self.assertEqual(cmds, parse_golden.GE_AA_LINE_STATE_CMDS)
@@ -15684,7 +15750,7 @@ class GeAaLineProbeTests(unittest.TestCase):
         self.assertEqual(spec.test_id, self.TEST_ID)
         self.assertEqual(spec.terminal_case, f"{self.CASE}-done")
         rows = parse_golden.GE_AA_LINE_ROWS
-        self.assertEqual(len(rows), 2 + 190 * 9 + 1)
+        self.assertEqual(len(rows), 2 + 260 * 9 + 1)
         self.assertEqual(rows[:2], (("display-check", 9), ("edram", 2)))
         self.assertEqual(rows[-1], ("vram-restore", 2))
         self.assertEqual(rows[2:11], (("c-rd-h-draw", 46), *((f"c-rd-h-w{k}", 32) for k in range(8))))

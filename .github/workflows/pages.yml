@@ -14,7 +14,7 @@ on:
       - main
     paths:
       - docs/index.html
-      - docs/images/brand/og-card.png
+      - docs/images/brand/og-card-2.png
       - docs/media/launcher-*
       - docs/media/hst-rally.mp4
       - tools/test_site_mobile.py
@@ -22,7 +22,7 @@ on:
   pull_request:
     paths:
       - docs/index.html
-      - docs/images/brand/og-card.png
+      - docs/images/brand/og-card-2.png
       - docs/media/launcher-*
       - docs/media/hst-rally.mp4
       - tools/test_site_mobile.py
@@ -62,7 +62,7 @@ jobs:
           rm -rf _site
           mkdir -p _site/images/brand _site/media
           cp docs/index.html _site/index.html
-          cp docs/images/brand/og-card.png _site/images/brand/
+          cp docs/images/brand/og-card-2.png _site/images/brand/
           cp docs/media/launcher-library.png docs/media/launcher-building.png docs/media/hst-rally.mp4 _site/media/
 
       - name: Set up Python

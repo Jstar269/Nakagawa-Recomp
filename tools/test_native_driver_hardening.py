@@ -236,6 +236,13 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {{
     g_audio_init_calls_at_last_sched_run = g_audio_init_calls;
     const char *fails = getenv("HARNESS_SCHED_RUN_FAILS");
     if (fails && strcmp(fails, "1") == 0) return SCHED_RUN_NO_ENTRY_THREAD;
+    /* HARNESS_SCHED_RUN_DEADLOCK=1 answers as sched_run does when the run ended in a
+     * GUEST_DEADLOCK (#3382), and counts each call so a test sees no LoadExec restart follow. */
+    const char *deadlock = getenv("HARNESS_SCHED_RUN_DEADLOCK");
+    if (deadlock && strcmp(deadlock, "1") == 0) {{
+        fprintf(stderr, "HARNESS_SCHED_RUN_DEADLOCK call=%d\\n", g_sched_runs);
+        return SCHED_RUN_GUEST_DEADLOCK;
+    }}
     if (entry == 0x08000010u) synthetic_module_start(arglen, argp);
     return 0;
 }}
@@ -896,6 +903,19 @@ int main(int argc, char **argv) {{
                 capture_output=True, text=True, env=no_entry_env,
             )
             self.assertEqual(no_entry.returncode, 2, no_entry.stderr + no_entry.stdout)
+            # 6e. #3382: a scheduler run that ended in a GUEST_DEADLOCK ends with status 12,
+            # never as a run that returned (exit 0), and boots no queued LoadExec program.
+            deadlock_env = os.environ.copy()
+            deadlock_env["HARNESS_SCHED_RUN_DEADLOCK"] = "1"
+            for restart in ([], ["loadexec"]):
+                deadlocked = subprocess.run(
+                    [str(exe), "audio_open_sched", str(sample_img), *restart],
+                    capture_output=True, text=True, env=deadlock_env,
+                )
+                self.assertEqual(deadlocked.returncode, 12,
+                                 f"{restart}: {deadlocked.stderr}{deadlocked.stdout}")
+                self.assertEqual(deadlocked.stderr.count("HARNESS_SCHED_RUN_DEADLOCK call="), 1,
+                                 deadlocked.stderr)
             audio_direct = subprocess.run(
                 [str(exe), "audio_open_direct", str(sample_img)], capture_output=True, text=True
             )
