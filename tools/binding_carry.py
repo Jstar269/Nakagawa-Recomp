@@ -456,12 +456,8 @@ class Matcher:
 
 def binding_sites(bindings: dict[str, Any]) -> list[dict[str, Any]]:
     """Every address in a validated ``runtime_bindings`` block, in a stable order."""
-    sites = [{"name": name, "address": bindings[name]}
-             for name in title_manifest.RUNTIME_BINDING_FIELDS if name in bindings]
-    for index, alias in enumerate(bindings.get("dispatch_aliases", ())):
-        sites.append({"name": f"dispatch_aliases[{index}].from", "address": alias["from"]})
-        sites.append({"name": f"dispatch_aliases[{index}].to", "address": alias["to"]})
-    return sites
+    return [{"name": name, "address": bindings[name]}
+            for name in title_manifest.RUNTIME_BINDING_FIELDS if name in bindings]
 
 
 def carry_sites(matcher: Matcher, sites: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -499,15 +495,6 @@ def propose_block(bindings: dict[str, Any], rows: list[dict[str, Any]], accept_f
             block[name] = carried[name]
         elif name in bindings:
             notes.append(f"{name}: not carried")
-    aliases = []
-    for index in range(len(bindings.get("dispatch_aliases", ()))):
-        pair = (carried.get(f"dispatch_aliases[{index}].from"), carried.get(f"dispatch_aliases[{index}].to"))
-        if None in pair:
-            notes.append(f"dispatch_aliases[{index}]: dropped, both ends are needed")
-        else:
-            aliases.append({"from": pair[0], "to": pair[1]})
-    if aliases:
-        block["dispatch_aliases"] = aliases
     for name in title_manifest.RUNTIME_BINDING_COUNTS:
         if name in bindings:
             notes.append(f"{name}: not an address, so not carried; set it for the new revision by hand")

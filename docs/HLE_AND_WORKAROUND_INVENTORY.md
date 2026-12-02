@@ -36,7 +36,7 @@ or labelled historical/capture-time. The evidence-tier view
 
 The public profile-zero guest may not import a dedicated `unreviewed` handler silently
 ([#341](https://github.com/Jstar269/nakagawa-recomp/issues/341)). The hosted
-`public_export` job's profile-zero fixture build runs
+`guest_fixtures` job's profile-zero fixture build runs
 `python3 tools/hle_manifest.py --imports tests/fixtures/profile_zero/prebuilt/profile_zero_guest.prx --check-profile-zero-imports`
 on the digest-checked guest. It fails when an imported NID routes to an `unreviewed`
 handler that `PROFILE_ZERO_UNREVIEWED_IMPORTS` in `tools/hle_registry_meta.py` does not
@@ -46,7 +46,7 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **720** (dedicated **675**, fake_success **3**, controlled_unsupported **42**).
+Registered NIDs: **725** (dedicated **675**, fake_success **3**, controlled_unsupported **47**).
 Semantic handler census: **652** handlers across **30** API families, covering **682** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
@@ -429,9 +429,11 @@ Semantic handler census: **652** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeSetCallback with a {NULL, NULL} struct returned ID 1 and queued no handler)
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
 - **`h_GeUnsetCallback`** (`sceGe`): `sceGeUnsetCallback` (0x05db22ce)
-  - Limitation: unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); this runtime also returns 0 for an unregistered or out-of-range ID, which no PSP cell records (#341)
+  - Limitation: unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); an ID outside the 16-entry table is refused with 0x80000100 and an unregistered ID inside it returns 0, both following uOFW and recorded by no PSP cell (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeUnsetCallback of the ID that sceGeSetCallback returned gave 0)
+  - Evidence: uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): an ID below 0 or at 16 or above is refused with 0x80000100 before the table is touched
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_unset_callback_refuses_out_of_range_ids
 - **`h_HprmIsHeadphoneExist`** (`sceHprm`): `sceHprmIsHeadphoneExist` (0x7e69eda4)
   - Limitation: reports the modeled accessory state, 0 by default as measured twice on the oracle console; the accessory state during that run was not recorded, so the conditions under which firmware reports 1 are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-001: hprm-headphone-first, hprm-headphone-second)
@@ -1068,13 +1070,15 @@ Semantic handler census: **652** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_suspended_waiter_keeps_wait_semantics
   - Evidence: tests/native/sched_selftest.c:test_suspended_wait_still_completes
 - **`h_SysClock2USec`** (`sceKernel`): `sceKernelSysClock2USec` (0xba6b92e2)
-  - Limitation: PPSSPP-derived, not PSP-measured. Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. Both output spans are required by the runtime safety policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.
+  - Limitation: Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 1234567890, 2^32, 0x8000000000000001 and all-ones us; one input alias arrangement at 1234567890 us (seconds into clock.low and microseconds into clock.hi). Other clocks are PPSSPP-derived, not PSP-measured. Both outputs NULL hung the PSP in boot 292 and stops the run by name. A NULL or unreadable clock pointer and an unwritable output are refused by runtime policy.
+  - Evidence: PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other. Boot 292 measured NULL seconds at 2^32, 0x8000000000000001 and all-ones us, writing the clock's low 32 bits; the unsigned split at 2^32, 0x8000000000000001 and all-ones us; one input alias arrangement at 1234567890 us (seconds into clock.low and microseconds into clock.hi)
   - Evidence: PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USec, unsigned split with 32-bit outputs
   - Evidence: tests/native/hle_thread_selftest.c:test_kernel_import_sweep_sysclock_conversion
 - **`h_SysClock2USecWide`** (`sceKernel`): `sceKernelSysClock2USecWide` (0xe1619d7c)
-  - Limitation: PSP-KERNEL-MISC-001 measures only by-value 1234567890 us with valid outputs. It returns 0 and writes seconds 1234 and remaining microseconds 567890. Other clock arithmetic is PPSSPP-derived, not PSP-measured. Required output spans and ordered alias writes are runtime policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.
+  - Limitation: PSP-KERNEL-MISC-001 measures by-value 1234567890 us with valid outputs: it returns 0 and writes seconds 1234 and remaining microseconds 567890. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 2^32, 0x8000000000000001 and all-ones us. Other clocks are PPSSPP-derived, not PSP-measured. The Wide both-NULL case was not run after the pointer form hung the PSP. Both outputs NULL stops the run by name. Unwritable outputs are refused by runtime policy. Ordered alias writes are runtime policy.
   - Evidence: PSP-KERNEL-MISC-001 sysclock-wide, public confirmation in PR #3078: by-value 1234567890 us returned 0 and wrote 1234 and 567890 to valid outputs
-  - Evidence: PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured value
+  - Evidence: PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other. Boot 292 measured NULL seconds at 2^32, 0x8000000000000001 and all-ones us, writing the clock's low 32 bits; the split at 2^32, 0x8000000000000001 and all-ones us matches the pointer form
+  - Evidence: PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured values
   - Evidence: tests/native/hle_thread_selftest.c:test_unregistered_batch_sysclock_wide
 - **`h_TerminateDeleteThread`** (`sceKernel`): `sceKernelTerminateDeleteThread` (0x383f7bcc)
   - Limitation: as sceKernelTerminateThread; the release of the thread's stack partition is not observed by any cell (#341)
@@ -1855,7 +1859,7 @@ Dispatch Hooks & Walkers (src/rt/recomp.c):
 
 Title Configuration Overrides (src/rt/title_config.c):
   - Hardcoded Entry Points & Addresses:              0 (generated header/manifest bindings)
-  - Dispatch Aliases:                                generated X-macro list (0 in generic build)
+  - Dispatch Aliases:                                removed (#363)
   - Runtime Sync Wrappers:                           generated X-macro list (0 in generic build)
 ================================================================================
 ```

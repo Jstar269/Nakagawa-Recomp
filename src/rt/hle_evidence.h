@@ -14,9 +14,9 @@
 #include <stdint.h>
 
 #ifndef SR_EVIDENCE_NO_NIDS
-#define SR_HLE_UNVERIFIED_NID_COUNT 68u
+#define SR_HLE_UNVERIFIED_NID_COUNT 62u
 /* Sorted ascending for binary search. */
-static const uint32_t sr_hle_unverified_nids[68] = {
+static const uint32_t sr_hle_unverified_nids[62] = {
     0x00061e74u,
     0x0530be4eu,
     0x0c116e1bu,
@@ -30,7 +30,6 @@ static const uint32_t sr_hle_unverified_nids[68] = {
     0x26927d19u,
     0x29681260u,
     0x2beb1569u,
-    0x2c8e6ab3u,
     0x2d0e4e0au,
     0x2d31f5b1u,
     0x304882e1u,
@@ -44,7 +43,6 @@ static const uint32_t sr_hle_unverified_nids[68] = {
     0x55f4717du,
     0x5b37eb1du,
     0x627b7d42u,
-    0x63f2889cu,
     0x64d4540eu,
     0x70a703f8u,
     0x71040d5cu,
@@ -53,13 +51,11 @@ static const uint32_t sr_hle_unverified_nids[68] = {
     0x745a7b7au,
     0x7497ea85u,
     0x779103a0u,
-    0x787d04d5u,
     0x7ac0321au,
     0x7cff8cf3u,
     0x8218b4ddu,
     0x8ab81558u,
     0x91929a21u,
-    0x94aa61eeu,
     0x977de386u,
     0x9d3f790cu,
     0x9f9b46b9u,
@@ -77,12 +73,10 @@ static const uint32_t sr_hle_unverified_nids[68] = {
     0xcab439dfu,
     0xcb05f8d6u,
     0xcc393e48u,
-    0xd1e0a01eu,
     0xd1f59fdbu,
     0xd5a229c9u,
     0xdba273fau,
     0xf6107f00u,
-    0xf7d13214u,
     0xf983b186u,
     0xfccfad26u,
 };

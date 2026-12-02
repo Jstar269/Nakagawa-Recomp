@@ -6,3 +6,6 @@ contact_links:
   - name: Rights-holder or legal concern
     url: https://github.com/Jstar269/nakagawa-recomp/security/advisories/new
     about: Contact the maintainer privately about any file in this repository.
+  - name: Ideas for Nakagawa Recomp
+    url: https://github.com/Jstar269/nakagawa-recomp/discussions/categories/ideas
+    about: Talk through a feature idea with the community.

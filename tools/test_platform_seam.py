@@ -142,14 +142,29 @@ def problems(counts: Mapping[str, int],
     return found
 
 
-def tree_sources(root: Path = ROOT) -> dict[str, str]:
+def tree_sources(root: Path = ROOT, scopes: Iterable[str] = SCOPES) -> dict[str, str]:
     sources = {}
-    for scope in SCOPES:
+    for scope in scopes:
         for path in sorted((root / scope).rglob("*")):
             if path.is_file() and path.suffix in SUFFIXES:
                 rel = path.relative_to(root).as_posix()
                 sources[rel] = path.read_text(encoding="utf-8", errors="replace")
     return sources
+
+
+# Every message box opens through player_host_show_message_box, which keeps it off the
+# desktop under SR_WINDOW_HIDDEN (every test and agent run): a box opened anywhere else
+# waits on the owner's desktop until someone clicks it.
+MESSAGE_BOX_OWNER = "src/player/player_host.c"
+MESSAGE_BOX_CALL = re.compile(
+    r"\b(?:SDL_ShowMessageBox|SDL_ShowSimpleMessageBox|MessageBox(?:Ex|Indirect)?[AW]?)\s*\("
+)
+
+
+def message_box_callers(sources: Mapping[str, str]) -> list[str]:
+    """Files other than the host seam that open a message box themselves."""
+    return sorted(path for path, text in sources.items()
+                  if path != MESSAGE_BOX_OWNER and MESSAGE_BOX_CALL.search(text))
 
 
 class PlatformSeamTests(unittest.TestCase):
@@ -174,7 +189,24 @@ class PlatformSeamTests(unittest.TestCase):
                 text = (ROOT / rel).read_text(encoding="utf-8")
                 self.assertEqual(count_host_conditionals(text), 0)
 
+    def test_message_boxes_open_only_through_the_host_seam(self) -> None:
+        sources = tree_sources(scopes=("src",))
+        self.assertEqual(message_box_callers(sources), [],
+                         "open a message box with player_host_show_message_box or "
+                         "player_host_show_simple_message_box (src/player/player_host.h)")
+        self.assertTrue(MESSAGE_BOX_CALL.search(sources[MESSAGE_BOX_OWNER]))
+
     # ---- the checker itself, on synthetic sources (nothing is written to disk) ----
+
+    def test_a_direct_message_box_is_refused(self) -> None:
+        sources = {
+            "src/player/main.c": "player_host_show_simple_message_box(f, t, m, NULL);\n",
+            "src/player/new.c": "(void)SDL_ShowSimpleMessageBox(f, t, m, NULL);\n",
+            "src/rt/win.c": "MessageBoxW (NULL, text, title, MB_OK);\n",
+            "src/rt/doc.c": "/* as SDL_ShowMessageBox does */\n",
+            MESSAGE_BOX_OWNER: "return SDL_ShowMessageBox(dialog, button_id);\n",
+        }
+        self.assertEqual(message_box_callers(sources), ["src/player/new.c", "src/rt/win.c"])
 
     def test_a_new_host_conditional_is_refused(self) -> None:
         sources = {

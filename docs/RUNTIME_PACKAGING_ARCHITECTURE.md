@@ -298,9 +298,17 @@ therefore bounds it at 4194304 bytes and 262144 structural nodes instead of the
 1 MiB ceiling that applies to `package.json`, the completion manifest and the
 title input identity record, and the planner refuses to write a report larger
 than that ceiling rather than leaving it to fail validation. The native runtime
-validator still caps the same artifact at 262144 bytes, so a report between the
-two sizes builds but is rejected there with `build-report.json is larger than
-the supported JSON limit`; raising that native cap is a separate open gap.
+validator caps the same artifact at the same 4 MiB (`NK_BUILD_REPORT_MAX_BYTES`).
+
+`unsupported.imports` lists one row per distinct import (library, NID, name and
+classification), not one per importing module: a game of dozens of modules imports
+the same few thousand NIDs from each, and the per-module list was 26 MB for one
+measured title (139,543 rows, 2,427 distinct, #3362). Each row carries
+`module_count`, how many modules import it, in place of the per-module `module`
+field. The list is cut at 8192 rows (`MAX_REPORT_IMPORT_ROWS`);
+`coverage.unsupported_import_count` still counts the per-module records,
+`coverage.unsupported_import_distinct_count` the distinct imports, and
+`coverage.unsupported_import_rows_omitted` those the cut left out.
 
 This package command still requires the developer toolchain. It takes a plain
 executable and does not unwrap a disc itself; `tools/nk_cli.py build-package
@@ -775,7 +783,7 @@ below against the option table and the variables in `docs/SETUP.md`.
 | Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_MODULE_DIR`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
 | Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
-| Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES` | Diagnostic logging, the GE timing model and the frame-acceptance checkpoint are developer controls. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |
+| Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |
 | Host and system | `APPDATA`, `HOME`, `LOCALAPPDATA`, `MSYS_NO_PATHCONV`, `PATH`, `SDL_VIDEO_DRIVER`, `SDL_VIDEODRIVER`, `TEMP`, `USERPROFILE`, `WINDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Set by the host and read for their value. The runtime registry excludes `APPDATA` and `LOCALAPPDATA`, which are launcher and tooling inputs, and `MSYS_NO_PATHCONV`, which controls Git Bash path conversion. |
 | Test-only | `ATRAC3P_FIXTURE`, `CODEGEN_ORACLE`, `FUZZ_CONSTRAINT`, `FUZZ_SEED`, `FUZZ_TRIALS`, `LOCAL_COSIM_TRACE`, `MICROTEST_MODULE`, `MICROTEST_ORACLE`, `NK_RECOMPLAUNCHER_SCHEMA`, `NK_VIDEOREC_FAKE_FFMPEG`, `PSP_HARDWARE_TRACE` | Inputs to self-tests and verification tools. The oracle, microtest and trace inputs belong to build and test commands outside the runtime registry. |
 
@@ -842,6 +850,17 @@ each row says whether it falls back or is created.
 | The per-user folder layout (`src/core/nk_data_migrate.h:13-22`) | None on disk. The choice is made once per process and nothing is recorded | The rule is fixed, not a file version: an older install uses its old layout exactly as before #324; otherwise the new `Nakagawa` layout | Missing old layout and missing new: the new layout. An empty or dangling old folder counts as existing | Both exist: the old layout is used and the player shows one notice naming both; nothing is moved, copied, merged or deleted | No backup; a user who wants the new folder moves the old folders away (`src/core/nk_data_migrate.h:9-11`) |
 | Release asset set (`docs/PREVIEW_RELEASE.md:494-534`; `--check-assets`, `tools/stage_install.py:960-1010`, `:1239`) | SemVer `<version>` in every name; one version across the set | The updater parses a tag as SemVer, accepts an optional leading `v` and ignores build metadata; pre-releases count and drafts or invalid tags are skipped (`src/player/update_check.h:66-77`, `:116-118`) | A missing player ZIP is `ASSET_PLAYER_MISSING`; a missing checksum is `ASSET_CHECKSUM_MISSING`; `--check-assets` exits 1 with the named problem (`docs/PREVIEW_RELEASE.md:522-529`) | A second archive for a platform, a mixed version, an orphan, an installer without its ZIP, or a name a filter drops is refused with its own `ASSET_*` name (`docs/PREVIEW_RELEASE.md:522-529`; `tools/stage_install.py:994-1002`) | No backup: a published asset is never replaced or edited; a changed file is a new version (`docs/PREVIEW_RELEASE.md:518-520`). Signing is scoped to the in-player Windows ZIP download, not the whole asset set: `src/player/update_check.c:379-416` looks only for `<zip>.sha256` and `<zip>.sha256.minisig`, and `docs/RELEASE_SIGNING.md:12-14` defines one signature over that checksum file; the ZIP itself is not signed. Missing key, missing signature, unknown key or invalid signature are `UPDATE_NO_SIGNING_KEY`, `UPDATE_SIGNATURE_MISSING`, `UPDATE_SIGNATURE_UNKNOWN_KEY`, `UPDATE_SIGNATURE_INVALID` (`src/player/update_check.h:139-150`; `src/player/update_check.c:557-590`; `src/core/nk_sig.c:143`, `nk_minisign_verify`). `--check-assets` checks names and versions only (`tools/stage_install.py:957-1010`) and verifies no signature; the installer, source archive and other assets are outside the in-player check. |
 
+**Save states are not a stable format.** A save state (`src/rt/nkstate.h`;
+[issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)), and the `CpuState` ABI it holds, is
+bound to the exact build that wrote it: its header names the executable, the runtime build (`SR_BUILD_ID`), the
+disc and the `CpuState` ABI (`SR_CPUSTATE_ABI_VERSION`, `src/rt/recomp.h:48`). A load checks each of them before
+any loader runs and refuses any difference by name (`LOADSTATE_REFUSED reason=executable-identity`,
+`runtime-identity`, `disc-id` or `abi-version`; `src/rt/nkstate.h:63-79`, `src/rt/replay_checkpoint.h:190-195`)
+rather than migrate it. The executable binding is there because a resume frame names a generated body and a
+point inside it (`src/rt/nkstate.h:236-241`). So a player update or a rebuilt package does not load an earlier
+build's states, and no release carries them forward. Save states are not in the v0.1.0 player, and this policy
+promises nothing about their layout or about a state surviving a rebuild.
+
 ### Ace package files
 
 For the 60 Hz timing package and the Ace cull hook, the player checks
@@ -857,9 +876,10 @@ not fall back to the shipped one, so a broken override blocks the package
 rather than silently selecting the published package.
 
 The Ace declaration has its own version fields, separate from the built runtime
-package and the release. Its `schema_version` must be exactly 1
-(`SUPPORTED_SCHEMA_VERSION`, `tools/enhancement_package.py:49`, checked at
-`:480-488`; `docs/ENHANCEMENT_CONTRACT.md:247`, `:256`), and its `version` is
+package and the release. Its `schema_version` must be 1, or 2 for the rescale
+format of `docs/ENHANCEMENT_CONTRACT.md` section 9.11, which this build validates
+and publishes but does not build (`SUPPORTED_SCHEMA_VERSIONS`,
+`tools/enhancement_package.py`, checked in `validate_package()`), and its `version` is
 the declaration's SemVer (`docs/ENHANCEMENT_CONTRACT.md:247`). That
 `schema_version` is not the built runtime package's package schema (3 written;
 v2/v3 read, the table above), and that `version` is not the release asset set's

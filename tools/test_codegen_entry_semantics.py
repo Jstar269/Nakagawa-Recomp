@@ -1213,6 +1213,228 @@ class SpExitWalkFanOutTests(unittest.TestCase):
         self.assertEqual((guest, exits, foreign), ([8], [8, 12], [7]))
 
 
+def _j_word(index: int, op: int = 2) -> int:
+    """j (or, with op 3, jal) to word ``index`` of a _WalkElf body."""
+    return (op << 26) | (((_WALK_BASE >> 2) + index) & 0x3FFFFFF)
+
+
+def _restore_set(target: set[int], before: set[int]) -> None:
+    """Put a module-level set back as a test found it."""
+    target.clear()
+    target.update(before)
+
+
+def _restore_totals(target: dict[str, int], before: dict[str, int]) -> None:
+    """Put a module-level table of run totals back as a test found it."""
+    target.clear()
+    target.update(before)
+
+
+class _StraddlingRelocations:
+    """A relocatable module's model with one relocation site at ``at`` (a byte address)."""
+
+    relocatable = True
+
+    def __init__(self, at: int) -> None:
+        self.at = at
+
+    def site(self, address: int):
+        return SimpleNamespace(kind="lo16", constant=0) if address == self.at else None
+
+
+class RefusedBodyFrameWalkTests(unittest.TestCase):
+    """A runtime-placed module's body that emission is certain to refuse is not walked (#3462).
+
+    One module had 772 entries whose bodies each held the same 265k words and the same
+    transfer in a delay slot: each entry ran the frame walk over its body, and emission then
+    refused the body at that word, so every walk's answer was thrown away. Emission refuses
+    such a body whatever the walk answers, so it gives the same refusal without it.
+    """
+
+    def setUp(self) -> None:
+        previous = codegen.ADDRESS_SPACE
+        self.addCleanup(setattr, codegen, "ADDRESS_SPACE", previous)
+        self.addCleanup(_restore_set, codegen.GUEST_SP_ENTRIES, set(codegen.GUEST_SP_ENTRIES))
+        for table in self._STATS:
+            self.addCleanup(_restore_totals, table, dict(table))
+
+    _STATS = (codegen.PROMOTION_STATS, codegen.SV_STATS, codegen.STATE_RESUME_STATS)
+
+    @classmethod
+    def _emission(cls, elf, start, span, known, options):
+        """What emit_function gives: its text, or the refusal or stop it raised, whether the
+        entry joined GUEST_SP_ENTRIES, and what it added to the run's totals (PROMOTION_STATS,
+        which the CODEGEN_PROMOTION line prints, SV_STATS and STATE_RESUME_STATS), all of
+        which outlive a refusal."""
+        codegen.GUEST_SP_ENTRIES.clear()
+        for table in cls._STATS:
+            for key in table:
+                table[key] = 0
+        try:
+            result = ("text", tuple(codegen.emit_function(elf, start, span, known,
+                                                          options=options)))
+        except Exception as exc:  # every stop must match, not only Unsupported
+            result = (type(exc).__name__, str(exc))
+        return (result, start in codegen.GUEST_SP_ENTRIES,
+                tuple(tuple(sorted(table.items())) for table in cls._STATS))
+
+    def _module_entries(self, slot_word=True):
+        """Six entries that each branch into one shared region (ten-word blocks with labels,
+        computed jumps and a `lw sp`) and then to a shared `jr ra` holding a `j` in its delay
+        slot, or, without slot_word, ending the image so that its delay slot cannot be read."""
+        region = SpExitWalkFanOutTests._blocks_body(300, 3462)
+        tail = 48 + len(region)
+        entries, words = [], []
+        for _ in range(6):
+            at = len(words)
+            entries.append(_WALK_BASE + 4 * at)
+            words += [0x27BDFFF0, _beq_words(at + 1, 48), 0,  # addiu sp,-16; beq -> region; nop
+                      0x27BD0010, _beq_words(at + 4, tail, 0, 0), 0,  # addiu sp,16; b tail; nop
+                      0, 0]
+        words += region + [0x03E00008]                       # tail: jr ra
+        if slot_word:
+            words.append(_j_word(0))                         # j (in the slot)
+        slot = _WALK_BASE + 4 * (len(words) - 1 if slot_word else len(words))
+        span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
+        return _WalkElf(words), entries, span, slot
+
+    def test_entries_refused_at_one_word_are_never_walked(self):
+        elf, entries, span, slot = self._module_entries()
+        codegen.ADDRESS_SPACE = codegen.AddressSpace("sr_test_module_base", "m0")
+        walked = []
+        stock_walk = codegen._sp_exit_walk
+
+        def counting_walk(*args, **kwargs):
+            walked.append(args[1])
+            return stock_walk(*args, **kwargs)
+
+        options = codegen.CodegenOptions()
+        refusal = ("Unsupported", f"control in delay slot at 0x{slot:08x}")
+        with unittest.mock.patch.object(codegen, "_sp_exit_walk", counting_walk):
+            outcomes = [self._emission(elf, e, span, set(entries), options) for e in entries]
+            self.assertEqual([outcome[:2] for outcome in outcomes],
+                             [(refusal, False)] * len(entries))
+            # Before #3462 each entry walked its body: 6 walks, every answer thrown away.
+            self.assertEqual(walked, [])
+            # With the walk, emission refuses the same way, at the same word.
+            with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
+                                            lambda *_args: False):
+                walked_outcomes = [self._emission(elf, e, span, set(entries), options)
+                                   for e in entries]
+            self.assertEqual(walked_outcomes, outcomes)
+            self.assertEqual(walked, entries)
+
+    def test_entries_refused_at_an_unreadable_delay_slot_are_never_walked(self):
+        """The other refusal _frame_walk_discarded foresees: the shared `jr ra` is the image's
+        last word, so its delay slot cannot be read and emission refuses every body there."""
+        elf, entries, span, slot = self._module_entries(slot_word=False)
+        codegen.ADDRESS_SPACE = codegen.AddressSpace("sr_test_module_base", "m0")
+        walked = []
+        stock_walk = codegen._sp_exit_walk
+
+        def counting_walk(*args, **kwargs):
+            walked.append(args[1])
+            return stock_walk(*args, **kwargs)
+
+        options = codegen.CodegenOptions()
+        refusal = ("Unsupported", f"unreadable delay slot at 0x{slot:08x}")
+        with unittest.mock.patch.object(codegen, "_sp_exit_walk", counting_walk):
+            outcomes = [self._emission(elf, e, span, set(entries), options) for e in entries]
+            self.assertEqual([outcome[:2] for outcome in outcomes],
+                             [(refusal, False)] * len(entries))
+            self.assertEqual(walked, [])
+            with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
+                                            lambda *_args: False):
+                walked_outcomes = [self._emission(elf, e, span, set(entries), options)
+                                   for e in entries]
+            self.assertEqual(walked_outcomes, outcomes)
+            self.assertEqual(walked, entries)
+
+    def test_a_relocation_the_walk_refuses_first_keeps_the_walk(self):
+        """The walk refuses the relocation of a `jal .+8` the moment it meets it, in its own
+        order: here before emission would reach the transfer in a delay slot at word 4. The
+        `jal` moves through many words, so the body's words come in many orders: the answer
+        must not depend on whether the refused word or the `jal` is met first."""
+        for at in range(6, 60):
+            words = [_beq_words(0, at), 0, 0x8C9D0000, 0x03E00008, _j_word(0)] + [0] * (at - 5)
+            words += [_j_word(at + 2, op=3), 0, 0x03E00008, 0]   # jal .+8 (reads the PC)
+            elf = _WalkElf(words)
+            span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
+            jal = _WALK_BASE + 4 * at
+            codegen.ADDRESS_SPACE = codegen.AddressSpace(
+                "sr_test_module_base", "m0", relocations=_StraddlingRelocations(jal + 2))
+            refusal = f"relocation straddles the instruction at 0x{jal:08x}"
+            with self.subTest(jal_word=at):
+                outcome = self._emission(elf, _WALK_BASE, span, {_WALK_BASE},
+                                         codegen.CodegenOptions())
+                self.assertEqual(outcome[:2], (("Unsupported", refusal), False))
+
+    def test_every_body_gets_the_emitters_own_answer(self):
+        """Random bodies, in the primary image and in a runtime-placed module, with and
+        without register promotion: the text, the refusal or stop, GUEST_SP_ENTRIES and the
+        run's totals are the same as with the walk run every time."""
+        rng = random.Random(3462)
+        decided = {"discarded": 0, "kept": 0}
+        stock_decision = codegen._frame_walk_discarded
+
+        def counting_decision(*args):
+            answer = stock_decision(*args)
+            decided["discarded" if answer else "kept"] += 1
+            return answer
+
+        transfers = [0x01000008, 0x00800008, 0x03E00008, 0x00800009, 0x0080F809,
+                     _j_word(2), _j_word(5, op=3), 0x42000018]
+        sp_words = [0x8C9D0000, 0x8FDD0008, 0xAFDD0008, 0x8FBD0008, 0x27BDFFE0, 0x03A0F021]
+        spaces = [codegen.AddressSpace(), codegen.AddressSpace("sr_test_module_base", "m0")]
+        refused = promoted_refusals = 0
+        for _ in range(1500):
+            size = rng.randint(4, 40)
+            words: list[int] = []
+            for i in range(size):
+                r = rng.random()
+                if r < 0.45:
+                    words.append(rng.choice(_WALK_FILLER))
+                elif r < 0.60:
+                    words.append(rng.choice(transfers))
+                elif r < 0.70:
+                    words.append(rng.choice(sp_words))
+                elif r < 0.85:
+                    words.append(_beq_words(i, rng.randint(0, size)))
+                elif r < 0.90:
+                    words.append((20 << 26) | (9 << 21) | (10 << 16)
+                                 | ((rng.randint(0, size) - i - 1) & 0xFFFF))  # beql
+                else:
+                    words.append(rng.getrandbits(32))
+            elf = _WalkElf(words)
+            span = [(_WALK_BASE, _WALK_BASE + 4 * size)]
+            known = {_WALK_BASE} | {_WALK_BASE + 4 * rng.randrange(size)
+                                    for _ in range(rng.randint(0, 2))}
+            options = codegen.CodegenOptions(promote_registers=rng.random() < 0.3)
+            for space in spaces:
+                codegen.ADDRESS_SPACE = space
+                with self.subTest(words=[f"{w:08x}" for w in words],
+                                  module=space.runtime_module,
+                                  promote=options.promote_registers):
+                    with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
+                                                    counting_decision):
+                        fast = self._emission(elf, _WALK_BASE, span, known, options)
+                    with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
+                                                    lambda *_args: False):
+                        walked = self._emission(elf, _WALK_BASE, span, known, options)
+                    self.assertEqual(fast, walked)
+                    refused += fast[0][0] != "text"
+                    # A refused module body that promotion worked on before the refusal: its
+                    # PROMOTION_STATS outlive the refusal.
+                    promotion = fast[2][0]
+                    promoted_refusals += (space.runtime_module and fast[0][0] != "text"
+                                          and any(count for _, count in promotion))
+        # The bodies exercise both answers, many refusals, and refusals after promotion.
+        self.assertGreater(decided["discarded"], 150, decided)
+        self.assertGreater(decided["kept"], 1000, decided)
+        self.assertGreater(refused, 500)
+        self.assertGreater(promoted_refusals, 50)
+
+
 def _minimal_elf_path(words, entry, *, e_type=2, reloc_section=None):
     path = Path(tempfile.mkdtemp(prefix="elf_routing_")) / "input.elf"
     path.write_bytes(_synthetic_elf(words, entry, e_type=e_type, reloc_section=reloc_section))
@@ -1858,11 +2080,13 @@ class SymbolMapFileTests(unittest.TestCase):
         makefile = read_makefile(ROOT)
         self.assertIn("SYMBOL_MAP_ARG := --symbol-map=$(SYMBOL_MAP)", makefile)
         self.assertIn("SYMBOL_MAP_PROFILE_LINE := $(NEWLINE)SYMBOL_MAP=$(SYMBOL_MAP)", makefile)
-        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c [^\n]*: ([^\n]*)\n\t([^\n]*)",
+        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: ([^\n]*)\n\t\$\(CODEGEN_RUN\)$",
                          makefile, re.M)
+        run = re.search(r"^CODEGEN_RUN = ([^\n]*)", makefile, re.M)
         self.assertIsNotNone(rule)
+        self.assertIsNotNone(run)
         self.assertIn("$(SYMBOL_MAP)", rule.group(1).split())
-        self.assertIn("$(SYMBOL_MAP_ARG)", rule.group(2).split())
+        self.assertIn("$(SYMBOL_MAP_ARG)", run.group(1).split())
         entries = re.search(r"^export NK_CODEGEN_PROFILE_ENTRIES := ([^\n]*)", makefile, re.M)
         self.assertIn("$(SYMBOL_MAP_PROFILE_LINE)", entries.group(1))
 

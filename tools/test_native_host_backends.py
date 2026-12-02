@@ -653,11 +653,32 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(order, sorted(order),
                          "the run teardown writes the perf summary, then releases the presenter, "
                          "then closes the trace")
-        # sched_run's result is checked: nonzero means no entry thread was created and the
-        # run ends as a failure before any guest code ran.
-        self.assertGreater(driver.rindex("    driver_run_teardown();\n"),
-                           driver.index("if (sched_run(entry, s.r[4], s.r[5]) != 0)"),
-                           "the driver must tear down after the scheduler returns")
+        # Both scheduler failure paths go through the driver's ordered teardown.
+        run = driver.index("const int sched_status = sched_run(entry, s.r[4], s.r[5]);")
+        deadlock = driver.index("if (sched_status == SCHED_RUN_GUEST_DEADLOCK)", run)
+        no_entry = driver.index("if (sched_status != 0)", deadlock)
+        self.assertGreater(driver.rindex("    driver_run_teardown();\n"), no_entry,
+                           "the driver must tear down after handling the scheduler result")
+
+    def test_gdi_window_is_hidden_when_sr_window_hidden_asks(self) -> None:
+        """#3347: the GDI fallback window honours SR_WINDOW_HIDDEN as the SDL3/Vulkan presenter
+        does (sdl3vk.c), so a headless route on it opens no window on the desktop. No native
+        harness opens a GDI window, so the contract is pinned in gui_init's source: the same
+        reading of the variable, and WS_VISIBLE only when it does not ask for a hidden window.
+        display-smoke-quit checks the visibility of the window a real run made."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        gdi = init[init.index("#ifdef _WIN32\n    WNDCLASSA wc = {0};"):init.index("if (!s_hwnd) {")]
+        sdl = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        rule = 'hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0'
+        self.assertIn(f"s_window_hidden = {rule};", sdl, "the SDL3/Vulkan presenter's reading moved")
+        self.assertIn('const char *hidden_env = getenv("SR_WINDOW_HIDDEN");', gdi)
+        self.assertIn(f"const bool window_hidden = {rule};", gdi)
+        create = gdi[gdi.index("s_hwnd = CreateWindowA("):]
+        self.assertIn("WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE)", create)
+        self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
+        for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
+            self.assertNotIn(call, gui, f"{call} could show a window made hidden")
 
     def test_presenter_claims_and_choices_match_what_happened(self) -> None:
         """Three presenter paths no native harness reaches (gui.c's gui_init, pause overlay and
@@ -698,6 +719,28 @@ class NativeHostExitSourceTests(unittest.TestCase):
                         "the overlay host's fonts must go before SDL shuts down")
         self.assertIn("s_pause_host = NULL;", release)
         self.assertIn("s_pause_host_tried = 0;", release)
+
+
+    def test_pause_notice_is_wired_when_the_menu_is_unavailable(self) -> None:
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        compose = _function_body(gui, "static int gui_pause_compose(int w, int h, int rgba) {")
+        self.assertIn("    if (s_pause_host) {", compose)
+        pages_end = "        if (!drawn) return 0;\n    } else {\n"
+        self.assertIn(pages_end, compose)
+        notice = compose.split(pages_end, 1)[1]
+        self.assertIn("pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)", notice)
+        self.assertIn("if (!pause_notice_paint(s_pause_ren, &notice)) {", notice)
+        self.assertIn("SDL_BlitSurface(s_pause_base, NULL, s_pause_surface, NULL)) return 0;\n"
+                      "            return 1;", notice)
+
+        enter = _function_body(gui, "void gui_pause_enter(void) {")
+        create = enter.index("nk_overlay_host_create(")
+        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", enter[create:enter.index(";", create)])
+
+        route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
+        opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")
+        after_host = route.index("        return;\n    }\n", opened)
+        self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
 
 
 class NativeHostSetupGuardTests(unittest.TestCase):

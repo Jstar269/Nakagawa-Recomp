@@ -76,7 +76,7 @@ Hosts, the exact request and the failure cards are in [`SETUP.md`](SETUP.md#netw
 
 ## Discord status
 
-Built for v0.0.3 (#2259; maintainer decision 2026-11-08): Discord Rich Presence, as PPSSPP offers it,
+Built for v0.0.3 (#2259): Discord Rich Presence, as PPSSPP offers it,
 opt-in and off by default.
 
 - **Settings > Online and developer** has a **Discord status** switch, off by default
@@ -332,11 +332,11 @@ default 10000).
   `relay-sa.arenaanywhere.site` (South Africa) and `relay-asia.arenaanywhere.site` (Singapore), the hosts the
   maintainer chose in issue #1139. The server picker also offers the relay servers on PPSSPP's public list, which it
   downloads over HTTPS only while Online play is on (`docs/SETUP.md` "Network use" has the rules); that list may
-  name any host (a maintainer decision of 2026-11-20), and no entry ever connects by itself: each is reached only
+  name any host, and no entry ever connects by itself: each is reached only
   after the user selects **TURN ON** on the card that names it. The picker also lets the user
   type their own address (`host[:lobby_port[,data_port]]`) with the on-screen keyboard. A user-entered server stays
-  only in the local `settings.json`. Another shipped server needs its own maintainer decision first (`AGENTS.md`
-  section 5).
+  only in the local `settings.json`. Another shipped server needs its own maintainer decision first (`docs/SETUP.md`
+  "Adding an opt-in host or feature").
 - **Consent per server.** The Online play card is the only way to turn Online play on. It names the exact server
   and what is sent, and offers **TURN ON**, **NOT NOW** and **CHANGE SERVER**. Picking a different server opens the
   card again for that server; until the user selects **TURN ON** for it, nothing connects. Turning Online play off
@@ -363,6 +363,13 @@ default 10000).
     `sceNetInit`/`sceNetTerm` follow PSP measurements; the online tier (`Join`, `GetAddrByName`, `GetNameByAddr`,
     `sceNetAdhoc` PDP/PTP/`PollSocket`/`SocketAlert`, `sceNetAdhocMatching`) is labelled **PPSSPP-derived, not
     PSP-measured** (classified `derived-translated` from PPSSPP rev `3bc60270`) and logs once when first activated.
+    The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
+    run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
+    not PSP-measured) and finish with result 0 once the console is in the group; with Online play off, or for an
+    access point action, the dialog is refused by name and finishes cancelled. Game Sharing is refused by name
+    whatever this switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its system id (type 2)
+    stops the run, since it would send a program from the game disc to another console
+    ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     Unimplemented services (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`, `sceNetApctl*`, `sceHttp*`, `sceSsl*`)
     stay named refusals (`0x80010086`).
   - **Transport:** the services talk to peers through `src/core/nk_adhoc_net.h` (`NkAdhocTransportOps`: lobby,
@@ -414,7 +421,7 @@ default 10000).
   schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature,
   fetches the news feed and joins the relay. It is never part of the default suite; without network it reports
   `NOT_RUN`, not a failure.
-- When the first online feature ships, the `AGENTS.md` section 5 sentence "Tests never touch the internet" becomes:
+- If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
   "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
   only against the project's own host."
 

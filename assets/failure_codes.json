@@ -810,6 +810,12 @@
         "route"
       ]
     },
+    "PACKAGE_LICENSE_RECORD_MISMATCH": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_LICENSE_TEXT_MISSING": {
       "stage": "package",
       "in": [
@@ -829,6 +835,12 @@
       ]
     },
     "PACKAGE_OUTPUT_NOT_UNTRACKED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "PACKAGE_OVERLAY_REFUSED": {
       "stage": "package",
       "in": [
         "route"
@@ -930,6 +942,24 @@
         "report"
       ]
     },
+    "GUEST_EXIT_REQUESTED": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "GUEST_THREADS_ASLEEP": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "GUEST_THREADS_ENDED": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
     "HEADLESS_UNAVAILABLE": {
       "stage": "run",
       "in": [
@@ -949,6 +979,18 @@
       ]
     },
     "LAUNCH_TIMEOUT": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "LAUNCH_TIMEOUT_NO_NEW_FRAMES": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "LAUNCH_TIMEOUT_PRESENTING": {
       "stage": "run",
       "in": [
         "report"
@@ -1726,6 +1768,9 @@
     "names": {
       "aot-return-target-mismatch": {
         "issue": 1034
+      },
+      "guest-deadlock": {
+        "issue": 3382
       },
       "host-fiber-stack-bounds-unavailable": {
         "issue": 118

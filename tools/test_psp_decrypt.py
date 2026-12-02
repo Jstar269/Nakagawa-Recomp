@@ -484,7 +484,8 @@ def seal_type2_psp(payload: bytes, tag: int, tag_key: bytes, kirk_cmd1_key: byte
 
 
 def seal_type01_psp(payload: bytes, tag: int, key144: bytes, kirk_cmd1_key: bytes,
-                    keyvault_key: bytes, *, type1: bool, elf_size: int) -> bytes:
+                    keyvault_key: bytes, *, type1: bool, elf_size: int,
+                    attribute: int = 0x0200, decrypt_mode: int = 0) -> bytes:
     """Seal ``payload`` into an encrypted ``~PSP`` type-0 or type-1 container.
 
     The inverse of the production type-0/1 path (144-byte recipes): the KIRK
@@ -499,7 +500,8 @@ def seal_type01_psp(payload: bytes, tag: int, key144: bytes, kirk_cmd1_key: byte
     chk_size = _round16(data_size)
     container_size = 0x150 + chk_size
     prx_header = bytes(build_psp_header(container_size, elf_size, False,
-                                        (elf_size, 0x100, 0, 0)))
+                                        (elf_size, 0x100, 0, 0),
+                                        attribute=attribute, decrypt_mode=decrypt_mode))
 
     a_key = bytes(x ^ 0xA5 for x in key144[:16])
     c_key = bytes(x ^ 0x5A for x in key144[:16])
@@ -3042,6 +3044,311 @@ class TestDiscLibraryModules(unittest.TestCase):
             self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
             self.assertIn("no file at that path", out.stdout)
             self.assertFalse(dst.exists())
+
+
+# The module attribute a ~PSP header carries at 0x04 holds the module's privilege level in
+# bits 0x1E00 (uOFW, include/common/module.h, enum SceModulePrivilegeLevel: user 0x0000,
+# 0x0200, 0x0400, 0x0600, VSH 0x0800, kernel 0x1000). The loose-bytes route refuses a header
+# with the VSH bit, 0x0800, whatever else is set (#3485).
+VSH_ATTRIBUTE_BIT = 0x0800
+# The VSH level alone, with the low flag bits, with other level bits beside it (values the
+# reference does not define, refused all the same), and with the bits above the level field.
+VSH_ATTRIBUTES = (0x0800, 0x0801, 0x0806, 0x0807, 0x0A00, 0x0C00, 0x0E00, 0x1800, 0x1E07,
+                  0x2800, 0x4800, 0xFFFF)
+# The neighbours: every level without the VSH bit (the kernel level included, which the
+# driver modules games ship carry), each bit next to it, and every bit but it.
+NOT_VSH_ATTRIBUTES = (0x0000, 0x0006, 0x0200, 0x0400, 0x0600, 0x0700, 0x1000, 0x1006, 0x1600,
+                      0x2000, 0x4000, 0xF7FF)
+# The three 1.x and 2.x era tags #3485 names, which the game table opens from any source,
+# and the game executable tag the other tests seal with.
+LOOSE_GAME_TAGS = (0x00000000, 0x02000000, 0x4467415D, BUILTIN_GAME_TAG)
+VSH_REFUSAL = "declares the VSH attribute"
+
+_DECRYPT_ENTRY_HARNESS_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "nk_psp_prx.h"
+static int decrypt_entries;
+static int harness_decrypt_prx(NkPspCtx *ctx, const u8 *inbuf, u8 *outbuf, u32 size,
+                               const u8 *seed)
+{
+    decrypt_entries++;
+    return pspDecryptPRX(ctx, inbuf, outbuf, size, seed);
+}
+/* The production boundary, with its one call of the decrypt routine counted. */
+#define pspDecryptPRX harness_decrypt_prx
+#include "nk_psp_container.c"
+#undef pspDecryptPRX
+
+int main(int argc, char **argv)
+{
+    static uint8_t data[1 << 16];
+    uint8_t *out = NULL;
+    size_t size, out_size = 0;
+    NkKeystore *ks = nk_keystore_create();
+    NkPspCtx ctx;
+    char err[160];
+    FILE *file;
+    int rc;
+    if (argc != 2 || ks == NULL || nk_keystore_load_builtin(ks, err, sizeof(err)) != 0) return 2;
+    file = fopen(argv[1], "rb");
+    if (file == NULL) return 2;
+    size = fread(data, 1, sizeof(data), file);
+    fclose(file);
+    nk_psp_ctx_init(&ctx, ks);
+    rc = nk_container_decrypt(&ctx, data, size, &out, &out_size);
+    printf("status %s decrypt_entries %d\n%s\n", nk_psp_status_name(rc), decrypt_entries,
+           ctx.message);
+    free(out);
+    nk_keystore_free(ks);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestLooseVshAttributeRefusal(unittest.TestCase):
+    """A loose file or package whose ~PSP header declares the VSH attribute is refused as
+    firmware, by name and before any decryption step; the disc route, the modules games
+    ship and every earlier refusal keep their behaviour (#3485)."""
+
+    tmp: ClassVar[Path]
+    exe: ClassVar[Path]
+    elf: ClassVar[bytes]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nk_psp_loose_vsh_"))
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
+        cls.exe = build_tool()
+        cls.elf = tiny_elf(b"NK3485-VSH")
+
+    def _seal(self, tag: int, attribute: int, decrypt_mode: int = 0) -> bytes:
+        """A container the game table opens, with the given module attribute.
+
+        The recipe is read at run time from the public table; the 1.x and 2.x era tags carry
+        a 144-byte recipe (a type-0 container), the game executable tag a type-2 one.
+        """
+        arrays, recipes, extra = builtin_table()
+        recipe, values = recipes[tag], extra["values"]
+        cmd1, vault = values["kirk.cmd1.key"], values[f"kirk.keyvault.{recipe['code']}"]
+        if recipe["key144"] != "NULL":
+            return seal_type01_psp(self.elf, tag, arrays[recipe["key144"]], cmd1, vault,
+                                   type1=False, elf_size=len(self.elf),
+                                   attribute=attribute, decrypt_mode=decrypt_mode)
+        return seal_type2_psp(self.elf, tag, arrays[recipe["key"]], cmd1, vault,
+                              compressed=False, elf_size=len(self.elf),
+                              attribute=attribute, decrypt_mode=decrypt_mode)
+
+    def _loose(self, name: str, data: bytes, *extra: str, command: str = "decrypt"):
+        src = self.tmp / f"{name}.BIN"
+        dst = self.tmp / f"{name}.out"
+        src.write_bytes(data)
+        dst.unlink(missing_ok=True)
+        args = [str(self.exe), command, *extra, "--in", str(src)]
+        if command == "decrypt":
+            args += ["--out", str(dst)]
+        return run_bounded(args, capture_output=True, text=True), dst
+
+    def _member(self, name: str, image: bytes, member: str):
+        iso = self.tmp / f"{name}.iso"
+        dst = self.tmp / f"{name}.out"
+        iso.write_bytes(image)
+        dst.unlink(missing_ok=True)
+        out = run_bounded([str(self.exe), "disc-member", "--iso", str(iso),
+                           "--member", member, "--out", str(dst)],
+                          capture_output=True, text=True)
+        return out, dst
+
+    def _refused_as_vsh(self, out, dst, attribute: int):
+        self.assertEqual(out.returncode, 10, out.stdout + out.stderr)
+        self.assertIn("FIRMWARE_OUT_OF_SCOPE", out.stdout)
+        self.assertIn(f"{VSH_REFUSAL} (module attribute 0x{attribute:04X})", out.stdout)
+        self.assertIn("refuses it as firmware", out.stdout)
+        self.assertNotIn("KEY_REQUIRED", out.stdout)
+        self.assertNotIn("DECRYPT_OK", out.stdout)
+        self.assertFalse(dst.exists())
+        self.assertFalse(Path(str(dst) + ".tmp").exists(), "a partial output was left behind")
+
+    def test_a_vsh_attribute_header_is_refused_as_a_loose_file(self):
+        # Every attribute with the VSH bit, on each tag the game table opens from any
+        # source. An empty key store gives the same refusal, so no key was looked up first.
+        absent = self.tmp / "no-such-keys.json"
+        for tag in LOOSE_GAME_TAGS:
+            for attribute in VSH_ATTRIBUTES:
+                self.assertTrue(attribute & VSH_ATTRIBUTE_BIT)
+                sealed = self._seal(tag, attribute)
+                for extra in ((), ("--key-file", str(absent))):
+                    with self.subTest(tag=f"0x{tag:08X}", attribute=f"0x{attribute:04X}",
+                                      key_store="empty" if extra else "built-in"):
+                        out, dst = self._loose(f"vsh_{tag:08X}_{attribute:04X}", sealed, *extra)
+                        self._refused_as_vsh(out, dst, attribute)
+
+    def test_the_refusal_covers_every_loose_form_and_the_probe(self):
+        # A package's DATA.PSP and a ~SCE-wrapped module are loose bytes too, whatever
+        # decrypt mode the header declares; probe runs the same boundary.
+        sfo = build_sfo({"CATEGORY": "MG"})
+        for tag in LOOSE_GAME_TAGS:
+            for mode in (0, 3, 4):
+                sealed = self._seal(tag, 0x0800, mode)
+                for form, data in (("bare", sealed), ("sce", sce_wrap(sealed)),
+                                   ("pbp", build_pbp(sfo, sealed, b"")),
+                                   ("pbp_sce", build_pbp(sfo, sce_wrap(sealed), b""))):
+                    with self.subTest(tag=f"0x{tag:08X}", mode=mode, form=form):
+                        out, dst = self._loose(f"form_{tag:08X}_{mode}_{form}", data)
+                        self._refused_as_vsh(out, dst, 0x0800)
+            with self.subTest(tag=f"0x{tag:08X}", command="probe"):
+                out, dst = self._loose(f"probe_{tag:08X}", self._seal(tag, 0x0800),
+                                       command="probe")
+                self._refused_as_vsh(out, dst, 0x0800)
+
+    def test_a_module_without_the_vsh_bit_still_decrypts_as_a_loose_file(self):
+        # The neighbours: an ordinary game module, the kernel-attribute driver modules games
+        # ship under the 1.x and 2.x era tags, and each bit beside the VSH one.
+        for tag in LOOSE_GAME_TAGS:
+            for attribute in NOT_VSH_ATTRIBUTES:
+                self.assertFalse(attribute & VSH_ATTRIBUTE_BIT)
+                with self.subTest(tag=f"0x{tag:08X}", attribute=f"0x{attribute:04X}"):
+                    out, dst = self._loose(f"ok_{tag:08X}_{attribute:04X}",
+                                           self._seal(tag, attribute))
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                    self.assertIn("DECRYPT_OK", out.stdout)
+                    self.assertEqual(dst.read_bytes(), self.elf)
+        out, _dst = self._loose("ok_probe", self._seal(BUILTIN_GAME_TAG, 0x1006),
+                                command="probe")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("container", out.stdout)
+
+    def test_a_truncated_header_keeps_its_own_name(self):
+        # The attribute is read only from a header validate_psp accepted: a container cut
+        # short stops as MALFORMED_INPUT, VSH bit or not, never as the new refusal.
+        sealed = self._seal(BUILTIN_GAME_TAG, 0x0800)
+        cases = {
+            "magic_and_one_byte": (sealed[:5], "too small for a ~PSP header"),
+            "attribute_only": (sealed[:6], "too small for a ~PSP header"),
+            "one_short_of_a_header": (sealed[:0x14F], "too small for a ~PSP header"),
+            "header_only": (sealed[:0x150], "container is truncated"),
+            "one_byte_short": (sealed[:-1], "container is truncated"),
+            "sce_cut": (sce_wrap(sealed)[:0x40 + 0x100], "too small for a ~PSP header"),
+        }
+        for name, (data, needle) in cases.items():
+            for command in ("decrypt", "probe"):
+                with self.subTest(case=name, command=command):
+                    out, dst = self._loose(f"cut_{name}", data, command=command)
+                    self.assertEqual(out.returncode, 4, out.stdout + out.stderr)
+                    self.assertIn("MALFORMED_INPUT", out.stdout)
+                    self.assertIn(needle, out.stdout)
+                    self.assertNotIn("FIRMWARE_OUT_OF_SCOPE", out.stdout)
+                    self.assertNotIn(VSH_REFUSAL, out.stdout)
+                    self.assertFalse(dst.exists())
+
+    def test_the_earlier_refusals_keep_their_own_names(self):
+        # A listed tag, a library tag and a tag-less firmware form were refused before this
+        # rule and are still refused by their own names when the header also has the VSH bit.
+        firmware = builtin_table()[2]["firmware"]
+        for tag in (0x0B000000, 0x380290F0, 0x4C9494F0):
+            with self.subTest(tag=f"0x{tag:08X}"):
+                sealed = seal_type2_psp(
+                    self.elf, tag, os.urandom(16), os.urandom(16), os.urandom(16),
+                    compressed=False, elf_size=len(self.elf), attribute=0x0800)
+                out, dst = self._loose(f"listed_{tag:08X}", sealed)
+                self.assertEqual(out.returncode, 10, out.stdout + out.stderr)
+                self.assertIn(f"container tag 0x{tag:08X} marks a {firmware[tag]}", out.stdout)
+                self.assertNotIn(VSH_REFUSAL, out.stdout)
+                self.assertFalse(dst.exists())
+        with self.subTest(tag="library"):
+            out, dst = self._loose("library", seal_disc_library(
+                self.elf, DISC_LIBRARY_TAGS[1], attribute=0x0800))
+            self.assertEqual(out.returncode, 10, out.stdout + out.stderr)
+            self.assertIn("only when it reads it from PSP_GAME/USRDIR", out.stdout)
+            self.assertNotIn(VSH_REFUSAL, out.stdout)
+        with self.subTest(form="psar"):
+            out, dst = self._loose("psar", b"PSAR" + bytes(0x200))
+            self.assertEqual(out.returncode, 10, out.stdout + out.stderr)
+            self.assertIn("firmware updater archive (PSAR)", out.stdout)
+            self.assertNotIn(VSH_REFUSAL, out.stdout)
+        # A tag no table carries still asks for its key; a plain ELF is not a ~PSP header.
+        with self.subTest(tag="unknown"):
+            unknown = seal_type2_psp(
+                self.elf, SYNTH_TAG, os.urandom(16), os.urandom(16), os.urandom(16),
+                compressed=False, elf_size=len(self.elf), attribute=0x0200)
+            out, dst = self._loose("unknown_tag", unknown)
+            self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+            self.assertIn(f"KEY_REQUIRED prx.tag.0x{SYNTH_TAG:08X}", out.stdout)
+        with self.subTest(form="plain_elf"):
+            elf = bytearray(self.elf)
+            elf[4:6] = struct.pack("<H", 0x0800)   # the same bytes at 0x04 of a plain ELF
+            out, dst = self._loose("plain_elf", bytes(elf))
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(dst.read_bytes(), bytes(elf))
+
+    def test_the_disc_route_is_judged_as_before(self):
+        # #3485 is the loose-bytes route. A file the boundary reads from a disc image itself
+        # is still judged by its tag and path: the UPDATE folder by path, a library tag by the
+        # user-module rule, any other file as before this change.
+        vsh = self._seal(0x02000000, 0x0800, 3)
+        image = build_disc_image({
+            "PSP_GAME/SYSDIR/EBOOT.BIN": vsh,
+            "PSP_GAME/USRDIR/MODULE/VSH.PRX": vsh,
+            "PSP_GAME/SYSDIR/UPDATE/EBOOT.BIN": vsh,
+            "PSP_GAME/USRDIR/MODULE/LIBRARY.PRX": seal_disc_library(
+                self.elf, DISC_LIBRARY_TAGS[1], attribute=0x0800),
+        })
+        for member in ("PSP_GAME/SYSDIR/EBOOT.BIN", "PSP_GAME/USRDIR/MODULE/VSH.PRX"):
+            with self.subTest(member=member):
+                out, dst = self._member("disc_as_before", image, member)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(dst.read_bytes(), self.elf)
+        for member, needle in (
+                ("PSP_GAME/SYSDIR/UPDATE/EBOOT.BIN",
+                 "PSP_GAME/SYSDIR/UPDATE holds the disc's system software update"),
+                ("PSP_GAME/USRDIR/MODULE/LIBRARY.PRX", "is not a plain user-mode library module")):
+            with self.subTest(member=member):
+                out, dst = self._member("disc_refused", image, member)
+                self.assertEqual(out.returncode, 10, out.stdout + out.stderr)
+                self.assertIn(needle, out.stdout)
+                self.assertNotIn(VSH_REFUSAL, out.stdout)
+                self.assertFalse(dst.exists())
+        # The same updater bytes copied out of the image and handed over as a loose file.
+        out, dst = self._loose("update_copy", vsh)
+        self._refused_as_vsh(out, dst, 0x0800)
+
+    def test_the_refusal_comes_before_the_decryption_step(self):
+        # The production boundary source with its one call of the decrypt routine counted
+        # (the routine that does the first key lookup): a refused header never enters it.
+        from tools.nk_core import decrypt_tool
+
+        source = self.tmp / "decrypt_entry_harness.c"
+        source.write_text(_DECRYPT_ENTRY_HARNESS_C, encoding="utf-8")
+        exe = self.tmp / "decrypt_entry_harness.exe"
+        cmd = [cast(str, CC), "-std=c99", "-O2", "-I", str(ROOT / "src" / "core"), str(source)]
+        cmd.extend(str(ROOT / rel) for rel in decrypt_tool.SOURCES
+                   if not rel.endswith(("nk_decrypt_main.c", "nk_psp_container.c")))
+        cmd.extend(["-o", str(exe)])
+        proc = run_bounded(cmd, timeout=COMPILE_TIMEOUT_S, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        def entries(name: str, data: bytes) -> tuple[str, int, str]:
+            src = self.tmp / f"harness_{name}.BIN"
+            src.write_bytes(data)
+            out = run_bounded([str(exe), str(src)], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            first, _, message = out.stdout.partition("\n")
+            words = first.split()
+            self.assertEqual((words[0], words[2]), ("status", "decrypt_entries"), out.stdout)
+            return words[1], int(words[3]), message
+
+        for tag in LOOSE_GAME_TAGS:
+            with self.subTest(tag=f"0x{tag:08X}"):
+                # The control proves the counter counts: an ordinary module enters once.
+                self.assertEqual(entries("control", self._seal(tag, 0x1006))[:2],
+                                 ("VALIDATED_DECRYPTED", 1))
+                for attribute in (0x0800, 0x1800):
+                    status, count, message = entries("vsh", self._seal(tag, attribute))
+                    self.assertEqual((status, count), ("FIRMWARE_OUT_OF_SCOPE", 0), message)
+                    self.assertIn(VSH_REFUSAL, message)
+        status, count, message = entries("truncated", self._seal(BUILTIN_GAME_TAG, 0x0800)[:-1])
+        self.assertEqual((status, count), ("MALFORMED_INPUT", 0), message)
 
 
 _LZRC_SEED_CLEAR = bytes(range(0x20, 0x60)) * 2 + b"NK295 synthetic literals. " * 6

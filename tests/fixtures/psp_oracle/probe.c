@@ -122,6 +122,7 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_REFER_STATUS_SIZE 65
 #define PSP_ORACLE_CASE_REGISTRY_READONLY 66
 #define PSP_ORACLE_CASE_KERNEL_MISC 67
+#define PSP_ORACLE_CASE_SYSCLOCK_NULL 195
 #define PSP_ORACLE_CASE_VFPU_COMPARE 68
 #define PSP_ORACLE_CASE_VFPU_TRANSCENDENTAL_CORPUS 71
 #define PSP_ORACLE_CASE_REGISTRY_FONT 72
@@ -345,6 +346,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/registry_readonly_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_KERNEL_MISC
 #define PROBE_HOST0_LOG "host0:/kernel_misc_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
+#define PROBE_HOST0_LOG "host0:/sysclock_null_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VFPU_COMPARE
 #define PROBE_HOST0_LOG "host0:/vfpu_compare_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VFPU_TRANSCENDENTAL_CORPUS
@@ -10882,6 +10885,91 @@ static void run_ge_signal(int emulated) {
 }
 #endif /* PSP_ORACLE_CASE_GE_SIGNAL */
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
+/* sceKernelSysClock2USec (the pointer form) and sceKernelSysClock2USecWide: whole seconds and remaining
+   microseconds for clocks with bit 32 or bit 63 set or all bits set, outputs that alias the input clock words,
+   and one NULL output at a time. The valid-pointer cells run first. Each NULL cell writes a step marker before
+   its call, so a call that does not return is named by the last step in the log. Every output is preset to
+   0xA5A5A5A5, so a word the call leaves untouched shows. Each record: result = the call's return value;
+   out0/out1 = the input clock low/high words; out2/out3 = the seconds and microseconds outputs after the call
+   (0 in the slot a NULL cell passes as NULL; for ptr-alias, the two clock words after the call). */
+#define SCN_TEST "PSP-KERNEL-SYSCLOCK-001"
+#define SCN_FILL 0xA5A5A5A5u
+
+static void scn_emit(int emulated, const char *cell, int rc, uint32_t lo, uint32_t hi, uint32_t a, uint32_t b) {
+    const uint32_t out[4] = {lo, hi, a, b};
+    emit_record_extended(emulated, SCN_TEST, cell, "PASS", (uint32_t)rc, out, 4);
+}
+
+static void scn_ptr(int emulated, const char *cell, uint32_t lo, uint32_t hi) {
+    SceKernelSysClock clock;
+    clock.low = lo;
+    clock.hi = hi;
+    unsigned int sec = SCN_FILL, usec = SCN_FILL;
+    const int rc = sceKernelSysClock2USec(&clock, &sec, &usec);
+    scn_emit(emulated, cell, rc, lo, hi, sec, usec);
+}
+
+static void scn_wide(int emulated, const char *cell, uint32_t lo, uint32_t hi) {
+    const SceInt64 clock = (SceInt64)(((uint64_t)hi << 32) | lo);
+    unsigned int sec = SCN_FILL, usec = SCN_FILL;
+    const int rc = sceKernelSysClock2USecWide(clock, &sec, &usec);
+    scn_emit(emulated, cell, rc, lo, hi, sec, usec);
+}
+
+static void run_sysclock_null(int emulated) {
+    scn_ptr(emulated, "ptr-1234567890", 1234567890u, 0u);
+    scn_ptr(emulated, "ptr-2pow32", 0u, 1u);
+    scn_ptr(emulated, "ptr-hibit", 1u, 0x80000000u);
+    scn_ptr(emulated, "ptr-allones", 0xffffffffu, 0xffffffffu);
+    scn_wide(emulated, "wide-2pow32", 0u, 1u);
+    scn_wide(emulated, "wide-hibit", 1u, 0x80000000u);
+    scn_wide(emulated, "wide-allones", 0xffffffffu, 0xffffffffu);
+
+    {   /* the outputs are the input clock's own words: seconds into low, microseconds into hi */
+        SceKernelSysClock clock;
+        clock.low = 1234567890u;
+        clock.hi = 0u;
+        const int rc = sceKernelSysClock2USec(&clock, (unsigned int *)&clock.low, (unsigned int *)&clock.hi);
+        scn_emit(emulated, "ptr-alias", rc, 1234567890u, 0u, clock.low, clock.hi);
+    }
+
+    {
+        SceKernelSysClock clock;
+        clock.low = 1234567890u;
+        clock.hi = 0u;
+        unsigned int sec = SCN_FILL;
+        probe_step(emulated, "sysclock-null", "ptr-null-usec");
+        const int rc = sceKernelSysClock2USec(&clock, &sec, NULL);
+        scn_emit(emulated, "ptr-null-usec", rc, clock.low, clock.hi, sec, 0u);
+    }
+    {
+        SceKernelSysClock clock;
+        clock.low = 1234567890u;
+        clock.hi = 0u;
+        unsigned int usec = SCN_FILL;
+        probe_step(emulated, "sysclock-null", "ptr-null-sec");
+        const int rc = sceKernelSysClock2USec(&clock, NULL, &usec);
+        scn_emit(emulated, "ptr-null-sec", rc, clock.low, clock.hi, 0u, usec);
+    }
+    {
+        unsigned int sec = SCN_FILL;
+        probe_step(emulated, "sysclock-null", "wide-null-usec");
+        const int rc = sceKernelSysClock2USecWide((SceInt64)1234567890, &sec, NULL);
+        scn_emit(emulated, "wide-null-usec", rc, 1234567890u, 0u, sec, 0u);
+    }
+    {
+        unsigned int usec = SCN_FILL;
+        probe_step(emulated, "sysclock-null", "wide-null-sec");
+        const int rc = sceKernelSysClock2USecWide((SceInt64)1234567890, NULL, &usec);
+        scn_emit(emulated, "wide-null-sec", rc, 1234567890u, 0u, 0u, usec);
+    }
+
+    uint32_t done = 12;
+    emit_record_extended(emulated, SCN_TEST, "sysclock-null-done", "PASS", 0, &done, 1);
+}
+#endif /* PSP_ORACLE_CASE_SYSCLOCK_NULL */
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_KERNEL_MISC
 static void run_kernel_misc(int emulated) {
     const SceInt64 clock = (SceInt64)1234567890;
@@ -15192,6 +15280,8 @@ int main(int argc, char *argv[]) {
     run_registry_readonly(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_KERNEL_MISC
     run_kernel_misc(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
+    run_sysclock_null(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_LLSC_LINK
     run_llsc_link(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_FPU_CC

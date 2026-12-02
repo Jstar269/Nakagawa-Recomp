@@ -720,18 +720,40 @@ def _write_display_smoke_iso(path: Path) -> None:
     path.write_bytes(image)
 
 
-def _request_player_window_close(process: subprocess.Popen, what: str = "native player") -> None:
-    """Close a process's window the way a person does: WM_CLOSE to its first window."""
+#: Window classes of the presenters' own windows: SDL3's (the SDL3/Vulkan presenter and the native
+#: player) and the GDI fallback's (gui.c).
+_PRESENTER_WINDOW_CLASSES = ("SDL_app", "psp_recomp")
+
+
+def _window_to_close(windows: list[tuple[str, bool]]) -> int:
+    """Which of a process's top-level windows, as (class, visible) in enumeration order, a person
+    closes: the first visible one. A graphics driver can own a hidden helper window in the same
+    process, which ignores WM_CLOSE: a hidden NVIDIA Vulkan run owns temp_d3d_window_<n>, SDL_app
+    and two IME windows, in that order. So with none visible (SR_WINDOW_HIDDEN, #3347) it is the
+    first of a presenter's class, and without one of those the first window."""
+    if not windows:
+        raise ValueError("no window to close")
+    ranks = [0 if visible else 1 if name in _PRESENTER_WINDOW_CLASSES else 2 for name, visible in windows]
+    return ranks.index(min(ranks))
+
+
+def _request_player_window_close(process: subprocess.Popen, what: str = "native player") -> bool | None:
+    """Close a process's window the way a person does: WM_CLOSE to the window _window_to_close picks.
+
+    Returns whether the closed window was visible, or None when there was nothing to close or no
+    Win32 window to ask.
+    """
     if process.poll() is not None:
-        return
+        return None
     if os.name != "nt":
         process.terminate()
-        return
+        return None
 
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    windows = []
+    windows: list[tuple[str, bool]] = []   # (class, visible), in enumeration order
+    handles: list[object] = []
     callback_type = ctypes.WINFUNCTYPE(
         wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
     )
@@ -739,18 +761,18 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
         wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
     ]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
 
     @callback_type
     def collect_process_window(hwnd, _lparam):
         window_pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
         if window_pid.value == process.pid:
-            # The window a person closes is a visible one: a graphics driver can own a hidden
-            # helper window in the same process, which ignores WM_CLOSE.
-            if user32.IsWindowVisible(hwnd):
-                windows.insert(0, hwnd)
-            else:
-                windows.append(hwnd)
+            name = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, name, len(name))
+            windows.append((name.value, bool(user32.IsWindowVisible(hwnd))))
+            handles.append(hwnd)
         return True
 
     user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
@@ -759,12 +781,15 @@ def _request_player_window_close(process: subprocess.Popen, what: str = "native 
         raise OSError(ctypes.get_last_error(), "EnumWindows failed")
     if not windows:
         raise RuntimeError(f"{what} window was not found for cleanup")
+    chosen = _window_to_close(windows)
+    window, visible = handles[chosen], windows[chosen][1]
     user32.PostMessageW.argtypes = [
         wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
     ]
     user32.PostMessageW.restype = wintypes.BOOL
-    if not user32.PostMessageW(windows[0], 0x0010, 0, 0):  # WM_CLOSE
+    if not user32.PostMessageW(window, 0x0010, 0, 0):  # WM_CLOSE
         raise OSError(ctypes.get_last_error(), "PostMessage(WM_CLOSE) failed")
+    return visible
 
 
 def manifest_bytes(prx: bytes, psp_header: bytes, frames: int, double_buffer: bool = False) -> bytes:
@@ -1162,6 +1187,14 @@ def cheats_base0(build_dir: Path) -> int:
     return 0
 
 
+def _window_hidden() -> str:
+    """SR_WINDOW_HIDDEN for a windowed route (#3347): "1", so the presenter's window is made but
+    never shown on the desktop of the machine running the gate, unless the caller asked to watch
+    the run: SR_WINDOW_HIDDEN=0 or an empty value, which sdl3vk.c, gui.c and the make default
+    (`?=` keeps an empty value) also read as a shown window."""
+    return "0" if os.environ.get("SR_WINDOW_HIDDEN") in ("", "0") else "1"
+
+
 def _cheats_route_run(executable: Path, image_path: Path, base: int, cheat_file: Path,
                       expectations: list[tuple[int, int]], video: dict[str, str],
                       log_stem: Path, ui_root: Path | None = None) -> tuple[int, str]:
@@ -1183,6 +1216,7 @@ def _cheats_route_run(executable: Path, image_path: Path, base: int, cheat_file:
         "SDL_AUDIODRIVER": "dummy",
         "SR_CHEATS": "1",
         "SR_CHEATS_FILE": str(cheat_file),
+        "SR_WINDOW_HIDDEN": _window_hidden(),
         **video,
     })
     if ui_root is not None:
@@ -1306,7 +1340,7 @@ def cheats_windowed(build_dir: Path, win32: bool | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="display-smoke-no-ui-", dir=build_dir) as empty_ui:
         returncode, output = _cheats_route_run(
-            executable, image_path, 0, cheat_file, expectations, {"SR_WINDOW_HIDDEN": "1"},
+            executable, image_path, 0, cheat_file, expectations, {},
             build_dir / f"{BASE0_ARTIFACT_STEM}.cheats-vulkan-no-ui", ui_root=Path(empty_ui))
     # Without a Vulkan window the run is some other presenter's (the GDI fallback, or none),
     # whose own result is not this variant's evidence.
@@ -1328,7 +1362,7 @@ def cheats_windowed(build_dir: Path, win32: bool | None = None) -> int:
     return 0
 
 
-def run_quit(build_dir: Path) -> int:
+def run_quit(build_dir: Path, win32: bool | None = None) -> int:
     """Close the runtime's window while the fixture guest is still running (#1377).
 
     A quit stops the scheduler at its next boundary and the run ends through the driver's
@@ -1338,8 +1372,9 @@ def run_quit(build_dir: Path) -> int:
     registers no exit callback, so the stop is due at once (hle-thread-selftest covers the
     callback window). Windows only: the close is a WM_CLOSE to the window, which the default
     SDL3/Vulkan presenter and the GDI fallback both receive; ``SR_VIDEO`` picks between them.
+    ``win32`` overrides the host check, for tests.
     """
-    if os.name != "nt":
+    if not (os.name == "nt" if win32 is None else win32):
         print("DISPLAY_SMOKE_QUIT status=SKIP reason=no_win32_window")
         return 0
     build_dir = build_dir.resolve()
@@ -1360,6 +1395,8 @@ def run_quit(build_dir: Path) -> int:
         events_path = sandbox / "boot.events"
         env = os.environ.copy()
         env["SR_BOOT_EVENT_FILE"] = str(events_path)
+        # Closing a window needs no window on screen (#3347): WM_CLOSE reaches a hidden one too.
+        env["SR_WINDOW_HIDDEN"] = _window_hidden()
         # Scripted routes end or pause the run themselves; none may decide this one.
         for key in ("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_EXIT_AT_VBLANK", "SR_PADSCRIPT",
                     "SR_PAUSE_SCRIPT", "SR_GE_CAPTURE_FRAME"):
@@ -1384,7 +1421,12 @@ def run_quit(build_dir: Path) -> int:
                 if "BOOT_EVENT phase=first_frame" not in events:
                     raise RuntimeError("the runtime presented no first frame within 60 s")
                 closed_at = time.monotonic()
-                _request_player_window_close(process, "runtime")
+                shown = _request_player_window_close(process, "runtime")
+                if shown is not None and shown != (env["SR_WINDOW_HIDDEN"] == "0"):
+                    raise RuntimeError(
+                        f"the runtime's window was {'shown' if shown else 'hidden'}, but "
+                        f"SR_WINDOW_HIDDEN={env['SR_WINDOW_HIDDEN']} asked for it "
+                        f"{'shown' if env['SR_WINDOW_HIDDEN'] == '0' else 'hidden'}")
                 try:
                     process.wait(timeout=30)
                 except subprocess.TimeoutExpired as error:
@@ -2065,7 +2107,10 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
     if in_place:
         capture_env.update(SR_FBSNAP_WINDOWS="0-4096", SR_FBDUMP=None, SR_FBSNAP=None, SR_FBSNAP_AFTER=None)
     if mapped:
-        extra_env.update(SR_PRESENT_TRACE="1", SR_WINDOW_HIDDEN=None, SR_VIDEO=None, SR_PRESENT_UPSCALE=None)
+        # The default windowed presenter, made hidden unless the caller asks to watch (#3347): the
+        # control needs its present path and capture, which a hidden window keeps, not a window on screen.
+        extra_env.update(SR_PRESENT_TRACE="1", SR_WINDOW_HIDDEN=_window_hidden(), SR_VIDEO=None,
+                         SR_PRESENT_UPSCALE=None)
         capture_env["SR_VIDEOREC_SIZE"] = f"{DISPLAY_WIDTH}x{DISPLAY_HEIGHT}"
     with tempfile.TemporaryDirectory(prefix="display-smoke-videorec-") as temp_dir:
         temp = Path(temp_dir)
@@ -2494,6 +2539,134 @@ def run_player(build_dir: Path) -> int:
     return 0
 
 
+def _savestate_env(**values: str | None) -> dict[str, str | None]:
+    """A save-state route's environment (#2146): the deterministic clock, checkpoints every 8
+    VBLANKs, and nothing inherited that would record, replay, save, load or rename the disc."""
+    env: dict[str, str | None] = {
+        "SR_DETERMINISTIC_CLOCK": "1",
+        "SR_NOVBPACE": None,
+        "SR_REPLAY_CHECKPOINT_EVERY": "8",
+        "SR_DISC_ID": None,
+        "SR_RECORD": None,
+        "SR_REPLAY": None,
+        "SR_REPLAY_CHECKPOINTS": None,
+        "SR_SAVESTATE_DIR": None,
+        "SR_SAVESTATE_AT": None,
+        "SR_LOADSTATE": None,
+    }
+    env.update(values)
+    return env
+
+
+def _savestate_run(build_dir: Path, env: dict[str, str | None]) -> tuple[int, str]:
+    """Run the guest offscreen with this environment; its exit code and output, kept in its log."""
+    executable = (build_dir / f"{ARTIFACT_STEM}.exe").resolve()
+    if not executable.exists():
+        executable = (build_dir / ARTIFACT_STEM).resolve()
+    manifest = _read_manifest(build_dir / "fixture")
+    frames = int(manifest["frames"])
+    final_buffer = BACK_BUFFER if "back_buffer" in manifest and frames % 2 == 0 else FRAMEBUFFER
+    command = [
+        str(executable), "--image", str((build_dir / f"{ARTIFACT_STEM}_image.bin").resolve()),
+        f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none", "--sched", "--gui",
+        f"--expect-u32=0x{final_buffer:08x}:0x{final_frame_first_pixel(frames):08x}",
+    ]
+    run_env = os.environ.copy()
+    run_env.update({
+        "SDL_VIDEO_DRIVER": "dummy", "SDL_VIDEODRIVER": "dummy",
+        "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
+        "SR_VIDEO": "offscreen",
+    })
+    for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
+                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK"):
+        run_env.pop(key, None)
+    for key, value in env.items():
+        if value is None:
+            run_env.pop(key, None)
+        else:
+            run_env[key] = value
+    completed = subprocess.run(command, cwd=ROOT, env=run_env, capture_output=True, text=True,
+                               timeout=300, check=False)
+    output = completed.stdout + completed.stderr
+    write_if_changed(build_dir / f"{ARTIFACT_STEM}.savestate.log", output.encode("utf-8"))
+    return completed.returncode, output
+
+
+def savestate_smoke(build_dir: Path) -> int:
+    """Save states, stage 1 (#2146), on the display-smoke guest in the full runtime.
+
+    Three runs on the deterministic clock, each with a checkpoint stream: the uninterrupted run;
+    one that saves at the middle VBLANK and plays on; and a fresh process that loads that state,
+    replays it, is checked at the save VBLANK (every thread's registers, the scheduler, all of RAM
+    and VRAM) and plays on to the guest's end. All three streams must be identical and every run
+    must end in the guest's exact last frame. Then two load refusals a player can meet, a damaged
+    file and the host clock, each named before anything is replayed.
+    """
+    build_dir = build_dir.resolve()
+    manifest = _read_manifest(build_dir / "fixture")
+    frames = int(manifest["frames"])
+    save_at = max(1, frames // 2)
+    expect_marker = "status=PASS"
+    with tempfile.TemporaryDirectory(prefix="display-smoke-savestate-") as temp_dir:
+        temp = Path(temp_dir)
+        streams = {name: temp / f"{name}.ckpt" for name in ("plain", "saved", "loaded")}
+        state = temp / "NODISC.nkstate"
+
+        code, out = _savestate_run(build_dir, _savestate_env(SR_REPLAY_CHECKPOINTS=str(streams["plain"])))
+        if code != 0 or expect_marker not in out:
+            sys.stderr.write(out)
+            raise RuntimeError(f"the uninterrupted run exited {code}")
+
+        code, out = _savestate_run(build_dir, _savestate_env(
+            SR_REPLAY_CHECKPOINTS=str(streams["saved"]), SR_SAVESTATE_DIR=str(temp),
+            SR_SAVESTATE_AT=str(save_at)))
+        saved = re.search(r"^SAVESTATE_SAVED frame=(\d+) bytes=(\d+) path=", out, re.MULTILINE)
+        if code != 0 or expect_marker not in out or not saved or "SAVESTATE_REFUSED" in out:
+            sys.stderr.write(out)
+            raise RuntimeError(f"the saving run exited {code} or saved nothing")
+        frame = int(saved.group(1))
+        if frame < save_at or not state.is_file() or state.stat().st_size != int(saved.group(2)):
+            raise RuntimeError(f"the state was saved at frame {frame} or is not the file it names")
+
+        code, out = _savestate_run(build_dir, _savestate_env(
+            SR_REPLAY_CHECKPOINTS=str(streams["loaded"]), SR_LOADSTATE=str(state)))
+        if (code != 0 or expect_marker not in out or
+                f"LOADSTATE_COMPLETE frame={frame} checkpoints=1 " not in out or
+                "LOADSTATE_MISMATCH" in out or "LOADSTATE_NOT_RUN" in out):
+            sys.stderr.write(out)
+            raise RuntimeError(f"the loading run exited {code} without LOADSTATE_COMPLETE at frame {frame}")
+
+        plain = streams["plain"].read_text(encoding="utf-8")
+        checkpoints = plain.count("NKCKPT v=1 frame=")
+        if checkpoints < 2:
+            raise RuntimeError(f"the uninterrupted stream holds {checkpoints} checkpoints")
+        for name in ("saved", "loaded"):
+            if streams[name].read_text(encoding="utf-8") != plain:
+                diff = subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "nkstate.py"), "ckpt-diff", str(streams["plain"]),
+                     str(streams[name])], capture_output=True, text=True, check=False)
+                raise RuntimeError(f"the {name} run's checkpoints differ: {diff.stdout.strip()}")
+
+        data = bytearray(state.read_bytes())
+        refusals = []
+        damaged = temp / "damaged.nkstate"
+        data[len(data) // 2] ^= 0x01
+        damaged.write_bytes(bytes(data))
+        refusals.append(("a damaged file", _savestate_env(SR_LOADSTATE=str(damaged)), "reason=segment-hash"))
+        refusals.append(("the host clock", _savestate_env(SR_LOADSTATE=str(state), SR_DETERMINISTIC_CLOCK=None),
+                         "reason=clock-not-deterministic"))
+        for what, env, reason in refusals:
+            code, out = _savestate_run(build_dir, env)
+            if code != 1 or f"LOADSTATE_REFUSED {reason} " not in out or "LOADSTATE: replaying" in out:
+                sys.stderr.write(out)
+                raise RuntimeError(f"a load with {what} was not refused as {reason} (exit {code})")
+    print(
+        f"DISPLAY_SMOKE_SAVESTATE status=PASS frames={frames} saved={frame} checkpoints={checkpoints} "
+        f"refusals={len(refusals)}"
+    )
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2541,6 +2714,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the guest at its manifest's 0x08810000 with cheats on: every cheat is refused",
     )
     cheats_relocated_parser.add_argument("--build-dir", type=Path, required=True)
+    savestate_parser = subparsers.add_parser(
+        "savestate",
+        help="save a state mid-run, load it in a fresh run, and compare both with an uninterrupted run",
+    )
+    savestate_parser.add_argument("--build-dir", type=Path, required=True)
     cheats_windowed_parser = subparsers.add_parser(
         "cheats-windowed",
         help="run the base-0 guest with cheats on in windows that cannot show the cheats marker",
@@ -2580,6 +2758,8 @@ def main(argv: list[str] | None = None) -> int:
             return cheats_base0(args.build_dir)
         if args.command == "cheats-relocated":
             return cheats_relocated(args.build_dir)
+        if args.command == "savestate":
+            return savestate_smoke(args.build_dir)
         if args.command == "cheats-windowed":
             return cheats_windowed(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")

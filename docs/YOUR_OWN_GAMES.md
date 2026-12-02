@@ -291,7 +291,7 @@ preset that sets it), sets the preset back to **Custom**, which uses your settin
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter and Crisp system text), **Motion** (Smooth motion and Frame
+Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
 pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
 readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling and Soft
 shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
@@ -396,15 +396,17 @@ yourself: its pictures come from your copy of the game.
 
 ## When something is not supported yet
 
-Nakagawa never fakes what it can't do. When something is unsupported, missing
-or not built yet, it stops cleanly, names the missing piece and tells you why,
-instead of pretending it worked or crashing without a word.
+Nakagawa never fakes what it can't do: it doesn't pretend that something
+unsupported, missing or not built yet worked. When a game needs something
+Nakagawa doesn't support, it usually stops and names the missing piece, but
+not always: some games end without naming a cause, and some keep running on
+a black screen.
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
   imported with the **EXPERIMENTAL** badge (see [Status of retail games](#status-of-retail-games)).
   The card says compatibility is unknown, the checklist shows what is missing,
   and **PLAY** stays unavailable until a matching runtime package exists.
-  Most games stop at a named limit
+  Most games stop early, usually at a named limit
   ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). A disc image
   with no `PSP_GAME` folder isn't a PSP game disc and is refused as `DISC_NOT_PSP`.
 - **Compressed disc image:** a `.cso`, `.zso` or `.chd` file is expanded once,

@@ -114,10 +114,15 @@ struct NkIsoReader {
     uint32_t root_lba;
     uint32_t root_size;
     char volume_id[33];
+    uint64_t directory_bytes_read;
 };
 
 const char *nk_iso_reader_volume_id(const NkIsoReader *reader) {
     return reader ? reader->volume_id : "";
+}
+
+uint64_t nk_iso_reader_directory_bytes_read(const NkIsoReader *reader) {
+    return reader ? reader->directory_bytes_read : 0;
 }
 
 uint64_t nk_iso_reader_file_size(const NkIsoReader *reader) {
@@ -271,6 +276,33 @@ static bool nk_iso_name_matches(const char *token, const uint8_t *name_bytes, ui
     return false;
 }
 
+/* Reads one whole directory extent into *out_buf, which the caller frees. An empty or oversized
+ * extent, one that leaves the image and one that cannot be read are NK_ERROR_INVALID_ISO. */
+static NkResult nk_iso_read_directory(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_size,
+                                      uint8_t **out_buf) {
+    *out_buf = NULL;
+    if (!reader || !reader->f || dir_size == 0 || dir_size > NK_ISO_MAX_DIR_BYTES) {
+        return NK_ERROR_INVALID_ISO;
+    }
+
+    uint64_t offset = (uint64_t)dir_lba * SECTOR_SIZE;
+    if (offset > reader->file_size || (uint64_t)dir_size > reader->file_size - offset) {
+        return NK_ERROR_INVALID_ISO;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(dir_size);
+    if (!buf) return NK_ERROR_OUT_OF_MEMORY;
+
+    reader->directory_bytes_read += dir_size;
+    if (nk_iso_fseek64(reader->f, (int64_t)offset, SEEK_SET) != 0 ||
+        fread(buf, 1, dir_size, reader->f) != dir_size) {
+        free(buf);
+        return NK_ERROR_INVALID_ISO;
+    }
+    *out_buf = buf;
+    return NK_OK;
+}
+
 /* One directory search, by the rule _lookup_iso_file_detail in
  * tools/nk_core/iso_inspect.py follows with skip_outside, as the non-retail
  * identity reads EBOOT.BIN and BOOT.BIN in both tiers (tests/test_iso_parity.py
@@ -285,27 +317,10 @@ static bool nk_iso_name_matches(const char *token, const uint8_t *name_bytes, ui
  *   passed over (*out_outside is set) and the search goes on to a later record
  *   of the name.
  * - The first record of the name inside the image is the result. */
-static NkResult nk_iso_find_in_dir(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_size,
-                                   const char *token, uint32_t *out_lba, uint32_t *out_size,
-                                   bool *out_is_dir, bool *out_outside) {
-    if (!reader || !reader->f || dir_size == 0 || dir_size > NK_ISO_MAX_DIR_BYTES) {
-        return NK_ERROR_INVALID_ISO;
-    }
-
-    uint64_t offset = (uint64_t)dir_lba * SECTOR_SIZE;
-    if (offset > reader->file_size || (uint64_t)dir_size > reader->file_size - offset) {
-        return NK_ERROR_INVALID_ISO;
-    }
-
-    uint8_t *buf = (uint8_t *)malloc(dir_size);
-    if (!buf) return NK_ERROR_OUT_OF_MEMORY;
-
-    if (nk_iso_fseek64(reader->f, (int64_t)offset, SEEK_SET) != 0 ||
-        fread(buf, 1, dir_size, reader->f) != dir_size) {
-        free(buf);
-        return NK_ERROR_INVALID_ISO;
-    }
-
+static NkResult nk_iso_find_in_records(const uint8_t *buf, uint32_t dir_size,
+                                       uint64_t file_size, const char *token,
+                                       uint32_t *out_lba, uint32_t *out_size,
+                                       bool *out_is_dir, bool *out_outside) {
     NkResult result = NK_ERROR_FILE_NOT_FOUND;
     size_t pos = 0;
     while (pos < dir_size) {
@@ -347,7 +362,7 @@ static NkResult nk_iso_find_in_dir(NkIsoReader *reader, uint32_t dir_lba, uint32
         }
 
         uint64_t ext_off = (uint64_t)ext_lba_le * SECTOR_SIZE;
-        if (ext_off > reader->file_size || (uint64_t)ext_sz_le > reader->file_size - ext_off) {
+        if (ext_off > file_size || (uint64_t)ext_sz_le > file_size - ext_off) {
             if (out_outside) *out_outside = true;
             pos += rec_len;
             continue;
@@ -360,6 +375,18 @@ static NkResult nk_iso_find_in_dir(NkIsoReader *reader, uint32_t dir_lba, uint32
         break;
     }
 
+    return result;
+}
+
+/* nk_iso_find_in_records over a directory extent read from the disc. */
+static NkResult nk_iso_find_in_dir(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_size,
+                                   const char *token, uint32_t *out_lba, uint32_t *out_size,
+                                   bool *out_is_dir, bool *out_outside) {
+    uint8_t *buf = NULL;
+    NkResult result = nk_iso_read_directory(reader, dir_lba, dir_size, &buf);
+    if (result != NK_OK) return result;
+    result = nk_iso_find_in_records(buf, dir_size, reader->file_size, token, out_lba, out_size,
+                                    out_is_dir, out_outside);
     free(buf);
     return result;
 }
@@ -459,6 +486,115 @@ int nk_iso_reader_lookup(NkIsoReader *reader, const char *path, uint32_t *out_lb
     return nk_iso_reader_resolve(reader, path, out_lba, out_size, out_is_dir) == NK_OK ? 0 : -1;
 }
 
+/* One record of a directory, as recorded: the identifier's bytes and the extent. */
+typedef struct {
+    const uint8_t *name;
+    uint8_t name_len;
+    uint8_t flags;
+    uint32_t lba;
+    uint32_t size;
+} NkIsoDirRecord;
+
+/* Returns false to stop the listing. */
+typedef bool (*NkIsoDirRecordCallback)(const NkIsoDirRecord *record, void *userdata);
+
+/* Reports the records of the directory held in buf, in their order, after "." and "..".
+ * Returns 1 when every record was reported and 0 when the callback stopped the listing. A
+ * record whose length or name runs past the directory, whose both-endian copies disagree, or
+ * whose extent leaves the image makes the listing fail with -1, as the stager's walk does
+ * (nk_iso_stage_directory_records): skipping it would drop a member from a listing reported as
+ * complete. The records before it have been reported by then. */
+static int nk_iso_scan_records(const uint8_t *buf, uint32_t dir_size, uint64_t file_size,
+                               NkIsoDirRecordCallback callback, void *userdata) {
+    size_t pos = 0;
+
+    while (pos < dir_size) {
+        uint8_t rec_len = buf[pos];
+        if (rec_len == 0) {
+            pos = ((pos / SECTOR_SIZE) + 1u) * SECTOR_SIZE;
+            continue;
+        }
+        if (rec_len < 34u || rec_len > dir_size - pos || (pos % SECTOR_SIZE) + rec_len > SECTOR_SIZE) {
+            return -1;
+        }
+        uint8_t name_len = buf[pos + 32];
+        if (name_len == 0 || 33u + name_len > rec_len) return -1;
+
+        /* Skip '.' (0) and '..' (1) */
+        const uint8_t *name_bytes = &buf[pos + 33];
+        if (name_len == 1 && (name_bytes[0] == 0 || name_bytes[0] == 1)) {
+            pos += rec_len;
+            continue;
+        }
+
+        uint32_t ext_lba_le = read_le32(&buf[pos + 2]);
+        uint32_t ext_lba_be = read_be32(&buf[pos + 6]);
+        uint32_t ext_sz_le = read_le32(&buf[pos + 10]);
+        uint32_t ext_sz_be = read_be32(&buf[pos + 14]);
+        if (ext_lba_le != ext_lba_be || ext_sz_le != ext_sz_be) return -1;
+
+        uint64_t ext_off = (uint64_t)ext_lba_le * SECTOR_SIZE;
+        if (ext_off > file_size || (uint64_t)ext_sz_le > file_size - ext_off) return -1;
+
+        NkIsoDirRecord record;
+        record.name = name_bytes;
+        record.name_len = name_len;
+        record.flags = buf[pos + 25];
+        record.lba = ext_lba_le;
+        record.size = ext_sz_le;
+        if (!callback(&record, userdata)) return 0;
+
+        pos += rec_len;
+    }
+    return 1;
+}
+
+/* The listing entry of a record. False for a name that, without its version and separator dot,
+ * is empty, "." or "..", or that holds a NUL or a path separator. */
+static bool nk_iso_entry_from_record(const NkIsoDirRecord *record, NkIsoDirEntry *out_entry) {
+    memset(out_entry, 0, sizeof(*out_entry));
+    size_t comp_len = nk_iso_name_without_version((const char *)record->name, record->name_len);
+    if (comp_len > 0 && record->name[comp_len - 1] == '.') {
+        comp_len--;
+    }
+    if (comp_len == 0 ||
+        (comp_len == 1 && record->name[0] == '.') ||
+        (comp_len == 2 && record->name[0] == '.' && record->name[1] == '.')) {
+        return false;
+    }
+    for (size_t c = 0; c < comp_len; c++) {
+        if (record->name[c] == '\0' || record->name[c] == '/' || record->name[c] == '\\') {
+            return false;
+        }
+    }
+    if (comp_len >= sizeof(out_entry->name)) {
+        comp_len = sizeof(out_entry->name) - 1;
+    }
+    memcpy(out_entry->name, record->name, comp_len);
+    out_entry->name[comp_len] = '\0';
+    out_entry->lba = record->lba;
+    out_entry->is_directory = (record->flags & 0x02u) != 0;
+    out_entry->size = out_entry->is_directory ? 0 : record->size;
+    out_entry->multi_extent = (record->flags & 0x80u) != 0;
+    return true;
+}
+
+typedef struct {
+    uint32_t remaining;  /* records still to pass over before the wanted one */
+    NkIsoDirEntry *out_entry;
+    int result;          /* nk_iso_reader_list's result once the wanted record is reached */
+} NkIsoListIndex;
+
+static bool nk_iso_list_index_record(const NkIsoDirRecord *record, void *userdata) {
+    NkIsoListIndex *wanted = (NkIsoListIndex *)userdata;
+    if (wanted->remaining != 0) {
+        wanted->remaining--;
+        return true;
+    }
+    wanted->result = nk_iso_entry_from_record(record, wanted->out_entry) ? 1 : -1;
+    return false;
+}
+
 int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index, NkIsoDirEntry *out_entry) {
     if (!reader || !reader->f || !out_entry) return -1;
 
@@ -475,114 +611,37 @@ int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index
         }
     }
 
-    if (dir_size == 0 || dir_size > NK_ISO_MAX_DIR_BYTES) return -1;
-    uint64_t offset = (uint64_t)dir_lba * SECTOR_SIZE;
-    if (offset > reader->file_size || (uint64_t)dir_size > reader->file_size - offset) {
-        return -1;
-    }
-
-    uint8_t *buf = (uint8_t *)malloc(dir_size);
-    if (!buf) return -1;
-
-    if (nk_iso_fseek64(reader->f, (int64_t)offset, SEEK_SET) != 0 ||
-        fread(buf, 1, dir_size, reader->f) != dir_size) {
-        free(buf);
-        return -1;
-    }
-
-    uint32_t cur_index = 0;
-    bool found = false;
-    size_t pos = 0;
-
-    while (pos < dir_size) {
-        uint8_t rec_len = buf[pos];
-        if (rec_len == 0) {
-            pos = ((pos / SECTOR_SIZE) + 1u) * SECTOR_SIZE;
-            continue;
-        }
-        if (rec_len < 34u || rec_len > dir_size - pos || (pos % SECTOR_SIZE) + rec_len > SECTOR_SIZE) {
-            free(buf);
-            return -1;
-        }
-        uint8_t name_len = buf[pos + 32];
-        if (name_len == 0 || 33u + name_len > rec_len) {
-            free(buf);
-            return -1;
-        }
-
-        /* Skip '.' (0) and '..' (1) */
-        const uint8_t *name_bytes = &buf[pos + 33];
-        if (name_len == 1 && (name_bytes[0] == 0 || name_bytes[0] == 1)) {
-            pos += rec_len;
-            continue;
-        }
-
-        uint32_t ext_lba_le = read_le32(&buf[pos + 2]);
-        uint32_t ext_lba_be = read_be32(&buf[pos + 6]);
-        uint32_t ext_sz_le = read_le32(&buf[pos + 10]);
-        uint32_t ext_sz_be = read_be32(&buf[pos + 14]);
-
-        /* A record whose both-endian copies disagree, or whose extent leaves
-         * the image, makes the listing fail as the stager's walk does
-         * (nk_iso_stage_directory_records): skipping it would drop a member
-         * from a listing reported as complete. */
-        if (ext_lba_le != ext_lba_be || ext_sz_le != ext_sz_be) {
-            free(buf);
-            return -1;
-        }
-
-        uint64_t ext_off = (uint64_t)ext_lba_le * SECTOR_SIZE;
-        if (ext_off > reader->file_size || (uint64_t)ext_sz_le > reader->file_size - ext_off) {
-            free(buf);
-            return -1;
-        }
-
-        if (cur_index == index) {
-            memset(out_entry, 0, sizeof(*out_entry));
-            size_t comp_len = nk_iso_name_without_version((const char *)name_bytes, name_len);
-            if (comp_len > 0 && name_bytes[comp_len - 1] == '.') {
-                comp_len--;
-            }
-            if (comp_len == 0 ||
-                (comp_len == 1 && name_bytes[0] == '.') ||
-                (comp_len == 2 && name_bytes[0] == '.' && name_bytes[1] == '.')) {
-                free(buf);
-                return -1;
-            }
-            for (size_t c = 0; c < comp_len; c++) {
-                if (name_bytes[c] == '\0' || name_bytes[c] == '/' ||
-                    name_bytes[c] == '\\') {
-                    free(buf);
-                    return -1;
-                }
-            }
-            if (comp_len >= sizeof(out_entry->name)) {
-                comp_len = sizeof(out_entry->name) - 1;
-            }
-            memcpy(out_entry->name, name_bytes, comp_len);
-            out_entry->name[comp_len] = '\0';
-            out_entry->lba = ext_lba_le;
-            out_entry->is_directory = (buf[pos + 25] & 0x02u) != 0;
-            out_entry->size = out_entry->is_directory ? 0 : ext_sz_le;
-            out_entry->multi_extent = (buf[pos + 25] & 0x80u) != 0;
-            found = true;
-            break;
-        }
-
-        cur_index++;
-        pos += rec_len;
-    }
-
+    uint8_t *buf = NULL;
+    if (nk_iso_read_directory(reader, dir_lba, dir_size, &buf) != NK_OK) return -1;
+    NkIsoListIndex wanted = { index, out_entry, 0 };
+    int scanned = nk_iso_scan_records(buf, dir_size, reader->file_size,
+                                      nk_iso_list_index_record, &wanted);
     free(buf);
-    return found ? 1 : 0;
+    return scanned < 0 ? -1 : wanted.result;
 }
+
+/* The directories above a module root: the disc root and PSP_GAME. */
+#define NK_ISO_MODULE_PATH_ABOVE_ROOT 2u
 
 typedef struct {
     NkIsoReader *reader;
     NkIsoModuleWalkCallback callback;
     void *userdata;
     size_t directories_visited;
+    /* The LBA of the disc root, of PSP_GAME, and from the module root down of each directory
+     * to the one being walked. A directory that names one of them is a cycle. */
+    uint32_t path_lbas[NK_ISO_MODULE_PATH_ABOVE_ROOT + NK_ISO_MODULE_TREE_MAX_DEPTH + 1u];
 } NkIsoModuleWalkContext;
+
+/* One directory of the walk while its records are reported. */
+typedef struct {
+    NkIsoModuleWalkContext *context;
+    const char *directory;
+    const uint8_t *records;
+    uint32_t records_size;
+    unsigned depth;
+    NkIsoModuleWalkStatus status;
+} NkIsoModuleWalkLevel;
 
 static bool nk_iso_module_name_equals(const char *left, const char *right) {
     while (*left && *right) {
@@ -596,46 +655,127 @@ static bool nk_iso_module_name_equals(const char *left, const char *right) {
 }
 
 static NkIsoModuleWalkStatus nk_iso_walk_module_directory(
-    NkIsoModuleWalkContext *context, const char *directory, unsigned depth) {
-    for (uint32_t index = 0;; index++) {
-        NkIsoDirEntry entry;
-        int listed = nk_iso_reader_list(context->reader, directory, index, &entry);
-        if (listed == 0) return NK_ISO_MODULE_WALK_OK;
-        if (listed < 0) return NK_ISO_MODULE_WALK_INVALID_TREE;
-        if (entry.is_directory) {
-            if (nk_iso_module_name_equals(entry.name, "KMODULE")) continue;
-            if (depth < NK_ISO_MODULE_TREE_MAX_DEPTH) {
-                char child_path[NK_ISO_MODULE_TREE_MAX_PATH_BYTES];
-                int written;
-                NkIsoModuleWalkStatus status;
-                context->directories_visited++;
-                if (context->directories_visited >
-                    NK_ISO_MODULE_TREE_MAX_DIRECTORIES) {
-                    return NK_ISO_MODULE_WALK_DIRECTORY_LIMIT;
-                }
-                written = snprintf(child_path, sizeof(child_path), "%s/%s",
-                                   directory, entry.name);
-                if (written < 0 || (size_t)written >= sizeof(child_path)) {
-                    return NK_ISO_MODULE_WALK_PATH_LIMIT;
-                }
-                status = nk_iso_walk_module_directory(context, child_path,
-                                                       depth + 1u);
-                if (status != NK_ISO_MODULE_WALK_OK) return status;
-            }
-            continue;
-        }
-        {
-            char member_path[NK_ISO_MODULE_TREE_MAX_PATH_BYTES];
-            int written = snprintf(member_path, sizeof(member_path), "%s/%s",
-                                   directory, entry.name);
-            if (written < 0 || (size_t)written >= sizeof(member_path)) {
-                return NK_ISO_MODULE_WALK_PATH_LIMIT;
-            }
-            if (!context->callback(member_path, &entry, context->userdata)) {
-                return NK_ISO_MODULE_WALK_CALLBACK_STOPPED;
-            }
-        }
+    NkIsoModuleWalkContext *context, const char *directory, uint32_t lba, uint32_t size,
+    unsigned depth);
+
+static bool nk_iso_walk_module_record(const NkIsoDirRecord *record, void *userdata) {
+    NkIsoModuleWalkLevel *level = (NkIsoModuleWalkLevel *)userdata;
+    NkIsoModuleWalkContext *context = level->context;
+    NkIsoDirEntry entry;
+    if (!nk_iso_entry_from_record(record, &entry)) {
+        level->status = NK_ISO_MODULE_WALK_INVALID_TREE;
+        return false;
     }
+    if (entry.is_directory) {
+        if (nk_iso_module_name_equals(entry.name, "KMODULE")) return true;
+        if (level->depth >= NK_ISO_MODULE_TREE_MAX_DEPTH) return true;
+        char child_path[NK_ISO_MODULE_TREE_MAX_PATH_BYTES];
+        context->directories_visited++;
+        if (context->directories_visited > NK_ISO_MODULE_TREE_MAX_DIRECTORIES) {
+            level->status = NK_ISO_MODULE_WALK_DIRECTORY_LIMIT;
+            return false;
+        }
+        int written = snprintf(child_path, sizeof(child_path), "%s/%s",
+                               level->directory, entry.name);
+        if (written < 0 || (size_t)written >= sizeof(child_path)) {
+            level->status = NK_ISO_MODULE_WALK_PATH_LIMIT;
+            return false;
+        }
+        /* The directory a path names is the first record of its name inside the image, as a
+         * lookup of child_path resolves it, which need not be this record. */
+        uint32_t child_lba = 0, child_size = 0;
+        bool child_is_directory = false;
+        if (nk_iso_find_in_records(level->records, level->records_size,
+                                   context->reader->file_size, entry.name, &child_lba,
+                                   &child_size, &child_is_directory, NULL) != NK_OK ||
+            !child_is_directory) {
+            level->status = NK_ISO_MODULE_WALK_INVALID_TREE;
+            return false;
+        }
+        for (unsigned above = 0; above <= NK_ISO_MODULE_PATH_ABOVE_ROOT + level->depth; above++) {
+            if (context->path_lbas[above] == child_lba) {
+                level->status = NK_ISO_MODULE_WALK_INVALID_TREE;
+                return false;
+            }
+        }
+        level->status = nk_iso_walk_module_directory(context, child_path, child_lba,
+                                                     child_size, level->depth + 1u);
+        return level->status == NK_ISO_MODULE_WALK_OK;
+    }
+    char member_path[NK_ISO_MODULE_TREE_MAX_PATH_BYTES];
+    int written = snprintf(member_path, sizeof(member_path), "%s/%s",
+                           level->directory, entry.name);
+    if (written < 0 || (size_t)written >= sizeof(member_path)) {
+        level->status = NK_ISO_MODULE_WALK_PATH_LIMIT;
+        return false;
+    }
+    if (!context->callback(member_path, &entry, context->userdata)) {
+        level->status = NK_ISO_MODULE_WALK_CALLBACK_STOPPED;
+        return false;
+    }
+    return true;
+}
+
+/* Walks the directory at one extent. The extent is read once and its records are reported in
+ * one pass; a listing by index would read it again for every record. */
+static NkIsoModuleWalkStatus nk_iso_walk_module_directory(
+    NkIsoModuleWalkContext *context, const char *directory, uint32_t lba, uint32_t size,
+    unsigned depth) {
+    uint8_t *records = NULL;
+    if (nk_iso_read_directory(context->reader, lba, size, &records) != NK_OK) {
+        return NK_ISO_MODULE_WALK_INVALID_TREE;
+    }
+    context->path_lbas[NK_ISO_MODULE_PATH_ABOVE_ROOT + depth] = lba;
+    NkIsoModuleWalkLevel level = {
+        context, directory, records, size, depth, NK_ISO_MODULE_WALK_OK
+    };
+    int scanned = nk_iso_scan_records(records, size, context->reader->file_size,
+                                      nk_iso_walk_module_record, &level);
+    free(records);
+    if (scanned < 0) return NK_ISO_MODULE_WALK_INVALID_TREE;
+    return level.status;
+}
+
+/* Which of a directory's records carry the wanted names, and whether each is a directory. */
+typedef struct {
+    const char *const *names;
+    size_t count;
+    bool *found;
+    bool *is_directory;
+    bool valid;
+} NkIsoModuleNameSearch;
+
+static bool nk_iso_module_name_record(const NkIsoDirRecord *record, void *userdata) {
+    NkIsoModuleNameSearch *search = (NkIsoModuleNameSearch *)userdata;
+    NkIsoDirEntry entry;
+    if (!nk_iso_entry_from_record(record, &entry)) {
+        search->valid = false;
+        return false;
+    }
+    for (size_t i = 0; i < search->count; i++) {
+        if (!nk_iso_module_name_equals(entry.name, search->names[i])) continue;
+        if (search->found[i]) {
+            search->valid = false;
+            return false;
+        }
+        search->found[i] = true;
+        search->is_directory[i] = entry.is_directory;
+    }
+    return true;
+}
+
+/* Reads one directory once and notes which of `names` it holds. False for a damaged directory
+ * or a name that occurs twice. */
+static bool nk_iso_module_find_names(NkIsoReader *reader, uint32_t lba, uint32_t size,
+                                     const char *const *names, size_t count, bool *found,
+                                     bool *is_directory) {
+    uint8_t *records = NULL;
+    if (nk_iso_read_directory(reader, lba, size, &records) != NK_OK) return false;
+    NkIsoModuleNameSearch search = { names, count, found, is_directory, true };
+    int scanned = nk_iso_scan_records(records, size, reader->file_size,
+                                      nk_iso_module_name_record, &search);
+    free(records);
+    return scanned >= 0 && search.valid;
 }
 
 NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
@@ -644,6 +784,7 @@ NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
         "PSP_GAME/SYSDIR", "PSP_GAME/USRDIR"
     };
     static const char *const root_names[] = { "SYSDIR", "USRDIR" };
+    static const char *const psp_game_name[] = { "PSP_GAME" };
     NkIsoModuleWalkContext context;
     bool psp_game_found = false;
     bool psp_game_is_directory = false;
@@ -658,30 +799,24 @@ NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
     /* Validate the complete parent extents before deciding that either
      * optional module root is absent. A lookup that stops at the matching
      * record alone can hide a malformed record later in the directory. */
-    for (uint32_t index = 0;; index++) {
-        NkIsoDirEntry entry;
-        int listed = nk_iso_reader_list(reader, "", index, &entry);
-        if (listed == 0) break;
-        if (listed < 0) return NK_ISO_MODULE_WALK_INVALID_TREE;
-        if (!nk_iso_module_name_equals(entry.name, "PSP_GAME")) continue;
-        if (psp_game_found) return NK_ISO_MODULE_WALK_INVALID_TREE;
-        psp_game_found = true;
-        psp_game_is_directory = entry.is_directory;
+    if (!nk_iso_module_find_names(reader, reader->root_lba, reader->root_size, psp_game_name, 1,
+                                  &psp_game_found, &psp_game_is_directory)) {
+        return NK_ISO_MODULE_WALK_INVALID_TREE;
     }
     if (!psp_game_found || !psp_game_is_directory) return NK_ISO_MODULE_WALK_OK;
 
-    for (uint32_t index = 0;; index++) {
-        NkIsoDirEntry entry;
-        int listed = nk_iso_reader_list(reader, "PSP_GAME", index, &entry);
-        if (listed == 0) break;
-        if (listed < 0) return NK_ISO_MODULE_WALK_INVALID_TREE;
-        for (size_t i = 0; i < sizeof(root_names) / sizeof(root_names[0]); i++) {
-            if (!nk_iso_module_name_equals(entry.name, root_names[i])) continue;
-            if (root_found[i]) return NK_ISO_MODULE_WALK_INVALID_TREE;
-            root_found[i] = true;
-            root_is_directory[i] = entry.is_directory;
-        }
+    uint32_t psp_game_lba = 0, psp_game_size = 0;
+    bool psp_game_resolves_to_directory = false;
+    if (nk_iso_reader_lookup(reader, psp_game_name[0], &psp_game_lba, &psp_game_size,
+                             &psp_game_resolves_to_directory) != 0 ||
+        !psp_game_resolves_to_directory ||
+        !nk_iso_module_find_names(reader, psp_game_lba, psp_game_size, root_names,
+                                  sizeof(root_names) / sizeof(root_names[0]), root_found,
+                                  root_is_directory)) {
+        return NK_ISO_MODULE_WALK_INVALID_TREE;
     }
+    context.path_lbas[0] = reader->root_lba;
+    context.path_lbas[1] = psp_game_lba;
 
     for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
         uint32_t lba = 0, size = 0;
@@ -692,12 +827,16 @@ NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
             !is_directory || size == 0) {
             return NK_ISO_MODULE_WALK_INVALID_TREE;
         }
+        /* A module root that names a directory above it is a cycle before it is listed. */
+        if (lba == context.path_lbas[0] || lba == context.path_lbas[1]) {
+            return NK_ISO_MODULE_WALK_INVALID_TREE;
+        }
         context.directories_visited++;
         if (context.directories_visited > NK_ISO_MODULE_TREE_MAX_DIRECTORIES) {
             return NK_ISO_MODULE_WALK_DIRECTORY_LIMIT;
         }
         NkIsoModuleWalkStatus status = nk_iso_walk_module_directory(
-            &context, roots[i], 0);
+            &context, roots[i], lba, size, 0);
         if (status != NK_ISO_MODULE_WALK_OK) return status;
     }
     return NK_ISO_MODULE_WALK_OK;
@@ -2091,10 +2230,14 @@ typedef struct {
     size_t total_files;
     uint32_t visited_lbas[NK_ISO_STAGE_MAX_VISITED_DIRS];
     size_t visited_count;
+    /* Bytes of the duplicate-named members compared so far in this pass
+       (nk_iso_stage_extents_match), bounded by the image's size. */
+    uint64_t duplicate_bytes;
     /* Why a member could not be written when that is not the disc's fault:
        NK_ERROR_PATH_TOO_LONG when its host path is past the host's limit,
        NK_ERROR_IO when a host directory or file cannot be made, written or
-       closed, NK_ERROR_CANCELLED when the progress callback stopped the copy.
+       closed, NK_ERROR_CANCELLED when the progress callback stopped the copy
+       or the compare of duplicate-named members.
        Nested directory walks share this context, so the reason reaches
        nk_iso_extract_game from any depth. */
     NkResult write_failure;
@@ -2148,8 +2291,13 @@ static bool nk_iso_stage_device_name(const uint8_t *name, size_t name_size) {
 
 static bool nk_iso_stage_component_valid(const uint8_t *name, size_t name_size) {
     if (!name || name_size == 0) return false;
-    if ((name_size == 1 && name[0] == '.') ||
-        (name_size == 2 && name[0] == '.' && name[1] == '.')) return false;
+    /* "." and ".." name a folder itself and its parent. Win32 drops a name's trailing dots and
+     * spaces, so there a name made only of dots and spaces (". ", ".. ", " ") names one of those
+     * two, or nothing. Such a name is refused on every host, as nk_zip.c and
+     * sr_vfs_is_safe_component refuse it. */
+    size_t kept = name_size;
+    while (kept > 0 && (name[kept - 1] == '.' || name[kept - 1] == ' ')) kept--;
+    if (kept == 0) return false;
     for (size_t i = 0; i < name_size; i++) {
         uint8_t value = name[i];
         if (value == 0 || value < 0x20u || value == 0x7fu ||
@@ -2456,28 +2604,64 @@ static int nk_iso_stage_member_compare(const void *left, const void *right) {
     return a->ordinal < b->ordinal ? -1 : (a->ordinal > b->ordinal ? 1 : 0);
 }
 
-/* Compares the bytes of two file extents of one ISO. Returns 1 when they match, 0 when they
- * differ, and -1 when a read fails. */
-static int nk_iso_stage_extents_match(FILE *iso, const NkIsoStageMember *a,
-                                      const NkIsoStageMember *b) {
-    if (a->size != b->size) return 0;
+/* How many compared bytes pass between two calls of the progress callback. */
+#define NK_ISO_STAGE_COMPARE_POLL_BYTES (64u * 1024u)
+
+/* Whether two file members of one directory hold the same bytes, through *match. Members of
+ * different sizes differ and members that name one extent match, both without a read. Any other
+ * pair is read, so its size is first charged against the image's size: the members of
+ * directories that are each staged once, at extents that do not overlap, cannot total more than
+ * the image, and a disc past that is refused by name. The
+ * progress callback is polled before the read and every NK_ISO_STAGE_COMPARE_POLL_BYTES, under
+ * kept_path, the member the pair would be staged through. Returns NK_ERROR_IO when a read
+ * fails and NK_ERROR_CANCELLED when the callback stops the compare. */
+static NkResult nk_iso_stage_extents_match(NkIsoStageContext *stage, const char *kept_path,
+                                           const NkIsoStageMember *a,
+                                           const NkIsoStageMember *b, bool *match) {
+    *match = false;
+    if (a->size != b->size) return NK_OK;
+    if (a->lba == b->lba) {
+        *match = true;
+        return NK_OK;
+    }
+    if (b->size > stage->file_size - stage->duplicate_bytes) {
+        fprintf(stderr, "[STAGE_DUPLICATE_LIMIT] Members that share a host name with an earlier "
+                "member of their directory total more bytes than the disc image holds: "
+                "extents overlap, or a directory is staged more than once. Nothing was "
+                "written.\n");
+        return NK_ERROR_INVALID_ISO;
+    }
+    stage->duplicate_bytes += b->size;
     uint64_t left = (uint64_t)a->lba * SECTOR_SIZE;
     uint64_t right = (uint64_t)b->lba * SECTOR_SIZE;
     uint8_t left_buf[4096];
     uint8_t right_buf[4096];
     uint32_t remaining = a->size;
+    uint32_t until_poll = 0;
     while (remaining > 0) {
+        if (until_poll == 0) {
+            if (stage->progress &&
+                !stage->progress(kept_path, stage->bytes_complete, stage->bytes_total,
+                                 stage->files_complete, stage->total_files,
+                                 stage->progress_userdata)) {
+                stage->write_failure = NK_ERROR_CANCELLED;
+                return NK_ERROR_CANCELLED;
+            }
+            until_poll = NK_ISO_STAGE_COMPARE_POLL_BYTES;
+        }
         size_t chunk = remaining < sizeof(left_buf) ? (size_t)remaining : sizeof(left_buf);
-        if (nk_fseek64(iso, (int64_t)left, SEEK_SET) != 0 ||
-            fread(left_buf, 1, chunk, iso) != chunk ||
-            nk_fseek64(iso, (int64_t)right, SEEK_SET) != 0 ||
-            fread(right_buf, 1, chunk, iso) != chunk) return -1;
-        if (memcmp(left_buf, right_buf, chunk) != 0) return 0;
+        if (nk_fseek64(stage->iso, (int64_t)left, SEEK_SET) != 0 ||
+            fread(left_buf, 1, chunk, stage->iso) != chunk ||
+            nk_fseek64(stage->iso, (int64_t)right, SEEK_SET) != 0 ||
+            fread(right_buf, 1, chunk, stage->iso) != chunk) return NK_ERROR_IO;
+        if (memcmp(left_buf, right_buf, chunk) != 0) return NK_OK;
         left += chunk;
         right += chunk;
         remaining -= (uint32_t)chunk;
+        until_poll -= chunk < until_poll ? (uint32_t)chunk : until_poll;
     }
-    return 1;
+    *match = true;
+    return NK_OK;
 }
 
 static const char *nk_iso_stage_collision_kind(const char *a, const char *b) {
@@ -2496,15 +2680,17 @@ typedef struct {
  * members that normalize alike share one host file. Such a group is refused before anything is
  * written, unless every later member is a file whose bytes equal the group's first member. Those
  * duplicates are staged once, through the first member. The check reads the directory before any
- * of its members is written and runs for every directory the walk enters, at every depth.
+ * of its members is written and runs for every directory the walk enters, at every depth; how much
+ * it may read, and where a cancel reaches it, is nk_iso_stage_extents_match's rule.
  * Diagnostics name the kind of collision only, never the members. */
-static NkResult nk_iso_stage_check_host_names(FILE *iso, uint64_t file_size, uint32_t lba,
+static NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
+                                              const char *relative_prefix, uint32_t lba,
                                               uint32_t size, NkIsoStageDrops *out) {
     out->drop = NULL;
     out->count = 0;
     NkIsoStageMemberList list;
     memset(&list, 0, sizeof(list));
-    if (!nk_iso_stage_directory_records(iso, file_size, lba, size,
+    if (!nk_iso_stage_directory_records(stage->iso, stage->file_size, lba, size,
                                         nk_iso_stage_member_add, &list)) {
         free(list.members);
         return list.out_of_memory ? NK_ERROR_OUT_OF_MEMORY : NK_ERROR_INVALID_ISO;
@@ -2526,6 +2712,14 @@ static NkResult nk_iso_stage_check_host_names(FILE *iso, uint64_t file_size, uin
             end++;
         }
         const NkIsoStageMember *first = &list.members[i];
+        char kept_path[NK_ISO_STAGE_MAX_PATH];
+        int kept_written = relative_prefix[0]
+            ? snprintf(kept_path, sizeof(kept_path), "%s/%s", relative_prefix, first->name)
+            : snprintf(kept_path, sizeof(kept_path), "%s", first->name);
+        /* The walk refuses a member whose path does not fit; until then it is reported under
+         * its directory. */
+        const char *kept = kept_written < 0 || (size_t)kept_written >= sizeof(kept_path)
+            ? relative_prefix : kept_path;
         for (size_t k = i + 1; result == NK_OK && k < end; k++) {
             const NkIsoStageMember *other = &list.members[k];
             const char *kind = nk_iso_stage_collision_kind(first->name, other->name);
@@ -2535,10 +2729,10 @@ static NkResult nk_iso_stage_check_host_names(FILE *iso, uint64_t file_size, uin
                 result = NK_ERROR_INVALID_ISO;
                 break;
             }
-            int match = nk_iso_stage_extents_match(iso, first, other);
-            if (match < 0) {
-                result = NK_ERROR_IO;
-            } else if (match == 0) {
+            bool match = false;
+            result = nk_iso_stage_extents_match(stage, kept, first, other, &match);
+            if (result != NK_OK) break;
+            if (!match) {
                 fprintf(stderr, "[STAGE_NAME_COLLISION] Two members of one directory would be "
                         "written to the same host file with different contents (%s). Nothing "
                         "was written.\n", kind);
@@ -2710,7 +2904,7 @@ static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
     if (stage->visited_count >= NK_ISO_STAGE_MAX_VISITED_DIRS) return NK_ERROR_INVALID_ISO;
     stage->visited_lbas[stage->visited_count++] = directory_lba;
     NkIsoStageDrops drops;
-    NkResult names = nk_iso_stage_check_host_names(stage->iso, stage->file_size,
+    NkResult names = nk_iso_stage_check_host_names(stage, walk->relative_prefix,
                                                    directory_lba, directory_size, &drops);
     if (names != NK_OK) return names;
     walk->drop = drops.drop;
@@ -2928,6 +3122,8 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
         return NK_ERROR_CANCELLED;
     }
 
+    /* The extract pass compares the same duplicates again, under the same bound. */
+    stage.duplicate_bytes = 0;
     for (size_t i = 0; i < loose_content_root_count && result == NK_OK; i++) {
         if (!content_found[i]) continue;
         NkIsoWalkContext extract_walk;

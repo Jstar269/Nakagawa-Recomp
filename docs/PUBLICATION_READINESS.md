@@ -31,7 +31,7 @@ inspects. Each is listed here with its control:
 | --- | --- |
 | Repository wiki | Disabled. The maintained documents in `docs/` are the only reference. |
 | Discussions, issues, and PR/review comments | Maintainer-moderated. The same boundary rules apply; private evidence is described, never attached. |
-| Releases and release assets | Every tag, release, and release-asset operation requires explicit maintainer authorization in the current turn (AGENTS.md section 3); agents never perform one on their own initiative. Tag creation is additionally locked by the `release-tags-locked` ruleset, and packages follow `PREVIEW_RELEASE.md` and its fail-closed scan. Those two are content controls, not authorization. |
+| Releases and release assets | Every tag, release, and release-asset operation follows AGENTS.md section 3. Deleting or moving a tag is blocked by the `release-tags-locked` ruleset; creating one is not, so the authorization rule is the control. Packages follow `PREVIEW_RELEASE.md` and its fail-closed scan, a content control, not authorization. |
 | GitHub Actions logs and job summaries | Public on this repository. Workflows must not print private paths, inputs, evidence, or trusted-authority material, and must not upload artifacts containing them; the provenance attestation job writes only its verdict summary to the step summary and never the trusted ledger. A workflow change that adds output is reviewed against these rules. |
 
 ## Required predicates
@@ -67,22 +67,20 @@ or a human legal decision.
    is listed by its exact blob or commit id, finding code, path and reason in
    `assets/history_audit_reviewed.json`, and is reported separately instead of
    failing the audit. Any other blob or message is still a finding.
-5. **Supply-chain inventory.** The release manifest and SBOM cover the expected
-   provenance families (sal063, PPSSPP, PSPSDK, FFmpeg/ATRAC3+, SDL3, Vulkan,
-   shadcn/ui, and VFPU) with synchronized notices and lock data.
+5. **Supply-chain inventory.** The release manifest and SBOM cover every provenance
+   family `assets/release_manifest.json` lists, with synchronized notices and lock data.
 6. **Build and tests.** The public-safe target builds its generic source
    target and runs the source-owned regression gates. Missing private inputs or
    external oracles are reported as blocked/unavailable, never as passes.
-7. **Documentation and governance.** Documentation contains no private/counsel
-   work product or stale topology claims. Live repository visibility, rulesets,
-   Actions behavior, DCO, and maintainer authorization are verified separately
-   against the actual destination repository.
+7. **Documentation and governance.** Documentation contains no private work product
+   or stale topology claims. Rulesets and Actions behaviour are verified against the
+   live repository.
 8. **Trusted merge verdict.** A required hosted check counts only when the trusted gate
    produced it. `Trusted CI verdict` ([`docs/CI.md`](CI.md#trusted-ci-verdict)) judges
    `CI required`, `Hygiene and security`, `OSV Vulnerability Scan`, `dependency-review`
    and the provenance attestation by producer at the exact head, and refuses an
-   unapproved change to a workflow or CI tool. Since 2026-10-29 the ruleset requires it,
-   with `CodeQL`, so it is merge-enforcing.
+   unapproved change to a workflow or CI tool. The ruleset requires it, with `CodeQL`,
+   so it is merge-enforcing.
 
 ## Refreshing after an ordinary change
 
@@ -543,8 +541,7 @@ not inside the canonical ledger.
 ## The test-file class rule
 
 A new project test needs no exact record in the private detailed ledger, no admission and no policy delta when the
-trusted test-file class rule admits it (owner decision, 2026-11-28: "Minimize any unnecessary stuff with test file
-provenances"; #3231). Before the rule, each new test took three private records and a private push, and its pull
+trusted test-file class rule admits it (#3231). Before the rule, each new test took three private records and a private push, and its pull
 request's **Trusted provenance attestation** stayed red until then.
 
 **What it admits.** `provenance_ledger.rule_refusal_for_test_file` returns no reason for a path and its bytes when

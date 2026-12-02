@@ -84,7 +84,11 @@ int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index
 
 /* Visit files recursively below PSP_GAME/SYSDIR and PSP_GAME/USRDIR. The
  * walk skips KMODULE subtrees, bounds depth and directory count, and reports
- * each member's complete ISO path. A callback returning false stops the walk. */
+ * each member's complete ISO path. It reads each directory it visits once. A
+ * directory it would enter whose extent starts where the one being walked
+ * does, or one above it up to the disc root, is a cycle and
+ * NK_ISO_MODULE_WALK_INVALID_TREE; at the depth bound no directory is entered,
+ * so none is compared. A callback returning false stops the walk. */
 NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
     NkIsoReader *reader, NkIsoModuleWalkCallback callback, void *userdata);
 
@@ -93,6 +97,10 @@ const char *nk_iso_reader_volume_id(const NkIsoReader *reader);
 
 /* Return total file size in bytes */
 uint64_t nk_iso_reader_file_size(const NkIsoReader *reader);
+
+/* The bytes of directory extents this reader has read since it was opened, for
+ * tests: what a lookup, a listing or a walk cost. */
+uint64_t nk_iso_reader_directory_bytes_read(const NkIsoReader *reader);
 
 /* Read exactly `bytes` bytes at `offset` from the start of one image (a file or
  * an ISO extent). Returns false when the range is not fully readable. */
@@ -278,7 +286,11 @@ NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, co
 
 /* Progress callback used by the first-time setup staging route. The callback
  * is invoked while a selected file is copied and once more after that file is
- * closed successfully. Returning false aborts the walk with NK_ERROR_CANCELLED.
+ * closed successfully. It is also invoked, under the path of the file that is
+ * kept, while a later member of its directory that shares its host name is
+ * compared with it; on the first pass that is before anything is written, with
+ * the totals counted so far. Returning false aborts the walk with
+ * NK_ERROR_CANCELLED.
  * `bytes_complete` and `bytes_total` are cumulative across the selected
  * EBOOT.BIN and the configured loose-content roots found in the ISO. */
 typedef bool (*NkIsoProgressCallback)(const char *relative_path,

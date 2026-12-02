@@ -1,35 +1,33 @@
 ## Problem
 
-<!-- Link the issue and say what was wrong or missing. "Closes #123" when this pull request finishes the issue;
-     "Tracks #123" only when the issue stays open after the pull request lands, such as an umbrella. -->
+<!-- Say what was wrong. Use "Closes #123" if this finishes the issue. Use "Tracks #123" if it stays open. -->
 
 Closes #
 
 ## Change
 
-<!-- The smallest change that does the job, and why this approach. -->
+<!-- Say what you changed and why. -->
 
 ## How I checked it
 
-<!-- Paste the exact commands and results; "CI is green" is not a result. Start with
-     `make contrib-check` (Linux) or `mingw32-make contrib-check` (Windows), and say what you could not run. -->
+<!-- Start with `make contrib-check` (Linux) or `mingw32-make contrib-check` (Windows).
+     List the exact commands, their results, and any checks you could not run. -->
 
 - [ ] No game files, decrypted data, traces, private paths or proprietary assets are in this change.
 - [ ] If this changes the launcher or documentation: it follows [ACCESSIBILITY.md](https://github.com/Jstar269/nakagawa-recomp/blob/main/ACCESSIBILITY.md#contributing-accessibly), or this change does not touch them.
 
 ## Scope and status
 
-<!-- One line each; write N/A where a line does not apply. Never paste private data, paths or captures. -->
+<!-- Use one line each. Write N/A if it does not apply. Keep private data, paths, and captures out. -->
 
-- Scope and uncertainty: <!-- what this covers, what it does not, and what you are unsure of -->
-- Private inputs and PSP hardware: <!-- whether a game or a PSP was used or is needed, and what ran on it -->
-- Blockers: <!-- anything that stops this from landing, or none -->
+- Scope and uncertainty: <!-- What did you cover? What is still unclear? -->
+- Private inputs and PSP hardware: <!-- Did you use or need a game or PSP? What did you run? -->
+- Blockers: <!-- What stops this from merging? Write "none" if clear. -->
 
 ## Only if it applies
 
-<!-- Delete what does not apply. Adding a file? A maintainer admits each new path; your PR may show a red
-     provenance check until then, which is expected and not your fault. A new test the test-file class rule
-     covers needs no admission (CONTRIBUTING.md, "New test files"). See CONTRIBUTING.md. -->
+<!-- Delete what does not apply. List each new file and where it came from.
+     The provenance check may fail until a maintainer approves the files. See "New test files" in CONTRIBUTING.md for the exception. -->
 
 | New file | Written by, or derived from (project and revision) | License |
 | --- | --- | --- |
@@ -41,4 +39,3 @@ Closes #
 ## Contribution rights
 
 - [ ] I wrote this change, or have the right to submit it, under the project's license (GPL-3.0-or-later). See [contribution rights](https://github.com/Jstar269/nakagawa-recomp/blob/main/docs/DCO_POLICY.md).
-- [ ] Optional: every commit has a `Signed-off-by:` line from its human author, added with `git commit -s` ([Developer Certificate of Origin 1.1](https://github.com/Jstar269/nakagawa-recomp/blob/main/docs/DCO_POLICY.md#3-how-to-sign-off-commits-optional)).

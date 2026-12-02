@@ -600,7 +600,7 @@ class PackageCacheTests(unittest.TestCase):
                           r"([^)]*)\)$", text, re.M)
         self.assertIsNotNone(match)
         self.assertEqual(set(match.group(1).split()), keyed)
-        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c [^:\n]*: \$\(GAME_INPUT_PREREQ\)"
+        rule = re.search(r"^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: \$\(GAME_INPUT_PREREQ\)"
                          r"[^\n]*", text, re.M)
         self.assertIsNotNone(rule)
         self.assertIn("$(CODEGEN_LLVM_PREREQ)", rule.group(0))

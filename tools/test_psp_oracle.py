@@ -7,6 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 from datetime import datetime, timedelta
 import ast
+import functools
 import hashlib
 import io
 import json
@@ -68,8 +69,10 @@ from psp_oracle.run_psplink import (
     _split_command,
     _validate_host0_capture,
     annotate_terminal_outcome,
+    evaluate_exception_report,
     evaluate_teardown_snapshots,
     main as run_psplink_main,
+    parse_psplink_exception_report,
     write_ge_corpus_probe_runs,
     parse_psplink_meminfo,
     parse_psplink_module_list,
@@ -187,6 +190,22 @@ META = (
 
 MEASURED_SHA = "a" * 64
 MEASURED_COMMIT = "b" * 40
+#: PSPLink's clean `exprint` reply, as a teardown check receives it (#3343).
+CLEAN_EXPRINT = {"exprint_command_status": "PROCESS_EXITED", "exprint_reply": "No exception occurred\n"}
+#: A synthetic `exprint` frame in PSPLink's layout, every value invented: an address-store
+#: exception in another module's thread, the shape #3343's teardown recorded.
+EXCEPTION_FRAME = (
+    "Exception - Address store\n"
+    "Thread ID - 0x00ABCDEF\n"
+    "Th Name   - SCE_VSH_GRAPHICS\n"
+    "Module ID - 0x01234567\n"
+    "Mod Name  - scePaf_Module\n"
+    "EPC       - 0x08800000\n"
+    "Cause     - 0x10000014\n"
+    "BadVAddr  - 0x11111111\n"
+    "Status    - 0x60088613\n"
+    "zr:0x00000000 at:0x00000000 v0:0x00000000 v1:0x00000000\n"
+)
 STAGED_PRX = b"synthetic PSP oracle probe"
 STAGED_SHA = hashlib.sha256(STAGED_PRX).hexdigest()
 
@@ -483,6 +502,66 @@ class PspOracleProtocolTests(unittest.TestCase):
                 )
                 with self.assertRaises(ProtocolError):
                     parse_output(text)
+
+
+def _solid_guard(verdict: int, *, size: int = 0x00200000, base: int = 0x04000000, ge_state: int = 0,
+                 mode: tuple[int, int, int, int] = (0, 0, 480, 272),
+                 slot0: tuple[int, int, int, int] = (0, 0, 0, 0),
+                 slot1: tuple[int, int, int, int] | None = None) -> tuple[int, ...]:
+    """The sixteen `-guard` words of solid-triangle-8888-v1: fifteen values and a verdict.
+
+    The values are sceGeEdramGetSize, sceGeEdramGetAddr and sceGeDrawSync(1); sceDisplayGetMode's
+    result, mode, width and height; and sceDisplayGetFrameBuf's result, address, stride and
+    format for the immediate slot and the next-frame slot (the same as slot0 unless given)."""
+    return (size, base, ge_state, *mode, *slot0, *(slot0 if slot1 is None else slot1), verdict)
+
+
+_SOLID_FAILED = (0x80000107, 0, 0, 0xFFFFFFFF)  # a failed read leaves the probe's initial values
+_SOLID_XMB = (0, 0x04000000, 512, 3)            # a displayed buffer at the start of EDRAM
+_SOLID_CLEAR = (0, 0x04088000, 512, 3)          # a displayed buffer after the target
+
+#: The decision table of the solid-triangle guard. A verdict's bits 0-3 are the four conditions
+#: (EDRAM size, EDRAM base, GE idle, scanout clear of EDRAM [0,1024)), bit 4 the display mode,
+#: bits 8-11 and 12-15 the slots' classes (0 unknown, 1 no framebuffer, 2 clear, 3 over the
+#: target). Every verdict here is written out, not computed: the probe's own text (on the host)
+#: and the parser are each held to it.
+SOLID_GUARD_NO_FRAMEBUFFER = _solid_guard(0x111F)
+SOLID_GUARD_DISJOINT = _solid_guard(0x221F, slot0=_SOLID_CLEAR)
+SOLID_GUARD_ACCEPTED = {
+    "no framebuffer in either slot (standalone PSPLink)": SOLID_GUARD_NO_FRAMEBUFFER,
+    "no framebuffer, a stride and format still reported": _solid_guard(0x111F, slot0=(0, 0, 512, 3)),
+    "one buffer after the target in both slots": SOLID_GUARD_DISJOINT,
+    "two buffers after the target": _solid_guard(0x221F, slot0=_SOLID_CLEAR, slot1=(0, 0x04110000, 512, 3)),
+    "the uncached view, 16 bits, starting at offset 1024": _solid_guard(0x221F, slot0=(0, 0x44000400, 512, 1)),
+}
+SOLID_GUARD_REFUSED = {
+    "a buffer at EDRAM offset 0 (the XMB)": _solid_guard(0x3317, slot0=_SOLID_XMB),
+    "a buffer whose start is the target's last word": _solid_guard(0x3317, slot0=(0, 0x040003FC, 512, 3)),
+    "immediate slot empty, a buffer pending": _solid_guard(0x2117, slot0=(0, 0, 0, 0), slot1=_SOLID_CLEAR),
+    "a buffer shown, an empty one pending": _solid_guard(0x1217, slot0=_SOLID_CLEAR, slot1=(0, 0, 0, 0)),
+    "both reads failed (null addresses)": _solid_guard(0x0017, slot0=_SOLID_FAILED),
+    "the next-frame read failed": _solid_guard(0x0117, slot0=(0, 0, 0, 0), slot1=_SOLID_FAILED),
+    "an EDRAM mirror address": _solid_guard(0x0017, slot0=(0, 0x04288000, 512, 3)),
+    "a main-memory address": _solid_guard(0x0017, slot0=(0, 0x08800000, 512, 3)),
+    "a kernel-segment address": _solid_guard(0x0017, slot0=(0, 0x84088000, 512, 3)),
+    "a stride that is no power of two": _solid_guard(0x0017, slot0=(0, 0x04088000, 600, 3)),
+    "a stride below the screen width": _solid_guard(0x0017, slot0=(0, 0x04088000, 256, 3)),
+    "a stride above 2048": _solid_guard(0x0017, slot0=(0, 0x04088000, 4096, 0)),
+    # stride * 272 * 4 wraps to 0 in 32 bits for these two: only the 2048 bound refuses them.
+    "a stride of 2**31, whose span wraps": _solid_guard(0x0017, slot0=(0, 0x04088000, 0x80000000, 3)),
+    "a stride of 2**30, whose span wraps": _solid_guard(0x0017, slot0=(0, 0x04088000, 0x40000000, 3)),
+    "an unknown pixel format": _solid_guard(0x0017, slot0=(0, 0x04088000, 512, 4)),
+    "a buffer that runs past the end of EDRAM": _solid_guard(0x0017, slot0=(0, 0x04180000, 512, 3)),
+    "the display mode read failed": _solid_guard(0x1107, mode=(0x80000103, 0xFFFFFFFF, 0, 0)),
+    "a display mode other than the LCD's": _solid_guard(0x1107, mode=(0, 1, 480, 272)),
+    "a display size other than 480 by 272": _solid_guard(0x2207, mode=(0, 0, 720, 480), slot0=_SOLID_CLEAR),
+    "a display 720 wide, 272 high": _solid_guard(0x1107, mode=(0, 0, 720, 272)),
+    "a display 480 wide, 480 high": _solid_guard(0x1107, mode=(0, 0, 480, 480)),
+    "a busy GE": _solid_guard(0x111B, ge_state=1),
+    "a GE state read that failed": _solid_guard(0x111B, ge_state=0x80000021),
+    "an EDRAM of another size": _solid_guard(0x111E, size=0x00400000),
+    "an EDRAM at another base": _solid_guard(0x111D, base=0x44000000),
+}
 
 
 class NewProbeResultParserTests(unittest.TestCase):
@@ -923,7 +1002,7 @@ class NewProbeResultParserTests(unittest.TestCase):
         solid = protocol.GE_SOLID_TRIANGLE_CASE
         bound = {
             f"{solid}-input": dict(enumerate(protocol.ge_solid_triangle_input_words())),
-            f"{solid}-guard": dict(enumerate((480, 272, 0x200000, 2))),
+            f"{solid}-guard": dict(enumerate(SOLID_GUARD_NO_FRAMEBUFFER)),
         }
         row_index = {f"{solid}-r{row}": row for row in range(16)}
         for campaign_case, (spec, out_counts) in CAMPAIGN_PROBE_CASES.items():
@@ -1324,7 +1403,8 @@ class GeCorpusGateTests(unittest.TestCase):
         }
         return document, raw
 
-    def _solid_triangle_stream(self, source: str = "nakagawa") -> tuple[str, bytes]:
+    def _solid_triangle_stream(self, source: str = "nakagawa",
+                               guard: tuple[int, ...] = SOLID_GUARD_NO_FRAMEBUFFER) -> tuple[str, bytes]:
         case = protocol.GE_SOLID_TRIANGLE_CASE
         test_id = protocol.GE_SOLID_TRIANGLE_TEST
 
@@ -1336,8 +1416,8 @@ class GeCorpusGateTests(unittest.TestCase):
         frame = tuple(0x000000ff if i == 4 * 16 + 4 else 0 for i in range(256))
         raw = META.format(source=source, model="PSP-3000", firmware="6.61-ARK",
                           binary=MEASURED_SHA, commit=MEASURED_COMMIT)
+        raw += row("guard", 0, guard)
         raw += row("input", 0, protocol.ge_solid_triangle_input_words())
-        raw += row("guard", 0, (480, 272, 0x200000, 2))
         raw += row("draw", 0, (4, 0, 0, 0))
         raw += row("restore", 0, (0, 0))
         for y in range(16):
@@ -1358,7 +1438,7 @@ class GeCorpusGateTests(unittest.TestCase):
             ("input", "out0", "0xf9798f69", "0xf9798f68", "digest differs"),
             ("input", "out15", f"0x{protocol.ge_solid_triangle_input_words()[-1]:08x}",
              "0x00000000", "digest differs"),
-            ("guard", "out3", "0x00000002", "0x00000001", "guard"),
+            ("guard", "out15", "0x0000111f", "0x0000221f", "does not follow"),
             ("draw", "out2", "0x00000000", "0x00000001", "must be done"),
             ("draw", "out3", "0x00000000", "0x00000001", "initial framebuffer"),
             ("restore", "out0", "0x00000000", "0x00000001", "restoration failed"),
@@ -1371,6 +1451,21 @@ class GeCorpusGateTests(unittest.TestCase):
                 rows[index] = rows[index].replace(f"{field}={previous}", f"{field}={invalid}", 1)
                 with self.assertRaisesRegex(ProtocolError, error):
                     parse_golden.parse_campaign_probe_output("".join(rows), case)
+        # The guard record carries what the probe read; the parser derives the verdict again and
+        # takes only the two accepted scanout states, each with all four conditions met.
+        accepted, _pixels = self._solid_triangle_stream(guard=SOLID_GUARD_DISJOINT)
+        self.assertEqual(parse_golden.ge_solid_triangle_readback(
+            parse_golden.parse_campaign_probe_output(accepted, case)), expected)
+        for name, guard in SOLID_GUARD_REFUSED.items():
+            with self.subTest(guard=name):
+                self.assertNotEqual(guard[15] & 0xF, 0xF)
+                refused, _pixels = self._solid_triangle_stream(guard=guard)
+                with self.assertRaisesRegex(ProtocolError, "guard was not satisfied"):
+                    parse_golden.parse_campaign_probe_output(refused, case)
+                # The same values under a verdict that claims all four conditions.
+                forged, _pixels = self._solid_triangle_stream(guard=(*guard[:15], guard[15] | 0xF))
+                with self.assertRaisesRegex(ProtocolError, "does not follow"):
+                    parse_golden.parse_campaign_probe_output(forged, case)
         missing = "".join(line for line in stream_text.splitlines(keepends=True) if f"case_id={case}-r15 " not in line)
         with self.assertRaises(ProtocolError):
             parse_golden.parse_campaign_probe_output(missing, case)
@@ -2579,25 +2674,33 @@ class PspOracleRunnerTests(unittest.TestCase):
             verify_roundtrip.assert_called_once_with()
             self.assertFalse(roundtrip.exists())
 
-    def test_campaign_plan_exprint_status_reports_the_command_status(self) -> None:
+    def test_campaign_plan_exprint_status_is_the_exception_verdict(self) -> None:
+        """#3343: `exprint_status` is the verdict on PSPLink's exception report, not the
+        command's exit status, and the command status and reply are kept beside it."""
         before = PsplinkSnapshot(
             threads=frozenset({("0x00000001", "PspLink")}),
             memory_free_bytes=(),
             modules=frozenset({("0x00000003", "PspLink")}),
         )
-        report = evaluate_teardown_snapshots(
-            before,
-            before,
-            before,
-            "0x00000008",
-            frozenset(),
-            unload_confirmed=True,
-            sentinel_status="PASS",
-            shell_qualified=True,
-            host0_roundtrip=True,
-            exprint_command_status="PROCESS_EXITED",
-        )
-        self.assertEqual(report["exprint_status"], "PROCESS_EXITED")
+        for reply, verdict in (("No exception occurred\n", "PASS"), (EXCEPTION_FRAME, "FAIL"),
+                               ("", "BLOCKED")):
+            with self.subTest(verdict=verdict):
+                report = evaluate_teardown_snapshots(
+                    before,
+                    before,
+                    before,
+                    "0x00000008",
+                    frozenset(),
+                    unload_confirmed=True,
+                    sentinel_status="PASS",
+                    shell_qualified=True,
+                    host0_roundtrip=True,
+                    exprint_command_status="PROCESS_EXITED",
+                    exprint_reply=reply,
+                )
+                self.assertEqual(report["exprint_status"], verdict)
+                self.assertEqual(report["exprint_command_status"], "PROCESS_EXITED")
+                self.assertEqual(report["exprint_reply"], reply)
 
     def test_dmac_host0_capture_uses_the_runner_validation_path(self) -> None:
         args = SimpleNamespace(
@@ -3142,6 +3245,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             before, after_probe, after_unload, self.PROBE_MODULE[0], {self.PROBE_MAIN},
             unload_confirmed=True, sentinel_status="PASS", shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
 
     def test_recorded_shape_thread_lists_parse_and_probe_main_is_the_only_delta(self) -> None:
@@ -3248,21 +3352,124 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["issues"], [])
 
-    def test_unqualified_exprint_response_is_diagnostic_not_a_teardown_gate(self) -> None:
+    def _clean_teardown(self, **exprint: str) -> dict[str, Any]:
         before, after_probe, after_unload, module_main = self.clean_triplet()
-        report = evaluate_teardown_snapshots(
+        return cast(dict[str, Any], evaluate_teardown_snapshots(
             before, after_probe, after_unload, "0x00000008", {module_main},
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True, host0_roundtrip=True,
-            exprint_command_status="PROCESS_EXITED",
-        )
+            **exprint,
+        ))
+
+    def test_exprint_clean_report_passes_the_teardown(self) -> None:
+        report = self._clean_teardown(**CLEAN_EXPRINT)
         self.assertEqual(report["status"], "PASS")
-        self.assertEqual(report["exprint_status"], "PROCESS_EXITED")
-        self.assertEqual(report["exprint_command_status"], "PROCESS_EXITED")
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["exprint_status"], "PASS")
+        self.assertEqual(report["exprint_reply"], "No exception occurred\n")
+        self.assertIsNone(report["exprint_exception"])
+        # PSPLink's line endings and surrounding blank lines do not change the reading.
+        self.assertEqual(self._clean_teardown(
+            exprint_command_status="PROCESS_EXITED",
+            exprint_reply="\r\nNo exception occurred\r\n\r\n")["status"], "PASS")
+
+    def test_exprint_exception_report_fails_the_teardown_by_name(self) -> None:
+        """#3343: an exception frame, in any thread, fails a teardown that is otherwise clean;
+        the issue names the exception, thread and module and stops launches on this boot,
+        the report is kept whole, and the failure never enters the reset ladder."""
+        report = self._clean_teardown(exprint_command_status="PROCESS_EXITED",
+                                      exprint_reply=EXCEPTION_FRAME)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["exprint_status"], "FAIL")
+        self.assertFalse(report["recovery_eligible"])
+        self.assertEqual(report["exprint_reply"], EXCEPTION_FRAME)
+        self.assertEqual(report["exprint_exception"], {
+            "Exception": "Address store", "Thread ID": "0x00ABCDEF", "Th Name": "SCE_VSH_GRAPHICS",
+            "Module ID": "0x01234567", "Mod Name": "scePaf_Module", "EPC": "0x08800000",
+            "Cause": "0x10000014", "BadVAddr": "0x11111111", "Status": "0x60088613",
+        })
+        self.assertEqual(report["issues"], [
+            "PSPLink exprint reports an exception after the case: Address store in thread "
+            "SCE_VSH_GRAPHICS (0x00ABCDEF), module scePaf_Module (0x01234567); no further launch "
+            "on this boot: a soft reset has requalified the PSP after a probe's deliberate exception, "
+            "and a console that hangs needs a power cycle"
+        ])
+
+    def test_exprint_exception_report_is_never_recovery_eligible(self) -> None:
+        before, after_probe, _after_unload, module_main = self.clean_triplet()
+        after_unload = self.snapshot(threads=set(before.threads) | {module_main})
+        common = dict(unload_confirmed=True, sentinel_status="PASS", shell_qualified=True,
+                      host0_roundtrip=True, exprint_command_status="PROCESS_EXITED")
+        leaked = evaluate_teardown_snapshots(
+            before, after_probe, after_unload, "0x00000008", {module_main},
+            exprint_reply="No exception occurred\n", **common)
+        self.assertTrue(leaked["recovery_eligible"])
+        both = evaluate_teardown_snapshots(
+            before, after_probe, after_unload, "0x00000008", {module_main},
+            exprint_reply=EXCEPTION_FRAME, **common)
+        self.assertEqual(both["status"], "FAIL")
+        self.assertFalse(both["recovery_eligible"])
+
+    def test_exprint_any_other_reply_is_an_exception_report(self) -> None:
+        """Only the exact clean line passes: an unrecognised reply, a partial frame from a
+        command that timed out, or a clean line with more text after it all fail."""
+        for status, reply in (
+            ("PROCESS_EXITED", "Synthetic exception query is unqualified\n"),
+            ("TIMEOUT", "Exception - Bus error (data)\nTh Name   - probe_main\n"),
+            ("PROCESS_EXITED", "No exception occurred\nException - Breakpoint\n"),
+            ("PROCESS_EXITED", "No exception occurred."),
+        ):
+            with self.subTest(reply=reply):
+                report = self._clean_teardown(exprint_command_status=status, exprint_reply=reply)
+                self.assertEqual(report["exprint_status"], "FAIL")
+                self.assertEqual(report["status"], "FAIL")
+                self.assertIn("power cycle", report["issues"][-1])
+                self.assertEqual(report["exprint_reply"], reply)
+        unnamed = self._clean_teardown(exprint_command_status="PROCESS_EXITED",
+                                       exprint_reply="Synthetic exception query is unqualified\n")
+        self.assertIn('the reply is not "No exception occurred"', unnamed["issues"][0])
+        partial = self._clean_teardown(exprint_command_status="TIMEOUT",
+                                       exprint_reply="Exception - Bus error (data)\nTh Name   - probe_main\n")
+        self.assertIn("Bus error (data) in thread probe_main, module an unnamed module",
+                      partial["issues"][0])
+
+    def test_exprint_without_a_report_blocks_the_teardown(self) -> None:
+        """No report cannot rule out an exception: a teardown with no `exprint`, an empty
+        reply or a clean line from a command that did not exit is BLOCKED, not PASS."""
+        for exprint, issue in (
+            ({}, "PSPLink exprint was not issued after the case"),
+            ({"exprint_command_status": "PROCESS_EXITED", "exprint_reply": ""},
+             "PSPLink exprint gave no complete report after the case (command status PROCESS_EXITED)"),
+            ({"exprint_command_status": "TIMEOUT", "exprint_reply": ""},
+             "PSPLink exprint gave no complete report after the case (command status TIMEOUT)"),
+            ({"exprint_command_status": "TIMEOUT", "exprint_reply": "No exception occurred\n"},
+             "PSPLink exprint gave no complete report after the case (command status TIMEOUT)"),
+            ({"exprint_command_status": "ERROR", "exprint_reply": "No exception occurred\n"},
+             "PSPLink exprint gave no complete report after the case (command status ERROR)"),
+        ):
+            with self.subTest(exprint=exprint):
+                report = self._clean_teardown(**exprint)
+                self.assertEqual(report["status"], "BLOCKED")
+                self.assertEqual(report["exprint_status"], "BLOCKED")
+                self.assertFalse(report["recovery_eligible"])
+                self.assertEqual(len(report["issues"]), 1)
+                self.assertTrue(report["issues"][0].startswith(issue), report["issues"])
+                self.assertIn("cannot be ruled out", report["issues"][0])
+
+    def test_exprint_report_parser_reads_the_psplink_frame(self) -> None:
+        self.assertEqual(parse_psplink_exception_report("No exception occurred\n"), ("CLEAN", {}))
+        self.assertEqual(parse_psplink_exception_report(" \n\n"), ("EMPTY", {}))
+        kind, fields = parse_psplink_exception_report(EXCEPTION_FRAME)
+        self.assertEqual(kind, "EXCEPTION")
+        self.assertEqual((fields["Th Name"], fields["Mod Name"]), ("SCE_VSH_GRAPHICS", "scePaf_Module"))
+        self.assertNotIn("zr", fields)
+        self.assertEqual(evaluate_exception_report("PROCESS_EXITED", "No exception occurred\n"),
+                         ("PASS", None, {}))
 
     def test_three_snapshot_check_reports_allocator_drift_without_failing_teardown(self) -> None:
         before, after_probe, _after_unload, module_main = self.clean_triplet()
@@ -3280,6 +3487,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
 
         self.assertEqual(report["status"], "PASS")
@@ -3311,6 +3519,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertTrue(any("child thread" in issue for issue in report["issues"]))
@@ -3327,6 +3536,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertTrue(report["recovery_eligible"])
@@ -3348,6 +3558,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("post-unload thread set differs from S0", report["issues"])
@@ -3361,6 +3572,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=False, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertTrue(any("modstun" in issue for issue in report["issues"]))
@@ -3387,6 +3599,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             before, None, None, "0x00000008", {module_main},
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True, host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "BLOCKED")
         self.assertIn("S1 snapshot unavailable", report["issues"])
@@ -3406,6 +3619,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True, host0_roundtrip=True,
             module_threads_available=False,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "BLOCKED")
         self.assertIn("module thread query unavailable", report["issues"])
@@ -3437,6 +3651,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             before, after_probe, after_unload, "0x00000008", {module_main},
             unload_confirmed=True, sentinel_status="NOT_RUN",
             shell_qualified=True, host0_roundtrip=None,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "BLOCKED")
         self.assertIn("probe completion sentinel reports NOT_RUN", report["issues"])
@@ -3821,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 170)
+        self.assertEqual(len(routes), 172)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -3830,7 +4045,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141}
-                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193},
+                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -9175,8 +9390,8 @@ class HleIssuesProbeTests(unittest.TestCase):
         including = [path.name for path in probes
                      if PROBE_HARNESS_INCLUDE in path.read_text(encoding="utf-8")]
         self.assertEqual(including, [
-            "probe_dmac_timing.c", "probe_ge_sample.c", "probe_hle_issues.c", "probe_hle_measure.c",
-            "probe_insn_trace.c", "probe_kernel_semantics.c", "probe_memory_edge.c",
+            "probe_dmac_timing.c", "probe_ge_aa_line.c", "probe_ge_sample.c", "probe_hle_issues.c",
+            "probe_hle_measure.c", "probe_insn_trace.c", "probe_kernel_semantics.c", "probe_memory_edge.c",
             "probe_module_start.c"])
         for path in probes:
             raw = _c_code(path.read_text(encoding="utf-8"))
@@ -13314,8 +13529,11 @@ class GeSampleProbeTests(unittest.TestCase):
         shared = self.issues[self.issues.index("static int s_log_failed;\n"):
                              self.issues.index("/* ---", self.issues.index("int module_stop("))]
         # module_stop adds two refusals that only the solid-triangle case compiles: a restore
-        # that did not verify keeps the PRX resident. Exactly these two blocks, once each;
-        # with them taken out the text is the hle_issues copy, which every other case compiles.
+        # that did not verify keeps the PRX resident. Each has one place: the first before
+        # module_stop reads anything, the second between the worker's end and its deletion.
+        # The hle_issues text with exactly those two insertions is the probe's, as one run of
+        # text, so a block that moved, doubled or left module_stop fails here; every other case
+        # compiles the hle_issues copy.
         solid_only = (
             "#if PSP_ORACLE_CASE == GE_CASE_SOLID_TRIANGLE\n"
             "    /* A wedged GE may still reference this PRX's list and vertices. */\n"
@@ -13327,11 +13545,20 @@ class GeSampleProbeTests(unittest.TestCase):
             "    if (s_solid_restore_pending) return 1;\n"
             "#endif\n",
         )
-        probe = self.probe
-        for block in solid_only:
-            self.assertEqual(probe.count(block), 1, block)
-            probe = probe.replace(block, "")
-        self.assertIn(shared, probe)
+        after = (
+            "    (void)argp;\n",
+            "    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0) {\n"
+            "        return 1;\n"
+            "    }\n",
+        )
+        stop = shared.index("int module_stop(")
+        expected = shared
+        for anchor, block in zip(after, solid_only, strict=True):
+            self.assertEqual(shared.count(anchor, stop), 1, anchor)
+            self.assertEqual(self.probe.count(block), 1, block)
+            at = expected.index(anchor, stop) + len(anchor)
+            expected = expected[:at] + block + expected[at:]
+        self.assertIn(expected, self.probe)
 
     def test_section_calls_only_the_ge_and_cache_imports_and_is_bounded(self) -> None:
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
@@ -13373,6 +13600,546 @@ class GeSampleProbeTests(unittest.TestCase):
         self.assertIn("#define GS_WIN_Y0 3u", self.probe)
         self.assertIn("#define GS_WIN_SIDE 16u", self.probe)
         self.assertEqual(parse_golden.GE_SAMPLE_ROWS, tuple(range(3, 19)))
+
+
+def _solid_triangle_section(probe: str) -> str:
+    """The solid-triangle case's section of probe_ge_sample.c."""
+    start = probe.index("#if PSP_ORACLE_CASE == GE_CASE_SOLID_TRIANGLE\n#include <pspdisplay.h>\n")
+    return probe[start:probe.index("#endif /* GE_CASE_SOLID_TRIANGLE */", start)]
+
+
+def _solid_host_tested(probe: str) -> str:
+    """The section's text between its SOLID_HOST_TESTED markers: what the host mock compiles."""
+    begin, end = "/* SOLID_HOST_TESTED_BEGIN */\n", "/* SOLID_HOST_TESTED_END */\n"
+    if probe.count(begin) != 1 or probe.count(end) != 1:
+        raise AssertionError("the solid-triangle section has one SOLID_HOST_TESTED block")
+    return probe[probe.index(begin) + len(begin):probe.index(end)]
+
+
+class GeSolidTriangleProbeTests(unittest.TestCase):
+    """CASE=solid-triangle-8888-v1 (193, PSP-GE-PIXEL-001) in probe_ge_sample.c, read as text:
+    what it may call, where its guard record stands, and that the parser's copy of the guard
+    decision gives the pinned table. GeSolidTriangleProbeHostTests runs the probe's own text."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+    tested: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1]
+        cls.probe = (root / "tests" / "fixtures" / "psp_oracle" / "probe_ge_sample.c").read_text(
+            encoding="utf-8")
+        cls.section = _solid_triangle_section(cls.probe)
+        cls.tested = _solid_host_tested(cls.probe)
+
+    def test_section_reads_the_display_and_writes_only_its_saved_window(self) -> None:
+        code = _c_code(self.section)
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", code)), {
+            "sceGeEdramGetSize", "sceGeEdramGetAddr", "sceGeDrawSync", "sceDisplayGetMode",
+            "sceDisplayGetFrameBuf", "sceGeSaveContext", "sceGeRestoreContext", "sceGeListEnQueue",
+            "sceGeListSync", "sceKernelDcacheWritebackAll", "sceKernelDelayThread"})
+        # No display state is set, no queue is broken, nothing is opened or allocated, and the
+        # only loops are counted ones.
+        for banned in ("sceDisplaySet", "sceGeBreak", "sceIo", "sceGu", "malloc(", "while (", "for (;;)",
+                       "do {", "goto "):
+            self.assertNotIn(banned, code)
+        self.assertEqual(code.count("poll < SOLID_WAIT_POLLS; poll++"), 1)
+        self.assertIn("SOLID_WAIT_POLLS = 200,", code)
+        self.assertIn('finished ? "PASS" : qid < 0 ? "FAIL" : "TIMEOUT"', code)
+
+    def test_host_tested_text_holds_everything_but_the_three_psp_only_helpers(self) -> None:
+        # The comment in the probe says the host test compiles the marked text; this pins what
+        # is left outside it, so the claim cannot go stale: the two includes and three helpers
+        # whose bodies only a PSP can execute (an EDRAM pointer, a MIPS sync, a guest address).
+        outside = _c_code(self.section.replace(self.tested, ""))
+        self.assertEqual(re.findall(r"^static [^\n]*?(\w+)\(", outside, flags=re.M),
+                         ["solid_target", "solid_sync", "solid_vertex_address"])
+        self.assertEqual(re.findall(r"^#include [^\n]+", outside, flags=re.M),
+                         ["#include <pspdisplay.h>", '#include "ge_solid_triangle_inputs.h"'])
+        self.assertIn("GeSolidTriangleProbeHostTests", self.section)
+        tested = _c_code(self.tested)
+        for psp_only in ("__asm__", "(volatile uint32_t *)", "(uintptr_t)solid_vertices", "#include"):
+            self.assertNotIn(psp_only, tested)
+        self.assertIn("static int hle_run(void)", tested)
+
+    def test_guard_record_is_written_before_the_refusal_and_before_any_write(self) -> None:
+        run = _c_code(self.tested[self.tested.index("static int hle_run(void)"):])
+        steps = (
+            'hle_step("display-and-ge-guard");',
+            "solid_guard_read(guard);",
+            'hle_record(HLE_CAMPAIGN_ID "-guard", solid_guard_accepts(guard) ? "PASS" : "SKIP", 0, guard,',
+            'hle_step("display-or-ge-guard-refused");',
+            'hle_record(HLE_CAMPAIGN_ID "-input", "PASS", 0, solid_identity, 16);',
+            'hle_step("guard-recheck-and-draw");',
+            "if (!solid_guard_unchanged(guard)) {",
+            "sceGeSaveContext(&s_solid_context)",
+            "solid_target(guard[SOLID_GUARD_EDRAM_BASE])",
+            "s_solid_restore_pending = 1;",
+            "if (s_hle_stop_requested || !solid_guard_unchanged(guard)) {",
+            "framebuffer[i] = 0;",
+            "sceGeListEnQueue(s_solid_list, NULL, -1, NULL)",
+            "solid_guard_read(after);",
+            "framebuffer[i] = s_solid_save[i];",
+            "if (restore[0] == 0 && restore[1] == 0) s_solid_restore_pending = 0;",
+            'hle_record(HLE_CAMPAIGN_ID "-draw"',
+            'hle_record(HLE_CAMPAIGN_ID "-restore"',
+        )
+        for text in steps:
+            self.assertIn(text, run)
+        order = [run.index(text) for text in steps]
+        self.assertEqual(order, sorted(order))
+        # One place forms the EDRAM pointer and one place queues a list.
+        self.assertEqual(run.count("solid_target("), 1)
+        self.assertEqual(run.count("sceGeListEnQueue("), 1)
+        # No expected pixel value is compared in the probe: rows are reported as read.
+        self.assertNotIn("0x000000ff", run.lower())
+
+    def test_parser_guard_verdict_gives_the_decision_table(self) -> None:
+        self.assertGreaterEqual(len(SOLID_GUARD_REFUSED), 3)
+        for accepts, table in ((True, SOLID_GUARD_ACCEPTED), (False, SOLID_GUARD_REFUSED)):
+            for name, guard in table.items():
+                with self.subTest(guard=name):
+                    self.assertEqual(len(guard), parse_golden.GE_SOLID_GUARD_WORDS)
+                    self.assertEqual(guard[15] & 0xF == 0xF, accepts)
+                    self.assertEqual(f"0x{parse_golden.ge_solid_triangle_guard_verdict(guard[:15]):04x}",
+                                     f"0x{guard[15]:04x}")
+        with self.assertRaisesRegex(ProtocolError, "fifteen packed values"):
+            parse_golden.ge_solid_triangle_guard_verdict(SOLID_GUARD_NO_FRAMEBUFFER)
+
+
+_SOLID_HOST_MOCK = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define HLE_CAMPAIGN_ID "solid-triangle-8888-v1"
+typedef struct PspGeContext { unsigned int context[512]; } PspGeContext;
+enum { PSP_GE_LIST_DONE = 0, PSP_GE_LIST_QUEUED = 1 };
+enum { PSP_DISPLAY_MODE_LCD = 0 };
+enum { PSP_DISPLAY_SETBUF_IMMEDIATE = 0, PSP_DISPLAY_SETBUF_NEXTFRAME = 1 };
+
+#include "ge_solid_triangle_inputs.h"
+
+enum { MOCK_WORDS = 256, MOCK_LIST_WORDS = 34 };
+#define MOCK_INITIAL(i) (0xc0de0000u | (uint32_t)(i))
+
+/* What the mocked console reports and does. `guard` is in the `-guard` record's order. */
+static struct {
+    uint32_t guard[15];
+    uint32_t change_at_read;        /* from this guard read on (1-based) the slots are `changed` */
+    uint32_t changed[8];
+    uint32_t ge_state_after_enqueue;
+    uint32_t list_state;
+    uint32_t enqueue_result;
+    uint32_t save_result;
+    uint32_t restore_result;
+    uint32_t scribble_at_sync;      /* this solid_sync call (1-based) finds a target word changed */
+    uint32_t vertex_address;
+    uint32_t stop_requested;
+} mock;
+static struct {
+    unsigned guard_reads, targets, flushes, saves, enqueues, delays, syncs, restores;
+} seen;
+static uint32_t mock_vram[MOCK_WORDS];
+static volatile int s_hle_stop_requested;
+static volatile int s_solid_restore_pending;
+
+static unsigned int sceGeEdramGetSize(void)
+{
+    seen.guard_reads++; /* the first call of every guard read */
+    return mock.guard[0];
+}
+
+static void *sceGeEdramGetAddr(void)
+{
+    return (void *)(uintptr_t)mock.guard[1];
+}
+
+static int sceGeDrawSync(int type)
+{
+    assert(type == 1); /* a peek: the probe never blocks on the GE */
+    return (int)(seen.enqueues ? mock.ge_state_after_enqueue : mock.guard[2]);
+}
+
+/* As on the PSP, a call that fails writes none of its outputs. */
+static int sceDisplayGetMode(int *mode, int *width, int *height)
+{
+    if (mock.guard[3] == 0) {
+        *mode = (int)mock.guard[4];
+        *width = (int)mock.guard[5];
+        *height = (int)mock.guard[6];
+    }
+    return (int)mock.guard[3];
+}
+
+static int sceDisplayGetFrameBuf(void **top, int *stride, int *format, int sync)
+{
+    assert(sync == PSP_DISPLAY_SETBUF_IMMEDIATE || sync == PSP_DISPLAY_SETBUF_NEXTFRAME);
+    const int changed = mock.change_at_read != 0 && seen.guard_reads >= mock.change_at_read;
+    const uint32_t *slot = (changed ? mock.changed : mock.guard + 7) + 4 * sync;
+    if (slot[0] == 0) {
+        *top = (void *)(uintptr_t)slot[1];
+        *stride = (int)slot[2];
+        *format = (int)slot[3];
+    }
+    return (int)slot[0];
+}
+
+static int sceGeSaveContext(PspGeContext *context)
+{
+    assert(context != NULL);
+    seen.saves++;
+    return (int)mock.save_result;
+}
+
+static int sceGeRestoreContext(const PspGeContext *context)
+{
+    assert(context != NULL);
+    seen.restores++;
+    return (int)mock.restore_result;
+}
+
+/* The mocked GE draws every third word of the target and leaves the rest as it found them,
+   so the rows the probe reports show both what was drawn and that the target was cleared. */
+static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *args)
+{
+    assert(stall == NULL && cbid == -1 && args == NULL);
+    seen.enqueues++;
+    printf("LIST");
+    for (unsigned i = 0; i < MOCK_LIST_WORDS; i++) printf(" 0x%08x", (unsigned)((const uint32_t *)list)[i]);
+    printf("\n");
+    if ((int)mock.enqueue_result < 0) return (int)mock.enqueue_result;
+    for (unsigned i = 0; i < MOCK_WORDS; i += 3) mock_vram[i] = 0x5a000000u | i;
+    return (int)mock.enqueue_result;
+}
+
+static int sceGeListSync(int qid, int type)
+{
+    assert(qid == (int)mock.enqueue_result && type == 1);
+    return (int)mock.list_state;
+}
+
+static void sceKernelDcacheWritebackAll(void)
+{
+    seen.flushes++;
+}
+
+static int sceKernelDelayThread(unsigned int microseconds)
+{
+    assert(microseconds == 1000);
+    seen.delays++;
+    return 0;
+}
+
+static volatile uint32_t *solid_target(uint32_t base)
+{
+    assert(base == 0x04000000u);
+    seen.targets++;
+    return mock_vram;
+}
+
+static void solid_sync(void)
+{
+    if (++seen.syncs == mock.scribble_at_sync) mock_vram[37] ^= 0x00010000u;
+}
+
+static uint32_t solid_vertex_address(void)
+{
+    return mock.vertex_address;
+}
+
+static void hle_step(const char *step)
+{
+    printf("STEP %s\n", step);
+}
+
+static void hle_record(const char *case_id, const char *status, uint32_t result, const uint32_t *out,
+                       uint32_t count)
+{
+    printf("RECORD %s %s 0x%08x", case_id, status, (unsigned)result);
+    for (uint32_t i = 0; i < count; i++) printf(" 0x%08x", (unsigned)out[i]);
+    printf("\n");
+}
+
+/* The probe's own text follows. */
+"""
+
+_SOLID_HOST_MAIN = r"""
+_Static_assert(sizeof(s_solid_list) == MOCK_LIST_WORDS * sizeof(uint32_t), "the queued list's size");
+_Static_assert((int)SOLID_WORDS == (int)MOCK_WORDS, "the mocked target is the probe's window");
+
+static void mock_words(const char *text, uint32_t *out, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        char *end = NULL;
+        out[i] = (uint32_t)strtoul(text, &end, 0);
+        assert(end != text && *end == (i + 1 < count ? ',' : '\0'));
+        text = end + 1;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    static const struct {
+        const char *name;
+        uint32_t *words;
+        unsigned count;
+    } fields[] = {
+        {"guard=", mock.guard, 15},
+        {"changed=", mock.changed, 8},
+        {"change_at_read=", &mock.change_at_read, 1},
+        {"ge_state_after_enqueue=", &mock.ge_state_after_enqueue, 1},
+        {"list_state=", &mock.list_state, 1},
+        {"enqueue_result=", &mock.enqueue_result, 1},
+        {"save_result=", &mock.save_result, 1},
+        {"restore_result=", &mock.restore_result, 1},
+        {"scribble_at_sync=", &mock.scribble_at_sync, 1},
+        {"vertex_address=", &mock.vertex_address, 1},
+        {"stop_requested=", &mock.stop_requested, 1},
+    };
+    assert(argc >= 2);
+    if (strcmp(argv[1], "verdict") == 0) {
+        /* The pure decision: one fifteen-word argument per line of output. */
+        for (int i = 2; i < argc; i++) {
+            uint32_t guard[SOLID_GUARD_COUNT] = {0};
+            mock_words(argv[i], guard, SOLID_GUARD_COUNT - 1);
+            printf("VERDICT 0x%04x\n", (unsigned)solid_guard_verdict(guard));
+        }
+        return 0;
+    }
+    assert(strcmp(argv[1], "run") == 0);
+    mock.enqueue_result = 4;
+    mock.vertex_address = 0x08a01230u;
+    for (int i = 2; i < argc; i++) {
+        unsigned field = 0;
+        while (field < sizeof(fields) / sizeof(fields[0]) &&
+               strncmp(argv[i], fields[field].name, strlen(fields[field].name)) != 0) field++;
+        assert(field < sizeof(fields) / sizeof(fields[0]));
+        mock_words(argv[i] + strlen(fields[field].name), fields[field].words, fields[field].count);
+    }
+    for (unsigned i = 0; i < MOCK_WORDS; i++) mock_vram[i] = MOCK_INITIAL(i);
+    s_hle_stop_requested = (int)mock.stop_requested;
+    const int result = hle_run();
+    unsigned changed = 0;
+    for (unsigned i = 0; i < MOCK_WORDS; i++) changed += mock_vram[i] != MOCK_INITIAL(i);
+    printf("END result=%d pending=%d guard_reads=%u targets=%u flushes=%u saves=%u enqueues=%u "
+           "delays=%u syncs=%u restores=%u vram_changed=%u\n",
+           result, (int)s_solid_restore_pending, seen.guard_reads, seen.targets, seen.flushes,
+           seen.saves, seen.enqueues, seen.delays, seen.syncs, seen.restores, changed);
+    return 0;
+}
+"""
+
+
+class GeSolidTriangleProbeHostTests(unittest.TestCase):
+    """The solid-triangle probe's own text (its SOLID_HOST_TESTED block) compiled for the host
+    and run against a mocked console: the guard's decision table, every refusal before a
+    write, the bounded draw wait, and a restore that counts only when it was checked.
+
+    The mock draws its own pattern; no PSP value is involved. Review mutants these tests are
+    held to (the review of #3157): a restore marked verified without its check, a scanout buffer at
+    EDRAM offset 0 allowed, and a list queued although the cleared target did not read zero."""
+
+    harness: ClassVar[Path]
+    identity: ClassVar[tuple[int, ...]]
+    queued: ClassVar[tuple[int, ...]]
+
+    VERTICES = 0x08A01230
+    #: The rows the mocked GE leaves in a cleared target: every third word drawn.
+    DRAWN = tuple(0x5A000000 | i if i % 3 == 0 else 0 for i in range(256))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc is unavailable for the solid-triangle probe mock")
+        root = Path(__file__).resolve().parents[1]
+        fixture = root / "tests" / "fixtures" / "psp_oracle"
+        probe = (fixture / "probe_ge_sample.c").read_text(encoding="utf-8")
+        scratch = Path(tempfile.mkdtemp(prefix="solid-probe-host-"))
+        cls.addClassCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        (scratch / "ge_solid_triangle_inputs.h").write_text(
+            protocol.ge_solid_triangle_header(fixture / "ge_corpus.json"), encoding="utf-8")
+        (scratch / "host.c").write_text(_SOLID_HOST_MOCK + _solid_host_tested(probe) + _SOLID_HOST_MAIN,
+                                        encoding="utf-8")
+        cls.harness = scratch / "host.exe"
+        built = subprocess.run([compiler, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(scratch),
+                                str(scratch / "host.c"), "-o", str(cls.harness)],
+                               capture_output=True, text=True, check=False)
+        if built.returncode != 0:
+            raise AssertionError("the solid-triangle probe text does not compile for the host:\n" + built.stderr)
+        cls.identity = protocol.ge_solid_triangle_input_words()
+        corpus = json.loads((fixture / "ge_corpus.json").read_text(encoding="utf-8"))
+        case = next(case for case in corpus["cases"] if case["case_id"] == protocol.GE_SOLID_TRIANGLE_CASE)
+        words = [int(word, 16) for word in case["command_words"]]
+        # The two address operands: the vertex address's top byte and its low 24 bits.
+        words[15] |= (cls.VERTICES >> 24) << 16
+        words[16] |= cls.VERTICES & 0x00FFFFFF
+        cls.queued = (*protocol.GE_SOLID_TRIANGLE_PRESTATE, *words)
+
+    def _harness(self, *arguments: str) -> list[list[str]]:
+        result = subprocess.run([str(self.harness), *arguments], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return [line.split() for line in result.stdout.splitlines()]
+
+    def _run(self, guard: tuple[int, ...] = SOLID_GUARD_NO_FRAMEBUFFER, **mock: object) -> dict[str, Any]:
+        """One mocked launch: the steps, the records, the queued list and the end counters."""
+        arguments = ["guard=" + ",".join(f"0x{word:x}" for word in guard[:15])]
+        for name, value in mock.items():
+            values = value if isinstance(value, tuple) else (value,)
+            arguments.append(f"{name}=" + ",".join(f"0x{word:x}" for word in values))
+        lines = self._harness("run", *arguments)
+        self.assertEqual(lines[-1][0], "END")
+        records = [line for line in lines if line[0] == "RECORD"]
+        return {
+            "steps": [line[1] for line in lines if line[0] == "STEP"],
+            "records": {line[1].removeprefix(protocol.GE_SOLID_TRIANGLE_CASE + "-"):
+                        (line[2], int(line[3], 16), tuple(int(word, 16) for word in line[4:]))
+                        for line in records},
+            "order": [line[1].removeprefix(protocol.GE_SOLID_TRIANGLE_CASE + "-") for line in records],
+            "lists": [tuple(int(word, 16) for word in line[1:]) for line in lines if line[0] == "LIST"],
+            **{key: int(value) for key, value in (field.split("=") for field in lines[-1][1:])},
+        }
+
+    def _assert_untouched(self, run: dict[str, Any]) -> None:
+        """Nothing was written: no EDRAM pointer formed, no context saved, no list queued."""
+        self.assertEqual({key: run[key] for key in ("targets", "flushes", "saves", "enqueues", "delays",
+                                                    "syncs", "restores", "vram_changed", "pending")},
+                         dict.fromkeys(("targets", "flushes", "saves", "enqueues", "delays", "syncs",
+                                        "restores", "vram_changed", "pending"), 0))
+        self.assertEqual(run["result"], 0)
+        self.assertEqual(run["lists"], [])
+
+    def test_probe_text_gives_the_decision_table(self) -> None:
+        table = {**SOLID_GUARD_ACCEPTED, **SOLID_GUARD_REFUSED}
+        lines = self._harness("verdict", *(",".join(f"0x{word:x}" for word in guard[:15])
+                                           for guard in table.values()))
+        self.assertEqual(len(lines), len(table))
+        for (name, guard), line in zip(table.items(), lines, strict=True):
+            with self.subTest(guard=name):
+                self.assertEqual(line, ["VERDICT", f"0x{guard[15]:04x}"])
+                self.assertEqual(parse_golden.ge_solid_triangle_guard_verdict(guard[:15]), guard[15])
+
+    def test_accepted_states_draw_report_the_rows_as_read_and_restore(self) -> None:
+        for name, guard in SOLID_GUARD_ACCEPTED.items():
+            with self.subTest(guard=name):
+                run = self._run(guard)
+                self.assertEqual(run["steps"], ["display-and-ge-guard", "guard-recheck-and-draw"])
+                self.assertEqual(run["order"], ["guard", "input", "draw", "restore",
+                                                *(f"r{row}" for row in range(16))])
+                self.assertEqual(run["records"]["guard"], ("PASS", 0, guard))
+                self.assertEqual(run["records"]["input"], ("PASS", 0, self.identity))
+                self.assertEqual(run["records"]["draw"], ("PASS", 0, (4, 0, 0, 0)))
+                self.assertEqual(run["records"]["restore"], ("PASS", 0, (0, 0)))
+                for row in range(16):
+                    self.assertEqual(run["records"][f"r{row}"],
+                                     ("PASS", row, self.DRAWN[row * 16:(row + 1) * 16]))
+                self.assertEqual(run["lists"], [self.queued])
+                # Four guard reads: the record, after its host I/O, before the first write, and
+                # before the restore. The window is back to what it held; nothing is pending.
+                self.assertEqual({key: run[key] for key in ("result", "pending", "guard_reads", "targets",
+                                                            "flushes", "saves", "enqueues", "delays",
+                                                            "syncs", "restores", "vram_changed")},
+                                 {"result": 1, "pending": 0, "guard_reads": 4, "targets": 1, "flushes": 1,
+                                  "saves": 1, "enqueues": 1, "delays": 0, "syncs": 3, "restores": 1,
+                                  "vram_changed": 0})
+
+    def test_refused_states_record_their_values_and_touch_nothing(self) -> None:
+        for name, guard in SOLID_GUARD_REFUSED.items():
+            with self.subTest(guard=name):
+                run = self._run(guard)
+                self.assertEqual(run["steps"], ["display-and-ge-guard", "display-or-ge-guard-refused"])
+                self.assertEqual(run["order"], ["guard"])
+                self.assertEqual(run["records"]["guard"], ("SKIP", 0, guard))
+                self.assertEqual(run["guard_reads"], 1)
+                self._assert_untouched(run)
+
+    def test_state_that_changes_after_the_record_stops_before_the_write(self) -> None:
+        # The second read (after the record's host I/O) sees another state, even an accepted
+        # one: the record would no longer name the state the draw ran in.
+        for name, slots in (("to a buffer after the target", (*_SOLID_CLEAR, *_SOLID_CLEAR)),
+                            ("to a buffer over the target", (*_SOLID_XMB, *_SOLID_XMB))):
+            with self.subTest(change=name):
+                run = self._run(change_at_read=2, changed=slots)
+                self.assertEqual(run["steps"], ["display-and-ge-guard", "guard-recheck-and-draw",
+                                                "display-or-ge-guard-changed"])
+                self.assertEqual(run["order"], ["guard", "input"])
+                self.assertEqual(run["guard_reads"], 2)
+                self._assert_untouched(run)
+        # The third read stands after the window was saved and before its first write.
+        for name, mock in (("the display changed", {"change_at_read": 3, "changed": (*_SOLID_XMB, *_SOLID_XMB)}),
+                           ("a stop was requested", {"stop_requested": 1})):
+            with self.subTest(change=name):
+                run = self._run(**mock)
+                self.assertEqual(run["steps"][-1], "pre-write-refused")
+                self.assertEqual(run["order"], ["guard", "input"])
+                self.assertEqual((run["result"], run["pending"], run["targets"], run["saves"], run["syncs"],
+                                  run["enqueues"], run["vram_changed"]), (0, 0, 1, 1, 0, 0, 0))
+
+    def test_vertex_placement_and_context_save_refuse_before_the_write(self) -> None:
+        for address in (0x08A01231, 0x07FFFFFC, 0x0BFFFFD4):
+            with self.subTest(address=f"0x{address:08x}"):
+                run = self._run(vertex_address=address)
+                self.assertEqual(run["steps"], ["display-and-ge-guard", "vertex-placement-refused"])
+                self.assertEqual(run["order"], ["guard"])
+                self._assert_untouched(run)
+        self.assertEqual(self._run(vertex_address=0x0BFFFFD0)["result"], 1)
+        run = self._run(save_result=0x80000021)
+        self.assertEqual(run["steps"][-1], "ge-context-save-refused")
+        self.assertEqual((run["result"], run["pending"], run["saves"], run["targets"], run["enqueues"],
+                          run["vram_changed"]), (0, 0, 1, 0, 0, 0))
+
+    def test_target_that_does_not_read_zero_is_not_drawn_into(self) -> None:
+        # A word of the cleared target reads nonzero: no list is queued, the window is put back
+        # and the draw record is FAIL with the count (review mutant: the check dropped).
+        run = self._run(scribble_at_sync=1)
+        self.assertEqual(run["lists"], [])
+        self.assertEqual(run["enqueues"], 0)
+        self.assertEqual(run["order"], ["guard", "input", "draw", "restore"])
+        self.assertEqual(run["records"]["draw"], ("FAIL", 0, (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 1)))
+        self.assertEqual(run["records"]["restore"], ("PASS", 0, (0, 0)))
+        self.assertEqual((run["result"], run["pending"], run["vram_changed"]), (0, 0, 0))
+
+    def test_restore_counts_only_when_it_was_checked(self) -> None:
+        # Review mutant: the restore marked verified without its check. Each leg leaves the
+        # restore pending (module_stop then refuses to unload) and publishes no row.
+        for name, mock, words, changed in (
+            ("a restored word reads back different", {"scribble_at_sync": 3}, (1, 0), 1),
+            ("the GE context restore failed", {"restore_result": 0x80000021}, (0, 0x80000021), 0),
+            ("the display moved over the target", {"change_at_read": 4, "changed": (*_SOLID_XMB, *_SOLID_XMB)},
+             (0xFFFFFFFF, 0xFFFFFFFF), 256),
+        ):
+            with self.subTest(restore=name):
+                run = self._run(**mock)
+                self.assertEqual(run["order"], ["guard", "input", "draw", "restore"])
+                self.assertEqual(run["records"]["draw"], ("PASS", 0, (4, 0, 0, 0)))
+                self.assertEqual(run["records"]["restore"], ("FAIL", 0, words))
+                self.assertEqual((run["result"], run["pending"], run["vram_changed"]), (0, 1, changed))
+
+    def test_draw_wait_is_bounded_and_a_timeout_is_recorded(self) -> None:
+        # The list never ends although the GE reads idle: 200 polls of 1 ms, a TIMEOUT record,
+        # no row, and the window restored and verified.
+        run = self._run(list_state=1)
+        self.assertEqual(run["delays"], 200)
+        self.assertEqual(run["order"], ["guard", "input", "draw", "restore"])
+        self.assertEqual(run["records"]["draw"], ("TIMEOUT", 0, (4, 1, 0, 0)))
+        self.assertEqual(run["records"]["restore"], ("PASS", 0, (0, 0)))
+        self.assertEqual((run["result"], run["pending"], run["syncs"], run["vram_changed"]), (0, 0, 2, 0))
+        # The GE stays busy: the probe breaks nobody's queue and writes nothing more, so the
+        # restore stays pending and the module resident.
+        run = self._run(list_state=1, ge_state_after_enqueue=1)
+        self.assertEqual(run["delays"], 200)
+        self.assertEqual(run["records"]["draw"], ("TIMEOUT", 0, (4, 1, 1, 0)))
+        self.assertEqual(run["records"]["restore"], ("FAIL", 0, (0xFFFFFFFF, 0xFFFFFFFF)))
+        self.assertEqual((run["result"], run["pending"], run["syncs"], run["restores"]), (0, 1, 1, 0))
+        # A list the GE refuses is a FAIL record, and the window is restored.
+        run = self._run(enqueue_result=0x80000021)
+        self.assertEqual(run["records"]["draw"], ("FAIL", 0, (0x80000021, 0xFFFFFFFF, 0xFFFFFFFF, 0)))
+        self.assertEqual(run["records"]["restore"], ("PASS", 0, (0, 0)))
+        self.assertEqual((run["result"], run["pending"], run["delays"], run["vram_changed"]), (0, 0, 0, 0))
 
 
 class DmaTimingProbeTests(unittest.TestCase):
@@ -13420,12 +14187,13 @@ class DmaTimingProbeTests(unittest.TestCase):
         self.assertIn(shared, self.probe)
 
     def test_section_calls_only_dmac_memory_and_thread_imports_and_is_bounded(self) -> None:
+        # sceDisplayGetFrameBuf is the #3343 scanout check, the one read before anything else.
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
             "sceDmacMemcpy", "sceDmacTryMemcpy", "sceKernelAllocPartitionMemory",
             "sceKernelGetBlockHeadAddr", "sceKernelFreePartitionMemory",
             "sceKernelDcacheWritebackInvalidateRange", "sceKernelCreateThread",
             "sceKernelStartThread", "sceKernelWaitThreadEnd", "sceKernelDeleteThread",
-            "sceKernelTerminateDeleteThread", "sceKernelGetSystemTimeLow"})
+            "sceKernelTerminateDeleteThread", "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf"})
         self.assertNotIn("while (", self.section)
         for banned in ("for (;;)", "do {", "goto ", "malloc("):
             self.assertNotIn(banned, self.section)
@@ -14107,7 +14875,7 @@ class _GeNewCaseMixin:
         # Every loop runs to a constant, a table count or a fixed read size.
         for loop in re.finditer(r"\bfor \(", self.section):
             header = self.section[loop.end():_c_close(self.section, loop.end() - 1)]
-            test.assertRegex(header, r"^(?:unsigned|uint32_t) (\w+) = 0; (?:!overlap && )?\1 < "
+            test.assertRegex(header, r"^(?:unsigned|uint32_t) (\w+) = 0; (?:!refuse && )?\1 < "
                                      r"(?:\d+u|[A-Z][A-Z0-9_]*"
                                      r"(?: \* [A-Z][A-Z0-9_]*)?|rows|cols|3u && c->w\[i\] != 0u); \1\+\+$")
         for delay in re.findall(r"sceKernelDelayThread\((\w+)\)", self.section):
@@ -14436,16 +15204,22 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertIn("if (!fits) {", read)
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
-        self.assertNotIn("#include <pspdisplay.h>", self.probe[:self.probe.index(
-            "#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")])
+        # Before this section the display header is included only for the four #3343 scanout-refusal
+        # cases, under their own guard; no other case's PRX imports sceDisplay.
+        before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
+        guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n\n"
+                 "#include <pspdisplay.h>\n")
+        self.assertEqual(before.count("#include <pspdisplay.h>"), 1)
+        self.assertIn(guard, before)
 
     def test_display_check_and_ge_idle_come_before_any_vram_or_ge_use(self) -> None:
         run = self.bodies["hle_run"]
         check = run.index("sceDisplayGetFrameBuf(&top, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE)")
         idle = run.index("if (sceGeDrawSync(1) == PSP_GE_LIST_DONE) {")
-        record = run.index('hle_record("display-check", overlap || !ge_idle ? "SKIP" : "PASS", '
+        record = run.index('hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", '
                            "address, check, 9);")
-        skip = run.index("if (overlap || !ge_idle) {\n        grb_skip_all(address);\n"
+        skip = run.index("if (refuse || !ge_idle) {\n        grb_skip_all(address);\n"
                          "        return 1;\n    }")
         first_vram = min(run.index(token) for token in ("sceGeEdramGetAddr(", "s_grb_vram", "grb_draw("))
         self.assertEqual(run.index('hle_step("display-check");'), run.index("hle_step("))
@@ -14453,18 +15227,20 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(idle, record)
         self.assertLess(record, skip)
         self.assertLess(skip, first_vram)
-        # The span compared, as VRAM offsets with the cached/uncached and mirror bits masked off;
-        # an unreadable display counts as an overlap.
+        # #3343: any scanout or an unreadable display refuses; the overlap of a scanned-out span with
+        # the block (as VRAM offsets with the cached/uncached and mirror bits masked off) is recorded
+        # as a diagnostic only.
         for fragment in (
             "const int known = fb_rc >= 0 && top != NULL && width > 0 && width <= 4096 && format >= 0 &&",
             "const uint32_t span = known ? (uint32_t)width * GRB_ROWS * (format == 3 ? 4u : 2u) : 0u;",
             "const int in_vram = (address & 0x0f800000u) == 0x04000000u;",
             "const uint32_t offset = address & 0x001fffffu;",
-            "const int overlap = !known || (in_vram && offset < GRB_FB_OFFSET + 2u * GRB_BLOCK_BYTES &&",
-            "offset + span > GRB_FB_OFFSET);",
-            "for (unsigned i = 0; !overlap && i < GRB_WAIT_POLLS; i++) {",
+            "const int overlap = known && in_vram && offset < GRB_FB_OFFSET + 2u * GRB_BLOCK_BYTES &&",
+            "offset + span > GRB_FB_OFFSET;",
+            "const int refuse = !(fb_rc >= 0 && top == NULL);",
+            "for (unsigned i = 0; !refuse && i < GRB_WAIT_POLLS; i++) {",
             "const uint32_t check[9] = {(uint32_t)fb_rc, address, (uint32_t)width, (uint32_t)format,",
-            "offset, span, (uint32_t)overlap, (uint32_t)ge_idle, idle_polls};"):
+            "offset, span, (uint32_t)(refuse | (overlap << 1)), (uint32_t)ge_idle,"):
             self.assertIn(fragment, run)
         # The skip path writes every later record as SKIP with its usual word count.
         skip_from = self.bodies["grb_skip_from"]
@@ -14708,6 +15484,803 @@ class GeDepthBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
                 self.assertTrue(access.startswith("GTZ_ZWORD("))
 
 
+class SysclockNullProbeTests(unittest.TestCase):
+    """CASE=sysclock-null (195, PSP-KERNEL-SYSCLOCK-001) in probe.c: sceKernelSysClock2USec and its Wide form
+    with valid outputs over bit-32, bit-63 and all-ones clocks, outputs aliasing the input, then one NULL output
+    at a time (#3429). The C cells, their order and the done count are the registry's; every NULL call comes
+    after every valid-pointer cell and after its own step marker, so a call that does not return is named."""
+
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    body: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1]
+        fixture = root / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = (fixture / "probe.c").read_text(encoding="utf-8")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        section = _matched(re.search(
+            r"#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL\n(.*?)"
+            r"#endif /\* PSP_ORACLE_CASE_SYSCLOCK_NULL \*/",
+            cls.probe, re.S)).group(1)
+        cls.body = section[section.index("static void run_sysclock_null"):]
+
+    def test_route_and_dispatch(self) -> None:
+        self.assertIn("else ifeq ($(CASE),sysclock-null)\nCASE_ID = 195\n", self.makefile)
+        self.assertIn("#define PSP_ORACLE_CASE_SYSCLOCK_NULL 195\n", self.probe)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sysclock_null_log.txt"', self.probe)
+        self.assertIn("#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL\n    run_sysclock_null(emulated);",
+                      self.probe)
+
+    def test_cells_are_the_registry_in_order(self) -> None:
+        spec, counts = parse_golden.CAMPAIGN_PROBE_CASES["sysclock-null"]
+        self.assertEqual(spec.test_id, "PSP-KERNEL-SYSCLOCK-001")
+        cells = re.findall(r'scn_(?:ptr|wide|emit)\(emulated, "([\w-]+)"', self.body)
+        self.assertEqual(tuple(cells), spec.semantic_cases)
+        self.assertTrue(all(counts[cell] == 4 for cell in cells))
+        self.assertEqual(spec.terminal_case, "sysclock-null-done")
+        self.assertIn(f"uint32_t done = {len(cells)};", self.body)
+
+    def test_null_calls_come_last_each_after_its_step(self) -> None:
+        spec, _counts = parse_golden.CAMPAIGN_PROBE_CASES["sysclock-null"]
+        null_cells = [cell for cell in spec.semantic_cases if "-null-" in cell]
+        self.assertEqual(len(null_cells), 4)
+        steps = {cell: self.body.index(f'probe_step(emulated, "sysclock-null", "{cell}")') for cell in null_cells}
+        self.assertNotIn("NULL", self.body[:min(steps.values())])
+        for cell, step in steps.items():
+            with self.subTest(cell=cell):
+                self.assertLess(self.body.index("NULL", step), self.body.index(f'scn_emit(emulated, "{cell}"', step))
+        # Each NULL cell passes exactly one NULL output, never a NULL clock pointer.
+        self.assertEqual(self.body.count("NULL"), 4)
+        self.assertNotIn("sceKernelSysClock2USec(NULL", self.body)
+
+
+class GeAaLineProbeTests(unittest.TestCase):
+    """CASE=ge-aa-line (194, PSP-GE-AALINE-001) in probe_ge_aa_line.c: #3325's antialiased-line
+    cells. The source, its registration, the stream shape and the host decoders, including the
+    rules the 2026-11-30 PSP-3000 run (boot 244, XMB context, commit 90058a654) measured, checked
+    against the numbers posted on #3325. The manifest row does not cite that run yet (NOT_RUN)."""
+
+    CASE = "ge-aa-line"
+    TEST_ID = "PSP-GE-AALINE-001"
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    readme: ClassVar[str]
+    section: ClassVar[str]
+    bodies: ClassVar[dict[str, str]]
+    row: ClassVar[dict[str, Any]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1]
+        fixture = root / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_ge_aa_line.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.readme = (fixture / "README.md").read_text(encoding="utf-8")
+        manifest = json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))
+        rows = [test for test in manifest["tests"] if test["id"] == cls.TEST_ID]
+        assert len(rows) == 1, cls.TEST_ID
+        cls.row = rows[0]
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_AA_LINE\n\n")
+        end = cls.probe.index("#endif /* GE_CASE_AA_LINE */", start)
+        cls.section = _c_code(cls.probe[start:end])
+        cls.bodies = _c_function_bodies(cls.section)
+
+    # ---- source, route and registration ------------------------------------------------
+
+    def test_route_registration_and_log(self) -> None:
+        case, stem = self.CASE, "ge_aa_line"
+        self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = 194\n", self.makefile)
+        self.assertEqual(_makefile_route_objs(self.makefile, case),
+                         ["$(BUILD_DIR)/probe_ge_aa_line.o", "$(BUILD_DIR)/threadman_user_imports.o"])
+        self.assertIn(f"else ifeq ($(CASE),{case})\nTARGET = $(BUILD_DIR)/{stem}\n", self.makefile)
+        self.assertIn("ifneq ($(filter $(BUILD_DIR)/probe_ge_aa_line.o,$(OBJS)),)\n"
+                      "PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp\n", self.makefile)
+        self.assertIn("#define GE_CASE_AA_LINE 194\n", self.probe)
+        self.assertIn(f'#define HLE_CAMPAIGN_ID "{case}"\n#define HLE_TEST_ID "{self.TEST_ID}"\n'
+                      f'#define HLE_LOG "host0:/{stem}_log.txt"', self.probe)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, f"{stem}_log.txt")
+        self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
+        self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
+        self.assertEqual(self.row["source"], "tests/fixtures/psp_oracle/probe_ge_aa_line.c")
+        self.assertEqual(self.row["prx"], f"{stem}.prx")
+        self.assertEqual(self.row["diagnostic_case_ids"], [case])
+        self.assertEqual(self.row["issues"], [3325])
+        self.assertEqual(self.row["status"], "implemented")
+        self.assertEqual(self.row["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(set(self.row["apis"]), set(re.findall(r"\b(sce\w+)\s*\(", self.section)))
+        readme = [line for line in self.readme.splitlines() if line.startswith(f"| `{case}` | `{self.TEST_ID}` |")]
+        self.assertEqual(len(readme), 1)
+        self.assertIn("**NOT_RUN**", readme[0])
+
+    def test_c_tables_are_the_registry(self) -> None:
+        geoms = _matched(re.search(r"gal_geoms\[GAL_GEOM_COUNT\] = \{(.*?)\n\};", self.section, re.S))
+        parsed = []
+        for name, count, body in re.findall(r'\{"([\w-]+)", (\d)u, \{(.*?)\}\},?(?:\n|$)', geoms.group(1), re.S):
+            points = tuple((float(x), float(y)) for x, y in re.findall(r"\{([\d.]+)f, ([\d.]+)f\}", body))
+            self.assertEqual(len(points), int(count))
+            parsed.append((name, points))
+        self.assertEqual(tuple(parsed), parse_golden.GE_AA_LINE_GEOMS)
+        # Every point is in sixteenths and inside the window, so no float-to-subpixel rounding and no
+        # pixel outside the read-back window is in question.
+        x0, y0, side = parse_golden.GE_AA_LINE_WINDOW
+        for name, points in parsed:
+            for x, y in points:
+                with self.subTest(geom=name, point=(x, y)):
+                    self.assertEqual((x * 16) % 1, 0)
+                    self.assertEqual((y * 16) % 1, 0)
+                    self.assertTrue(x0 + 1 <= x < x0 + side - 1 and y0 + 1 <= y < y0 + side - 1)
+        families = _matched(re.search(r"gal_families\[GAL_FAMILY_COUNT\] = \{(.*?)\n\};", self.section, re.S))
+        enum = {"GAL_FB_8888": "8888", "GAL_FB_5551": "5551", "GAL_T_NONE": "none", "GAL_T_U512": "u512",
+                "GAL_T_V512": "v512", "GAL_T_U256": "u256", "GAL_T_WHITE": "white", "GAL_T_SELF": "self",
+                "GAL_F_RGB": "rgb", "GAL_F_RGBA": "rgba", "GAL_F_MOD": "mod", "GAL_B_OFF": "off",
+                "GAL_B_RD": "rd", "GAL_B_SA": "sa", "GAL_B_FIX": "fix"}
+        bits = {"GAL_G_H": ("h",), "GAL_G_V": ("v",), "GAL_G_SH": ("sh",), "GAL_G_ST": ("st",),
+                "GAL_G_D45": ("d45",), "GAL_G_REV": ("rev",), "GAL_G_STRIP": ("strip",),
+                "GAL_G_LINES": ("h", "v", "sh", "st", "d45", "rev"),
+                "GAL_G_RULE": ("py14", "py13", "py15", "px14", "ny2", "nx2", "pyb", "strip-r", "strip2"),
+                "GAL_G_SHORT": ("s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "sk1", "sk2", "s0")}
+        # Each mask's value is the set of its geometries' indices in the registry, so a mask that names the
+        # right geometries but holds the wrong bits (the probe would draw what the registry does not expect)
+        # fails here.
+        index = {name: k for k, (name, _points) in enumerate(parse_golden.GE_AA_LINE_GEOMS)}
+        defined = dict(re.findall(r"#define (GAL_G_\w+) 0x([0-9a-f]+)u", self.section))
+        self.assertEqual(set(defined), set(bits))
+        self.assertEqual(sum(1 << k for k in index.values()) & ~int(defined["GAL_G_LINES"], 16)
+                         & ~int(defined["GAL_G_STRIP"], 16) & ~int(defined["GAL_G_RULE"], 16)
+                         & ~int(defined["GAL_G_SHORT"], 16), 0)
+        for mask, mask_geoms in bits.items():
+            with self.subTest(mask=mask):
+                self.assertEqual(int(defined[mask], 16), sum(1 << index[name] for name in mask_geoms))
+        rows = []
+        for body in re.findall(r'\{("[\w-]+",[^{}]*)\}', " ".join(families.group(1).split())):
+            fields = [field.strip() for field in body.split(",")]
+            name, xf, fb, tex, lin, tfunc, blend, aa, va, atest, dither, mark, geom = fields
+            names = {g for part in geom.split("|") for g in bits[part.strip()]}
+            rows.append(parse_golden.GeAaLineFamily(
+                name.strip('"'), xf == "1", enum[fb], enum[tex], lin == "1", enum[tfunc], enum[blend],
+                aa == "1", int(va), atest == "1", dither == "1", mark == "1",
+                tuple(g for g, _p in parse_golden.GE_AA_LINE_GEOMS if g in names)))
+        self.assertEqual(tuple(rows), parse_golden.GE_AA_LINE_FAMILIES)
+        self.assertIn(f"#define GAL_FAMILY_COUNT {len(rows)}u", self.section)
+        self.assertEqual(len(parse_golden.GE_AA_LINE_DRAWS), 260)
+        state = _matched(re.search(r"k_gal_state_cmds\[GAL_STATE_COUNT\] = \{(.*?)\};", self.section, re.S))
+        cmds = tuple(int(word, 16) for word in re.findall(r"0x([0-9a-f]{2})u", state.group(1)))
+        self.assertEqual(cmds, parse_golden.GE_AA_LINE_STATE_CMDS)
+        self.assertIn(f"#define GAL_STATE_COUNT {len(cmds)}u", self.section)
+        self.assertEqual(8 + len(cmds) + 10, parse_golden.GE_AA_LINE_DRAW_WORDS)
+        self.assertIn(f"#define GAL_DRAW_WORDS {parse_golden.GE_AA_LINE_DRAW_WORDS}u", self.section)
+        # Each repeat family is its original's row under another name, with fewer geometries.
+        by_name = {family.name: family for family in parse_golden.GE_AA_LINE_FAMILIES}
+        for repeat, original in parse_golden.GE_AA_LINE_REPEATS.items():
+            with self.subTest(repeat=repeat):
+                self.assertEqual(dataclasses.replace(by_name[repeat], name=original,
+                                                     geoms=by_name[original].geoms), by_name[original])
+                self.assertTrue(set(by_name[repeat].geoms) <= set(by_name[original].geoms))
+        # The game's state of #3325's diagnosis, exactly once as its own family (g).
+        self.assertEqual(by_name["g"], parse_golden.GeAaLineFamily(
+            "g", True, "5551", "self", False, "rgb", "sa", True, 255, True, True, False,
+            ("h", "v", "sh", "st", "d45", "rev", "strip")))
+
+    def test_patterns_and_textures_match_the_c(self) -> None:
+        for text in ("0x5a3c0000u | ((0xa0u + y) << 8) | ((2u * x + 1u) & 0xffu)",
+                     "const uint32_t b = ((y >> 5) & 1u) << 4;",
+                     "0x8000u | ((b | ((x >> 5) & 15u)) << 10) |\n                                        ((y & 31u) << 5) | (x & 31u);",
+                     "((u & 2u) ? 0x0000ff00u : 0u) | (u & 0xffu);",
+                     "((v & 2u) ? 0x0000ff00u : 0u) | v;",
+                     "float u = f->tex == GAL_T_WHITE ? 2.0f : x + 128.25f;",
+                     "float v = f->tex == GAL_T_WHITE ? 2.0f : d.vbase - y;",
+                     "struct gal_tex_desc d = {9u, 6u, GAL_TU512_W, 0u, 64.25f};",
+                     "d.vbase = 32.25f;", "d.addr = 0x04000000u | GAL_FB_OFFSET;",
+                     "#define GAL_MARK8888 0xc3u", "#define GAL_WX 34u", "#define GAL_WY 4u"):
+            with self.subTest(text=text[:40]):
+                self.assertIn(" ".join(text.split()), " ".join(self.section.split()))
+        pattern = parse_golden.ge_aa_line_pattern
+        self.assertEqual(pattern("8888", 40, 10), 0x5A3CAA51)
+        # The 5551 pattern names every (x, y) of x 0..511, y 0..63 once.
+        self.assertEqual(len({pattern("5551", x, y) for x in range(512) for y in range(64)}), 512 * 64)
+        # The 8888 pattern is never grey, so a grey readout pixel is never the pattern.
+        self.assertFalse(any((pattern("8888", x, y) & 0xFF) == ((pattern("8888", x, y) >> 8) & 0xFF)
+                             == ((pattern("8888", x, y) >> 16) & 0xFF) for x in range(128) for y in range(64)))
+        texel = parse_golden.ge_aa_line_texel
+        self.assertEqual(texel("u512", 131, 50), 0xFFFFFF83)
+        self.assertEqual(texel("u512", 132, 50), 0xFF000084)
+        self.assertEqual(texel("v512", 131, 50), 0xFF00FF32)
+        self.assertEqual(parse_golden.GE_AA_LINE_TEXTURES["self"], (512, 512, 64.25))
+
+    def test_lists_stay_in_the_block_and_every_wait_is_bounded(self) -> None:
+        commands = {int(word, 16) for word in re.findall(r"gal_w\((0x[0-9a-f]{2}),", self.section)}
+        # No SIGNAL (0x0e), JUMP (0x08), CALL (0x0a), RET (0x0b), BJUMP (0x09), ORIGIN (0x14),
+        # transfer (0xb0..0xb7, 0xea..0xec) or depth/clear-only command beyond the base state.
+        self.assertFalse(commands & {0x08, 0x09, 0x0a, 0x0b, 0x0e, 0x14, *range(0xB0, 0xB8), 0xEA, 0xEB, 0xEC})
+        self.assertTrue({0x01, 0x04, 0x0c, 0x0f, 0x10, 0x12, 0x25} <= commands)
+        build = self.bodies["gal_build"]
+        self.assertTrue(build.rstrip().endswith("gal_w(0x0f, 0);\n    gal_w(0x0c, 0);\n}"))
+        self.assertIn("gal_w(0x04, ((g->n > 2u ? 2u : 1u) << 16) | g->n);", build)
+        self.assertIn("gal_w(0xe7, 1);", build)          # depth writes off
+        self.assertIn("off_units[7] = {0x17u, 0x1cu, 0x1du, 0x1fu, 0x23u, 0x27u, 0x28u};", build)
+        for text in ("#define GAL_FB_OFFSET 0x00110000u", "#define GAL_ZB_OFFSET 0x00130000u",
+                     "#define GAL_BLOCK_BYTES 0x00030000u", "#define GAL_FBW 512u", "#define GAL_ROWS 64u",
+                     "gal_w(0x16, 511u | ((GAL_ROWS - 1u) << 10));",
+                     "gal_w(0xd5, 511u | ((GAL_ROWS - 1u) << 10));", "#define GAL_WAIT_POLLS 5000u",
+                     "#define GAL_LIST_WORDS 192u", "#define GAL_VTX_MAX 5u"):
+            with self.subTest(text=text):
+                self.assertIn(text, self.section)
+        run = self.bodies["hle_run"]
+        self.assertLess(run.index('hle_record("display-check", '), run.index("s_gal_save[i] = s_gal_vram[i];"))
+        self.assertLess(run.index("s_gal_save[i] = s_gal_vram[i];"), run.index("gal_draw(f, &gal_geoms[k])"))
+        self.assertLess(run.index("gal_draw(f, &gal_geoms[k])"), run.index("s_gal_vram[i] = s_gal_save[i];"))
+        self.assertIn("offset < GAL_FB_OFFSET + GAL_BLOCK_BYTES && offset + span > GAL_FB_OFFSET",
+                      " ".join(run.split()))
+        self._assert_safety_edges(run, draw=self.bodies["gal_draw"], build=self.bodies["gal_build"])
+        # A list or vertex buffer that would overflow is never queued.
+        self.assertIn("if (s_gal_n >= GAL_LIST_WORDS) {\n        s_gal_overflow = 1;", self.bodies["gal_w"])
+        self.assertIn("if (g->n > GAL_VTX_MAX) {\n        s_gal_overflow = 1;", self.bodies["gal_vertices"])
+        draw = self.bodies["gal_draw"]
+        self.assertLess(draw.index("if (!s_gal_overflow) {"), draw.index("sceGeListEnQueue("))
+        self.assertLess(draw.index("hle_step("), draw.index("sceGeListEnQueue("))
+        self.assertLess(draw.index("sceKernelDcacheWritebackAll();"), draw.index("sceGeListEnQueue("))
+        self.assertIn("args.context = &s_gal_ctx;", draw)
+        self.assertIn("sceGeListEnQueue(s_gal_list, NULL, -1, &args)", draw)
+        self.assertEqual(draw.count("sceGeBreak("), 1)
+        self.assertLess(draw.index("if (wait == GAL_WAIT_DEADLINE) {"), draw.index("sceGeBreak(1, &param);"))
+        self.assertIn("hle_record(row, status, (uint32_t)qid, s_gal_out, GAL_DRAW_WORDS);", draw)
+        wait = self.bodies["gal_wait"]
+        self.assertIn("s_gal_list_state = sceGeListSync(qid, 1);", wait)
+        self.assertIn("if ((uint32_t)s_gal_list_state == 0x80000100u) {", wait)
+        self.assertNotIn("sceGeDrawSync(", wait)
+        self.assertEqual(self.section.count("i < GAL_WAIT_POLLS; i++"), 3)
+        self.assertEqual(_unbounded_ge_sync_problems("probe_ge_aa_line.c", self.section), [])
+        for loop in re.finditer(r"\bfor \(", self.section):
+            header = self.section[loop.end():_c_close(self.section, loop.end() - 1)]
+            with self.subTest(loop=header):
+                self.assertRegex(header, r"^(?:unsigned|uint32_t) (\w+) = [^;]+; (?:!\w+ && )?\1 < "
+                                         r"(?:(?:\d+u \* )?[A-Z][A-Z0-9_]*(?: \* [A-Z][A-Z0-9_]*)?|\d+u); "
+                                         r"\1(?:\+\+| \+= 2u)$")
+        self.assertNotIn("while (", self.section)
+        for banned in ("for (;;)", "do {", "goto ", "malloc(", "sceGu", "sceIo", "sceGeEdramSetAddrTranslation"):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, self.section)
+        for delay in re.findall(r"sceKernelDelayThread\((\w+)\)", self.section):
+            self.assertEqual(delay, "GAL_WAIT_POLL_US")
+
+    def test_record_stream_matches_the_registry(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES[self.CASE]
+        self.assertEqual(spec.test_id, self.TEST_ID)
+        self.assertEqual(spec.terminal_case, f"{self.CASE}-done")
+        rows = parse_golden.GE_AA_LINE_ROWS
+        self.assertEqual(len(rows), 2 + 260 * 9 + 1)
+        self.assertEqual(rows[:2], (("display-check", 9), ("edram", 2)))
+        self.assertEqual(rows[-1], ("vram-restore", 2))
+        self.assertEqual(rows[2:11], (("c-rd-h-draw", 46), *((f"c-rd-h-w{k}", 32) for k in range(8))))
+        self.assertEqual([row[0] for row in rows if row[0].startswith("g-strip")],
+                         ["g-strip-draw", *(f"g-strip-w{k}" for k in range(8))])
+        self.assertEqual([row[0] for row in rows[-28:-1:9]], ["rep-c-rd-sh-draw", "rep-t-u512-l-d45-draw",
+                                                             "rep-g-sh-draw"])
+        for text in ('hle_record("display-check", ', 'hle_record("edram", ', 'hle_record("vram-restore", ',
+                     'snprintf(row, sizeof(row), "%s-draw", name);', 'snprintf(suffix, sizeof(suffix), "w%u", (unsigned)k);',
+                     "gal_emit(draw, suffix, 2u * GAL_WSIDE);", "#define GAL_WRECS 8u", "#define GAL_WSIDE 16u"):
+            with self.subTest(text=text):
+                self.assertIn(text, self.section)
+        for status in ("PASS", "SKIP"):
+            with self.subTest(status=status):
+                report = parse_campaign_probe_output(_gal_stream(status=status), self.CASE)
+                self.assertTrue(report.complete)
+        patterns = self.row["case_ids"]
+        self.assertEqual(patterns[-1], f"{self.CASE}-done")
+        self.assertEqual(_manifest_pattern_problems(self.CASE, patterns,
+                                                    (*spec.semantic_cases, spec.terminal_case)), [])
+
+    # ---- the host decoders -----------------------------------------------------------------
+
+    def test_coverage_readout_decodes_alpha_and_refuses_a_non_grey_pixel(self) -> None:
+        draw = "c-rd-sh"
+        pixels = _gal_line_pixels(draw)
+        alphas = {pixel: 128 - 8 * i for i, pixel in enumerate(pixels)}
+        windows = {draw: {pixel: 0xC3000000 | (a << 16) | (a << 8) | a for pixel, a in alphas.items()}}
+        report = parse_campaign_probe_output(_gal_stream(windows), self.CASE)
+        self.assertEqual(parse_golden.ge_aa_line_coverage(report, draw),
+                         tuple((x, y, alphas[(x, y)]) for x, y in sorted(alphas, key=lambda p: (p[1], p[0]))))
+        # An undrawn neighbour keeps the pattern and is not reported.
+        self.assertEqual(sum(p.drawn is True for p in parse_golden.ge_aa_line_pixels(report, draw)), len(pixels))
+        bad = {draw: {pixels[0]: 0xC3000000 | 0x00102030}}
+        with self.assertRaisesRegex(ProtocolError, "not a grey readout"):
+            parse_golden.ge_aa_line_coverage(parse_campaign_probe_output(_gal_stream(bad), self.CASE), draw)
+        with self.assertRaisesRegex(ProtocolError, "not a coverage readout"):
+            parse_golden.ge_aa_line_coverage(report, "c-sa-sh")
+
+    def test_texel_verdict_names_the_hypothesis_the_pixels_were_made_from(self) -> None:
+        cases = (
+            ("t-u512-n-sh", "uv", "uv"),
+            ("t-u512-n-sh", "pixel", "pixel+pixel512+screen512+measured"),
+            ("t-u256-n-sh", "pixel", "pixel"),
+            ("t-u256-n-sh", "pixel512", "pixel512+screen512+measured"),
+            ("t-u512-l-rev", "uv", "uv"),
+            ("t-u512-l-rev", "pixel", "pixel+pixel512+screen512"),
+            ("t-v512-l-v", "uv", "uv"),
+            ("t-v512-l-v", "pixel", "pixel"),
+            ("t-u256-l-d45", "pixel512", "pixel512+screen512"),
+            ("xt-u512-l-st", "uv", "uv"),
+            ("xt-u512-l-st", "pixel", "pixel+pixel512"),
+            ("xt-u512-l-st", "screen512", "screen512"),
+        )
+        for draw, made_from, verdict in cases:
+            with self.subTest(draw=draw, made_from=made_from):
+                _name, family, geom = next(row for row in parse_golden.GE_AA_LINE_DRAWS if row[0] == draw)
+                window = {}
+                for x, y in _gal_line_pixels(draw):
+                    s = parse_golden.ge_aa_line_predictions(family, geom, x, y)[made_from]
+                    window[(x, y)] = _gal_sampled(family, s)
+                report = parse_campaign_probe_output(_gal_stream({draw: window}), self.CASE)
+                result = parse_golden.ge_aa_line_texels(report, draw)
+                self.assertEqual(result.drawn, len(window))
+                self.assertEqual(result.undecoded, 0)
+                self.assertEqual(result.verdict, verdict)
+        # A bilinear sample is decoded to its position, so a fixed offset shows in the residuals.
+        draw = "t-u512-l-h"
+        _name, family, geom = next(row for row in parse_golden.GE_AA_LINE_DRAWS if row[0] == draw)
+        window = {(x, y): _gal_sampled(family, x + 0.5 + 0.25) for x, y in _gal_line_pixels(draw)}
+        result = parse_golden.ge_aa_line_texels(parse_campaign_probe_output(_gal_stream({draw: window}), self.CASE), draw)
+        self.assertEqual(result.verdict, "NONE")
+        self.assertTrue(all(abs(r - 0.25) <= 1 / 255 + 1e-9 for r in result.residuals["pixel"]))
+        with self.assertRaisesRegex(ProtocolError, "not a RAM-texture texel draw"):
+            parse_golden.ge_aa_line_texels(parse_campaign_probe_output(_gal_stream(), self.CASE), "g-sh")
+
+    def test_bilinear_decoder_reads_every_texel_pair_and_fraction(self) -> None:
+        family = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-u512-l")
+        for i0 in range(120, 132):
+            for k in range(16):
+                s = i0 + 0.5 + k / 16
+                with self.subTest(s=s):
+                    raw = _gal_sampled(family, s)
+                    rgba = (raw & 0xFF, (raw >> 8) & 0xFF, (raw >> 16) & 0xFF, raw >> 24)
+                    decoded = parse_golden.ge_aa_line_sample(family, rgba)
+                    assert decoded is not None
+                    self.assertAlmostEqual(decoded, s, delta=1 / 255 + 1e-9)
+        nearest = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-u512-n")
+        self.assertEqual(parse_golden.ge_aa_line_sample(nearest, (131, 255, 255, 0xC3)), 131.5)
+        self.assertIsNone(parse_golden.ge_aa_line_sample(nearest, (131, 0, 255, 0xC3)))
+
+    def test_self_texels_and_repeats(self) -> None:
+        draw = "s-off-n-sh"
+        pixels = _gal_line_pixels(draw)
+        # Drawn pixels (marker: alpha bit 0) that show the framebuffer texel one column right.
+        window = {(x, y): parse_golden.ge_aa_line_pattern("5551", x + 1, y) & 0x7FFF for x, y in pixels}
+        report = parse_campaign_probe_output(_gal_stream({draw: window}), self.CASE)
+        decoded = parse_golden.ge_aa_line_self_texels(report, draw)
+        self.assertEqual(decoded, tuple((x, y, x + 1, y) for x, y in pixels))
+        with self.assertRaisesRegex(ProtocolError, "not a nearest self-texture draw"):
+            parse_golden.ge_aa_line_self_texels(report, "g-sh")
+        self.assertEqual(parse_golden.ge_aa_line_repeat_problems(report), ())
+        changed = {"rep-g-sh": {(40, 10): 0x1}}
+        self.assertEqual(parse_golden.ge_aa_line_repeat_problems(
+            parse_campaign_probe_output(_gal_stream(changed), self.CASE)), ("rep-g-sh differs from g-sh",))
+
+    def _assert_safety_edges(self, run: str, *, draw: str, build: str) -> None:
+        """The probe's skip, restore, wedge and flush edges, each as the one statement that holds it
+        (a mutation of any of them fails here)."""
+        flat = " ".join(run.split())
+        # #3343: draw only for a null scanout; any scanout or an unreadable display refuses.
+        self.assertIn("const int refuse = !(fb_rc >= 0 && top == NULL);", flat)
+        self.assertIn("for (unsigned i = 0; !refuse && i < GAL_WAIT_POLLS; i++) {", flat)
+        self.assertIn('hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", address, check, 9);', flat)
+        self.assertIn("(uint32_t)(refuse | (overlap << 1))", flat)
+        self.assertIn("const int vram_known = (vram & 0x3fffffffu) == 0x04000000u;", flat)
+        self.assertIn("if (refuse || !ge_idle || !vram_known) { gal_skip_from(0u, 0u, address);", flat)
+        self.assertIn('hle_record("vram-restore", "SKIP", address, s_gal_out, 2); return 1; }', flat)
+        self.assertIn("mismatches += s_gal_vram[i] != s_gal_save[i];", flat)
+        self.assertIn('hle_record("vram-restore", mismatches == 0u ? "PASS" : "FAIL", 0, restore, 2);', flat)
+        # A GE still busy after the reset stops every later draw, and the block is still restored.
+        self.assertIn("for (uint32_t i = 0; !wedged && i < GAL_FAMILY_COUNT; i++) {", flat)
+        self.assertIn("if (gal_draw(f, &gal_geoms[k])) {", flat)
+        self.assertIn("wedged = 1; gal_skip_from(i, k + 1u, GAL_SKIP_WEDGED); break; }", " ".join(_c_code(run).split()))
+        self.assertIn("wedged = draw_state != PSP_GE_LIST_DONE;", draw)
+        self.assertTrue(draw.rstrip().endswith("return wedged;\n}"))
+        self.assertLess(flat.index("gal_draw(f, &gal_geoms[k])"), flat.index('hle_step("vram-restore");'))
+        # Every textured list flushes the texture cache after the CPU's fill (the self texture is the
+        # framebuffer the CPU just wrote).
+        tex = build[build.index("if (f->tex != GAL_T_NONE) {"):build.index("gal_w(0x12, ")]
+        self.assertIn("gal_w(0xcb, 0);", tex)
+        self.assertLess(tex.index("gal_w(0xa0, "), tex.index("gal_w(0xcb, 0);"))
+
+    def test_display_rule_pins_a_null_scanout_and_refuses_any_other(self) -> None:
+        """#3343: the run's records follow the display rule: PASS only for result >= 0 with a null
+        address and the GE idle, and then nothing else is SKIP for the display; an XMB scanout, an
+        unreadable display or a busy GE makes every later record SKIP."""
+        problems = parse_golden.ge_aa_line_display_problems
+        stream = functools.partial(parse_campaign_probe_output, campaign_case=self.CASE)
+        # Game context: standalone PSPLink reports result 0 and no framebuffer.
+        self.assertEqual(problems(stream(_gal_stream(display=(0, 0, 0, 0, 1)))), ())
+        # The XMB's scanout at VRAM 0x04000000, or an unreadable display: refused, all SKIP.
+        for rc, address in ((0, 0x04000000), (0x80000107, 0), (0x80000107, 0x04000000)):
+            with self.subTest(rc=hex(rc), address=hex(address)):
+                refused = stream(_gal_stream(status="SKIP", display=(rc, address, 1, 0, 0)))
+                self.assertEqual(problems(refused), ())
+                drawn = problems(stream(_gal_stream(display=(rc, address, 1, 0, 1))))
+                self.assertIn("display-check is PASS, the rule gives SKIP", drawn)
+                self.assertIn("c-rd-h-draw is not SKIP after a refused display or eDRAM check", drawn)
+                self.assertIn("vram-restore is not SKIP after a refused display or eDRAM check", drawn)
+        # A record of the refuse flag that disagrees with its own result and address.
+        self.assertIn("display-check records refuse=1, the rule gives 0",
+                      problems(stream(_gal_stream(display=(0, 0, 1, 0, 1)))))
+        # Another eDRAM address (edram SKIP) skips every later record, as the probe does.
+        edram_skip = problems(stream(_gal_stream(display=(0, 0, 0, 0, 1), statuses={"edram": "SKIP"})))
+        self.assertIn("c-rd-h-draw is not SKIP after a refused display or eDRAM check", edram_skip)
+        self.assertNotIn("display-check is PASS, the rule gives SKIP", edram_skip)
+        self.assertEqual(problems(stream(_gal_stream(status="SKIP", display=(0, 0, 0, 0, 1),
+                                                     statuses={"display-check": "PASS"}))), ())
+        # A busy GE skips even a null scanout.
+        self.assertEqual(problems(stream(_gal_stream(status="SKIP", display=(0, 0, 0, 0, 0)))), ())
+
+    def test_published_tables_reproduce_the_posted_verdicts(self) -> None:
+        """The steep-line tables posted on #3325 (2026-11-30, boot 244): the measured hypothesis is
+        the only one every pixel fits, the coverage model fits every alpha, and a changed sign,
+        formula or tolerance does not."""
+        # The posted coverage table: (x, y, d, alpha read), the steep line, through mode.
+        steep = ((38, 6, +0.026, 122), (38, 7, -0.291, 53), (39, 8, +0.392, 28), (39, 9, +0.074, 109),
+                 (39, 10, -0.243, 65), (40, 11, +0.440, 16), (40, 12, +0.123, 97), (40, 13, -0.195, 78),
+                 (41, 14, +0.488, 4), (41, 15, +0.171, 85), (41, 16, -0.146, 90), (41, 17, -0.463, 9))
+        # The posted texel table: (x, y, nearest texel u read), the same line, 512-texel u texture.
+        posted_u = ((38, 6, 37), (38, 7, 39), (39, 8, 38), (39, 10, 40), (40, 11, 39), (40, 13, 41),
+                    (41, 14, 40), (41, 16, 42))
+        for x, y, d, _a in steep:
+            with self.subTest(pixel=(x, y)):
+                x_major, model_d = parse_golden.ge_aa_line_minor("st", x, y)
+                self.assertFalse(x_major)
+                self.assertAlmostEqual(model_d, d, delta=0.0006)
+        for x, y, u in posted_u:
+            with self.subTest(texel=(x, y)):
+                self.assertEqual(parse_golden.ge_aa_line_measured_point("st", x, y), (u, y))
+        stream = functools.partial(parse_campaign_probe_output, campaign_case=self.CASE)
+        coverage = {(x, y): 0xC3000000 | a * 0x010101 for x, y, _d, a in steep}
+        fit = parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": coverage})), "c-rd-st")
+        self.assertTrue(fit.fits)
+        self.assertLessEqual(fit.worst, 1.0)
+        self.assertEqual(len(fit.pixels), 12)
+        inverted = {pixel: 0xC3000000 | (255 - (raw & 0xFF)) * 0x010101 for pixel, raw in coverage.items()}
+        self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": inverted})),
+                                                              "c-rd-st").fits)
+        # A draw the GE never wrote (every pixel the pattern) does not fit.
+        self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream()), "c-rd-st").fits)
+        # Draws outside the model are refused: 0x25 off, and REPLACE RGBA (the texel alpha).
+        for outside in ("n-rd-st", "a-rgba-sh"):
+            with self.subTest(outside=outside), self.assertRaisesRegex(ProtocolError, "outside the coverage model"):
+                parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream()), outside)
+        off_by_two = {pixel: 0xC3000000 | ((raw & 0xFF) + 2) * 0x010101 for pixel, raw in coverage.items()}
+        self.assertFalse(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({"c-rd-st": off_by_two})),
+                                                              "c-rd-st").fits)
+        # The horizontal line at y = 12.3125 read 80 at every pixel, the 45-degree line 128.
+        for draw, alpha in (("c-rd-h", 80), ("c-rd-d45", 128)):
+            with self.subTest(draw=draw):
+                window = {pixel: 0xC3000000 | alpha * 0x010101 for pixel in _gal_line_pixels(draw)}
+                self.assertTrue(parse_golden.ge_aa_line_coverage_fit(stream(_gal_stream({draw: window})), draw).fits)
+        # Texels: the posted rows of the steep line, in through and transform mode, nearest; one
+        # texel off from any pre-run candidate, so only the measured rule fits.
+        for draw in ("t-u512-n-st", "xt-u512-n-st"):
+            with self.subTest(draw=draw):
+                family = next(f for name, f, _g in parse_golden.GE_AA_LINE_DRAWS if name == draw)
+                window = {(x, y): _gal_sampled(family, u + 0.5) for x, y, u in posted_u}
+                result = parse_golden.ge_aa_line_texels(stream(_gal_stream({draw: window})), draw)
+                self.assertEqual((result.drawn, result.undecoded), (8, 0))
+                self.assertEqual(result.verdict, "measured")
+                self.assertEqual(result.fits, {"uv": 0, "pixel": 0, "pixel512": 0, "screen512": 0, "measured": 8})
+        # Not in the posted tables: in the private capture the 45-degree line took its texel one
+        # column across the line (y-major), which is the rule with d = 0 moving -1.
+        family = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-u512-n")
+        window = {(x, y): _gal_sampled(family, x - 1 + 0.5) for x, y in _gal_line_pixels("t-u512-n-d45")}
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({"t-u512-n-d45": window})), "t-u512-n-d45")
+        self.assertEqual(result.verdict, "measured")
+        # The horizontal line, bilinear, on the 64-row v texture: v = 1.375 = (12 - 1) * 64 / 512.
+        family = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-v512-l")
+        window = {pixel: _gal_sampled(family, 1.375) for pixel in _gal_line_pixels("t-v512-l-h")}
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({"t-v512-l-h": window})), "t-v512-l-h")
+        self.assertEqual(result.verdict, "measured")
+
+    def test_decoder_edges(self) -> None:
+        """Each decoder edge a wrong rule would cross: a partly fitting window, an unfit bilinear
+        pixel, an undrawn pixel that changed, a self texel past row 31 and a repeat that differs
+        only in the lower half of its window."""
+        stream = functools.partial(parse_campaign_probe_output, campaign_case=self.CASE)
+        # A verdict needs every pixel: half from the UVs and half from the pixel fits neither.
+        draw = "t-u512-n-sh"
+        _name, family, geom = next(row for row in parse_golden.GE_AA_LINE_DRAWS if row[0] == draw)
+        window = {}
+        for i, (x, y) in enumerate(_gal_line_pixels(draw)):
+            made_from = "uv" if i % 2 else "pixel"
+            window[(x, y)] = _gal_sampled(family, parse_golden.ge_aa_line_predictions(family, geom, x, y)[made_from])
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({draw: window})), draw)
+        self.assertEqual(result.verdict, "NONE")
+        self.assertTrue(0 < result.fits["uv"] < result.drawn)
+        # A bilinear pixel whose weight channels fit no texel pair is undecoded, not guessed.
+        bilinear = next(f for f in parse_golden.GE_AA_LINE_FAMILIES if f.name == "t-u512-l")
+        self.assertIsNone(parse_golden.ge_aa_line_sample(bilinear, (37, 128, 0, 0xC3)))
+        pixels = _gal_line_pixels("t-u512-l-h")
+        window = {pixel: _gal_sampled(bilinear, pixel[0]) for pixel in pixels}
+        window[pixels[0]] = 0xC3000000 | (128 << 8) | 37
+        result = parse_golden.ge_aa_line_texels(stream(_gal_stream({"t-u512-l-h": window})), "t-u512-l-h")
+        self.assertEqual(result.undecoded, 1)
+        self.assertEqual(result.verdict, "measured")
+        # "Drawn" is the stencil marker, not a changed colour: a changed pixel without the marker is
+        # neither drawn nor read as coverage.
+        draw = "c-rd-sh"
+        line = _gal_line_pixels(draw)
+        window = {pixel: 0xC3000000 | 80 * 0x010101 for pixel in line}
+        window[(40, 4)] = 0x5A102030
+        report = stream(_gal_stream({draw: window}))
+        stray = next(p for p in parse_golden.ge_aa_line_pixels(report, draw) if (p.x, p.y) == (40, 4))
+        self.assertTrue(stray.changed)
+        self.assertIs(stray.drawn, False)
+        self.assertEqual(len(parse_golden.ge_aa_line_coverage(report, draw)), len(line))
+        # A self texel's v uses bit 5 of its colour (the b channel's bit 4).
+        draw = "s-off-n-h"
+        texel = parse_golden.ge_aa_line_pattern("5551", 300, 40) & 0x7FFF
+        report = stream(_gal_stream({draw: {(36, 12): texel}}))
+        self.assertEqual(parse_golden.ge_aa_line_self_texels(report, draw)[0], (36, 12, 300, 40))
+        # A repeat compared on the whole window: a difference in its last rows counts.
+        changed = {"rep-g-sh": {(40, 18): 0x1}}
+        self.assertEqual(parse_golden.ge_aa_line_repeat_problems(stream(_gal_stream(changed))),
+                         ("rep-g-sh differs from g-sh",))
+        # The texel decoder's blend-off premise: every registered RAM-texture family draws without
+        # blending, so a blended texel read never reaches it (its premise check is otherwise dead).
+        for family in parse_golden.GE_AA_LINE_FAMILIES:
+            if family.tex in ("u512", "v512", "u256"):
+                with self.subTest(family=family.name):
+                    self.assertEqual((family.blend, family.fb), ("off", "8888"))
+
+
+def _gal_line_pixels(draw: str) -> list[tuple[int, int]]:
+    """One pixel per major-axis step of the draw's first segment (a stand-in raster for the
+    decoder tests, not a claim about the PSP's line rule), in window order."""
+    _name, _family, geom = next(row for row in parse_golden.GE_AA_LINE_DRAWS if row[0] == draw)
+    (ax, ay), (bx, by) = dict(parse_golden.GE_AA_LINE_GEOMS)[geom][:2]
+    pixels = []
+    if abs(bx - ax) > abs(by - ay):
+        for x in range(int(min(ax, bx)), int(max(ax, bx))):
+            pixels.append((x, int(ay + (x + 0.5 - ax) * (by - ay) / (bx - ax))))
+    else:
+        for y in range(int(min(ay, by)), int(max(ay, by))):
+            pixels.append((int(ax + (y + 0.5 - ay) * (bx - ax) / (by - ay)), y))
+    return sorted(pixels, key=lambda p: (p[1], p[0]))
+
+
+def _gal_sampled(family: parse_golden.GeAaLineFamily, s: float) -> int:
+    """The marked 8888 pixel a RAM-texture draw writes when it samples position s along the
+    texture's axis: the texel under nearest filtering, the two texels blended under bilinear
+    filtering (R truncated)."""
+    texel = parse_golden.ge_aa_line_texel
+    if not family.lin:
+        raw: int = texel(family.tex, int(s), 0) if family.tex != "v512" else texel("v512", 0, int(s))
+        return (raw & 0xFFFFFF) | 0xC3000000
+    i0 = int(s - 0.5 + 1e-9) if s >= 0.5 else 0
+    f = s - 0.5 - i0
+    a = texel(family.tex, i0, 0) if family.tex != "v512" else texel("v512", 0, i0)
+    b = texel(family.tex, i0 + 1, 0) if family.tex != "v512" else texel("v512", 0, i0 + 1)
+    channels = []
+    for shift in (0, 8, 16):
+        ca, cb = (a >> shift) & 0xFF, (b >> shift) & 0xFF
+        if shift == 0:
+            # R is the texel index mod 256: blend the indices themselves, then truncate.
+            channels.append(int(i0 + f) & 0xFF)
+        else:
+            channels.append(round(ca * (1 - f) + cb * f))
+    return channels[0] | (channels[1] << 8) | (channels[2] << 16) | 0xC3000000
+
+
+def _gal_stream(windows: dict[str, dict[tuple[int, int], int]] | None = None, status: str = "PASS",
+                display: tuple[int, int, int, int, int] = (0, 0, 0, 0, 1),
+                statuses: dict[str, str] | None = None) -> str:
+    """A complete ge-aa-line stream: every window the CPU pattern, except the given pixels.
+    `display` is the display-check's (result, address, refuse flags, unused, GE idle); every
+    record's status is `status` unless `statuses` names it."""
+    spec, counts = CAMPAIGN_PROBE_CASES["ge-aa-line"]
+    windows = windows or {}
+    families = {draw: family for draw, family, _geom in parse_golden.GE_AA_LINE_DRAWS}
+    x0, y0, side = parse_golden.GE_AA_LINE_WINDOW
+    lines = [META.format(source="psp", model="PSP-3000", firmware="6.61-ARK", binary=MEASURED_SHA,
+                         commit=MEASURED_COMMIT)]
+    for case in spec.semantic_cases:
+        words = [0] * counts[case]
+        match = re.fullmatch(r"(.+)-w(\d)", case)
+        if match and match.group(1) in families and status == "PASS":
+            draw, k = match.group(1), int(match.group(2))
+            fb = families[draw].fb
+            for i in range(counts[case]):
+                x, y = x0 + i % side, y0 + 2 * k + i // side
+                words[i] = windows.get(draw, {}).get((x, y), parse_golden.ge_aa_line_pattern(fb, x, y))
+        if case == "display-check":
+            rc, address, flags, _unused, idle = display
+            words = [rc, address, 512, 3, address & 0x1FFFFF, 0, flags, idle, 0]
+        outs = " ".join(f"out{i}=0x{word:08x}" for i, word in enumerate(words))
+        lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-GE-AALINE-001 case_id={case} "
+                     f"status={(statuses or {}).get(case, status)} result=0x00000000 {outs}\n")
+    lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-GE-AALINE-001 case_id=ge-aa-line-done "
+                 f"status=PASS result=0x00000000 out0=0x{len(spec.semantic_cases):08x}\n")
+    return "".join(lines)
+
+
+def _campaign_stream(case: str, *, status: str = "PASS", result: int = 0,
+                     records: dict[str, tuple[str, int, int]] | None = None,
+                     display: tuple[int, int, int, int] | None = None) -> str:
+    """A complete synthetic stream of a registered campaign case: every record `status` with
+    `result` and all-zero words, except the (status, result, out0) `records` names. `display`
+    fills a display-check record's (result, address, flags, GE idle)."""
+    spec, counts = CAMPAIGN_PROBE_CASES[case]
+    lines = [META.format(source="psp", model="PSP-3000", firmware="6.61-ARK", binary=MEASURED_SHA,
+                         commit=MEASURED_COMMIT)]
+    for case_id in spec.semantic_cases:
+        row_status, row_result, out0 = (records or {}).get(case_id, (status, result, 0))
+        words = [out0] + [0] * (counts[case_id] - 1)
+        if case_id == "display-check" and display is not None:
+            rc, address, flags, idle = display
+            words = [rc, address, 512 if address else 0, 3 if address else 0xFFFFFFFF,
+                     address & 0x1FFFFF, 0x88000 if address else 0, flags, idle, 0]
+            row_result = address
+        outs = " ".join(f"out{i}=0x{word:08x}" for i, word in enumerate(words))
+        lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={case_id} "
+                     f"status={row_status} result=0x{row_result:08x} {outs}\n")
+    lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={spec.terminal_case} "
+                 f"status=PASS result=0x00000000 out0=0x{len(spec.semantic_cases):08x}\n")
+    return "".join(lines)
+
+
+class XmbVramRefusalTests(unittest.TestCase):
+    """#3343: the XMB keeps live data in VRAM 0x110000..0x13ffff, so every probe case that writes
+    there draws only when no framebuffer is scanned out (the game context). ge-raster-bounds and
+    ge-depth-bounds apply ge-aa-line's display rule to their `display-check` record; dma-timing,
+    ge-raster, ge-through-z, ge-rtt and ge-depth-round refuse without a new record, so their
+    measured streams keep their shape, and a refused launch is every record SKIP with the
+    scanned-out address (or the failed call's result) as its result."""
+
+    ge: ClassVar[str]
+    dmac: ClassVar[str]
+
+    XMB = 0x04088000          # the scanout PSP-GE-RASTER-004's boot 230 run read in the XMB
+    FAILED = 0x80000107       # a failed sceDisplayGetFrameBuf result (any negative value)
+    REFUSAL_WRITERS = {"ge-raster": "gr_refuse", "ge-through-z": "gtz_refuse", "ge-rtt": "grt_refuse",
+                       "ge-depth-round": "gdr_skip_from"}
+    MACROS = {"ge-raster": "GE_CASE_RASTER", "ge-through-z": "GE_CASE_THROUGH_Z",
+              "ge-rtt": "GE_CASE_RTT", "ge-depth-round": "GE_CASE_DEPTH_ROUND",
+              "ge-raster-bounds": "GE_CASE_RASTER_BOUNDS", "ge-depth-bounds": "GE_CASE_DEPTH_BOUNDS"}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.ge = _c_code(probe_source(fixture / "probe_ge_sample.c"))
+        cls.dmac = _c_code(probe_source(fixture / "probe_dmac_timing.c"))
+
+    def _section(self, case: str) -> dict[str, str]:
+        macro = self.MACROS[case]
+        start = self.ge.index(f"#if PSP_ORACLE_CASE == {macro}\n")
+        return _c_function_bodies(self.ge[start:self.ge.index("#endif", start + 1)])
+
+    def test_refusal_cases_are_the_ones_that_write_the_block(self) -> None:
+        self.assertEqual(parse_golden.SCANOUT_REFUSAL_CASES,
+                         ("dma-timing", "ge-raster", "ge-through-z", "ge-rtt", "ge-depth-round"))
+        self.assertEqual(set(parse_golden.GE_DISPLAY_RULE_CASES),
+                         {"ge-raster-bounds", "ge-depth-bounds", "ge-aa-line"})
+        # The shared helper is compiled only into the four ge cases that use it.
+        guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n")
+        self.assertIn(guard, self.ge)
+        helper = self.ge[self.ge.index(guard):]
+        helper = helper[:helper.index("#endif")]
+        flat = " ".join(helper.split())
+        self.assertIn("const int fb_rc = sceDisplayGetFrameBuf(&top, &width, &format, "
+                      "PSP_DISPLAY_SETBUF_IMMEDIATE); if (fb_rc < 0) { return (uint32_t)fb_rc; } "
+                      "return (uint32_t)(uintptr_t)top;", flat)
+        dmac = " ".join(_c_function_bodies(self.dmac)["dt_scanout_refusal"].split())
+        self.assertIn("if (fb_rc < 0) { return (uint32_t)fb_rc; } return (uint32_t)(uintptr_t)top;", dmac)
+
+    def test_each_ge_refusal_case_refuses_before_it_touches_vram(self) -> None:
+        for case, writer in self.REFUSAL_WRITERS.items():
+            with self.subTest(case=case):
+                run = " ".join(self._section(case)["hle_run"].split())
+                first = (f"{{ const uint32_t refusal = gs_scanout_refusal(); if (refusal != 0u) {{ "
+                         f"{writer}({'0u, ' if writer == 'gdr_skip_from' else ''}refusal); return 1; }}")
+                self.assertTrue(run.startswith(first), run[:200])
+
+    def test_dma_timing_refuses_before_it_allocates_and_every_cell_records_skip(self) -> None:
+        bodies = _c_function_bodies(self.dmac)
+        run = " ".join(bodies["hle_run"].split())
+        self.assertTrue(run.startswith("{ s_dt_refusal = dt_scanout_refusal(); if (s_dt_refusal != 0u) { "
+                                       "dt_timing_cells(); dt_busy_cells(); dt_followup_cells(); return 1; }"),
+                        run[:200])
+        # Every function that records a cell first records it SKIP when refused, with the same
+        # word count as its own record.
+        cells = {name: body for name, body in bodies.items()
+                 if "hle_record(" in body and name not in ("dt_refused", "hle_run")}
+        self.assertEqual(set(cells), {"dt_time_cell", "dt_b1", "dt_b2_cell", "dt_b3_cell", "dt_b4_cell",
+                                      "dt_c_cell", "dt_b5_cell", "dt_c4_cell"})
+        for name, body in cells.items():
+            with self.subTest(cell=name):
+                count = re.search(r"hle_record\(([^;]*), out, (\d+)\);", body)
+                self.assertIsNotNone(count)
+                ident = '"b1-try-dest"' if name == "dt_b1" else "case_id"
+                self.assertTrue(" ".join(body.split()).startswith(
+                    f"{{ if (dt_refused({ident}, {_matched(count).group(2)}u)) {{ return; }}"), name)
+        busy = " ".join(bodies["dt_busy_cells"].split())
+        self.assertIn("if (s_dt_refusal == 0u) { dt_fill(DT_VRAM_SRC, DT_VRAM_BYTES, 0x300u); }", busy)
+        self.assertIn("if (s_dt_refusal == 0u) { dt_fill(s_dt_a, 0x100u, 0x302u); }", busy)
+
+    def test_display_rule_cases_refuse_any_scanout(self) -> None:
+        for case in ("ge-raster-bounds", "ge-depth-bounds"):
+            with self.subTest(case=case):
+                run = " ".join(self._section(case)["hle_run"].split())
+                self.assertIn("const int refuse = !(fb_rc >= 0 && top == NULL);", run)
+                self.assertIn("(uint32_t)(refuse | (overlap << 1))", run)
+                self.assertIn('hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", '
+                              "address, check, 9);", run)
+                self.assertNotIn("const int overlap = !known", run)
+
+    def test_scanout_refusal_decision_table(self) -> None:
+        for case in parse_golden.SCANOUT_REFUSAL_CASES:
+            spec, _counts = CAMPAIGN_PROBE_CASES[case]
+            first, last = spec.semantic_cases[0], spec.semantic_cases[-1]
+            parse = functools.partial(parse_campaign_probe_output, campaign_case=case)
+            refusal = functools.partial(parse_golden.scanout_refusal, campaign_case=case)
+            with self.subTest(case=case, launch="game context"):
+                self.assertEqual(refusal(parse(_campaign_stream(case))), (None, ()))
+            for value in (self.XMB, self.FAILED):
+                with self.subTest(case=case, refusal=hex(value)):
+                    refused = parse(_campaign_stream(case, status="SKIP", result=value))
+                    self.assertTrue(refused.complete)
+                    self.assertFalse(refused.all_passed)
+                    self.assertEqual(refusal(refused), (value, ()))
+            with self.subTest(case=case, launch="refused, then drew"):
+                value, problems = refusal(parse(_campaign_stream(
+                    case, status="SKIP", result=self.XMB, records={last: ("PASS", 0, 0)})))
+                self.assertEqual(value, self.XMB)
+                self.assertEqual(problems, (f"{last} is not SKIP with the refusal 0x{self.XMB:08x}",))
+            with self.subTest(case=case, launch="refused with result 0"):
+                self.assertIn(f"{first} refuses with result 0, which the rule draws for",
+                              refusal(parse(_campaign_stream(case, status="SKIP")))[1])
+            with self.subTest(case=case, launch="refused with words"):
+                self.assertEqual(refusal(parse(_campaign_stream(
+                    case, status="SKIP", result=self.XMB, records={last: ("SKIP", self.XMB, 1)})))[1],
+                    (f"{last} carries words in a refused launch",))
+            with self.subTest(case=case, launch="drew, then a SKIP"):
+                self.assertEqual(refusal(parse(_campaign_stream(case, records={last: ("SKIP", self.XMB, 0)})))[1],
+                                 (f"{last} is SKIP in a launch that did not refuse",))
+        # ge-depth-round's wedge SKIPs (a GE reset that left the GE busy) are not a refusal.
+        wedged = {case_id: ("SKIP", 0xFFFFFFFF, 0) for case_id in
+                  CAMPAIGN_PROBE_CASES["ge-depth-round"][0].semantic_cases[6:]}
+        self.assertEqual(parse_golden.scanout_refusal(parse_campaign_probe_output(
+            _campaign_stream("ge-depth-round", records=wedged), "ge-depth-round"), "ge-depth-round"), (None, ()))
+        with self.assertRaisesRegex(ProtocolError, "does not refuse a scanout"):
+            parse_golden.scanout_refusal(parse_campaign_probe_output(
+                _campaign_stream("ge-depth-bounds"), "ge-depth-bounds"), "ge-depth-bounds")
+
+    def test_display_rule_decision_table_for_the_bounds_cases(self) -> None:
+        for case in ("ge-raster-bounds", "ge-depth-bounds"):
+            rows = parse_golden.GE_DISPLAY_RULE_CASES[case]
+            later = rows[2 if case == "ge-depth-bounds" else 1][0]
+            problems = functools.partial(parse_golden.ge_display_rule_problems, campaign_case=case)
+            parse = functools.partial(parse_campaign_probe_output, campaign_case=case)
+            with self.subTest(case=case, launch="game context"):
+                self.assertEqual(problems(parse(_campaign_stream(case, display=(0, 0, 0, 1)))), ())
+            for rc, address in ((0, self.XMB), (self.FAILED, 0)):
+                with self.subTest(case=case, rc=hex(rc), address=hex(address)):
+                    refused = parse(_campaign_stream(case, status="SKIP", display=(rc, address, 1, 0)))
+                    self.assertEqual(problems(refused), ())
+                    drawn = problems(parse(_campaign_stream(case, display=(rc, address, 1, 1))))
+                    self.assertIn("display-check is PASS, the rule gives SKIP", drawn)
+                    self.assertIn(f"{later} is not SKIP after a refused display or eDRAM check", drawn)
+                    self.assertIn("vram-restore is not SKIP after a refused display or eDRAM check", drawn)
+            with self.subTest(case=case, launch="the measured XMB runs' rule"):
+                # Before #3343 an XMB scanout clear of the block drew, with flags 0.
+                old = problems(parse(_campaign_stream(case, display=(0, self.XMB, 0, 1))))
+                self.assertIn("display-check records refuse=0, the rule gives 1", old)
+                self.assertIn("display-check is PASS, the rule gives SKIP", old)
+            with self.subTest(case=case, launch="busy GE"):
+                self.assertEqual(problems(parse(_campaign_stream(case, status="SKIP",
+                                                                 display=(0, 0, 0, 0)))), ())
+        edram_skip = parse_golden.ge_display_rule_problems(parse_campaign_probe_output(
+            _campaign_stream("ge-depth-bounds", display=(0, 0, 0, 1), records={"edram": ("SKIP", 0, 0)}),
+            "ge-depth-bounds"), "ge-depth-bounds")
+        self.assertIn("ctl-zbw512-draw is not SKIP after a refused display or eDRAM check", edram_skip)
+
+
 class GeDepthRoundProbeTests(_GeNewCaseMixin, unittest.TestCase):
     """CASE=ge-depth-round (188, PSP-GE-RASTER-003) in probe_ge_sample.c: #343's three depth
     rounding cells in the ge-raster window, list and record shape, without touching the cell block
@@ -14848,11 +16421,13 @@ class GeDepthRoundProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertTrue(draw.rstrip().endswith("return wedged;\n}"))
         run = self.bodies["hle_run"]
         branch = run.index("if (gdr_draw(&gdr_cells[i], gdr_phys(s_gdr_tex))) {")
-        self.assertLess(branch, run.index("gdr_skip_from(i + 1u);"))
+        self.assertLess(branch, run.index("gdr_skip_from(i + 1u, GDR_SKIP_WEDGED);"))
+        # The skip writer takes its result: GDR_SKIP_WEDGED here, the refusal value for a refused
+        # launch (#3343, XmbVramRefusalTests).
         skip = self.bodies["gdr_skip_from"]
-        for fragment in ('hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, 9);',
-                         'hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, GDR_WW);',
-                         'hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, 4);'):
+        for fragment in ('hle_record(row, "SKIP", result, zero, 9);',
+                         'hle_record(row, "SKIP", result, zero, GDR_WW);',
+                         'hle_record(row, "SKIP", result, zero, 4);'):
             self.assertIn(fragment, skip)
         self.assertNotIn("sceGe", skip)
 
