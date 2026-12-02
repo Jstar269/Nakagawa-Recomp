@@ -416,7 +416,10 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     uint32_t thread_uid = sched_create_thread_ex(entry, thread.priority, thread.stack_size,
                                                  thread.attr, k->thread_name);
     if (!thread_uid) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
-    uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];
+    /* The entry thread runs with the module's own $gp, as the kernel's _StartModule does:
+     * a guest-placed module's was bound at load and a fixed-address one's comes from the
+     * image the loader relocated. Only a record with neither falls back to the caller's. */
+    uint32_t gp = (mod->runtime_placed || mod->guest_owned) ? mod->gp : caller->r[28];
     if (sched_thread_set_gp(thread_uid, gp) != 0) {
         (void)sched_delete_thread(thread_uid);
         fprintf(stderr, "PRX_MODULE_%s_THREAD_GP_SYNTHETIC: failed to seed $gp; refusing\n",
@@ -502,6 +505,14 @@ uint32_t s_last_prx_base = 0;
 /* The last module register_prx_exports read exports a function host HLE implements: its
  * identity is the export table, never its path (#1385). */
 static int s_last_prx_host_served = 0;
+/* The last module register_prx_exports read exports a function of a library the guest owns
+ * (guest_module_owns_library): the title's own implementation, so host HLE does not serve
+ * the module and its translated module_start runs wherever the module was placed. */
+static int s_last_prx_guest_owned = 0;
+/* The $gp the last loaded image declares, which its module_start thread runs with. */
+static uint32_t s_last_prx_gp = 0;
+
+static int guest_module_owns_library(const char *lib);
 
 static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, uint32_t owner);
 
@@ -510,6 +521,7 @@ static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, 
  * directory is never taken in its place. */
 unsigned register_prx_exports(const char *host_path, uint32_t base) {
     s_last_prx_host_served = 0;
+    s_last_prx_guest_owned = 0;
     FILE *f = sr_fopen_utf8(host_path, L"rb");
     uint8_t eh[52], mi[52];
     SrElfPhdr ph[16];
@@ -598,7 +610,9 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                 uint32_t name_ptr;
                 memcpy(&name_ptr, e, 4);
                 char lib[SR_PRX_LIBNAME_LEN] = "";
-                uint32_t name_off = nvars && name_ptr
+                /* The entry's first word names its library whether or not it exports
+                 * variables, and the ownership decision below reads that name. */
+                uint32_t name_off = name_ptr
                     ? prx_vaddr_to_file(ph, phnum, name_ptr, base, file_len) : UINT32_MAX;
                 if (name_off != UINT32_MAX && name_off <= (uint32_t)LONG_MAX &&
                     !fseek(f, (long)name_off, SEEK_SET)) {
@@ -623,7 +637,17 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                      * nonzero base; only reject the final absolute-address wrap. */
                     if (target <= UINT32_MAX - base &&
                         sr_hle_register_late_import(pairs[i], base + target)) registered++;
-                    if (hle_find(pairs[i])) s_last_prx_host_served = 1;
+                    /* A library the guest owns is the title's own module, so its exports
+                     * never make the module host-served: sceKernelStartModule runs its
+                     * translated module_start at a fixed address as it does for a
+                     * guest-placed one (LLE first, AGENTS.md section 6). The decision is the
+                     * library name, whether or not this runtime implements the NID. An
+                     * entry whose library name cannot be read stays host-served, as
+                     * before. */
+                    if (lib[0] != '\0' && guest_module_owns_library(lib))
+                        s_last_prx_guest_owned = 1;
+                    else if (hle_find(pairs[i]))
+                        s_last_prx_host_served = 1;
                     if (target <= UINT32_MAX - base) {
                         if (pairs[i] == 0xd632acdbu) {
                             s_last_prx_entry = base + target;
@@ -1015,6 +1039,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
         }
         s_prx_images[s_prx_image_count++] = (PrxImage){base, base + size, alloc_uid, 0, NULL};
         s_last_prx_base = base;
+        s_last_prx_gp = img.gp;
         note_psmfplayer_lib_version(&img);
         fprintf(stderr, "PRX image: %s -> [0x%08x,0x%08x) %u exports, %u import stubs\n",
                 img.modname, base, base + size, img.nexp, img.nimp);
@@ -1031,6 +1056,8 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
     s_last_prx_entry = 0;
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
+    s_last_prx_gp = 0;
+    s_last_prx_guest_owned = 0;
     char image_path[1024];
     if (!guest_module_path(image_path, sizeof(image_path), file)) {
         fprintf(stderr, "GUEST_MODULE_LOAD_FAILED: manifest module path exceeds the runtime limit "
@@ -1517,6 +1544,8 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
     s_last_prx_host_served = 0;
+    s_last_prx_guest_owned = 0;
+    s_last_prx_gp = 0;
     if (declared && placement == SR_GUEST_MODULE_RUNTIME) {
         uint32_t error = load_guest_placed_module(file, required, option, mod);
         if (error) {
@@ -1539,6 +1568,8 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         mod->module_stop = s_last_prx_stop;
         mod->image_base = s_last_prx_base;
         mod->host_served = s_last_prx_host_served;
+        mod->guest_owned = s_last_prx_guest_owned;
+        mod->gp = s_last_prx_gp;
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
     }
     uint32_t uid = sr_alloc_uid();
@@ -1869,10 +1900,13 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     uint32_t modid = A0;
     LoadedModule *mod = find_loaded_module(modid);
     /* libfont's translated module_start runs under the default gate (module_start_policy),
-     * so its module_stop runs too. A trace-only stop here would leave the module STARTED,
-     * and sceKernelUnloadModule would refuse it with ALREADY_LOADED. */
+     * so its module_stop runs too; a module the guest owns runs it wherever it was placed
+     * (guest-placed, or a manifest's fixed address), and its record is not
+     * runtime_placed. A trace-only stop here would leave the module STARTED, and
+     * sceKernelUnloadModule would refuse it with ALREADY_LOADED. */
     if (!real_module_start_enabled() && mod &&
-        !mod->runtime_placed && !module_path_is(mod->path, "libfont.prx") &&
+        !mod->runtime_placed && !mod->guest_owned &&
+        !module_path_is(mod->path, "libfont.prx") &&
         mod->state == MODULE_STATE_STARTED && mod->start_entry_ran && mod->module_stop != 0) {
         uint32_t uid = sched_current_uid();
         fprintf(stderr, "TRACE_STOPMODULE: uid=0x%x pc=0x%08x ra=0x%08x modid=0x%08x\n",
@@ -2338,8 +2372,13 @@ int sr_hle_test_set_fixed_module_image(uint32_t uid, uint32_t base, uint32_t end
  * guest init is bypassed like every other host-served module's. An export of a library the
  * guest owns (guest_module_owns_library) never makes its module host-served. */
 static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy policy) {
-    int guest_owned_start = module_path_is(mod->path, "libfont.prx") ||
-                            (mod->runtime_placed && mod->code && !mod->host_served);
+    /* A module the guest owns starts as the title's own code wherever it was placed: the
+     * allocator placed a guest-placed one, the manifest a fixed-address one, and libfont
+     * takes the gate by name for the readiness boundary below. */
+    int guest_owned_start =
+        module_path_is(mod->path, "libfont.prx") ||
+        (mod->runtime_placed && mod->code && !mod->host_served) ||
+        (mod->guest_owned && !mod->host_served);
     return policy == MODULE_START_ALLOW_ALL ||
            (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
 }
@@ -2486,9 +2525,10 @@ static uint32_t h_StartModule(CpuState *s) {
     /* Every module whose module_start never ran is named on each such start, not only the
      * first one in a run: a second untranslated module marked STARTED with no line would
      * hide its missing entry. */
-    if (mod->host_served) {
+    if (mod->host_served || mod->guest_owned) {
         fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> host HLE "
-                        "serves this module's exports; module_start not executed\n",
+                        "serves this module's exports (the module's own entry was not "
+                        "translated); module_start not executed\n",
                 uid, mod->path, mod->module_start);
     } else {
         fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> unknown or "

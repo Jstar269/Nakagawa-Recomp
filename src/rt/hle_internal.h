@@ -320,6 +320,11 @@ typedef struct {
      * implements one of its named exports. */
     int runtime_placed;
     int host_served;
+    /* The module's export table names a library the guest owns
+     * (guest_module_owns_library): the title's own implementation of that library is the
+     * one that runs, and the module starts as guest code at a fixed address as well as a
+     * guest-placed one. */
+    int guest_owned;
     uint32_t gp;
     const SrModuleCode *code;
     /* The kernel's record of a guest-placed module, filled from its ELF and the loader's
@@ -1277,6 +1282,10 @@ extern uint32_t s_last_prx_entry;
 extern uint32_t s_last_prx_stop;
 extern uint32_t s_last_prx_base;
 unsigned register_prx_exports(const char *host_path, uint32_t base);
+#ifdef SR_HLE_THREAD_SELFTEST
+/* A read-only view of what the last fixed-address export scan decided. */
+int sr_hle_test_last_prx_host_served(void);
+#endif
 extern uint32_t s_prx_stage_base, s_prx_stage_len, s_prx_stage_cap;
 extern int s_prx_staging;
 extern PrxImage s_prx_images[HLE_MAX_LOADED_MODULES];

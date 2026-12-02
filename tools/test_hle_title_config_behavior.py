@@ -120,8 +120,40 @@ def hle_file_containing(needle: str) -> tuple[str, str]:
     return hits[0]
 
 
+def fixed_owned_selftest_manifest(tmp_path: Path) -> Path:
+    """A validated synthetic manifest declaring the fixed-address ownership pair: a module
+    whose exports name scePsmfPlayer (a library the guest owns) and one whose exports name
+    sceMp3 (a library it does not). The load addresses are synthetic; HST ships its own
+    libpsmfplayer.prx at 0x09ED0000 (assets/titles/hst-ucus98701.json)."""
+    (tmp_path / "modules").mkdir(exist_ok=True)
+    manifest = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    manifest["modules"] = [
+        {
+            "name": "owned-fixed.prx",
+            "load_address": 0x09F10000,
+            "required": True,
+            "role": "guest-prx",
+            "guest_path": "disc0:/PSP_GAME/USRDIR/owned-fixed.prx",
+            "load_address_evidence": "provisional",
+        },
+        {
+            "name": "not-owned-fixed.prx",
+            "load_address": 0x09F20000,
+            "required": True,
+            "role": "guest-prx",
+            "guest_path": "disc0:/PSP_GAME/USRDIR/not-owned-fixed.prx",
+            "load_address_evidence": "provisional",
+        },
+        *manifest.get("modules", []),
+    ]
+    path = tmp_path / "synthetic-fixed-owned.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
 def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
-                         hle_source: tuple[str, str] | None = None) -> subprocess.CompletedProcess:
+                         hle_source: tuple[str, str] | None = None,
+                         mode: str = "libfont-startup") -> subprocess.CompletedProcess:
     """Build and run the production HLE selftest against the synthetic libfont
     manifest. ``hle_source`` is (path, text): the text replaces that runtime HLE
     source through a private Makefile, so a mutation is executed in a temporary
@@ -165,7 +197,7 @@ def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
     env = os.environ.copy()
     env = with_toolchain_path(make, env)
     env["SR_MODULE_DIR"] = str(tmp_path / "modules")
-    env["SR_TEST_GUEST_MODULE_LOAD"] = "libfont-startup"
+    env["SR_TEST_GUEST_MODULE_LOAD"] = mode
     return subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
                           env=env, timeout=300)
 
@@ -381,6 +413,66 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertIn(
             "FAIL: SR_REAL_MODULE_START=0 does not execute translated module_start",
             mutant_output,
+        )
+
+    def test_fixed_address_owned_module_runs_its_own_startup(self):
+        """LLE first for a module the game ships at a manifest load address (AGENTS.md
+        section 6): a fixed-address module whose export table names a library the guest
+        owns (scePsmfPlayer) is not host-served, so sceKernelStartModule runs its
+        translated module_start with the module's own $gp, its export serves importers, and
+        sceKernelStopModule runs its translated module_stop. A module exporting a library
+        the guest does not own (sceMp3) keeps the host HLE bypass and runs no guest code.
+        Each mutant restores one half of the pre-change shape in a private scratch build."""
+        make = selftest_make()
+        with scratch_dir.TemporaryDirectory(prefix="nakagawa_fixed_owned_module_") as tmp:
+            tmp_path = Path(tmp)
+            manifest_path = fixed_owned_selftest_manifest(tmp_path)
+            result = run_libfont_selftest(make, tmp_path, manifest_path,
+                                          mode="fixed-owned-startup")
+            gate = "(mod->guest_owned && !mod->host_served)"
+            relative, source_text = hle_file_containing(gate)
+            gate_mutant = run_libfont_selftest(
+                make, tmp_path, manifest_path, mode="fixed-owned-startup",
+                hle_source=(relative, source_text.replace(gate, "(0)", 1)),
+            )
+            gp_line = "uint32_t gp = (mod->runtime_placed || mod->guest_owned) ? mod->gp : caller->r[28];"
+            gp_relative, gp_text = hle_file_containing(gp_line)
+            gp_mutant = run_libfont_selftest(
+                make, tmp_path, manifest_path, mode="fixed-owned-startup",
+                hle_source=(gp_relative, gp_text.replace(
+                    gp_line,
+                    "uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];", 1)),
+            )
+            stop_gate = "!mod->runtime_placed && !mod->guest_owned &&"
+            stop_relative, stop_text = hle_file_containing(stop_gate)
+            stop_mutant = run_libfont_selftest(
+                make, tmp_path, manifest_path, mode="fixed-owned-startup",
+                hle_source=(stop_relative, stop_text.replace(
+                    stop_gate, "!mod->runtime_placed &&", 1)),
+            )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("0 failures", output)
+        self.assertIn("prx image: scepsmfplayer -> [0x09f10000", output.lower())
+        self.assertIn("prx image: scemp3 -> [0x09f20000", output.lower())
+        self.assertIn("PRX link: scePsmfPlayerCreate (0x235d8787) -> guest 0x09f100c0", output)
+        self.assertIn("executing module_start", output)
+        gate_output = gate_mutant.stdout + gate_mutant.stderr
+        self.assertNotEqual(gate_mutant.returncode, 0, gate_output)
+        self.assertIn(
+            "FAIL: sceKernelStartModule runs the fixed module's translated module_start",
+            gate_output,
+        )
+        gp_output = gp_mutant.stdout + gp_mutant.stderr
+        self.assertNotEqual(gp_mutant.returncode, 0, gp_output)
+        self.assertIn("FAIL: the module_start thread runs with the module's own $gp",
+                      gp_output)
+        stop_output = stop_mutant.stdout + stop_mutant.stderr
+        self.assertNotEqual(stop_mutant.returncode, 0, stop_output)
+        self.assertIn(
+            "FAIL: a fixed-address guest-owned module's StopModule runs its translated "
+            "module_stop",
+            stop_output,
         )
 
     def test_manifest_module_load_honours_address_and_refuses_collision(self):

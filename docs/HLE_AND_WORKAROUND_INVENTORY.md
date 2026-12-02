@@ -1876,7 +1876,7 @@ Title Configuration Overrides (src/rt/title_config.c):
 #### 2. Host-Served Module Start Skip
 
 - **Location:** `src/rt/hle_kernel_module.c` (`h_StartModule`).
-- **Mechanism:** `sceKernelStartModule` does not run `module_start` for a module whose exports host HLE implements (`host_served`, decided from its export table, never from its file name, #1385), and a guest-placed module (placed by the guest allocator at run time) keeps the same bypass, so its importers stay on the host implementation. `libfont.prx`, and a module of a library the guest owns (`guest_module_owns_library`, such as `scePsmfPlayer`), run their translated `module_start`; `psmf.prx` has no HLE handler and always runs translated (3.4).
+- **Mechanism:** `sceKernelStartModule` does not run `module_start` for a module whose exports host HLE implements (`host_served`, decided from its export table, never from its file name, #1385), and a guest-placed module (placed by the guest allocator at run time) keeps the same bypass, so its importers stay on the host implementation. `libfont.prx`, and a module whose export table names a library the guest owns (`guest_module_owns_library`, such as `scePsmfPlayer`), run their translated `module_start` wherever the module was placed: the allocator's runtime placement, or a manifest's fixed load address (`mod->guest_owned`, copied from the export scan, and the module's own `$gp` from its module info). `psmf.prx` has no HLE handler and always runs translated (3.4).
 - **Root Cause:** Sony SDK initialization assumes low-level kernel callbacks and ring buffer allocation.
 - **Lower-Level Solution:** Provide faithful kernel memory partition allocation (`sceKernelAllocPartitionMemory`) and let the genuine PSMF modules execute their lifecycle.
 
@@ -1987,9 +1987,13 @@ first (AGENTS.md section 6): once a disc module has been started, its exports ru
 own translated code, and the HLE handler only serves NIDs that no started module exports. The
 rule that decides this is in `src/rt/hle_kernel_module.c`. A staged, translated module is
 *host-served* (its `module_start` is skipped and the host handlers keep its NIDs) when host HLE
-implements any of its exports. Two exceptions run the module instead: a library listed in
-`guest_module_owns_library()` (`scePsmfPlayer` and `sceMpeg`), and `libfont.prx` (#1645). The
-file name is matched without regard to case, as the PSP's file systems match it: Gran Turismo
+implements any of its exports. The decision reads the library name each export entry names,
+whether or not that entry exports variables. Two exceptions run the module instead: a library
+listed in `guest_module_owns_library()` (`scePsmfPlayer` and `sceMpeg`), and `libfont.prx`
+(#1645). The exception holds for a module the manifest places at a fixed load address as well as
+for one the guest allocator places at run time, so a title that ships `libpsmfplayer.prx` at a
+manifest address (HST declares `scePsmfP_library.prx` at `0x09ED0000`) starts its own module.
+The file name is matched without regard to case, as the PSP's file systems match it: Gran Turismo
 loads `MODULE/LIBFONT.PRX`, which is the same translated libfont.
 
 The inventory below comes from a survey the standing LLE lane made in November 2026 of every

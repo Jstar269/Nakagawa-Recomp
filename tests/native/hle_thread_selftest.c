@@ -1426,6 +1426,10 @@ static void title_hle_write_cstr(uint32_t addr, const char *text) {
 }
 
 static void test_guest_module_load_binding(void);
+static void test_fixed_owned_module_startup(const char *name, const char *guest_path,
+                                            uint32_t base, int required,
+                                            const char *other_name, const char *other_path,
+                                            uint32_t other_base, int other_required);
 static int runtime_module_path(char *out, size_t size, const char *file);
 /* The runtime's UTF-8 host-path layer (hle.c): the guest-module fixtures name SR_MODULE_DIR and
  * write their files through it, as the loader reads them. */
@@ -1667,8 +1671,13 @@ static int write_synthetic_guest_prx(const char *path) {
 #define SYNTH_LIBFONT_BASE       0x09f00000u
 #define SYNTH_LIBFONT_READY_WORD 0x08905000u
 #define SYNTH_LIBFONT_EXPORT_NID 0x2990cafeu
-#define SYNTH_LIBFONT_EXPORT_OFF 0x90u
-#define SYNTH_LIBFONT_STOP_OFF   0xc0u
+/* Where the synthetic module image carries each body (file offset = SEG_OFF + vaddr). The
+ * libfont and ownership cases both register their guest bodies at these addresses. */
+#define SYNTH_PRX_START_OFF  0x70u
+#define SYNTH_PRX_EXPORT_OFF 0xc0u
+#define SYNTH_PRX_STOP_OFF   0xd0u
+#define SYNTH_LIBFONT_EXPORT_OFF SYNTH_PRX_EXPORT_OFF
+#define SYNTH_LIBFONT_STOP_OFF   SYNTH_PRX_STOP_OFF
 
 static uint32_t s_synth_libfont_start_calls;
 static uint32_t s_synth_libfont_export_calls;
@@ -1700,7 +1709,7 @@ uint32_t sr_hle_test_unmodelled_stops(void);
 
 /* sceKernelStartModule for the synthetic libfont handle, with the argument and status
  * pointers the production ABI documents. */
-static uint32_t libfont_start_call(CpuState *cpu, uint32_t uid) {
+static uint32_t module_start_call(CpuState *cpu, uint32_t uid) {
     memset(cpu, 0, sizeof(*cpu));
     cpu->r[4] = uid;
     cpu->r[5] = 24u;
@@ -1711,11 +1720,19 @@ static uint32_t libfont_start_call(CpuState *cpu, uint32_t uid) {
 
 /* A source-owned PRX with a real module-info/export layout. Its export pointers
  * use the loaded guest-address form consumed by prx_loader; the HLE export
- * registrar must resolve those same fields back through the ELF segments. */
-static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
-    enum { SIZE = 0x380, PHOFF = 0x34, MODOFF = 0x100, SHSTR_OFF = 0x2c0,
-           SEG_SIZE = 0x200, EXPORT_VA = 0x100, TABLE_VA = 0x140,
-           START_OFF = 0x70 };
+ * registrar must resolve those same fields back through the ELF segments.
+ * `libname` (when given) is the library its function export belongs to, `nid` that
+ * function's NID, and `gp` the $gp its module info declares. The module-info record
+ * and the code it declares occupy separate ranges of the image, as a linked module
+ * lays them out. */
+static int write_synthetic_module_prx(const char *path, uint32_t base, const char *libname,
+                                      uint32_t nid, uint32_t gp, int with_stop) {
+    enum { SIZE = 0x280, PHOFF = 0x34, SEG_OFF = 0x80, SEG_SIZE = 0x140,
+           MODOFF = 0x100, SHSTR_OFF = 0x1c0,
+           START_OFF = SYNTH_PRX_START_OFF, EXPORT_OFF = SYNTH_PRX_EXPORT_OFF,
+           STOP_OFF = SYNTH_PRX_STOP_OFF,
+           ENTRY_VA = 0xf0, TABLE_VA = 0x100, NAME_VA = 0x120 };
+    const char *modname = libname ? libname : "libfont";
     static const char section_names[] = "\0.rodata.sceModuleInfo\0.shstrtab\0";
     uint32_t shoff = (SHSTR_OFF + (uint32_t)sizeof(section_names) + 3u) & ~3u;
     uint8_t image[SIZE];
@@ -1739,7 +1756,7 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
 
     uint8_t *ph = image + PHOFF;
     fixture_wr32(ph + 0, 1);
-    fixture_wr32(ph + 4, 0x80);
+    fixture_wr32(ph + 4, SEG_OFF);
     fixture_wr32(ph + 8, 0);
     fixture_wr32(ph + 12, MODOFF);
     fixture_wr32(ph + 16, SEG_SIZE);
@@ -1747,29 +1764,36 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
     fixture_wr32(ph + 24, 5);
     fixture_wr32(ph + 28, 4);
 
-    memcpy(image + MODOFF + 4, "libfont", 8);
-    fixture_wr32(image + MODOFF + 36, base + EXPORT_VA);
-    fixture_wr32(image + MODOFF + 40, base + EXPORT_VA + 16u);
-    uint8_t *entry = image + 0x80 + EXPORT_VA;
+    memset(image + MODOFF + 4, 0, 27);
+    memcpy(image + MODOFF + 4, modname, strlen(modname) < 27u ? strlen(modname) : 27u);
+    fixture_wr32(image + MODOFF + 32, gp);
+    fixture_wr32(image + MODOFF + 36, base + ENTRY_VA);
+    fixture_wr32(image + MODOFF + 40, base + ENTRY_VA + 16u);
+    fixture_wr32(image + MODOFF + 44, 0);
+    fixture_wr32(image + MODOFF + 48, 0);
+    uint8_t *entry = image + SEG_OFF + ENTRY_VA;
     entry[8] = 4;
-    /* The NIDs precede the corresponding addresses. Omit the stop function entirely
-     * in the no-stop image, while keeping both the start and the regular export. */
-    uint16_t function_count = with_stop ? 3u : 2u;
-    uint8_t *table = image + 0x80 + TABLE_VA;
-    uint8_t *addresses = table + 4u * function_count;
-    fixture_wr16(entry + 10, function_count);
+    entry[9] = 0;
+    fixture_wr16(entry + 10, with_stop ? 3u : 2u);
     fixture_wr32(entry + 12, base + TABLE_VA);
+    /* The export entry's first word names its library whether or not it exports
+     * variables, and the fixed-address ownership decision reads that name. */
+    fixture_wr32(entry + 0, libname ? base + NAME_VA : 0u);
+    if (libname) memcpy(image + SEG_OFF + NAME_VA, libname, strlen(libname) + 1u);
+    unsigned function_count = with_stop ? 3u : 2u;
+    uint8_t *table = image + SEG_OFF + TABLE_VA;
+    uint8_t *addresses = table + 4u * function_count;
     fixture_wr32(table, 0xd632acdbu);
-    fixture_wr32(table + 4, SYNTH_LIBFONT_EXPORT_NID);
+    fixture_wr32(table + 4, nid);
     fixture_wr32(addresses, START_OFF);
-    fixture_wr32(addresses + 4, SYNTH_LIBFONT_EXPORT_OFF);
+    fixture_wr32(addresses + 4, EXPORT_OFF);
     if (with_stop) {
         fixture_wr32(table + 8, 0xcee8593cu);
-        fixture_wr32(addresses + 8, SYNTH_LIBFONT_STOP_OFF);
+        fixture_wr32(addresses + 8, STOP_OFF);
     }
-    fixture_wr32(image + 0x80 + START_OFF, 0x03e00008u); /* jr ra */
-    fixture_wr32(image + 0x80 + SYNTH_LIBFONT_EXPORT_OFF, 0x03e00008u);
-    fixture_wr32(image + 0x80 + SYNTH_LIBFONT_STOP_OFF, 0x03e00008u);
+    fixture_wr32(image + SEG_OFF + START_OFF, 0x03e00008u); /* jr ra */
+    fixture_wr32(image + SEG_OFF + EXPORT_OFF, 0x03e00008u);
+    fixture_wr32(image + SEG_OFF + STOP_OFF, 0x03e00008u);
     memcpy(image + SHSTR_OFF, section_names, sizeof(section_names));
 
     uint8_t *modinfo_sh = image + shoff + 40;
@@ -1787,11 +1811,174 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
     fixture_wr32(strtab_sh + 20, (uint32_t)sizeof(section_names));
     fixture_wr32(strtab_sh + 32, 1);
 
-    FILE *f = fopen(path, "wb");
+    FILE *f = sr_fopen_utf8(path, L"wb");
     if (!f) return 0;
     size_t written = fwrite(image, 1, sizeof(image), f);
     int close_result = fclose(f);
     return written == sizeof(image) && close_result == 0;
+}
+
+/* The libfont fixture: no library name on its export entry, its own export NID, and no
+ * declared $gp. */
+static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
+    return write_synthetic_module_prx(path, base, NULL, SYNTH_LIBFONT_EXPORT_NID, 0u,
+                                      with_stop);
+}
+
+/* A disc module the game ships at a manifest load address runs its own code (LLE first,
+ * AGENTS.md section 6). Its export table names a library the guest owns, so
+ * sceKernelLoadModule does not mark it host-served and sceKernelStartModule runs its
+ * translated module_start with the module's own $gp; the started module's export then
+ * serves importers in place of the HLE handler. The negative control is the same shape
+ * for a library the guest does not own, which keeps host HLE and runs no guest code.
+ * The bases are synthetic; HST ships libpsmfplayer.prx at 0x09ED0000
+ * (assets/titles/hst-ucus98701.json). */
+#define SYNTH_OWNED_BASE       0x09f10000u
+#define SYNTH_NOT_OWNED_BASE   0x09f20000u
+#define SYNTH_OWNED_LIB        "scePsmfPlayer"
+#define SYNTH_NOT_OWNED_LIB    "sceMp3"
+#define SYNTH_PSMF_CREATE_NID  0x235d8787u  /* scePsmfPlayerCreate, hle_mpeg.c */
+#define SYNTH_MP3_INIT_NID     0x35750070u  /* sceMp3InitResource, hle_audio_codec.c */
+#define SYNTH_OWNED_START_OFF  SYNTH_PRX_START_OFF
+#define SYNTH_OWNED_EXPORT_OFF SYNTH_PRX_EXPORT_OFF
+#define SYNTH_OWNED_GP         0x09f23400u
+
+extern int sr_hle_test_module_host_served(uint32_t uid);
+
+static uint32_t s_synth_owned_start_calls;
+static uint32_t s_synth_owned_start_gp;
+static uint32_t s_synth_owned_export_calls;
+static uint32_t s_synth_owned_stop_calls;
+static uint32_t s_synth_host_served_start_calls;
+
+static void synth_owned_module_start(CpuState *s) {
+    s_synth_owned_start_calls++;
+    s_synth_owned_start_gp = s->r[28];
+    s->r[2] = 0u;
+}
+
+static void synth_host_served_module_start(CpuState *s) {
+    s_synth_host_served_start_calls++;
+    s->r[2] = 0u;
+}
+
+static void synth_owned_export(CpuState *s) {
+    s_synth_owned_export_calls++;
+    s->r[2] = 0x2au;
+}
+
+static void synth_owned_module_stop(CpuState *s) {
+    s_synth_owned_stop_calls++;
+    s->r[2] = 0x66u;
+}
+
+/* Drive the production loader for one manifest-declared module at a fixed address. */
+static uint32_t fixed_module_load(const char *guest_path, uint32_t base, int with_stop) {
+    char path[1024];
+    CpuState cpu;
+    expect(runtime_module_path(path, sizeof(path), strrchr(guest_path, '/')
+                                   ? strrchr(guest_path, '/') + 1 : guest_path),
+           "fixed-address fixture path is under SR_MODULE_DIR");
+    if (!path[0]) return 0u;
+    expect(write_synthetic_module_prx(path, base,
+                                      base == SYNTH_OWNED_BASE ? SYNTH_OWNED_LIB
+                                                               : SYNTH_NOT_OWNED_LIB,
+                                      base == SYNTH_OWNED_BASE ? SYNTH_PSMF_CREATE_NID
+                                                               : SYNTH_MP3_INIT_NID,
+                                      SYNTH_OWNED_GP, with_stop),
+           "source-owned fixed-address PRX fixture is written");
+    title_hle_write_cstr(0x08906000u, guest_path);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906000u;
+    uint32_t uid = sr_hle_test_load_module(&cpu);
+    remove(path);
+    return uid;
+}
+
+static void test_fixed_owned_module_startup(const char *name, const char *guest_path,
+                                            uint32_t base, int required,
+                                            const char *other_name, const char *other_path,
+                                            uint32_t other_base, int other_required) {
+    CpuState cpu;
+
+    expect(strcmp(name, "owned-fixed.prx") == 0 &&
+               strcmp(guest_path, "disc0:/PSP_GAME/USRDIR/owned-fixed.prx") == 0,
+           "the ownership scenario declares the guest-owned fixed-address module");
+    expect(base == SYNTH_OWNED_BASE && required == 1,
+           "the guest-owned fixed module loads at its manifest address");
+    expect(strcmp(other_name, "not-owned-fixed.prx") == 0 &&
+               strcmp(other_path, "disc0:/PSP_GAME/USRDIR/not-owned-fixed.prx") == 0 &&
+               other_base == SYNTH_NOT_OWNED_BASE && other_required == 1,
+           "the ownership scenario declares the host-served fixed-address control");
+
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    sr_hle_test_module_reset();
+    s_synth_owned_start_calls = 0;
+    s_synth_owned_start_gp = 0;
+    s_synth_owned_export_calls = 0;
+    s_synth_owned_stop_calls = 0;
+    s_synth_host_served_start_calls = 0;
+    sr_test_register_guest_fn(SYNTH_OWNED_BASE + SYNTH_OWNED_START_OFF,
+                              synth_owned_module_start);
+    sr_test_register_guest_fn(SYNTH_OWNED_BASE + SYNTH_OWNED_EXPORT_OFF,
+                              synth_owned_export);
+    sr_test_register_guest_fn(SYNTH_OWNED_BASE + SYNTH_PRX_STOP_OFF,
+                              synth_owned_module_stop);
+    sr_test_register_guest_fn(SYNTH_NOT_OWNED_BASE + SYNTH_OWNED_START_OFF,
+                              synth_host_served_module_start);
+
+    uint32_t uid = fixed_module_load(guest_path, base, 1);
+    expect(uid != 0u, "sceKernelLoadModule places the fixed-address module in guest memory");
+    if (uid == 0u) return;
+    expect(sr_hle_test_module_host_served(uid) == 0,
+           "a fixed-address module exporting a guest-owned library is not host-served");
+    expect(sr_hle_test_started_export(SYNTH_PSMF_CREATE_NID) == 0u,
+           "the fixed module's export is unauthorized before its module_start runs");
+
+    expect(module_start_call(&cpu, uid) == 0u && s_synth_owned_start_calls == 1u,
+           "sceKernelStartModule runs the fixed module's translated module_start");
+    expect(s_synth_owned_start_gp == SYNTH_OWNED_GP,
+           "the module_start thread runs with the module's own $gp");
+    expect(sr_hle_test_started_export(SYNTH_PSMF_CREATE_NID) ==
+               SYNTH_OWNED_BASE + SYNTH_OWNED_EXPORT_OFF,
+           "the started module's scePsmfPlayer export is authorized for importers");
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, SYNTH_PSMF_CREATE_NID) == 0x2au &&
+               s_synth_owned_export_calls == 1u,
+           "scePsmfPlayerCreate routes to the title's own module, not the HLE handler");
+
+    /* The module the guest owns stops as its own code too: with SR_REAL_MODULE_START unset
+     * the shipped default, a trace-only stop would leave it STARTED and UnloadModule would
+     * refuse it with ALREADY_LOADED. */
+    const uint32_t status_addr = 0x089060c0u;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    cpu.r[7] = status_addr;
+    MEM_W32(status_addr, 0xFFFFFFFFu);
+    expect(sr_hle_test_stop_module(&cpu) == 0u &&
+               s_synth_owned_stop_calls == 1u && MEM_R32(status_addr) == 0x66u,
+           "a fixed-address guest-owned module's StopModule runs its translated module_stop");
+    expect(sr_hle_test_started_export(SYNTH_PSMF_CREATE_NID) ==
+               SYNTH_OWNED_BASE + SYNTH_OWNED_EXPORT_OFF,
+           "a stopped guest-owned module keeps its export linked until unload");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    expect(sr_hle_test_unload_module(&cpu) == 0u,
+           "the stopped fixed-address guest-owned module unloads");
+
+    /* Negative control: the same load and export shape for a library the guest does not
+     * own stays host-served, so the export table's library is what decided the case above. */
+    sr_hle_test_module_reset();
+    uint32_t not_owned = fixed_module_load(other_path, other_base, 0);
+    expect(not_owned != 0u, "the host-served fixed-address control loads");
+    if (not_owned != 0u) {
+        expect(sr_hle_test_module_host_served(not_owned) == 1,
+               "a fixed-address module exporting a library the guest does not own stays host-served");
+        expect(module_start_call(&cpu, not_owned) == 0u &&
+                   s_synth_host_served_start_calls == 0u,
+               "a host-served fixed module runs no guest module_start");
+    }
+    sr_hle_test_module_reset();
 }
 
 static void test_synthetic_libfont_startup(const char *name, const char *guest_path,
@@ -1840,7 +2027,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
      * libfont entry owns its own readiness there. */
     expect(getenv("SR_REAL_MODULE_START") == NULL,
            "libfont gate: the default configuration leaves SR_REAL_MODULE_START unset");
-    expect(libfont_start_call(&cpu, uid) == 0u,
+    expect(module_start_call(&cpu, uid) == 0u,
            "libfont StartModule enters the translated guest module_start");
     int startup_ready = s_synth_libfont_start_calls == 1u &&
                         MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u;
@@ -1862,7 +2049,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     }
 
     /* Phase 2: a repeated StartModule must not run the entry a second time. */
-    expect(libfont_start_call(&cpu, uid) == SCE_KERNEL_ERROR_ALREADY_STARTED &&
+    expect(module_start_call(&cpu, uid) == SCE_KERNEL_ERROR_ALREADY_STARTED &&
                s_synth_libfont_start_calls == 1u,
            "a second libfont StartModule is refused and does not re-enter module_start");
 
@@ -1892,7 +2079,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                "libfont UnloadModule unlinks its export, so a stale import no longer resolves");
         expect(sr_hle_test_image_count() == 0u && sr_hle_test_module_count() == 0u,
                "libfont UnloadModule retires its image and module record");
-        expect(libfont_start_call(&cpu, uid) == SCE_ERROR_MODULE_BAD_ID &&
+        expect(module_start_call(&cpu, uid) == SCE_ERROR_MODULE_BAD_ID &&
                    s_synth_libfont_start_calls == 1u,
                "the unloaded libfont handle is refused and runs no guest code");
         expect(MEM_R32(SYNTH_LIBFONT_READY_WORD) == 0x5Au,
@@ -1908,7 +2095,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                    sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == 0u &&
                    MEM_R32(SYNTH_LIBFONT_READY_WORD) == 0x5Au,
                "libfont reload links its export at the same base, unauthorized, with no readiness");
-        expect(libfont_start_call(&cpu, reloaded) == 0u &&
+        expect(module_start_call(&cpu, reloaded) == 0u &&
                    s_synth_libfont_start_calls == 2u &&
                    MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u,
                "the reloaded libfont runs its translated module_start once, at the same base");
@@ -1953,7 +2140,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t without_stop = sr_hle_test_load_module(&cpu);
     uint32_t starts_without_stop = s_synth_libfont_start_calls;
     uint32_t stops_without_stop = s_synth_libfont_stop_calls;
-    expect(without_stop != 0u && libfont_start_call(&cpu, without_stop) == 0u &&
+    expect(without_stop != 0u && module_start_call(&cpu, without_stop) == 0u &&
                s_synth_libfont_start_calls == starts_without_stop + 1u,
            "libfont no-stop PRX still runs its declared module_start");
     memset(&cpu, 0, sizeof(cpu));
@@ -1975,7 +2162,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t uid_on = sr_hle_test_register_module("libfont.prx", base + 0x70u, 0u);
     uint32_t starts_before = s_synth_libfont_start_calls;
     expect(uid_on != 0u, "libfont gate: a second libfont handle is registered");
-    expect(libfont_start_call(&cpu, uid_on) == 0u &&
+    expect(module_start_call(&cpu, uid_on) == 0u &&
                s_synth_libfont_start_calls == starts_before + 1u,
            "SR_REAL_MODULE_START=1 runs the translated libfont module_start");
 
@@ -1989,7 +2176,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                                                      base + 0x70u, 0u);
     starts_before = s_synth_libfont_start_calls;
     expect(uid_upper != 0u, "libfont gate: an upper-case LIBFONT.PRX handle is registered");
-    expect(libfont_start_call(&cpu, uid_upper) == 0u &&
+    expect(module_start_call(&cpu, uid_upper) == 0u &&
                s_synth_libfont_start_calls == starts_before + 1u,
            "an upper-case LIBFONT.PRX runs the translated libfont module_start by default");
     sr_hle_test_module_reset();
@@ -1997,7 +2184,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         sr_hle_test_register_module("disc0:/PSP_GAME/USRDIR/MYLIBFONT.PRX", base + 0x70u, 0u);
     starts_before = s_synth_libfont_start_calls;
     expect(uid_upper_lookalike != 0u &&
-               libfont_start_call(&cpu, uid_upper_lookalike) == 0u &&
+               module_start_call(&cpu, uid_upper_lookalike) == 0u &&
                s_synth_libfont_start_calls == starts_before,
            "an upper-case name that only ends in LIBFONT.PRX does not take the libfont gate");
 
@@ -2025,7 +2212,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     expect(capturing, "libfont gate: stderr capture for the unavailable-start boundary");
     expect(uid_off != 0u, "libfont gate: a third libfont handle is registered");
-    expect(libfont_start_call(&cpu, uid_off) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+    expect(module_start_call(&cpu, uid_off) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
            "SR_REAL_MODULE_START=0 refuses unavailable libfont startup");
     expect(s_synth_libfont_start_calls == starts_before,
            "SR_REAL_MODULE_START=0 does not execute translated module_start");
@@ -2033,11 +2220,11 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
            "SR_REAL_MODULE_START=0 never synthesizes host readiness");
     expect(sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == 0u,
            "the kill switch leaves libfont exports unauthorized");
-    expect(libfont_start_call(&cpu, uid_off) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+    expect(module_start_call(&cpu, uid_off) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
            "a repeated kill-switched libfont StartModule keeps failing closed");
 
     hle_test_setenv("SR_REAL_MODULE_START", "1");
-    expect(libfont_start_call(&cpu, uid_off) == 0u &&
+    expect(module_start_call(&cpu, uid_off) == 0u &&
                s_synth_libfont_start_calls == starts_before + 1u &&
                MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u,
            "translated startup can establish readiness after a refused attempt");
@@ -2049,8 +2236,8 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                                                             0x089b0000u, 0u);
     expect(uid_untranslated != 0u,
            "libfont gate: a handle with an untranslated entry is registered");
-    expect(libfont_start_call(&cpu, uid_untranslated) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               libfont_start_call(&cpu, uid_untranslated) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+    expect(module_start_call(&cpu, uid_untranslated) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               module_start_call(&cpu, uid_untranslated) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
            "repeated untranslated libfont starts fail closed");
 
     /* Phase 6: the gate matches a whole path element, not a substring of a longer name. */
@@ -2060,7 +2247,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t uid_lookalike = sr_hle_test_register_module("mylibfont.prx.bak",
                                                          base + 0x70u, 0u);
     expect(uid_lookalike != 0u, "libfont gate: a look-alike module name is registered");
-    expect(libfont_start_call(&cpu, uid_lookalike) == 0u &&
+    expect(module_start_call(&cpu, uid_lookalike) == 0u &&
                s_synth_libfont_start_calls == starts_before,
            "a module whose name only contains libfont.prx does not take the libfont gate");
     expect(sr_hle_test_libfont_startup_stops() == stops_before + 4u,
@@ -3821,6 +4008,22 @@ static void test_guest_module_load_binding(void) {
             test_synthetic_libfont_startup(name, guest_path, base, required);
         else
             expect(0, "libfont startup manifest binding is present");
+        return;
+    }
+    if (strcmp(mode, "fixed-owned-startup") == 0) {
+        const char *other_name = NULL, *other_path = NULL;
+        uint32_t other_base = 0;
+        int other_required = 0;
+        int have_both = name && guest_path &&
+            sr_title_config_guest_module_at(1, &other_name, &other_path, &other_base,
+                                            &other_required, NULL);
+        if (have_both) {
+            test_fixed_owned_module_startup(name, guest_path, base, required,
+                                            other_name, other_path, other_base,
+                                            other_required);
+        } else {
+            expect(0, "the ownership scenario manifest declares both fixed modules");
+        }
         return;
     }
     if (!name || !guest_path || strcmp(name, "c285-runtime.prx") != 0) {
@@ -64304,7 +64507,7 @@ static void test_module_without_entry_runs_no_code(void) {
     uint32_t uid = sr_hle_test_register_module("disc0:/PSP_GAME/USRDIR/module/libfont.prx", 0u, 0u);
     expect(uid != 0u && sr_hle_test_set_fixed_module_image(uid, BASE, BASE + 0x8000u),
            "no-entry module: fixed-address record registered");
-    expect(libfont_start_call(&cpu, uid) == 0u,
+    expect(module_start_call(&cpu, uid) == 0u,
            "a fixed-address module with no start routine starts");
     expect(s_synth_libfont_start_calls == starts_before &&
                sr_hle_test_libfont_startup_stops() == stops_before,
