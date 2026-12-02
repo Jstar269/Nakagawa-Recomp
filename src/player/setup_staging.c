@@ -35,7 +35,6 @@
 
 #if defined(_MSC_VER)
 #define strcasecmp _stricmp
-#define strncasecmp _strnicmp
 #endif
 
 #define PLAYER_STAGE_MAX_PRX_BYTES (256u * 1024u * 1024u)
@@ -188,21 +187,6 @@ static void stage_emit(PlayerStageContext *context, const char *path,
     context->last_percent = percent;
     context->callbacks.on_progress(path ? path : "", percent, files, total,
                                    context->callbacks.userdata);
-}
-
-/* ".xb" and ".xb<N>", the archive names the runtime asset index reads back as
-   <archive>.d (sr_asset_index_key_from_rel): any decimal variant up to INT_MAX. */
-static bool has_xb_suffix(const char *path) {
-    if (!path) return false;
-    const char *suffix = strrchr(path, '.');
-    if (!suffix || strncasecmp(suffix, ".xb", 3) != 0) return false;
-    uint64_t variant = 0;
-    for (const char *digit = suffix + 3; *digit != '\0'; digit++) {
-        if (*digit < '0' || *digit > '9') return false;
-        variant = variant * 10u + (uint64_t)(*digit - '0');
-        if (variant > (uint64_t)INT_MAX) return false;
-    }
-    return true;
 }
 
 static bool make_staged_path(const char *root, const char *relative,
@@ -763,7 +747,7 @@ static bool iso_progress(const char *relative_path, uint64_t bytes_complete,
      * closed successfully, so the XB parser never reads a partial file. */
     if (files_complete <= context->last_iso_files_complete) return true;
     context->last_iso_files_complete = files_complete;
-    if (!has_xb_suffix(relative_path)) return true;
+    if (!nk_xb_is_archive_name(relative_path)) return true;
 
     char archive_path[4096];
     if (!make_staged_path(context->staging_root, relative_path,

@@ -298,7 +298,12 @@ typedef bool (*NkIsoProgressCallback)(const char *relative_path,
  * PSP_GAME/USRDIR into a caller-owned staging root. Each root is a validated
  * relative path and is also the destination path below host_root. The ISO is
  * walked from its own directory records; no host-side directory listing or
- * external extractor is involved. */
+ * external extractor is involved. Every staged member becomes its own host
+ * file and none replaces another: a member whose host file already exists
+ * (the host aliases its name onto an earlier member's) stops the staging by
+ * name with NK_ERROR_INVALID_ISO, as do member names outside ASCII and a
+ * member named like the "<archive>.d" folder an XB archive beside it unpacks
+ * into (nk_xb_is_archive_name). */
 NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
                              const char *const *loose_content_roots,
                              size_t loose_content_root_count,

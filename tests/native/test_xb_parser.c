@@ -2078,6 +2078,87 @@ static void test_staging_unpacks_every_xb_variant(void) {
     printf("[XB_TEST] every .xb<N> archive variant is unpacked PASSED\n");
 }
 
+/* #3422: a disc folder FOO.XB.d beside the archive FOO.XB. The player unpacks the archive into
+ * FOO.XB.d, the same host folder the disc's own directory stages into, so one member M.BIN would
+ * silently replace the other. Staging is refused, in either record order, and the staging root
+ * is discarded. */
+static void test_staging_refuses_xb_folder_collision(void) {
+    static const uint8_t archive_member[] = "AAAA";
+    const FixtureEntry entries[] = {
+        { "M.BIN", archive_member, sizeof(archive_member) - 1, NK_XB_COMPRESSION_NONE }
+    };
+    ByteBuffer xb = make_archive(entries, 1, false);
+    assert(xb.size < 2048);
+    const char *iso_path = SR_SELFTEST_BUILD_ROOT "/test_xb_folder_collision.iso";
+    const char *stage_root = SR_SELFTEST_BUILD_ROOT "/.staging_xb_folder_collision";
+    const char *no_ppsspp = SR_SELFTEST_BUILD_ROOT "/test_xb_folder_collision_no_ppsspp";
+    char old_appdata[4096];
+    char old_userprofile[4096];
+    bool had_appdata;
+    bool had_userprofile;
+    capture_environment_value("APPDATA", old_appdata, sizeof(old_appdata), &had_appdata);
+    capture_environment_value("USERPROFILE", old_userprofile, sizeof(old_userprofile),
+                              &had_userprofile);
+    set_environment_value("APPDATA", no_ppsspp);
+    set_environment_value("USERPROFILE", no_ppsspp);
+
+    for (int archive_first = 1; archive_first >= 0; archive_first--) {
+        const size_t image_size = 32u * 2048u;
+        uint8_t *image = (uint8_t *)calloc(1, image_size);
+        assert(image != NULL);
+        uint8_t *pvd = image + 16 * 2048;
+        pvd[0] = 1;
+        memcpy(pvd + 1, "CD001", 5);
+        pvd[6] = 1;
+        const uint8_t root_name = 0;
+        iso_record(pvd + 156, 17, 2048, 2, &root_name, 1);
+        const IsoFixtureChild root_children[] = { { "PSP_GAME", 18, 2048, 2 } };
+        const IsoFixtureChild psp_children[] = {
+            { "SYSDIR", 19, 2048, 2 },
+            { "USRDIR", 20, 2048, 2 }
+        };
+        const IsoFixtureChild sys_children[] = { { "EBOOT.BIN", 21, 4, 0 } };
+        const IsoFixtureChild usr_children[] = { { "xbdata", 22, 2048, 2 } };
+        const IsoFixtureChild archive = { "FOO.XB;1", 23, (uint32_t)xb.size, 0 };
+        const IsoFixtureChild folder = { "FOO.XB.d", 24, 2048, 2 };
+        const IsoFixtureChild xb_children[] = {
+            archive_first ? archive : folder, archive_first ? folder : archive
+        };
+        const IsoFixtureChild folder_children[] = { { "M.BIN;1", 25, 4, 0 } };
+        iso_directory(image + 17 * 2048, 17, 17, root_children, 1);
+        iso_directory(image + 18 * 2048, 18, 17, psp_children, 2);
+        iso_directory(image + 19 * 2048, 19, 18, sys_children, 1);
+        iso_directory(image + 20 * 2048, 20, 18, usr_children, 1);
+        iso_directory(image + 22 * 2048, 22, 20, xb_children, 2);
+        iso_directory(image + 24 * 2048, 24, 22, folder_children, 1);
+        memcpy(image + 21 * 2048, "BOOT", 4);
+        memcpy(image + 23 * 2048, xb.data, xb.size);
+        memcpy(image + 25 * 2048, "BBBB", 4);
+        write_file_bytes(iso_path, image, image_size);
+        free(image);
+
+        PlayerStageCallbacks callbacks = { NULL, staging_progress, NULL };
+        PlayerStageSummary summary;
+        char error[256];
+        static const char *const loose_content_roots[] = { "xbdata" };
+        (void)player_stage_discard(stage_root);
+        NkResult result = player_stage_game_with_summary(iso_path, stage_root,
+                                                         loose_content_roots, 1, &callbacks,
+                                                         &summary, error, sizeof(error));
+        if (result != NK_ERROR_INVALID_ISO) {
+            fprintf(stderr, "[XB_TEST] FOO.XB beside FOO.XB.d (archive %s) gave %d\n",
+                    archive_first ? "first" : "second", (int)result);
+        }
+        assert(result == NK_ERROR_INVALID_ISO);
+        assert(!nk_platform_dir_exists(stage_root));
+        remove(iso_path);
+    }
+    free(xb.data);
+    restore_environment_value("APPDATA", old_appdata, had_appdata);
+    restore_environment_value("USERPROFILE", old_userprofile, had_userprofile);
+    printf("[XB_TEST] an archive beside a disc folder of its unpack name is refused PASSED\n");
+}
+
 static int archive_list_has(const SrVfsDirList *list, const char *name) {
     for (size_t i = 0; i < list->count; i++) {
         if (strcmp(list->entries[i].name, name) == 0) return 1;
@@ -3377,6 +3458,37 @@ static void test_nk_xb_unpack(void) {
     assert(nk_platform_file_exists(SR_SELFTEST_BUILD_ROOT "/test_xb_unpack_cancel/file1.txt"));
     assert(!nk_platform_file_exists(SR_SELFTEST_BUILD_ROOT "/test_xb_unpack_cancel/sub/file2.txt"));
 
+    /* #3422: a destination that already exists is refused before anything is written. A file
+     * already there keeps its bytes, and no other member is added beside it. The folder may
+     * be one the disc staged, or one an earlier unpack filled. */
+    assert(native_test_remove_tree(dest_root));
+    assert(nk_platform_mkdir_p(dest_root));
+    static const uint8_t earlier_data[] = "earlier";
+    write_file_bytes(first_path, earlier_data, sizeof(earlier_data) - 1u);
+    error[0] = '\0';
+    assert(nk_xb_unpack(archive_path, dest_root, NULL, NULL, error, sizeof(error)) ==
+           NK_ERROR_ALREADY_EXISTS);
+    assert(strstr(error, "test_xb_unpack_out") != NULL);
+    handle = fopen(first_path, "rb");
+    assert(handle != NULL);
+    read_size = fread(read_back, 1, sizeof(read_back), handle);
+    assert(fclose(handle) == 0);
+    assert(read_size == sizeof(earlier_data) - 1u);
+    assert(memcmp(read_back, earlier_data, read_size) == 0);
+    assert(!nk_platform_file_exists(second_path));
+    /* An empty existing folder, and a file at the destination's name, are refused too. */
+    assert(native_test_remove_tree(dest_root));
+    assert(nk_platform_mkdir_p(dest_root));
+    assert(nk_xb_unpack(archive_path, dest_root, NULL, NULL, error, sizeof(error)) ==
+           NK_ERROR_ALREADY_EXISTS);
+    assert(!nk_platform_file_exists(first_path));
+    assert(native_test_remove_tree(dest_root));
+    write_file_bytes(dest_root, earlier_data, sizeof(earlier_data) - 1u);
+    assert(nk_xb_unpack(archive_path, dest_root, NULL, NULL, error, sizeof(error)) ==
+           NK_ERROR_ALREADY_EXISTS);
+    assert(nk_platform_file_exists(dest_root) && !nk_platform_dir_exists(dest_root));
+    assert(remove(dest_root) == 0);
+
     assert(native_test_remove_tree(dest_root));
     assert(native_test_remove_tree(cancel_root));
     assert(remove(archive_path) == 0);
@@ -3426,6 +3538,7 @@ int main(void) {
     test_staging_discard_reparse_boundary();
     test_iso_to_native_staging_pipeline();
     test_staging_unpacks_every_xb_variant();
+    test_staging_refuses_xb_folder_collision();
     test_title_staging_transaction();
     test_title_staging_names_a_long_data_folder();
     test_title_staging_skips_a_broken_support_prx();

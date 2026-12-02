@@ -3079,6 +3079,211 @@ static void test_iso_stage_collisions_by_content(const char *test_dir) {
     printf("[HOSTILE_TEST] ISO staging keeps ';' names and resolves host name collisions by content.\n");
 }
 
+/* A build_stage_data_iso_test image whose USRDIR/DATA also holds, after the files, one
+ * subdirectory named dir_name with one member "M.BIN;1" holding dir_member_bytes. */
+static void build_stage_data_dir_iso_test(const char *path, const StageDataFile *files,
+                                          size_t count, const char *dir_name,
+                                          const char *dir_member_bytes) {
+    const size_t sector_size = 2048;
+    const uint32_t dir_lba = (uint32_t)(23u + count), member_lba = dir_lba + 1u;
+    const size_t image_size = ((size_t)member_lba + 2u) * sector_size;
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    uint8_t *data = image + 22u * sector_size;
+    size_t used = begin_stage_data_iso_test(image, NULL);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t lba = (uint32_t)(23u + i);
+        size_t length = strlen(files[i].bytes);
+        used = append_iso_record_test(data, used, (const uint8_t *)files[i].name,
+                                      (uint8_t)strlen(files[i].name), lba, (uint32_t)length,
+                                      false);
+        memcpy(image + (size_t)lba * sector_size, files[i].bytes, length);
+    }
+    append_iso_record_test(data, used, (const uint8_t *)dir_name, (uint8_t)strlen(dir_name),
+                           dir_lba, (uint32_t)sector_size, true);
+    const uint8_t dot[] = { 0 }, dotdot[] = { 1 };
+    uint8_t *sub = image + (size_t)dir_lba * sector_size;
+    size_t sub_used = append_iso_record_test(sub, 0, dot, 1, dir_lba, (uint32_t)sector_size, true);
+    sub_used = append_iso_record_test(sub, sub_used, dotdot, 1, 22, (uint32_t)sector_size, true);
+    size_t member_length = strlen(dir_member_bytes);
+    append_iso_record_test(sub, sub_used, (const uint8_t *)"M.BIN;1", 7, member_lba,
+                           (uint32_t)member_length, false);
+    memcpy(image + (size_t)member_lba * sector_size, dir_member_bytes, member_length);
+    write_test_file(path, image, image_size);
+    free(image);
+}
+
+/* #3421: the comparison above folds ASCII letter case only. Hosts fold or normalize other
+ * bytes by rules of their own (NTFS upper-cases "é" to "É"), so two members that differ there
+ * could be written to one host file, the later replacing the earlier. A member name outside
+ * ASCII is refused by name before anything is written. */
+static void test_iso_stage_refuses_non_ascii_names(const char *test_dir) {
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA" };
+    char host_root[700], probe[800];
+
+    /* "É.DAT" and "é.DAT" in UTF-8: one host file on NTFS. Refused, nothing written. */
+    StageDataFile pair[2] = { { "\xC3\x89.DAT;1", "AAAA" }, { "\xC3\xA9.DAT;1", "BBBB" } };
+    stage_data_files(test_dir, "non_ascii_pair", pair, 2, roots, NK_ERROR_INVALID_ISO,
+                     host_root, sizeof(host_root), NULL);
+    assert(!nk_platform_dir_exists(host_root));
+
+    /* One such name alone: whether a host keeps it apart from its ASCII-named siblings is the
+     * host's rule, so it is refused too. */
+    StageDataFile single[2] = { { "CAF\xC3\x89.DAT;1", "AAAA" }, { "CAFE.DAT;1", "BBBB" } };
+    stage_data_files(test_dir, "non_ascii_single", single, 2, roots, NK_ERROR_INVALID_ISO,
+                     host_root, sizeof(host_root), NULL);
+    assert(!nk_platform_dir_exists(host_root));
+
+    /* Control: the same shape in ASCII stages both members. */
+    StageDataFile control[2] = { { "E1.DAT;1", "AAAA" }, { "E2.DAT;1", "BBBB" } };
+    stage_data_files(test_dir, "non_ascii_control", control, 2, roots, NK_OK, host_root,
+                     sizeof(host_root), NULL);
+    snprintf(probe, sizeof(probe), "%s%cDATA%cE1.DAT", host_root, sep, sep);
+    assert(host_file_holds(probe, "AAAA"));
+    snprintf(probe, sizeof(probe), "%s%cDATA%cE2.DAT", host_root, sep, sep);
+    assert(host_file_holds(probe, "BBBB"));
+    printf("[HOSTILE_TEST] ISO staging refuses member names outside ASCII by name.\n");
+}
+
+/* #3422: the player unpacks a staged XB archive "FOO.XB" into the folder "FOO.XB.d" beside it.
+ * A disc member of that host name, a directory or a file, would share the folder with the
+ * archive's members, and one would replace the other. The disc is refused by name before
+ * anything is written. */
+static void test_iso_stage_refuses_xb_folder_names(const char *test_dir) {
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA" };
+    char iso_path[700], host_root[700], probe[800], tag[40];
+
+    /* A file member that takes the folder's host name, in any letter case, after the
+     * trailing dots the host drops, for any ".xb<N>" archive. */
+    static const StageDataFile refused[][2] = {
+        { { "FOO.XB;1", "archive" }, { "FOO.XB.d;1", "loose" } },
+        { { "foo.xb;1", "archive" }, { "FOO.XB.D;1", "loose" } },
+        { { "FOO.XB12;1", "archive" }, { "FOO.XB12.D.;1", "loose" } },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(tag, sizeof(tag), "xb_file_%u", (unsigned)i);
+        stage_data_files(test_dir, tag, refused[i], 2, roots, NK_ERROR_INVALID_ISO, host_root,
+                         sizeof(host_root), NULL);
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* A directory member of that host name. */
+    StageDataFile archive = { "FOO.XB;1", "archive" };
+    snprintf(iso_path, sizeof(iso_path), "%s%cxb_dir.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_xb_dir", test_dir, sep);
+    build_stage_data_dir_iso_test(iso_path, &archive, 1, "FOO.XB.D", "loose");
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) ==
+           NK_ERROR_INVALID_ISO);
+    assert(!nk_platform_dir_exists(host_root));
+    remove(iso_path);
+
+    /* Controls: a name that only shares the prefix, or a ".d" beside a name that is not an
+     * archive, stages normally. */
+    static const StageDataFile staged[][2] = {
+        { { "FOO.XB;1", "archive" }, { "FOO.XBD;1", "loose" } },
+        { { "FOO.BIN;1", "plain" }, { "FOO.BIN.D;1", "loose" } },
+        { { "FOO.XBA;1", "plain" }, { "FOO.XBA.D;1", "loose" } },
+    };
+    for (size_t i = 0; i < sizeof(staged) / sizeof(staged[0]); i++) {
+        snprintf(tag, sizeof(tag), "xb_control_%u", (unsigned)i);
+        stage_data_files(test_dir, tag, staged[i], 2, roots, NK_OK, host_root,
+                         sizeof(host_root), NULL);
+        snprintf(probe, sizeof(probe), "%s%cDATA%c%.*s", host_root, sep, sep,
+                 (int)strcspn(staged[i][1].name, ";"), staged[i][1].name);
+        assert(host_file_holds(probe, "loose"));
+    }
+    StageDataFile plain = { "FOO.BIN;1", "plain" };
+    snprintf(iso_path, sizeof(iso_path), "%s%cxb_dir_control.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_xb_dir_control", test_dir, sep);
+    build_stage_data_dir_iso_test(iso_path, &plain, 1, "FOO.BIN.D", "loose");
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_OK);
+    snprintf(probe, sizeof(probe), "%s%cDATA%cFOO.BIN.D%cM.BIN", host_root, sep, sep, sep);
+    assert(host_file_holds(probe, "loose"));
+    remove(iso_path);
+    printf("[HOSTILE_TEST] ISO staging refuses a member named like an XB archive's folder.\n");
+}
+
+/* #3421: a host may give one file several names (a Windows 8.3 short name such as
+ * "LONGNA~1.BIN" for "LONGNAME1.BIN"), so a later member can open an earlier member's file
+ * under a name the per-directory comparison never sees. A member is created only where no
+ * file is yet: here a file already sits at the member's host name, as an alias would, and it
+ * is neither truncated nor replaced. The staging is refused by name. */
+static void test_iso_stage_never_replaces_an_existing_file(const char *test_dir) {
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA" };
+    char iso_path[700], host_root[700], probe[800];
+
+    /* The platform seam: "wbx" creates a new file and refuses an existing one untouched. */
+    snprintf(probe, sizeof(probe), "%s%cexclusive_create.bin", test_dir, sep);
+    remove(probe);
+    FILE *created = nk_platform_fopen_private(probe, "wbx");
+    assert(created != NULL);
+    assert(fwrite("keep", 1, 4, created) == 4);
+    assert(fclose(created) == 0);
+    errno = 0;
+    FILE *again = nk_platform_fopen_private(probe, "wbx");
+    assert(again == NULL);
+    assert(errno == EEXIST);
+    assert(host_file_holds(probe, "keep"));
+    remove(probe);
+
+    /* The stager: a file at DATA/MEMBER.BIN before staging keeps its bytes. */
+    snprintf(iso_path, sizeof(iso_path), "%s%cstage_existing.iso", test_dir, sep);
+    build_stage_iso_test(iso_path, "MEMBER.BIN;1", false, NULL, NULL);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_existing", test_dir, sep);
+    snprintf(probe, sizeof(probe), "%s%cDATA", host_root, sep);
+    assert(nk_platform_mkdir_p(probe));
+    snprintf(probe, sizeof(probe), "%s%cDATA%cMEMBER.BIN", host_root, sep, sep);
+    FILE *earlier = fopen(probe, "wb");
+    assert(earlier != NULL);
+    assert(fwrite("earlier", 1, 7, earlier) == 7);
+    assert(fclose(earlier) == 0);
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) ==
+           NK_ERROR_INVALID_ISO);
+    assert(host_file_holds(probe, "earlier"));
+    remove(iso_path);
+    printf("[HOSTILE_TEST] ISO staging never replaces a file already at a member's host name.\n");
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* #3421 on a real Windows alias: "LONGNA~1.BIN" is the 8.3 short name NTFS gives an earlier
+ * "LONGNAME1.BIN". Hosted Windows CI runs this; a volume without 8.3 names skips it, saying so. */
+static void test_iso_stage_refuses_8dot3_alias(const char *test_dir) {
+    const char sep = nk_platform_path_separator();
+    const char *roots[] = { "DATA" };
+    char host_root[700], probe[800];
+
+    /* Does this volume give "LONGNAME1.BIN" the short name "LONGNA~1.BIN"? */
+    snprintf(probe, sizeof(probe), "%s%c8dot3_probe", test_dir, sep);
+    assert(nk_platform_mkdir_p(probe));
+    snprintf(probe, sizeof(probe), "%s%c8dot3_probe%cLONGNAME1.BIN", test_dir, sep, sep);
+    FILE *f = fopen(probe, "wb");
+    assert(f != NULL);
+    fclose(f);
+    WCHAR wlong[1024], wshort[1024];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, probe, -1, wlong,
+                               (int)(sizeof(wlong) / sizeof(wlong[0]))) > 0);
+    DWORD got = GetShortPathNameW(wlong, wshort, (DWORD)(sizeof(wshort) / sizeof(wshort[0])));
+    const WCHAR *last = got ? wcsrchr(wshort, L'\\') : NULL;
+    bool has_alias = last && _wcsicmp(last + 1, L"LONGNA~1.BIN") == 0;
+    remove(probe);
+    if (!has_alias) {
+        printf("[HOSTILE_TEST] SKIP: this volume gives LONGNAME1.BIN no 8.3 name LONGNA~1.BIN, "
+               "so the 8.3 alias case cannot be staged here.\n");
+        return;
+    }
+
+    StageDataFile files[2] = { { "LONGNAME1.BIN;1", "AAAA" }, { "LONGNA~1.BIN;1", "BBBB" } };
+    stage_data_files(test_dir, "8dot3_alias", files, 2, roots, NK_ERROR_INVALID_ISO, host_root,
+                     sizeof(host_root), NULL);
+    snprintf(probe, sizeof(probe), "%s%cDATA%cLONGNAME1.BIN", host_root, sep, sep);
+    assert(!nk_platform_file_exists(probe) || host_file_holds(probe, "AAAA"));
+    printf("[HOSTILE_TEST] ISO staging refuses a member that is an earlier member's 8.3 name.\n");
+}
+#endif
+
 typedef struct {
     char first_path[64];        /* the path of the first progress call */
     size_t calls;
@@ -3940,6 +4145,12 @@ int main(void) {
     test_iso_stage_refuses_dot_space_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
+    test_iso_stage_refuses_non_ascii_names(hostile_dir);
+    test_iso_stage_refuses_xb_folder_names(hostile_dir);
+    test_iso_stage_never_replaces_an_existing_file(hostile_dir);
+#if defined(_WIN32) || defined(_WIN64)
+    test_iso_stage_refuses_8dot3_alias(hostile_dir);
+#endif
     test_iso_stage_bounds_duplicate_compares(hostile_dir);
     test_iso_stage_write_failures_are_named(hostile_dir);
     test_iso_extract_file_matches_reader(hostile_dir);
