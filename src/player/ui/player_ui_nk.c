@@ -1466,6 +1466,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.launcher_music_value = player_ui_music_row_value(app->settings.launcher_music,
                                                            player_ui_music_state(player->music));
     model.music_volume = app->settings.launcher_music_volume;
+    model.save_backup_keep = app->settings.save_backup_keep;
     model.game_music = app->settings.launcher_game_music;
     model.launcher_fullscreen = app->settings.launcher_fullscreen;
     model.nickname = app->settings.nickname;
@@ -2639,7 +2640,8 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
 static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
-        NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_ADD), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_REMOVE)
+        NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_ADD), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_REMOVE),
+        NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_LAUNCH)
     };
     char folder[NK_MAX_PATH];
     uint64_t bytes = 0u;
@@ -4876,11 +4878,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The data folder notice (#324), the library file's notice and the one summary of files
-           dropped together (#2007), in that order. */
-        const char *notices[3] = {app->data_folder_notice, app->library_notice, app->drop_notice};
+        const char *notices[] = {
+            app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
+            app->data_folder_notice, app->library_notice, app->drop_notice
+        };
         player->library_notice[0] = '\0';
-        for (size_t i = 0u; i < 3u; ++i) {
+        for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
             if (notices[i][0] == '\0') continue;
             size_t used = strlen(player->library_notice);
             snprintf(player->library_notice + used, sizeof(player->library_notice) - used, "%s%s",

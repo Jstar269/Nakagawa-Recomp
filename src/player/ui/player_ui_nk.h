@@ -707,6 +707,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, /* launcher background music (#2207) */
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
+    PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP,
     PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC, /* the open game page's SND0.AT3 clip */
     PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY,         /* opens Settings > Online play (#1139) */
     PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY,       /* Off: opens the card; On: turns it off */
@@ -834,6 +836,7 @@ typedef struct {
     bool launcher_music;
     const char *launcher_music_value;
     int music_volume;
+    int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
@@ -1415,6 +1418,8 @@ enum {
     PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC = 0x4557u,   /* Settings: launcher music on or off */
     PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN = 0x4558u,
     PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP = 0x4559u,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x4590u,
+    PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x4591u,
     PLAYER_UI_ID_SETTINGS_GAME_MUSIC = 0x455Eu,       /* Settings: a game's own clip on its page */
     PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE = 0x455Au,   /* a title's Enhanced page: Texture pack folder */
     PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE = 0x455Bu,   /* a title's Enhanced page: Remove texture pack */

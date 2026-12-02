@@ -16846,8 +16846,165 @@ static void assert_package_launch_root_is_the_saves_page_folder(const GameRecord
            "<saves>/<DISC_ID>, with no layout record, MOVING and READY PASS\n");
 }
 
+/* The production launch route starts a synthetic child that writes to its
+   Memory Stick. Remove that child marker after each run to isolate each edit. */
+static void saves_test_launch(PlayerApp *app, const char *folder) {
+    assert(player_app_launch_game(app, 0));
+    assert(app->is_game_running);
+    assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+    app->launch_time_ms = 1000;
+    assert(player_app_monitor_game_session(app, 1500));
+    assert(!app->is_game_running);
+    char marker[NK_MAX_PATH * 2];
+    removal_test_path(marker, sizeof(marker), folder, "f511_repeat.marker", NULL, NULL);
+    assert(nk_remove_utf8(marker) == 0);
+}
+
+static void test_automatic_launch_save_backups(const char *self) {
+    char scratch[NK_MAX_PATH], iso[NK_MAX_PATH], data[NK_MAX_PATH], child_log[NK_MAX_PATH];
+    char slot[NK_MAX_PATH];
+    char settings[NK_MAX_PATH], saves[NK_MAX_PATH], backups[NK_MAX_PATH], bin[NK_MAX_PATH];
+    removal_test_path(scratch, sizeof(scratch), native_test_get_root(), "auto-save", NULL, NULL);
+    assert(nk_platform_set_app_data_dir_override(scratch));
+    assert(nk_platform_mkdir_p(scratch));
+    removal_test_path(iso, sizeof(iso), scratch, "automatic-save-test.iso", NULL, NULL);
+    removal_test_path(data, sizeof(data), scratch, "tests", "fixtures", "profile_zero");
+    assert(nk_platform_mkdir_p(data));
+    write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    removal_test_path(child_log, sizeof(child_log), scratch, "auto-backup-child.txt", NULL, NULL);
+    removal_test_path(settings, sizeof(settings), scratch, "auto-backup-settings.json", NULL, NULL);
+
+    NkTitleEntrySnapshot title = {0};
+    assert(nk_title_catalog_find_by_id("synthetic-allegrex-v1", &title));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", title.entry.primary_disc_id);
+    snprintf(entry.title_id, sizeof(entry.title_id), "%s", title.entry.id);
+    snprintf(entry.title_name, sizeof(entry.title_name), "Automatic saves fixture");
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    entry.status = NK_STATUS_IDENTIFIED;
+    nk_title_catalog_snapshot_release(&title);
+    assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 1);
+    player_app_set_runtime_root(app, scratch);
+    app->launch_headless = true;
+    char source[512];
+    snprintf(source, sizeof(source),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    write_runtime_package_fixture_with_source_media(
+        scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, source);
+    assert(player_app_save_folder(&app->games[0], saves, sizeof(saves)));
+    assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
+    assert(native_test_path_within(saves, native_test_get_root()));
+    assert(native_test_path_within(backups, native_test_get_root()));
+    bool had_report_env, had_memstick_env;
+    char *old_report_env = capture_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", &had_report_env);
+    char *old_memstick_env = capture_environment_value("SR_MEMSTICK", &had_memstick_env);
+    set_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", child_log);
+    set_environment_value("SR_MEMSTICK", "");
+
+    /* A settings file made before this option still gets the default. */
+    write_text_file(settings, "{\"schema_version\": 2}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    saves_test_make_save(saves, "first save");
+    removal_test_path(slot, sizeof(slot), saves, "PSP", "SAVEDATA", "SVB01883DATA00");
+    removal_test_path(bin, sizeof(bin), slot, "DATA.BIN", NULL, NULL);
+    saves_test_launch(app, saves);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    PlayerSaveBackup list[8];
+    assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 1u);
+    assert(saves_test_zip_names_under(list[0].path, saves) == 5u);
+    saves_test_launch(app, saves);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    puts("AUTO_SAVE_BACKUP deduplication PASS");
+
+    char renamed[NK_MAX_PATH];
+    removal_test_path(renamed, sizeof(renamed), slot, "RENAMED.BIN", NULL, NULL);
+    assert(nk_rename_utf8(bin, renamed) == 0);
+    saves_test_launch(app, saves);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    char manual[NK_MAX_PATH], error[384];
+    assert(player_app_back_up_saves(app, 0, "20260101-000000", PLAYER_SAVE_BACKUP_MANUAL,
+                                   manual, sizeof(manual), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(player_app_back_up_saves(app, 0, "20260101-000000", PLAYER_SAVE_BACKUP_BEFORE_ADD,
+                                   NULL, 0, error, sizeof(error)) == PLAYER_SAVES_DONE);
+
+    /* Keep the last three. Keep the legacy archive types through rotation. */
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 3}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    for (int i = 0; i < 5; ++i) {
+        char version[32];
+        snprintf(version, sizeof(version), "version %d", i);
+        write_text_file(renamed, version);
+        saves_test_launch(app, saves);
+        assert(saves_test_has_text(renamed, version));
+        assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+    }
+    assert(saves_test_entries_containing(backups, "-before-add") == 1u);
+    assert(nk_platform_file_exists(manual));
+    assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 5u);
+    puts("AUTO_SAVE_BACKUP rotation PASS");
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 0}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(player_app_save_settings(app, settings) == NK_OK);
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    write_text_file(renamed, "while disabled");
+    saves_test_launch(app, saves);
+    PlayerSaveBackup after[8];
+    assert(player_app_list_save_backups(app, 0, after, 8, NULL) == 5u);
+    assert(strcmp(list[0].path, after[0].path) == 0);
+    puts("AUTO_SAVE_BACKUP off PASS");
+
+    /* The retained newest ZIP is offered to Restore and brings its bytes back. */
+    char kept[NK_MAX_PATH];
+    assert(player_app_restore_saves(app, 0, list[0].path, "20260101-000001", kept,
+                                    sizeof(kept), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(saves_test_has_text(renamed, "version 4"));
+    puts("AUTO_SAVE_BACKUP restore PASS");
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 1}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    write_text_file(renamed, "changed before a failed backup");
+#if defined(NK_SAVES_TEST_SEAMS)
+    player_saves_test_fail_rename(1);
+    size_t failures_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+    saves_test_launch(app, saves);
+    player_saves_test_fail_rename(0);
+    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
+    assert(saves_test_entries_containing(backups, ".part") == 0u);
+    assert(saves_test_has_text(renamed, "changed before a failed backup"));
+    puts("AUTO_SAVE_BACKUP nonfatal failure PASS");
+    saves_test_launch(app, saves);
+    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+#endif
+
+    restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
+    restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);
+    free(old_memstick_env);
+    free(old_report_env);
+    free(app);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+}
+
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
+        native_test_create_root("automatic-save-backups");
+        native_test_isolate_user_data_roots();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
+        test_automatic_launch_save_backups(self);
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
         return repeat_launch_child_mode();
     }
@@ -16958,6 +17115,7 @@ int main(int argc, char **argv) {
     test_boot_event_file_is_deleted_under_non_ascii_folder();
     test_user_identity_is_redacted_in_utf8();
     test_saves_back_up_restore_and_add();
+    test_automatic_launch_save_backups(self_executable);
     test_launch_title_names_one_game();
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();
