@@ -1065,6 +1065,61 @@ class TestProductionSmokePackage(unittest.TestCase):
         scratch_dirs = list(safe_build_root.glob(".build-*"))
         self.assertEqual(len(scratch_dirs), 0)
 
+    def test_a_title_scale_import_list_still_gets_a_package(self):
+        # #3362: Ape Escape Academy lists 139,476 per-module import rows (59 modules of
+        # 2,364 NIDs), a 26 MB build report that the planner refused after the build with
+        # PACKAGE_REPORT_TOO_LARGE. The report folds them to one row per distinct import.
+        required = ("mingw32-make", "gcc", "pwsh")
+        if not all(shutil.which(name) for name in required):
+            self.skipTest("WINDOWS_ONLY: the production package route requires mingw32-make, gcc, and pwsh")
+        self.skip_if_sdl3_toolchain_unavailable()
+        real_make_input_images = title_codegen_plan._make_input_images
+        scale_rows = [
+            {
+                "boundary": f"PSP import main:0x{nid:08x}",
+                "module": f"{module:03d}_module.bin",
+                "library": "main",
+                "nid": f"0x{nid:08x}",
+                "name": None,
+                "classification": "missing",
+                "status": "in the works",
+                "tracking_issue": 308,
+            }
+            for module in range(59)
+            for nid in range(0x200000, 0x200000 + 2364)
+        ]
+        self.assertGreater(
+            len(package_cache.canonical_json(scale_rows).encode("utf-8")), 20 * 1024 * 1024)
+
+        def with_title_scale_imports(*args, **kwargs):
+            sources, summary, imports, diagnostics = real_make_input_images(*args, **kwargs)
+            return sources, summary, imports + scale_rows, diagnostics
+
+        with mock.patch.object(title_codegen_plan, "_make_input_images",
+                               side_effect=with_title_scale_imports):
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=self.build_dir,
+            )
+        report_path = self.build_dir / "build-report.json"
+        self.assertLess(report_path.stat().st_size, package_cache.MAX_BUILD_REPORT_JSON_BYTES)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        imports = report["unsupported"]["imports"]
+        self.assertEqual(set(report["unsupported"]), {"imports", "instructions", "regions"})
+        self.assertEqual(len(imports), report["coverage"]["unsupported_import_distinct_count"])
+        self.assertEqual(report["coverage"]["unsupported_import_rows_omitted"], 0)
+        self.assertGreaterEqual(report["coverage"]["unsupported_import_count"], len(scale_rows))
+        self.assertGreaterEqual(len(imports), 2364)
+        scale_nids = {row["nid"] for row in scale_rows}
+        listed_scale = [row for row in imports if row["nid"] in scale_nids]
+        self.assertEqual(len(listed_scale), 2364)
+        self.assertEqual({row["module_count"] for row in listed_scale}, {59})
+        valid, reason = package_cache.validate_package_cache(self.build_dir)
+        self.assertTrue(valid, reason)
+
     def test_package_builds_to_spaced_destination_via_short_path_provider(self):
         required = ("mingw32-make", "gcc", "pwsh")
         if not all(shutil.which(name) for name in required):

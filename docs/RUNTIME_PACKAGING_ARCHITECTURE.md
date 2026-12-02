@@ -298,9 +298,17 @@ therefore bounds it at 4194304 bytes and 262144 structural nodes instead of the
 1 MiB ceiling that applies to `package.json`, the completion manifest and the
 title input identity record, and the planner refuses to write a report larger
 than that ceiling rather than leaving it to fail validation. The native runtime
-validator still caps the same artifact at 262144 bytes, so a report between the
-two sizes builds but is rejected there with `build-report.json is larger than
-the supported JSON limit`; raising that native cap is a separate open gap.
+validator caps the same artifact at the same 4 MiB (`NK_BUILD_REPORT_MAX_BYTES`).
+
+`unsupported.imports` lists one row per distinct import (library, NID, name and
+classification), not one per importing module: a game of dozens of modules imports
+the same few thousand NIDs from each, and the per-module list was 26 MB for one
+measured title (139,543 rows, 2,427 distinct, #3362). Each row carries
+`module_count`, how many modules import it, in place of the per-module `module`
+field. The list is cut at 8192 rows (`MAX_REPORT_IMPORT_ROWS`);
+`coverage.unsupported_import_count` still counts the per-module records,
+`coverage.unsupported_import_distinct_count` the distinct imports, and
+`coverage.unsupported_import_rows_omitted` those the cut left out.
 
 This package command still requires the developer toolchain. It takes a plain
 executable and does not unwrap a disc itself; `tools/nk_cli.py build-package
