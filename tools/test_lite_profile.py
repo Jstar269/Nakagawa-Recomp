@@ -114,6 +114,8 @@ int main(int argc, char **argv) {
 
 
 def _harness(tmp: Path) -> Path:
+    if CC is None:
+        raise unittest.SkipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
     source = tmp / "lite_profile_harness.c"
     source.write_text(HARNESS, encoding="utf-8")
     exe = tmp / "lite_profile_harness.exe"
