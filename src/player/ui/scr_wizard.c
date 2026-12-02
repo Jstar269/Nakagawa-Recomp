@@ -539,7 +539,11 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             }
             wizard_text(ui, 1u, safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
                         NK_UI_TYPE_TITLE, theme->paper);
-            wizard_text(ui, 2u, model->summary_line, NK_UI_TYPE_DATA, theme->muted);
+            if (model->summary_line != NULL && model->summary_line[0] != '\0') {
+                NkUiTextStyle summary = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                summary.wrap = true;
+                nk_ui_text(ui, WIZ_ID_TEXT + 2u, model->summary_line, &summary);
+            }
             wizard_text(ui, 3u,
                         model->runtime_ready
                             ? NK_UI_STR(WIZARD_READY_NOTE)

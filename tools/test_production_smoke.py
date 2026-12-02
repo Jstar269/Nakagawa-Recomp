@@ -32,6 +32,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import analyze  # noqa: E402
+import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
 import nk_cli  # noqa: E402
 import prxload  # noqa: E402
@@ -1064,6 +1065,61 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertNotIn(".build-", report_text)
         scratch_dirs = list(safe_build_root.glob(".build-*"))
         self.assertEqual(len(scratch_dirs), 0)
+
+    def test_a_title_scale_import_list_still_gets_a_package(self):
+        # #3362: Ape Escape Academy lists 139,476 per-module import rows (59 modules of
+        # 2,364 NIDs), a 26 MB build report that the planner refused after the build with
+        # PACKAGE_REPORT_TOO_LARGE. The report folds them to one row per distinct import.
+        required = ("mingw32-make", "gcc", "pwsh")
+        if not all(shutil.which(name) for name in required):
+            self.skipTest("WINDOWS_ONLY: the production package route requires mingw32-make, gcc, and pwsh")
+        self.skip_if_sdl3_toolchain_unavailable()
+        real_make_input_images = title_codegen_plan._make_input_images
+        scale_rows = [
+            {
+                "boundary": f"PSP import main:0x{nid:08x}",
+                "module": f"{module:03d}_module.bin",
+                "library": "main",
+                "nid": f"0x{nid:08x}",
+                "name": None,
+                "classification": "missing",
+                "status": "in the works",
+                "tracking_issue": 308,
+            }
+            for module in range(59)
+            for nid in range(0x200000, 0x200000 + 2364)
+        ]
+        self.assertGreater(
+            len(package_cache.canonical_json(scale_rows).encode("utf-8")), 20 * 1024 * 1024)
+
+        def with_title_scale_imports(*args, **kwargs):
+            sources, summary, imports, diagnostics = real_make_input_images(*args, **kwargs)
+            return sources, summary, imports + scale_rows, diagnostics
+
+        with mock.patch.object(title_codegen_plan, "_make_input_images",
+                               side_effect=with_title_scale_imports):
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=self.build_dir,
+            )
+        report_path = self.build_dir / "build-report.json"
+        self.assertLess(report_path.stat().st_size, package_cache.MAX_BUILD_REPORT_JSON_BYTES)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        imports = report["unsupported"]["imports"]
+        self.assertEqual(set(report["unsupported"]), {"imports", "instructions", "regions"})
+        self.assertEqual(len(imports), report["coverage"]["unsupported_import_distinct_count"])
+        self.assertEqual(report["coverage"]["unsupported_import_rows_omitted"], 0)
+        self.assertGreaterEqual(report["coverage"]["unsupported_import_count"], len(scale_rows))
+        self.assertGreaterEqual(len(imports), 2364)
+        scale_nids = {row["nid"] for row in scale_rows}
+        listed_scale = [row for row in imports if row["nid"] in scale_nids]
+        self.assertEqual(len(listed_scale), 2364)
+        self.assertEqual({row["module_count"] for row in listed_scale}, {59})
+        valid, reason = package_cache.validate_package_cache(self.build_dir)
+        self.assertTrue(valid, reason)
 
     def test_package_builds_to_spaced_destination_via_short_path_provider(self):
         required = ("mingw32-make", "gcc", "pwsh")
@@ -3070,6 +3126,102 @@ class TestSanitizedBringup(unittest.TestCase):
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
 
+    _CLEAN_END_FRAMES = (
+        "BOOT_EVENT phase=window_ready backend=offscreen\n"
+        "BOOT_EVENT phase=frame_present backend=offscreen frame=1\n"
+        "HOST_PRESENT_SUBMITTED f=1 buf=0x04000000 fmt=3 stride=512\n"
+    )
+
+    def test_a_clean_exit_after_frames_is_named_by_how_it_ended(self):
+        """#3382: a run that presented frames and exited with status 0 says why, from the
+        runtime's own line, instead of passing with no cause named."""
+        cases = (
+            ("GAMELOG: Guest requested exit (sceKernelExitGame()) uid=0x111 ra=0x08800010 "
+             "pc=0x08800020 sp=0x09fbfac0\n", "GUEST_EXIT_REQUESTED", "the game asked to exit"),
+            ("GUEST_THREADS_ENDED: every guest thread has ended; nothing is left to run\n",
+             "GUEST_THREADS_ENDED", "every one of the game's threads ended"),
+            ("GUEST_THREADS_ASLEEP: 1 guest thread(s) sleep and nothing left can wake one; "
+             "nothing is left to run\n", "GUEST_THREADS_ASLEEP", "went to sleep"),
+        )
+        for index, (line, code, words) in enumerate(cases):
+            with self.subTest(code=code):
+                status, report = self._run_case(case_name=f"clean-end-{index}",
+                                                launch_output=self._CLEAN_END_FRAMES + line)
+                self.assertEqual(status, 1)
+                self.assertEqual(report["failure_class"], code)
+                self.assertEqual(report["exit_classification"], "EXITED_ZERO")
+                self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
+                self.assertEqual(report["presentation"]["status"], "FRAME_SUBMITTED")
+                self.assertEqual(report["issue_numbers"], [308])
+                summary = nk_cli._bringup_human_summary(report)
+                self.assertIn(words, summary)
+                self.assertNotRegex(summary, r"#[0-9]+")
+                nk_cli.validate_bringup_report(report)
+        # A clean exit after frames that names none of these still passes.
+        status, report = self._run_case(case_name="clean-end-plain",
+                                        launch_output=self._CLEAN_END_FRAMES)
+        self.assertEqual((status, report["failure_class"]), (0, "NONE"))
+        # A run its budget ended was still live: it passes as before.
+        status, report = self._run_case(
+            case_name="clean-end-budget",
+            launch_output=(self._CLEAN_END_FRAMES
+                           + "GUEST_THREADS_ENDED: every guest thread has ended; nothing is left to run\n"
+                           + "BOOT_EVENT phase=exit_at_vblank vblanks=600 (SR_EXIT_AT_VBLANK=600)\n"),
+        )
+        self.assertEqual((status, report["failure_class"], report["exit_classification"]),
+                         (0, "NONE", "RUN_BUDGET_ENDED"))
+        # Before the display was set up, the earlier boundary keeps its name.
+        status, report = self._run_case(
+            case_name="clean-end-before-display",
+            launch_output="GUEST_THREADS_ENDED: every guest thread has ended; nothing is left to run\n",
+            flight_events=[{"class": "hle", "kind": 1, "arg0": 0x446D8DE6}],
+        )
+        self.assertEqual(report["failure_class"], "EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP")
+
+    def test_a_guest_deadlock_is_a_named_runtime_stop(self):
+        """#3382: the scheduler's GUEST_DEADLOCK ends the run with a failure status and is read
+        through the named-stop grammar, after frames or before any."""
+        line = ("GUEST_DEADLOCK: 2 guest thread(s) wait and nothing the runtime runs can wake one; "
+                "the run stops here (#3382)\n"
+                "--- threads (2) cur=-1 tick=7 ---\n")
+        for index, output in enumerate((self._CLEAN_END_FRAMES + line, line)):
+            with self.subTest(frames=index == 0):
+                status, report = self._run_case(case_name=f"deadlock-{index}", launch_code=12,
+                                                launch_output=output)
+                self.assertEqual(status, 1)
+                self.assertEqual(report["failure_class"], "RUNTIME_SEMANTIC_BOUNDARY")
+                self.assertEqual(report["runtime_boundary"], "GUEST_DEADLOCK")
+                self.assertEqual(report["exit_classification"], "EXITED_NONZERO")
+                summary = nk_cli._bringup_human_summary(report)
+                self.assertIn("the game deadlocked", summary)
+                self.assertNotIn("not supported yet", summary)
+                nk_cli.validate_bringup_report(report)
+
+    def test_the_scheduler_end_lines_are_the_ones_the_bringup_reads(self):
+        """The runtime's own format strings (src/rt/sched.c), rendered, are what the bring-up
+        names: a change to either side that breaks the other fails here."""
+        source = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
+        rendered: dict[str, list[str]] = {}
+        for match in re.finditer(r'fprintf\(stderr,\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', source):
+            text = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1)))
+            tag = text.split(":", 1)[0]
+            if tag not in {"GUEST_DEADLOCK", "GUEST_THREADS_ENDED", "GUEST_THREADS_ASLEEP"}:
+                continue
+            text = text.replace("\\n", "\n")
+            text = re.sub(r"%[-0-9.]*[dus]",
+                          lambda conversion: "live" if conversion.group().endswith("s") else "2",
+                          text)
+            rendered.setdefault(tag, []).append(text)
+        self.assertEqual({tag: len(lines) for tag, lines in rendered.items()},
+                         {"GUEST_DEADLOCK": 2, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
+        for text in rendered["GUEST_DEADLOCK"]:
+            self.assertEqual(nk_cli.runtime_stop(text), ("BOUNDARY", "GUEST_DEADLOCK"), text)
+        self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ENDED"][0]), "ended")
+        self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ASLEEP"][0]), "asleep")
+        for tag in ("GUEST_THREADS_ENDED", "GUEST_THREADS_ASLEEP"):
+            self.assertIsNone(nk_cli.runtime_stop(rendered[tag][0]), tag)
+        self.assertIn('"GAMELOG: Guest requested exit (sceKernelExitGame()) uid=', hle_sources.text())
+
     def test_zero_exit_after_hle_before_framebuffer_setup_is_a_named_boundary(self):
         status, report = self._run_case(
             flight_events=[{"class": "hle", "kind": 1, "arg0": 0x446D8DE6}],
@@ -3910,6 +4062,13 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(package[package.index("--psp-header") + 1], str(header))
         self.assertEqual(package[package.index("--reuse-aot-stage") + 1],
                          stage[stage.index("--output-dir") + 1])
+        # Both planner runs hand Make the interpreter running this build, not whatever
+        # `python` is on PATH (#3505). Windows keeps the planner's default, which resolves
+        # to this interpreter through the PATH nk_cli sets there.
+        expected = [] if os.name == "nt" else ["--python-command", sys.executable]
+        for command in (stage, package):
+            at = command.index("--python-command") if "--python-command" in command else len(command)
+            self.assertEqual(command[at:at + 2], expected, command)
         nk_cli.validate_bringup_report(report)
 
     def test_archive_disc_staging_failure_is_a_named_bringup_boundary(self):
