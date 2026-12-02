@@ -365,7 +365,8 @@ uint32_t sdl3vk_take_pad_pulses(void);
 enum {
     SDL3VK_PAUSE_REQUEST_NONE = 0,
     SDL3VK_PAUSE_REQUEST_USER = 1,      /* Esc, F1 or Guide */
-    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2   /* the open gamepad was disconnected */
+    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the open gamepad was disconnected */
+    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
 

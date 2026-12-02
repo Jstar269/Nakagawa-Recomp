@@ -1019,7 +1019,8 @@ static void test_checkpoint_stream(void) {
  * the fake person at request n, as a person who answered the earlier requests before a state was
  * saved would be. Test-only
  * options: userwrite=<frame> writes a user file through the save-state gate before that frame's
- * VBLANK; perturb=<frame> writes one guest word after that frame; hostclock reports the host
+ * VBLANK, and userwrite2=<frame> a second one; novblank=<frame> skips that frame's VBLANK, as a
+ * runtime that falls behind does; perturb=<frame> writes one guest word after that frame; hostclock reports the host
  * clock; hardexit=<frame> stops with _Exit after that frame's VBLANK; crowd=<frame> makes the
  * scheduler report 300 more threads after that frame, more than a checkpoint holds.
  * At a normal end it prints CHILD_FINAL with the machine's state and the live keyboard calls. */
@@ -1037,9 +1038,11 @@ typedef struct {
     int pause;
     int crowd;
     int user_write;
+    int user_write2;
+    int no_vblank;
 } ChildOptions;
 
-static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1, -1};
+static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1, -1, -1, -1};
 
 /* "--rr-child" alone, or followed by ":" and comma-separated options. Returns 0 on a bad one. */
 static int parse_child_options(const char *arg) {
@@ -1060,6 +1063,8 @@ static int parse_child_options(const char *arg) {
         else if (strncmp(opt, "hardexit=", 9) == 0) g_child.hard_exit = atoi(opt + 9);
         else if (strncmp(opt, "crowd=", 6) == 0) g_child.crowd = atoi(opt + 6);
         else if (strncmp(opt, "userwrite=", 10) == 0) g_child.user_write = atoi(opt + 10);
+        else if (strncmp(opt, "userwrite2=", 11) == 0) g_child.user_write2 = atoi(opt + 11);
+        else if (strncmp(opt, "novblank=", 9) == 0) g_child.no_vblank = atoi(opt + 9);
         else if (strcmp(opt, "extra") == 0) g_child.osk_extra = 1;
         else if (strcmp(opt, "osk-unavailable") == 0) g_child.osk_unavailable = 1;
         else if (strncmp(opt, "pad=", 4) == 0) g_child.pad_seed = (unsigned)atoi(opt + 4);
@@ -1159,7 +1164,8 @@ static int rr_child(void) {
         /* userwrite=<frame>: the guest writes a user file before this VBLANK, through the gate
          * every Memory Stick, savedata and registry write passes (replay_checkpoint.h). */
         if ((int)f == g_child.user_write) sr_savestate_user_write("test-write");
-        sr_replay_checkpoint_vblank(f);
+        if ((int)f == g_child.user_write2) sr_savestate_user_write("test-write-2");
+        if ((int)f != g_child.no_vblank) sr_replay_checkpoint_vblank(f);
         if ((int)f == hard_exit) {
             fflush(stderr);
             _Exit(0);
@@ -2008,6 +2014,54 @@ static void test_save_load(void) {
           "the second load asked the person: %s", line);
     free(log);
 
+    /* A save on the frame where a load ends: that frame's checkpoint was noted when the load
+     * checked it, and the save writes it once, not twice. */
+    remove(SS_FILE);
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE12);
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "12");
+    rr_opt("person=2");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "LOADSTATE_COMPLETE frame=12 ") != NULL && strstr(log, "SAVESTATE_SAVED frame=12 bytes=") != NULL,
+          "save on the load's last frame: exit %d: %.400s", st, log);
+    free(log);
+    payload = ss_payload(SS_FILE);
+    CHECK(payload && ss_count(payload, "\nNKCKPT v=1 frame=") == 1u,
+          "a save on the load's last frame holds its checkpoint %u times",
+          payload ? ss_count(payload, "\nNKCKPT v=1 frame=") : 0u);
+    free(payload);
+    (void)remove(SS_FILE);
+
+    /* A load of a state that holds an abandoned request keeps that abandon in its own recording,
+     * so a state saved from it still holds it. */
+    rr_env("", "");
+    set_env("SR_LOADSTATE", SS_STATE20);
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "22");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "LOADSTATE_COMPLETE frame=20 ") != NULL && strstr(log, "SAVESTATE_SAVED frame=22 bytes=") != NULL,
+          "save after loading the frame-20 state: exit %d: %.400s", st, log);
+    free(log);
+    payload = ss_payload(SS_FILE);
+    CHECK(payload && strstr(payload, "request=2 pending=3 result=abandoned") != NULL,
+          "a state saved after a load lost the loaded state's abandon");
+    free(payload);
+    (void)remove(SS_FILE);
+
+    /* Two save frames a skipped VBLANK passed over are one save, at the VBLANK that follows. */
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "5,6");
+    rr_opt("novblank=5");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_SAVED frame=6 bytes=") != NULL &&
+              strstr(log, "SAVESTATE_SAVED frame=7 ") == NULL,
+          "two save frames over a skipped VBLANK: exit %d: %.400s", st, log);
+    free(log);
+    (void)remove(SS_FILE);
+    rr_env("", "");
+
     /* A save while the on-screen keyboard is open is refused, and the run goes on unchanged. */
     remove(SS_FILE);
     rr_env("", "");
@@ -2115,6 +2169,12 @@ static void test_save_load(void) {
               strstr(log, "SAVESTATE_SAVED") == NULL,
           "save after a user-file write: exit %d: %.400s", st, log);
     free(log);
+    rr_opt("userwrite2=8");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=user-file-write frame=12 detail=the game wrote the Memory "
+                                 "Stick or a user file (test-write) at frame 4;") != NULL,
+          "save after two user-file writes names the first: exit %d: %.400s", st, log);
+    free(log);
     {
         FILE *left = fopen(SS_FILE, "rb");
         CHECK(left == NULL, "a save refused for a user-file write wrote %s", SS_FILE);
@@ -2157,6 +2217,7 @@ static void test_save_load(void) {
                 {"an empty recording", "LOADSTATE_REFUSED reason=segment-payload "},
                 {"a NUL inside the recording", "LOADSTATE_REFUSED reason=segment-payload "},
                 {"a recording that ends after its last checkpoint", "LOADSTATE_REFUSED reason=not-a-state "},
+                {"a recording with no end line", "LOADSTATE_REFUSED reason=not-a-state "},
             };
             for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
                 size_t len = n;
@@ -2166,7 +2227,11 @@ static void test_save_load(void) {
                 else {
                     CHECK(n > sizeof end12 && strcmp(edited + n - (sizeof end12 - 1u), end12) == 0,
                           "the state does not end at frame 12");
-                    edited[n - 3u] = '2'; /* "frame=12\n" -> "frame=22\n" */
+                    if (i == 2u) edited[n - 3u] = '2'; /* "frame=12\n" -> "frame=22\n" */
+                    else {
+                        len = n - (sizeof end12 - 2u); /* the recording without its NKREC_END line */
+                        edited[len] = '\0';
+                    }
                 }
                 CHECK(ss_restate(SS_STATE12, SS_EDIT, edited, len), "restate %s", cases[i].what);
                 rr_env("", "");
@@ -2209,6 +2274,22 @@ static void test_save_load(void) {
     log = rr_run(&st);
     CHECK(st == 1 && strstr(log, "SR_SAVESTATE_AT: invalid value '12,9'") != NULL, "a descending SR_SAVESTATE_AT: exit %d: %.300s",
           st, log);
+    free(log);
+    set_env("SR_SAVESTATE_AT", "12,12");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_SAVESTATE_AT: invalid value '12,12'") != NULL,
+          "a repeated SR_SAVESTATE_AT frame: exit %d: %.300s", st, log);
+    free(log);
+    /* Eight frames is the most it takes; all eight here fall after the run ends. */
+    set_env("SR_SAVESTATE_AT", "900001,900002,900003,900004,900005,900006,900007,900008");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "SR_SAVESTATE_AT: invalid value") == NULL,
+          "eight SR_SAVESTATE_AT frames: exit %d: %.300s", st, log);
+    free(log);
+    set_env("SR_SAVESTATE_AT", "900001,900002,900003,900004,900005,900006,900007,900008,900009");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_SAVESTATE_AT: invalid value") != NULL,
+          "nine SR_SAVESTATE_AT frames: exit %d: %.300s", st, log);
     free(log);
 
     free(stream_a);

@@ -72,6 +72,25 @@
       }
     },
     {
+      "path": ".devcontainer/Dockerfile",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "contributor-onboarding-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": ".devcontainer/devcontainer.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".editorconfig",
       "classification": "reviewed_configuration",
       "evidence": {
@@ -104,6 +123,14 @@
       }
     },
     {
+      "path": ".github/ISSUE_TEMPLATE/ace_mode_proposal.yml",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
       "classification": "reviewed_configuration",
       "evidence": {
@@ -121,6 +148,14 @@
     },
     {
       "path": ".github/ISSUE_TEMPLATE/feature_request.yml",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/game_report.yml",
       "classification": "reviewed_configuration",
       "evidence": {
         "source": "configuration review",
@@ -22303,6 +22338,14 @@
       }
     },
     {
+      "path": "tools/test_timing_package.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_title_catalog.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -22704,6 +22747,17 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "c-gap-elf-prx-import",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/timing_package.py",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "rescale-k-core-3291-20261201",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null

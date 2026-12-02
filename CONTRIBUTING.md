@@ -4,6 +4,14 @@ Thanks for helping with Nakagawa Recomp. This page is the short path to a first 
 The rules it links to decide whether a change can land, so read them once. To maintain a fork of
 your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.md).
 
+## Three ways to help
+
+- **Report a game.** Try a game you own. Use the [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml) to tell us how far it got. You do not need to set up development tools.
+- **Fix something small.** Pick a [good first issue](https://github.com/Jstar269/Nakagawa-Recomp/labels/good%20first%20issue). Check that nobody has taken it and leave a comment to claim it. Follow [Contributing without a game disc](#contributing-without-a-game-disc) to try the checks.
+- **Make a game's Ace Mode.** Start with the [Ace Mode or mod proposal form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=ace_mode_proposal.yml). List what you want to improve in the game. Read the [enhancement rules](docs/ENHANCEMENT_CONTRACT.md) before writing the mod.
+
+[Open in Codespaces](https://codespaces.new/Jstar269/Nakagawa-Recomp) for a ready-to-use Linux setup ([container settings](.devcontainer/devcontainer.json), [tool list](.devcontainer/Dockerfile)).
+
 ## Start here
 
 1. **Set up.** Follow [docs/SETUP.md](docs/SETUP.md), the authoritative development baseline. Build

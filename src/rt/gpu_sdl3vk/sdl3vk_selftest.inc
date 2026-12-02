@@ -963,11 +963,35 @@ int sdl3vk_pause_input_selftest(void) {
     sdl3vk_analog(&tlx, &tly);
     PAUSE_CHECK(tlx == 128u && tly == 128u, "touch cancel did not return stick to centre");
 
+    /* Moving to the background pauses the guest and treats the window as minimized (#3444). */
+    SDL_Event bg;
+    memset(&bg, 0, sizeof(bg));
+    bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    (void)pause_test_sample();
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_BACKGROUND,
+                "entering background did not ask for a pause");
+    PAUSE_CHECK(sdl3vk_window_minimized() == 1,
+                "backgrounded app did not report window minimized");
+    bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    (void)pause_test_sample();
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "a second background event asked for a second pause");
+    bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    (void)pause_test_sample();
+    PAUSE_CHECK(sdl3vk_window_minimized() == 0,
+                "returning to foreground left window minimized");
+
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     nk_input_gate_init(&s_gate);
     nk_touch_controls_reset(&s_touch);
     s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+    s_app_background = 0;
+    s_surface_lost = 0;
+    s_surface_proven = 0;
     s_button_pulse = s_pad_pulse = 0;
     s_buttons = 0;
     s_lx = s_ly = 128;

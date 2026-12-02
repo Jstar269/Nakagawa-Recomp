@@ -1815,8 +1815,11 @@ static bool aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
 
 static void pause_request_latch(int request) {
     if (s_claim_sink) return;
-    /* The person's own request wins over the pad-lost one if both arrive together. */
-    if (s_pause_request != SDL3VK_PAUSE_REQUEST_USER) s_pause_request = request;
+    /* Priority: the person's own request > pad-lost > background. */
+    if (s_pause_request == SDL3VK_PAUSE_REQUEST_USER) return;
+    if (s_pause_request == SDL3VK_PAUSE_REQUEST_PAD_LOST &&
+        request == SDL3VK_PAUSE_REQUEST_BACKGROUND) return;
+    s_pause_request = request;
 }
 
 /* The profile key of an SDL mouse button, or NK_HOST_KEY_NONE for a button with none. */
@@ -1859,11 +1862,13 @@ static void poll_input_on_this_stack(void *arg) {
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
-        /* Android destroys the window's surface in the background (#360): nothing is shown
-         * until the app is back, and the surface is replaced then. */
+        /* Android destroys the window's surface in the background (#360, #3444): pause the
+         * guest, audio and clock so nothing keeps running invisibly, and replace the surface
+         * once the app returns to the foreground. */
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
             nk_touch_controls_reset(&s_touch);
+            if (!s_app_background) pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
             s_app_background = 1;
             s_surface_lost = 1;
             s_surface_proven = 1;
@@ -3575,7 +3580,7 @@ int sdl3vk_window_minimized(void) {
 #ifdef SR_VIDEOREC_SELFTEST
     if (s_window_minimized_fault) return 1;
 #endif
-    return s_win && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED) != 0;
+    return s_app_background || (s_win && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED) != 0);
 }
 
 int sdl3vk_fullscreen(void) {
