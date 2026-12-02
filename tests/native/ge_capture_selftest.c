@@ -302,6 +302,8 @@ static void check_run_records(const char *path, const GeState *initial, const Ge
     run.end_addr = first;
     run.flags = 0u;                                             /* an end with no end recorded */
     assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
+    run.end_addr = 0u;                                          /* a count with no end recorded */
+    assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
 
     /* The same fixture as version 2 wrote it: the old magic and version, no run records. */
     uint8_t *old = (uint8_t *)malloc((size_t)size);
@@ -332,8 +334,22 @@ static void check_run_records(const char *path, const GeState *initial, const Ge
     old[8] = 4;
     write_file(path, old, size, old, 0);            /* a version this build does not know */
     assert(!ge_capture_load(path, &f));
+    old[7] = '2';
+    old[8] = 1;
+    write_file(path, old, runs_at, old + runs_at + runs_size, size - runs_at - runs_size);
+    assert(!ge_capture_load(path, &f));             /* version 2's layout under another version */
     free(old);
     free(bytes);
+
+    /* A run that reached its END recorded no stop address: a later resume whose address spells
+     * word 0 in some mirror goes on from no earlier run of this capture. */
+    assert(ge_capture_begin(path, 10, list, initial, zbuf));
+    ge_capture_note_run_end(0u, 3u);
+    assert(ge_capture_add_resume(0x40000000u));
+    assert(ge_capture_end(final));
+    assert(ge_capture_load(path, &f));
+    assert(f.list_count == 2 && f.runs[0].flags == GE_CAPTURE_RUN_ENDED && f.runs[1].flags == 0u);
+    ge_capture_free(&f);
     remove(path);
 }
 

@@ -489,8 +489,11 @@ gate runs in exactly one part with the command it had in the serial job:
   It also runs the parser mutation fuzzers under AddressSanitizer and UndefinedBehaviorSanitizer
   with recovery off (`make CC=gcc FUZZ_ITERS=5000 fuzz-parsers`, audit finding F-6cc53528): the
   `tests/native/test_fuzz_parsers.c` harness from its fixed seed with its per-stage caps, then
-  the PSMF producer and media selftests' mutation loops at the same depth. The run is bounded
-  and deterministic and reads no outside input; `native-core-tests` runs the same harness at 100
+  the PSMF producer and media selftests' mutation loops at the same depth, and the same
+  `fuzz-parsers` suite under clang UBSan in trap mode (`-fsanitize=undefined -fsanitize-trap=all`,
+  #3523), which catches `pointer-overflow` on `NULL + 0` without needing a sanitizer runtime. The
+  run is bounded and deterministic and reads no outside input; `native-core-tests` runs the same
+  harness at 100
   iterations without a sanitizer.
 - `translation`: the HLE, scheduler and dispatch selftests, cosimulation and its mutation
   corpus, the interpreter, VFPU, strbuf and ATRAC3+
@@ -1311,10 +1314,12 @@ joins the step without an edit; a skip that depends on a tool being present (`mi
 `pwsh`) is not a platform condition and is not selected. `tools/test_installer.py` is left out
 because `windows_installer` runs it whole with the pinned compiler. The step passes only on
 unittest's bare `OK`, so a test that skips there too fails it. Two of the tests need 8.3 short
-names, which the runner's temporary volume did not create: the step turns their creation on
-for the volume of a fresh folder under `RUNNER_TEMP` (`fsutil 8dot3name`; the hosted runner is
-elevated), makes the tests' temporary folders there (`TMPDIR`), and stops by name
-(`SHORT_NAMES_UNAVAILABLE`) when a new spaced folder there still has no 8.3 alias. The rest of
+names, so the step makes the tests' temporary folders (`TMPDIR`) on the Windows system volume
+(`SYSTEMDRIVE`), turns their creation on for that volume (`fsutil 8dot3name`; the hosted runner
+is elevated), and stops by name (`SHORT_NAMES_UNAVAILABLE`) when a new spaced folder there still
+has no 8.3 alias. The volume of `RUNNER_TEMP` is not used: on part of the hosted pool it refuses
+the per-volume setting with `Error -2147024846: The request is not supported.`
+(`ERROR_NOT_SUPPORTED`), which stopped the step before any test ran (#3542). The rest of
 those modules, and every other module, runs only in the Linux shards; the full local suite builds the native
 fixtures and takes over an hour on Windows. Make-based tests need a POSIX `sh` on `PATH`
 (MSYS2 `usr/bin` or Git for Windows `bin`).
@@ -2217,7 +2222,8 @@ so can a labeling run that a newer pending run replaced (the workflow's concurre
 keeps one pending run per head). Both fail closed: record the approval by dispatch after
 reviewing the head. An approval dispatch has its own concurrency group, so a later dispatch
 for the same pull request cannot replace it before the record is written. A merge of `main`
-that changes a protected file also changes the digest; re-review it.
+that changes a protected file also changes the digest. Whether it then needs a new review is in
+[After a merge of `main`](#after-a-merge-of-main).
 
 **Re-running.** Every run reads GitHub's state afresh. Only `CI` is a `workflow_run`
 trigger. The provenance workflow cannot be one, because its verifier refuses any other
@@ -2288,6 +2294,42 @@ While each pull request is a Draft the verdict also reports `DRAFT_LIGHT_CI` and
 Python test does not run; mark it Ready (it still cannot merge) to see the test fail.
 
 Record the run links in #373.
+
+### After a merge of `main`
+
+A CI-change approval is the maintainer's decision about the pull request's own CI change. A
+merge of `main` keeps that decision when the pull request's own change keeps the same bytes
+(owner decision, 2026-12-01). The digest covers every protected file of the head, so a merge
+that brings in `main`'s edit of any protected file changes it. The verdict then reports
+`CI_CHANGE_UNAPPROVED` until the approval is recorded for the new head.
+
+The integrator who merged `main` checks the new head, then records the approval:
+
+1. List the protected files the pull request changes at the new head. They are the subjects of
+   the verdict's `CI_CHANGE_UNAPPROVED` findings: the files whose copy differs from `main`'s for
+   a reason other than `main` moving on (`protected_changes`, kind `added`, `deleted` or
+   `modified`).
+2. Compare each with the approved head:
+   `git diff --quiet <approved head> <new head> -- <those files>`. Exit status 0 means every one
+   keeps its bytes and its mode.
+3. If they all do, remove the label, read the new head, apply the label again and dispatch
+   `approve_head_sha=<new head>` (see "Approving a CI change" above). Say in the pull request
+   which head was approved and which files were compared. Nobody asks the maintainer again.
+4. If one differs, because `main` changed the same file or the merge resolution changed it, the
+   approval is withdrawn. The new head gets a review, and the maintainer approves it again by
+   naming the pull request.
+
+A file the pull request changed at the approved head and no longer changes after the merge
+(its copy now equals `main`'s) needs nothing. A file that the merge resolution changed, and the
+pull request did not change at the approved head, differs from the approved head's copy, so
+step 4 applies.
+
+This is a rule for the people and agents who apply the label. The verdict still compares
+digests, so it never treats a merged head as approved before the record for that head exists.
+
+The maintainer may approve the CI changes of several pull requests in one sentence that names
+each of them, such as "approve the CI changes in #A and #B". Each named pull request still
+needs its own independent review at the head that is approved, and its own label and dispatch.
 
 ## Windows hosted runner policy
 
