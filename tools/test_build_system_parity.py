@@ -234,6 +234,52 @@ class BuildSystemParityTests(unittest.TestCase):
                 inside.add(number)
         return inside
 
+    #: mk fragments that link only with one fixed cross linker, never the host's, keyed to that
+    #: linker's driver: a --wrap there needs no host conditional, only that driver's command.
+    FIXED_LINKER_FRAGMENTS = {
+        "mk/lite_3ds.mk": "$(LITE_ARM)-gcc",  # devkitARM's GNU ld, the New 3DS build (#3492)
+    }
+
+    @classmethod
+    def _wrap_problems(cls, relative: str, text: str) -> list[str]:
+        """Each --wrap in *text* that a host whose linker lacks the option could be asked to take."""
+        lines = text.splitlines()
+        inside = cls._make_lines_inside_conditionals(text)
+        driver = cls.FIXED_LINKER_FRAGMENTS.get(relative)
+        problems = []
+        for number, line in enumerate(lines, 1):
+            if "--wrap" not in line.split("#", 1)[0]:
+                continue
+            if driver is not None:
+                start = number
+                while start > 1 and lines[start - 2].rstrip().endswith("\\"):
+                    start -= 1
+                if not lines[start - 1].lstrip().startswith(driver + " "):
+                    problems.append(f"{relative}:{number} passes --wrap outside a {driver} command: "
+                                    f"{line.strip()}")
+            elif number not in inside:
+                problems.append(f"{relative}:{number} passes --wrap outside a host conditional: "
+                                f"{line.strip()}")
+        return problems
+
+    def test_a_fixed_linker_fragment_keeps_its_wraps_in_its_linker_command(self) -> None:
+        """mk/lite_3ds.mk links only with devkitARM's GNU ld, so its wraps need no host
+        conditional, but only that linker's own command may pass one."""
+        continued = " \\"  # a Make line continuation
+        linked = "\n".join(("app.elf: a.o", "\t$(LITE_ARM)-gcc -specs=x.specs" + continued,
+                            "\t\t-Wl,--wrap=exit" + continued, "\t\ta.o -o $@", ""))
+        self.assertEqual(self._wrap_problems("mk/lite_3ds.mk", linked), [])
+        for refused in (
+            "app.elf: a.o\n\t$(CC) -Wl,--wrap=exit a.o -o $@\n",
+            "LITE_WRAPS := -Wl,--wrap=exit\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc a.o -o $@\n\t$(CC) -Wl,--wrap=exit a.o\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc-ar rcs x.a -Wl,--wrap=exit\n",
+        ):
+            with self.subTest(text=refused):
+                self.assertEqual(len(self._wrap_problems("mk/lite_3ds.mk", refused)), 1)
+        # Any other fragment still needs a host conditional for the same command.
+        self.assertEqual(len(self._wrap_problems("mk/selftests.mk", linked)), 1)
+
     def test_ge_patch_tess_malloc_wrap_is_conditional_in_the_makefile(self) -> None:
         """ge-patch-tess-selftest's failing-allocator case links with -Wl,--wrap=malloc, which
         Apple's ld64 and MSVC's linker lack: the Makefile adds it only off a Mac
@@ -255,17 +301,15 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc",
                       choice.group(2))
         # Every --wrap option in the Makefile and the mk fragments sits inside a conditional, so
-        # no host whose linker lacks the option is asked to take one.
+        # no host whose linker lacks the option is asked to take one. A fragment that links only
+        # with one fixed cross linker keeps its wraps in that linker's command instead.
         for path in (ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))):
-            text = path.read_text(encoding="utf-8")
-            inside = self._make_lines_inside_conditionals(text)
-            for number, line in enumerate(text.splitlines(), 1):
-                if "--wrap" not in line.split("#", 1)[0]:
-                    continue
-                with self.subTest(file=path.relative_to(ROOT).as_posix(), line=number):
-                    self.assertIn(number, inside,
-                                  f"{path.relative_to(ROOT).as_posix()}:{number} passes --wrap "
-                                  f"outside a host conditional: {line.strip()}")
+            relative = path.relative_to(ROOT).as_posix()
+            with self.subTest(file=relative):
+                self.assertEqual(self._wrap_problems(relative, path.read_text(encoding="utf-8")), [])
+        for relative in self.FIXED_LINKER_FRAGMENTS:
+            with self.subTest(fixed_linker_fragment=relative):
+                self.assertTrue((ROOT / relative).is_file(), f"{relative} no longer exists")
         # CMake builds no GE patch-tessellation selftest. A future target there must guard its
         # wrap like test_disc_expand's, and this test must learn to read that guard.
         self.assertNotIn("ge_patch_tess_selftest.c", self.cmake_text,
