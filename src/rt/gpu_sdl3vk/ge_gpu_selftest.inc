@@ -4949,9 +4949,11 @@ typedef struct SubmitBatchRun {
     unsigned long long ops, submits, waits, open, snapshots, uploads, wraps, fallbacks;
     unsigned long long snapshot_px;        /* device pixels the snapshot copies moved */
     unsigned long long snapshot_barriers;  /* barrier commands the snapshot copies recorded */
-    /* s_snapbar_probe over the run: image barriers, those weaker than to_layout's, copy ops, and
-     * copy ops that left the target or the snapshot in another layout than its next user's */
+    /* s_snapbar_probe over the run: image barriers, those weaker than to_layout's, copy ops,
+     * copy ops that left the target or the snapshot in another layout than its next user's, and
+     * copies of a region narrower than the image */
     unsigned long long image_barriers, weak_barriers, op_copies, op_target_bad, op_snapshot_bad;
+    unsigned long long part_row_copies;
     double submit_ms, wait_ms, wall_ms;
 } SubmitBatchRun;
 
@@ -4979,6 +4981,7 @@ static int submit_batch_run(const SubmitBatchShape *sh, uint32_t tex, uint32_t c
     out->op_copies = s_snapbar_probe.op_copies - probe0.op_copies;
     out->op_target_bad = s_snapbar_probe.op_target_not_attachment - probe0.op_target_not_attachment;
     out->op_snapshot_bad = s_snapbar_probe.op_snapshot_not_sampled - probe0.op_snapshot_not_sampled;
+    out->part_row_copies = s_snapbar_probe.part_row_copies - probe0.part_row_copies;
     renders = s_cnt_submit - renders;        /* render ops recorded by the list itself */
     out->open = s_cmd_slot ? s_cmd_slot->recorded_ops : 0u;
     GeGpuFbDescriptor da = { 0x04000000u | SB_FBA_A, 3u, 512u, (uint32_t)DRAW_W, FB_H };
@@ -5085,6 +5088,16 @@ static int coherence_run_submit_batch_snapshot(void) {
             fprintf(stderr, "gpu coherence selftest [submit-batch]: cap=%u snapshot copies moved "
                             "%llu px for %llu copies of %llu px: no dirty-box copy\n",
                     cap, run.snapshot_px, run.snapshots, full_px);
+            ok = 0;
+            break;
+        }
+        /* Each copy takes the box's rows whole (#3552): the validation layer's synchronization
+         * validation tracks a narrower region as one range per row, and every later render pass
+         * of the command buffer carries those ranges, which grew the 4x points case past 10 GB. */
+        if (run.part_row_copies != 0u) {
+            fprintf(stderr, "gpu coherence selftest [submit-batch]: cap=%u %llu snapshot copies (the "
+                            "twin's included) took a region narrower than the image, want whole rows "
+                            "(%llu copies)\n", cap, run.part_row_copies, run.snapshots);
             ok = 0;
             break;
         }
@@ -6341,10 +6354,11 @@ static uint32_t ctp_list(uint32_t base, int kind, int on) {
  * pairs of triangles alternate between the two, starting with a pair of one colour. *nvary counts the
  * triangles whose vertex colours differ. *nsoft counts those ge.c draws and *nreadbacks the
  * color-test readbacks, by hook_tri's rule (color_test_soft): under the test, a triangle whose
- * vertex colours differ goes to ge.c, and so does any while ge.c drew the triangle before it; a
- * readback hands ge.c a target the GPU drew last. */
+ * vertex colours differ goes to ge.c (cause GOURAUD), and so does any while ge.c drew the triangle
+ * before it (*nrun of them, cause RUN); a readback hands ge.c a target the GPU drew last, which
+ * only a GOURAUD triangle does. */
 static uint32_t ctp_gouraud_list(uint32_t base, int mode, int on, unsigned *ntris, unsigned *nvary,
-                                 unsigned *nsoft, unsigned *nreadbacks) {
+                                 unsigned *nsoft, unsigned *nreadbacks, unsigned *nrun) {
     static const uint32_t flip[3] = { 0x00000040u, 0x40000000u, 0x00400000u };
     StpList l; stp_begin(&l, base, 3u, 0);
     stp_emit(&l, 0x24, 0);                               /* no stencil test */
@@ -6356,7 +6370,7 @@ static uint32_t ctp_gouraud_list(uint32_t base, int mode, int on, unsigned *ntri
     ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(0x08060000u);
     unsigned n = 0;
     int soft = 0, gpu_drawn = 0;
-    *nvary = *nsoft = *nreadbacks = 0;
+    *nvary = *nsoft = *nreadbacks = *nrun = 0;
     for (uint32_t cell = 0; cell < 48u; cell++) {
         /* an odd number of sixteenths off the pixel grid, so no edge passes through a pixel centre */
         const float x = (float)(STP_ORIGIN + 18u * (cell % 24u)) + 0.0625f;
@@ -6370,6 +6384,7 @@ static uint32_t ctp_gouraud_list(uint32_t base, int mode, int on, unsigned *ntri
         }
         if (cell / 16u != 1u && (vary || soft)) {
             (*nsoft)++;
+            if (!vary) (*nrun)++;
             if (!soft && gpu_drawn) (*nreadbacks)++;
             soft = 1;
         } else {
@@ -6433,6 +6448,25 @@ static int ctp_run(uint32_t base, uint32_t fmt, uint32_t list, int gpu, uint8_t 
     return GEGPU_SYNC_OK;
 }
 
+/* The color-test causes a list sent to ge.c (#3283): its primitives and readbacks by GEGPU_CTEST_*
+ * between two samples (the always-on counts gegpu_color_test_counts reads) against want_sw and
+ * want_rb; 1 when every cause matches, else 0 and the first that does not is said. */
+static int ctp_causes_ok(const char *name, const unsigned long long sw0[GEGPU_CTEST_CAUSES],
+                         const GeGpuReplayStats *before, const GeGpuReplayStats *after,
+                         const unsigned want_sw[GEGPU_CTEST_CAUSES], const unsigned want_rb[GEGPU_CTEST_CAUSES]) {
+    for (int c = 0; c < GEGPU_CTEST_CAUSES; c++) {
+        const unsigned long long sw = s_ctest_sw_prims[c] - sw0[c];
+        const unsigned long long rb = after->color_test_readbacks[c] - before->color_test_readbacks[c];
+        if (sw != want_sw[c] || rb != want_rb[c]) {
+            fprintf(stderr, "gpu coherence selftest [color-test]: %s list sent %llu primitives (%llu "
+                            "readbacks) to ge.c for cause %s, want %u (%u)\n", name, sw, rb,
+                    gegpu_ctest_token(c), want_sw[c], want_rb[c]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int coherence_run_color_test(void) {
     static const char *const names[CTP_KINDS] = { "flat-8888", "flat-5650", "flat-5551",
                                                   "flat-4444", "blended-8888", "textured-8888",
@@ -6452,6 +6486,8 @@ static int coherence_run_color_test(void) {
         /* The routing list sends two primitives to ge.c with one readback (ctp_list); the others none. */
         const unsigned long long want_fell = kind == CTP_ROUTE_8888 ? 2u : 0u, want_rb = want_fell / 2u;
         s_ctp_rtt = kind == CTP_RTT_8888;
+        unsigned long long cause0[GEGPU_CTEST_CAUSES];
+        memcpy(cause0, s_ctest_sw_prims, sizeof(cause0));
         const GeGpuReplayStats before = s_replay_stats;
         const uint64_t direct0 = s_cnt_rtt_direct;
         const int sync = ctp_run(base, fmt, ctp_list(base, kind, 1), 1, gpu_out);
@@ -6469,6 +6505,15 @@ static int coherence_run_color_test(void) {
                     fell, readbacks, want_fell, want_rb);
             ok = 0;
         }
+        /* By cause: the routing list's inexact sprite has one TEXFILTER field linear (FILTER, with
+         * the readback), and the exact one after it in the same buffer follows it (RUN). */
+        unsigned want_csw[GEGPU_CTEST_CAUSES] = { 0 }, want_crb[GEGPU_CTEST_CAUSES] = { 0 };
+        if (kind == CTP_ROUTE_8888) {
+            want_csw[GEGPU_CTEST_FILTER] = 1u;
+            want_crb[GEGPU_CTEST_FILTER] = 1u;
+            want_csw[GEGPU_CTEST_RUN] = 1u;
+        }
+        if (!ctp_causes_ok(name, cause0, &before, &after, want_csw, want_crb)) ok = 0;
         if (kind == CTP_RTT_8888 && direct != 6u) {
             fprintf(stderr, "gpu coherence selftest [color-test]: %s list bound the target directly for "
                             "%llu of 6 sprites\n", name, (unsigned long long)direct);
@@ -6522,12 +6567,19 @@ static int coherence_run_color_test(void) {
     unsigned gouraud_gpu = 0;
     for (int mode = 0; mode < 3 && ok; mode++) {
         static const char *const gname[3] = { "gouraud-one-colour", "gouraud-varying", "gouraud-mixed" };
-        unsigned ntris = 0, nvary = 0, nsoft = 0, nrb = 0;
+        unsigned ntris = 0, nvary = 0, nsoft = 0, nrb = 0, nrun = 0;
+        unsigned long long cause0[GEGPU_CTEST_CAUSES];
+        memcpy(cause0, s_ctest_sw_prims, sizeof(cause0));
         const GeGpuReplayStats before = s_replay_stats;
-        const int sync = ctp_run(base, 3u, ctp_gouraud_list(base, mode, 1, &ntris, &nvary, &nsoft, &nrb), 1, gpu_out);
+        const int sync = ctp_run(base, 3u, ctp_gouraud_list(base, mode, 1, &ntris, &nvary, &nsoft, &nrb, &nrun), 1, gpu_out);
         const GeGpuReplayStats after = s_replay_stats;
-        (void)ctp_run(base, 3u, ctp_gouraud_list(base, mode, 1, &ntris, &nvary, &nsoft, &nrb), 0, sw_out);
-        (void)ctp_run(base, 3u, ctp_gouraud_list(base, mode, 0, &ntris, &nvary, &nsoft, &nrb), 0, off_out);
+        unsigned want_csw[GEGPU_CTEST_CAUSES] = { 0 }, want_crb[GEGPU_CTEST_CAUSES] = { 0 };
+        want_csw[GEGPU_CTEST_GOURAUD] = nsoft - nrun;
+        want_crb[GEGPU_CTEST_GOURAUD] = nrb;
+        want_csw[GEGPU_CTEST_RUN] = nrun;
+        if (!ctp_causes_ok(gname[mode], cause0, &before, &after, want_csw, want_crb)) ok = 0;
+        (void)ctp_run(base, 3u, ctp_gouraud_list(base, mode, 1, &ntris, &nvary, &nsoft, &nrb, &nrun), 0, sw_out);
+        (void)ctp_run(base, 3u, ctp_gouraud_list(base, mode, 0, &ntris, &nvary, &nsoft, &nrb, &nrun), 0, off_out);
         const unsigned long long fell = after.fallback_prims - before.fallback_prims;
         const unsigned long long readbacks =
             after.fallback_readbacks[GEGPU_FALLBACK_COLOR_TEST] - before.fallback_readbacks[GEGPU_FALLBACK_COLOR_TEST];
@@ -6586,38 +6638,47 @@ static int coherence_run_color_test(void) {
     }
     /* color_test_colour_inexact(interp, persp) under Gouraud shading, fog, a texture function
      * (0xFFFF: untextured; bit 8 texture alpha, bit 16 colour doubling), a filter and a
-     * texture format (3 8888, 0 5650, 2 4444, 5 CLUT8). */
-    static const struct { int interp, persp, gouraud, fog; uint32_t tfunc, filter; int want; uint32_t fmt; } cx[] = {
-        { 0, 0, 0, 0, 0xFFFFu, 0u, 0, 3u },      /* untextured flat sprite */
-        { 1, 0, 0, 0, 0xFFFFu, 0u, 0, 3u },      /* untextured flat triangle */
-        { 1, 0, 1, 0, 0xFFFFu, 0u, 1, 3u },      /* Gouraud triangle whose vertex colours differ */
-        { 0, 0, 1, 0, 0xFFFFu, 0u, 0, 3u },      /* Gouraud sprite, or a triangle of one colour */
-        { 0, 1, 0, 1, 0xFFFFu, 0u, 1, 3u },      /* transform-mode fog */
-        { 0, 0, 0, 1, 0xFFFFu, 0u, 0, 3u },      /* fog has no effect in through mode */
-        { 0, 0, 0, 0, 0x103u, 0u, 0, 3u },       /* replace, nearest */
-        { 0, 0, 0, 0, 0x001u, 0u, 0, 3u },       /* decal without texture alpha */
+     * texture format (3 8888, 0 5650, 2 4444, 5 CLUT8), and `levels` mip levels past level 0: the
+     * cause it names (GEGPU_CTEST_*, the first that applies, #3283), or -1 for exact. */
+    enum { CX = -1, CG = GEGPU_CTEST_GOURAUD, CF = GEGPU_CTEST_FOG, CM = GEGPU_CTEST_MIPS,
+           CL = GEGPU_CTEST_FILTER };
+    static const struct { int interp, persp, gouraud, fog; uint32_t tfunc, filter; int want; uint32_t fmt, levels; } cx[] = {
+        { 0, 0, 0, 0, 0xFFFFu, 0u, CX, 3u, 0u },      /* untextured flat sprite */
+        { 1, 0, 0, 0, 0xFFFFu, 0u, CX, 3u, 0u },      /* untextured flat triangle */
+        { 1, 0, 1, 0, 0xFFFFu, 0u, CG, 3u, 0u },      /* Gouraud triangle whose vertex colours differ */
+        { 0, 0, 1, 0, 0xFFFFu, 0u, CX, 3u, 0u },      /* Gouraud sprite, or a triangle of one colour */
+        { 0, 1, 0, 1, 0xFFFFu, 0u, CF, 3u, 0u },      /* transform-mode fog */
+        { 0, 0, 0, 1, 0xFFFFu, 0u, CX, 3u, 0u },      /* fog has no effect in through mode */
+        { 0, 0, 0, 0, 0x103u, 0u, CX, 3u, 0u },       /* replace, nearest */
+        { 0, 0, 0, 0, 0x001u, 0u, CX, 3u, 0u },       /* decal without texture alpha */
         /* psp.frag computes every texture function in integers under the color test (#3283) */
-        { 0, 0, 0, 0, 0x101u, 0u, 0, 3u },       /* decal with texture alpha */
-        { 0, 0, 0, 0, 0x100u, 0u, 0, 3u },       /* modulate */
-        { 0, 0, 0, 0, 0x102u, 0u, 0, 3u },       /* blend */
-        { 0, 0, 0, 0, 0x104u, 0u, 0, 3u },       /* add */
+        { 0, 0, 0, 0, 0x101u, 0u, CX, 3u, 0u },       /* decal with texture alpha */
+        { 0, 0, 0, 0, 0x100u, 0u, CX, 3u, 0u },       /* modulate */
+        { 0, 0, 0, 0, 0x102u, 0u, CX, 3u, 0u },       /* blend */
+        { 0, 0, 0, 0, 0x104u, 0u, CX, 3u, 0u },       /* add */
         /* and filters as ge.c does where TEXFILTER is linear both ways; where only one field is,
          * ge.c picks by the footprint, which psp.frag does not compute: ge.c draws it */
-        { 0, 0, 0, 0, 0x103u, 0x101u, 0, 3u },   /* replace, linear both ways */
-        { 0, 0, 0, 0, 0x100u, 0x101u, 0, 3u },   /* modulate, linear both ways */
-        { 0, 0, 0, 0, 0x100u, 0x105u, 0, 3u },   /* modulate, linear (minification field 5, no levels) */
-        { 0, 0, 0, 0, 0x103u, 0x001u, 1, 3u },   /* replace, linear minification only */
-        { 0, 0, 0, 0, 0x103u, 0x100u, 1, 3u },   /* replace, linear magnification only */
-        { 0, 1, 1, 0, 0x100u, 0x101u, 0, 3u },   /* transform mode, flat colour, no fog */
-        { 1, 0, 1, 0, 0x100u, 0x101u, 1, 3u },   /* filtered, but Gouraud colours that differ */
-        { 0, 0, 0, 0, 0x10103u, 0u, 0, 3u }, /* replace, colour doubled: whole texels doubled and clamped */
-        { 0, 0, 0, 0, 0x10001u, 0u, 0, 3u }, /* decal without texture alpha, colour doubled */
-        { 0, 0, 0, 0, 0x10100u, 0u, 0, 3u }, /* modulate, colour doubled */
-        { 0, 0, 0, 0, 0x103u, 0u, 0, 0u },   /* replace, 5650 texels */
-        { 0, 0, 0, 0, 0x103u, 0u, 0, 2u },   /* replace, 4444 texels */
-        { 0, 0, 0, 0, 0x103u, 0u, 0, 5u },   /* replace, CLUT8 texels */
-        { 0, 0, 0, 0, 0x100u, 0u, 0, 5u },   /* modulate, CLUT8 texels */
-        { 0, 0, 0, 0, 0x100u, 0x101u, 0, 5u }, /* modulate, CLUT8 texels, linear both ways */
+        { 0, 0, 0, 0, 0x103u, 0x101u, CX, 3u, 0u },   /* replace, linear both ways */
+        { 0, 0, 0, 0, 0x100u, 0x101u, CX, 3u, 0u },   /* modulate, linear both ways */
+        { 0, 0, 0, 0, 0x100u, 0x105u, CX, 3u, 0u },   /* modulate, linear (minification field 5, no levels) */
+        { 0, 0, 0, 0, 0x103u, 0x001u, CL, 3u, 0u },   /* replace, linear minification only */
+        { 0, 0, 0, 0, 0x103u, 0x100u, CL, 3u, 0u },   /* replace, linear magnification only */
+        { 0, 1, 1, 0, 0x100u, 0x101u, CX, 3u, 0u },   /* transform mode, flat colour, no fog */
+        { 1, 0, 1, 0, 0x100u, 0x101u, CG, 3u, 0u },   /* filtered, but Gouraud colours that differ */
+        { 0, 0, 0, 0, 0x10103u, 0u, CX, 3u, 0u }, /* replace, colour doubled: whole texels doubled and clamped */
+        { 0, 0, 0, 0, 0x10001u, 0u, CX, 3u, 0u }, /* decal without texture alpha, colour doubled */
+        { 0, 0, 0, 0, 0x10100u, 0u, CX, 3u, 0u }, /* modulate, colour doubled */
+        { 0, 0, 0, 0, 0x103u, 0u, CX, 0u, 0u },   /* replace, 5650 texels */
+        { 0, 0, 0, 0, 0x103u, 0u, CX, 2u, 0u },   /* replace, 4444 texels */
+        { 0, 0, 0, 0, 0x103u, 0u, CX, 5u, 0u },   /* replace, CLUT8 texels */
+        { 0, 0, 0, 0, 0x100u, 0u, CX, 5u, 0u },   /* modulate, CLUT8 texels */
+        { 0, 0, 0, 0, 0x100u, 0x101u, CX, 5u, 0u }, /* modulate, CLUT8 texels, linear both ways */
+        /* mip levels, and the order in which causes name one that has more than one */
+        { 0, 0, 0, 0, 0x100u, 0x105u, CM, 3u, 2u }, /* modulate, linear, two mip levels */
+        { 0, 0, 0, 0, 0x103u, 0x104u, CM, 3u, 1u }, /* mip levels and a mixed filter: mips */
+        { 1, 0, 1, 0, 0x100u, 0x105u, CG, 3u, 2u }, /* Gouraud colours that differ and mip levels */
+        { 0, 1, 0, 1, 0x100u, 0x105u, CF, 3u, 2u }, /* transform-mode fog and mip levels: fog */
+        { 1, 1, 1, 1, 0x100u, 0x105u, CG, 3u, 2u }, /* all three: Gouraud */
     };
     for (unsigned i = 0; i < sizeof(cx) / sizeof(cx[0]); i++) {
         s_ge->color_test_enable = 1; s_ge->color_test = 2u; s_ge->clear = 0;
@@ -6625,7 +6686,7 @@ static int coherence_run_color_test(void) {
         s_ge->tex_enable = cx[i].tfunc != 0xFFFFu; s_ge->tex_addr = s_ge->tex_enable ? CTP_TEX : 0u;
         s_ge->tex_func = cx[i].tfunc & 0x101FFu; s_ge->tex_filter = cx[i].filter;
         s_ge->tex_fmt = cx[i].fmt;
-        s_ge->tex_max_level = 0u;
+        s_ge->tex_max_level = cx[i].levels;
         const int got = color_test_colour_inexact(cx[i].interp, cx[i].persp);
         if (got != cx[i].want) {
             fprintf(stderr, "gpu coherence selftest [color-test]: colour-exactness cell %u gave %d, want %d\n",
@@ -6685,8 +6746,10 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * leaves. Each list holds hashed lines over a hashed background: shallow and steep, in both
  * directions, axis-aligned and diagonal, endpoints on pixel centres and edges, and lines shorter
  * than a pixel. Kinds: flat and Gouraud colour on 8888, Gouraud on 5650 and 4444, Gouraud under a
- * GEQUAL depth test with depth writes over a striped depth buffer, a line strip, and lines under
- * the color test. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
+ * GEQUAL depth test with depth writes over a striped depth buffer, a line strip, lines under
+ * the color test, and antialiased lines (ANTIALIASENABLE, #3325; Gouraud, blended by source alpha),
+ * which hook_line must hand to ge.c (line_forced), every one of them for the line reason, so that
+ * only ge.c draws the coverage alpha. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
  * texel ge.c picked): nearest with the texture repeated, with coordinates over three repeats and,
  * on the pixel-centre lines, one texel per pixel from a texel edge, which lands each pixel's
  * coordinate on or a few ulps below an edge; nearest clamped, with coordinates beyond both edges;
@@ -6704,13 +6767,15 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * screen, which no line draws, and the odd ones the pixel below and to the right of their own,
  * which this line or an earlier one may have drawn). */
 enum { LTP_FLAT_8888, LTP_GOURAUD_8888, LTP_GOURAUD_5650, LTP_GOURAUD_4444, LTP_DEPTH_8888,
-       LTP_STRIP_8888, LTP_CTEST_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888, LTP_TEXMAG_8888,
+       LTP_STRIP_8888, LTP_CTEST_8888, LTP_AA_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888, LTP_TEXMAG_8888,
        LTP_TEXMIN_8888, LTP_TEXXFORM_8888, LTP_TEXBLEND_5551, LTP_TEXFEEDBACK_8888, LTP_TEXLIN_8888,
        LTP_KINDS };
 #define LTP_LINES 160u
 
 static int ltp_textured(int kind) { return kind >= LTP_TEX_8888; }
-static int ltp_stays(int kind) { return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888; }
+static int ltp_stays(int kind) {
+    return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888 || kind == LTP_AA_8888;
+}
 
 static uint32_t ltp_fmt(int kind) {
     return kind == LTP_GOURAUD_5650 ? 0u : kind == LTP_TEXBLEND_5551 ? 1u : kind == LTP_GOURAUD_4444 ? 2u : 3u;
@@ -6819,6 +6884,10 @@ static uint32_t ltp_list(uint32_t base, int kind) {
         stp_emit(&l, 0x22, 1);
         stp_emit(&l, 0xDB, 6u | (0x10u << 8) | (0xFFu << 16));   /* alpha > 16 */
     }
+    if (kind == LTP_AA_8888) {
+        stp_emit(&l, 0x25, 1);                           /* antialiased */
+        stp_emit(&l, 0x21, 1);                           /* source alpha, 1 - source alpha */
+    }
     if (textured) {
         ltp_texture(&l, kind, base);
         if (transform) ptp_transform_setup(&l, 0);
@@ -6866,6 +6935,7 @@ static uint32_t ltp_list(uint32_t base, int kind) {
         }
         stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
         stp_emit(&l, 0x04, ((strip ? 2u : 1u) << 16) | n);
+        if (kind == LTP_AA_8888) { stp_emit(&l, 0x25, 0); stp_emit(&l, 0x21, 0); }
     }
     stp_emit(&l, 0x27, 0);
     stp_emit(&l, 0x50, 1);
@@ -6878,7 +6948,7 @@ static int dro_interlock_refused(void);
 static int coherence_run_lines(void) {
     static const char *const names[LTP_KINDS] = { "flat-8888", "gouraud-8888", "gouraud-5650",
                                                   "gouraud-4444", "depth-8888", "strip-8888",
-                                                  "color-test-8888", "textured-8888", "tex-clamp-8888",
+                                                  "color-test-8888", "aa-8888", "textured-8888", "tex-clamp-8888",
                                                   "tex-min-linear-8888", "tex-mag-linear-8888",
                                                   "tex-transform-8888", "tex-blend-twice-5551",
                                                   "tex-feedback-8888", "tex-linear-8888" };
@@ -6972,8 +7042,8 @@ static int coherence_run_lines(void) {
         return 0;
     }
     printf("gpu coherence selftest: PASS %-22s lists=%d on the GPU: fallback_prims=0, exact (depth too "
-           "where written); linear-textured and own-framebuffer-textured lists on ge.c; min drawn=%u\n",
-           "lines", LTP_KINDS - 2, min_drawn);
+           "where written); linear-textured, own-framebuffer-textured and antialiased lists on ge.c; "
+           "min drawn=%u\n", "lines", LTP_KINDS - 3, min_drawn);
     return 1;
 }
 
@@ -7478,28 +7548,34 @@ static int coherence_run_fallback_reasons(void) {
      * line, 8 pixels long, steps 0.5 texel per pixel (magnified) or 3 (minified); the transform-mode
      * line is magnified at its first pixel and minified at its last (rw from 1 to 1/8, u/rw from 0
      * to 16). Under the colour test a line keeps REPLACE on the GPU and a modulated texel on ge.c
-     * (line_tex_forced: no line list tests another function under it). */
-    struct { const char *what; uint32_t tflt, tfunc; int mips, ctest, persp; float du, rw1; int want; } lt[] = {
-        {"line nearest", 0x000u, 3u, 0, 0, 0, 4.0f, 1.0f, -1},
-        {"line both linear", 0x101u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE},
-        {"line min linear, magnified", 0x001u, 3u, 0, 0, 0, 4.0f, 1.0f, -1},
-        {"line min linear, minified", 0x001u, 3u, 0, 0, 0, 24.0f, 1.0f, GEGPU_FALLBACK_LINE},
-        {"line mag linear, minified", 0x100u, 3u, 0, 0, 0, 24.0f, 1.0f, -1},
-        {"line mag linear, magnified", 0x100u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE},
-        {"line mip levels", 0x004u, 3u, 1, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE},
-        {"line color test, replace", 0x000u, 3u, 0, 1, 0, 4.0f, 1.0f, -1},
-        {"line color test, modulate", 0x000u, 0u, 0, 1, 0, 4.0f, 1.0f, GEGPU_FALLBACK_COLOR_TEST},
-        {"line transform, min linear", 0x001u, 3u, 0, 0, 1, 2.0f, 0.125f, GEGPU_FALLBACK_LINE},
-        {"line transform, mag linear", 0x100u, 3u, 0, 0, 1, 2.0f, 0.125f, GEGPU_FALLBACK_LINE},
-        {"line transform, nearest", 0x000u, 3u, 0, 0, 1, 2.0f, 0.125f, -1},
+     * (line_tex_forced: no line list tests another function under it). A line the colour test
+     * keeps on ge.c names its cause (line_ctest_cause, GEGPU_CTEST_*, #3283). */
+    struct { const char *what; uint32_t tflt, tfunc; int mips, ctest, persp; float du, rw1; int want, cause, fog; } lt[] = {
+        {"line nearest", 0x000u, 3u, 0, 0, 0, 4.0f, 1.0f, -1, -1, 0},
+        {"line both linear", 0x101u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE, -1, 0},
+        {"line min linear, magnified", 0x001u, 3u, 0, 0, 0, 4.0f, 1.0f, -1, -1, 0},
+        {"line min linear, minified", 0x001u, 3u, 0, 0, 0, 24.0f, 1.0f, GEGPU_FALLBACK_LINE, -1, 0},
+        {"line mag linear, minified", 0x100u, 3u, 0, 0, 0, 24.0f, 1.0f, -1, -1, 0},
+        {"line mag linear, magnified", 0x100u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE, -1, 0},
+        {"line mip levels", 0x004u, 3u, 1, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE, -1, 0},
+        {"line color test, replace", 0x000u, 3u, 0, 1, 0, 4.0f, 1.0f, -1, -1, 0},
+        {"line color test, modulate", 0x000u, 0u, 0, 1, 0, 4.0f, 1.0f, GEGPU_FALLBACK_COLOR_TEST,
+         GEGPU_CTEST_LINE_FUNC, 0},
+        {"line color test, decal with texture alpha", 0x000u, 0x101u, 0, 1, 0, 4.0f, 1.0f,
+         GEGPU_FALLBACK_COLOR_TEST, GEGPU_CTEST_LINE_FUNC, 0},
+        {"line color test, replace, transform-mode fog", 0x000u, 3u, 0, 1, 1, 2.0f, 0.125f,
+         GEGPU_FALLBACK_COLOR_TEST, GEGPU_CTEST_FOG, 1},
+        {"line transform, min linear", 0x001u, 3u, 0, 0, 1, 2.0f, 0.125f, GEGPU_FALLBACK_LINE, -1, 0},
+        {"line transform, mag linear", 0x100u, 3u, 0, 0, 1, 2.0f, 0.125f, GEGPU_FALLBACK_LINE, -1, 0},
+        {"line transform, nearest", 0x000u, 3u, 0, 0, 1, 2.0f, 0.125f, -1, -1, 0},
         /* u/rw from 0 to 5, rw from 1 to 1/2: u's rate is 2.5 / rw^2 per line length of 8 pixels, so
          * the footprint is above one texel per pixel only at the last pixel (8.86 / 8; 7.09 / 8 at
          * the one before it). */
-        {"line transform, minified at its last pixel only", 0x001u, 3u, 0, 0, 1, 2.5f, 0.5f, GEGPU_FALLBACK_LINE},
+        {"line transform, minified at its last pixel only", 0x001u, 3u, 0, 0, 1, 2.5f, 0.5f, GEGPU_FALLBACK_LINE, -1, 0},
         /* Exactly one texel per pixel (rho2 == 1) is magnification in ge.c (tex_footprint_rho2 > 1). */
-        {"line one texel per pixel, min linear", 0x001u, 3u, 0, 0, 0, 8.0f, 1.0f, -1},
-        {"line one texel per pixel, mag linear", 0x100u, 3u, 0, 0, 0, 8.0f, 1.0f, GEGPU_FALLBACK_LINE},
-        {"line textured from its framebuffer", 0x000u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE},
+        {"line one texel per pixel, min linear", 0x001u, 3u, 0, 0, 0, 8.0f, 1.0f, -1, -1, 0},
+        {"line one texel per pixel, mag linear", 0x100u, 3u, 0, 0, 0, 8.0f, 1.0f, GEGPU_FALLBACK_LINE, -1, 0},
+        {"line textured from its framebuffer", 0x000u, 3u, 0, 0, 0, 4.0f, 1.0f, GEGPU_FALLBACK_LINE, -1, 0},
     };
     s_ge->clear = 0; s_ge->clear_mode = 0; s_ge->mask_rgb = 0; s_ge->mask_alpha = 0;
     s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 16;
@@ -7507,7 +7583,7 @@ static int coherence_run_fallback_reasons(void) {
     for (unsigned i = 0; i < sizeof(lt) / sizeof(lt[0]); i++) {
         s_ge->tex_filter = lt[i].tflt; s_ge->tex_func = lt[i].tfunc;
         s_ge->tex_max_level = lt[i].mips ? 1u : 0u;
-        s_ge->color_test_enable = lt[i].ctest; s_ge->color_test = 2u;
+        s_ge->color_test_enable = lt[i].ctest; s_ge->color_test = 2u; s_ge->fog_enable = lt[i].fog;
         const int own = i + 1u == sizeof(lt) / sizeof(lt[0]);   /* the texture at the framebuffer */
         s_ge->tex_addr = own ? s_ge->fbp : 0x04180000u; s_ge->tex_bufw = 16u;
         GeVtx a = { 10.0f, 10.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 200, 100, 50, 255 }, e = a;
@@ -7519,7 +7595,37 @@ static int coherence_run_fallback_reasons(void) {
                     lt[i].what, got, lt[i].want);
             ok = 0;
         }
+        const int cause = line_ctest_cause(lt[i].persp);
+        if (lt[i].want == GEGPU_FALLBACK_COLOR_TEST && cause != lt[i].cause) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s named color-test cause %d, want %d\n",
+                    lt[i].what, cause, lt[i].cause);
+            ok = 0;
+        }
     }
+    s_ge->fog_enable = 0;
+    /* An antialiased line (line_forced) stays on ge.c, textured or not, in either mode; clear mode
+     * and the bit off keep the GPU's own verdict. */
+    struct { const char *what; int aa, tex, clear, persp; int want; } aal[] = {
+        {"antialiased line, untextured", 1, 0, 0, 0, GEGPU_FALLBACK_LINE},
+        {"antialiased line, nearest texture", 1, 1, 0, 0, GEGPU_FALLBACK_LINE},
+        {"antialiased line, transform mode", 1, 1, 0, 1, GEGPU_FALLBACK_LINE},
+        {"antialiased line in clear mode", 1, 0, 1, 0, -1},
+        {"line with antialiasing off, nearest texture", 0, 1, 0, 0, -1},
+    };
+    s_ge->tex_filter = 0u; s_ge->tex_func = 3u; s_ge->tex_max_level = 0u; s_ge->color_test_enable = 0;
+    s_ge->tex_addr = 0x04180000u; s_ge->tex_bufw = 16u;
+    for (unsigned i = 0; i < sizeof(aal) / sizeof(aal[0]); i++) {
+        s_ge->line_aa = aal[i].aa; s_ge->tex_enable = aal[i].tex; s_ge->clear = aal[i].clear;
+        GeVtx a = { 10.0f, 10.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 200, 100, 50, 255 }, e = a;
+        e.x = 18.0f; e.u = 4.0f;
+        const int got = line_forced(&a, &e, aal[i].persp);
+        if (got != aal[i].want) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
+                    aal[i].what, got, aal[i].want);
+            ok = 0;
+        }
+    }
+    s_ge->line_aa = 0; s_ge->tex_enable = 1; s_ge->clear = 0;
     /* The own-framebuffer rule (line_tex_reads_own_fb) compares byte spans, half-open on both
      * sides: the framebuffer's fbw * FB_H pixels at its format's size, and the texture's
      * tex_span_size (a 16x16 5650 texture with a 16-texel stride: 512 bytes). Each cell is a nearest
@@ -7560,9 +7666,10 @@ static int coherence_run_fallback_reasons(void) {
     }
     *s_ge = saved;
     if (ok) printf("gpu coherence selftest: PASS %-22s 16 cells, %u logic-op cells, %u write-mask cells, "
-                   "%u textured-line cells, %u own-framebuffer cells\n", "fallback-reasons",
+                   "%u textured-line cells, %u antialiased-line cells, %u own-framebuffer cells\n", "fallback-reasons",
                    (unsigned)(sizeof(lo) / sizeof(lo[0])), (unsigned)(sizeof(wm) / sizeof(wm[0])),
-                   (unsigned)(sizeof(lt) / sizeof(lt[0])), (unsigned)(sizeof(ov) / sizeof(ov[0])));
+                   (unsigned)(sizeof(lt) / sizeof(lt[0])), (unsigned)(sizeof(aal) / sizeof(aal[0])),
+                   (unsigned)(sizeof(ov) / sizeof(ov[0])));
     return ok;
 }
 
@@ -18863,6 +18970,98 @@ static int coherence_run_target_evict_pending(void) {
     return 1;
 }
 
+/* target-rekey (#3288): a target the GE draws at the same address with another stride or format keeps
+ * its slot and its Vulkan objects, and holds what a new target would: guest VRAM first takes the old
+ * key's pixels (the top-left device pixel of each cell, as target_readback writes them), then every
+ * device pixel of the image holds guest VRAM decoded at the new key. The keys are a glow pass's chain
+ * over a 5650 back buffer (8888 at strides 256, 64 and 128, then 5650 again) and a format change at the
+ * same stride. Every device pixel of the image differs before each change. Failing before: each change
+ * freed the target and made another (s_cnt_target_made counted one more each time). */
+static int coherence_run_target_rekey(void) {
+    const char *name = "target-rekey";
+    static const struct { uint32_t stride, fmt; } keys[] = {
+        { 512u, 0u }, { 256u, 3u }, { 64u, 3u }, { 128u, 3u }, { 512u, 0u }, { 512u, 1u },
+    };
+    const uint32_t fba = 0x00100000u, base = 0x04000000u | fba;
+    const uint8_t *guest = (const uint8_t *)SR_HOST(base);
+    uint32_t *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    uint32_t *got = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    int ok = dev && got;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) {
+        for (uint32_t i = 0; i < 512u * FB_H; i++) ((uint32_t *)SR_HOST(base))[i] = i * 0x01000193u;
+    }
+    Target *t = ok ? target_color_acquire(fba, keys[0].stride, keys[0].fmt, 1) : NULL;
+    Target *const slot = t;
+    ok = ok && t && t->gpu_valid;
+    for (uint32_t k = 1; ok && k < sizeof(keys) / sizeof(keys[0]); k++) {
+        const uint32_t ostride = keys[k - 1].stride, ofmt = keys[k - 1].fmt;
+        const uint32_t nstride = keys[k].stride, nfmt = keys[k].fmt;
+        const uint32_t obpp = ofmt == 3u ? 4u : 2u, nbpp = nfmt == 3u ? 4u : 2u;
+        for (uint32_t i = 0; i < SCL_W * SCL_H; i++) dev[i] = (i + 1u) * (0x9e3779b1u + 2u * k);
+        ok = coherence_write_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, dev) &&
+             coherence_wrote_device(t, NULL);
+        if (!ok) break;
+        t->gpu_valid = 1;
+        t->render_gen++;
+        coherence_image_newer(t);
+        const unsigned long made = s_cnt_target_made, rekeyed = s_cnt_target_rekeyed;
+        t = target_color_acquire(fba, nstride, nfmt, 1);
+        if (t != slot || !t->gpu_valid || t->stride != nstride || t->fmt != nfmt ||
+            s_cnt_target_made != made || s_cnt_target_rekeyed != rekeyed + 1u) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u/%u -> %u/%u: the target was %s (made %lu, "
+                    "re-keyed %lu)\n", name, ostride, ofmt, nstride, nfmt,
+                    t != slot ? "not kept in its slot" : "made again or not re-keyed",
+                    s_cnt_target_made - made, s_cnt_target_rekeyed - rekeyed);
+            ok = 0;
+            break;
+        }
+        for (uint32_t y = 0; ok && y < FB_H; y++) {
+            for (uint32_t x = 0; x < (ostride < FB_W ? ostride : FB_W); x++) {
+                uint32_t raw = 0;
+                memcpy(&raw, guest + (y * ostride + x) * obpp, obpp);
+                const uint32_t want = fb_pack(dev[y * (uint32_t)s_scale * SCL_W + x * (uint32_t)s_scale], ofmt);
+                if (raw != want) {
+                    fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u/%u -> %u/%u scale=%d: guest pixel "
+                            "(%u,%u) at the old key = 0x%08x, want 0x%08x\n", name, ostride, ofmt, nstride,
+                            nfmt, s_scale, x, y, raw, want);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        ok = ok && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, got);
+        for (uint32_t y = 0; ok && y < SCL_H; y++) {
+            for (uint32_t x = 0; x < SCL_W; x++) {
+                const uint32_t gx = x / (uint32_t)s_scale, gy = y / (uint32_t)s_scale;
+                uint32_t raw = 0, want = 0;
+                if (gx < nstride) {
+                    memcpy(&raw, guest + (gy * nstride + gx) * nbpp, nbpp);
+                    want = fb_unpack(raw, nfmt);
+                }
+                if (got[y * SCL_W + x] != want) {
+                    fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u/%u -> %u/%u scale=%d: device pixel "
+                            "(%u,%u) = 0x%08x, want 0x%08x (guest VRAM at the new key)\n", name, ostride, ofmt,
+                            nstride, nfmt, s_scale, x, y, got[y * SCL_W + x], want);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    free(dev);
+    free(got);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok)
+        printf("gpu coherence selftest: PASS target-rekey a target drawn with another stride or format kept "
+               "its slot and images, and held guest VRAM at the new key (scale %d)\n", s_scale);
+    return ok;
+}
+
 /* One sub-cell of xfer-cpu-writes: the CPU writes P into rows 20-29 of A (src_side) or rows 40-49
  * of B, columns 0-63, then the GE copies A's rows 20-29 to B's rows 40-49. */
 static int aud_xfer_one(int src_side) {
@@ -19543,6 +19742,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
         if (strcmp(only, "tex-evict-fail") == 0) return coherence_run_tex_evict_fail();
         if (strcmp(only, "target-evict-pending") == 0) return coherence_run_target_evict_pending();
+        if (strcmp(only, "target-rekey") == 0) return coherence_run_target_rekey();
         if (strcmp(only, "xfer-cpu-writes") == 0) return coherence_run_xfer_cpu_writes();
         if (strcmp(only, "readback-zbuf") == 0) return coherence_run_readback_zbuf();
         if (strcmp(only, "submit-fail") == 0) return coherence_run_submit_fail();
@@ -19615,6 +19815,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_scalar_vram_read(0x040A2000u)) ok = 0;
     if (!coherence_run_native_bulk_copy()) ok = 0;
     if (!coherence_run_target_evict_pending()) ok = 0;
+    if (!coherence_run_target_rekey()) ok = 0;
     if (!coherence_run_xfer_cpu_writes()) ok = 0;
     if (!coherence_run_readback_zbuf()) ok = 0;
     if (!coherence_run_target_keep_unsynced()) ok = 0;

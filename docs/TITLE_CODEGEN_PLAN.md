@@ -118,7 +118,7 @@ The two public synthetic manifests also carry `profile_zero`, which points to th
 shared source-owned PSPDEV/PSPSDK fixture and a portable Make build path. Every
 implemented acceptance case names `profile-zero-e2e`, which loads the fixture
 built from the fixture source and byte-checked against the committed
-`tests/fixtures/profile_zero/prebuilt/SHA256SUMS` (by the profile-zero steps of CI's `public_export` job, or
+`tests/fixtures/profile_zero/prebuilt/SHA256SUMS` (by the profile-zero steps of CI's `guest_fixtures` job, or
 locally whenever PSPDEV is installed), validates
 ProgramImage and AOT package outputs, launches the headless production runtime,
 and asserts the seven declared source-shape, dispatch, and helper cases. The
@@ -182,62 +182,26 @@ runtime, and a binding only decides whether — and where — that meaning appli
 
 ### Typed collections
 
-A later binding names a *set* of semantic sites rather than one address, so it is an
-array rather than a scalar. It is optional and empty in a generic build.
+No collection remains. A collection named a *set* of sites rather than one address; there
+were two, and #363 retired both:
 
-| Collection | Entry | Consumed by |
-| --- | --- | --- |
-| `dispatch_aliases` | `{from, to}` | `recomp.c` `dispatch()` before the table lookup |
+- the forced-completion collection, because the runtime never reports a dispatch target as
+  a completed walk;
+- `dispatch_aliases`, which made a computed call to one address enter the body registered
+  at another. No title declared an alias once Hot Shots Tennis dropped its own, so the
+  collection, its generated macros, its accessor and the lookup in `dispatch()` were
+  deleted. A transfer to an address with no registered body is an ordinary dispatch miss.
 
-There is no second collection: the runtime never reports a dispatch target as a
-completed walk, and a manifest naming a retired runtime-binding field fails with that
-field's named migration error in both validators.
+A manifest that still names a retired runtime-binding field, `dispatch_aliases` included
+(`DISPATCH_ALIAS_RETIRED`), fails with that field's named migration error in both
+validators, whether the field appears under `runtime_bindings` or in
+`required_runtime_bindings`. The JSON schema does not list the field, so it refuses it as
+an additional property.
 
-A **dispatch alias** says a computed call to `from` must enter the body registered at
-`to`. It covers a *registration* gap — a tail call landing past a callee's prologue at
-an address codegen never registered separately — and invents nothing: the runtime still
-runs an ordinary registered function, and if `to` is unregistered the call falls through
-to the normal miss path. Validation rejects a self-alias, a duplicate source, and an
-alias whose target is itself an alias source, because the runtime resolves exactly one
-step and a chain would silently stop short.
-
-No title in `assets/titles/` declares a dispatch alias; only the fixtures `pspdev-phase5.json`,
-`synthetic.json` and `synthetic-title2.json` do. Any other manifest there that declares one must
-be inventoried in `TITLE_CONFIGURED_DISPATCH` (`tools/compat_overrides.py`), which
-`TitleDeclaredDispatchBindings` in `tools/test_title_runtime_config.py` checks (#363).
-
-The collection is normalized to a canonical order, so two manifests that mean the
-same thing produce the same digest and are not two different builds.
-
-Ordering inside `dispatch()` is deliberate. The alias check
-sits **after** the exact-hook table, so runtime policy hooks keep precedence over a title
-redirect, and before the lookup fixups, so an aliased target reaches the same code a
-direct target would.
-
-#### The core dispatch reservation
-
-That ordering has a converse the validator enforces. Because `dispatch()` claims every
-target matching `SR_DISPATCH_VFPU_TAG` under `SR_DISPATCH_VFPU_MASK`
-(`src/rt/recomp.h`) for the per-instruction VFPU fallback *before* any title binding is
-consulted, a binding whose own match value falls in that window could never fire. A
-manifest naming one is rejected, with the exact window in the message:
-
-- `dispatch_aliases[].from` is compared against a dispatch target, so it is subject to
-  the reservation;
-- `dispatch_aliases[].to` is only ever handed to `sr_lookup()`, so it is not.
-
-Without the rule such a manifest validates, generates, compiles, and then takes the
-configured target into the VFPU interpreter — a private title manifest is never part of
-the public matrix, so the first symptom would be a route misbehaving rather than a build
-error. The JSON schema publishes the same window as `$defs/coreReservedDispatchTarget`,
-and a test reads both macros back out of `src/rt/recomp.h` so the Python mirror cannot
-drift from the runtime it describes.
-
-`src/rt/title_config.c` sizes the generated alias array from the list rather than from
-the declared count, and `_Static_assert`s the two against each other. A count larger than
-its list would otherwise zero-pad the array, and a zero-filled alias entry is a live
-entry the lookup would compare against. Deriving the size from the initializer makes
-that disagreement a compile error instead.
+`src/rt/title_config.c` sizes the generated guest-module array from the list rather than
+from the declared count, and `_Static_assert`s the two against each other. A count larger
+than its list would otherwise zero-pad the array. Deriving the size from the initializer
+makes that disagreement a compile error instead.
 
 ### The generic runtime interface
 
@@ -319,20 +283,20 @@ itself needs generated code and is not asserted here.
 generator's determinism, and a source-shape check that no generic runtime source still
 names one of the retired addresses.
 
-`make dispatch-isolation-selftest` is the matching gate for the typed collection, over
-the same three configurations and the same two fixtures. It drives the **real**
+`make dispatch-isolation-selftest` is the gate for `dispatch()`. It drives the **real**
 `dispatch()` entry point — `tests/native/dispatch_isolation_selftest.c` includes `recomp.c` —
 and reads its verdict from the resulting `CpuState`, which distinguishes the outcomes
 cleanly: the null-call policy hook is `v0 = 0, pc = ra`, and an ordinary miss is
-`v0 = 0, pc = pc + 8`.
+`v0 = 0, pc = pc + 8`. It asserts that the addresses generic dispatch used to hardcode,
+the retired alias and forced-completion sites included, are ordinary traffic.
 
-Almost every assertion is derived from `sr_title_config()` at run time rather than
-hardcoded, so one source proves "only what THIS build configures acts" for every
-configuration — including the private HST one, where the same binary instead proves the
-migrated bindings do their job. Each build asserts that its own aliases redirect; that
-no alias matches one address off in either direction; that the other fixture's alias
-sources behave generically; and that the addresses generic dispatch used to hardcode,
-the retired forced-completion site included, are ordinary traffic.
+It builds the generic configuration only. `dispatch()` reads no title configuration
+since #363 deleted the alias collection, so a build against a title fixture would behave exactly
+as the generic build and prove nothing; the selftest refuses such a build by name.
+`DispatchReadsNoTitleConfiguration` in `tools/test_title_runtime_config.py` fails when
+`src/rt/recomp.c` reads title configuration again. That change must bring back the
+`generic`/`fixture-a`/`fixture-b` builds, with a test that its binding acts only where the
+build's own configuration names it.
 
 This is production-helper (tier-2) evidence: `dispatch()` is the real function, but the
 `CpuState` and the registered bodies are a test fixture rather than a title route.

@@ -367,10 +367,13 @@ int main(void) {
     ASSERT_INT_EQ(len, 0);
     len = sr_ms0_resolve("fs", "ms0:/PSP/nul .txt", out, sizeof(out), '\\');
     ASSERT_INT_EQ(len, 0);
-    len = sr_ms0_resolve("fs", "ms0:/PSP/NULL ", out, sizeof(out), '\\');
+    /* This case was "NULL " (a superset name with a trailing space); since #3423 Windows
+     * refuses the trailing space alone (Test 19d), so the superset case here is "NULL.txt",
+     * which resolves on every host. Test 17b pins the device rule on "NULL " directly. */
+    len = sr_ms0_resolve("fs", "ms0:/PSP/NULL.txt", out, sizeof(out), '\\');
     ASSERT_INT_EQ(len > 0, 1);
     if (len > 0) {
-        ASSERT_STR_EQ(out, "fs\\PSP\\NULL ");
+        ASSERT_STR_EQ(out, "fs\\PSP\\NULL.txt");
     }
     /* Test 19c: once the device prefix is gone, any other ':' is ADS syntax inside a
      * component and is refused. sr_ms0_resolve strips "ms0:" itself; the pre-fix join then
@@ -398,6 +401,58 @@ int main(void) {
     ASSERT_INT_EQ(len > 0, 1);
     if (len > 0) {
         ASSERT_STR_EQ(out, "r/PSP/SAVEDATA/DATA.BIN");
+    }
+
+    /* Test 19d (#3423): a Memory Stick component ending in '.' or ' ' has two Windows host
+     * forms ("\\?\...\X." keeps the tail, the classic form strips it to "X"), so sceIoMkdir
+     * and sceIoRename made entries sceIoOpen, sceIoRemove and sceIoRmdir could not reach.
+     * On Windows the resolve every sceIo* and savedata path shares refuses it, final or
+     * not, as sr_vfs_is_safe_component does. A POSIX host stores such a name as itself on
+     * every operation (the contained layer's host rule), so there it still resolves. */
+    {
+        static const char *const ms0_tail_refused[] = {
+            "ms0:/PSP/SAVEDATA/X.", "ms0:/PSP/SAVEDATA/X ", "ms0:/PSP/SAVEDATA/X./DATA.BIN",
+            "ms0:/PSP/SAVEDATA/X /DATA.BIN", "ms0:/PSP/SAVEDATA/DATA.BIN.", "ms0:/PSP/...",
+            "ms0:/PSP/X. /Y", "ms0:\\PSP\\X.\\Y", "fatms0:/PSP/X.", "PSP/X ",
+        };
+        for (size_t i = 0; i < sizeof(ms0_tail_refused) / sizeof(ms0_tail_refused[0]); ++i) {
+            len = sr_ms0_resolve("r", ms0_tail_refused[i], out, sizeof(out), '\\');
+#ifdef _WIN32
+            if (len != 0) {
+                fprintf(stderr, "FAIL 19d: '%s' resolved on Windows\n", ms0_tail_refused[i]);
+                g_failed = 1;
+            }
+#else
+            if (len <= 0) {
+                fprintf(stderr, "FAIL 19d: '%s' refused on a POSIX host\n", ms0_tail_refused[i]);
+                g_failed = 1;
+            }
+#endif
+        }
+        static const char *const ms0_tail_kept[][2] = {
+            {"ms0:/PSP/X.Y", "r/PSP/X.Y"},
+            {"ms0:/PSP/.hidden", "r/PSP/.hidden"},
+            {"ms0:/PSP/a..b", "r/PSP/a..b"},
+            {"ms0:/PSP/a b", "r/PSP/a b"},
+            {"ms0:/PSP/SAVEDATA/", "r/PSP/SAVEDATA"},
+            {"ms0:/PSP/./X", "r/PSP/./X"},
+        };
+        for (size_t i = 0; i < sizeof(ms0_tail_kept) / sizeof(ms0_tail_kept[0]); ++i) {
+            len = sr_ms0_resolve("r", ms0_tail_kept[i][0], out, sizeof(out), '/');
+            if (len <= 0 || strcmp(out, ms0_tail_kept[i][1]) != 0) {
+                fprintf(stderr, "FAIL 19d: '%s' -> %d '%s', expected '%s'\n",
+                        ms0_tail_kept[i][0], len, len > 0 ? out : "",
+                        ms0_tail_kept[i][1]);
+                g_failed = 1;
+            }
+        }
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("X."), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("X "), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("X.Y"), 0);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail(".hidden"), 0);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("a..b"), 0);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("."), 0);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail(""), 0);
     }
 
     /* Repeated separators must collapse rather than smuggle an UNC prefix. */

@@ -42,6 +42,25 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
  * file:// URL (xdg-open on Linux). */
 bool player_host_open_folder(const char *path);
 
+/* Whether this run was asked to put nothing on the desktop: SR_WINDOW_HIDDEN set, non-empty
+ * and not "0", read as the runtime's presenters read it (src/rt/env_registry.h). The build
+ * lock and the GPU selftest targets set it for every test and agent run. */
+bool player_host_dialogs_hidden(void);
+
+/* Every message box the player shows goes through here (tools/test_platform_seam.py holds
+ * the rest of src/ to that). Shows the box as SDL_ShowMessageBox does and puts the chosen
+ * button's ID in *button_id (-1: closed without one); false when SDL could not show it,
+ * SDL_GetError() saying why. Under player_host_dialogs_hidden() no box opens and nothing
+ * waits for a click: one stderr line, "[PLAYER] DIALOG_HIDDEN", carries the title and the
+ * text, and the answer is what dismissing the box gives, the button flagged
+ * SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT (-1 when none is), which the line names. */
+bool player_host_show_message_box(const SDL_MessageBoxData *dialog, int *button_id);
+
+/* A box with one OK button, the one SDL_ShowSimpleMessageBox shows, through
+ * player_host_show_message_box. A box SDL could not show is named on stderr. */
+void player_host_show_simple_message_box(SDL_MessageBoxFlags flags, const char *title,
+                                         const char *message, SDL_Window *window);
+
 /* Give the launcher window the app icon where the host does not take it from
  * the executable. Windows needs nothing: the executable carries the icon
  * (assets/brand/nakagawa.rc). */

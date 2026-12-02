@@ -22,6 +22,12 @@
  * declares a user module.  It refuses PSP_GAME/SYSDIR/UPDATE, the disc's
  * system software update, by path before reading it.  No caller can say
  * where bytes it holds came from: nk_container_decrypt refuses both tags.
+ *
+ * Bytes the caller holds (a loose file, or a module inside a package) have no
+ * path to judge, so that route also refuses a ~PSP header that declares the
+ * VSH attribute, the level of the system menu's modules and of a disc's
+ * system software update (issue #3485).  Like every refusal here it comes
+ * before any key lookup or decryption step.
  */
 
 #include <stdio.h>
@@ -49,7 +55,8 @@ typedef struct View {
 
 /* Where the bytes came from, as this file itself established it. */
 typedef enum Origin {
-    ORIGIN_UNKNOWN = 0,        /* bytes the caller holds, or any other disc file */
+    ORIGIN_UNKNOWN = 0,        /* bytes the caller holds: a loose file or a package */
+    ORIGIN_DISC_FILE,          /* any other file this file read from a disc image */
     ORIGIN_DISC_NOT_GAME,      /* PSP_GAME/USRDIR of an image with no game identity */
     ORIGIN_GAME_DISC_USRDIR    /* PSP_GAME/USRDIR of a PSP game disc image */
 } Origin;
@@ -66,6 +73,10 @@ static int has_magic(const uint8_t *d, size_t size, const char *magic,
 /* ~PSP header fields the library-module rule reads: 0x04 module attribute
  * (0x1000 kernel, 0x0800 VSH), 0x7C decrypt mode (4 is a user module). */
 #define NK_PSP_ATTR_KERNEL_OR_VSH 0x1800u
+/* The VSH level alone.  The attribute's privilege level is the field 0x1E00
+ * (uOFW, include/common/module.h, SceModulePrivilegeLevel: user 0x0000, 0x0200,
+ * 0x0400, 0x0600, VSH 0x0800, kernel 0x1000); the kernel level has no VSH bit. */
+#define NK_PSP_ATTR_VSH 0x0800u
 #define NK_PSP_DECRYPT_MODE_USER_MODULE 4u
 
 static const char *firmware_tag_what(uint32_t tag)
@@ -129,6 +140,27 @@ static int refuse_firmware_tag(NkPspCtx *ctx, const View *v, uint32_t tag,
                            (unsigned)tag, what);
     }
     return NK_PSP_OK;
+}
+
+/* The loose-bytes route (issue #3485).  A header with the VSH bit declares a
+ * module of the system menu, which is what a disc's system software update
+ * is; the disc route refuses that folder by path, and bytes the caller holds
+ * have no path, so the declaration decides.  Any attribute with the bit is
+ * refused, whatever else it sets.  A kernel-level header (0x1000) has no VSH
+ * bit: the driver modules games ship carry it and pass.  v is a validated
+ * ~PSP view (at least NK_PSP_HEADER_SIZE bytes) the tag rule has let by. */
+static int refuse_loose_vsh_header(NkPspCtx *ctx, const View *v, Origin origin)
+{
+    unsigned attribute = nk_read_le16(v->data + 0x04);
+    if (origin != ORIGIN_UNKNOWN || (attribute & NK_PSP_ATTR_VSH) == 0u) {
+        return NK_PSP_OK;
+    }
+    return nk_psp_fail(ctx, NK_PSP_ERR_FIRMWARE, NULL,
+                       "this module's header declares the VSH attribute "
+                       "(module attribute 0x%04X), the system menu's level; "
+                       "Nakagawa refuses it as firmware when it is handed "
+                       "over as a loose file or in a package",
+                       attribute);
 }
 
 /* Firmware forms that carry no ~PSP tag: an updater archive, and a bare KIRK
@@ -315,7 +347,9 @@ static int probe_view(NkPspCtx *ctx, const View *view, Origin origin,
         }
         out->tag = nk_read_le32(v.data + 0xD0);
         out->compressed = (nk_read_le16(v.data + 0x06) & 1u) != 0u;
-        return refuse_firmware_tag(ctx, &v, out->tag, origin);
+        rc = refuse_firmware_tag(ctx, &v, out->tag, origin);
+        if (rc != NK_PSP_OK) return rc;
+        return refuse_loose_vsh_header(ctx, &v, origin);
     case NK_CTR_PLAIN_ELF:
     case NK_CTR_GZIP:
         return NK_PSP_OK;
@@ -812,7 +846,7 @@ int nk_container_decrypt_disc_member(NkPspCtx *ctx, const NkPsarSource *disc,
                                      size_t *out_size)
 {
     DiscPath path;
-    Origin origin = ORIGIN_UNKNOWN;
+    Origin origin = ORIGIN_DISC_FILE;
     uint32_t lba = 0, size = 0;
     uint8_t *data;
     int found = 0;

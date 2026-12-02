@@ -712,12 +712,30 @@ def _evidence_anchor_present(path: Path, anchor: str, defs: dict[str, list[str]]
             text = path.read_text(encoding="utf-8", errors="replace")
         _EVIDENCE_FILE_CACHE[resolved] = text
     if path.name == "Makefile":
-        return re.search(rf"^{re.escape(anchor)}\s*:", text, re.MULTILINE) is not None
+        return _matches_at_literal(text, anchor, re.compile(rf"^{re.escape(anchor)}\s*:", re.MULTILINE))
     return all(
-        part in text and re.search(rf"\b{re.escape(part)}\b", text) is not None
+        _matches_at_literal(text, part, re.compile(rf"\b{re.escape(part)}\b"))
         for part in anchor.split(".")
         if part
     )
+
+
+def _matches_at_literal(text: str, literal: str, pattern: re.Pattern[str]) -> bool:
+    """Whether ``pattern``, whose every match starts with ``literal``, matches in ``text``.
+
+    The same answer as ``pattern.search(text)``, found faster. A pattern that opens with
+    ``\\b`` or a multiline ``^`` gives ``search`` no literal to skip ahead to, so it tries
+    every position of the file; ``validate_meta`` made about 500 such searches over the
+    Makefile and the cited tests, about 6 s of every ``build_manifest`` call. ``str.find``
+    goes straight to each place ``literal`` starts, and ``pattern.match`` there reads the
+    character before it, as ``search`` does, for ``\\b`` and ``^``.
+    """
+    start = text.find(literal)
+    while start != -1:
+        if pattern.match(text, start):
+            return True
+        start = text.find(literal, start + 1)
+    return False
 
 
 def compute_findings(regs: list[dict]) -> list[dict]:

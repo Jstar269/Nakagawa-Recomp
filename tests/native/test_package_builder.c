@@ -638,6 +638,108 @@ static void test_python_candidate_validation(void) {
     free(saved_mode);
 }
 
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+/* A fresh folder for one versioned-name case. */
+static void python_names_case_dir(const char *case_name, char *out, size_t out_size) {
+    int written = snprintf(out, out_size, "%s/%s", native_test_get_root(), case_name);
+    assert(written > 0 && (size_t)written < out_size);
+    assert(nk_platform_mkdir_p(out));
+}
+
+/* A probe stub named name in directory; its absolute path goes to out. */
+static void python_names_stub(const char *directory, const char *name,
+                              char *out, size_t out_size) {
+    char candidate[NATIVE_TEST_PATH_MAX];
+    int written = snprintf(candidate, sizeof(candidate), "%s/%s", directory, name);
+    assert(written > 0 && (size_t)written < sizeof(candidate));
+    copy_self_executable(candidate);
+    assert(nk_platform_absolute_path(candidate, out, out_size));
+}
+
+static void assert_python_names_case(const char *case_name, const char *path_env,
+                                     const char *python_env, const char *expected) {
+    native_test_set_env("PATH", path_env);
+    native_test_set_env("PYTHON", python_env);
+    /* PYTHON is read only without the isolation switch; the PATH-only cases keep it
+     * so the host's own /usr/bin interpreters cannot answer for the stubs. */
+    native_test_set_env("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", python_env ? NULL : "1");
+    char found_path[NK_MAX_PATH];
+    bool found = package_builder_find_python(found_path, sizeof(found_path));
+    printf("[PACKAGE_BUILDER_PYTHON_NAMES] case=%s found=%s path=%s expected=%s\n",
+           case_name, found ? "true" : "false", found ? found_path : "", expected);
+    fflush(stdout);
+    assert(found);
+    assert(strcmp(found_path, expected) == 0);
+}
+
+/* Linux installs CPython under its versioned name (python3.15 from deadsnakes on
+ * Ubuntu 24.04, whose python3 is 3.12): the search finds it on PATH, and a bare
+ * PYTHON name is looked up on PATH (issue #306). */
+static void test_python_versioned_names(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: versioned CPython names on PATH and in PYTHON\n");
+    char *saved_path = copy_env_value("PATH");
+    char *saved_python = copy_env_value("PYTHON");
+    char *saved_isolation = copy_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON");
+    char *saved_mode = copy_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE");
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_MODE", "by-name");
+
+    char dir[NATIVE_TEST_PATH_MAX];
+    char dir_b[NATIVE_TEST_PATH_MAX];
+    char stub[NATIVE_TEST_PATH_MAX];
+    char other[NATIVE_TEST_PATH_MAX];
+    char path_env[NATIVE_TEST_PATH_MAX * 2 + 2];
+
+    /* 1. A python3.15 beside a python3 that is not 3.14 or 3.15. */
+    python_names_case_dir("python-names-315-beside-python3", dir, sizeof(dir));
+    python_names_stub(dir, "python3.15", stub, sizeof(stub));
+    python_names_stub(dir, "python3", other, sizeof(other));
+    assert_python_names_case("python3.15-on-path", dir, NULL, stub);
+
+    /* 2. PYTHON=python3.15, a bare name, with it on PATH. */
+    python_names_case_dir("python-names-env-bare-315", dir, sizeof(dir));
+    python_names_stub(dir, "python3.15", stub, sizeof(stub));
+    assert_python_names_case("python-env-bare-python3.15", dir, "python3.15", stub);
+
+    /* 2b. A bare PYTHON naming a 3.14 is the user's choice over a 3.15 beside it:
+     * PYTHON itself was resolved, not the PATH scan. */
+    python_names_case_dir("python-names-env-bare-314", dir, sizeof(dir));
+    python_names_stub(dir, "python3.15", other, sizeof(other));
+    python_names_stub(dir, "python3.14", stub, sizeof(stub));
+    assert_python_names_case("python-env-bare-python3.14", dir, "python3.14", stub);
+
+    /* 2c. A PYTHON value with a '/' is that path, even off PATH: a 3.14 outside PATH is
+     * the user's choice over a 3.15 on it. */
+    python_names_case_dir("python-names-env-path-off-path", dir_b, sizeof(dir_b));
+    python_names_stub(dir_b, "python3.14", stub, sizeof(stub));
+    python_names_case_dir("python-names-env-path-on-path", dir, sizeof(dir));
+    python_names_stub(dir, "python3.15", other, sizeof(other));
+    assert_python_names_case("python-env-path-off-path", dir, stub, stub);
+
+    /* 3. Only a python3.14: the 3.14 pass finds it. */
+    python_names_case_dir("python-names-314-only", dir, sizeof(dir));
+    python_names_stub(dir, "python3.14", stub, sizeof(stub));
+    assert_python_names_case("python3.14-only", dir, NULL, stub);
+
+    /* 4. A python3.15 later on PATH wins over an earlier python3.14. */
+    python_names_case_dir("python-names-314-first", dir, sizeof(dir));
+    python_names_case_dir("python-names-315-later", dir_b, sizeof(dir_b));
+    python_names_stub(dir, "python3.14", other, sizeof(other));
+    python_names_stub(dir_b, "python3.15", stub, sizeof(stub));
+    int written = snprintf(path_env, sizeof(path_env), "%s:%s", dir, dir_b);
+    assert(written > 0 && (size_t)written < sizeof(path_env));
+    assert_python_names_case("python3.15-over-earlier-3.14", path_env, NULL, stub);
+
+    restore_env_value("PATH", saved_path);
+    restore_env_value("PYTHON", saved_python);
+    restore_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", saved_isolation);
+    restore_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE", saved_mode);
+    free(saved_path);
+    free(saved_python);
+    free(saved_isolation);
+    free(saved_mode);
+}
+#endif
+
 static int run_python_probe_stub(int argc, char *argv[]) {
     static const char *probe_315 =
         "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
@@ -657,6 +759,15 @@ static int run_python_probe_stub(int argc, char *argv[]) {
     /* A 3.14 stub fails the 3.15-only probe that the search runs first. */
     if (strcmp(mode, "cpython-314") == 0) return is_315_probe ? 1 : 0;
     if (strcmp(mode, "cpython-315") == 0) return 0;
+    /* The versioned-name cases: a stub answers as the CPython its file name names,
+     * and any other name (python3, python) is a wrong version. */
+    if (strcmp(mode, "by-name") == 0) {
+        const char *slash = strrchr(argv[0], '/');
+        const char *name = slash ? slash + 1 : argv[0];
+        if (strcmp(name, "python3.15") == 0) return 0;
+        if (strcmp(name, "python3.14") == 0) return is_315_probe ? 1 : 0;
+        return 1;
+    }
     if (strcmp(mode, "timeout") == 0) {
         for (;;) {
 #if defined(_WIN32) || defined(_WIN64)
@@ -853,6 +964,10 @@ static void test_toolchain_preflight(void) {
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "python") == 0);
     assert(strstr(msg, "python") != NULL);
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    /* The card names what was searched, versioned names included (issue #306). */
+    assert(strstr(msg, "python3.15, python3.14, python3 or python") != NULL);
+#endif
 
     /* With several absent, the compiler is named first. */
     assert(package_builder_toolchain_missing(true, false, false,
@@ -1405,7 +1520,9 @@ static void bundle_write_record(const BundleFixture *fx, const BundleRecordOptio
     if (!options->drop_gcc_record) {
         fprintf(record, ",\n  \"mingw-w64-ucrt-x86_64-gcc\": {\"version\": \"16.2.0-6\", "
                         "\"size_bytes\": 200, \"sha256\": \"%s\", \"license\": \"GPL-3.0-or-later\", "
-                        "\"notices\": [\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"]}",
+                        "\"notices\": [\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"], "
+                        "\"package\": {\"name\": \"mingw-w64-ucrt-x86_64-gcc\", "
+                        "\"version\": \"16.2.0-6\", \"dlls\": {}}}",
                 options->gcc_sha256 ? options->gcc_sha256 : kBundleGccSha);
     }
     if (options->extra_record) {
@@ -1626,6 +1743,74 @@ restore:
     free(saved_python);
     free(saved_isolation);
     free(saved_mode);
+}
+
+/* #3480: a per-user install made before #3457 wrote installed.json without the
+ * "package" object on MSYS2 (.pkg.tar.*) artifacts. Those artifacts must count
+ * as not installed so the About screen and build flow offer to re-download. */
+static void test_prereq_package_record_required(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 13: MSYS2 prerequisite records require package object (#3480)\n");
+    BundleFixture fx;
+    bundle_fixture_create(&fx, "prereq-pkg-record");
+    char data_root[NATIVE_TEST_PATH_MAX];
+    char prereqs_root[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(data_root, sizeof(data_root), fx.root, "user-data");
+    bundle_test_path(prereqs_root, sizeof(prereqs_root), data_root, "prerequisites");
+    assert(nk_platform_mkdir_p(prereqs_root));
+
+    /* No installed.json yet: do not flag a system toolchain as incomplete. */
+    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+
+    /* Pre-#3457 record: MSYS2 .pkg.tar.zst artifact lacks a "package" object. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {\n"
+        " \"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"notices\": []},\n"
+        " \"mingw-w64-ucrt-x86_64-gcc\": {\"version\": \"16.2.0-6\", \"size_bytes\": 200,\n"
+        "  \"sha256\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n"
+        "  \"license\": \"GPL-3.0-or-later\", \"notices\": []}\n"
+        "}}\n");
+    PackagePrerequisiteList list;
+    char error[256];
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed);
+    assert(!list.items[1].installed);
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+
+    /* Non-object "package" value is also rejected. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {\n"
+        " \"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"notices\": []},\n"
+        " \"mingw-w64-ucrt-x86_64-gcc\": {\"version\": \"16.2.0-6\", \"size_bytes\": 200,\n"
+        "  \"sha256\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n"
+        "  \"license\": \"GPL-3.0-or-later\", \"notices\": [], \"package\": \"legacy\"}\n"
+        "}}\n");
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed);
+    assert(!list.items[1].installed);
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+
+    /* Complete record with "package" object counts as installed. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {\n"
+        " \"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"notices\": []},\n"
+        " \"mingw-w64-ucrt-x86_64-gcc\": {\"version\": \"16.2.0-6\", \"size_bytes\": 200,\n"
+        "  \"sha256\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n"
+        "  \"license\": \"GPL-3.0-or-later\", \"notices\": [],\n"
+        "  \"package\": {\"name\": \"mingw-w64-ucrt-x86_64-gcc\", \"version\": \"16.2.0-6\", \"dlls\": {}}}\n"
+        "}}\n");
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed);
+    assert(list.items[1].installed);
+    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
 }
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by
@@ -2262,6 +2447,13 @@ int main(int argc, char *argv[]) {
     test_build_speed_reaches_the_child();
     test_output_line_circular_buffer();
     test_python_candidate_validation();
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    test_python_versioned_names();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP versioned CPython names: the python3.15/python3.14 "
+         "names and bare-PYTHON PATH lookup are the Linux/POSIX search; Windows searches "
+         "python3.exe/python.exe and Android only the app's libnk_python.so");
+#endif
     test_python_and_cli_discovery();
     test_session_cancellation();
     test_cli_search_order_and_guidance();
@@ -2271,6 +2463,7 @@ int main(int argc, char *argv[]) {
     test_remove_downloaded_tools_preserves_other_app_data();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
+    test_prereq_package_record_required();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();

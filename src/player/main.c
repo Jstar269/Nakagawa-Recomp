@@ -200,10 +200,10 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
             if (app->inspecting_game.is_experimental) {
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                         "Experimental: this game has not been verified. Compatibility is unknown. Review the missing preflight checks below.");
+                         "Not tested with this game yet. The Verify step shows what Nakagawa checked.");
             } else {
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                         "Disc image inspected: %s (%s). Review the preflight checks below.",
+                         "Disc image read: %s (%s). The Verify step shows what Nakagawa checked.",
                          res.title_name, app->inspecting_game.disc_id);
             }
         } else if (app->inspecting_game.is_experimental) {
@@ -714,16 +714,17 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
     if (PLAYER_UI_TEST_BUILD) {
         player_ui_test_report_quit_dialog(&dialog);
         if (!player_ui_test_messagebox_fails()) {
-            dialog_shown = SDL_ShowMessageBox(&dialog, &button_id);
+            dialog_shown = player_host_show_message_box(&dialog, &button_id);
         }
     } else {
         /* The box is owned by the launcher window: bring that to the front first,
-           or the box opens behind the running game's window. */
-        if (window != NULL) {
+           or the box opens behind the running game's window. No box opens under
+           SR_WINDOW_HIDDEN, so nothing is brought forward then. */
+        if (window != NULL && !player_host_dialogs_hidden()) {
             (void)SDL_RestoreWindow(window);
             (void)SDL_RaiseWindow(window);
         }
-        dialog_shown = SDL_ShowMessageBox(&dialog, &button_id);
+        dialog_shown = player_host_show_message_box(&dialog, &button_id);
     }
     if (!dialog_shown) {
         player_app_note_close_confirmation_failure(app);
@@ -4991,9 +4992,9 @@ static bool player_apply_user_data_root(int argc, char *argv[]) {
         if (nk_portable_apply(&portable) == NK_PORTABLE_REFUSED) {
             fprintf(stderr, "[PLAYER] %s\n", portable.message);
             /* A double-clicked player has no console to print to. */
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                           "Nakagawa Recomp can't start in portable mode",
-                                           portable.message, NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                                "Nakagawa Recomp can't start in portable mode",
+                                                portable.message, NULL);
             return false;
         }
     }
@@ -5121,7 +5122,8 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
         player_app_prereq_fail(app,
             app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_FETCH_START_FAILED",
             app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                "The verified prerequisite fetcher could not start. Check app-data permissions and retry.");
+                "The build tool download could not start. Check that Nakagawa's data folder can be "
+                "written to, then try again.");
         return;
     }
     app->prerequisite_fetcher_started = true;
@@ -5201,12 +5203,13 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
                 player_app_prereq_fail(app,
                     app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_INSTALL_FAILED",
                     app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                        "The verified build prerequisites could not be installed. Check the error and retry.");
+                        "The build tools could not be installed. Check the details, then try again.");
             } else if (app->build_session.prerequisite_install_complete) {
                 player_app_prereq_complete(app);
             } else {
                 player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED",
-                    "The prerequisite fetcher exited before confirming a complete install. Retry the download.");
+                    "The build tool download ended before the install was complete. Try the download "
+                    "again.");
             }
         }
     }
@@ -6318,7 +6321,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!app->settings.achievements_enabled) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Sign-in requires Windows Credential Manager; this platform is unsupported.");
+                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
         return;
     }
     if (!player_achievements_create(run)) {
@@ -6357,7 +6360,7 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     } else if (!run->app.settings.achievements_enabled ||
                !run->app.achievements_store_available) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "Enable RetroAchievements first; this platform needs Windows Credential Manager.");
+                 "Turn RetroAchievements on first. Sign-in also needs Windows Credential Manager.");
     } else if (run->achievements_login_pending) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
                  "Sign-in is already in progress.");
@@ -6846,12 +6849,13 @@ static int player_parse_command_line(PlayerRun *run, int argc, char *argv[]) {
    headless launches and UI tests run beside a launcher on purpose and are left alone. */
 /* A --launch-title start that cannot go on (#2152). A Steam shortcut started this process,
    which has no console to read: the reason goes to the log and to a message box. Headless
-   runs and UI tests only log it. */
+   runs and UI tests only log it, and SR_WINDOW_HIDDEN keeps the box off the desktop. */
 static void player_launch_title_refused(const PlayerRun *run, const char *message) {
     fprintf(stderr, "[PLAYER] --launch-title: %s\n", message);
     if (run->app.launch_headless || player_ui_test_active(&run->ui_test)) return;
-    (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                   "Nakagawa Recomp could not start the game", message, NULL);
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                        "Nakagawa Recomp could not start the game", message,
+                                        NULL);
 }
 
 static int player_claim_single_instance(PlayerRun *run) {
@@ -7444,7 +7448,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
                      sizeof(app->wizard.extraction_current_file),
                      "xbdata/menu.xb");
             snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                     "Extracting game assets into local application data…");
+                     "Copying the game's files into Nakagawa's data folder…");
         } else if (strcmp(test_view, "wizard4") == 0) {
             player_app_start_setup_wizard(app);
             app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
@@ -7789,8 +7793,8 @@ static int player_open_window(PlayerRun *run) {
         fprintf(stderr, "[PLAYER] LAUNCHER_UNAVAILABLE: %s\n", message);
         if (run->interactive_window) {
             SDL_HideWindow(run->window);
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
-                                           "Nakagawa Recomp can't start", message, NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                                "Nakagawa Recomp can't start", message, NULL);
         }
         SDL_DestroyRenderer(run->renderer);
         SDL_DestroyWindow(run->window);
@@ -8637,8 +8641,10 @@ static int player_shutdown(PlayerRun *run) {
         if (start_copy && !player_start_fresh_copy()) {
             fprintf(stderr, "[PLAYER] Factory reset is done, but a new copy of the player could "
                             "not be started (%s). Start it again to set it up.\n", SDL_GetError());
-            (void)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Factory reset is done",
-                                           "Start Nakagawa Recomp again to set it up.", NULL);
+            player_host_show_simple_message_box(SDL_MESSAGEBOX_INFORMATION,
+                                                "Factory reset is done",
+                                                "Start Nakagawa Recomp again to set it up.",
+                                                NULL);
         }
     }
     SDL_Quit();

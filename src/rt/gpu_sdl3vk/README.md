@@ -78,6 +78,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   doubled-alpha blend factors, min/max/absdiff blend equations, two distinct FIX
   constants, partial-byte write masks — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
+- A target is known by its address. When the GE draws at that address with another stride or format,
+  as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
+  target is written back to guest VRAM, keeps its image and every Vulkan object made for it, and is
+  seeded from guest VRAM at the new stride and format: what a new target there would hold (#3288).
+  Freeing it and making another drained the device and made those objects again each time. The
+  `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
+  sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -98,7 +105,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   destination, so its primitives share the batch, drawn last to first, and match `ge.c` with
   one copy. Points that read the destination share a batch until one lands on a guest pixel
   an earlier point of the batch drew; that point opens the next batch, with a new copy
-  (`point_batch_place`), so points match `ge.c` on this path too. On the interlock path (`VK_EXT_fragment_shader_interlock`
+  (`point_batch_place`), so points match `ge.c` on this path too. A copy takes the whole target,
+  or, when the snapshot already holds the target, only the rows drawn into since, each row whole
+  (#3552): the validation layer's synchronization validation tracks a narrower region as one range
+  per row and carries those ranges into every later render pass of the command buffer.
+  On the interlock path (`VK_EXT_fragment_shader_interlock`
   with `fragmentShaderPixelInterlock` and `fragmentStoresAndAtomics`) such batches run
   `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK`. Each fragment loads the
   target as a storage image, blends, and stores it inside a pixel-ordered interlock, so
@@ -651,8 +662,11 @@ a title whose GPU path falls back.
 
 To measure again: run a title on the GPU GE with `SR_GPU_STATS=1`. Each accepted present that handed
 anything to the software renderer prints `GEGPU_FALLBACK present gpu=<n>` followed by
-`<reason>=<software primitives>/<readbacks>` for each reason it had; a present that did not prints
-nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
+`<reason>=<software primitives>/<readbacks>` for each reason it had, then, when `color_test` was one,
+its causes in a token of their own, `color_test_cause=<cause>:<software primitives>/<readbacks>,...`
+(`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
+`filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
+did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
 presents and compare with the rule.
 
 ## Environment variables

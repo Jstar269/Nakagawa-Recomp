@@ -2619,6 +2619,16 @@ PUBLISHED_PACKAGE_DIR = "assets/enhancements/"
 # Root keys that make a JSON document an enhancement package (or its private symbol map).
 _PACKAGE_MARKERS = (b'"sites"', b'"data_sites"', b'"site_map"', b'"executable_sha256"')
 _PUBLISHED_PACKAGE_NAME = re.compile(r"^[a-z]{4}[0-9]{5}-[a-z0-9][a-z0-9-]{0,31}\.json$")
+# The private files an author keeps beside a version 2 package (ENHANCEMENT_CONTRACT.md 9.11): the
+# candidate sites a tool proposed, and the evidence for each site. They hold values and
+# measurements read from the game, so a file with either name is refused wherever it is. The name
+# is the package's own, <disc id>-<kind>, before `.candidates.json` or `.evidence.json`
+# (enhancement_package.private_sidecar_kind): another file that only ends in those words is not a
+# package's file and is not judged here.
+_PACKAGE_PRIVATE_FILES = {
+    "candidates": ("ENHANCEMENT_CANDIDATES_FILE", "candidates file"),
+    "evidence": ("ENHANCEMENT_EVIDENCE_SIDECAR", "evidence sidecar"),
+}
 
 
 def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | None]]) -> list[Finding]:
@@ -2627,9 +2637,10 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
     A package is public only as a published package under assets/enhancements/: its disc,
     a site map of names to addresses, declared transforms and executable-keyed stock
     digests, every property allowlisted by tools/enhancement_package.py. A private
-    declaration, a `.symbols.json` symbol map, a package elsewhere in the tree, or a
-    published package with values read from the game or bytes written into its text is a
-    finding.
+    declaration, a `.symbols.json` symbol map, a package's `<disc id>-<kind>.candidates.json`
+    candidates file or `<disc id>-<kind>.evidence.json` evidence sidecar, a package elsewhere
+    in the tree, or a published package with values read from the game or bytes written into
+    its text is a finding.
     """
     import enhancement_package  # noqa: PLC0415 - only this check needs the package validator
 
@@ -2643,6 +2654,12 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
             findings.append(Finding(
                 "ENHANCEMENT_SYMBOL_MAP", path,
                 "a package's private symbol map is never published; a published package carries its own site_map"))
+            continue
+        private_kind = enhancement_package.private_sidecar_kind(name)
+        if private_kind is not None:
+            code, what = _PACKAGE_PRIVATE_FILES[private_kind]
+            findings.append(Finding(
+                code, path, f"a package's {what} is the author's private file and is never published"))
             continue
         # The folder holds published packages and nothing else, whatever a file's extension.
         if in_dir and ("/" in path[len(PUBLISHED_PACKAGE_DIR):] or not _PUBLISHED_PACKAGE_NAME.match(name)):
@@ -2841,8 +2858,9 @@ def _default_provenance(
         return "project_authored", "GPL-2.0-or-later", "NOTICE.md", "configuration", "included", policy_public
 
     # android/ is the Android host target (#360): Gradle, NDK, Java and manifest
-    # sources of the same project, admitted like any other path.
-    if rel_path.startswith(("src/", "tools/", "mk/", "assets/", "tests/fixtures/", "docs/", "android/")) or ext in SOURCE_EXTENSIONS or ext in (".md", ".txt", ".json", ".jsonc", ".yml", ".yaml", ".toml", ".ps1", ".glsl") or rel_path in ("Makefile", "pyproject.toml", "nk.ps1"):
+    # sources of the same project, admitted like any other path. ios/ is the iOS host
+    # target in the same way (CMake, C, the app's Info.plist template).
+    if rel_path.startswith(("src/", "tools/", "mk/", "assets/", "tests/fixtures/", "docs/", "android/", "ios/")) or ext in SOURCE_EXTENSIONS or ext in (".md", ".txt", ".json", ".jsonc", ".yml", ".yaml", ".toml", ".ps1", ".glsl") or rel_path in ("Makefile", "pyproject.toml", "nk.ps1"):
         gen_kind = "documentation" if (rel_path.startswith("docs/") or ext == ".md") else ("data" if ext in (".json", ".jsonc", ".dat") else ("script" if ext in (".ps1", ".sh") else "source"))
         return "project_authored", "GPL-2.0-or-later", "NOTICE.md", gen_kind, "included", policy_public
 
