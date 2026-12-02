@@ -18804,10 +18804,14 @@ static void test_savedata_list_selection(void) {
         expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone) &&
                    nk_platform_file_exists(slot3),
                "SR_SAVEDATA_LIST_SELECT naming another save cancels a list-less LISTDELETE");
-        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "NOSAVE");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
         sdt_list(6u, 0u, "NOSAVE", NULL);
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110347u,
                "a list-less LISTDELETE of a save that does not exist reports DELETE_NO_DATA");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "NOSAVE");
+        sdt_list(6u, 0u, "NOSAVE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110347u,
+               "so does one SR_SAVEDATA_LIST_SELECT names");
         hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "GONE");
         sdt_list(6u, 0u, "GONE", no_names);
         expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(gone),
@@ -19699,6 +19703,8 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                    sdt_run(20u /* ERASE */, "NKFILE", "SLOT") == 0x80110321u &&
                    sdt_files("NKFILE", "SLOT") == 0x80110305u,
                "a file at a save's name is an access error for DELETE, ERASE and FILES, not no data");
+        expect(sdt_run(6u /* LISTDELETE */, "NKFILE", "SLOT") == 0x80110345u,
+               "a file at saveName is an access error for a list-less LISTDELETE too (#3473)");
         sdt_param(3u /* SAVE */, "NKFILE", "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "OVER", 4u);
         MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -19716,6 +19722,9 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                        sdt_files("NKLINK", "SLOT") == 0x80110305u,
                    "a dangling link at a save's name is an access error for DELETE, ERASE and "
                    "FILES, not no data");
+            expect(sdt_run(6u /* LISTDELETE */, "NKLINK", "SLOT") == 0x80110345u,
+                   "a dangling link at saveName is an access error for a list-less LISTDELETE too "
+                   "(#3473)");
             sdt_param(3u /* SAVE */, "NKLINK", "SLOT", "DATA.BIN");
             fd_guest_copy(SDT_BUF, "OVER", 4u);
             MEM_W32(SDT_PARAM + 0x7cu, 4u);
