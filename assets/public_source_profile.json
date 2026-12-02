@@ -1997,6 +1997,7 @@
     "tools/test_gen_ui_assets.py",
     "tools/test_generate_benchmarks.py",
     "tools/test_generic_title_planning_proof.py",
+    "tools/test_gl_present.py",
     "tools/test_guest_printf.py",
     "tools/test_guest_span_routing.py",
     "tools/test_guestmem_c.py",
