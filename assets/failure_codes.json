@@ -827,6 +827,12 @@
         "route"
       ]
     },
+    "PACKAGE_OVERLAY_REFUSED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_PRIVATE_IDENTITY_PATH": {
       "stage": "package",
       "in": [
