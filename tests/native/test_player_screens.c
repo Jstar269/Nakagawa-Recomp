@@ -11199,7 +11199,9 @@ static void test_cheats_lead_bounds_the_file_name(void) {
     /* A launch's own name is shown whole, exactly as the format places it. */
     CHECK(player_ui_cheats_lead(lead, sizeof(lead), "/data/cheats/ULUS10001.ini", true),
           "a disc's own cheat file name is whole");
-    (void)snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), "ULUS10001.ini");
+    CHECK(snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), "ULUS10001.ini") <
+              (int)sizeof(expected),
+          "the expected lead fits its buffer");
     CHECK(strcmp(lead, expected) == 0, "a disc's own cheat file name is in the lead unchanged");
     CHECK(player_ui_cheats_lead(lead, sizeof(lead), "", false) && lead[0] == '\0',
           "no cheat file path gives no lead");

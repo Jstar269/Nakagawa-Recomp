@@ -73275,7 +73275,8 @@ static void test_cheats_follow_the_panels_saved_choices(void) {
     FILE *f;
     reset_fixture();
     expect(cheats_file_write(path, sizeof(path), "choices", text), "cheat choices: the cheat file is written");
-    snprintf(choices_path, sizeof(choices_path), "%s.choices", path);
+    expect(snprintf(choices_path, sizeof(choices_path), "%s.choices", path) < (int)sizeof(choices_path),
+           "cheat choices: the choices file path fits");
     memset(&config, 0, sizeof(config));
     config.disc_id = "TEST-00001";
     config.user_base = CHEAT_BASE;

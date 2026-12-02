@@ -505,8 +505,8 @@ static void test_panel(const char *root) {
     char *choices;
     size_t before_size, choices_size;
     uint32_t on, refused;
-    snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", root, sep);
-    snprintf(own, sizeof(own), "%s%cTEST00006.ini", cheats_dir, sep);
+    assert(snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", root, sep) < (int)sizeof(cheats_dir));
+    assert(snprintf(own, sizeof(own), "%s%cTEST00006.ini", cheats_dir, sep) < (int)sizeof(own));
     assert(nk_cheat_db_path(root, database, sizeof(database)));
     assert(nk_platform_mkdir_p(cheats_dir));
 
