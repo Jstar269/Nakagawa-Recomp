@@ -3147,6 +3147,10 @@ typedef struct {
     unsigned dst_set_binds, dst_read_draws;
 } GegpuSelftestRecordCommands;
 static GegpuSelftestRecordCommands s_selftest_record_commands;
+/* Sampled render targets (Batch.tsrc), counted over the whole run: the transitions
+ * batch_source_readable recorded, and the draws recorded while the image they sample was tracked in
+ * another layout than the one their set names (the coherence selftest wants none, in every case). */
+static unsigned long long s_selftest_src_transitions, s_selftest_src_unreadable_draws;
 #endif
 
 static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkDescriptorSet descriptor,
@@ -3168,6 +3172,36 @@ static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkD
     return emit;
 }
 
+/* The image batch `b` samples when its texture is another render target's (Batch.tsrc): that
+ * target's image, or in the twin's pass its twin where it has one (twin_dset); NULL for any other
+ * batch. `layout` gets the image's tracked layout. `t` is the target the pass draws: a batch never
+ * samples it directly (build_state gives a feedback read the snapshot). */
+static VkImage batch_source_image(const Target *t, const Batch *b, int twin, VkImageLayout **layout) {
+    Target *s = b->tsrc;
+    if (!s || !s->used || s == t) return VK_NULL_HANDLE;
+    if (twin && s->tset[b->tvar]) { *layout = &s->tlayout; return s->timg; }
+    *layout = &s->layout;
+    return s->img;
+}
+
+/* A batch that samples another render target binds a set that names the image SHADER_READ_ONLY.
+ * build_state leaves the image so when it queues the batch, but the batch is recorded later, and
+ * until then the image may move: a readback of that target (a texture read through another view of
+ * VRAM, a depth read, a CPU read) or its present leaves it TRANSFER_SRC, and neither submits the
+ * batches queued for another target, because the pixels they sample do not change (#3479). The
+ * layout is this pass's requirement, so the transition back is recorded here, ahead of the pass and
+ * in the command buffer that holds it: from the tracked layout, which keeps the pixels, and nothing
+ * at all while the image is still readable. */
+static void batch_source_readable(const Target *t, const Batch *b, int twin) {
+    VkImageLayout *layout = NULL;
+    const VkImage img = batch_source_image(t, b, twin, &layout);
+    if (!img || *layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_src_transitions++;
+#endif
+}
+
 static void record_range(Target *t, const RangeRec *r, int twin) {
 #if SR_GPU_DSTREAD_MUTANT == 9
     if (!twin)
@@ -3186,6 +3220,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         to_layout(s_cmd, t->dep->img, VK_IMAGE_ASPECT_DEPTH_BIT, &t->dep->layout,
                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
+    for (uint32_t i = r->b0; i < r->b1; i++) batch_source_readable(t, &r->arr[i], twin);
 
     /* each chain draws at its own scale */
     const int scale = twin ? s_tscale : s_scale;
@@ -3297,6 +3332,11 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             vkCmdDraw(s_cmd, b->count, 1, b->first - v0, 0);
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
+        {
+            VkImageLayout *src_layout = NULL;
+            if (batch_source_image(t, b, twin, &src_layout) && *src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                s_selftest_src_unreadable_draws++;
+        }
 #endif
     }
     vkCmdEndRenderPass(s_cmd);
@@ -4182,11 +4222,13 @@ static int twin_target_make(Target *t) {
 static int twin_depth_make(DepthEnt *d) {
     d->wgen = 1; d->tgen = 0;
     if (TWIN_INJECTED_FAIL()) return 0;
-    /* TRANSFER_SRC on the interlock path only: a shader-depth run copies the twin's depth out
-     * (zrun_copy). */
+    /* TRANSFER_SRC on every path, as the depth image itself has it (depth_acquire): a shader-depth
+     * run copies the twin's depth out on the interlock path (zrun_copy), and on both paths the
+     * coherence selftest reads it to compare the twin with its image (twin_identity_check). A copy
+     * out of an image made without the usage is not valid, whatever a driver does with it (#3479). */
     if (!make_image(TSCL_W, TSCL_H, s_depth_fmt,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    (s_dst_interlock ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     &d->timg, &d->tmem)) return 0;
     if (!make_view(d->timg, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->tview)) return 0;
     d->tlayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -11161,6 +11203,16 @@ static int gegpu_init_parts(void) {
     VkRenderPassCreateInfo rpc = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
     rpc.attachmentCount = 2; rpc.pAttachments = at;
     rpc.subpassCount = 1; rpc.pSubpasses = &sub;
+    /* The final colour layout transition must be visible to a later pass sampling
+     * this target, even when it already has the descriptor's read-only layout. */
+    VkSubpassDependency sampled = {
+        .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+    };
+    rpc.dependencyCount = 1; rpc.pDependencies = &sampled;
     VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
     /* The interlock path (#2109, sdl3vk.h): the depth-only pass of the RMW runs, the same depth
      * attachment and no colour. The snapshot path creates nothing here. */
@@ -11171,6 +11223,7 @@ static int gegpu_init_parts(void) {
         zsub.colorAttachmentCount = 0; zsub.pColorAttachments = NULL;
         zsub.pDepthStencilAttachment = &zref0;
         VkRenderPassCreateInfo zrpc = rpc;
+        zrpc.dependencyCount = 0; zrpc.pDependencies = NULL;
         zrpc.attachmentCount = 1; zrpc.pAttachments = &at[1]; zrpc.pSubpasses = &zsub;
         VKC(vkCreateRenderPass(s_dev, &zrpc, NULL, &s_rp_rmw));
     }
