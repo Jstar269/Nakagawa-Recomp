@@ -203,6 +203,12 @@ class TestGuestSpanRouting(unittest.TestCase):
         plain = body.find("sr_guest_span_readable_current(so, src.row_bytes)")
         self.assertTrue(0 <= gpu_hook < any_view < plain < copy)
         self.assertIn("if (!any_view && s_gpu && s_gpu->xfer", body)
+        # The blit is kept from any transfer that touches a swizzled view, even inside one block.
+        self.assertIn("ge_span_touches_swizzled_view(src.first, src.total_bytes)", body)
+        self.assertIn("ge_span_touches_swizzled_view(dst.first, dst.total_bytes)", body)
+        touches = _body(text, "ge_span_touches_swizzled_view")
+        self.assertIn("end > 0x04200000ull", touches)
+        self.assertIn("end > 0x04600000ull", touches)
         row = _body(text, "ge_transfer_row_any_view")
         self.assertIn("sr_guest_copy_in(row, so, bytes)", row)
         self.assertIn("sr_guest_copy_out(dofs, row, bytes)", row)

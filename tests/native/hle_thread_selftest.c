@@ -45011,6 +45011,33 @@ static void test_ge_block_transfer_span_atomicity(void) {
                s_gpu_dirty_bytes == 4u,
            "a valid two-row transfer reports each completed destination row");
 
+    /* The same rectangle two pixels wide: row 0 lies inside the arena and row 1, which starts
+     * inside it, ends 4 bytes past the end. The whole rectangle is refused and named before any
+     * write (#3474's ge_transfer_rect checks the last row's end, not only its start). */
+    MEM_W32(0x0bffeffcu, 0x5a5a5a5au);
+    MEM_W32(0x0bfffffcu, 0x6b6b6b6bu);
+    memcpy(scratch + arena_bytes, &(uint32_t){0x7c7c7c7cu}, 4u);
+    {
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        char log[1024] = {0};
+        int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        gpu_dirty_reset();
+        (void)ge_transfer_enqueue(0x08030000u, 8u, 0u, 0u,
+                                  0x0bffeff0u, 1024u, 3u, 0u,
+                                  2u, 2u, 4u);
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        uint32_t past_end = 0u;
+        memcpy(&past_end, scratch + arena_bytes, 4u);
+        expect(capturing && strstr(log, "ge_block_transfer: invalid rectangle") != NULL,
+               "a rectangle whose last row ends past the arena is skipped and named");
+        expect(MEM_R32(0x0bffeffcu) == 0x5a5a5a5au && MEM_R32(0x0bfffffcu) == 0x6b6b6b6bu &&
+                   past_end == 0x7c7c7c7cu,
+               "a last row ending past the arena writes no row and no byte past the arena");
+        expect(s_gpu_dirty_calls == 0u,
+               "a rectangle whose last row ends past the arena reports nothing dirty");
+    }
+
     /* PSP transfers permit width greater than stride; the rows overlap in the
      * bounding span but remain a valid, fully contained memory shape. */
     for (uint32_t i = 0; i < 48u; i++) {
@@ -45243,6 +45270,20 @@ static void test_ge_block_transfer_span_atomicity(void) {
     free(scratch);
 }
 
+static unsigned s_mirror_xfer_offers;
+
+/* A GPU blit hook that counts what it is offered and declines it, so the CPU copy runs. */
+static int mirror_stub_xfer(uint32_t startdata) {
+    (void)startdata;
+    s_mirror_xfer_offers++;
+    return 0;
+}
+
+static const GeGpuHooks s_mirror_xfer_hooks = {
+    .vram_dirty = selftest_vram_dirty_hook,
+    .xfer = mirror_stub_xfer,
+};
+
 /* #3474: a block transfer whose destination runs from VRAM into the 0x04200000 mirror (the
  * rectangle Elite Squadron's first match sends: 0x041fdf00, stride 128, 128x17, 32-bit) was
  * skipped whole. Its last row ends 0x100 bytes into the mirror. Each byte must land where a
@@ -45293,6 +45334,60 @@ static void test_ge_block_transfer_vram_mirror(void) {
             if (MEM_R32(out + i * 4u) != MEM_R32(views[v] + i * 4u)) same = 0;
         expect(same, v == 0u ? "a transfer from the 0x04200000 view copies what scalar loads there read"
                              : "a transfer from the 0x04600000 view copies what scalar loads there read");
+    }
+
+    /* A whole 1024-pixel, 32-bit row (the largest a transfer has) into the 0x04200000 view is
+     * staged in one piece and lands at its guest addresses. */
+    const uint32_t wide = 0x04220000u;
+    for (uint32_t i = 0; i < 1024u; i++) {
+        MEM_W32(src + i * 4u, 0x69000001u ^ (i * 0x00010001u));
+        MEM_W32(wide + i * 4u, 0u);
+    }
+    (void)ge_transfer_enqueue(src, 1024u, 0u, 0u, wide, 1024u, 0u, 0u, 1024u, 1u, 4u);
+    int wide_ok = 1;
+    for (uint32_t i = 0; i < 1024u; i++)
+        if (MEM_R32(wide + i * 4u) != MEM_R32(src + i * 4u)) wide_ok = 0;
+    expect(wide_ok, "a 1024-pixel 32-bit row into the 0x04200000 view is copied whole");
+
+    /* The GPU-side blit (s_gpu->xfer) addresses VRAM by the offset within its 2 MiB, not where a
+     * swizzled view puts the bytes, so a transfer that touches one is never offered to it: not
+     * the #3474 rectangle, and not one that stays inside one 64-byte block of the 0x04200000
+     * view or one 32-byte block of the 0x04600000 view, which one host pointer can cover. A
+     * plain-view VRAM transfer still is. The stub declines each, so the CPU copy runs. */
+    static const struct {
+        uint32_t src, src_stride, dst, dst_stride, w, h;
+        unsigned offers;
+        const char *what;
+    } blit[] = {
+        { 0x04100000u, 16u, 0x04110000u, 16u, 16u, 1u, 1u,
+          "a plain-view VRAM transfer is offered to the GPU blit" },
+        { 0x08300000u, 128u, 0x041fdf00u, 128u, 128u, 17u, 0u,
+          "the #3474 rectangle into the 0x04200000 mirror is not offered to the GPU blit" },
+        { 0x04200000u, 16u, 0x04210000u, 16u, 16u, 1u, 0u,
+          "a 64-byte transfer inside one block of the 0x04200000 view is not offered to the GPU blit" },
+        { 0x04600000u, 8u, 0x04610000u, 8u, 8u, 1u, 0u,
+          "a 32-byte transfer inside one block of the 0x04600000 view is not offered to the GPU blit" },
+        { 0x04100000u, 16u, 0x04200040u, 16u, 16u, 1u, 0u,
+          "a plain-view source into one block of the 0x04200000 view is not offered to the GPU blit" },
+    };
+    ge_set_gpu_hooks(&s_mirror_xfer_hooks);
+    for (size_t k = 0; k < sizeof blit / sizeof blit[0]; k++) {
+        const uint32_t row = blit[k].w * 4u;
+        for (uint32_t y = 0; y < blit[k].h; y++)
+            for (uint32_t x = 0; x < row; x += 4u) {
+                MEM_W32(blit[k].src + y * blit[k].src_stride * 4u + x, 0x4b000001u ^ ((y << 16) | x) ^ (uint32_t)k);
+                MEM_W32(blit[k].dst + y * blit[k].dst_stride * 4u + x, 0u);
+            }
+        s_mirror_xfer_offers = 0u;
+        (void)ge_transfer_enqueue(blit[k].src, blit[k].src_stride, 0u, 0u, blit[k].dst, blit[k].dst_stride,
+                                  0u, 0u, blit[k].w, blit[k].h, 4u);
+        int copied = 1;
+        for (uint32_t y = 0; y < blit[k].h; y++)
+            for (uint32_t x = 0; x < row; x += 4u)
+                if (MEM_R32(blit[k].dst + y * blit[k].dst_stride * 4u + x) !=
+                    MEM_R32(blit[k].src + y * blit[k].src_stride * 4u + x))
+                    copied = 0;
+        expect(s_mirror_xfer_offers == blit[k].offers && copied, blit[k].what);
     }
     ge_set_gpu_hooks(NULL);
     sr_hle_test_ge_lists_reset();

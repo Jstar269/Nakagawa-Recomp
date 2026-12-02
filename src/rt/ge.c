@@ -8672,6 +8672,15 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     return next_addr;
 }
 
+/* Does [addr, addr + size) touch a swizzled VRAM view (0x04200000 or 0x04600000) at all? Unlike
+ * sr_guest_span_hits_swizzled_vram_mirror, which asks whether one host pointer covers the span,
+ * a span inside one swizzle block of a view counts. */
+static int ge_span_touches_swizzled_view(uint32_t addr, uint32_t size) {
+    const uint64_t first = SR_PHYS(addr), end = first + (uint64_t)size;
+    return size != 0u && ((first < 0x04400000ull && end > 0x04200000ull) ||
+                          (first < 0x04800000ull && end > 0x04600000ull));
+}
+
 /* A block-transfer rectangle: checked arithmetic and a whole span inside the guest arena. A
  * span through a swizzled VRAM mirror is accepted; ge_transfer_row_any_view copies its rows. */
 static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stride, uint32_t w,
@@ -8686,9 +8695,12 @@ static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stri
  * sr_guest_copy_out: each byte is read and written at the physical VRAM byte a scalar load or
  * store to its guest address uses. That mapping is the CPU view PSP-VRAM-MIRROR-001 measured on a
  * PSP-3000, which the texture decode already applies to GE reads through these views (#1049).
- * A span past 0x04200000 goes on into the mirror, as PSP-MEMEDGE-001 measured for the DMA engine
- * reading a source. What the GE's own transfer engine does at these addresses is not measured
- * (#3578). A row is at most 1024 pixels of 4 bytes. */
+ * PSP-MEMEDGE-001 (captured, not acceptance-eligible) saw a DMA source read past 0x04200000
+ * complete, neither refused nor cut short; its counts of changed bytes cannot tell a read through
+ * the mirror from a wrap to 0x04000000, and it measured no write past an edge. So a tail past
+ * 0x04200000 landing at offset ^ 0x2040 rather than wrapping, and any write there, is the
+ * project's model from the CPU mapping, unmeasured for the GE (#3578). A row is at most 1024
+ * pixels of 4 bytes. */
 static int ge_transfer_row_any_view(uint32_t dofs, uint32_t so, uint32_t bytes) {
     uint8_t row[1024u * 4u];
     if (bytes > sizeof row || !sr_guest_copy_in(row, so, bytes)) return 0;
@@ -8744,9 +8756,10 @@ static void ge_block_transfer(uint32_t startdata) {
     if (sr_perf_enabled) sr_perf_note_render(dst.first, dst.total_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
     /* The GPU-side blit addresses its images by the offset within the 2 MiB of VRAM, which is not
-     * where a swizzled view puts the bytes: such a transfer takes the copy below. */
-    const int any_view = sr_guest_span_hits_swizzled_vram_mirror(src.first, src.total_bytes) ||
-                         sr_guest_span_hits_swizzled_vram_mirror(dst.first, dst.total_bytes);
+     * where a swizzled view puts the bytes: a transfer that touches one, even inside one swizzle
+     * block, takes the copy below. */
+    const int any_view = ge_span_touches_swizzled_view(src.first, src.total_bytes) ||
+                         ge_span_touches_swizzled_view(dst.first, dst.total_bytes);
     if (!any_view && s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");
     for (uint32_t y = 0; y < h; y++) {
