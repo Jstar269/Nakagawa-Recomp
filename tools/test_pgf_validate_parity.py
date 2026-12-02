@@ -570,6 +570,35 @@ class SubcharmapLookupTests(unittest.TestCase):
         self.assertEqual([parser.map_index(code) for code in (0x41, 0x42, 0x59, 0x40)], [0, 2, 25, None])
         self.assertIsNone(parser.map_entry(0x5A))
 
+    def test_ranges_index_the_map_in_file_order(self) -> None:
+        """The ranges are laid end to end in the order the file stores them, not sorted by
+        start: (0x61, 1) comes first, so lowercase a takes index 0 and uppercase A index 1."""
+        parser = fonts._Image(_revision_3_subcharmap([(0x61, 1), (0x41, 25)]))
+        parser.parse_directory()
+        self.assertEqual([parser.map_index(code) for code in (0x61, 0x41, 0x59, 0x5A)], [0, 1, 25, None])
+
+    def test_range_walk_stops_at_the_end_of_the_map(self) -> None:
+        """Once the ranges reach the character map's end, every later index is one map_entry
+        refuses, so the walk reads no further range: 64 full ranges cost one range read, not
+        64 walks of 65,535 codes, and the last range's code stays unindexed."""
+        parser = fonts._Image(_revision_3_subcharmap([(0, 0xFFFF)] * 64 + [(0xFFFF, 1)]))
+        parser.parse_directory()
+        self.assertLess(parser.char_map_count, 0xFFFF)
+        reads = 0
+        real_u16 = fonts._u16
+
+        def counting_u16(data: bytes, offset: int) -> int:
+            nonlocal reads
+            reads += 1
+            value: int = real_u16(data, offset)
+            return value
+
+        with mock.patch.object(fonts, "_u16", counting_u16):
+            parser._index_subcharmap()
+        self.assertEqual(reads, 2)
+        self.assertEqual(len(parser.subcharmap_index), 0xFFFF)
+        self.assertIsNone(parser.map_index(0xFFFF))
+
 
 def golden_vectors() -> dict:
     """Synthetic two-glyph fonts for the native font tests, one per slot, and the same fonts
