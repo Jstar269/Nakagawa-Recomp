@@ -27,7 +27,10 @@ missing one function, no loader, and no current context. After it, a rectangle p
 a negative origin, and a pitch shorter than a row or not a multiple of 4 (each with otherwise
 valid arguments) are refused.
 
-A host with no OpenGL context through SDL (no EGL or GL driver) skips with the reason; that is
+A host with no C compiler skips with a `TOOLCHAIN_MISSING:` reason. A host with no pkg-config, no
+SDL3 development package or no OpenGL context through SDL (no EGL or GL driver) skips with a reason
+that names what is missing and carries no prefix: the hosted Python job has gcc but neither SDL3
+nor GL, and `TOOLCHAIN_MISSING:` is kept for a missing compiler, which fails that job. A skip is
 not a pass.
 """
 
@@ -337,11 +340,16 @@ int main(void) {
 '''
 
 
-def _sdl3_flags() -> list[str] | None:
+def _sdl3_flags() -> list[str] | str:
+    """Return the SDL3 compile and link flags, or the skip reason naming what is missing."""
+
     if not PKG_CONFIG:
-        return None
+        return "no pkg-config on PATH to find SDL3; the OpenGL presenter test did not run, not a pass"
     probe = subprocess.run([PKG_CONFIG, "--cflags", "--libs", "sdl3"], capture_output=True, text=True)
-    return probe.stdout.split() if probe.returncode == 0 else None
+    if probe.returncode != 0:
+        return ("no SDL3 development package (pkg-config sdl3); the OpenGL presenter test did not run, "
+                "not a pass")
+    return probe.stdout.split()
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
@@ -353,8 +361,8 @@ class GlPresentTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         assert CC is not None
         flags = _sdl3_flags()
-        if flags is None:
-            raise unittest.SkipTest("TOOLCHAIN_MISSING: no SDL3 development package (pkg-config sdl3)")
+        if isinstance(flags, str):
+            raise unittest.SkipTest(flags)
         with tempfile.TemporaryDirectory(prefix="nk-gl-present-") as tmp:
             harness = Path(tmp) / "gl_present_harness.c"
             harness.write_text(HARNESS, encoding="utf-8")
@@ -369,7 +377,8 @@ class GlPresentTests(unittest.TestCase):
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300)
         cls.output = run.stdout + run.stderr
         if run.returncode == SKIP_STATUS:
-            raise unittest.SkipTest(f"TOOLCHAIN_MISSING: no OpenGL context through SDL3 ({cls.output.strip()})")
+            raise unittest.SkipTest(f"no OpenGL context through SDL3 ({cls.output.strip()}); "
+                                    "the OpenGL presenter test did not run, not a pass")
         cls.returncode = run.returncode
 
     def test_every_presented_pixel_is_the_frame_pixel_it_covers(self) -> None:
