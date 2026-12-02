@@ -212,6 +212,7 @@ static int pgf_index_subcharmap(PGF *p) {
         uint32_t offset;
         PGF_RANGE_STEP();
         for (offset = 0u; offset < length; ++offset) {
+            PGF_RANGE_STEP();
             if (index[start + offset] == PGF_NO_INDEX) index[start + offset] = (uint32_t)(base + offset);
         }
         base += length;

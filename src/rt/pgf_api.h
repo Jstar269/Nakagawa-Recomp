@@ -57,8 +57,9 @@ typedef struct PgfVerdict {
 int pgf_validate_memory(const void *data, size_t size, PgfVerdict *verdict);
 
 /* Built with PGF_COUNT_RANGE_STEPS (test_pgf_public only), every subcharmap range the reader
- * reads and every lookup in its subcharmap index counts here, so a test can bound what a font
- * with many ranges costs. Without it the count compiles to nothing. */
+ * reads, every entry it visits while filling its subcharmap index, and every lookup in that
+ * index counts here, so a test can bound what a font with many ranges costs. Without it the
+ * count compiles to nothing. */
 #ifdef PGF_COUNT_RANGE_STEPS
 extern unsigned long long pgf_range_steps;
 #endif
