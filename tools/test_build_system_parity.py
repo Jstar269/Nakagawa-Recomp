@@ -254,7 +254,12 @@ class BuildSystemParityTests(unittest.TestCase):
                 start = number
                 while start > 1 and lines[start - 2].rstrip().endswith("\\"):
                     start -= 1
-                if not lines[start - 1].lstrip().startswith(driver + " "):
+                # The command the option belongs to: the logical line up to the option, after its
+                # last shell separator, so a host command chained onto the driver is not covered.
+                pieces = [text.rstrip().removesuffix("\\") for text in lines[start - 1:number - 1]]
+                pieces.append(line.split("--wrap", 1)[0])
+                command = re.split(r";|&&|\|", " ".join(pieces))[-1]
+                if not command.lstrip().startswith(driver + " "):
                     problems.append(f"{relative}:{number} passes --wrap outside a {driver} command: "
                                     f"{line.strip()}")
             elif number not in inside:
@@ -274,6 +279,10 @@ class BuildSystemParityTests(unittest.TestCase):
             "LITE_WRAPS := -Wl,--wrap=exit\n",
             "app.elf: a.o\n\t$(LITE_ARM)-gcc a.o -o $@\n\t$(CC) -Wl,--wrap=exit a.o\n",
             "app.elf: a.o\n\t$(LITE_ARM)-gcc-ar rcs x.a -Wl,--wrap=exit\n",
+            "\n".join(("app.elf: a.o", "\t$(LITE_ARM)-gcc a.o -o $@ &&" + continued,
+                       "\t\t$(CC) -Wl,--wrap=exit b.o -o host", "")),
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc a.o -o $@; $(CC) -Wl,--wrap=exit b.o\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc -E a.c | $(CC) -Wl,--wrap=exit -x c -\n",
         ):
             with self.subTest(text=refused):
                 self.assertEqual(len(self._wrap_problems("mk/lite_3ds.mk", refused)), 1)
