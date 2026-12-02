@@ -860,18 +860,22 @@ static void test_ge_fb_direct_access(void) {
  * probe sees each store, a colour mask keeps its component, dithering moves the colour, a
  * scissor clips the rectangle's last or first corner, a 16-bit target keeps 16-bit pixels,
  * and a dirty depth surface that overlaps the second row is written back before that row's
- * colour store and dropped after it, so a later write-back cannot restore the old bytes. */
+ * colour store and dropped after it, so a later write-back cannot restore the old bytes.
+ * Two more run the in-place clear at colour strides 513 and 1024, above the 512 drawable
+ * columns: each row starts one full stride after the last, and the padding columns past 512
+ * in every seeded row keep their bytes. */
 enum {
     RGB_CLEAR, RGB_CLEAR_WATCHED, RGB_CLEAR_MASKED, RGB_CLEAR_DITHERED, RGB_CLEAR_CLIPPED,
-    RGB_CLEAR_CLIPPED_LOW, RGB_CLEAR_5551, RGB_CLEAR_DEPTH_ALIAS, RGB_CLEAR_SCENARIOS
+    RGB_CLEAR_CLIPPED_LOW, RGB_CLEAR_5551, RGB_CLEAR_STRIDE_513, RGB_CLEAR_STRIDE_1024,
+    RGB_CLEAR_DEPTH_ALIAS, RGB_CLEAR_SCENARIOS
 };
 
 static void test_ge_rgb_only_clear(void) {
     static const char *const names[RGB_CLEAR_SCENARIOS] = {
         "rgb_clear", "rgb_clear_watched", "rgb_clear_masked", "rgb_clear_dithered",
-        "rgb_clear_clipped", "rgb_clear_clipped_low", "rgb_clear_5551", "rgb_clear_depth_alias",
+        "rgb_clear_clipped", "rgb_clear_clipped_low", "rgb_clear_5551", "rgb_clear_stride_513",
+        "rgb_clear_stride_1024", "rgb_clear_depth_alias",
     };
-    const uint32_t stride = 512u;
     const uint32_t color = 0x80775533u;           /* r 0x33, g 0x55, b 0x77, alpha 0x80 */
     const uint32_t rgb_mask = 0x0000FF00u;
     const uint32_t sprite = VRAM_TEST_VERTS + 0x500u;
@@ -883,6 +887,7 @@ static void test_ge_rgb_only_clear(void) {
 
     for (unsigned i = 0; i < RGB_CLEAR_SCENARIOS; i++) {
         const char *scenario = names[i];
+        const uint32_t stride = i == RGB_CLEAR_STRIDE_513 ? 513u : i == RGB_CLEAR_STRIDE_1024 ? 1024u : 512u;
         /* The alias target sits 0x1000 below the depth surface at 0x04110000 (zbw 512, whose
          * span starts there), so row 1 is clear of it and row 2 inside it. */
         const uint32_t fb = i == RGB_CLEAR_DEPTH_ALIAS ? 0x0410F000u : 0x04000000u;
@@ -892,10 +897,12 @@ static void test_ge_rgb_only_clear(void) {
         const unsigned lo = i == RGB_CLEAR_CLIPPED_LOW ? 2u : 1u, hi = i == RGB_CLEAR_CLIPPED ? 1u : 2u;
         const unsigned cleared = (hi - lo + 1u) * (hi - lo + 1u);
         const int add = i == RGB_CLEAR_DITHERED ? 3 : 0;          /* every dither matrix entry */
-        uint8_t expected[4u * 512u * 4u];
-        for (unsigned b = 0; b < sizeof expected; b++)
+        /* The first four rows of the target, padding included, at the widest stride. */
+        uint8_t expected[4u * 1024u * 4u];
+        const size_t window = 4u * stride * 4u;
+        for (unsigned b = 0; b < window; b++)
             expected[b] = (uint8_t)(0x5Au ^ (b * 37u) ^ (b >> 7));
-        memcpy(SR_HOST(fb), expected, sizeof expected);
+        memcpy(SR_HOST(fb), expected, window);
         const int r = 0x33 + add, g = 0x55 + add, bl = 0x77 + add;
         for (unsigned y = lo; y <= hi; y++) {
             for (unsigned x = lo; x <= hi; x++) {
@@ -955,7 +962,7 @@ static void test_ge_rgb_only_clear(void) {
         /* A depth surface still installed and dirty would be written back here, over the
          * second row's new colour. */
         expect(ge_zbuf_materialize_current(), scenario, "depth write-back failed");
-        expect(memcmp(SR_HOST(fb), expected, sizeof expected) == 0, scenario,
+        expect(memcmp(SR_HOST(fb), expected, window) == 0, scenario,
                "the clear wrote other bytes than the composition gives");
         expect(g_list_writes == cleared && g_list_nonblack == cleared && g_list_clearpx == cleared &&
                g_ge_pixels - pixels0 == cleared,
