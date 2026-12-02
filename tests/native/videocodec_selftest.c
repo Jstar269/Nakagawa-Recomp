@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
+
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 //
 // The Media Engine boundary a disc mpeg.prx calls when it runs as LLE (#286): sceVideocodec,
 // sceMpegbase and sceAudiocodec in src/rt/hle_videocodec.c. Standalone host executable, no game

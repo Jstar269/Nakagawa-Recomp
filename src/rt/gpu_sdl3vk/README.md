@@ -658,8 +658,11 @@ a title whose GPU path falls back.
 
 To measure again: run a title on the GPU GE with `SR_GPU_STATS=1`. Each accepted present that handed
 anything to the software renderer prints `GEGPU_FALLBACK present gpu=<n>` followed by
-`<reason>=<software primitives>/<readbacks>` for each reason it had; a present that did not prints
-nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
+`<reason>=<software primitives>/<readbacks>` for each reason it had, then, when `color_test` was one,
+its causes in a token of their own, `color_test_cause=<cause>:<software primitives>/<readbacks>,...`
+(`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
+`filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
+did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
 presents and compare with the rule.
 
 ## Environment variables

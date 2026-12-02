@@ -4081,8 +4081,8 @@ class NativePlayerUiTests(unittest.TestCase):
         if os.name != "nt":
             self.assertNotIn(self.SETTINGS_ACHIEVEMENTS, trail)
             self.assertEqual(
-                said, ["Sign-in requires Windows Credential Manager; this platform is "
-                       "unsupported."],
+                said, ["Sign-in needs Windows Credential Manager, which this platform does "
+                       "not provide."],
                 "no credential store here: the row is its reason, and nothing is asked")
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
@@ -4096,7 +4096,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("achievements_card", views, "the switch opens the consent card")
         self.assertEqual(views[-1], "online_settings", "NOT NOW returns to the page")
         self.assertIn(self.ACHIEVEMENTS_NOT_NOW, trail, "the card's focus starts on NOT NOW")
-        self.assertEqual(said, ["Sign in to connect.", "RetroAchievements was not enabled."])
+        self.assertEqual(said, ["Sign in to connect.", "RetroAchievements was not turned on."])
 
         agree = self.next_ui_run(
             "settings", to_switch + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
@@ -4105,7 +4105,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             self.achievements_said(agree),
             ["Sign in to connect.", "RetroAchievements is not available in a UI regression run.",
-             "RetroAchievements was not enabled."],
+             "RetroAchievements was not turned on."],
             "AGREE is refused before anything starts; Esc then leaves the card as NOT NOW does")
         self.assertEqual([view for view, _ in self.screens(agree)][-1], "online_settings")
 
