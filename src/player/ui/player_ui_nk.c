@@ -300,7 +300,7 @@ struct PlayerUiNk {
     NkUiId cheats_focus;                /* focus to give next frame, or 0 */
     PlayerUiCheatsRow cheats_rows[PLAYER_UI_CHEATS_ROW_CAP];
     char cheats_state[PLAYER_UI_CHEATS_ROW_CAP][NK_CHEATS_REASON_MAX + 64];
-    char cheats_lead[320];
+    char cheats_lead[PLAYER_UI_CHEATS_LEAD_SIZE];
     char cheats_note[256];
     char cheats_status[NK_CHEATS_REASON_MAX + 96];
     PlayerUiNoteKind cheats_status_kind;
@@ -2854,11 +2854,7 @@ static size_t player_ui_cheats_page_rows(const PlayerUiNk *player) {
 static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, PlayerUiCheatsModel *model) {
     const size_t shown = player_ui_cheats_page_rows(player);
     const bool cheats_on = app->settings.cheats || app->cheats_session;
-    const char *file_name = player->cheats.file;
     uint32_t on = 0u, refused = 0u;
-    for (const char *p = player->cheats.file; *p; ++p) {
-        if (*p == '/' || *p == '\\') file_name = p + 1;
-    }
     for (size_t i = 0u; i < shown; ++i) {
         PlayerUiCheatsRow *row = &player->cheats_rows[i];
         NkCheatInfo info;
@@ -2890,8 +2886,8 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
     if (player->cheats.file[0] == '\0') {
         player->cheats_lead[0] = '\0';
     } else if (!player->cheats.has_file) {
-        (void)snprintf(player->cheats_lead, sizeof(player->cheats_lead),
-                       NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), file_name);
+        (void)player_ui_cheats_lead(player->cheats_lead, sizeof(player->cheats_lead), player->cheats.file,
+                                    false);
     } else if (player->cheats.count == 0u) {
         (void)snprintf(player->cheats_lead, sizeof(player->cheats_lead), "%s",
                        player->cheats.problem[0] ? "" : NK_UI_STR(ADAPTER_CHEATS_EMPTY));
@@ -2899,8 +2895,8 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
         (void)snprintf(player->cheats_lead, sizeof(player->cheats_lead), "%s",
                        NK_UI_STR(ADAPTER_CHEATS_LEAD_DATABASE));
     } else {
-        (void)snprintf(player->cheats_lead, sizeof(player->cheats_lead),
-                       NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), file_name);
+        (void)player_ui_cheats_lead(player->cheats_lead, sizeof(player->cheats_lead), player->cheats.file,
+                                    true);
     }
     model->lead = player->cheats_lead;
     nk_cheat_panel_counts(&player->cheats, &on, &refused);

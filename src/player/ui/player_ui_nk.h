@@ -1737,6 +1737,17 @@ typedef struct {
 } PlayerUiCheatsModel;
 
 PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *model);
+/* The Cheats panel's lead for the cheat file at `path`: the file a launch reads (`has_file`),
+   or where to put one of the user's own. It names the path's last part after "cheats/". A
+   launch's file is <DISC>.ini, so a real name is always whole; a name of
+   PLAYER_UI_CHEATS_NAME_SHOWN bytes or more keeps its start and its end (the extension) around
+   an ellipsis, each cut on a character boundary, so the shortening shows and the sentence
+   around the name stays whole. A sentence that still does not fit `out_size` (a catalog's
+   longer words) ends in an ellipsis on a character boundary. Writes "" for an empty path.
+   False when anything was shortened. */
+#define PLAYER_UI_CHEATS_NAME_SHOWN 48u
+#define PLAYER_UI_CHEATS_LEAD_SIZE 320u
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file);
 /* The older-build prompt (model->title NULL: Rebuild all, Later) and the launch
    reminder (Rebuild now, Play anyway). Back is the second choice. */
 PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *model);

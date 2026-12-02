@@ -520,6 +520,61 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
     return result;
 }
 
+/* `limit` moved back while the byte there continues a UTF-8 sequence, so text[0..limit) ends
+   on a character boundary. Requires limit <= strlen(text). */
+static size_t cheats_utf8_floor(const char *text, size_t limit) {
+    while (limit > 0u && ((unsigned char)text[limit] & 0xC0u) == 0x80u) limit--;
+    return limit;
+}
+
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file) {
+    static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
+    const size_t mark = sizeof(ellipsis) - 1u;
+    char name[PLAYER_UI_CHEATS_NAME_SHOWN];
+    const char *base;
+    size_t length;
+    bool whole = true;
+    int written;
+    if (out == NULL || out_size == 0u) return false;
+    out[0] = '\0';
+    if (path == NULL || path[0] == '\0') return true;
+    base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    length = strlen(base);
+    if (length < sizeof(name)) {
+        memcpy(name, base, length + 1u);
+    } else {
+        /* The end keeps half the room, so the extension shows; the start keeps the rest. */
+        size_t tail = (sizeof(name) - 1u - mark) / 2u;
+        size_t head = cheats_utf8_floor(base, sizeof(name) - 1u - mark - tail);
+        size_t from = length - tail;
+        while (from < length && ((unsigned char)base[from] & 0xC0u) == 0x80u) from++;
+        memcpy(name, base, head);
+        memcpy(name + head, ellipsis, mark);
+        memcpy(name + head + mark, base + from, length - from + 1u);
+        whole = false;
+    }
+    written = has_file ? snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), name)
+                       : snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), name);
+    if (written < 0) {
+        out[0] = '\0';
+        return false;
+    }
+    if ((size_t)written >= out_size) {
+        size_t keep;
+        if (out_size <= mark) {
+            out[0] = '\0';
+            return false;
+        }
+        keep = cheats_utf8_floor(out, out_size - 1u - mark);
+        memcpy(out + keep, ellipsis, mark + 1u);
+        return false;
+    }
+    return whole;
+}
+
 /* Cheats (#2639): the cheats of the file a launch reads for this game, each with its state
    and its own switch, under the Cheats setting's switch. A cheat that cannot run says why
    under its name, by the file's line, and its Turn on is off. The note says what a launch

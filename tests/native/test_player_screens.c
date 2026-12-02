@@ -11137,6 +11137,79 @@ static void test_cheats_panel(void) {
     }
 }
 
+/* The text of a lead format after its file name, the sentence a shortened name must not cut. */
+static const char *lead_after_name(const char *format) {
+    const char *at = strstr(format, "%s");
+    return at != NULL ? at + 2 : "";
+}
+
+static bool ends_with(const char *text, const char *end) {
+    size_t text_length = strlen(text);
+    size_t end_length = strlen(end);
+    return end_length <= text_length && strcmp(text + text_length - end_length, end) == 0;
+}
+
+/* #3508: the Cheats panel's lead names the cheat file, whose path holds up to NK_MAX_PATH - 1
+   bytes. A 511-byte name is shortened around an ellipsis, keeping its start and its ".ini",
+   with no character cut, and the sentence after it stays whole in the panel's lead buffer. */
+static void test_cheats_lead_bounds_the_file_name(void) {
+    static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
+    static const char *const formats[2] = {NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT),
+                                           NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT)};
+    static const char kana[] = "\xE3\x81\x82"; /* a three-byte character */
+    char path[8u + 511u + 1u];
+    char lead[PLAYER_UI_CHEATS_LEAD_SIZE];
+    char expected[PLAYER_UI_CHEATS_LEAD_SIZE];
+    char small[41]; /* the cut for its ellipsis lands inside the name's third character */
+    size_t used;
+    /* "UL", 168 three-byte characters, then "1.ini": 511 bytes, laid out so that both cuts, the
+       start's and the end's, land inside a character and move to its edge. */
+    memcpy(path, "/cheats/UL", 10u);
+    used = 10u;
+    for (size_t i = 0u; i < 168u; ++i) {
+        memcpy(path + used, kana, 3u);
+        used += 3u;
+    }
+    memcpy(path + used, "1.ini", 6u);
+    CHECK(strlen(path) - 8u == 511u, "the long cheat file name is 511 bytes");
+    for (size_t has_file = 0u; has_file < 2u; ++has_file) {
+        const char *at = strstr(formats[has_file], "%s");
+        const char *after = lead_after_name(formats[has_file]);
+        const char *name = lead + (at != NULL ? (size_t)(at - formats[has_file]) : 0u);
+        const char *mark;
+        memset(lead, 'x', sizeof(lead));
+        CHECK(!player_ui_cheats_lead(lead, sizeof(lead), path, has_file != 0u),
+              "a 511-byte cheat file name is reported as shortened");
+        CHECK(at != NULL && strlen(lead) < sizeof(lead) && after[0] != '\0' && ends_with(lead, after),
+              "a 511-byte cheat file name leaves the lead's sentence after it whole");
+        CHECK(strncmp(name, "UL", 2u) == 0 && strncmp(name + 2u, kana, 3u) == 0,
+              "the shortened name keeps its start");
+        mark = strstr(name, ellipsis);
+        CHECK(mark != NULL && (size_t)(mark - name) < PLAYER_UI_CHEATS_NAME_SHOWN,
+              "the shortened name shows an ellipsis where it was cut");
+        CHECK(mark != NULL && strncmp(mark + strlen(ellipsis), kana, 3u) == 0 &&
+                  strlen(lead) - strlen(after) - (size_t)(name - lead) < PLAYER_UI_CHEATS_NAME_SHOWN,
+              "the shortened name is shorter than the room for a name and starts its end whole");
+        CHECK(strlen(lead) > strlen(after) + 4u &&
+                  strncmp(lead + strlen(lead) - strlen(after) - 4u, ".ini", 4u) == 0,
+              "the shortened name keeps its extension");
+        CHECK(utf8_whole(lead), "the shortened name cuts no character");
+    }
+
+    /* A launch's own name is shown whole, exactly as the format places it. */
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "/data/cheats/ULUS10001.ini", true),
+          "a disc's own cheat file name is whole");
+    (void)snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), "ULUS10001.ini");
+    CHECK(strcmp(lead, expected) == 0, "a disc's own cheat file name is in the lead unchanged");
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "", false) && lead[0] == '\0',
+          "no cheat file path gives no lead");
+
+    /* A buffer too small for the sentence: it ends in an ellipsis, on a character boundary. */
+    CHECK(!player_ui_cheats_lead(small, sizeof(small), path, true) && strlen(small) < sizeof(small) &&
+              ends_with(small, ellipsis) && utf8_whole(small),
+          "a lead that does not fit ends in an ellipsis and cuts no character");
+}
+
 static PlayerUiAction activate_stop_button(NkUiId id, const PlayerUiStopModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -13002,6 +13075,7 @@ int main(int argc, char **argv) {
     test_remove_from_library();
     test_saves_dialog();
     test_cheats_panel();
+    test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_wizard_refused_pick_is_not_chosen();
