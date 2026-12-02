@@ -77,16 +77,17 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
   instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It ships for Hot Shots
   Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes are unchanged
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
-- **Control parts in Ace.** Two opt-in parts, both off by default: Late pad sampling reads the controller later in
-  each 60 FPS update, so a press reaches the screen sooner, and Stick dead zone makes small pushes of the stick count
-  in a game that ignores part of its travel, as Hot Shots Tennis does. Late pad sampling changes the game's timing,
-  and Stick dead zone changes its feel
+- **Control parts in Ace.** Two opt-in parts, both off by default: Late pad sampling can read the controller later
+  in a 60 FPS update, when there is time before the next frame, so a press can reach the screen sooner, and Stick
+  dead zone lets smaller pushes of the stick register in a game with a declared dead zone, such as Hot Shots
+  Tennis. Late pad sampling changes the game's timing, and Stick dead zone changes its feel
   ([release notes](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
 - **Ultrawide for 3D scenes.** On a screen wider than 16:9, the Widescreen option shows more of a game's 3D scene;
   objects a game skips off screen can pop in at the edges, and it can't be combined with Smooth motion.
 - **Matching decompilations.** Hot Shots Tennis and LittleBigPlanet each have a public
-  [matching decompilation](#matching-decompilations-for-contributors). No decomp source is copied into Nakagawa;
-  what a decompilation shows about a game guides the work on it.
+  [matching decompilation](#matching-decompilations-for-contributors). No decomp source is copied into Nakagawa.
+  A decompilation's function names can label the C that Nakagawa generates, and what the Hot Shots Tennis one shows
+  about the game helps replace workarounds for it with general fixes.
 - **Open PSP research.** Project-written test programs measure a real PSP, and the
   [measured results](docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize) are public,
   for emulator developers too.

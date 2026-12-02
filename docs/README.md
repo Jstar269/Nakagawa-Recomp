@@ -17,7 +17,7 @@ Start here if you want to play or try the project rather than change it:
 - [`SETUP.md`](SETUP.md#windows-host-pitfalls): troubleshooting on Windows.
 - [`SHOWCASE.md`](SHOWCASE.md): the two demo programs.
 - [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace): the three play
-  modes, Authentic, Enhanced and Ace, and what each of their options does.
+  modes, Authentic, Enhanced and Ace, and how their parts are enabled.
 - [`../ACCESSIBILITY.md`](../ACCESSIBILITY.md): what the player supports for accessibility, and how to report a barrier.
 - [`../.github/SUPPORT.md`](../.github/SUPPORT.md): where to take a question, including
   [GitHub Discussions](https://github.com/Jstar269/nakagawa-recomp/discussions).
@@ -79,8 +79,8 @@ Each row is something you are about to do. Find yours and read what it points to
 - [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md) — building and running the Android app (issue #360).
 - [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md) — authentic-vs-enhanced
   boundary, declarative frame-rate rescale packages, fail-closed stock-digest verification,
-  and separate AOT cache epochs. It also defines the three play modes (Authentic, Enhanced and Ace) and every part
-  they offer.
+  and separate AOT cache epochs. It also defines the three play modes (Authentic, Enhanced and Ace) and how their
+  parts are enabled.
 - [`STATIC_VERIFY.md`](STATIC_VERIFY.md) — oracle-free verification and blocked
   external-input gates.
 - [`LLVM_BACKEND.md`](LLVM_BACKEND.md) — the opt-in LLVM IR code generation backend (#330):
@@ -242,7 +242,7 @@ Every substantial document carries one status.
 | `PLATFORM_PORTABILITY.md` | CURRENT | Portability plan; host-neutral gate is not platform support |
 | `LINUX_DEVELOPMENT.md` | CURRENT | Linux/WSL dev commands and gate inventory (issue #306) |
 | `ANDROID_DEVELOPMENT.md` | CURRENT | Android build, emulator run and status (issue #360) |
-| `ENHANCEMENT_CONTRACT.md` | CURRENT | Enhancement contract, package validator, and declarative 60 Hz frame-rate rescale AOT epoch, and the three play modes with every part they offer |
+| `ENHANCEMENT_CONTRACT.md` | CURRENT | Enhancement contract, package validator, and declarative 60 Hz frame-rate rescale AOT epoch; the three play modes |
 | `STATIC_VERIFY.md` | CURRENT | Oracle-free verification and blocked external-input gates |
 | `LLVM_BACKEND.md` | CURRENT | Opt-in LLVM IR backend (#330): design, first-stage scope, verification and the in-process stage |
 | `COMPILER_COMPARISON.md` | CURRENT | GCC/Clang and default/lld experiment results; correctness veto governs performance reporting (#317) |
