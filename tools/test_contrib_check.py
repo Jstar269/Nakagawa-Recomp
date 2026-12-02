@@ -1951,8 +1951,30 @@ class TestStrictCompileUnavailableInputs(unittest.TestCase):
         )
         self.assertEqual(gate.status, contrib_check.FAIL)
 
+    def test_a_missing_libctru_header_is_a_skip_with_its_reason_never_a_fail(self) -> None:
+        for header in ("3ds.h", "3ds/types.h", "3ds/services/hid.h"):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(
+                    "src/platform/n3ds/lite_present.c",
+                    f"src/platform/n3ds/lite_present.c:3:10: fatal error: {header}: "
+                    "No such file or directory\ncompilation terminated.",
+                )
+                self.assertEqual(gate.status, contrib_check.SKIP)
+                self.assertIn("libctru", gate.detail)
+                self.assertIn(header, gate.detail)
+
+    def test_a_missing_project_header_named_like_libctru_still_fails(self) -> None:
+        for header in ("3ds_frame.h", "3dsx.h", "n3ds.h", "lite_3ds.h", "3ds.hpp", "3ds/Types.h"):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(
+                    "src/platform/n3ds/lite_present.c",
+                    f"src/platform/n3ds/lite_present.c:3:10: fatal error: {header}: "
+                    "No such file or directory\ncompilation terminated.",
+                )
+                self.assertEqual(gate.status, contrib_check.FAIL)
+
     def test_a_real_error_beside_a_missing_sdk_header_still_fails(self) -> None:
-        for header in ("pspkernel.h", "vulkan/vulkan.h"):
+        for header in ("pspkernel.h", "vulkan/vulkan.h", "3ds.h"):
             with self.subTest(header=header):
                 gate = self._gate_for_output(
                     "tests/fixtures/psp_oracle/probe_ge_sample.c",

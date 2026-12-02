@@ -4,6 +4,15 @@
 /* The 3DSX runtime uses libctru's ROMFS and SDMC devoptabs. Only the host
  * services needed by the runtime are linked. No host path grants the guest
  * a writable Memory Stick overlay. */
+
+/* realpath() is XSI, and off_t, fseeko(), ftello() and PATH_MAX are POSIX:
+ * a strict C11 compile declares none of them without these. _DEFAULT_SOURCE
+ * keeps the BSD and SVID declarations newlib shows by default, which an
+ * explicit _POSIX_C_SOURCE would otherwise withdraw. */
+#define _XOPEN_SOURCE 700
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+
 #include "nk_platform.h"
 
 #include <errno.h>
