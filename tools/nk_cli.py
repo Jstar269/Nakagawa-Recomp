@@ -2919,6 +2919,21 @@ def _package_environment(enhancement_package_path: Path | None,
     return environment
 
 
+def _planner_python_args() -> list[str]:
+    """The planner's --python-command: the interpreter running this build (#3505).
+
+    The planner hands it to Make as PYTHON, and the Makefile runs every tool with it. Left to the
+    planner's default, Make would run whatever ``python`` is on PATH: on Linux that is often
+    missing or an older CPython than the 3.15 or 3.14 the player found and started this build
+    with. The Makefile quotes ``"$(PYTHON)"``, so the absolute path is passed as it is. Windows
+    keeps the default: ``_runtime_build_environment`` puts this interpreter's folder first on
+    PATH there, so ``python`` already names it.
+    """
+    if os.name == "nt" or not sys.executable:
+        return []
+    return ["--python-command", sys.executable]
+
+
 def _planner_package_args(enhancement_package_path: Path | None, code_hook_package_path: Path | None,
                           prepared_root: str) -> list[str]:
     """The planner arguments that name a build's packages: none for an authentic build."""
@@ -3658,6 +3673,7 @@ def _package_codegen(st):
             planner.extend(("--psp-header", str(cached_header)))
         planner.extend(_planner_package_args(enhancement_package_path, st.code_hook_package_path,
                                              entry.get("prepared_root") or ""))
+        planner.extend(_planner_python_args())
         return planner
 
     def log_command(planner: list[str]) -> None:

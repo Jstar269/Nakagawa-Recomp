@@ -53,9 +53,9 @@ RETIRED_RUNTIME_ADDRESSES = {
 }
 
 #: Guest addresses that generic DISPATCH hardcoded before the typed collections existed.
-#: Migrated 2026-08-21 into runtime_bindings.dispatch_aliases and a forced-completion
-#: collection. #363 has since retired the collection and, on 2026-11-11, the one alias a
-#: title declared; the retired sites stay policed.
+#: Migrated 2026-08-21 into a dispatch-alias and a forced-completion collection of
+#: runtime_bindings. #363 has since retired both collections; the retired sites stay
+#: policed.
 RETIRED_DISPATCH_ADDRESSES = {
     "dispatch alias source": ("0x00030950", "0x30950"),
     "dispatch alias target": ("0x00030948", "0x30948"),
@@ -111,7 +111,7 @@ class RuntimeBindingValidation(unittest.TestCase):
     def test_public_fixtures_use_no_retired_address(self) -> None:
         """A public fixture that reused a retired address would make every isolation
         assertion ambiguous: a match could mean "configured correctly" or "the old
-        hardcoded value survived". Covers the scalar fields AND the alias collection."""
+        hardcoded value survived"."""
         retired = {int(spellings[0], 16)
                    for spellings in (*RETIRED_RUNTIME_ADDRESSES.values(),
                                      *RETIRED_DISPATCH_ADDRESSES.values())}
@@ -120,8 +120,6 @@ class RuntimeBindingValidation(unittest.TestCase):
                 json.loads(fixture.read_text(encoding="utf-8"))
             )["runtime_bindings"]
             used = {value for value in bindings.values() if isinstance(value, int)}
-            for alias in bindings.get("dispatch_aliases", []):
-                used |= {alias["from"], alias["to"]}
             overlap = used & retired
             self.assertEqual(
                 overlap, set(),
@@ -215,161 +213,169 @@ class RuntimeBindingValidation(unittest.TestCase):
         )
         self.assertIn("runtime_bindings", schema["properties"])
 
-    def test_json_schema_publishes_the_collection_shapes(self) -> None:
-        schema = json.loads(
-            (ROOT / "assets" / "title_manifest.schema.json").read_text(encoding="utf-8")
-        )
-        defs = schema["$defs"]
-        block = schema["$defs"]["runtimeBindings"]["properties"]
-        for field, ceiling in (
-            ("dispatch_aliases", title_manifest.MAX_DISPATCH_ALIASES),
-        ):
-            with self.subTest(field=field):
-                published = block[field]
-                self.assertEqual(published["type"], "array")
-                self.assertEqual(published["minItems"], 1, "an empty collection is rejected")
-                self.assertEqual(
-                    published["maxItems"], ceiling,
-                    "the published ceiling drifted from the Python validator",
-                )
-        alias = defs["dispatchAlias"]
-        self.assertFalse(alias["additionalProperties"])
-        self.assertEqual(set(alias["required"]), {"from", "to"})
-        # The core dispatch reservation, published with the same bounds the validator
-        # enforces, and applied to the one field compared against a target.
-        reserved = defs["coreReservedDispatchTarget"]
-        self.assertEqual(reserved["minimum"], title_manifest.SR_DISPATCH_VFPU_TAG)
-        self.assertEqual(
-            reserved["maximum"],
-            title_manifest.SR_DISPATCH_VFPU_TAG | (~title_manifest.SR_DISPATCH_VFPU_MASK
-                                                   & 0xFFFFFFFF),
-        )
-        excluded = {"not": {"$ref": "#/$defs/coreReservedDispatchTarget"}}
-        self.assertIn(excluded, alias["properties"]["from"]["allOf"],
-                      "an alias source must publish the core reservation")
-        self.assertNotIn("allOf", alias["properties"]["to"],
-                         "an alias destination is not a dispatch target and must stay free")
+class RetiredDispatchAliasCollection(unittest.TestCase):
+    """The dispatch-alias collection is deleted (#363, maintainer's decision 2026-11-30).
 
-    def test_the_core_reservation_mirrors_the_runtime_header(self) -> None:
-        """The reservation only means anything if it names the same window dispatch()
-        actually claims. src/rt/recomp.h is the authority; this reads the two macros
-        back out of it so the Python mirror cannot drift from the C."""
-        header = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
-        found = dict(re.findall(
-            r"^#define\s+(SR_DISPATCH_VFPU_(?:TAG|MASK))\s+0x([0-9A-Fa-f]+)u?\s*$",
-            header, re.MULTILINE))
-        self.assertEqual(set(found), {"SR_DISPATCH_VFPU_TAG", "SR_DISPATCH_VFPU_MASK"},
-                         "src/rt/recomp.h no longer defines the dispatch VFPU macros the "
-                         "manifest validator mirrors")
-        self.assertEqual(int(found["SR_DISPATCH_VFPU_TAG"], 16),
-                         title_manifest.SR_DISPATCH_VFPU_TAG)
-        self.assertEqual(int(found["SR_DISPATCH_VFPU_MASK"], 16),
-                         title_manifest.SR_DISPATCH_VFPU_MASK)
+    No title declared an alias after Hot Shots Tennis dropped its own, so the collection,
+    its schema entry, its generated macros, its runtime accessor and the lookup in
+    dispatch() are gone. A manifest that still carries the key is refused by name, never
+    read as an unknown extra or silently dropped: a build that ignored it would run
+    without a redirect its author believes is in force."""
 
+    ALIASES = [{"from": 0x08808000, "to": 0x08808100}]
 
-class DispatchAliasValidation(unittest.TestCase):
-    """The alias collection fails closed on every shape the runtime cannot honour."""
-
-    def assert_rejected(self, aliases: list, fragment: str) -> None:
-        manifest = base_manifest(worker_thread_entry=0x08804200)
-        manifest["runtime_bindings"]["dispatch_aliases"] = aliases
+    def rejection(self, manifest: dict) -> str:
         with self.assertRaises(title_manifest.TitleManifestError) as caught:
             title_manifest.validate_manifest(manifest)
-        self.assertIn(fragment, str(caught.exception))
+        return str(caught.exception)
 
-    def test_a_well_formed_alias_is_accepted_and_normalized(self) -> None:
+    def test_a_manifest_that_carries_the_key_is_refused_by_name(self) -> None:
         manifest = base_manifest(worker_thread_entry=0x08804200)
-        # Deliberately out of order: normalization must be canonical so two manifests
-        # that mean the same thing produce the same digest.
-        manifest["runtime_bindings"]["dispatch_aliases"] = [
-            {"from": 0x08809000, "to": 0x08809100},
-            {"from": 0x08808000, "to": 0x08808100},
-        ]
-        normalized = title_manifest.validate_manifest(manifest)["runtime_bindings"]
-        self.assertEqual(
-            normalized["dispatch_aliases"],
-            [{"from": 0x08808000, "to": 0x08808100},
-             {"from": 0x08809000, "to": 0x08809100}],
-        )
+        manifest["runtime_bindings"]["dispatch_aliases"] = self.ALIASES
+        message = self.rejection(manifest)
+        self.assertIn("$.runtime_bindings.dispatch_aliases", message)
+        self.assertIn("DISPATCH_ALIAS_RETIRED", message)
 
-    def test_empty_collection_is_rejected(self) -> None:
-        self.assert_rejected([], "must not be empty; omit the field instead")
-
-    def test_self_alias_is_rejected(self) -> None:
-        self.assert_rejected([{"from": 0x08808000, "to": 0x08808000}],
-                             "an alias to itself redirects nothing")
-
-    def test_duplicate_source_is_rejected(self) -> None:
-        self.assert_rejected(
-            [{"from": 0x08808000, "to": 0x08808100},
-             {"from": 0x08808000, "to": 0x08808200}],
-            "one source cannot redirect to two bodies",
-        )
-
-    def test_chained_alias_is_rejected(self) -> None:
-        """The runtime resolves ONE step; a chain would silently stop short."""
-        self.assert_rejected(
-            [{"from": 0x08808000, "to": 0x08808100},
-             {"from": 0x08808100, "to": 0x08808200}],
-            "the runtime resolves one step",
-        )
-
-    def test_malformed_alias_addresses_are_rejected(self) -> None:
-        for alias, fragment in (
-            ({"from": 0x08808001, "to": 0x08808100}, "must be 4-byte aligned"),
-            ({"from": 0, "to": 0x08808100}, "must not be zero"),
-            ({"from": 0x08808000, "to": 0}, "must not be zero"),
-            ({"from": "0x08808000", "to": 0x08808100}, "must be an integer"),
-            ({"from": 0x08808000}, "missing required field(s): to"),
-            ({"to": 0x08808100}, "missing required field(s): from"),
-            ({"from": 0x08808000, "to": 0x08808100, "why": 1}, "unknown field(s): why"),
-        ):
-            with self.subTest(alias=alias):
-                self.assert_rejected([alias], fragment)
-
-    def test_the_ceiling_is_enforced(self) -> None:
-        over = [{"from": 0x08808000 + 8 * i, "to": 0x08808004 + 8 * i}
-                for i in range(title_manifest.MAX_DISPATCH_ALIASES + 1)]
-        self.assert_rejected(over, "maximum is 32")
-
-    def test_a_source_inside_the_core_dispatch_reservation_is_rejected(self) -> None:
-        """dispatch() reads a target matching the VFPU tag as an instruction address
-        before it consults any title binding, so an alias source in that window could
-        never fire. Accepting one produces a build whose configuration silently does
-        nothing, so it is a manifest error, not a runtime surprise."""
-        for source in (title_manifest.SR_DISPATCH_VFPU_TAG,
-                       title_manifest.SR_DISPATCH_VFPU_TAG + 0x1000,
-                       0x43FFFFFC):
-            with self.subTest(source=source):
-                self.assert_rejected(
-                    [{"from": source, "to": 0x08808100}],
-                    "core VFPU dispatch-target range",
-                )
-
-    def test_the_reservation_is_exactly_the_window_dispatch_claims(self) -> None:
-        """Both neighbours of the reserved window are ordinary, usable sources; only the
-        window itself is refused. A rule one address too wide would silently forbid a
-        legitimate binding."""
-        for source in (title_manifest.SR_DISPATCH_VFPU_TAG - 4, 0x43FFFFFC + 4):
-            with self.subTest(source=source):
+    def test_the_key_is_refused_whatever_it_holds(self) -> None:
+        """The refusal names the key before it looks at the value, so no shape of it --
+        empty, malformed, or the only entry in the block -- reaches another message."""
+        values: tuple[object, ...] = ([], self.ALIASES, None, 0, {}, "0x08808000")
+        for value in values:
+            with self.subTest(value=value):
                 manifest = base_manifest(worker_thread_entry=0x08804200)
-                manifest["runtime_bindings"]["dispatch_aliases"] = [
-                    {"from": source, "to": 0x08808100}]
-                normalized = title_manifest.validate_manifest(manifest)["runtime_bindings"]
-                self.assertEqual(normalized["dispatch_aliases"],
-                                 [{"from": source, "to": 0x08808100}])
+                manifest["runtime_bindings"]["dispatch_aliases"] = value
+                self.assertIn("DISPATCH_ALIAS_RETIRED", self.rejection(manifest))
+        alone = base_manifest()
+        alone["runtime_bindings"] = {"schema_version": 1, "dispatch_aliases": self.ALIASES}
+        self.assertIn("DISPATCH_ALIAS_RETIRED", self.rejection(alone))
 
-    def test_a_destination_inside_the_reservation_is_accepted(self) -> None:
-        """`to` is only ever handed to sr_lookup(); it is never compared against a
-        dispatch target, so the core reservation must not apply to it."""
+    def test_requiring_the_family_is_refused_by_name(self) -> None:
         manifest = base_manifest(worker_thread_entry=0x08804200)
-        manifest["runtime_bindings"]["dispatch_aliases"] = [
-            {"from": 0x08808000, "to": title_manifest.SR_DISPATCH_VFPU_TAG + 0x1000}]
-        normalized = title_manifest.validate_manifest(manifest)["runtime_bindings"]
+        manifest["required_runtime_bindings"] = ["dispatch_aliases"]
+        message = self.rejection(manifest)
+        self.assertIn("$.required_runtime_bindings[0]", message)
+        self.assertIn("DISPATCH_ALIAS_RETIRED", message)
+
+    def test_the_generator_cli_refuses_the_key_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            carried = Path(tmp) / "carried.json"
+            manifest = base_manifest(worker_thread_entry=0x08804200)
+            manifest["runtime_bindings"]["dispatch_aliases"] = self.ALIASES
+            carried.write_text(json.dumps(manifest), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "title_runtime_config.py"),
+                 "--manifest", str(carried), "--output", str(Path(tmp) / "out.h")],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("DISPATCH_ALIAS_RETIRED", proc.stderr)
+            self.assertFalse((Path(tmp) / "out.h").exists())
+
+    def test_the_generator_refuses_a_hand_built_alias_binding(self) -> None:
+        """A binding set that bypassed the validator must not become a header either."""
+        with self.assertRaises(title_runtime_config.TitleRuntimeConfigError) as caught:
+            title_runtime_config.render_header(
+                {"source_id": "x", "bindings": {"dispatch_aliases": self.ALIASES}})
+        self.assertIn("dispatch_aliases", str(caught.exception))
+
+    def test_the_json_schema_refuses_the_key(self) -> None:
+        schema = json.loads(
+            (ROOT / "assets" / "title_manifest.schema.json").read_text(encoding="utf-8"))
+        block = schema["$defs"]["runtimeBindings"]
+        self.assertFalse(block["additionalProperties"])
+        self.assertNotIn("dispatch_aliases", block["properties"])
+        self.assertNotIn(
+            "dispatch_aliases",
+            schema["properties"]["required_runtime_bindings"]["items"]["enum"])
+        self.assertNotIn("dispatchAlias", schema["$defs"])
+
+    def test_no_tracked_title_manifest_carries_the_key(self) -> None:
+        titles = test_public_title_isolation.tracked_titles()
+        self.assertTrue(titles, "no tracked title manifest was examined")
+        for path in titles:
+            with self.subTest(manifest=path.name):
+                self.assertNotIn("dispatch_aliases", path.read_text(encoding="utf-8"))
+
+    def test_no_generated_header_states_an_alias(self) -> None:
+        hst = ROOT / "assets" / "titles" / "hst-ucus98701.json"
+        for path in (None, FIXTURE_A, FIXTURE_B, hst):
+            with self.subTest(manifest=None if path is None else path.name):
+                manifest = None if path is None else json.loads(path.read_text(encoding="utf-8"))
+                header = title_runtime_config.render_header(
+                    title_runtime_config.bindings_from_manifest(manifest))
+                self.assertNotIn("ALIAS", header)
+
+    def test_the_runtime_interface_has_no_alias_accessor(self) -> None:
+        for relative in ("src/rt/title_config.h", "src/rt/title_config.c"):
+            with self.subTest(source=relative):
+                text = (ROOT / relative).read_text(encoding="utf-8").casefold()
+                self.assertNotIn("dispatch_alias", text)
+                self.assertNotIn("sr_title_cfg_alias", text)
+
+
+class DispatchReadsNoTitleConfiguration(unittest.TestCase):
+    """dispatch() consults no title configuration (#363).
+
+    The alias lookup was the last title-configuration read in src/rt/recomp.c. With it
+    gone, a build of the dispatch source against a title fixture behaves exactly as the
+    generic build does, so `make dispatch-isolation-selftest` builds the generic
+    configuration only: a fixture-a and a fixture-b build would pass while proving
+    nothing.
+
+    These tests pin that fact. If a change gives recomp.c a title-configuration read
+    again, do not relax them: bring back the fixture-a and fixture-b builds of the
+    selftest together with a test that proves the new binding acts only where the build's
+    own configuration names it, and only then re-aim this class at the new accessor."""
+
+    #: Every spelling through which a C source can reach the title configuration: the
+    #: interface header, an accessor or its type, a validity bit, a generated macro.
+    TITLE_CONFIGURATION = re.compile(r"title_config|SrTitle|SR_TITLE_C(?:FG|ONFIG)", re.IGNORECASE)
+
+    def test_dispatch_source_reads_no_title_configuration(self) -> None:
+        lines = (ROOT / "src" / "rt" / "recomp.c").read_text(encoding="utf-8").splitlines()
+        found = [f"src/rt/recomp.c:{number}: {line.strip()}"
+                 for number, line in enumerate(lines, 1)
+                 if self.TITLE_CONFIGURATION.search(line)]
         self.assertEqual(
-            normalized["dispatch_aliases"],
-            [{"from": 0x08808000, "to": title_manifest.SR_DISPATCH_VFPU_TAG + 0x1000}],
-        )
+            found, [],
+            "src/rt/recomp.c reads title configuration again. The dispatch isolation "
+            "selftest builds only the generic configuration because dispatch() had no "
+            "such read (#363); restore its fixture-a/fixture-b builds and an isolation "
+            "test for this binding before changing this check:\n" + "\n".join(found))
+
+    def test_the_check_would_catch_each_way_back_in(self) -> None:
+        """Negative control: the scan above is not vacuous."""
+        for sample in (
+            '#include "title_config.h"',
+            "        if (sr_title_config_dispatch_alias(target, &alias_target)) {",
+            "    const SrTitleRuntimeConfig *cfg = sr_title_config();",
+            "    if (valid & SR_TITLE_CFG_WORKER_ENTRY) return 1;",
+            "#if SR_TITLE_CONFIG_COMPAT_PROFILE",
+            '#include "sr_title_config.h"',
+        ):
+            with self.subTest(sample=sample):
+                self.assertRegex(sample, self.TITLE_CONFIGURATION)
+
+    def test_the_dispatch_selftest_builds_the_generic_configuration_only(self) -> None:
+        makefile = read_makefile(ROOT)
+        nothing_to_prove = ("the dispatch isolation selftest is built against a title "
+                            "fixture, but dispatch() reads no title configuration, so that "
+                            "build proves nothing")
+        self.assertEqual(
+            re.findall(r"(?m)^DISPATCH_ISO_CONFIGS :=[ \t]*(.*?)[ \t]*$", makefile),
+            ["generic"], nothing_to_prove)
+        self.assertEqual(
+            re.findall(r"(?m)^DISPATCH_ISO_MANIFEST_(\S+) :=[ \t]*(.*?)[ \t]*$", makefile),
+            [("generic", "")], nothing_to_prove)
+
+    def test_the_selftest_refuses_a_configured_build(self) -> None:
+        """The same fact from the native side: the selftest itself fails by name when it
+        is built against anything but the generic configuration."""
+        text = (ROOT / "tests" / "native" / "dispatch_isolation_selftest.c").read_text(
+            encoding="utf-8")
+        self.assertIn("static void test_selftest_is_built_generic(void)", text)
+        self.assertRegex(text, r"(?m)^    test_selftest_is_built_generic\(\);$")
+        self.assertNotIn("dispatch_alias", text.casefold())
 
 
 class GeneratedConfiguration(unittest.TestCase):
@@ -512,9 +518,9 @@ class GeneratedConfiguration(unittest.TestCase):
             )
 
     def test_a_generated_list_shorter_than_its_count_fails_the_build(self) -> None:
-        """The count is the runtime's authority for the alias collection, so a generated
-        artifact whose count exceeds its list would zero-pad the array -- and a
-        zero-filled alias entry is a live entry the lookup would compare against.
+        """A generated artifact whose guest-module count exceeds its list would zero-pad
+        the array if title_config.c sized the array by the count, and the count would
+        then claim a module that was never declared.
 
         title_config.c sizes the array from the list, so _Static_assert turns that
         disagreement into a compile error. This asserts the honest build compiles AND
@@ -525,7 +531,7 @@ class GeneratedConfiguration(unittest.TestCase):
         self.assertEqual(ok.returncode, 0,
                          "the generic generated artifact must compile: " + ok.stderr)
 
-        for macro in ("SR_TITLE_CONFIG_DISPATCH_ALIAS_COUNT",):
+        for macro in ("SR_TITLE_CONFIG_GUEST_MODULE_COUNT",):
             with self.subTest(macro=macro):
                 mutated = good.replace(f"#define {macro} 0", f"#define {macro} 1")
                 self.assertNotEqual(mutated, good, "the count macro moved")
@@ -562,22 +568,12 @@ class GeneratedConfiguration(unittest.TestCase):
 
 
 class GeneratedCollections(unittest.TestCase):
-    """The emitted artifact states the collections, and states nothing when empty."""
+    """No binding collection remains (#363); the generator still fails closed on one."""
 
     def config(self, path: Path | None) -> dict:
         manifest = None if path is None else json.loads(path.read_text(encoding="utf-8"))
         returned: dict[str, Any] = title_runtime_config.bindings_from_manifest(manifest)
         return returned
-
-    def test_generic_configuration_emits_empty_collections(self) -> None:
-        header = title_runtime_config.render_header(self.config(None))
-        self.assertIn("#define SR_TITLE_CONFIG_DISPATCH_ALIAS_COUNT 0", header)
-        # An empty list macro must expand to nothing at all, not to a zero entry that
-        # the runtime would then have to recognize as a non-entry.
-        for macro in ("SR_TITLE_CONFIG_DISPATCH_ALIAS_LIST",):
-            self.assertIn(f"#define {macro}\n", header)
-        self.assertNotIn("SR_TITLE_CFG_ALIAS(", header)
-        self.assertIn("#define SR_TITLE_CONFIG_VALID (0u)", header)
 
     def test_every_collection_has_a_validity_bit(self) -> None:
         self.assertEqual(
@@ -594,57 +590,16 @@ class GeneratedCollections(unittest.TestCase):
                 "source_id": "x", "bindings": {"telemetry_hooks": [{"from": 4}]},
             })
 
-    def test_configured_collections_reach_the_artifact(self) -> None:
-        for path in (FIXTURE_A, FIXTURE_B):
-            with self.subTest(fixture=path.name):
-                config = self.config(path)
-                header = title_runtime_config.render_header(config)
-                aliases = config["bindings"]["dispatch_aliases"]
-                self.assertIn(
-                    f"#define SR_TITLE_CONFIG_DISPATCH_ALIAS_COUNT {len(aliases)}", header)
-                for alias in aliases:
-                    self.assertIn(
-                        f"SR_TITLE_CFG_ALIAS(0x{alias['from']:08x}u, "
-                        f"0x{alias['to']:08x}u)", header)
-                for bit in title_runtime_config.COLLECTION_BITS.values():
-                    self.assertIn(bit, header, "a non-empty collection must set its bit")
-
-    def test_the_two_fixtures_declare_disjoint_collection_addresses(self) -> None:
-        """The matrix can only separate two titles if their addresses cannot coincide."""
-        def sites(path: Path) -> set[int]:
-            bindings = self.config(path)["bindings"]
-            used: set[int] = set()
-            for alias in bindings["dispatch_aliases"]:
-                used |= {alias["from"], alias["to"]}
-            return used
-
-        a, b = sites(FIXTURE_A), sites(FIXTURE_B)
-        self.assertTrue(a and b, "both fixtures must declare collection addresses")
-        self.assertEqual(a & b, set(),
-                         f"the fixtures share collection address(es): "
-                         f"{sorted(hex(x) for x in a & b)}")
-
-    def test_a_changed_collection_changes_the_digest(self) -> None:
+    def test_a_changed_binding_changes_the_digest(self) -> None:
         """The build binds this digest into RUNTIME_PROFILE_HASH, so a changed binding
         must invalidate stale runtime objects instead of relinking silently."""
         manifest = json.loads(FIXTURE_A.read_text(encoding="utf-8"))
         before = title_runtime_config.config_digest(
             title_runtime_config.bindings_from_manifest(manifest))
-        manifest["runtime_bindings"]["dispatch_aliases"] = [
-            {"from": 0x08809000, "to": 0x08809100}]
+        manifest["runtime_bindings"]["fallback_entry"] += 4
         after = title_runtime_config.config_digest(
             title_runtime_config.bindings_from_manifest(manifest))
-        self.assertNotEqual(before, after, "an alias change left the digest unchanged")
-
-    def test_the_digest_is_order_independent(self) -> None:
-        """Normalization is canonical, so reordering a collection is not a new build."""
-        manifest = json.loads(FIXTURE_B.read_text(encoding="utf-8"))
-        straight = title_runtime_config.config_digest(
-            title_runtime_config.bindings_from_manifest(manifest))
-        manifest["runtime_bindings"]["dispatch_aliases"].reverse()
-        reversed_digest = title_runtime_config.config_digest(
-            title_runtime_config.bindings_from_manifest(manifest))
-        self.assertEqual(straight, reversed_digest)
+        self.assertNotEqual(before, after, "a binding change left the digest unchanged")
 
 
 class DispatchAddressCensus(unittest.TestCase):
@@ -735,66 +690,30 @@ class DispatchAddressCensus(unittest.TestCase):
             "that this census does not police, so nothing enforces their absence from "
             f"generic runtime code: {sorted(hex(a) for a in inventoried - policed)}")
 
-    def test_every_inventoried_binding_names_a_live_collection_and_accessor(self) -> None:
-        """An inventory entry is prose unless it points at something real. Each one must
-        name a collection the validator actually accepts, and that collection's generic
-        accessor must actually be called from dispatch().
+    def test_the_dispatch_inventory_is_empty(self) -> None:
+        """An inventory entry is prose unless it points at something real, and nothing
+        real is left to point at: no binding collection exists and dispatch() reads no
+        title configuration (DispatchReadsNoTitleConfiguration), so a
+        TITLE_CONFIGURED_DISPATCH entry would describe a mechanism that is not there."""
+        self.assertEqual(title_manifest.RUNTIME_BINDING_COLLECTIONS, ())
+        self.assertEqual(
+            compat_overrides.TITLE_CONFIGURED_DISPATCH, [],
+            "tools/compat_overrides.py inventories a title-configured dispatch binding, "
+            "but the manifest can declare none")
 
-        The inventory is empty since #363 retired its last entry, so the loop below
-        checks nothing until a title declares a binding again;
-        TitleDeclaredDispatchBindings is what forces that title into the inventory."""
-        accessors = {
-            "dispatch_aliases": "sr_title_config_dispatch_alias",
-        }
-        self.assertEqual(set(accessors), set(title_manifest.RUNTIME_BINDING_COLLECTIONS),
-                         "a runtime-binding collection has no accessor mapping here, so "
-                         "entries naming it would go unchecked")
+    def test_dispatch_does_not_include_the_generated_artifact(self) -> None:
         recomp = (ROOT / "src" / "rt" / "recomp.c").read_text(encoding="utf-8")
-        for entry in compat_overrides.TITLE_CONFIGURED_DISPATCH:
-            source = entry.get("source", "")
-            named = [c for c in accessors if c in source]
-            self.assertEqual(
-                len(named), 1,
-                f"inventory entry {entry.get('name')!r} must name exactly one runtime "
-                f"binding collection in its source field, got: {source!r}")
-            self.assertIn(
-                accessors[named[0]], recomp,
-                f"inventory entry {entry.get('name')!r} claims to flow through "
-                f"{named[0]}, but dispatch() does not call {accessors[named[0]]}")
-            self.assertNotEqual(
-                entry.get("test", "none"), "none",
-                f"inventory entry {entry.get('name')!r} is title-configured but names no "
-                "executable test; the isolation matrix is what makes the claim checkable")
-
-    def test_dispatch_reads_the_collections_only_through_the_generic_accessors(self) -> None:
-        recomp = (ROOT / "src" / "rt" / "recomp.c").read_text(encoding="utf-8")
-        for accessor in ("sr_title_config_dispatch_alias",):
-            self.assertIn(accessor, recomp,
-                          f"recomp.c must consume {accessor} rather than a literal")
         self.assertNotIn(
             "sr_title_config.h", recomp,
             "recomp.c must not include the build-local generated artifact; only "
             "title_config.c may see it",
         )
 
-    def test_the_selftest_matrix_covers_generic_and_two_distinct_fixtures(self) -> None:
-        makefile = read_makefile(ROOT)
-        self.assertIn("DISPATCH_ISO_CONFIGS := generic fixture-a fixture-b", makefile)
-        self.assertRegex(makefile, r"(?m)^DISPATCH_ISO_MANIFEST_generic :=\s*$")
-        fixtures = set(re.findall(
-            r"(?m)^DISPATCH_ISO_MANIFEST_fixture-\w+ := (\S+)$", makefile))
-        self.assertEqual(len(fixtures), 2, "the matrix must use two distinct fixtures")
-        # Both matrices must exercise the same fixture pair, or one could silently stop
-        # covering a configuration the other still claims is covered.
-        sched_fixtures = set(re.findall(
-            r"(?m)^SCHED_SELFTEST_MANIFEST_fixture-\w+ := (\S+)$", makefile))
-        self.assertEqual(fixtures, sched_fixtures,
-                         "the dispatch and scheduler matrices drifted apart")
-
     def test_targets_that_compile_dispatch_link_the_title_configuration(self) -> None:
-        """recomp.c now calls the accessors, so every target that compiles it must link
-        title_config.c against a generated artifact -- otherwise the target fails to
-        link, or worse, silently drops the isolation boundary."""
+        """These targets link title_config.c against a generated artifact. recomp.c
+        called its accessors until #363 removed the last one; the link lines are kept
+        uniform with the hosted-CI commands the next test reads, which state the same
+        requirement."""
         makefile = read_makefile(ROOT)
         for target in ("heap-selftest:", "profiler-selftest:", "vfpu-interp-selftest:",
                        "dispatch-isolation-selftest-one:"):
@@ -882,7 +801,8 @@ class DispatchAddressCensus(unittest.TestCase):
 
         The invariant is the same wherever it is written down: a compile command whose
         translation unit pulls in recomp.c must also supply title_config.c and a
-        generated artifact to compile it against.
+        generated artifact to compile it against. recomp.c itself no longer calls an
+        accessor (#363); the commands and this check are kept as they were.
         """
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         # Join shell line continuations so one compile command is one logical line.
@@ -927,81 +847,6 @@ class DispatchAddressCensus(unittest.TestCase):
             "dispatch-isolation-selftest", workflow,
             ".github/workflows/ci.yml does not run make dispatch-isolation-selftest, so "
             "nothing enforces the isolation claim on a pull request")
-
-
-#: Manifests that exist to exercise the binding collections. They are not titles.
-BINDING_FIXTURES = frozenset({"pspdev-phase5.json", "synthetic.json", "synthetic-title2.json"})
-HST_MANIFEST = ROOT / "assets" / "titles" / "hst-ucus98701.json"
-
-
-class TitleDeclaredDispatchBindings(unittest.TestCase):
-    """A title's manifest states facts about the title, not forced guest outcomes (#363).
-
-    A dispatch alias makes a computed transfer to one address enter the body registered at
-    another, so a title that declares one carries behaviour, and the inventory in
-    tools/compat_overrides.py (TITLE_CONFIGURED_DISPATCH) has to say so. Hot Shots Tennis
-    declared the last one, from 0x00030950 into 0x00030948; it is retired."""
-
-    def aliases(self, path: Path) -> list[dict[str, int]]:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        bindings = title_manifest.validate_manifest(manifest).get("runtime_bindings") or {}
-        declared: list[dict[str, int]] = bindings.get("dispatch_aliases", [])
-        return declared
-
-    @staticmethod
-    def title_manifests() -> list[Path]:
-        """Tracked title manifests that are not binding fixtures.
-
-        An untracked manifest in assets/titles/ (a private development title) is not in the
-        public tree, so it must neither fail nor satisfy the inventory checks locally.
-        """
-        return [path for path in test_public_title_isolation.tracked_titles()
-                if path.name not in BINDING_FIXTURES]
-
-    def test_hot_shots_tennis_declares_no_dispatch_alias(self) -> None:
-        self.assertEqual(self.aliases(HST_MANIFEST), [])
-        manifest = json.loads(HST_MANIFEST.read_text(encoding="utf-8"))
-        header = title_runtime_config.render_header(
-            title_runtime_config.bindings_from_manifest(manifest))
-        self.assertIn("#define SR_TITLE_CONFIG_DISPATCH_ALIAS_COUNT 0", header)
-        self.assertNotIn("SR_TITLE_CFG_ALIAS(", header)
-        valid = next(line for line in header.splitlines()
-                     if line.startswith("#define SR_TITLE_CONFIG_VALID "))
-        self.assertNotIn(title_runtime_config.COLLECTION_BITS["dispatch_aliases"], valid,
-                         "the runtime would still consult an alias list for this title")
-
-    def test_every_alias_a_title_declares_is_inventoried(self) -> None:
-        inventoried = {int(o["address"]) for o in compat_overrides.TITLE_CONFIGURED_DISPATCH}
-        titles = self.title_manifests()
-        self.assertIn(HST_MANIFEST, titles)
-        for path in titles:
-            with self.subTest(manifest=path.name):
-                declared = {alias["from"] for alias in self.aliases(path)}
-                self.assertEqual(
-                    declared - inventoried, set(),
-                    f"{path.name} declares dispatch alias(es) that TITLE_CONFIGURED_DISPATCH "
-                    f"does not inventory: {sorted(hex(a) for a in declared - inventoried)}")
-
-    def test_the_fixtures_still_exercise_the_collection(self) -> None:
-        """The exemption above is only sound for manifests that are fixtures in fact."""
-        for name in sorted(BINDING_FIXTURES):
-            with self.subTest(manifest=name):
-                path = ROOT / "assets" / "titles" / name
-                self.assertTrue(self.aliases(path),
-                                f"{name} declares no dispatch alias; it needs no exemption")
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8")).get("kind"),
-                                 "synthetic", f"{name} is exempt as a fixture but is a title")
-
-    def test_the_inventory_holds_no_alias_no_title_declares(self) -> None:
-        # dispatch_aliases is the only binding collection, so every inventory entry is an
-        # alias source. A second collection needs its own comparison here.
-        self.assertEqual(set(title_manifest.RUNTIME_BINDING_COLLECTIONS), {"dispatch_aliases"})
-        declared = {alias["from"]
-                    for path in self.title_manifests()
-                    for alias in self.aliases(path)}
-        inventoried = {int(o["address"]) for o in compat_overrides.TITLE_CONFIGURED_DISPATCH}
-        self.assertEqual(inventoried - declared, set(),
-                         "TITLE_CONFIGURED_DISPATCH inventories a binding no title declares")
 
 
 class GenericRuntimeCarriesNoTitleAddress(unittest.TestCase):
@@ -1523,9 +1368,9 @@ class RequiredRuntimeBindingsTests(unittest.TestCase):
     half so the pair cannot rot into a vacuous assertion.
     """
 
-    #: A complete, valid multi-field binding family, used as the thing that goes
-    #: missing. Addresses are synthetic fixture values, not any title's.
-    ALIASES = [{"from": 0x08901000, "to": 0x08901010}]
+    #: A complete, valid binding set, used as what is configured while another family
+    #: goes missing. Addresses are synthetic fixture values, not any title's.
+    CONFIGURED = {"schema_version": 1, "fallback_entry": 0x08900100}
 
     def manifest(self, *, bindings=None, required=None):
         m = json.loads(FIXTURE_A.read_text(encoding="utf-8"))
@@ -1553,39 +1398,43 @@ class RequiredRuntimeBindingsTests(unittest.TestCase):
         """
         for label, bindings in (
             ("whole block absent", None),
-            ("family absent", {"schema_version": 1, "fallback_entry": 0x08900100}),
+            ("family absent", dict(self.CONFIGURED)),
         ):
             with self.subTest(shape=label):
                 normalized = title_manifest.validate_manifest(self.manifest(bindings=bindings))
-                self.assertNotIn("dispatch_aliases", normalized.get("runtime_bindings") or {})
+                self.assertNotIn("worker_thread_entry", normalized.get("runtime_bindings") or {})
 
     def test_omitted_family_generates_a_disabled_binding(self) -> None:
         """And it generates cleanly, which is why the runtime never noticed."""
         config = title_runtime_config.bindings_from_manifest(
-            self.manifest(bindings={"schema_version": 1, "fallback_entry": 0x08900100}))
-        self.assertNotIn("dispatch_aliases", config["bindings"])
+            self.manifest(bindings=dict(self.CONFIGURED)))
+        self.assertNotIn("worker_thread_entry", config["bindings"])
+        self.assertIn("#define SR_TITLE_CONFIG_WORKER_THREAD_ENTRY 0x00000000u",
+                      title_runtime_config.render_header(config))
 
     # ---- the "after" half: the same shapes, now declared and refused ----
 
     def test_absent_family_rejected_when_required(self) -> None:
         self.assert_rejects(
-            self.manifest(bindings={"schema_version": 1, "fallback_entry": 0x08900100},
-                          required=["dispatch_aliases"]),
-            "does not configure: dispatch_aliases")
+            self.manifest(bindings=dict(self.CONFIGURED), required=["worker_thread_entry"]),
+            "does not configure: worker_thread_entry")
 
     def test_absent_runtime_bindings_block_rejected_when_required(self) -> None:
         """The widest shape: no bindings block at all."""
         self.assert_rejects(
-            self.manifest(bindings=None, required=["dispatch_aliases", "worker_thread_entry"]),
-            "does not configure: dispatch_aliases, worker_thread_entry")
+            self.manifest(bindings=None,
+                          required=["launcher_thread_entry", "worker_thread_entry"]),
+            "does not configure: launcher_thread_entry, worker_thread_entry")
 
     def test_absent_scalar_binding_rejected_when_required(self) -> None:
         for field in ("fallback_entry", "worker_thread_entry", "launcher_thread_entry",
                       "expected_data_file_count"):
             with self.subTest(field=field):
+                # Something else is configured, so only the required field is missing.
+                other = ({"schema_version": 1, "worker_thread_entry": 0x08900200}
+                         if field == "fallback_entry" else dict(self.CONFIGURED))
                 self.assert_rejects(
-                    self.manifest(bindings={"schema_version": 1, "dispatch_aliases": self.ALIASES},
-                                  required=[field]),
+                    self.manifest(bindings=other, required=[field]),
                     f"does not configure: {field}")
 
     def test_retired_libfont_ready_binding_has_named_error(self) -> None:
@@ -1595,28 +1444,6 @@ class RequiredRuntimeBindingsTests(unittest.TestCase):
             manifest,
             "LIBFONT_READY_FLAG_RETIRED: host readiness injection is not supported yet",
         )
-
-    def test_partial_required_family_still_rejected(self) -> None:
-        """A declared family cannot be satisfied by a half-configured one."""
-        for field in ("from", "to"):
-            with self.subTest(missing_field=field):
-                alias = dict(self.ALIASES[0])
-                del alias[field]
-                self.assert_rejects(
-                    self.manifest(bindings={"schema_version": 1, "dispatch_aliases": [alias]},
-                                  required=["dispatch_aliases"]),
-                    "missing required field(s)")
-
-    def test_zero_in_required_family_still_rejected(self) -> None:
-        """Nor by a family whose addresses are the runtime's disabled sentinel."""
-        for field in ("from", "to"):
-            with self.subTest(zero_field=field):
-                alias = dict(self.ALIASES[0])
-                alias[field] = 0
-                self.assert_rejects(
-                    self.manifest(bindings={"schema_version": 1, "dispatch_aliases": [alias]},
-                                  required=["dispatch_aliases"]),
-                    "must not be zero")
 
     def test_zero_required_scalar_rejected(self) -> None:
         self.assert_rejects(
@@ -1628,44 +1455,40 @@ class RequiredRuntimeBindingsTests(unittest.TestCase):
     def test_generation_refuses_a_required_family_it_cannot_emit(self) -> None:
         """The generator is a second gate, so no build path emits zero macros
         for a family the title says it requires."""
-        manifest = self.manifest(bindings={"schema_version": 1, "fallback_entry": 0x08900100},
-                                 required=["dispatch_aliases"])
+        manifest = self.manifest(bindings=dict(self.CONFIGURED),
+                                 required=["worker_thread_entry"])
         with self.assertRaises((title_manifest.TitleManifestError,
                                 title_runtime_config.TitleRuntimeConfigError)) as caught:
             title_runtime_config.bindings_from_manifest(manifest)
-        self.assertIn("dispatch_aliases", str(caught.exception))
+        self.assertIn("worker_thread_entry", str(caught.exception))
 
     # ---- the declaration itself must fail closed ----
 
     def test_complete_required_family_accepted(self) -> None:
         normalized = title_manifest.validate_manifest(
-            self.manifest(bindings={"schema_version": 1, "dispatch_aliases": self.ALIASES},
-                          required=["dispatch_aliases"]))
-        self.assertEqual(normalized["required_runtime_bindings"], ["dispatch_aliases"])
-        self.assertIn("dispatch_aliases", normalized["runtime_bindings"])
+            self.manifest(bindings=dict(self.CONFIGURED), required=["fallback_entry"]))
+        self.assertEqual(normalized["required_runtime_bindings"], ["fallback_entry"])
+        self.assertIn("fallback_entry", normalized["runtime_bindings"])
 
     def test_unknown_family_name_rejected(self) -> None:
         """A typo must not silently declare nothing and reopen the hole."""
-        for name in ("dispatch_alias", "dispatchaliases", "not_a_family"):
+        for name in ("fallback_entries", "fallbackentry", "not_a_family"):
             with self.subTest(name=name):
                 self.assert_rejects(
-                    self.manifest(bindings={"schema_version": 1, "dispatch_aliases": self.ALIASES},
-                                  required=[name]),
+                    self.manifest(bindings=dict(self.CONFIGURED), required=[name]),
                     "is not a runtime binding family")
 
     def test_duplicate_and_malformed_declarations_rejected(self) -> None:
         self.assert_rejects(
-            self.manifest(bindings={"schema_version": 1, "dispatch_aliases": self.ALIASES},
-                          required=["dispatch_aliases", "dispatch_aliases"]),
+            self.manifest(bindings=dict(self.CONFIGURED),
+                          required=["fallback_entry", "fallback_entry"]),
             "duplicate required binding family")
-        bad_values: tuple[object, ...] = ({}, "dispatch_aliases", 7, [5], [None])
+        bad_values: tuple[object, ...] = ({}, "fallback_entry", 7, [5], [None])
         for bad in bad_values:
             with self.subTest(value=bad):
                 with self.assertRaises(title_manifest.TitleManifestError):
                     title_manifest.validate_manifest(
-                        self.manifest(bindings={"schema_version": 1,
-                                                "dispatch_aliases": self.ALIASES},
-                                      required=bad))
+                        self.manifest(bindings=dict(self.CONFIGURED), required=bad))
 
     def test_empty_declaration_is_legal_and_requires_nothing(self) -> None:
         normalized = title_manifest.validate_manifest(self.manifest(bindings=None, required=[]))

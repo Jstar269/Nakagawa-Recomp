@@ -1644,13 +1644,20 @@ void sr_ctrl_sample(void) {
      * so a headless run cannot confirm a name it did not type. The held state is tracked
      * whether or not the keyboard is open, so a button already down does not act on it. */
     uint32_t pulses = gui_pad_pulses_take();
+    const uint32_t scripted_keys = s_route_state != ROUTE_OFF ? s_route_keys : 0u;
     int keyboard_took_sample = sr_osk_overlay_active();   /* open before this sample's press */
-    sr_osk_overlay_pad(s_route_state != ROUTE_OFF ? s_route_keys : 0u, pulses);
+    sr_osk_overlay_pad(scripted_keys, pulses);
+    /* The message dialog and the savedata list in the window (#3389, dialog_ui.h) are system
+     * dialogs too and take the pad the same way (the flow is pataport's). The utility slot
+     * lets one dialog run at a time, so one press cannot answer two. */
+    const int dialog_took_sample = sr_dialog_ui_active();
+    sr_dialog_ui_pad(scripted_keys, pulses);
     /* The keyboard owns every sample taken while it is open, including the one whose press
      * confirms or cancels it: that press closed the dialog and must not reach the title as a
      * START or CIRCLE in the same frame. Masking the pad while the keyboard is open is a
      * project choice, not yet measured on hardware. */
-    keyboard_took_sample = keyboard_took_sample || sr_osk_overlay_active();
+    keyboard_took_sample = keyboard_took_sample || dialog_took_sample || sr_osk_overlay_active() ||
+                           sr_dialog_ui_active();
     if (keyboard_took_sample) buttons = 0u;
     /* Late pad sampling (ace.h): a button pulse a refresh consumed into the previous sample, which
      * no guest call was handed, would without the part still be pending here, so this sample
@@ -2013,7 +2020,8 @@ static uint32_t s_pad_update_speed;    /* sched_fast_forward_speed() at that bou
 static int pad_refresh_possible(void) {
     route_load_once();
     return s_route_state == ROUTE_OFF && gui_on() && gui_interactive() && sr_replay_pad_live() &&
-           !sr_osk_overlay_active() && !sched_pause_pending() && ctrl_refresh_allowed() &&
+           !sr_osk_overlay_active() && !sr_dialog_ui_active() && !sched_pause_pending() &&
+           ctrl_refresh_allowed() &&
            ctrl_pulse_would_be_suppressed(gui_buttons());
 }
 

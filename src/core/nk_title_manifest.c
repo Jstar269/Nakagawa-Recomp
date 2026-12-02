@@ -48,9 +48,6 @@
 #define GUEST_MODULE_RAM_LO 0x08800000u
 #define GUEST_MODULE_RAM_HI 0x0C000000u
 
-#define SR_DISPATCH_VFPU_TAG  0x40000000U
-#define SR_DISPATCH_VFPU_MASK 0xFC000000U
-
 /* Bounded storage for in-memory registered overlays */
 typedef struct {
     char id[65];
@@ -506,10 +503,6 @@ static const char *manifest_text_problem(const JsonNode *node, size_t min_chars,
     }
     if (chars < min_chars || chars > max_chars) return "length is out of range";
     return NULL;
-}
-
-static bool is_core_reserved_target(uint32_t addr) {
-    return (addr & SR_DISPATCH_VFPU_MASK) == SR_DISPATCH_VFPU_TAG;
 }
 
 static bool check_object_keys(
@@ -1414,9 +1407,17 @@ static bool manifest_parse_runtime_bindings(ManifestParse *mp) {
                 "this field");
             return false;
         }
+        if (obj_get(rb_node, "dispatch_aliases")) {
+            if (error_buf) snprintf(error_buf, error_buf_len,
+                "$.runtime_bindings.dispatch_aliases: DISPATCH_ALIAS_RETIRED: the runtime no "
+                "longer redirects one dispatch target into the body registered at another; "
+                "remove this field (a transfer to an address with no registered body is an "
+                "ordinary dispatch miss)");
+            return false;
+        }
         static const char * const allowed_rb_keys[] = {
             "schema_version", "fallback_entry", "worker_thread_entry", "launcher_thread_entry",
-            "expected_data_file_count", "dispatch_aliases", NULL
+            "expected_data_file_count", NULL
         };
         static const char * const required_rb_keys[] = {"schema_version", NULL};
         if (!check_object_keys(rb_node, "$.runtime_bindings", allowed_rb_keys, required_rb_keys, error_buf, error_buf_len)) {
@@ -1469,68 +1470,6 @@ static bool manifest_parse_runtime_bindings(ManifestParse *mp) {
                 return false;
             }
             mp->expected_file_count = count;
-        }
-
-        JsonNode *da_node = obj_get(rb_node, "dispatch_aliases");
-        if (da_node) {
-            if (da_node->type != JSON_ARRAY) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.runtime_bindings.dispatch_aliases: must be an array");
-                return false;
-            }
-            if (da_node->u.arr.count == 0) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.runtime_bindings.dispatch_aliases: must not be empty; omit the field instead");
-                return false;
-            }
-            if (da_node->u.arr.count > 32) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.runtime_bindings.dispatch_aliases: contains %zu items; maximum is 32", da_node->u.arr.count);
-                return false;
-            }
-            uint32_t da_srcs[32];
-            uint32_t da_dsts[32];
-            static const char * const da_keys[] = {"from", "to", NULL};
-            for (size_t a = 0; a < da_node->u.arr.count; a++) {
-                JsonNode *da_item = da_node->u.arr.items[a];
-                char item_path[64];
-                snprintf(item_path, sizeof(item_path), "$.runtime_bindings.dispatch_aliases[%zu]", a);
-                if (!check_object_keys(da_item, item_path, da_keys, da_keys, error_buf, error_buf_len)) {
-                    return false;
-                }
-                uint32_t src = 0, dst = 0;
-                JsonNode *from_n = obj_get(da_item, "from");
-                JsonNode *to_n = obj_get(da_item, "to");
-                if (!parse_uint32(from_n, &src) || src == 0 || (src % 4 != 0)) {
-                    if (error_buf) snprintf(error_buf, error_buf_len, "%s.from: must be a non-zero 4-byte aligned integer", item_path);
-                    return false;
-                }
-                if (!parse_uint32(to_n, &dst) || dst == 0 || (dst % 4 != 0)) {
-                    if (error_buf) snprintf(error_buf, error_buf_len, "%s.to: must be a non-zero 4-byte aligned integer", item_path);
-                    return false;
-                }
-                if (is_core_reserved_target(src)) {
-                    if (error_buf) snprintf(error_buf, error_buf_len, "%s.from: 0x%08x is inside the core VFPU dispatch-target range", item_path, src);
-                    return false;
-                }
-                if (src == dst) {
-                    if (error_buf) snprintf(error_buf, error_buf_len, "%s: from and to must differ", item_path);
-                    return false;
-                }
-                for (size_t prev = 0; prev < a; prev++) {
-                    if (da_srcs[prev] == src) {
-                        if (error_buf) snprintf(error_buf, error_buf_len, "%s.from: duplicate alias source", item_path);
-                        return false;
-                    }
-                }
-                da_srcs[a] = src;
-                da_dsts[a] = dst;
-            }
-            for (size_t a = 0; a < da_node->u.arr.count; a++) {
-                for (size_t b = 0; b < da_node->u.arr.count; b++) {
-                    if (da_dsts[a] == da_srcs[b]) {
-                        if (error_buf) snprintf(error_buf, error_buf_len, "$.runtime_bindings.dispatch_aliases[%zu].to: is itself an alias source", a);
-                        return false;
-                    }
-                }
-            }
         }
     }
     return true;
