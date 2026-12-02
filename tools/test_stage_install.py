@@ -1408,6 +1408,28 @@ class PortableTarTests(unittest.TestCase):
         self.assertEqual((top / "docs" / "SETUP.md").stat().st_mode & 0o777, 0o644)
         self.assertEqual((top / "bin" / "SDL3.dll").stat().st_mode & 0o777, 0o644)
 
+    def test_an_output_name_that_links_to_another_name_is_refused(self):
+        """Failing-before: the folder took the link's name and the file its target's (#306)."""
+        stage = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
+        out = self.root / "out"
+        out.mkdir()
+        target = out / _TAR_NAME
+        alias = out / "alias.tar.gz"
+        try:
+            alias.symlink_to(target.name)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"this host makes no symbolic links: {exc}")
+        self._refused("PORTABLE_TAR_ALIAS", stage, alias,
+                      artifact_reference=_reference_pins(stage, self.root / "pins.json"))
+        self.assertFalse(target.exists() or target.with_name(target.name + ".part").exists())
+        # A linked folder leaves the file its own name, so the archive is written through it.
+        (self.root / "real").mkdir()
+        (self.root / "linked").symlink_to(self.root / "real", target_is_directory=True)
+        written = self._tar(stage, folder="linked")
+        self.assertTrue((self.root / "real" / _TAR_NAME).is_file())
+        with tarfile.open(written, "r:gz") as archive:
+            self.assertEqual(archive.getmembers()[0].name, _TAR_ROOT)
+
     def test_a_host_without_execute_bits_is_refused_before_anything_is_written(self):
         stage = _make_stage(self.root / "a", reverse=False, mtime=1_700_000_000)
         out = self.root / _TAR_NAME

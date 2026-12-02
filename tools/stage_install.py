@@ -1025,6 +1025,7 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
     staged file is a program (mode 0755); by default it reads the stage's execute bits,
     and a host without them is refused (``PORTABLE_TAR_MODE_UNKNOWN``).
     """
+    requested = Path(tar_path).name
     root = _tar_root_name(Path(tar_path))
     if executable is None:
         executable = _execute_bit_reader()
@@ -1033,6 +1034,10 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
                                  approved_bundle=approved_bundle, approved_prereqs=approved_prereqs,
                                  attested_bundle=attested_bundle)
     stage, tar_path, partial = prepared.stage, prepared.out, prepared.partial
+    if tar_path.name != requested:
+        # The folder is named after the file the archive lands in, which a link would rename.
+        raise InstallError(f"PORTABLE_TAR_ALIAS: {requested!r} is a link to {tar_path.name!r}; write the "
+                           "archive under its own name")
     write_sha256sums(stage)
     files, empty = _stage_tree(stage)
     folders = {name.removesuffix("/") for name in empty}
