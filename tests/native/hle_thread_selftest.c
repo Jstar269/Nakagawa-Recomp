@@ -19943,6 +19943,95 @@ static void test_savedata_nested_outputs(void) {
     sdt_root_end(root, old);
 }
 
+/* #3408: a directory read that fails partway is an access error, never a shorter listing. The
+ * seam fails one listing of one directory after a few reads, as a host read error (EIO) on a
+ * flaky disk or card would; the save folders are synthetic. What a PSP returns for a Memory
+ * Stick it cannot read is UNMEASURED; the codes are each mode's access error. */
+extern void sr_savedata_test_dir_read_error(const char *leaf, int listing, int after);
+
+static uint32_t sdt_list_rows(uint32_t max) {
+    sdt_param(11u /* LIST */, "NKRDERR", "", "");
+    memset(g_mem_base + SDT_IDENT, 0x5a, 72u * 4u);
+    MEM_W32(SDT_IDLIST + 0u, max);
+    MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
+    MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
+    MEM_W32(SDT_PARAM + 0x5f4u, SDT_IDLIST);
+    return sr_savedata_execute(SDT_PARAM);
+}
+
+/* SIZES of NKRDERRSLOT1 through msData, its used-space words preset to 0x5a. */
+static uint32_t sdt_sizes_slot1(void) {
+    sdt_param(8u /* SIZES */, "NKRDERR", "", "");
+    memset(g_mem_base + SDT_BLOBS, 0x5a, 64u);
+    fd_guest_copy(SDT_BLOBS + 0u, "NKRDERR", 8u);
+    fd_guest_copy(SDT_BLOBS + 16u, "SLOT1", 6u);
+    MEM_W32(SDT_PARAM + 0x5d4u, SDT_BLOBS);
+    return sr_savedata_execute(SDT_PARAM);
+}
+
+static void test_savedata_directory_read_error(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_dir_read";
+    static const char *const any[] = { "<>", NULL };
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+
+    /* No PSP/SAVEDATA is no save at all: LIST stays an empty success, not an error. */
+    expect(sdt_list_rows(4u) == 0u && MEM_R32(SDT_IDLIST + 4u) == 0u,
+           "LIST on a Memory Stick with no PSP/SAVEDATA finds no save and succeeds");
+
+    static const char *const slots[] = { "NKRDERRSLOT1", "NKRDERRSLOT2", "NKRDERRSLOT3" };
+    int planted = 1;
+    for (int i = 0; i < 3; i++)
+        planted = planted && sdt_plant_sfo(root, slots[i], 0u) &&
+                  sdt_plant(root, slots[i], "DATA.BIN", "DATA");
+    planted = planted && sdt_plant(root, "NKRDERRSLOT1", "EXTRA.BIN", "EXTRA") &&
+              sdt_plant_sfo(root, "NKLISTANY", 0u) && sdt_plant(root, "NKLISTANY", "DATA.BIN", "ANY");
+    expect(planted, "four synthetic saves are planted");
+
+    /* LIST: the read of PSP/SAVEDATA fails after 3 reads, partway through its entries. */
+    expect(sdt_list_rows(4u) == 0u && MEM_R32(SDT_IDLIST + 4u) == 3u,
+           "LIST with no read error finds the three saves");
+    sr_savedata_test_dir_read_error("SAVEDATA", 0, 3);
+    expect(sdt_list_rows(4u) == 0x80110305u && MEM_R32(SDT_IDLIST + 4u) == 0xdeadbeefu &&
+               MEM_R8(SDT_IDENT) == 0x5au,
+           "LIST whose save folder read fails partway is LOAD_ACCESS_ERROR and writes nothing");
+
+    /* FILES: listing 0 of the save is the recovery scan, listing 1 the file listing. */
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    expect(sdt_files("NKRDERR", "SLOT1") == 0u && MEM_R32(SDT_FILELIST + 16u) == 2u &&
+               MEM_R32(SDT_FILELIST + 20u) == 1u,
+           "FILES with no read error lists the save's two data files and its PARAM.SFO");
+    sr_savedata_test_dir_read_error("NKRDERRSLOT1", 0, 2);
+    expect(sdt_files("NKRDERR", "SLOT1") == 0x80110305u && sdt_files_counts_are(0u),
+           "FILES whose recovery scan fails partway is LOAD_ACCESS_ERROR with no file listed");
+    sr_savedata_test_dir_read_error("NKRDERRSLOT1", 1, 3);
+    expect(sdt_files("NKRDERR", "SLOT1") == 0x80110305u && sdt_files_counts_are(0u),
+           "FILES whose file listing fails partway is LOAD_ACCESS_ERROR with no file listed");
+
+    /* SIZES: listing 1 of the save is the one that counts its files. */
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 3u,
+           "SIZES with no read error counts the save's three clusters");
+    sr_savedata_test_dir_read_error("NKRDERRSLOT1", 1, 3);
+    expect(sdt_sizes_slot1() == 0x801103c5u && MEM_R32(SDT_BLOBS + 36u) == 0x5a5a5a5au,
+           "SIZES whose file listing fails partway is SIZES_ACCESS_ERROR, not a smaller size");
+
+    /* A "<>" list entry needs the whole save folder listing. */
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", any);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u && !strcmp(sdt_loaded(), "ANY"),
+           "LISTLOAD of a \"<>\" entry with no read error loads the save it finds");
+    sr_savedata_test_dir_read_error("SAVEDATA", 0, 2);
+    sdt_list(4u, 1u, "", any);
+    expect(sr_savedata_execute(SDT_PARAM) == 0x80110305u && sdt_loaded()[0] == 0,
+           "LISTLOAD of a \"<>\" entry whose save folder read fails is LOAD_ACCESS_ERROR, not "
+           "LOAD_NO_DATA, and loads nothing");
+
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    sdt_root_end(root, old);
+}
+
 /* #1386 against PSPAutotests tests/utility/dialog/{status,sizes}.expected (hrydgard/pspautotests
  * master, recorded on a PSP): message dialog sizes and wrong-state results, a busy slot reported
  * before a bad size, and the message dialog's default button. */
@@ -76528,6 +76617,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_commit_faults();
     test_savedata_nested_outputs();
+    test_savedata_directory_read_error();
     test_utility_dialog_measured_states();
     test_osk_nested_ranges();
     test_utility_dialog_wrong_states_unmeasured_types();
