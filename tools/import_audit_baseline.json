@@ -1503,6 +1503,13 @@
     "name": "sceKernelGetThreadStackFreeSize",
     "status": "partial"
   },
+  "0x52de1b97": {
+    "classification": "controlled_unsupported",
+    "handler": "h_ControlledUnsupported",
+    "name": "sceNetAdhocDiscoverUpdate",
+    "refusal_error": "0x80010086",
+    "status": "controlled_unsupported"
+  },
   "0x52df196c": {
     "classification": "dedicated",
     "handler": "h_Strlen",
@@ -2560,11 +2567,25 @@
     "name": "sceNetAdhocMatchingStart",
     "status": "partial"
   },
+  "0x941b3877": {
+    "classification": "controlled_unsupported",
+    "handler": "h_ControlledUnsupported",
+    "name": "sceNetAdhocDiscoverInitStart",
+    "refusal_error": "0x80010086",
+    "status": "controlled_unsupported"
+  },
   "0x94416130": {
     "classification": "dedicated",
     "handler": "h_GetThreadmanIdList",
     "name": "sceKernelGetThreadmanIdList",
     "status": "partial"
+  },
+  "0x944ddbc6": {
+    "classification": "controlled_unsupported",
+    "handler": "h_ControlledUnsupported",
+    "name": "sceNetAdhocDiscoverGetStatus",
+    "refusal_error": "0x80010086",
+    "status": "controlled_unsupported"
   },
   "0x946963f3": {
     "classification": "dedicated",
@@ -2808,6 +2829,13 @@
     "name": "sceKernelVolatileMemTryLock",
     "status": "partial"
   },
+  "0xa2246614": {
+    "classification": "controlled_unsupported",
+    "handler": "h_ControlledUnsupported",
+    "name": "sceNetAdhocDiscoverTerm",
+    "refusal_error": "0x80010086",
+    "status": "controlled_unsupported"
+  },
   "0xa232cbe6": {
     "classification": "controlled_unsupported",
     "handler": "h_SasUnsupportedVoice",
@@ -2843,6 +2871,13 @@
     "handler": "h_PsmfChangePlayMode",
     "name": "scePsmfPlayerChangePlayMode",
     "status": "unreviewed"
+  },
+  "0xa423a21b": {
+    "classification": "controlled_unsupported",
+    "handler": "h_ControlledUnsupported",
+    "name": "sceNetAdhocDiscoverRequestSuspend",
+    "refusal_error": "0x80010086",
+    "status": "controlled_unsupported"
   },
   "0xa4fc06a4": {
     "classification": "dedicated",

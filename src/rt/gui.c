@@ -35,8 +35,10 @@
 #include "videorec.h"         /* video recording: the CPU presenters hand over their frame */
 #include "osk_overlay.h"        /* the in-window keyboard: keys in, the frame drawn over */
 #include "osk_overlay_paint.h"
+#include "dialog_ui.h"          /* the in-window message dialog and save list: keys in, drawn by the UI pass */
 #include "ace.h"             /* Ace Mode: crisp keyboard; refused by the acceptance checkpoint */
 #include "cheats.h"          /* the user's cheats: read at start, their marker drawn (#2639) */
+#include "replay_checkpoint.h" /* save states: F2, and who paces the run (#2146) */
 #include "ge_shared.h"       /* the software renderer's twin rows (#2050) and the VRAM viewer's
                                 decoders (#314) */
 #ifdef SR_SDL3VK
@@ -327,6 +329,18 @@ static int present_slot_due_at(uint64_t now) {
 static int present_slot_due(void) {
     return present_slot_due_at(SDL_GetTicksNS());
 }
+
+/* Whether the run is paced to real time by someone other than gui_present: the scheduler's paced
+ * clock, or a save-state run on the deterministic clock (#2146, replay_checkpoint.h), which waits
+ * at each VBLANK while live (sched.c) and does not wait while it replays a state it loads. Either
+ * way gui_present adds no sleep of its own, and a busy display may skip a frame rather than hold
+ * the run back. */
+#ifndef SR_GUI_PRESENT_SELFTEST
+static int gui_host_paced(void) {
+    extern int sched_vbl_paced(void);
+    return sched_vbl_paced() || sr_savestate_mode();
+}
+#endif
 
 #ifdef SR_SDL3VK
 /* Whether a game-frame present may return DISPLAY_BUSY instead of waiting for the display
@@ -756,13 +770,35 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
 #endif /* _WIN32 */
 
 #ifdef SR_SDL3VK
-/* The window's keys and typed text go to the in-window keyboard while it is open. The text
- * input is claimed only then, so Escape opens the pause the rest of the time. */
+/* The window's keys and typed text go to the in-window keyboard while it is open, or to the
+ * message dialog or the save list while one of those is (#3389; the utility slot keeps them
+ * apart). The text input is claimed only then, so Escape opens the pause the rest of the time.
+ * A dialog takes the arrows, Enter and Esc, and the typed X and Z the window's control table
+ * gives Cross and Circle (the dialog's key switch is copied from pataport 8c47d59a, Danilo
+ * Civati's, with the calls renamed). */
 static void sr_gui_feed_keyboard(void) {
-    sdl3vk_set_text_claim(sr_osk_overlay_active());
+    sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
     for (int i = 0; i < n; i++) {
+        if (sr_dialog_ui_active()) {
+            switch (ev[i].key) {
+            case SDL3VK_KEY_UP:     sr_dialog_ui_key(MSGDIALOG_KEY_UP); break;
+            case SDL3VK_KEY_DOWN:   sr_dialog_ui_key(MSGDIALOG_KEY_DOWN); break;
+            case SDL3VK_KEY_LEFT:   sr_dialog_ui_key(MSGDIALOG_KEY_LEFT); break;
+            case SDL3VK_KEY_RIGHT:  sr_dialog_ui_key(MSGDIALOG_KEY_RIGHT); break;
+            case SDL3VK_KEY_ENTER:  sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
+            case SDL3VK_KEY_ESCAPE: sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); break;
+            case SDL3VK_KEY_TEXT:
+                if (ev[i].codepoint == 'x' || ev[i].codepoint == 'X')
+                    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+                else if (ev[i].codepoint == 'z' || ev[i].codepoint == 'Z')
+                    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+                break;
+            default: break;
+            }
+            continue;
+        }
         switch (ev[i].key) {
         case SDL3VK_KEY_UP:        sr_osk_overlay_key(OSK_KEY_UP); break;
         case SDL3VK_KEY_DOWN:      sr_osk_overlay_key(OSK_KEY_DOWN); break;
@@ -1217,8 +1253,12 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         }
     }
     if (s_ace_keyboard_now) f.keyboard = sr_osk_overlay_view();
+    /* The message dialog and the save list (#3389), in any mode: they are the console's own
+     * dialogs, drawn over the frame at the window's resolution, never into it. */
+    if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
+    if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
     /* The render notice (#2151), in any mode, until the person hides it. */
-    if (render_notice_shows(&s_render_notice, sr_osk_overlay_active()))
+    if (render_notice_shows(&s_render_notice, sr_osk_overlay_active() || sr_dialog_ui_active()))
         (void)render_notice_words(s_render_notice.fallback, &f.host_notice_head, &f.host_notice,
                                   &f.host_notice_hint);
     /* The player's message for the toast, read and prepared before the present
@@ -1823,6 +1863,10 @@ void gui_init(const char *title) {
                 sdl3vk_set_audio_active_cb(sr_audio_is_active);
 #endif
                 sdl3vk_set_logic_slowed_cb(sr_enhancement_logic_slowed);
+#ifndef SR_GUI_PRESENT_SELFTEST
+                /* F2 saves a state (#2146); outside save-state mode it says they are off. */
+                sdl3vk_set_savestate_key_cb(sr_savestate_request);
+#endif
                 s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
                 if (!s_px) {
                     /* No frame copy, so nothing can be presented: the presenter just created
@@ -2339,11 +2383,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         /* While the scheduler paces the guest to real time (the default), a game frame never
          * waits for the display: a FIFO (VSync) swapchain that still holds every image returns
          * DISPLAY_BUSY instead of holding back the guest's VBLANK clock (gui_frame_may_skip_busy_display). */
-        {
-            extern int sched_vbl_paced(void);
-            sdl3vk_set_present_nowait(gui_frame_may_skip_busy_display(sched_vbl_paced(), sr_capture_is_armed(),
-                                                         sr_capture_pending_is_probe()));
-        }
+        sdl3vk_set_present_nowait(gui_frame_may_skip_busy_display(gui_host_paced(), sr_capture_is_armed(),
+                                                                  sr_capture_pending_is_probe()));
         /* While the on-screen keyboard is open the frame must pass through the host copy the
          * keyboard is drawn on, so the GPU fast path steps aside (the CPU path below). The
          * decision is taken once: osk_open also gates the guest-VRAM sync before that copy. */
@@ -2495,10 +2536,7 @@ pace:
     /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
      * already paces vblanks to real time (the default): pacing twice on unaligned grids makes
      * frames miss their vblank and costs a whole extra period (30/20 fps quantization). */
-    {
-        extern int sched_vbl_paced(void);
-        if (sched_vbl_paced()) { s_last_ns = SDL_GetTicksNS(); return accepted; }
-    }
+    if (gui_host_paced()) { s_last_ns = SDL_GetTicksNS(); return accepted; }
     uint64_t now_ns = SDL_GetTicksNS();
     const uint64_t period_ns = 1000000000u / 60u;
     if (now_ns - s_last_ns < period_ns)
@@ -2991,6 +3029,7 @@ int gui_pause_presenter(void) {
 
 int gui_pause_busy_reason(void) {
     if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
+    if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
 #ifdef SR_SDL3VK
     if (s_sdl3 && sdl3vk_renderer_terminal()) return SR_PAUSE_REFUSED_STOPPING;
 #endif
@@ -3158,6 +3197,73 @@ static void gui_release_presenter(void) {
 }
 #endif
 #endif /* !SR_GUI_PRESENT_SELFTEST */
+
+/* SR_WINDOW_HIDDEN, read as sdl3vk.c reads it: the window was made hidden for a headless route. */
+static int gui_window_hidden_env(void) {
+    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
+}
+
+/* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
+ * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
+ * once, so a route recorded before there was a dialog UI still replays (#3389). */
+static int gui_dialog_automation(void) {
+    static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                         "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *value = getenv(names[i]);
+        if (value && value[0]) return 1;
+    }
+    return 0;
+}
+
+/* What gui_dialog_host asks of the presenter: whether the SDL3/Vulkan window is up, and the
+ * in-game UI the dialogs are drawn by (made on the first dialog unless the run made it at
+ * start). The present selftest supplies its own, so the decision below is the code it runs. */
+#if defined(SR_GUI_PRESENT_SELFTEST)
+static int s_stub_dialog_presenter, s_stub_dialog_interactive, s_stub_dialog_ui_ok;
+static unsigned s_stub_dialog_ui_makes;
+static int gui_dialog_presenter_on(void) { return s_stub_dialog_presenter; }
+int gui_interactive(void) { return s_stub_dialog_interactive; }
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    s_stub_dialog_ui_makes++;
+    if (!s_stub_dialog_ui_ok) snprintf(error, error_size, "selftest");
+    return s_stub_dialog_ui_ok;
+}
+#elif defined(SR_SDL3VK)
+static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on; }
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    return s_ui_ready || gui_ui_create(error, error_size);
+}
+#else   /* the GDI and offscreen presenters draw no dialog */
+static int gui_dialog_presenter_on(void) { return 0; }
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    (void)error;
+    (void)error_size;
+    return 0;
+}
+#endif
+
+/* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
+ * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
+ * anything is made, so their dialogs keep the answer given at once. A window that cannot make
+ * the in-game UI says so once, and its dialogs keep that answer too. */
+static int s_dialog_ui_unavailable;
+int gui_dialog_host(void) {
+    if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
+    if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
+                          gui_dialog_automation()))
+        return 0;
+    char error[256] = "";
+    if (!gui_dialog_ui_make(error, sizeof(error))) {
+        s_dialog_ui_unavailable = 1;
+        fprintf(stderr, "DIALOG_UI: the message dialog and the save list are not shown in the "
+                        "window: the in-game UI is unavailable (%s); each dialog is answered at "
+                        "once, as in a headless run\n", error[0] ? error : "unknown");
+        return 0;
+    }
+    return 1;
+}
 
 #ifdef SR_GUI_PRESENT_SELFTEST
 /* A gate, not a debug aid: keep the assertions under release CFLAGS. */
@@ -3399,6 +3505,8 @@ int sdl3vk_take_pause_request(void) {
     return request;
 }
 int sr_osk_overlay_active(void) { return 0; }
+int sr_dialog_ui_active(void) { return 0; }
+void sr_dialog_ui_key(MsgDialogKey key) { (void)key; selftest_unexpected("sr_dialog_ui_key"); }
 void sr_osk_overlay_key(OskKey key) { (void)key; selftest_unexpected("sr_osk_overlay_key"); }
 void sr_osk_overlay_type(uint32_t codepoint) { (void)codepoint; selftest_unexpected("sr_osk_overlay_type"); }
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
@@ -4714,6 +4822,81 @@ static void selftest_cpu_source_span_covers_the_read(void) {
 /* The unset SR_FPS_CAP default is the PSP scanout period, not a slower title-specific
  * rate: a guest may submit a framebuffer several times per scanout and every submission
  * past the next output slot is dropped rather than delaying the guest. */
+/* ---- the dialog host decision (#3389): gui_dialog_host as the runtime calls it -------------------
+ * A message dialog or a savedata list waits on a person only when this answers 1. The cases
+ * that must answer 0 at once, before the in-game UI is even made: a hidden window, a headless
+ * presenter, every kind of automated run, no SDL3 presenter, and SR_DIALOG_UI=0. */
+static void selftest_dialog_env(const char *name, const char *value) {
+#ifdef _WIN32
+    assert(_putenv_s(name, value ? value : "") == 0);
+#else
+    assert((value ? setenv(name, value, 1) : unsetenv(name)) == 0);
+#endif
+}
+
+static void selftest_dialog_host_wiring(void) {
+    static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                              "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    /* The gate itself runs with SR_WINDOW_HIDDEN set: start from a person's environment. */
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+    selftest_dialog_env("SR_DIALOG_UI", NULL);
+    for (size_t i = 0; i < sizeof(automation) / sizeof(automation[0]); i++)
+        selftest_dialog_env(automation[i], NULL);
+    s_dialog_ui_unavailable = 0;
+    s_stub_dialog_presenter = s_stub_dialog_interactive = s_stub_dialog_ui_ok = 1;
+    s_stub_dialog_ui_makes = 0u;
+
+    /* A hidden window answers at once, and nothing is made for it. */
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+    assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == 0u);
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "0");
+    assert(gui_dialog_host() == 1 && s_stub_dialog_ui_makes == 1u);
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+
+    /* So does every automated run. */
+    for (size_t i = 0; i < sizeof(automation) / sizeof(automation[0]); i++) {
+        const unsigned makes = s_stub_dialog_ui_makes;
+        selftest_dialog_env(automation[i], "1");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes);
+        selftest_dialog_env(automation[i], NULL);
+        assert(gui_dialog_host() == 1);
+    }
+
+    /* A headless presenter, and no SDL3 presenter at all. */
+    s_stub_dialog_interactive = 0;
+    assert(gui_dialog_host() == 0);
+    s_stub_dialog_interactive = 1;
+    s_stub_dialog_presenter = 0;
+    assert(gui_dialog_host() == 0);
+    s_stub_dialog_presenter = 1;
+
+    /* SR_DIALOG_UI: 0 never shows the dialogs; 1 shows them in a hidden, scripted run too. */
+    selftest_dialog_env("SR_DIALOG_UI", "0");
+    assert(gui_dialog_host() == 0);
+    selftest_dialog_env("SR_DIALOG_UI", "1");
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+    selftest_dialog_env("SR_PADSCRIPT", "1");
+    s_stub_dialog_interactive = 0;
+    assert(gui_dialog_host() == 1);
+    s_stub_dialog_presenter = 0;
+    assert(gui_dialog_host() == 0);          /* but never without a presenter to draw them */
+    s_stub_dialog_presenter = s_stub_dialog_interactive = 1;
+    selftest_dialog_env("SR_DIALOG_UI", NULL);
+    selftest_dialog_env("SR_PADSCRIPT", NULL);
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+
+    /* A window that cannot make the in-game UI answers at once from then on, and asks once. */
+    {
+        const unsigned makes = s_stub_dialog_ui_makes;
+        s_stub_dialog_ui_ok = 0;
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        s_stub_dialog_ui_ok = 1;
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+    }
+    s_dialog_ui_unavailable = 0;
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -4747,6 +4930,7 @@ int main(int argc, char **argv) {
     selftest_explicit_cap_halves_scanout_flips();
     selftest_cpu_source_span_covers_the_read();
     selftest_render_notice();
+    selftest_dialog_host_wiring();
 #ifdef _WIN32
     assert(argc >= 1 && argv[0]);
     selftest_gdi_notice(argv[0]);

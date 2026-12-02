@@ -119,11 +119,11 @@ v0.0.3 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playabl
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
 Smooth motion and Widescreen. **Ace** mode is Enhanced plus a game's own 60 FPS game logic: it ships for Hot Shots
 Tennis, and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose
-it, and Authentic and Enhanced are unchanged by it. *PAC-MAN Championship Edition* plays a stage, *Super Stardust
-Portable* reaches gameplay on its first planet in the development version (`main`), and fifteen more games have
-rows of their own in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). In an automated test of development builds
-in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay, some of those fifteen
-among them, though none of them is playable yet
+it, and Authentic and Enhanced are unchanged by it. In the development version (`main`), *PAC-MAN Championship
+Edition* plays a game in each of its six modes and *Super Stardust Portable* reaches gameplay on its first planet;
+fifteen more games have rows of their own in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). In an automated test
+of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay, some
+of those fifteen among them, though none of them is playable yet
 ([how they were counted](docs/COMPATIBILITY.md#a-scripted-input-test-november-2026); the
 [showcase video](https://youtu.be/mddOVOH1U6g) shows 16). Other games are untested, or have had only a first
 launch with no input: in the maintainer's whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of
@@ -208,7 +208,7 @@ You need:
 | Game | Rating | Notes |
 | --- | --- | --- |
 | *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file, which describes the game to Nakagawa, ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
-| *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). The rest of the game hasn't been tried. |
+| *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). In the development version (`main`) it plays a game in each of its six modes until the last life is lost, and records each score; a game played to its time limit hasn't been tried ([#3465](https://github.com/Jstar269/nakagawa-recomp/issues/3465)). |
 | *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a vector maths (VFPU) instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
 | Fifteen more games, *LittleBigPlanet* among them | No tier | Seen to start or run, in the project's testing or in user reports, but not checked by the maintainer. Several reach menus or gameplay, most well below full speed. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) says how far each one gets. |
 | Any other PSP game | No tier | The player imports it and builds a package, and usually names anything that isn't supported; some games end without naming a cause. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
@@ -309,8 +309,11 @@ Please don't share game files, decrypted files, private paths or personal data a
 
 ## Contributing
 
-Testing is the most useful help right now: try a game you own and
-[report how far it gets](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
+- **Report a game.** Try a game you own. Tell us how it went in the [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml). You do not need development tools.
+- **Fix something small.** Pick a [good first issue](https://github.com/Jstar269/Nakagawa-Recomp/labels/good%20first%20issue). Check that it is free before you claim it. Use [Contributing without a game disc](CONTRIBUTING.md#contributing-without-a-game-disc) to get started.
+- **Make a game's Ace Mode.** Start with the [Ace Mode or mod proposal form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=ace_mode_proposal.yml). Give each improvement its own line. Read the [enhancement rules](docs/ENHANCEMENT_CONTRACT.md) before you build it.
+
+To talk about how a game ran, use [Compatibility reports in Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
 
 For code, most work needs no game, no disc and no PSP: the repository tests itself with fixtures it generates.
 

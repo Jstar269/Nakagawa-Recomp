@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Ace Mode or mod proposal
+description: Propose improvements made for one PSP game
+title: "Ace Mode: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ace Mode is for improvements made for one game. Each improvement gets its own switch and is off in Authentic mode.
+        Submit improvements that fall short of the rules as Experimental. Say which rule each one still needs to meet. Experimental improvements are labelled and off by default.
+        Any material you use must have a licence compatible with GPL-3.0-or-later.
+        Read the [enhancement rules for play modes](https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace).
+        Do not paste disassembly, decompiled code or data copied from the game.
+        Keep game files, extracted assets, keys, private paths, and raw captures out of the proposal.
+
+  - type: input
+    id: game
+    attributes:
+      label: Game name
+    validations:
+      required: true
+
+  - type: input
+    id: disc_id
+    attributes:
+      label: Disc ID
+      description: Look on the game's page in the player. List each disc ID if more than one version is covered.
+    validations:
+      required: true
+
+  - type: textarea
+    id: improvements
+    attributes:
+      label: What would you improve?
+      description: Put each improvement on its own line. Say what it does and whether it changes gameplay.
+      placeholder: |
+        Wider view. Shows more at the sides. Changes gameplay because the player can see enemies sooner.
+    validations:
+      required: true
+
+  - type: textarea
+    id: how_it_works
+    attributes:
+      label: How does it work?
+      description: Say what it reads, what it changes, and when. Describe any game code it hooks into and any camera or input changes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: sources
+    attributes:
+      label: Where did it come from?
+      description: For any code, addresses, or ideas you used, name the project, link to the source, and give its licence. Say which parts you made yourself.
+    validations:
+      required: true
+
+  - type: input
+    id: demo
+    attributes:
+      label: Link to a demo video
+      description: Paste a link to your demo. Do not attach the video to this repository.
+    validations:
+      required: false

@@ -22,6 +22,8 @@ Contract rules enforced:
   literals (0x-hex, decompiler-style sub_/loc_/func_ stems, bare 6-8 digit hex strings
   including all-letter ones like 'deadbeef', and numeric addresses) are strictly forbidden.
 - Hooks contain symbol and type only.
+- The Experimental lane (section 5.2) permits explicit guest address declarations
+  and per-frame write destinations pinned to one executable.
 - Undeclared / unknown properties fail closed.
 - A published package (ENHANCEMENT_CONTRACT.md section 5.1) adds its disc, a site map
   and executable-keyed stock digests; it carries no game bytes and resolves only
@@ -199,6 +201,10 @@ ROOT_KEYS = frozenset({
     "id",
     "display_name",
     "experimental",
+    "status",
+    "experimental_reason",
+    "guest_addresses",
+    "frame_input_writes",
     "version",
     "category",
     "target_title_id",
@@ -214,6 +220,17 @@ ROOT_KEYS = frozenset({
     "data_files",
     "ace_parts",
 })
+
+EXPERIMENTAL_MEMORY_CATEGORIES = frozenset({"guest_memory_code_hook", "camera_projection_override"})
+EXPERIMENTAL_ADDRESS_KEYS = frozenset({"address", "width", "access", "purpose"})
+# Canonical physical windows from src/rt/recomp.h and src/rt/nksnap.c.
+# The declaration contract stops at the user-memory limit documented in
+# docs/PORTING.md, before the extra RAM the runtime arena can back.
+EXPERIMENTAL_MEMORY_RANGES = (
+    (0x00010000, 0x00014000),  # Scratchpad
+    (0x04000000, 0x04200000),  # VRAM
+    (0x08000000, 0x0A000000),  # RAM
+)
 
 REQUIRED_ROOT_KEYS = frozenset({
     "schema_version",
@@ -349,6 +366,8 @@ MIN_RUNTIME_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9
 TARGET_TITLE_ID_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]{0,63}|\*)\Z")
 GAME_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,31}\Z")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+GUEST_ADDRESS_RE = re.compile(r"0x[0-9a-f]{8}")
+EXPERIMENTAL_TEXT_CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}\Z")
 SYMBOL_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,127}\Z")
 SITE_ID_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}\Z")
@@ -440,8 +459,68 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
 
 
 def load_and_validate_package(path: Path | str) -> dict[str, Any]:
-    """Load an enhancement package JSON file and perform full normative validation."""
-    return validate_package(load_package(path))
+    """Load and validate a package for the existing package builder."""
+    validated = validate_package(load_package(path))
+    _require_runtime_support(validated)
+    return validated
+
+
+def _require_runtime_support(data: Mapping[str, Any]) -> None:
+    if data.get("status") == "experimental":
+        fail("status", f"Experimental package {data['id']!r} has no runtime support")
+
+
+def _experimental_address(value: Any, path: str) -> str:
+    if not isinstance(value, str) or not GUEST_ADDRESS_RE.fullmatch(value):
+        fail(path, "expected a 32-bit guest address as 0x and eight lowercase hex digits")
+    return value
+
+
+def _validate_experimental(data: Mapping[str, Any]) -> None:
+    reason = data.get("experimental_reason")
+    if not isinstance(reason, str) or not reason.strip() or EXPERIMENTAL_TEXT_CONTROL_RE.search(reason):
+        fail("experimental_reason", "Experimental packages require a non-empty plain-text reason")
+
+    digest = data.get("executable_sha256")
+    if not isinstance(digest, str) or not SHA256_HEX_RE.fullmatch(digest):
+        fail("executable_sha256", "Experimental packages require a 64-character lowercase hex SHA-256 digest")
+
+    if {"guest_addresses", "frame_input_writes"} & data.keys() and data["category"] not in EXPERIMENTAL_MEMORY_CATEGORIES:
+        fail("category", "Experimental guest addresses and frame input writes require "
+             "guest_memory_code_hook or camera_projection_override")
+
+    declared: set[tuple[str, str]] = set()
+    for field, access_modes in (("guest_addresses", ("read", "write")), ("frame_input_writes", ("write",))):
+        if field not in data:
+            continue
+        declarations = data[field]
+        if not isinstance(declarations, list) or not declarations:
+            fail(field, "expected a non-empty array of guest address declarations")
+        for index, item in enumerate(declarations):
+            path = f"{field}[{index}]"
+            if not isinstance(item, dict):
+                fail(path, "undeclared guest address: expected address, width, access and purpose")
+            _check_keys(item, path, EXPERIMENTAL_ADDRESS_KEYS, tuple(sorted(EXPERIMENTAL_ADDRESS_KEYS)), "guest address")
+            address = _experimental_address(item["address"], f"{path}.address")
+            width = item["width"]
+            if not _is_int(width) or width not in (1, 2, 4):
+                fail(f"{path}.width", "expected a width of 1, 2 or 4 bytes")
+            start = int(address, 16)
+            end = start + width
+            if not any(lo <= start and end <= hi for lo, hi in EXPERIMENTAL_MEMORY_RANGES):
+                fail(f"{path}.address", f"{address} with width {width} is outside the allowed PSP memory ranges")
+            if start % width:
+                fail(f"{path}.address", f"{address} is not naturally aligned for width {width}")
+            access = item["access"]
+            if access not in access_modes:
+                fail(f"{path}.access", f"expected {' or '.join(access_modes)}")
+            purpose = item["purpose"]
+            if (not isinstance(purpose, str) or not purpose.strip() or "\n" in purpose
+                    or EXPERIMENTAL_TEXT_CONTROL_RE.search(purpose)):
+                fail(f"{path}.purpose", "expected a non-empty one-line purpose")
+            if (address, access) in declared:
+                fail(f"{path}.address", f"duplicate {access} declaration for {address}")
+            declared.add((address, access))
 
 
 def _check_instruction_location(obj: Mapping[str, Any], path: str, role: str) -> None:
@@ -490,6 +569,8 @@ def validate_package(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         fail("$", f"Package declaration must be an object, got {type(data).__name__}")
     if "published_package" in data:
+        if "status" in data:
+            fail("published_package", "Experimental status is unavailable in the published format")
         return _validate_published_package(data)
     schema_ver = data.get("schema_version")
     if "schema_version" in data and (not _is_int(schema_ver) or schema_ver not in SUPPORTED_SCHEMA_VERSIONS):
@@ -534,9 +615,17 @@ def validate_package(data: Any) -> dict[str, Any]:
     if not (1 <= len(name) <= 128):
         fail("display_name", f"display_name length must be between 1 and 128 characters, got {len(name)}")
 
-    # Validate optional experimental (section 9.10): a package without it is experimental.
+    # Validate the legacy 60 FPS release badge (section 9.10).
     if "experimental" in data and not isinstance(data["experimental"], bool):
         fail("experimental", f"experimental must be true or false, got {type(data['experimental']).__name__}")
+
+    experimental = "status" in data
+    if experimental and data["status"] != "experimental":
+        fail("status", "the only supported status is 'experimental'")
+    if not experimental:
+        for key in ("experimental_reason", "guest_addresses", "frame_input_writes"):
+            if key in data:
+                fail(key, "this property requires status 'experimental'")
 
     # Validate version
     ver = data["version"]
@@ -623,20 +712,27 @@ def validate_package(data: Any) -> dict[str, Any]:
             if hook_type not in HOOK_TYPES:
                 fail(type_path, f"Unknown hook type: {hook_type!r}; must be one of {sorted(HOOK_TYPES)}")
 
+    if experimental:
+        _validate_experimental(data)
+
+    # The executable pin alone does not imply a symbolic AOT package in the Experimental lane.
+    present_timing_keys = set(data) & (TIMING_PACKAGE_KEYS | OPTIONAL_TIMING_PACKAGE_KEYS)
+    if experimental and present_timing_keys == {"executable_sha256"}:
+        return data
+
     # Validate timing / frame-rate rescale fields (fail-closed consistency)
-    present_timing_keys = sorted(set(data.keys()) & (TIMING_PACKAGE_KEYS | OPTIONAL_TIMING_PACKAGE_KEYS))
     code_hook = category == "guest_memory_code_hook"
     if present_timing_keys:
         if category != "timing_frame_presentation" and not code_hook:
             fail(
                 "category",
-                f"Fields {present_timing_keys} are only valid for category "
+                f"Fields {sorted(present_timing_keys)} are only valid for category "
                 f"'timing_frame_presentation' or 'guest_memory_code_hook', got {category!r}",
             )
         if code_hook:
             # A code-hook package pins the executable and lists its sites; it has no frame-rate
             # state, so no RNG policy, update boundary or data rewrite.
-            extra = sorted(set(present_timing_keys) - {"game_version", "executable_sha256", "sites"})
+            extra = sorted(present_timing_keys - {"game_version", "executable_sha256", "sites"})
             if extra:
                 fail("category", f"Fields {extra} are not valid for category 'guest_memory_code_hook'")
         required_keys = (("game_version", "executable_sha256", "sites") if code_hook
@@ -711,6 +807,8 @@ def validate_package(data: Any) -> dict[str, Any]:
             unknown_site_keys = sorted(set(site.keys()) - SITE_KEYS)
             if unknown_site_keys:
                 fail(site_path, f"Unknown properties forbidden in site: {unknown_site_keys}")
+            if experimental and "stock_values" in site:
+                fail(f"{site_path}.stock_values", "Experimental packages cannot carry stock game values")
             for req_site in ("id", "function", "insn_offset", "stock_digest", "transform"):
                 if req_site not in site:
                     fail(site_path, f"Missing required property {req_site!r} in site")
@@ -2720,6 +2818,8 @@ def publish_package(
     if published_package_findings() finds anything.
     """
     declaration = validate_package(copy.deepcopy(dict(pkg_data)))
+    if declaration.get("status") == "experimental":
+        fail("published_package", "Experimental status is unavailable in the published format")
     if is_published_package(declaration):
         fail("published_package", "the package is already published")
     if "executable_sha256" not in declaration:
@@ -4105,7 +4205,7 @@ def verify_and_resolve_sites(
     """
     refuse_version_2_build(pkg_data)
     validated = validate_package(dict(pkg_data))
-    if "sites" not in validated:
+    if "sites" not in validated and validated.get("status") != "experimental":
         return {}
 
     expected_exe_sha = validated["executable_sha256"]
@@ -4116,6 +4216,7 @@ def verify_and_resolve_sites(
             f"Executable SHA-256 mismatch (fail-closed refusal): package expects "
             f"{expected_exe_sha}, executable has {actual_exe_sha}",
         )
+    _require_runtime_support(validated)
 
     known_set = set(int(a) for a in known_functions)
     resolved_by_addr: dict[int, dict[str, Any]] = {}

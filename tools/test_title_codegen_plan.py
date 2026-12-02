@@ -853,6 +853,46 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 "--nan-trap --record-timing-identity=TEST30340:1.00", "--nan-trap",
             ])
 
+    def test_make_runs_the_python_command_it_was_given(self) -> None:
+        """The planner hands Make its python_command as PYTHON, over the caller's own (#3505)."""
+        class StopAtMake(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(self.synthetic), encoding="utf-8")
+            elf = root / "fixture.elf"
+            elf.write_bytes(b"synthetic ELF identity")
+            interpreter = (root / "interpreters" / "python3.15").as_posix()
+            seen = []
+            run = title_codegen_plan.subprocess.run
+
+            def inspect_make(argv, **kwargs):
+                if Path(argv[0]).name == "fixture-make":
+                    seen.append(kwargs["env"]["PYTHON"])
+                    raise StopAtMake
+                return run(argv, **kwargs)
+
+            with mock.patch.dict(os.environ, {"PYTHON": "python"}), \
+                    mock.patch.object(title_codegen_plan.shutil, "which",
+                                      side_effect=lambda name, **_kwargs: f"/fixture/{name}"), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      return_value=("tool", "tool 1")), \
+                    mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=inspect_make), \
+                    self.assertRaises(StopAtMake):
+                title_codegen_plan.build_package(
+                    self.synthetic,
+                    manifest_path=manifest,
+                    game_elf=elf,
+                    output_dir=root / "package",
+                    game_name="synthetic",
+                    make_command="fixture-make",
+                    python_command=interpreter,
+                    aot_stage=True,
+                )
+            self.assertEqual(seen, [interpreter])
+
     def test_package_inputs_with_the_same_name_keep_distinct_staged_bytes(self) -> None:
         class StopAfterStaging(Exception):
             pass

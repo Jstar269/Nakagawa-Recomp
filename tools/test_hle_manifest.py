@@ -2368,7 +2368,12 @@ static uint32_t h_SynthReal(CpuState *s) {
                 # The net stack's thread and pool bookkeeping and adhoc discovery stop (offline).
                 "0x50647530": ("sceNetFreeThreadinfo", "0x80010086"),
                 "0xcc393e48": ("sceNetGetMallocStat", "0x80010086"),
+                "0x941b3877": ("sceNetAdhocDiscoverInitStart", "0x80010086"),
+                "0x52de1b97": ("sceNetAdhocDiscoverUpdate", "0x80010086"),
+                "0x944ddbc6": ("sceNetAdhocDiscoverGetStatus", "0x80010086"),
+                "0xa423a21b": ("sceNetAdhocDiscoverRequestSuspend", "0x80010086"),
                 "0xf7d13214": ("sceNetAdhocDiscoverStop", "0x80010086"),
+                "0xa2246614": ("sceNetAdhocDiscoverTerm", "0x80010086"),
                 "0x011f03c1": ("sceRtcGetAccumulativeTime", "0x80020002"),
                 "0x191cdeff": ("sceSslEnd", "0x80010086"),
                 "0x5963991b": ("sceNetApctlDelHandler", "0x80010086"),
