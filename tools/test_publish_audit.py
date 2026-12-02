@@ -2,6 +2,7 @@
 # Copyright (C) 2026 the Nakagawa Recomp authors
 
 import contextlib
+import gzip
 import io
 import json
 from pathlib import Path, PurePath
@@ -124,15 +125,20 @@ class ReleaseArtifactTests(unittest.TestCase):
     _TAR_ROOT = "nakagawa-recomp-0.0.2-linux-x64"
 
     def _tar(self, files: dict[str, bytes], *, extra: tuple[tarfile.TarInfo, ...] = (),
-             root: str | None = None, tar_format: int = tarfile.PAX_FORMAT) -> Path:
-        """The Linux archive form: every member under one folder named after the archive (#306)."""
+             root: str | None = None, tar_format: int = tarfile.PAX_FORMAT,
+             modes: dict[str, int] | None = None) -> Path:
+        """The Linux archive form: every member under one folder named after the archive (#306).
+
+        Folders are 0755 and files 0644 unless ``modes`` names one (``""`` is the folder itself).
+        """
         root = self._TAR_ROOT if root is None else root
+        modes = modes or {}
         out = self.root / f"{self._TAR_ROOT}.tar.gz"
         out.unlink(missing_ok=True)
 
         def folder(name: str) -> tarfile.TarInfo:
             info = tarfile.TarInfo(name)
-            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            info.type, info.mode = tarfile.DIRTYPE, modes.get(name.removeprefix(root).lstrip("/"), 0o755)
             return info
 
         with tarfile.open(out, "w:gz", format=tar_format) as archive:
@@ -140,7 +146,7 @@ class ReleaseArtifactTests(unittest.TestCase):
                 archive.addfile(folder(name))
             for name, data in files.items():
                 info = tarfile.TarInfo(f"{root}/{name}")
-                info.size, info.mode = len(data), 0o644
+                info.size, info.mode = len(data), modes.get(name, 0o644)
                 archive.addfile(info, io.BytesIO(data))
             for info in extra:
                 archive.addfile(info, io.BytesIO(bytes(info.size)) if info.isreg() else None)
@@ -202,6 +208,54 @@ class ReleaseArtifactTests(unittest.TestCase):
                 status, problem = self._audit(artifact)
                 self.assertEqual(status, 1)
                 self.assertIn(code, problem)
+
+    def test_linux_archive_member_modes_are_the_ones_the_writer_gives(self):
+        """Failing-before: the audit dropped the mode bits, so a player at 0644 passed (#306)."""
+        player = b"\x7fELF\x02\x01\x01" + bytes(9) + (2).to_bytes(2, "little") + (62).to_bytes(2, "little")
+        files = self._reference({**self.members, "bin/nakagawa_player": player})
+        runs = {"bin/nakagawa_player": 0o755}
+        self.assertEqual(self._audit(self._tar(files, modes=runs))[0], 0)
+        self.assertEqual(self._audit(self._tar(files, modes={**runs, "docs/SETUP.md": 0o755}))[0], 0)
+        cases = (
+            ({"bin/nakagawa_player": 0o644}, "bin/nakagawa_player is a program and must be 0755, not 0644"),
+            ({"bin/nakagawa_player": 0o700}, "has mode 0700; a file must be 0644 or 0755"),
+            ({**runs, "docs/SETUP.md": 0o600}, "has mode 0600; a file must be 0644 or 0755"),
+            ({**runs, "docs/SETUP.md": 0o664}, "has mode 0664; a file must be 0644 or 0755"),
+            ({**runs, "docs/SETUP.md": 0o777}, "has mode 0777; a file must be 0644 or 0755"),
+            ({**runs, "docs": 0o700}, "has mode 0700; a folder must be 0755"),
+            ({**runs, "docs": 0o775}, "has mode 0775; a folder must be 0755"),
+            ({**runs, "": 0o750}, "has mode 0750; a folder must be 0755"),
+        )
+        for modes, message in cases:
+            with self.subTest(modes=modes):
+                status, problem = self._audit(self._tar(files, modes=modes))
+                self.assertEqual(status, 1)
+                self.assertIn("ARTIFACT_MEMBER_MODE", problem)
+                self.assertIn(message, problem)
+
+    def test_linux_archive_gzip_stream_is_read_through_its_trailer(self):
+        """Failing-before: the tar reader stopped at the end marker, so a changed CRC-32 passed (#306)."""
+        files = self._reference(self.members)
+        good = self._tar(files).read_bytes()
+        self.assertEqual(self._audit(self._tar(files))[0], 0)
+        crc, length = bytearray(good), bytearray(good)
+        crc[-8] ^= 0x01
+        length[-1] ^= 0x01
+        cases = (
+            (bytes(crc), "incorrect data check"),
+            (bytes(length), "incorrect length check"),
+            (good[:-4], "ends before its CRC-32 and length trailer"),
+            (good + b"\0", "data follows the archive's one gzip stream"),
+            (good + gzip.compress(b"", mtime=0), "data follows the archive's one gzip stream"),
+        )
+        for artifact_bytes, message in cases:
+            with self.subTest(message=message, size=len(artifact_bytes)):
+                artifact = self.root / f"{self._TAR_ROOT}.tar.gz"
+                artifact.write_bytes(artifact_bytes)
+                status, problem = self._audit(artifact)
+                self.assertEqual(status, 1)
+                self.assertIn("ARTIFACT_TAR_GZIP", problem)
+                self.assertIn(message, problem)
 
     def test_linux_archive_without_its_folder_entry_or_name_is_refused(self):
         files = self._reference(self.members)

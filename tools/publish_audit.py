@@ -1455,6 +1455,14 @@ def _artifact_zip_members(archive: zipfile.ZipFile) -> Iterable[ArtifactMember]:
 _ARTIFACT_GZIP_MAGIC = b"\x1f\x8b"
 _ARTIFACT_TAR_SUFFIX = ".tar.gz"
 _ARTIFACT_TAR_TYPES = frozenset((tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE))
+#: The modes stage_install.write_portable_tar gives: 0755 for every folder and for a file with an
+#: execute bit in the stage, 0644 for every other file.
+_ARTIFACT_TAR_FOLDER_MODES = frozenset((0o755,))
+_ARTIFACT_TAR_FILE_MODES = frozenset((0o644, 0o755))
+#: Programs the Linux archive carries at 0755, so the unpacked folder starts as it is.
+_ARTIFACT_TAR_PROGRAMS = frozenset(("bin/nakagawa_player",))
+#: How much compressed input the gzip check reads, and how much it inflates, at a time.
+_ARTIFACT_GZIP_CHUNK = 1 << 20
 
 
 def _artifact_tar_root(path: Path) -> str:
@@ -1476,8 +1484,10 @@ def _artifact_tar_members(archive: tarfile.TarFile, root: str) -> Iterable[Artif
     """The members under ``root/``, named without it; a folder only when it holds nothing.
 
     The names are the resolved ones (PAX and GNU long names applied). Anything but a
-    regular file or a folder, a sparse or set-id member, a name outside ``root/``, a
-    repeated name, and an archive without its ``root`` folder are refused.
+    regular file or a folder, a sparse or set-id member, a mode the writer does not give
+    (a folder not at 0755, a file not at 0644 or 0755, a program in
+    ``_ARTIFACT_TAR_PROGRAMS`` not at 0755), a name outside ``root/``, a repeated name, and
+    an archive without its ``root`` folder are refused.
     """
     _artifact_path(root)
     prefix = root + "/"
@@ -1494,6 +1504,10 @@ def _artifact_tar_members(archive: tarfile.TarFile, root: str) -> Iterable[Artif
         if name in names:
             raise ArtifactAuditError(f"ARTIFACT_MEMBER_DUPLICATE: {name!r}")
         names.add(name)
+        permissions = info.mode & 0o777
+        if permissions not in (_ARTIFACT_TAR_FOLDER_MODES if info.isdir() else _ARTIFACT_TAR_FILE_MODES):
+            allowed = "a folder must be 0755" if info.isdir() else "a file must be 0644 or 0755"
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_MODE: {name!r} has mode {permissions:04o}; {allowed}")
         if name == root:
             if not info.isdir():
                 raise ArtifactAuditError(f"ARTIFACT_MEMBER_TYPE: the top-level {root!r} is not a folder")
@@ -1502,6 +1516,9 @@ def _artifact_tar_members(archive: tarfile.TarFile, root: str) -> Iterable[Artif
         if not name.startswith(prefix):
             raise ArtifactAuditError(f"ARTIFACT_TAR_OUTSIDE_ROOT: {name!r} is not under {prefix}")
         relative = _artifact_path(name.removeprefix(prefix))
+        if relative in _ARTIFACT_TAR_PROGRAMS and permissions != 0o755:
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_MODE: {relative} is a program and must be 0755, "
+                                     f"not {permissions:04o}")
         members.append((relative, info))
         if "/" in relative:
             parents.add(relative.rsplit("/", 1)[0])
@@ -1518,6 +1535,29 @@ def _artifact_tar_members(archive: tarfile.TarFile, root: str) -> Iterable[Artif
 def _artifact_is_gzip(path: Path) -> bool:
     with path.open("rb") as stream:
         return stream.read(len(_ARTIFACT_GZIP_MAGIC)) == _ARTIFACT_GZIP_MAGIC
+
+
+def _artifact_gzip_check(path: Path) -> None:
+    """Inflate the whole gzip stream, so its CRC-32 and length trailer are checked.
+
+    The tar reader stops at the archive's end marker and never reaches the trailer. The
+    writer emits one gzip member and nothing after it, so a stream that ends early, a
+    second member and any other trailing byte are refused too.
+    """
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        with path.open("rb") as stream:
+            while not inflate.eof and (chunk := stream.read(_ARTIFACT_GZIP_CHUNK)):
+                while chunk and not inflate.eof:
+                    inflate.decompress(chunk, _ARTIFACT_GZIP_CHUNK)
+                    chunk = inflate.unconsumed_tail
+            trailing = bool(inflate.unused_data or stream.read(1))
+    except zlib.error as exc:
+        raise ArtifactAuditError(f"ARTIFACT_TAR_GZIP: {exc}") from exc
+    if not inflate.eof:
+        raise ArtifactAuditError("ARTIFACT_TAR_GZIP: the gzip stream ends before its CRC-32 and length trailer")
+    if trailing:
+        raise ArtifactAuditError("ARTIFACT_TAR_GZIP: data follows the archive's one gzip stream")
 
 
 def _artifact_record_name(name: str, directory: bool, seen: dict[str, tuple[str, bool]],
@@ -1800,7 +1840,8 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
 
     A gzip file (by its magic, or a ``.tar.gz`` name) is read as the Linux archive: its
     members sit under one top-level folder, ``tar_root`` or else the archive's name
-    without ``.tar.gz``, which is stripped before the pins are compared.
+    without ``.tar.gz``, which is stripped before the pins are compared. Its gzip stream
+    is read through its trailer first.
     """
     try:
         mode = path.lstat().st_mode
@@ -1810,6 +1851,7 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
             _audit_artifact_members(_artifact_directory_members(path), reference)
         elif path.name.endswith(_ARTIFACT_TAR_SUFFIX) or _artifact_is_gzip(path):
             root = _artifact_tar_root(path) if tar_root is None else tar_root
+            _artifact_gzip_check(path)
             with tarfile.open(path, mode="r:gz") as tar:
                 _audit_artifact_members(_artifact_tar_members(tar, root), reference)
         else:
