@@ -10,7 +10,7 @@ This document defines how contributions to Nakagawa Recomp (`https://github.com/
 ## 1. What Every Contribution Records
 
 - **Right to submit (required).** Every pull request confirms, in the template, that its author wrote the change or has the right to submit it under GPL-3.0-or-later. A DCO 1.1 sign-off (`Signed-off-by:`) is optional and adds a written, per-commit record of the same certification.
-- **Third-party source and assets (required).** The pull request names any third-party source, library or asset data it brings in, with the exact upstream URL, revision and licence, and the area's `PROVENANCE.md` manifest records it with its notices kept (`AGENTS.md` section 4).
+- **Third-party source and assets (required).** The pull request names any third-party source, library or asset data it brings in, with the exact upstream URL, revision and licence, and the area's `PROVENANCE.md` manifest records it with its notices kept ([Importing compatible source](../CONTRIBUTING.md#importing-compatible-source)).
 - **AI assistance (required).** AI-assisted generation, translation or reimplementation is disclosed as [`docs/AI_USAGE.md`](AI_USAGE.md) describes.
 
 ---

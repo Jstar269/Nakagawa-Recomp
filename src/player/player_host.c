@@ -12,6 +12,8 @@
 #include "nk_ui_widgets.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
@@ -73,6 +75,64 @@ bool player_host_open_folder(const char *path) {
     char url[NK_MAX_PATH * 3u];
     return player_file_url(path, url, sizeof(url)) && SDL_OpenURL(url);
 #endif
+}
+
+bool player_host_dialogs_hidden(void) {
+    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    return hidden != NULL && hidden[0] != '\0' && strcmp(hidden, "0") != 0;
+}
+
+/* A box's text on one stderr line: a line break is written as \n, as the UI-test report
+   writes the quit box's, and a carriage return is dropped. */
+static void player_host_put_one_line(const char *text) {
+    const char *rest = text != NULL ? text : "";
+    while (*rest != '\0') {
+        size_t run = strcspn(rest, "\r\n");
+        (void)fwrite(rest, 1u, run, stderr);
+        rest += run;
+        if (*rest == '\n') fputs("\\n", stderr);
+        if (*rest != '\0') ++rest;
+    }
+}
+
+bool player_host_show_message_box(const SDL_MessageBoxData *dialog, int *button_id) {
+    if (button_id != NULL) *button_id = -1;
+    if (dialog == NULL) return SDL_InvalidParamError("dialog");
+    if (!player_host_dialogs_hidden()) return SDL_ShowMessageBox(dialog, button_id);
+
+    /* A test or agent run: a box would sit on the owner's desktop until someone clicked
+       it. Answer it the way Escape or the close button does, which never quits, deletes
+       or overwrites anything. */
+    const SDL_MessageBoxButtonData *answer = NULL;
+    for (int i = 0; dialog->buttons != NULL && i < dialog->numbuttons; ++i) {
+        if ((dialog->buttons[i].flags & SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT) != 0) {
+            answer = &dialog->buttons[i];
+            break;
+        }
+    }
+    if (button_id != NULL && answer != NULL) *button_id = answer->buttonID;
+    fputs("[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): ", stderr);
+    player_host_put_one_line(dialog->title);
+    fputs(": ", stderr);
+    player_host_put_one_line(dialog->message);
+    fputs(" [answered: ", stderr);
+    player_host_put_one_line(answer != NULL ? answer->text : "closed, no button");
+    fputs("]\n", stderr);
+    fflush(stderr);
+    return true;
+}
+
+void player_host_show_simple_message_box(SDL_MessageBoxFlags flags, const char *title,
+                                         const char *message, SDL_Window *window) {
+    const SDL_MessageBoxButtonData ok = {
+        SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "OK"
+    };
+    const SDL_MessageBoxData dialog = { flags, window, title, message, 1, &ok, NULL };
+    int button_id = -1;
+    if (!player_host_show_message_box(&dialog, &button_id)) {
+        fprintf(stderr, "[PLAYER] The message box \"%s\" could not be shown: %s\n",
+                title != NULL ? title : "", SDL_GetError());
+    }
 }
 
 void player_host_set_app_identity(void) {

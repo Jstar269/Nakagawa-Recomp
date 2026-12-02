@@ -21,26 +21,9 @@
  * failure rather than a silent fallback to some other title's behavior. */
 #include "sr_title_config.h"
 
-#if SR_TITLE_CONFIG_SCHEMA_VERSION != 12
+#if SR_TITLE_CONFIG_SCHEMA_VERSION != 13
 #error "generated title runtime configuration uses an unsupported schema version"
 #endif
-
-/* The generated artifact states the collections as X-macro lists; this file owns the C
- * types they expand into. A generic build expands the list to nothing, so the array
- * below holds only its unused placeholder element and the count is 0. */
-#define SR_TITLE_CFG_ALIAS(from_addr, to_addr) { (from_addr), (to_addr) },
-/* Deliberately UNSIZED: the size then comes from the list itself, which is what makes
- * the assertion below a proof rather than a restatement. Sizing the array by the count
- * would zero-pad a short list instead of diagnosing it, and a zero-filled alias entry is
- * a live entry the lookup would compare against. */
-static const SrTitleDispatchAlias s_dispatch_aliases[] = {
-    SR_TITLE_CONFIG_DISPATCH_ALIAS_LIST
-    { 0u, 0u }  /* placeholder: C has no zero-length array, and it is never read */
-};
-#undef SR_TITLE_CFG_ALIAS
-_Static_assert(sizeof s_dispatch_aliases / sizeof s_dispatch_aliases[0]
-                   == SR_TITLE_CONFIG_DISPATCH_ALIAS_COUNT + 1u,
-               "generated dispatch-alias list does not match its declared count");
 
 /* Guest PRX modules: the same manifest list the recompiler used for GAME_EXTRA_ELFS, so code
  * and data agree on one placement per module -- one address for a fixed module, the guest
@@ -53,6 +36,10 @@ typedef struct {
     int required;
     SrGuestModulePlacement placement;
 } SrTitleGuestModule;
+/* The generated artifact states the list as an X-macro; this file owns the C type it
+ * expands into. The array is deliberately UNSIZED: its size then comes from the list
+ * itself, which is what makes the assertion below a proof rather than a restatement.
+ * Sizing it by the count would zero-pad a short list instead of diagnosing it. */
 #define SR_TITLE_CFG_GUEST_MODULE(n, p, b, r, pl) { (n), (p), (b), (r), (SrGuestModulePlacement)(pl) },
 static const SrTitleGuestModule s_guest_modules[] = {
     SR_TITLE_CONFIG_GUEST_MODULE_LIST
@@ -117,8 +104,6 @@ static const SrTitleRuntimeConfig s_config = {
     SR_TITLE_CONFIG_LAUNCHER_THREAD_ENTRY,
     SR_TITLE_CONFIG_EXPECTED_DATA_FILE_COUNT,
     SR_TITLE_CONFIG_SOURCE_ID,
-    s_dispatch_aliases,
-    (unsigned)SR_TITLE_CONFIG_DISPATCH_ALIAS_COUNT,
 };
 
 const SrTitleRuntimeConfig *sr_title_config(void) { return &s_config; }
@@ -149,20 +134,6 @@ int sr_title_config_is_worker_entry(uint32_t entry) {
 int sr_title_config_is_launcher_entry(uint32_t entry) {
     return (s_config.valid & SR_TITLE_CFG_LAUNCHER_ENTRY) != 0u &&
            entry == s_config.launcher_thread_entry;
-}
-
-int sr_title_config_dispatch_alias(uint32_t from, uint32_t *to_addr) {
-    /* The validity bit is checked first so an unconfigured build returns without
-     * examining the placeholder element at all. */
-    if (!(s_config.valid & SR_TITLE_CFG_DISPATCH_ALIASES)) return 0;
-    for (unsigned i = 0; i < s_config.dispatch_alias_count; i++) {
-        /* Exact match only: the validator guarantees `from` is unique across the
-         * collection, so the first hit is the only hit. */
-        if (s_config.dispatch_aliases[i].from != from) continue;
-        if (to_addr) *to_addr = s_config.dispatch_aliases[i].to;
-        return 1;
-    }
-    return 0;
 }
 
 uint32_t sr_title_config_expected_data_file_count(void) {

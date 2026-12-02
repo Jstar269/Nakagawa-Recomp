@@ -9,7 +9,8 @@ licensing and provenance.
 - Never send proprietary game or firmware files, decrypted modules, extracted assets, oracle
   traces, raw memory/framebuffer dumps, credentials, private keys, private vulnerability reports,
   or embargoed material to any AI service other than the agent doing the authorized task in your
-  private workspace ([AGENTS.md](../AGENTS.md#hard-limits), "No private captures in public").
+  private workspace ([AGENTS.md](../AGENTS.md#hard-limits): the clause under the first two limits, and
+  Section 3).
 - Keep authorized game inputs local. When assistance is needed, provide the smallest sanitized
   source excerpt or diagnostic message that demonstrates the problem.
 - Remove usernames, absolute paths, account details, tokens, and unrelated log content before
@@ -110,6 +111,10 @@ Assisted-by: Example Tool (example-model-name)
 - `Assisted-by:` never replaces DCO. A sign-off is optional; a human contributor who wants one
   adds their own `Signed-off-by:` after reviewing the final diff, and no tool adds it for them.
 - A commit written entirely by a person carries no `Assisted-by:` line.
+
+This rule dates from 2026-10-08 ([#758](https://github.com/Jstar269/Nakagawa-Recomp/pull/758)). Every commit since
+2026-10-31 carries an `Assisted-by:` line naming the AI tools that helped with it; earlier commits name them in an
+`Assisted-by:` or `Co-Authored-By:` line, or not at all. The history is not rewritten to change that.
 
 ## How each tool reads these rules
 

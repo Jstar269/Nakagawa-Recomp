@@ -102,7 +102,7 @@ BRAND_MARKS = {
     "docs/images/brand/nakagawa-mark-light.svg",
 }
 # The website's link-preview card: brand art, sized for Open Graph, not a framebuffer.
-SHARE_CARD = "docs/images/brand/og-card.png"
+SHARE_CARD = "docs/images/brand/og-card-2.png"
 SHARE_CARD_SIZE = (1200, 630)
 MAX_SHARE_CARD_BYTES = 300 * 1024
 # GitHub, Scorecard and Codecov resolve the owner and repository name in any letter case, so the canonical

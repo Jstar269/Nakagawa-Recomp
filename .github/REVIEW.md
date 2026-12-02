@@ -25,9 +25,10 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   document is fine. Evidence-backed title behavior belongs in a manifest/config with
   a retirement criterion.
 - **Evidence honesty:** preserve existing derived-code records. Code from an emulator or other
-  upstream project is acceptable only under the `AGENTS.md` section 4 import rules (GPL-compatible
-  licence, exact revision pinned, `PROVENANCE.md` and `CREDITS.md` entries, notices kept, labelled
-  `derived-translated`); reject code that breaks them, including undisclosed copying or
+  upstream project is acceptable only under the import conditions in
+  [Importing compatible source](../CONTRIBUTING.md#importing-compatible-source) (GPL-compatible
+  licence, exact revision pinned, `PROVENANCE.md` and `CREDITS.md` entries, notices kept) and
+  labelled `derived-translated` (`AGENTS.md` section 4); reject code that breaks them, including undisclosed copying or
   line-by-line translation. A PPSSPP/JPCSP-derived interim behavior must meet the second-tier
   conditions in [the execution contract](../docs/ARCHITECTURE.md#current-execution-contract), and
   never be described as PSP-measured or independent. Unknown NIDs, behavior with no public
