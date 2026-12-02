@@ -3910,6 +3910,13 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(package[package.index("--psp-header") + 1], str(header))
         self.assertEqual(package[package.index("--reuse-aot-stage") + 1],
                          stage[stage.index("--output-dir") + 1])
+        # Both planner runs hand Make the interpreter running this build, not whatever
+        # `python` is on PATH (#3505). Windows keeps the planner's default, which resolves
+        # to this interpreter through the PATH nk_cli sets there.
+        expected = [] if os.name == "nt" else ["--python-command", sys.executable]
+        for command in (stage, package):
+            at = command.index("--python-command") if "--python-command" in command else len(command)
+            self.assertEqual(command[at:at + 2], expected, command)
         nk_cli.validate_bringup_report(report)
 
     def test_archive_disc_staging_failure_is_a_named_bringup_boundary(self):
