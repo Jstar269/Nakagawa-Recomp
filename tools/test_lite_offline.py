@@ -13,12 +13,18 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import hle_sources  # noqa: E402
+
 RT = ROOT / "src" / "rt"
+# The HLE registry the probe registers through, and the ad-hoc network HLE it refuses.
+HLE_REGISTRY = ROOT / hle_sources.defining_file("sr_hle_register")
+HLE_NETWORK = ROOT / hle_sources.defining_file("adhoc_online_mode")
 LITE_CFLAGS = ("-std=gnu11", "-O2", "-D__3DS__", "-DSR_LITE_COMPACT_MEMORY",
                "-ffunction-sections", "-fdata-sections", f"-I{RT}",
                f"-I{ROOT / 'src/core'}", f"-I{RT / 'atrac3p'}")
 PROBE = r"""
-#include "hle_network.c"
 #include "videorec.h"
 
 /* The scheduler supplies these to the real controlled-refusal reporter. */
@@ -49,10 +55,10 @@ class TestLiteOffline(unittest.TestCase):
                      "pipe", "fork", "execv", "execvp", "waitpid", "popen", "system"}
         with tempfile.TemporaryDirectory() as temporary:
             tmp = Path(temporary)
-            for unit in ("hle_network", "videorec"):
-                with self.subTest(unit=unit):
-                    obj = tmp / f"{unit}.o"
-                    subprocess.run(["gcc", *LITE_CFLAGS, "-c", str(RT / f"{unit}.c"), "-o", str(obj)],
+            for source in (HLE_NETWORK, RT / "videorec.c"):
+                with self.subTest(unit=source.name):
+                    obj = tmp / f"{source.stem}.o"
+                    subprocess.run(["gcc", *LITE_CFLAGS, "-c", str(source), "-o", str(obj)],
                                    cwd=tmp, check=True, capture_output=True, text=True)
                     symbols = subprocess.check_output(["nm", "-u", str(obj)], text=True)
                     refs = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
@@ -65,10 +71,10 @@ class TestLiteOffline(unittest.TestCase):
             tmp = Path(temporary)
             fixture = tmp / "probe.c"
             executable = tmp / "probe"
-            fixture.write_text(PROBE, encoding="utf-8")
+            fixture.write_text(f'#include "{HLE_NETWORK.as_posix()}"\n{PROBE}', encoding="utf-8")
             subprocess.run([
                 "gcc", *LITE_CFLAGS, "-Wl,--gc-sections", str(fixture),
-                str(RT / "hle.c"), str(RT / "videorec.c"), "-lm", "-o", str(executable),
+                str(HLE_REGISTRY), str(RT / "videorec.c"), "-lm", "-o", str(executable),
             ], check=True, cwd=tmp, capture_output=True, text=True)
             for requested in (False, True):
                 with self.subTest(requested=requested):
