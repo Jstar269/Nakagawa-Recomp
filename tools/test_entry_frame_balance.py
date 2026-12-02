@@ -441,6 +441,20 @@ class FrameBalanceBasicsTests(unittest.TestCase):
             with self.subTest(form=label):
                 self.assertEqual(efb.sp_effect(word), (0, True), label)
 
+    def test_cop0_moves_drop_only_the_path_that_writes_sp(self):
+        entry = 0x08804000
+        for form, word, writes_sp in (
+            ("mfc0 $sp,$14", 0x401D7000, True),
+            ("mtc0 $sp,$14", 0x409D7000, False),
+            ("mfc0 $v0,$14", 0x40027000, False),
+        ):
+            with self.subTest(form=form):
+                elf, ranges = image(emit(entry, word, jr(RA), NOP))
+                profile = efb.profile_exact_paths(elf, entry, ranges)
+                self.assertEqual(profile.return_deltas, frozenset() if writes_sp else {0})
+                self.assertEqual(profile.unknown_sp, writes_sp)
+                self.assertEqual(efb.sp_effect(word), (0, writes_sp))
+
     def test_vfpu_moves_to_the_vfpu_leave_sp_untouched(self):
         """mtv and mtvc (COP2 rs 7) read rt and write no general register."""
         for label, word in (
