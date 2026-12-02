@@ -62,7 +62,11 @@ void nk_ui_sdlr_reset(NkUiSdlr *renderer);
    NK_UI_CUSTOM_IMAGE commands draw the image's texture, uploaded on first use
    and cached by NkUiImage.serial (least recently drawn goes first); an image
    whose texture cannot be made is left out and counted, not an error. Other
-   custom commands are skipped and counted in NkUiSdlrStats.custom_skipped. */
+   custom commands are skipped and counted in NkUiSdlrStats.custom_skipped.
+   An image or waves box with a side longer than the renderer's viewport is cut
+   to the viewport on that side, with its source cut in proportion
+   (nk_ui_sdlr_fit_span), so SDL is never handed a destination bigger than its
+   target; one with nothing on the viewport is not drawn. */
 bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
 
 typedef struct {
@@ -82,6 +86,27 @@ typedef struct {
 } NkUiSdlrStats;
 
 void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out);
+
+/* The draw arithmetic below needs no SDL, so it is defined in every build, and is
+   exposed so a test can check it directly. */
+
+/* The size an image is uploaded at for a draw with `bounds` (x0, y0, x1, y1): its
+   own, or, when the box shrinks it by more than a quarter, the box's size on each
+   shrinking axis (area-averaged on the CPU first, since SDL_Renderer has no
+   mipmaps). An axis drawn larger keeps the image's own size. The box is measured
+   in 64 bits, so a side past INT_MAX / 5 compares without overflowing. False for an
+   empty box or an image side of 0 or past INT_MAX. */
+bool nk_ui_sdlr_image_upload_size(uint32_t image_w, uint32_t image_h, const int bounds[4],
+                                  int *out_w, int *out_h);
+
+/* One side of a textured draw fitted to the target: the span [b0, b1) against a
+   target side [0, extent). A span no longer than the target, or any span when
+   `extent` is 0 or less (no known target), is kept whole: *c0 = b0, *c1 = b1,
+   *from = 0 and *to = 1. A longer span is cut to the part inside the target, and
+   *from and *to say where that part starts and ends as fractions of the span, so
+   the source is cut in the same proportion. False for an empty span, or for a
+   longer span with nothing inside the target. */
+bool nk_ui_sdlr_fit_span(int b0, int b1, int extent, int *c0, int *c1, double *from, double *to);
 
 /* ---- SDL3_ttf text backend (src/ui/nk_ui_ttf.c) ---- */
 

@@ -843,24 +843,57 @@ static int test_image_commands(void) {
 
 /* SDL's allocator, wrapped so a test can make every allocation of a page's size
    fail (a texture SDL cannot create) and then let them through again. Each call
-   goes to SDL's own functions, so memory allocated before the wrap frees alike. */
+   goes to SDL's own functions, so memory allocated before the wrap frees alike.
+
+   The wrap also refuses, always, any one allocation past OVERSIZE_ALLOCATION and
+   counts it, and main fails the test that asked by name. Nothing these tests draw
+   needs that much; a request past it is a draw handed to SDL bigger than its
+   target, like the 500,000,000 px box that asked SDL's software renderer for
+   128 GB (#3538). Refusing it here keeps such a request from ever reaching a host
+   whose kernel would commit it, where it was killed instead (exit 137). */
 #define LARGE_ALLOCATION ((size_t)1024u * 1024u)
+#define OVERSIZE_ALLOCATION ((size_t)256u * 1024u * 1024u)
 static bool g_fail_large_allocations;
+static size_t g_oversize_requests;
+static size_t g_oversize_largest;
 static SDL_malloc_func g_sdl_malloc;
 static SDL_calloc_func g_sdl_calloc;
 static SDL_realloc_func g_sdl_realloc;
 static SDL_free_func g_sdl_free;
 
+/* True (and counted) when one allocation of count x size bytes is past the ceiling. */
+static bool oversize(size_t count, size_t size) {
+    if (size != 0u && count > OVERSIZE_ALLOCATION / size) {
+        ++g_oversize_requests;
+        if (count > SIZE_MAX / size) {
+            g_oversize_largest = SIZE_MAX;
+        } else if (count * size > g_oversize_largest) {
+            g_oversize_largest = count * size;
+        }
+        return true;
+    }
+    return false;
+}
+
 static void *SDLCALL test_malloc(size_t size) {
+    if (oversize(1u, size)) {
+        return NULL;
+    }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_malloc(size);
 }
 
 static void *SDLCALL test_calloc(size_t count, size_t size) {
+    if (oversize(count, size)) {
+        return NULL;
+    }
     return g_fail_large_allocations && size != 0u && count >= LARGE_ALLOCATION / size
         ? NULL : g_sdl_calloc(count, size);
 }
 
 static void *SDLCALL test_realloc(void *memory, size_t size) {
+    if (oversize(1u, size)) {
+        return NULL;
+    }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_realloc(memory, size);
 }
 
@@ -1066,7 +1099,11 @@ static int test_image_shrinks_per_axis(void) {
     /* An image drawn narrower than itself but far taller is shrunk across only:
        the texture is never taller than the image, so a tall box needs no texture
        past the renderer's limit. Box sides past INT_MAX / 5 compare without
-       overflowing and are drawn at the image's own size. */
+       overflowing and are drawn at the image's own size
+       (test_image_upload_size_arithmetic checks that size directly). The wide box
+       is cut to the target before SDL sees it: uncut, SDL's software renderer
+       asked for a 500,000,000 x 64 buffer, 128 GB, and the allocator wrap fails
+       this test by name (#3538). */
     static uint8_t big[64u * 64u * 4u];
     NkUiImage image = {64u, 64u, big, 0x5EED0101ull};
     Target target;
@@ -1135,6 +1172,150 @@ static int test_tall_waves_fit_the_renderer(void) {
     nk_ui_sdlr_get_stats(backend, &stats);
     CHECK(stats.waves_drawn == 1u, "the tall waves are drawn");
     CHECK(target_pixel(&target, 9, 9) == 0xFF0000FFu, "and so is what follows them");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
+/* ---- draws bigger than the target (#3538) ---- */
+
+static int test_image_upload_size_arithmetic(void) {
+    /* The upload size, checked without a renderer. The box is measured in 64
+       bits: at 500,000,000 x 60 a 32-bit `box_w * 5` wraps negative, and the
+       60 px side, shrunk by less than a quarter, would be shrunk anyway. */
+    int w = 0;
+    int h = 0;
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 64, 64}, &w, &h) &&
+          w == 64 && h == 64, "an image drawn at its own size keeps it");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 24, 24}, &w, &h) &&
+          w == 24 && h == 24, "shrunk by more than a quarter, it takes the drawn size");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 60, 60}, &w, &h) &&
+          w == 64 && h == 64, "shrunk by less than a quarter, it keeps its own size");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 30, 40000}, &w, &h) &&
+          w == 30 && h == 64, "a narrow, very tall box shrinks it across only");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){0, 0, 500000000, 60}, &w, &h) &&
+          w == 64 && h == 64, "a side past INT_MAX / 5 compares without overflowing");
+    CHECK(nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){INT_MIN, 0, INT_MAX, 60}, &w, &h) &&
+          w == 64 && h == 64, "so does a side spanning the whole int range");
+    CHECK(!nk_ui_sdlr_image_upload_size(64u, 64u, (const int[4]){10, 0, 10, 64}, &w, &h) &&
+          !nk_ui_sdlr_image_upload_size(0u, 64u, (const int[4]){0, 0, 64, 64}, &w, &h) &&
+          !nk_ui_sdlr_image_upload_size(64u, 64u, NULL, &w, &h),
+          "an empty box, an empty image and no box are refused");
+    return 1;
+}
+
+static int test_fit_span_arithmetic(void) {
+    /* One side of a draw against a target side 64 px long (1000 px for the whole
+       int range), checked without a renderer. */
+    int c0 = 0;
+    int c1 = 0;
+    double from = -1.0;
+    double to = -1.0;
+    CHECK(nk_ui_sdlr_fit_span(10, 50, 64, &c0, &c1, &from, &to) && c0 == 10 && c1 == 50 &&
+          from == 0.0 && to == 1.0, "a span inside the target is kept whole");
+    CHECK(nk_ui_sdlr_fit_span(-10, 54, 64, &c0, &c1, &from, &to) && c0 == -10 && c1 == 54 &&
+          from == 0.0 && to == 1.0, "a span no longer than the target is kept whole across its edge");
+    CHECK(nk_ui_sdlr_fit_span(-128, 128, 64, &c0, &c1, &from, &to) && c0 == 0 && c1 == 64 &&
+          from == 0.5 && to == 0.75, "a longer span is cut to the target, its source in proportion");
+    CHECK(nk_ui_sdlr_fit_span(0, 500000000, 64, &c0, &c1, &from, &to) && c0 == 0 && c1 == 64 &&
+          from == 0.0 && to == 64.0 / 500000000.0, "the 500,000,000 px side keeps its first 64 px");
+    CHECK(nk_ui_sdlr_fit_span(INT_MIN, INT_MAX, 1000, &c0, &c1, &from, &to) && c0 == 0 &&
+          c1 == 1000 && from == 2147483648.0 / 4294967295.0 &&
+          to == 2147484648.0 / 4294967295.0, "the whole int range is measured without overflowing");
+    CHECK(!nk_ui_sdlr_fit_span(100, 500000000, 64, &c0, &c1, &from, &to) &&
+          !nk_ui_sdlr_fit_span(-500000000, 0, 64, &c0, &c1, &from, &to),
+          "a longer span with nothing on the target is not drawn");
+    CHECK(nk_ui_sdlr_fit_span(0, 500000000, 0, &c0, &c1, &from, &to) && c0 == 0 &&
+          c1 == 500000000 && from == 0.0 && to == 1.0, "with no known target nothing is cut");
+    CHECK(!nk_ui_sdlr_fit_span(5, 5, 64, &c0, &c1, &from, &to), "an empty span is refused");
+    return 1;
+}
+
+static int test_oversized_image_is_cut_to_the_target(void) {
+    /* A 256 x 256 image box over a 64 x 64 target is cut to the target, and the
+       image in proportion: the target shows texels 32 to 48 on each axis, four
+       pixels each. Columns from texel 40 are green, the others red; rows from
+       texel 40 add blue. Uncut, SDL's software renderer would first scale the
+       whole box into a buffer of its own (#3538). A box past the target's edge
+       with nothing on it is not drawn at all. */
+    static uint8_t pixels[64u * 64u * 4u];
+    NkUiImage image = {64u, 64u, pixels, 0x5EED0201ull};
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    size_t x;
+    size_t y;
+    for (y = 0; y < 64u; ++y) {
+        for (x = 0; x < 64u; ++x) {
+            uint8_t *p = pixels + (y * 64u + x) * 4u;
+            p[0] = x < 40u ? 0xFFu : 0x00u;
+            p[1] = x < 40u ? 0x00u : 0xFFu;
+            p[2] = y < 40u ? 0x00u : 0xFFu;
+            p[3] = 0xFFu;
+        }
+    }
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 64, 64), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_draw_add_image(&buffer, &image, (NkUiPixelRect){-128, -128, 128, 128}, 0xFFFFFFFFu,
+                               1u), "an image box four times the target's size");
+    target_clear(&target, 0x000000FFu);
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the large image");
+    CHECK(color_close(target_pixel(&target, 20, 20), 0xFF0000FFu, 2) &&
+              color_close(target_pixel(&target, 36, 20), 0x00FF00FFu, 2) &&
+              color_close(target_pixel(&target, 20, 36), 0xFF00FFFFu, 2) &&
+              color_close(target_pixel(&target, 36, 36), 0x00FFFFFFu, 2),
+          "the target shows the middle of the image, texels 32 to 48");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.images_drawn == 1u && stats.images_failed == 0u, "the image is drawn once");
+    nk_ui_draw_buffer_reset(&buffer);
+    CHECK(nk_ui_draw_add_image(&buffer, &image, (NkUiPixelRect){100, 0, 500000000, 64}, 0xFFFFFFFFu,
+                               2u), "a long image box past the target's right edge");
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render it");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.images_drawn == 1u && stats.image_uploads == 1u && stats.images_failed == 0u,
+          "nothing of it is on the target, so nothing is drawn or uploaded");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
+static int test_oversized_waves_are_cut_to_the_target(void) {
+    /* Waves in a box far longer than the target are cut to it like images.
+       Uncut, SDL's software renderer would first scale them into a
+       3 x 300,000,000 buffer, 3.6 GB (#3538). */
+    NkUiWavesCommand waves;
+    NkUiWavePalette palette;
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(nk_ui_waves_palette(0u, &palette), "base wave palette");
+    nk_ui_waves_command(37.0, 3.0f, 300000000.0f, &palette, &waves);
+    CHECK(target_open(&target, 16, 16), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, &waves,
+                                (NkUiPixelRect){0, 0, 3, 300000000}, 1u), "a very tall waves box");
+    CHECK(nk_ui_draw_add_rect(&buffer, (NkUiRect){8.0f, 8.0f, 4.0f, 4.0f}, 1.0f, 0.0f,
+                              0xFF0000FFu, 2u), "a rectangle after the waves");
+    target_clear(&target, 0x000000FFu);
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the tall waves");
+    CHECK(target_pixel(&target, 9, 9) == 0xFF0000FFu, "what follows them is drawn");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.waves_drawn == 1u, "the tall waves are drawn");
+    nk_ui_draw_buffer_reset(&buffer);
+    CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, &waves,
+                                (NkUiPixelRect){0, 100, 3, 300000000}, 3u),
+          "a very tall waves box below the target");
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render it");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.waves_drawn == 1u, "nothing of it is on the target, so it is not drawn");
     nk_ui_draw_buffer_destroy(&buffer);
     nk_ui_sdlr_destroy(backend);
     target_close(&target);
@@ -1363,6 +1544,11 @@ int main(void) {
     if (!test_default_candidates_are_beside_the_executable_then_the_soname()) return 1;
     printf("PASS test_default_candidates_are_beside_the_executable_then_the_soname\n");
 #endif
+    /* Nor for the draw arithmetic. */
+    if (!test_image_upload_size_arithmetic()) return 1;
+    printf("PASS test_image_upload_size_arithmetic\n");
+    if (!test_fit_span_arithmetic()) return 1;
+    printf("PASS test_fit_span_arithmetic\n");
     g_ttf = nk_ui_ttf_create(NULL, 0);
     if (g_ttf == NULL) {
         printf("SKIP nk_ui_sdlr: SDL3_ttf is not usable here: %s\n", nk_ui_ttf_last_error());
@@ -1377,10 +1563,21 @@ int main(void) {
         nk_ui_ttf_destroy(g_ttf);
         return 1;
     }
+    /* A test that asked SDL for one allocation past the ceiling fails by name,
+       whatever it checked itself (see OVERSIZE_ALLOCATION). */
 #define RUN(test) \
     do { \
+        size_t oversize_before = g_oversize_requests; \
+        int ok; \
+        g_oversize_largest = 0u; \
+        ok = test(); \
         ++total; \
-        if (test()) { \
+        if (g_oversize_requests != oversize_before) { \
+            printf("FAIL %s: SDL was asked for %zu bytes in one allocation, past the %zu-byte " \
+                   "ceiling: a draw bigger than its target (#3538)\n", \
+                   #test, g_oversize_largest, OVERSIZE_ALLOCATION); \
+            ++g_failures; \
+        } else if (ok) { \
             ++passed; \
             printf("PASS %s\n", #test); \
         } \
@@ -1402,10 +1599,17 @@ int main(void) {
     RUN(test_shape_count_is_clamped);
     RUN(test_image_shrinks_per_axis);
     RUN(test_tall_waves_fit_the_renderer);
+    RUN(test_oversized_image_is_cut_to_the_target);
+    RUN(test_oversized_waves_are_cut_to_the_target);
     RUN(test_unbalanced_scissor_end_is_malformed);
     RUN(test_geometry_failure_fails_the_render);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);
+    if (g_oversize_requests != 0u && g_failures == 0) {
+        printf("FAIL SDL was asked %zu time(s), outside any test, for one allocation past the "
+               "%zu-byte ceiling\n", g_oversize_requests, OVERSIZE_ALLOCATION);
+        ++g_failures;
+    }
     printf("nk_ui_sdlr: %d of %d tests passed\n", passed, total);
     return g_failures == 0 && passed == total ? 0 : 1;
 }

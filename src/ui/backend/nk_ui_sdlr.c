@@ -18,8 +18,73 @@
 
 #include "nk_ui_sdlr.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* ---- draw arithmetic (no SDL; exposed for the selftest) ---- */
+
+bool nk_ui_sdlr_image_upload_size(uint32_t image_w, uint32_t image_h, const int bounds[4],
+                                  int *out_w, int *out_h) {
+    int64_t box_w;
+    int64_t box_h;
+    int width;
+    int height;
+    if (bounds == NULL || out_w == NULL || out_h == NULL || image_w == 0u || image_h == 0u ||
+        image_w > (uint32_t)INT_MAX || image_h > (uint32_t)INT_MAX ||
+        bounds[2] <= bounds[0] || bounds[3] <= bounds[1]) {
+        return false;
+    }
+    /* Shrunk by more than a quarter: upload an area-averaged copy at the drawn
+       size, so a 64 px glyph drawn at 24 px does not alias. Only a shrinking
+       axis takes the drawn size; one drawn larger keeps the image's own, so the
+       copy is never bigger than the image and the linear filter stretches it.
+       The extents are 64-bit, so a box side past INT_MAX / 5 cannot overflow. */
+    width = (int)image_w;
+    height = (int)image_h;
+    box_w = (int64_t)bounds[2] - (int64_t)bounds[0];
+    box_h = (int64_t)bounds[3] - (int64_t)bounds[1];
+    if (box_w * 5 < (int64_t)width * 4 || box_h * 5 < (int64_t)height * 4) {
+        if (box_w < (int64_t)width) {
+            width = (int)box_w;
+        }
+        if (box_h < (int64_t)height) {
+            height = (int)box_h;
+        }
+    }
+    *out_w = width;
+    *out_h = height;
+    return true;
+}
+
+bool nk_ui_sdlr_fit_span(int b0, int b1, int extent, int *c0, int *c1, double *from,
+                         double *to) {
+    int64_t length;
+    int lo;
+    int hi;
+    if (c0 == NULL || c1 == NULL || from == NULL || to == NULL || b1 <= b0) {
+        return false;
+    }
+    length = (int64_t)b1 - (int64_t)b0;
+    if (extent <= 0 || length <= (int64_t)extent) {
+        *c0 = b0;
+        *c1 = b1;
+        *from = 0.0;
+        *to = 1.0;
+        return true;
+    }
+    lo = b0 > 0 ? b0 : 0;
+    hi = b1 < extent ? b1 : extent;
+    if (hi <= lo) {
+        return false;
+    }
+    *c0 = lo;
+    *c1 = hi;
+    *from = (double)((int64_t)lo - (int64_t)b0) / (double)length;
+    *to = (double)((int64_t)hi - (int64_t)b0) / (double)length;
+    return true;
+}
 
 #if !defined(NK_UI_WITH_SDL)
 
@@ -65,7 +130,6 @@ void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out) {
 
 #include "nk_ui_waves.h"
 
-#include <limits.h>
 #include <math.h>
 
 #define NK_UI_SDLR_PAGE_SIZE 1024
@@ -798,41 +862,77 @@ static SDL_Texture *nk_ui_sdlr_image_texture(NkUiSdlr *r, const NkUiImage *image
     return texture;
 }
 
+/* A draw's box fitted to the target (#3538): see nk_ui_sdlr_fit. */
+typedef struct {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    float u0; /* the part of the source the destination shows, 0 to 1 */
+    float v0;
+    float u1;
+    float v1;
+    bool whole; /* nothing was cut: the box and the whole source, as given */
+} NkUiSdlrFit;
+
+/* Fits a textured draw's box to the target, so SDL is never handed a destination
+   bigger than its target. SDL's software renderer scales a draw that crosses the
+   target's edge into a buffer the size of the whole destination first, so a box
+   500,000,000 px wide asked it for 128 GB (#3538). Each side of the box longer
+   than the renderer's viewport on that axis is cut to the part on the viewport,
+   and the source is cut in the same proportion. A side no longer than the
+   viewport is left exactly as given, so every draw that fits the target reaches
+   SDL as before. False when nothing of the box is on the target. */
+static bool nk_ui_sdlr_fit(NkUiSdlr *r, const int bounds[4], NkUiSdlrFit *fit) {
+    SDL_Rect view;
+    int x0;
+    int x1;
+    int y0;
+    int y1;
+    double u0;
+    double u1;
+    double v0;
+    double v1;
+    if (!SDL_GetRenderViewport(r->renderer, &view)) {
+        view.w = 0; /* no known target: nothing is cut */
+        view.h = 0;
+    }
+    if (!nk_ui_sdlr_fit_span(bounds[0], bounds[2], view.w, &x0, &x1, &u0, &u1) ||
+        !nk_ui_sdlr_fit_span(bounds[1], bounds[3], view.h, &y0, &y1, &v0, &v1)) {
+        return false;
+    }
+    fit->x0 = (float)x0;
+    fit->y0 = (float)y0;
+    fit->x1 = (float)x1;
+    fit->y1 = (float)y1;
+    fit->u0 = (float)u0;
+    fit->v0 = (float)v0;
+    fit->u1 = (float)u1;
+    fit->v1 = (float)v1;
+    fit->whole = x0 == bounds[0] && x1 == bounds[2] && y0 == bounds[1] && y1 == bounds[3];
+    return true;
+}
+
 static bool nk_ui_sdlr_draw_image(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     const NkUiImage *image = (const NkUiImage *)cmd->custom;
     static const int indices[6] = {0, 1, 2, 0, 2, 3};
     NkUiSdlrQuadVertex q[4];
+    NkUiSdlrFit fit;
     SDL_Texture *texture;
     SDL_FColor color;
     bool transient = false;
     bool drawn;
-    int64_t box_w;
-    int64_t box_h;
     int width;
     int height;
     int k;
-    if (image == NULL || image->rgba_pm == NULL || image->width == 0u || image->height == 0u ||
+    if (image == NULL || image->rgba_pm == NULL ||
         image->width > (uint32_t)NK_UI_SDLR_IMAGE_MAX_SIDE ||
         image->height > (uint32_t)NK_UI_SDLR_IMAGE_MAX_SIDE ||
-        cmd->bounds[2] <= cmd->bounds[0] || cmd->bounds[3] <= cmd->bounds[1]) {
+        !nk_ui_sdlr_image_upload_size(image->width, image->height, cmd->bounds, &width, &height)) {
         return true;
     }
-    /* Shrunk by more than a quarter: upload an area-averaged copy at the drawn
-       size, so a 64 px glyph drawn at 24 px does not alias. Only a shrinking
-       axis takes the drawn size; one drawn larger keeps the image's own, so the
-       copy is never bigger than the image and the linear filter stretches it.
-       The extents are 64-bit, so a box side past INT_MAX / 5 cannot overflow. */
-    width = (int)image->width;
-    height = (int)image->height;
-    box_w = (int64_t)cmd->bounds[2] - (int64_t)cmd->bounds[0];
-    box_h = (int64_t)cmd->bounds[3] - (int64_t)cmd->bounds[1];
-    if (box_w * 5 < (int64_t)width * 4 || box_h * 5 < (int64_t)height * 4) {
-        if (box_w < (int64_t)width) {
-            width = (int)box_w;
-        }
-        if (box_h < (int64_t)height) {
-            height = (int)box_h;
-        }
+    if (!nk_ui_sdlr_fit(r, cmd->bounds, &fit)) {
+        return true; /* nothing of it is on the target */
     }
     texture = nk_ui_sdlr_image_texture(r, image, width, height, &transient);
     if (texture == NULL) {
@@ -840,10 +940,10 @@ static bool nk_ui_sdlr_draw_image(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
         return true; /* an image that cannot upload is left out, never fatal */
     }
     color = nk_ui_sdlr_color(cmd->rgba_pm);
-    q[0].x = (float)cmd->bounds[0]; q[0].y = (float)cmd->bounds[1]; q[0].u = 0.0f; q[0].v = 0.0f;
-    q[1].x = (float)cmd->bounds[2]; q[1].y = (float)cmd->bounds[1]; q[1].u = 1.0f; q[1].v = 0.0f;
-    q[2].x = (float)cmd->bounds[2]; q[2].y = (float)cmd->bounds[3]; q[2].u = 1.0f; q[2].v = 1.0f;
-    q[3].x = (float)cmd->bounds[0]; q[3].y = (float)cmd->bounds[3]; q[3].u = 0.0f; q[3].v = 1.0f;
+    q[0].x = fit.x0; q[0].y = fit.y0; q[0].u = fit.u0; q[0].v = fit.v0;
+    q[1].x = fit.x1; q[1].y = fit.y0; q[1].u = fit.u1; q[1].v = fit.v0;
+    q[2].x = fit.x1; q[2].y = fit.y1; q[2].u = fit.u1; q[2].v = fit.v1;
+    q[3].x = fit.x0; q[3].y = fit.y1; q[3].u = fit.u0; q[3].v = fit.v1;
     for (k = 0; k < 4; ++k) {
         q[k].color = color;
     }
@@ -869,8 +969,13 @@ static bool nk_ui_sdlr_draw_waves(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     int w;
     int h;
     SDL_FRect dst;
+    SDL_FRect src;
+    NkUiSdlrFit fit;
     if (command == NULL || bw <= 0 || bh <= 0) {
         return true;
+    }
+    if (!nk_ui_sdlr_fit(r, cmd->bounds, &fit)) {
+        return true; /* nothing of it is on the target */
     }
     w = (bw + NK_UI_SDLR_WAVES_DIVISOR - 1) / NK_UI_SDLR_WAVES_DIVISOR;
     if (w > NK_UI_SDLR_WAVES_MAX_W) {
@@ -917,12 +1022,23 @@ static bool nk_ui_sdlr_draw_waves(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
         r->waves_valid = true;
         ++r->stats.waves_rendered;
     }
-    dst.x = (float)cmd->bounds[0];
-    dst.y = (float)cmd->bounds[1];
-    dst.w = (float)bw;
-    dst.h = (float)bh;
     ++r->stats.waves_drawn;
-    return SDL_RenderTexture(r->renderer, r->waves_texture, NULL, &dst);
+    if (fit.whole) {
+        dst.x = (float)cmd->bounds[0];
+        dst.y = (float)cmd->bounds[1];
+        dst.w = (float)bw;
+        dst.h = (float)bh;
+        return SDL_RenderTexture(r->renderer, r->waves_texture, NULL, &dst);
+    }
+    dst.x = fit.x0;
+    dst.y = fit.y0;
+    dst.w = fit.x1 - fit.x0;
+    dst.h = fit.y1 - fit.y0;
+    src.x = fit.u0 * (float)w;
+    src.y = fit.v0 * (float)h;
+    src.w = (fit.u1 - fit.u0) * (float)w;
+    src.h = (fit.v1 - fit.v0) * (float)h;
+    return SDL_RenderTexture(r->renderer, r->waves_texture, &src, &dst);
 }
 
 /* A list the SDL renderer can draw: well formed (nk_ui_draw_list_valid, the
