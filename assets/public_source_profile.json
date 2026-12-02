@@ -1930,6 +1930,7 @@
     "tools/test_ci_trust_verdict.py",
     "tools/test_codegen_code_capture.py",
     "tools/test_codegen_continuations.py",
+    "tools/test_codegen_emitted_effects.py",
     "tools/test_codegen_entry_semantics.py",
     "tools/test_codegen_fp_convert.py",
     "tools/test_codegen_gate_b_encoding.py",
