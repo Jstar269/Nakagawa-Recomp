@@ -58,6 +58,9 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "ge_shared.h"
 #include "ge_capture.h"      /* the capture a texture decode must tell */
 #include "gpu_sdl3vk/ge_gpu.h"   /* GeGpuFbDescriptor: header-only, no Vulkan */
+#if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
+#include "ge_renderer.h"
+#endif
 #include "sce_kernel_errors.h"
 #include "sched.c" /* white-box fixture setup and observable TCB state */
 #include "flight_recorder.h"
@@ -824,6 +827,19 @@ int gegpu_sync_guest_fb(const GeGpuFbDescriptor *desc) {
     return 2; /* GEGPU_SYNC_NO_TARGET */
 }
 void gegpu_note_guest_flip(void) { s_test_gpu_guest_flips++; }
+#if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
+/* The display HLE's renderer table for this fixture. It fills only the members hle_display.c
+ * calls through ge_renderer_get(); the others stay NULL. A later stage that routes another
+ * display operation through the table must add that member here too, or the opt-in selftest
+ * calls a NULL pointer. The Python renderer-table test fails first, naming the member. */
+const GeRendererOps *ge_renderer_get(void) {
+    static const GeRendererOps renderer = {
+        .sync_guest_fb = gegpu_sync_guest_fb,
+        .note_guest_flip = gegpu_note_guest_flip,
+    };
+    return &renderer;
+}
+#endif
 void sr_profile_dump(void) {}
 void sr_profile_dump_final(void) {}
 uint64_t SDL_GetTicksNS(void) { return 0; }
