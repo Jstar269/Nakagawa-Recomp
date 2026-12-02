@@ -837,7 +837,8 @@ bool nk_platform_path_is_absolute(const char *path);
    PRN, AUX, NUL, CONIN$, CONOUT$, COM1-COM9, LPT1-LPT9, COM or LPT with a superscript 1-3;
    ASCII case-insensitive, with or without an extension, a colon, trailing dots or spaces).
    Ordinary drive, drive-root and UNC share paths are not devices. POSIX: always false. The
-   text alone: nothing is resolved or looked up. False for NULL. */
+   text alone: nothing is resolved or looked up. False for NULL. The code is
+   nk_shared_path_is_device (nk_shared_helpers.c), which the disc reader also calls. */
 bool nk_platform_path_is_device(const char *path);
 
 /* The raw environment values naming the user: the profile folder (USERPROFILE on Win32,
