@@ -1723,17 +1723,7 @@ typedef struct {
     int64_t year, month, day, hour, minute, second;   /* all 0 when the year does not fit 16 bits */
 } SdCivilTime;
 
-/* A time more than 10^13 seconds (about 317,000 years) from 1970 has no 16-bit year in any zone
- * a 32-bit minute offset can name, so it is the zero date before any arithmetic. A host that
- * stores 64-bit seconds (tmpfs, btrfs) can report a modification time near INT64_MIN or
- * INT64_MAX, where adding the zone offset or negating would overflow (#3426). */
-#define SD_CIVIL_SECONDS_MAX 10000000000000ll
-
 static void sd_civil_time(int64_t unix_seconds, SdCivilTime *c) {
-    if (unix_seconds < -SD_CIVIL_SECONDS_MAX || unix_seconds > SD_CIVIL_SECONDS_MAX) {
-        memset(c, 0, sizeof(*c));
-        return;
-    }
     int64_t t = unix_seconds + (int64_t)sr_savedata_console_offset_minutes() * 60;
     int64_t days = t >= 0 ? t / 86400 : -((-t + 86399) / 86400);
     int64_t secs = t - days * 86400;
