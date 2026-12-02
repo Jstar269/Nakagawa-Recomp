@@ -679,7 +679,8 @@ it under the action row while BUILD PACKAGE waits for the files, with CHECK AGAI
 ### Settings (C6)
 
 Built now (#1302): one page under the top bar with SETTINGS active, two cards of named rows: GAME (resolution, VSync,
-fullscreen, scaling and Play mode) and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
+fullscreen, scaling, Play mode and Auto save backups with - and + for Off or 1–20 backups per game)
+and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
 accessibility, menu sounds, controller settings, CHECK FOR UPDATES, launcher music and music volume with - and +,
 then the controller and the saves folder as captions; CHECK FOR UPDATES opens the Updates card and asks GitHub, see
 [`SETUP.md`](SETUP.md#network-use)). Under them DONE (primary: saves and returns to the Library), ONLINE AND DEVELOPER,

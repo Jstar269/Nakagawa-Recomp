@@ -16912,11 +16912,38 @@ static void test_automatic_launch_save_backups(const char *self) {
     /* A settings file made before this option still gets the default. */
     write_text_file(settings, "{\"schema_version\": 2}");
     assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 5);
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 1}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    player_app_adjust_save_backup_keep(app, -1);
+    assert(app->settings.save_backup_keep == 0);
+    player_app_adjust_save_backup_keep(app, -1);
+    assert(app->settings.save_backup_keep == 0);
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 0);
+    player_app_adjust_save_backup_keep(app, 1);
+    assert(app->settings.save_backup_keep == 1);
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 19}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    player_app_adjust_save_backup_keep(app, 1);
+    assert(app->settings.save_backup_keep == 20);
+    player_app_adjust_save_backup_keep(app, 1);
+    assert(app->settings.save_backup_keep == 20);
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 20);
+    puts("AUTO_SAVE_BACKUP setting controls and bounds PASS");
+
+    write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 21}");
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    assert(app->settings.save_backup_keep == 20);
     saves_test_make_save(saves, "first save");
     removal_test_path(slot, sizeof(slot), saves, "PSP", "SAVEDATA", "SVB01883DATA00");
     removal_test_path(bin, sizeof(bin), slot, "DATA.BIN", NULL, NULL);
     saves_test_launch(app, saves);
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+    puts("AUTO_SAVE_BACKUP clamped setting still backs up PASS");
     PlayerSaveBackup list[8];
     assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 1u);
     assert(saves_test_zip_names_under(list[0].path, saves) == 5u);
@@ -16925,10 +16952,13 @@ static void test_automatic_launch_save_backups(const char *self) {
     puts("AUTO_SAVE_BACKUP deduplication PASS");
 
     char renamed[NK_MAX_PATH];
-    removal_test_path(renamed, sizeof(renamed), slot, "RENAMED.BIN", NULL, NULL);
+    /* Keep the file ahead of PARAM.SFO and keep its bytes, so only the path
+       changes in the digest's ordered input. */
+    removal_test_path(renamed, sizeof(renamed), slot, "EDIT.BIN", NULL, NULL);
     assert(nk_rename_utf8(bin, renamed) == 0);
     saves_test_launch(app, saves);
     assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    puts("AUTO_SAVE_BACKUP path-only change PASS");
     char manual[NK_MAX_PATH], error[384];
     assert(player_app_back_up_saves(app, 0, "20260101-000000", PLAYER_SAVE_BACKUP_MANUAL,
                                    manual, sizeof(manual), error, sizeof(error)) == PLAYER_SAVES_DONE);
@@ -16977,33 +17007,40 @@ static void test_automatic_launch_save_backups(const char *self) {
     size_t failures_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
     saves_test_launch(app, saves);
     player_saves_test_fail_rename(0);
+    assert(app->save_backup_failed);
     assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
     assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
     assert(saves_test_entries_containing(backups, ".part") == 0u);
     assert(saves_test_has_text(renamed, "changed before a failed backup"));
     puts("AUTO_SAVE_BACKUP nonfatal failure PASS");
     saves_test_launch(app, saves);
+    assert(!app->save_backup_failed);
     assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
 #endif
 
-#if !defined(_WIN32)
+    char redirected[NK_MAX_PATH + 2], other_save[NK_MAX_PATH * 2];
+#if defined(_WIN32)
+    removal_test_path(redirected, sizeof(redirected), scratch, "redirected-stick", NULL, NULL);
+#else
     /* A backslash can end a directory name on POSIX. A sibling stick with
        that spelling still belongs outside the game's managed restore slot. */
-    char redirected[NK_MAX_PATH + 2], other_save[NK_MAX_PATH * 2];
     snprintf(redirected, sizeof(redirected), "%s\\", saves);
+#endif
     assert(nk_platform_mkdir_p(redirected));
     removal_test_path(other_save, sizeof(other_save), redirected, "OTHER.BIN", NULL, NULL);
     write_text_file(other_save, "redirected save");
     set_environment_value("SR_MEMSTICK", redirected);
-    size_t redirects_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+    size_t skipped_before = dev_log_count(app, "SAVE_BACKUP_SKIPPED");
+    size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
     saves_test_launch(app, redirected);
-    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == redirects_before + 1u);
+    assert(dev_log_count(app, "SAVE_BACKUP_SKIPPED") == skipped_before + 1u);
+    assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before);
+    assert(!app->save_backup_failed);
     assert(dev_log_contains(app, "different save folder"));
     assert(saves_test_has_text(other_save, "redirected save"));
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
     puts("AUTO_SAVE_BACKUP redirected slot PASS");
-#endif
 
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
     restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);

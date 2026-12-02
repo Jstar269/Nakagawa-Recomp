@@ -398,11 +398,13 @@ are done with it.
 
 Before play, Nakagawa backs up the Memory Stick shown on the game's **Saves** page if its
 contents changed since the last automatic backup. **Settings > Game > Auto save backups** keeps five versions per game by
-default. Set it to **Off** to stop taking and rotating automatic backups. Only **Before play**
+default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
+automatic backups. Only **Before play**
 backups count toward this limit. To recover an older version, open the game's **Saves** page,
 find the backup in the list and choose **Restore**. If a backup fails, the game still starts
 and the Library shows a notice. A developer launch using a different Memory Stick folder
-uses its own saves. If that folder holds files, the developer log reports the mismatch under `SAVE_BACKUP_FAILED`.
+uses its own saves and skips the automatic backup. If that folder holds files and automatic
+backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each

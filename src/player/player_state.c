@@ -2495,7 +2495,8 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     }
     int64_t backup_keep;
     if (nk_json_get_int64(nk_json_obj_get(root, "save_backup_keep"), &backup_keep) &&
-        backup_keep >= 0 && backup_keep <= PLAYER_SAVE_BACKUP_KEEP_MAX) {
+        backup_keep >= 0) {
+        if (backup_keep > PLAYER_SAVE_BACKUP_KEEP_MAX) backup_keep = PLAYER_SAVE_BACKUP_KEEP_MAX;
         app->settings.save_backup_keep = (int)backup_keep;
     }
     NkJsonNode *game_music_node = nk_json_obj_get(root, "launcher_game_music");
@@ -7036,6 +7037,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
 }
 
 static void player_save_backup_before_launch(PlayerLaunchWork *work);
+static const char save_backup_redirected[] =
+    "This launch uses a different save folder from the game's Saves page.";
 
 void player_launch_work_run(PlayerLaunchWork *work) {
     if (!work) return;
@@ -7046,6 +7049,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->failed_step = PLAYER_LAUNCH_STEP_NONE;
     work->result = NK_OK;
     work->save_backup_error[0] = '\0';
+    work->save_backup_redirected = false;
     if (!package_root) {
         if (nk_platform_get_app_data_dir(default_root, sizeof(default_root))) {
             package_root = default_root;
@@ -7163,6 +7167,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     if (work->save_backup_error[0]) {
         fprintf(stderr, "[PLAYER] SAVE_BACKUP_FAILED: %s: %s\n",
                 game->disc_id, work->save_backup_error);
+    } else if (work->save_backup_redirected) {
+        fprintf(stderr, "[PLAYER] SAVE_BACKUP_SKIPPED: %s: %s\n",
+                game->disc_id, save_backup_redirected);
     }
 
     printf("[PLAYER] Spawning runtime: %s (ISO: %s)\n", session->executable_path, session->iso_path);
@@ -7181,6 +7188,9 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (app->save_backup_failed) {
         player_dev_log_add(app, "saves", "SAVE_BACKUP_FAILED: %s: %s",
                            work->game.disc_id, work->save_backup_error);
+    } else if (work->save_backup_redirected) {
+        player_dev_log_add(app, "saves", "SAVE_BACKUP_SKIPPED: %s: %s",
+                           work->game.disc_id, save_backup_redirected);
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
@@ -9296,10 +9306,17 @@ static void player_save_backup_before_launch(PlayerLaunchWork *work) {
     /* Developer layouts and SR_MEMSTICK may be shared or disposable. The title's
        restore action swaps the managed slot, so only archive saves from that slot. */
     if (!player_app_save_folder(&work->game, managed, sizeof(managed)) ||
-        !nk_platform_real_path(managed, expected, sizeof(expected)) ||
-        !nk_platform_real_path(folder, actual, sizeof(actual)) ||
-        strcmp(actual, expected) != 0) {
-        player_saves_error(error, error_size, "This launch uses a different save folder from the game's Saves page.");
+        !nk_platform_real_path(folder, actual, sizeof(actual))) {
+        player_saves_error(error, error_size, "The save folder could not be resolved.");
+        return;
+    }
+    bool managed_resolved = nk_platform_real_path(managed, expected, sizeof(expected));
+    if (!managed_resolved && !nk_platform_path_missing(managed)) {
+        player_saves_error(error, error_size, "The managed save folder could not be resolved.");
+        return;
+    }
+    if (!managed_resolved || strcmp(actual, expected) != 0) {
+        work->save_backup_redirected = true;
         return;
     }
     if (!player_app_save_backup_folder(&work->game, backups, sizeof(backups)) ||

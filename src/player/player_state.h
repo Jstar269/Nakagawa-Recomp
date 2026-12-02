@@ -1553,7 +1553,7 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
  * write anywhere else under it, so the whole folder is one backup. A backup is a store-only
  * ZIP (src/core/nk_zip.h) in <user data>/titles/<disc ID>/save-backups, a folder Remove from
  * library and a disc-copy removal leave alone; its name is
- * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove][-n].zip".
+ * "<disc ID>-saves-<YYYYMMDD-HHMMSS>[-before-restore|-before-add|-before-remove|-before-launch][-n].zip".
  * Nothing is uploaded: saves never leave this PC (AGENTS.md section 5). */
 typedef enum {
     PLAYER_SAVE_BACKUP_MANUAL = 0,      /* Back up saves */
@@ -2463,6 +2463,7 @@ typedef struct {
     char package_error[2048];
     char data_root_reason[1024];
     char save_backup_error[256];
+    bool save_backup_redirected;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     NkLaunchSession session;
