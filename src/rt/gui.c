@@ -686,6 +686,19 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
 #endif
 #endif
 
+static int s_dialog_ui_unavailable;
+#if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
+/* A present's UI pass asked to draw an open message dialog or save list (`asked`) and did or did
+ * not draw it (`drawn`, ace_ui_record; #3507). On a failed draw, mark the dialog UI unavailable
+ * so gui_dialog_host answers 0 for later dialogs, and abandon the open dialog at once so the pad
+ * returns to the title and the pause is no longer refused. */
+static void gui_dialog_draw_result(int asked, int drawn) {
+    if (!asked || drawn) return;
+    s_dialog_ui_unavailable = 1;
+    sr_dialog_ui_drawn(0);
+}
+#endif
+
 #ifdef SR_SDL3VK
 /* ---- the pause without its menu (#3403) ---------------------------------------------------------
  * The menu's pages need SDL3_ttf and the UI fonts (overlay_host.h). When they cannot load, the
@@ -1503,6 +1516,9 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
+        /* The same for an open message dialog or save list (#3507): an undrawable dialog must
+         * not hold the pad or refuse the pause, and later dialogs answer at once. */
+        gui_dialog_draw_result(f.dialog != NULL || f.save_list != NULL, drawn);
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
         if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
@@ -3450,7 +3466,6 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
  * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
  * anything is made, so their dialogs keep the answer given at once. A window that cannot make
  * the in-game UI says so once, and its dialogs keep that answer too. */
-static int s_dialog_ui_unavailable;
 int gui_dialog_host(void) {
     if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
     if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
@@ -5288,6 +5303,11 @@ static void selftest_dialog_env(const char *name, const char *value) {
 #endif
 }
 
+static unsigned s_stub_dialog_draw_fails;
+void sr_dialog_ui_drawn(int drawn) {
+    if (!drawn) s_stub_dialog_draw_fails++;
+}
+
 static void selftest_dialog_host_wiring(void) {
     static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
                                               "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
@@ -5347,6 +5367,17 @@ static void selftest_dialog_host_wiring(void) {
         s_stub_dialog_ui_ok = 1;
         assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
     }
+    s_dialog_ui_unavailable = 0;
+
+    /* A present that asked for a dialog and failed to draw it (#3507) marks the UI unavailable
+     * and notifies the dialog session; a present that did not ask, or drew it, changes nothing. */
+    s_stub_dialog_draw_fails = 0u;
+    gui_dialog_draw_result(0, 0);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u);
+    gui_dialog_draw_result(1, 1);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u);
+    gui_dialog_draw_result(1, 0);
+    assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u);
     s_dialog_ui_unavailable = 0;
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
 }

@@ -19010,6 +19010,143 @@ static void test_savedata_list_in_window(void) {
     sdt_root_end(root, old);
 }
 
+static int dialog_draw_fail_pause_busy_reason(void) {
+    return sr_dialog_ui_active() ? SR_PAUSE_REFUSED_DIALOG : 0;
+}
+
+static void dialog_draw_fail_clear_pause(void) {
+    s_pause_requested = 0;
+    s_pause_source = (SrPauseSource)0;
+}
+
+/* ---- undrawable utility dialogs must not hold the pad or refuse the pause (#3507) ------------
+ * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
+ * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
+ * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
+ * finishes on its following Updates (default button for a message dialog; CANCEL for a save list),
+ * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
+static void test_dialog_draw_failure_releases_pad_and_pause(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_draw_fail";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    static const SrPauseHost pause_host = {
+        .busy_reason = dialog_draw_fail_pause_busy_reason,
+    };
+    char *old = sdt_root_begin(root);
+    char slot1[600];
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_osk_test_pulse = 0u;
+    s_test_gui_on = 1;
+    s_test_gui_buttons = 0u;
+    s_test_gui_pulse = 0u;
+    sr_sched_pause_host = &pause_host;
+    dialog_draw_fail_clear_pause();
+    snprintf(slot1, sizeof(slot1), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "draw-fail test: synthetic saves planted");
+
+    /* 1. Message dialog (V3 block with option 0x80 no-cancel and default No = 0x190):
+     * while open it holds the pad and refuses pause; a failed draw releases both at once and
+     * finishes the dialog with its default button (No = 2) on the following Updates. */
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x190u, "Cannot cancel me.");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_msgdialog_overlay_active(),
+           "draw-fail: no-cancel message dialog opens and stays RUNNING");
+    sr_dialog_ui_drawn(1);
+    expect(sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
+           "draw-fail: a successful draw keeps the message dialog open");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: while open the dialog holds the pad");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "draw-fail: while open the dialog refuses pause");
+
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_msgdialog_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail: failed draw abandons the open message dialog and latches draw_failed");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "draw-fail: pause is accepted once the undrawable message dialog is abandoned");
+    dialog_draw_fail_clear_pause();
+    sr_ctrl_sample();
+    expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+           "draw-fail: pad reaches the title again after message dialog draw failure");
+    s_test_gui_buttons = 0u;
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u,
+           "draw-fail: next Update writes the default button (No = 2) to buttonPressed");
+    expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+           "draw-fail: following Update finishes the message dialog with result 0");
+    /* Slot ownership (#1386) stays intact until ShutdownStart -> NONE. */
+    utility_savedata_block();
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u,
+           "draw-fail: utility slot stays owned by message dialog until shutdown");
+    expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 0u,
+           "draw-fail: message dialog shuts down cleanly to NONE");
+    sr_hle_test_osk_slot_reset();
+
+    /* Later message dialog in the same run answers at once even though host is still 1. */
+    msg_ui_block(0x2c4u, 0x110u, "Second question?");
+    expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
+               msg_ui_frame(&cpu, 0u) == 3u,
+           "draw-fail: later message dialog answers at once without opening an overlay");
+    sr_hle_test_osk_slot_reset();
+
+    /* 2. Savedata list (LISTDELETE, including in its confirm prompt):
+     * while open it holds the pad and refuses pause; a failed draw releases both at once, cancels
+     * the list without deleting anything, and later list dialogs answer at once. */
+    sr_dialog_ui_reset_draw_failed();
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_dialog_ui_active() && sr_savelist_overlay_active(),
+           "draw-fail: LISTDELETE list opens and stays RUNNING");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+               osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: LISTDELETE enters confirm prompt while holding the pad");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "draw-fail: while save list is open pause is refused");
+
+    sr_dialog_ui_drawn(0);
+    expect(!sr_dialog_ui_active() && !sr_savelist_overlay_active() && sr_dialog_ui_draw_failed(),
+           "draw-fail: failed draw abandons the open save list and latches draw_failed");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "draw-fail: pause is accepted once the undrawable save list is abandoned");
+    dialog_draw_fail_clear_pause();
+    sr_ctrl_sample();
+    expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+           "draw-fail: pad reaches the title again after save list draw failure");
+    s_test_gui_buttons = 0u;
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "draw-fail: abandoned LISTDELETE finishes CANCELLED (result 1) and deletes nothing");
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u,
+           "draw-fail: savedata dialog shuts down cleanly to NONE");
+    sr_hle_test_osk_slot_reset();
+
+    /* Later LISTLOAD in the same run runs at once (focus row) without opening an overlay. */
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && !strcmp(sdt_loaded(), "ONE") &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "draw-fail: later LISTLOAD answers at once without opening an overlay");
+
+    sr_dialog_ui_reset_draw_failed();
+    dialog_draw_fail_clear_pause();
+    sr_sched_pause_host = NULL;
+    s_test_gui_on = 0;
+    s_test_gui_buttons = 0u;
+    s_test_gui_pulse = 0u;
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
 /* ---- the list acts on what it showed (#3389): the block the game rewrites, and the cancels ------
  * The list stays open while the game runs, so a choice is carried out from the list as it was
  * opened. Whatever the game writes into its block or its saveNameList meanwhile, a cancel stays
@@ -76522,6 +76659,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
+    test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();
     test_savedata_encrypted_save_refused();

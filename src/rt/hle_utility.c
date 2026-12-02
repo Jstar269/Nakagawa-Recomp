@@ -299,7 +299,7 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
  * headless or automated run, every dialog keeps the answer it had before there was a UI, at its
  * first Update, so no test or route waits. The overlay's own host flag follows that answer. */
 static int dialog_ui_host(void) {
-    const int host = gui_dialog_host() != 0;
+    const int host = !sr_dialog_ui_draw_failed() && gui_dialog_host() != 0;
     sr_msgdialog_overlay_set_host(host);
     return host;
 }

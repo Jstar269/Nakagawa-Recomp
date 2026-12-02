@@ -148,6 +148,7 @@ int savelist_overlay_result(const SaveListOverlay *l, int *row) {
 
 static SaveListOverlay s_list;
 static int s_msg_no_cancel;      /* the open message dialog refuses Circle */
+static int s_draw_failed;        /* a present failed to draw an open dialog (#3507) */
 
 static void list_idle(void) {
     const uint32_t held = s_list.pad_prev;
@@ -157,6 +158,7 @@ static void list_idle(void) {
 
 int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_code,
                           uint32_t options, int no_cancel) {
+    if (s_draw_failed) return 0;
     if (s_list.status != SAVELIST_OVERLAY_IDLE) return 0;
     if (!sr_msgdialog_overlay_open_request(text, error_mode, error_code, options)) return 0;
     s_msg_no_cancel = no_cancel != 0;
@@ -165,6 +167,7 @@ int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_c
 
 int sr_savelist_overlay_open_request(SaveListMode mode, const SaveListEntry *rows, int count,
                                      int focus) {
+    if (s_draw_failed) return 0;
     if (!sr_msgdialog_overlay_host()) return 0;
     if (s_list.status != SAVELIST_OVERLAY_IDLE || sr_msgdialog_overlay_active()) return 0;
     savelist_overlay_open(&s_list, mode, rows, count, focus);
@@ -208,3 +211,28 @@ void sr_dialog_ui_key(MsgDialogKey key) {
     }
     (void)savelist_overlay_press(&s_list, key);
 }
+
+void sr_dialog_ui_drawn(int drawn) {
+    if (drawn) return;
+    const int had_msg = sr_msgdialog_overlay_active();
+    const int had_list = sr_savelist_overlay_active();
+    if (had_msg) {
+        sr_msgdialog_overlay_abandon();
+        s_msg_no_cancel = 0;
+    }
+    if (had_list) sr_savelist_overlay_abandon();
+    if (!s_draw_failed) {
+        s_draw_failed = 1;
+        fprintf(stderr, "DIALOG_UI: the %s could not be drawn in the window: the in-game UI pass "
+                        "drew nothing; abandoning the open dialog and answering later dialogs at "
+                        "once, as in a headless run\n",
+                had_msg && had_list ? "message dialog and save list"
+                : had_list          ? "save list"
+                : had_msg           ? "message dialog"
+                                    : "system dialog");
+    }
+}
+
+int sr_dialog_ui_draw_failed(void) { return s_draw_failed; }
+
+void sr_dialog_ui_reset_draw_failed(void) { s_draw_failed = 0; }

@@ -148,4 +148,17 @@ int sr_dialog_ui_active(void);
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses);
 void sr_dialog_ui_key(MsgDialogKey key);
 
+/* Report whether a present drew the open dialog (f.dialog or f.save_list in gui.c, ace_ui_record;
+ * #3507). On a failed draw (drawn == 0): abandons any open message dialog and save list at once
+ * so the pad returns to the title and the pause is no longer refused, marks dialog drawing
+ * unavailable for the rest of the run so later dialogs answer at once, and logs the failure once
+ * by name. On drawn != 0, does nothing. */
+void sr_dialog_ui_drawn(int drawn);
+
+/* 1 once a present failed to draw an open dialog in this run. */
+int sr_dialog_ui_draw_failed(void);
+
+/* Reset the draw-failed latch for tests that run multiple scenarios in one process. */
+void sr_dialog_ui_reset_draw_failed(void);
+
 #endif /* SR_DIALOG_UI_H */
