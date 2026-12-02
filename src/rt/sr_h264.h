@@ -134,6 +134,10 @@ int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts);
 /* The presentation time of the access unit sr_h264_au_take would hand out next: 1 with *pts
  * (-1 when the unit carries none), 0 when no complete unit is queued. */
 int sr_h264_au_peek_pts(int id, int64_t *pts);
+/* The bytes of a program-stream packet (a pack header, system header or PES packet) whose start
+ * was fed and whose end has not arrived: the demux parses every whole packet as it is fed, so 0
+ * says the fed bytes end at a packet boundary. 0 for an unknown or failed instance. Reads only. */
+uint64_t sr_h264_ps_partial_packet_bytes(int id);
 int64_t sr_h264_first_audio_pts(int id);
 
 #endif

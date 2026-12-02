@@ -6206,17 +6206,42 @@ static void short_feed_drain(uint32_t desc, uint32_t avc, uint32_t atrac, uint32
  *         its own signal for that case).
  * mode 4: sceMpegQueryStreamOffset forgets the put of nothing.
  * mode 5: sceMpegFlushAllStream forgets it.
- * mode 6 (#3588): the header counts the whole movie and half of it is put. A put of nothing with
- *         room and two GetAvcAu that find no unit end the movie at the half; the other half, put
- *         after that, opens the feed again, and every unit and audio frame of the movie comes out.
- * mode 7: as mode 6, but the other half comes while the decoder still owes the last picture: that
- *         put takes no packet, and the put after the picture is decoded out opens the feed.
+ * Issue #3588: the header counts the whole movie and it is put in two halves, with a put of
+ * nothing with room and two GetAvcAu that find no unit between them.
+ * mode 6: the halves meet inside a program-stream packet, as 2048-byte cuts of this container
+ *         do: the feed stays open, the second half finishes the packet, and every unit and audio
+ *         frame of the movie comes out.
+ * mode 7: the first half ends where a picture begins, padded out to a whole ring packet: the movie
+ *         ends there, and the second half opens the feed again; every unit and frame comes out.
+ * mode 8: as mode 7, but the second half comes while the decoder still owes the last picture:
+ *         that put takes no packet, and the put after the picture is decoded out opens the feed.
  * In every mode a put of nothing comes first, before any packet: it closes nothing, and the audio
  * getter that follows it does not end the audio stream. */
+
+/* One padding packet (stream 0xBE) of `len` bytes, 6 or more. */
+static void put_padding_packet(uint8_t *at, uint32_t len) {
+    at[0] = 0x00; at[1] = 0x00; at[2] = 0x01; at[3] = 0xbe;
+    at[4] = (uint8_t)((len - 6u) >> 8); at[5] = (uint8_t)(len - 6u);
+    memset(at + 6, 0xff, len - 6u);
+}
+
+/* Where picture `k` begins in the SPLIT container's program stream (after the PSMF header): the
+ * pack before the first of its two video packets. 0 when there is no such picture. */
+static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k) {
+    uint32_t at = 0;
+    int video = 0;
+    while (at + 20u <= n && memcmp(ps + at, "\0\0\1\xba", 4u) == 0) {
+        const uint32_t pes = at + 14u;
+        if (ps[pes + 3] == 0xe0u && video++ == 2 * k) return at;
+        at = pes + 6u + (((uint32_t)ps[pes + 4] << 8) | ps[pes + 5]);
+    }
+    return 0;
+}
+
 static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
-    static const char *const tag[8] = {"room", "full ring", "put after", "no size",
-                                       "new offset forgets", "flush forgets", "put after the end",
-                                       "put while decoding out"};
+    static const char *const tag[9] = {"room", "full ring", "put after", "no size",
+                                       "new offset forgets", "flush forgets", "halves meet in a packet",
+                                       "halves meet at a picture", "put while decoding out"};
     enum {
         SP_DESC = 0x08600000u, SP_DATA = 0x08610000u, SP_RING = 0x08630000u, SP_HDR = 0x08640000u,
         SP_AU = 0x08641000u, SP_ATTR = 0x08641100u, SP_OFF = 0x08641110u, SP_INIT = 0x08641120u,
@@ -6226,11 +6251,17 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
     uint32_t size = 0;
     uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
     if (!image) { CHECK(0, "mpeg-short: the A/V container builds"); return; }
-    const uint32_t ps = size - 2048u;
+    const uint32_t movie = size - 2048u;
+    /* Modes 7 and 8 cut the movie where its middle picture begins and pad the cut out to a
+     * whole ring packet. */
+    const uint32_t cut = mode >= 7 ? av_split_picture_at(image + 2048u, movie, AV_PICTURES / 2) : 0u;
+    uint32_t gap = cut % MPEG_PACKET_SIZE ? MPEG_PACKET_SIZE - cut % MPEG_PACKET_SIZE : 0u;
+    if (gap && gap < 6u) gap += MPEG_PACKET_SIZE;
+    const uint32_t ps = movie + gap;
     const uint32_t packets = (ps + MPEG_PACKET_SIZE - 1u) / MPEG_PACKET_SIZE;
     const uint32_t pad = packets * MPEG_PACKET_SIZE - ps;
     const uint32_t ring_packets = mode == 1 ? packets : packets + 32u;
-    if ((pad && pad < 6u) ||
+    if ((pad && pad < 6u) || (mode >= 7 && !cut) ||
         SP_RING_DATA + (packets + 32u) * MPEG_PACKET_SIZE > 0x08000000u + ARENA_BYTES) {
         CHECK(0, "mpeg-short: the movie and its padding fit the fixture");
         free(image);
@@ -6238,13 +6269,12 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
     }
     /* The movie, its last packet padded out, and one padding packet after it for mode 2. */
     uint8_t *ring_data = (uint8_t *)SR_HOST(SP_RING_DATA);
-    memcpy(ring_data, image + 2048u, ps);
+    memcpy(ring_data, image + 2048u, cut);
+    if (gap) put_padding_packet(ring_data + cut, gap);
+    memcpy(ring_data + cut + gap, image + 2048u + cut, movie - cut);
     for (uint32_t at = ps; at < (packets + 1u) * MPEG_PACKET_SIZE;) {
         uint32_t len = MPEG_PACKET_SIZE - at % MPEG_PACKET_SIZE;
-        uint8_t *tail = ring_data + at;
-        tail[0] = 0x00; tail[1] = 0x00; tail[2] = 0x01; tail[3] = 0xbe;
-        tail[4] = (uint8_t)((len - 6u) >> 8); tail[5] = (uint8_t)(len - 6u);
-        memset(tail + 6, 0xff, len - 6u);
+        put_padding_packet(ring_data + at, len);
         at += len;
     }
     const int reopens = mode >= 6;
@@ -6267,7 +6297,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
     EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, 0u, ring_packets) == 0u &&
                  mpeg_get_atrac_au(SP_DESC, atrac, SP_AAU, SP_ATTR) != 0u && ctx && !ctx->audioDemuxEos,
              "mpeg-short (%s): a put of nothing before the first packet closes no stream");
-    const uint32_t first = reopens ? packets / 2u : packets;
+    const uint32_t first = mode >= 7 ? (cut + gap) / MPEG_PACKET_SIZE : reopens ? packets / 2u : packets;
     EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, first, first) == first,
              "mpeg-short (%s): the movie, or its first half, goes in");
     if (!ctx || ctx->h264 < 0) {
@@ -6284,11 +6314,12 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
         EF_CHECK(room != 0u && mpeg_ringbuffer_put(NULL, SP_RING, 0u, room) == 0u,
                  "mpeg-short (%s): a put of no packets with room in mid-movie returns 0");
         short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, 1, &blocks);
-        if (mode == 7) {
+        if (mode == 8) {
             /* The second GetAvcAu that finds no unit lets the last one out, not yet decoded. */
             EF_CHECK(mpeg_get_avc_au(SP_DESC, avc, SP_AU, SP_ATTR) == 0u && ctx->streamEnded,
-                     "mpeg-short (%s): the movie ends at its first half and its last unit comes out");
+                     "mpeg-short (%s): the movie ends at the cut and its last unit comes out");
             const uint32_t fed = ctx->fedPackets, avail = rb_get(SP_RING, RB_packetsAvail);
+            s_mpeg_feed_reopen_held_reported = 0;
             EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, rest, rest) == 0u && ctx->streamEnded &&
                          ctx->fedPackets == fed && rb_get(SP_RING, RB_packetsAvail) == avail &&
                          s_mpeg_feed_reopen_held_reported,
@@ -6296,12 +6327,18 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
                      "named on stderr");
         }
         short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, 1, &blocks);
-        EF_CHECK(ctx->streamEnded && ctx->h264Units < AV_PICTURES,
-                 "mpeg-short (%s): two GetAvcAu that find no unit end the movie at its first half");
+        if (mode == 6)
+            EF_CHECK(!ctx->streamEnded && !ctx->videoEnd && sr_h264_ps_partial_packet_bytes(ctx->h264) != 0,
+                     "mpeg-short (%s): the first half ends inside a packet, so the put of nothing ends "
+                     "nothing");
+        else
+            EF_CHECK(ctx->streamEnded && ctx->h264Units == AV_PICTURES / 2,
+                     "mpeg-short (%s): the movie ends at the cut, every picture before it out");
         s_mpeg_feed_reopen_reported = 0;
         EF_CHECK(mpeg_ringbuffer_put(NULL, SP_RING, rest, rest) == rest && !ctx->streamEnded &&
-                     !ctx->videoEnd && s_mpeg_feed_reopen_reported,
-                 "mpeg-short (%s): the other half goes in and opens the feed again, named on stderr");
+                     !ctx->videoEnd && s_mpeg_feed_reopen_reported == (mode != 6),
+                 "mpeg-short (%s): the second half goes in and the feed is open, opened again by "
+                 "name after an end");
         for (int guard = 0; guard < 16 && !ctx->videoEnd; guard++)
             short_feed_drain(SP_DESC, avc, atrac, SP_AU, SP_ATTR, SP_AAU, SP_PTR, SP_INIT, SP_OUT, 1, &blocks);
         for (int guard = 0; guard < 4 * AV_AUDIO_BLOCKS; guard++) {
@@ -8016,6 +8053,7 @@ int main(int argc, char **argv) {
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(5);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(6);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(7);
+    test_mpeg_empty_put_closes_a_feed_short_of_the_header(8);
     test_mpeg_put_rereads_ring_after_callback();
     test_mpeg_put_refusals_are_named();
     test_mpeg_atrac_second_substream_is_not_spliced();

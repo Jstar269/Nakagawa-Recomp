@@ -413,10 +413,25 @@ static void mpeg_audio_feed(Mpeg *ctx, const uint8_t *bytes, uint32_t len) {
  * for says it when the size is unknown (#286). With no put since, the feed is closed short of the
  * header's count. A put of nothing into a full ring says only that the ring is full, and one
  * before any packet has been put says only that the title has not started. The signal is this
- * project's reading of that call; no PSP measurement covers it. */
+ * project's reading of that call; no PSP measurement covers it.
+ *
+ * Nor does a put of nothing close a feed whose bytes end inside a program-stream packet
+ * (#3588): the rest of that packet is still to come, so the movie has not ended there, and
+ * ending it would cut the packet off in the demuxes. */
+static int mpeg_feed_inside_packet(const Mpeg *ctx) {
+#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+    /* The video demux parses every whole packet as it is fed. */
+    if (ctx->h264Init && ctx->h264 >= 0) return sr_h264_ps_partial_packet_bytes(ctx->h264) != 0;
+#endif
+    /* The audio demux parses only as far as its FIFO has room, so unparsed bytes there may be
+     * whole packets: they count as a packet not yet ended, which keeps the feed open. */
+    return ctx->audioDemux && !ctx->audioDemuxFailed && mpeg_audio_backlog(ctx) != 0;
+}
+
 static int mpeg_feed_closed_short(const Mpeg *ctx) {
     return ctx->totalPackets && ctx->fedPackets && ctx->fedPackets < ctx->totalPackets &&
-           ctx->feedEmptyPut && ctx->feedEmptyPutAt == ctx->fedPackets;
+           ctx->feedEmptyPut && ctx->feedEmptyPutAt == ctx->fedPackets &&
+           !mpeg_feed_inside_packet(ctx);
 }
 
 /* A movie that ends short of its header is named once per run, so an early end can be traced. */
@@ -962,11 +977,12 @@ uint32_t mpeg_ringbuffer_available_size(uint32_t ring) {
 /* UNMEASURED MODEL (#3588). A feed mpeg_feed_closed_short closed has had its end: the last
  * access unit and audio frame are out and the demuxes were told the stream ended. A put of
  * packets after that says the source had not run out after all, as a title whose loader stalls
- * can put nothing with room in mid-movie and then go on. The feed opens again at those packets:
- * the H.264 demux and decoder and the audio demux start over there, as after
- * sceMpegFlushAllStream, but the ring keeps its packets and the movie its counts, its queued
- * audio frames and its audio decoder. A size the header does not give, a full ring and a put
- * before the first packet close no feed, so they open none either. */
+ * can put nothing with room in mid-movie and then go on. Such a feed closed at a program-stream
+ * packet boundary (mpeg_feed_inside_packet), so it opens again cleanly at those packets: each
+ * demux that was told the stream ended starts over there, the H.264 one with its decoder, as
+ * after sceMpegFlushAllStream, but the ring keeps its packets and the movie its counts, its queued
+ * audio frames and its audio decoder. A size the header does not give, a full ring, a put before
+ * the first packet and a put of nothing inside a packet close no feed, so they open none either. */
 static int mpeg_feed_reopens(const Mpeg *ctx) {
     return mpeg_feed_closed_short(ctx) && (ctx->streamEnded || ctx->audioDemuxEos);
 }

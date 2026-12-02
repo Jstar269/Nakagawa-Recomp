@@ -397,6 +397,14 @@ int sr_h264_au_peek_pts(int id, int64_t *pts) {
     return 1;
 }
 
+uint64_t sr_h264_ps_partial_packet_bytes(int id) {
+    SrH264Instance *instance = instance_for(id);
+    if (!instance || !instance->ps_demux || instance->ps_failed) return 0;
+    const uint64_t fed = sr_psmf_producer_stream_bytes(instance->ps_demux);
+    const uint64_t parsed = sr_psmf_producer_stream_cursor(instance->ps_demux);
+    return fed > parsed ? fed - parsed : 0u;
+}
+
 int64_t sr_h264_first_audio_pts(int id) {
     SrH264Instance *instance = instance_for(id);
     return instance && instance->ps_demux ?
