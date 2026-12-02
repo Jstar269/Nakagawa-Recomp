@@ -11,9 +11,10 @@ any, and names each one the environment had set otherwise.
 The harness links ``ace.c`` alone, as ``make ace-selftest`` does, starts from an environment that
 asks for an Enhanced run at 4x with a retired part switch and a private texture-pack folder, and
 checks that the profile leaves an Authentic run that starts: Ace stays off, the retired switch no
-longer stops the run, and no inherited value reaches the log. Text checks keep the table in step
-with the launcher and the retired-switch list, and keep the call ahead of every reader in the
-runtime's main.
+longer stops the run, and no inherited value reaches the log. Text checks hold every variable the
+launcher writes to the table or to a named list of those a Lite build leaves alone, keep the table in
+step with the launcher's values and the retired-switch list, and keep the call ahead of every reader
+in the runtime's main.
 """
 
 from pathlib import Path
@@ -45,6 +46,7 @@ FIXED = {
     "SR_GPU_SCALE": "",
     "SR_RESOLUTION_SCALE": "1",
     "SR_FPS_CAP": "native",
+    "SR_NOVBPACE": "",
     "SR_TEX_DUMP": "",
     "SR_TEX_REPLACE": "",
     "SR_GLYPHS": "",
@@ -58,6 +60,7 @@ FIXED = {
 # What the launcher writes, word for word, for an Authentic launch with these settings off
 # (src/core/nk_launch.c). A change there must be considered here.
 LAUNCHER_AUTHENTIC_EXPORTS = (
+    "SR_GPU_GE=1",
     "SR_PRESENT_UPSCALE=off",
     "SR_MOVIE_UPSCALE=off",
     "SR_ACE_LOAD_AUTO=0",
@@ -70,6 +73,38 @@ LAUNCHER_AUTHENTIC_EXPORTS = (
     "SR_SMART_2D=",
 )
 
+# Every SR_* name the launcher writes into the child's environment, with a value or bare (which
+# removes it), is either fixed by the table or named here with why a Lite build leaves it alone.
+# A name the launcher starts to write fails test_every_launcher_variable_is_fixed_or_left_alone.
+LEFT_ALONE = {
+    # How this host shows and sounds the game, not how it plays: the player's own choices.
+    "host preferences": ("SR_FULLSCREEN", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_MASTER_VOLUME",
+                         "SR_PRESENT_SCALING", "SR_REDUCE_MOTION", "SR_VSYNC"),
+    # What a PSP's owner sets on the console itself.
+    "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),
+    # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
+    "online-play and cheat details": ("SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER",
+                                      "SR_CHEATS_FILE"),
+    # The game a Lite build is, and the folders and files it runs from and writes to.
+    "the game and its paths": ("SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CODE_CAPTURE", "SR_DATAROOT",
+                               "SR_DISC_ID", "SR_FONTDIR", "SR_FSDIR", "SR_GAME_TITLE",
+                               "SR_LOOSE_CONTENT_ROOTS", "SR_MEMSTICK", "SR_MODULE_DIR", "SR_UI_ROOT",
+                               "SR_USER_DATA_ROOT"),
+    # Routes only a launcher has: the benchmark's logging, headless acceptance, and the player's
+    # guest-memory channel (a name no player serves is refused by name, gui.c).
+    "launcher-only routes": ("SR_DEBUG", "SR_GUEST_MEMORY_CHANNEL", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
+                             "SR_VIDEO"),
+}
+
+# Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before
+# SR_RESOLUTION_SCALE, so an inherited one would undo native resolution.
+FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE",)
+
+# A "NAME=..." literal or format names an export; a bare "NAME" written into envp removes it.
+EXPORT_RE = re.compile(r'"(SR_[A-Z0-9_]+)=')
+ENVP_WRITE_RE = re.compile(r"\benvp\[env_count\+\+\]\s*=([^;]*);")
+BARE_NAME_RE = re.compile(r'"(SR_[A-Z0-9_]+)"')
+
 # An inherited environment that asks for everything a Lite build refuses.
 INHERITED = {
     "SR_ACE": "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=x2;sas=off;tess=off;twin=off",
@@ -79,6 +114,7 @@ INHERITED = {
     "SR_GLYPHS": "on",
     "SR_TEX_REPLACE": "texture-packs/a-synthetic-pack",
     "SR_FPS_CAP": "60",
+    "SR_NOVBPACE": "1",
     "SR_PRESENT_UPSCALE": "fsr1",
     "SR_CHEATS": "1",
     "SR_ADHOC_ENABLED": "1",
@@ -190,6 +226,23 @@ class LiteProfileSourceTests(unittest.TestCase):
                 self.assertIn(f'"{export}"', launcher)
                 name, value = export.split("=", 1)
                 self.assertEqual(FIXED[name], value)
+
+    def test_every_launcher_variable_is_fixed_or_left_alone(self) -> None:
+        launcher = LAUNCH_C.read_text(encoding="utf-8")
+        removed = {name for statement in ENVP_WRITE_RE.findall(launcher)
+                   for name in BARE_NAME_RE.findall(statement)}
+        written = set(EXPORT_RE.findall(launcher)) | removed
+        self.assertIn("SR_ACE", written, "no export was found in nk_launch.c")
+        left_alone = {name for names in LEFT_ALONE.values() for name in names}
+        self.assertEqual(sorted(written - set(FIXED) - left_alone), [],
+                         "the launcher writes these, but the Lite table neither fixes them nor LEFT_ALONE names them")
+        self.assertEqual(sorted(left_alone - written), [], "LEFT_ALONE names what the launcher no longer writes")
+        self.assertEqual(sorted(left_alone & set(FIXED)), [], "both fixed and left alone")
+        self.assertEqual(sorted(set(FIXED) - written), sorted(FIXED_BEYOND_LAUNCHER),
+                         "the table fixes these, but the launcher does not write them")
+        for name in sorted(removed & set(FIXED)):
+            with self.subTest(removed=name):
+                self.assertEqual(FIXED[name], "", f"the launcher removes {name}; the table must clear it")
 
     def test_the_runtime_applies_the_profile_before_any_setting_is_read(self) -> None:
         text = DRIVER_C.read_text(encoding="utf-8")

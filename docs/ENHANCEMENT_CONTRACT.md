@@ -802,12 +802,17 @@ keeps the inherited value, as the movie upscaler has no setting.
 
 A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
 fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
-(`src/rt/ace.h`) sets each variable an Authentic launch exports to its Authentic value: `SR_ACE=off` and the other
-play-mode variables above, the GPU GE (`SR_GPU_GE=1`, which every launch exports), native resolution and frame
-rate, both upscalers off, the retired part switches empty, and online play, cheats and developer mode off. A variable the environment set to another value is replaced, and one
-`LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line follows. A Lite run is
-therefore Authentic whatever it inherits. `tools/test_lite_profile.py` keeps the table equal to the launcher's
-Authentic exports and to the retired switches.
+(`src/rt/ace.h`) sets each variable that decides how an Authentic launch plays to the value that launch exports:
+`SR_ACE=off` and the other play-mode variables above, the GPU GE (`SR_GPU_GE=1`, which every launch exports), native
+resolution and frame rate with vblank pacing on (`SR_NOVBPACE` removed, as a normal launch removes it), both
+upscalers off, the retired part switches empty, and online play, cheats and developer mode off. It also clears
+`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`. A variable the environment set to another value
+is replaced, and one `LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line
+follows. A Lite run is therefore Authentic whatever it inherits. The rest of what the launcher exports is left as
+inherited: host preferences, the console's nickname and time zone, the online-play and cheat details the fixed
+switches make inert, the game's paths, and the routes only a launcher has. `tools/test_lite_profile.py` fails on a
+variable the launcher writes that is in neither the table nor that named list, and keeps the values the launcher
+spells out for an Authentic launch equal to the table's, with every retired switch in it.
 
 ### 10.2. Authentic Is Untouched
 

@@ -676,9 +676,11 @@ int ace_retired_env(const char *glyphs, char *why, size_t why_cap) {
     return ace_retired_env_named("SR_GLYPHS", glyphs, why, why_cap);
 }
 
-/* Nakagawa Lite's fixed settings (ace.h). Each is what src/core/nk_launch.c exports for an
-   Authentic launch at native resolution and native frame rate, offline, with no cheats and no
-   developer tools; a name the launcher adds for an Authentic launch is considered here. */
+/* Nakagawa Lite's fixed settings (ace.h). Each is what src/core/nk_launch.c exports, or removes, for
+   an Authentic launch at native resolution and native frame rate, offline, with no cheats and no
+   developer tools; SR_GPU_SCALE is cleared as well, as the runtime reads it before
+   SR_RESOLUTION_SCALE. A test fails on a variable the launcher writes that is neither here nor on
+   its named list of those a Lite build leaves alone (docs/ENHANCEMENT_CONTRACT.md, 10.1). */
 static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_ACE", "off"},                 /* Authentic: no Enhanced or Ace part (10.1) */
     {"SR_ACE_LOAD_AUTO", "0"},
@@ -690,6 +692,7 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_GPU_SCALE", ""},              /* native resolution: SR_GPU_SCALE is read first */
     {"SR_RESOLUTION_SCALE", "1"},
     {"SR_FPS_CAP", "native"},          /* the guest's own frame rate */
+    {"SR_NOVBPACE", ""},               /* paced: a normal launch removes the turbo switch (#643) */
     {"SR_TEX_DUMP", ""},
     {"SR_TEX_REPLACE", ""},
     {"SR_GLYPHS", ""},                 /* the retired part switches (k_ace_retired_env) */
