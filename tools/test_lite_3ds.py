@@ -16,6 +16,7 @@ CC = shutil.which("gcc")
 @unittest.skipUnless(CC, "C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
     def test_frame_scaler_and_pad(self) -> None:
+        assert CC is not None
         with tempfile.TemporaryDirectory() as scratch:
             exe = Path(scratch) / ("frame.exe" if os.name == "nt" else "frame")
             subprocess.run(
@@ -25,6 +26,7 @@ class LiteHostTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
 
     def test_only_completed_frame_intervals_are_averaged(self) -> None:
+        assert CC is not None
         harness = """\
 #include "lite_log.h"
 #include <string.h>
