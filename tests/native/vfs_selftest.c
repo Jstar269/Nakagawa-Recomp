@@ -453,6 +453,21 @@ int main(void) {
         ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("a..b"), 0);
         ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("."), 0);
         ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail(""), 0);
+        /* The helper itself on every host: each component of a multi-component path, with
+         * either separator, the components "." alone excepted and "..", ". " and " " kept as
+         * tails. On a POSIX host the resolve cases above cannot pin these. */
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/SAVEDATA/X./DATA.BIN"), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/X /Y"), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP\\X.\\Y"), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/a/b\\c/X ."), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP//X."), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/../X"), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/. /X"), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/ /X"), 1);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/./X"), 0);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP\\.\\X.Y"), 0);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail("PSP/SAVEDATA/"), 0);
+        ASSERT_INT_EQ(sr_vfs_rel_has_aliasing_tail(NULL), 0);
     }
 
     /* Repeated separators must collapse rather than smuggle an UNC prefix. */
