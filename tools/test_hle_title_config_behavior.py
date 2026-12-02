@@ -422,10 +422,11 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         translated module_start with the module's own $gp, its export serves importers, and
         sceKernelStopModule runs its translated module_stop. The gate also covers the two
         other start shapes a fixed owned module can have: one that declares no module_start
-        links its exports without running guest code, and one whose entry has no translated
-        body starts without running guest code, so host HLE keeps serving it. A module
-        exporting a library the guest does not own (sceMp3) keeps the host HLE bypass and
-        runs no guest code.
+        links its exports without running guest code, one whose entry has no translated
+        body starts without running guest code, so host HLE keeps serving it, and an owned
+        export entry that exports only a variable still marks the module guest-owned. A
+        module exporting a library the guest does not own (sceMp3), and one naming both an
+        owned library and sceMp3, keeps the host HLE bypass and runs no guest code.
         Each mutant restores one half of the pre-change shape in a private scratch build."""
         make = selftest_make()
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_fixed_owned_module_") as tmp:
@@ -460,6 +461,15 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 make, tmp_path, manifest_path, mode="fixed-owned-startup",
                 hle_source=(resident_relative, resident_text.replace(resident_line, "", 1)),
             )
+            hoist_gate = r"const int owned_lib = lib[0] != '\0' && guest_module_owns_library(lib);"
+            hoist_relative, hoist_text = hle_file_containing(hoist_gate)
+            hoist_mutant = run_libfont_selftest(
+                make, tmp_path, manifest_path, mode="fixed-owned-startup",
+                hle_source=(hoist_relative, hoist_text.replace(
+                    hoist_gate,
+                    r"const int owned_lib = lib[0] != '\0' && guest_module_owns_library(lib) && nvars == 0;",
+                    1)),
+            )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("0 failures", output)
@@ -489,6 +499,12 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertIn(
             "FAIL: a start through a shared image's record runs with the module's own $gp",
             resident_output,
+        )
+        hoist_output = hoist_mutant.stdout + hoist_mutant.stderr
+        self.assertNotEqual(hoist_mutant.returncode, 0, hoist_output)
+        self.assertIn(
+            "FAIL: the variable-only owned module runs its translated module_start",
+            hoist_output,
         )
 
     def test_manifest_module_load_honours_address_and_refuses_collision(self):

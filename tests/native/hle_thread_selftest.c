@@ -1733,7 +1733,7 @@ static uint32_t module_start_call(CpuState *cpu, uint32_t uid) {
  * lays them out. */
 static int write_synthetic_module_prx(const char *path, uint32_t base, const char *libname,
                                       uint32_t nid, uint32_t gp, int with_start, int with_stop,
-                                      const char *second_lib, uint32_t second_nid) {
+                                      const char *second_lib, uint32_t second_nid, int with_vars) {
     enum { SIZE = 0x280, PHOFF = 0x34, SEG_OFF = 0x80, SEG_SIZE = 0x140,
            MODOFF = 0x100, SHSTR_OFF = 0x1c0,
            START_OFF = SYNTH_PRX_START_OFF, EXPORT_OFF = SYNTH_PRX_EXPORT_OFF,
@@ -1786,19 +1786,22 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
     uint8_t *entry = image + SEG_OFF + ENTRY_VA;
     entry[8] = 4;
     entry[9] = 0;
-    fixture_wr16(entry + 10, mixed ? 1u
+    entry[9] = with_vars ? 1 : 0;
+    fixture_wr16(entry + 10, with_vars ? 0u
+                                  : mixed ? 1u
                                   : (uint16_t)((with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u)));
     fixture_wr32(entry + 12, base + (mixed ? MIXED_TABLE_VA : TABLE_VA));
     /* The export entry's first word names its library whether or not it exports
      * variables, and the fixed-address ownership decision reads that name. */
     fixture_wr32(entry + 0, libname ? base + NAME_VA : 0u);
     if (libname) memcpy(image + SEG_OFF + NAME_VA, libname, strlen(libname) + 1u);
-    unsigned function_count = mixed ? 1u
+    unsigned function_count = with_vars ? 1u
+        : mixed ? 1u
         : (with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u);
     uint8_t *table = image + SEG_OFF + (mixed ? MIXED_TABLE_VA : TABLE_VA);
     uint8_t *addresses = table + 4u * function_count;
     unsigned entry_index = 0;
-    if (with_start) {
+    if (with_start && !with_vars) {
         fixture_wr32(table + 4u * entry_index, 0xd632acdbu);
         fixture_wr32(addresses + 4u * entry_index, START_OFF);
         entry_index++;
@@ -1855,7 +1858,7 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
  * declared $gp. */
 static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
     return write_synthetic_module_prx(path, base, NULL, SYNTH_LIBFONT_EXPORT_NID, 0u, 1,
-                                      with_stop, NULL, 0u);
+                                      with_stop, NULL, 0u, 0);
 }
 
 /* A disc module the game ships at a manifest load address runs its own code (LLE first,
@@ -1922,7 +1925,7 @@ static uint32_t fixed_module_load(const char *guest_path, uint32_t base, int wit
                                                                : SYNTH_NOT_OWNED_LIB,
                                       base == SYNTH_OWNED_BASE ? SYNTH_PSMF_CREATE_NID
                                                                : SYNTH_MP3_INIT_NID,
-                                      SYNTH_OWNED_GP, with_start, with_stop, NULL, 0u),
+                                      SYNTH_OWNED_GP, with_start, with_stop, NULL, 0u, 0),
            "source-owned fixed-address PRX fixture is written");
     title_hle_write_cstr(0x08906000u, guest_path);
     memset(&cpu, 0, sizeof(cpu));
@@ -1992,7 +1995,7 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
         expect(runtime_module_path(again, sizeof(again), "owned-fixed.prx"),
                "the shared-image phase resolves the fixture path");
         expect(write_synthetic_module_prx(again, SYNTH_OWNED_BASE, SYNTH_OWNED_LIB,
-                                          SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 1, 1, NULL, 0u),
+                                          SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 1, 1, NULL, 0u, 0),
                "the shared-image phase writes the fixed-address PRX again");
         title_hle_write_cstr(0x08906000u, guest_path);
         memset(&cpu, 0, sizeof(cpu));
@@ -2058,6 +2061,41 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
                "the fixed owned module without a start export unloads");
     }
 
+    /* The ownership decision is per export entry, not per function: an owned entry that
+     * exports only a variable still marks the module guest-owned, so its translated start
+     * runs under the default libfont-only policy. */
+    s_synth_owned_start_calls = 0;
+    s_synth_owned_start_gp = 0;
+    char vars_file[1024];
+    expect(runtime_module_path(vars_file, sizeof(vars_file), "owned-fixed.prx"),
+           "the variable-only phase resolves the owned fixture path");
+    expect(write_synthetic_module_prx(vars_file, SYNTH_OWNED_BASE, SYNTH_OWNED_LIB,
+                                      SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 1, 0,
+                                      NULL, 0u, 1),
+           "the variable-only phase writes an owned entry that exports one variable");
+    title_hle_write_cstr(0x08906000u, guest_path);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906000u;
+    uint32_t var_only = sr_hle_test_load_module(&cpu);
+    remove(vars_file);
+    expect(var_only != 0u, "the fixed module whose owned export is a variable loads");
+    if (var_only != 0u) {
+        expect(sr_hle_test_module_host_served(var_only) == 0,
+               "an owned export entry that exports only a variable is not host-served");
+        expect(module_start_call(&cpu, var_only) == 0u && s_synth_owned_start_calls == 1u,
+               "the variable-only owned module runs its translated module_start");
+        expect(s_synth_owned_start_gp == SYNTH_OWNED_GP,
+               "the variable-only owned module starts with the module's own $gp");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = var_only;
+        cpu.r[7] = status_addr;
+        MEM_W32(status_addr, 0xFFFFFFFFu);
+        expect(sr_hle_test_stop_module(&cpu) == 0u, "the variable-only owned module stops");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = var_only;
+        expect(sr_hle_test_unload_module(&cpu) == 0u, "the variable-only owned module unloads");
+    }
+
     /* A module that names an owned library but also exports one host HLE implements stays
      * host-served: host_served wins, so no guest code runs and the owned export stays with
      * the host. */
@@ -2070,7 +2108,7 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
            "the mixed-library phase resolves the control fixture path");
     expect(write_synthetic_module_prx(mixed_file, SYNTH_NOT_OWNED_BASE, SYNTH_OWNED_LIB,
                                       SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 0, 0,
-                                      SYNTH_NOT_OWNED_LIB, SYNTH_MP3_INIT_NID),
+                                      SYNTH_NOT_OWNED_LIB, SYNTH_MP3_INIT_NID, 0),
            "the mixed-library phase writes the fixed-address PRX with two export entries");
     title_hle_write_cstr(0x08906000u, other_path);
     memset(&cpu, 0, sizeof(cpu));
@@ -2107,7 +2145,7 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
            "the untranslated-entry phase resolves the control fixture path");
     expect(write_synthetic_module_prx(untranslated_file, SYNTH_NOT_OWNED_BASE,
                                       SYNTH_OWNED_LIB, SYNTH_PSMF_SECOND_NID,
-                                      SYNTH_OWNED_GP, 1, 0, NULL, 0u),
+                                      SYNTH_OWNED_GP, 1, 0, NULL, 0u, 0),
            "the untranslated-entry phase writes an owned fixed-address PRX");
     title_hle_write_cstr(0x08906000u, other_path);
     memset(&cpu, 0, sizeof(cpu));
@@ -2140,6 +2178,8 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
     /* Negative control: the same load and export shape for a library the guest does not
      * own stays host-served, so the export table's library is what decided the case above. */
     sr_hle_test_module_reset();
+    sr_test_register_guest_fn(SYNTH_NOT_OWNED_BASE + SYNTH_OWNED_START_OFF,
+                              synth_host_served_module_start);
     uint32_t not_owned = fixed_module_load(other_path, other_base, 1, 0);
     expect(not_owned != 0u, "the host-served fixed-address control loads");
     if (not_owned != 0u) {
