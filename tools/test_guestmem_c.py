@@ -143,7 +143,8 @@ int main(int argc, char **argv) {
              "-DSR_LITE_COMPACT_MEMORY", "-ffunction-sections", "-fdata-sections",
              "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
              f"-I{RT}", f"-I{ROOT / 'src' / 'core'}", str(source), str(RT / "recomp.c"),
-             str(RT / "guest_interp.c"), str(RT / "harness_stubs.c"), str(RT / "flight_recorder.c"),
+             str(RT / "guest_interp.c"), str(RT / "cpu_lle.c"), str(RT / "domain_mode.c"),
+             str(RT / "harness_stubs.c"), str(RT / "flight_recorder.c"),
              "-lm", "-o", str(cls.exe)],
             capture_output=True, text=True,
         )
