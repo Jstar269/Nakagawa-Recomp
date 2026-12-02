@@ -5718,10 +5718,12 @@ def _runtime_thread_waits(lines: list[str]) -> tuple[list[dict], int]:
             if blocked := _RUNTIME_THREAD_BLOCKED_IN.search(waits):
                 row["blocked_in"] = blocked.group(1)
                 waits = waits[:blocked.start()]
-            if kind := _RUNTIME_WAIT_OBJECT_KIND.match(waits):
-                row["waits_on"] = kind.group(1)
-            elif waits.startswith(" on uid 0x"):
+            # A uid no kernel object has (src/rt/sched.c) is printed as `on uid 0x...`; checked
+            # first because the kind pattern would read it as a kind called "uid" (#3551).
+            if waits.startswith(" on uid 0x"):
                 row["waits_on"] = "unknown object"
+            elif kind := _RUNTIME_WAIT_OBJECT_KIND.match(waits):
+                row["waits_on"] = kind.group(1)
             if imported := _RUNTIME_THREAD_LAST_IMPORT.fullmatch(last):
                 row["last_import"] = imported.group(1)
                 row["last_import_result"] = imported.group(2)
