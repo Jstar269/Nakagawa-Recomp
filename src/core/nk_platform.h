@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
+/* A unit that defines NK_PLATFORM_IDENTITY_ONLY before including this header gets the application's
+ * identity block at its end (#3395) and nothing else. src/rt/recomp.h does, so the runtime and the
+ * generated code read NK_APP_NAME without this header's declarations and inline functions; a unit
+ * that uses those includes this header itself, so they stay where its own include puts them. */
+#ifndef NK_PLATFORM_IDENTITY_ONLY
 #ifndef NK_PLATFORM_H
 #define NK_PLATFORM_H
 
@@ -942,6 +947,16 @@ bool nk_platform_host_startup(const char *log_tag);
    does nothing. */
 void nk_platform_host_shutdown(void);
 
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NK_PLATFORM_H */
+#endif /* !NK_PLATFORM_IDENTITY_ONLY */
+
+#ifndef NK_APP_IDENTITY_BLOCK
+#define NK_APP_IDENTITY_BLOCK
+
 /* The application's identity (#3395): the one place that says what this build is called and
  * which application the desktop, the installer and the per-user folders take it for.
  *
@@ -988,8 +1003,4 @@ void nk_platform_host_shutdown(void);
 #endif
 #define NK_UPSTREAM_NAME "Nakagawa Recomp"
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* NK_PLATFORM_H */
+#endif /* NK_APP_IDENTITY_BLOCK */

@@ -80,6 +80,23 @@ int main(void) {
 """
 
 
+PATHS_HARNESS = r"""
+#include "nk_platform.h"
+#include <stdio.h>
+int main(void) {
+    static const struct { NkPathType type; const char *name; } kinds[] = {
+        {NK_PATH_DATA, "data"}, {NK_PATH_CONFIG, "config"}, {NK_PATH_SAVES, "saves"},
+        {NK_PATH_CACHE, "cache"}, {NK_PATH_LOGS, "logs"},
+    };
+    char path[4096];
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+        if (!nk_platform_resolve_path(kinds[i].type, path, sizeof path)) return 2;
+        printf("%s=%s\n", kinds[i].name, path);
+    }
+    return 0;
+}
+"""
+
 def _source(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
@@ -274,7 +291,8 @@ class OnePlaceTests(unittest.TestCase):
         self.assertIn("title ? title : NK_APP_NAME);", game)
         self.assertIn("ai.pApplicationName = NK_APP_VULKAN_NAME;", game)
         runtime = _source("src/rt/recomp.h")
-        self.assertIn('#include "../core/nk_platform.h"', runtime)
+        self.assertIn('#define NK_PLATFORM_IDENTITY_ONLY 1\n#include "../core/nk_platform.h"\n'
+                      "#undef NK_PLATFORM_IDENTITY_ONLY\n", runtime)
         self.assertRegex(runtime, r"#define SR_APP_TITLE NK_APP_NAME\b")
         xr = _source("src/rt/xr/nk_xr.c")
         self.assertIn("app_name != NULL ? app_name : NK_APP_NAME);", xr)
@@ -574,6 +592,49 @@ class CompiledIdentityTests(unittest.TestCase):
         self.assertEqual(ran.returncode, 0, ran.stderr)
         return dict(line.split("=", 1) for line in ran.stdout.splitlines())
 
+    def _linux_folders(self, flags: str) -> dict[str, str]:
+        """The per-user folders nk_platform_posix.c names, built with these identity flags and run
+        with an empty HOME and no XDG variable."""
+        if not sys.platform.startswith("linux"):
+            self.skipTest("the folders checked are the Linux layout's")
+        (self.folder / "paths.c").write_text(PATHS_HARNESS, encoding="utf-8")
+        core = (ROOT / "src" / "core").as_posix()
+        (self.folder / "Makefile").write_text(
+            "paths: paths.c\n"
+            f"\t$(CC) -std=c11 -D_GNU_SOURCE -O0 -Wall -Wextra -Werror -I{core} $(IDENTITY) paths.c "
+            f"{core}/nk_platform_posix.c {core}/nk_data_migrate.c -lpthread -o $@\n",
+            encoding="utf-8")
+        built = subprocess.run(
+            [self.make, "--no-print-directory", "-B", "paths", f"CC={self.cc}", f"IDENTITY={flags}"],
+            cwd=self.folder, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        home = self.folder / "home"
+        home.mkdir(exist_ok=True)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("XDG_")}
+        env["HOME"] = str(home)
+        ran = subprocess.run([str(self.folder / "paths")], env=env, capture_output=True, text=True,
+                             encoding="utf-8")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        values = dict(line.split("=", 1) for line in ran.stdout.splitlines())
+        return {kind: os.path.relpath(path, home) for kind, path in values.items()}
+
+    def test_a_renamed_build_keeps_its_own_per_user_folders(self):
+        """A renamed build's data, settings and saves are under APP_ID, and its cache and logs
+        under the desktop ID; a default build's are where they always were."""
+        default = self._linux_folders("")
+        self.assertEqual(default, {
+            "data": ".local/share/Nakagawa/data", "config": ".local/share/Nakagawa/config",
+            "saves": ".local/share/Nakagawa/saves", "cache": ".cache/nakagawa-recomp",
+            "logs": ".local/state/nakagawa-recomp/logs"})
+        flags = build_profile.app_identity_make_flags(build_profile.app_identity(FORK_NAME, FORK_ID))
+        renamed = self._linux_folders(flags)
+        self.assertEqual(renamed, {
+            "data": f".local/share/{FORK['data_folder']}/data",
+            "config": f".local/share/{FORK['data_folder']}/config",
+            "saves": f".local/share/{FORK['data_folder']}/saves",
+            "cache": f".cache/{FORK['desktop_id']}",
+            "logs": f".local/state/{FORK['desktop_id']}/logs"})
+
     def test_a_default_compile_is_the_upstream(self):
         values = self._values("")
         self.assertEqual({field: values[field] for field in FORK}, {field: UPSTREAM[field] for field in FORK})
@@ -592,6 +653,29 @@ class CompiledIdentityTests(unittest.TestCase):
         self.assertEqual(values["caption"], "Example Fork 2 - Game")
         self.assertEqual(values["upstream"], "Nakagawa Recomp")
         self.assertEqual(values["renamed"], "1")
+
+    def test_the_runtime_header_takes_the_identity_block_alone(self):
+        """recomp.h brings NK_APP_NAME and none of nk_platform.h's declarations or inline functions,
+        so a unit that includes nk_platform.h itself (gui.c) keeps them where its own include puts
+        them and a default build is the same object code as before (#3395). Either order of the two
+        headers still compiles."""
+        sources = {
+            "alone.c": '#include "recomp.h"\n#ifdef NK_PLATFORM_H\n'
+                       '#error "RECOMP_H_BRINGS_NK_PLATFORM: recomp.h included all of nk_platform.h"\n'
+                       "#endif\nstatic const char title[] = SR_APP_TITLE;\n"
+                       "int main(void) { return title[0] ? 0 : 1; }\n",
+            "runtime_first.c": '#include "recomp.h"\n#include "nk_platform.h"\n'
+                               "int main(void) { return nk_platform_path_separator() ? 0 : 1; }\n",
+            "platform_first.c": '#include "nk_platform.h"\n#include "recomp.h"\n'
+                                "int main(void) { return nk_platform_path_separator() && SR_APP_TITLE[0] ? 0 : 1; }\n",
+        }
+        for name, text in sources.items():
+            (self.folder / name).write_text(text, encoding="utf-8")
+            result = subprocess.run(
+                [self.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'src' / 'rt'}",
+                 f"-I{ROOT / 'src' / 'core'}", "-fsyntax-only", str(self.folder / name)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
     def test_one_identity_macro_alone_does_not_compile(self):
         (self.folder / "harness.c").write_text(HARNESS, encoding="utf-8")

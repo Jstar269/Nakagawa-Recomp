@@ -2336,8 +2336,11 @@ uint32_t ge_framebuffer(void);
 uint32_t ge_get_cmd(uint32_t cmd);
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
- * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input. */
-#include "../core/nk_platform.h"  /* NK_APP_NAME: this build's display name (#3395) */
+ * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
+ * NK_APP_NAME, this build's display name (#3395), comes from nk_platform.h's identity block alone. */
+#define NK_PLATFORM_IDENTITY_ONLY 1
+#include "../core/nk_platform.h"
+#undef NK_PLATFORM_IDENTITY_ONLY
 #define SR_APP_TITLE NK_APP_NAME  /* the window caption of a run with no game title */
 /* Window caption for the running game: "<SR_APP_TITLE> - <game title>". The launcher hands the
  * title of the user's own disc (PARAM.SFO TITLE) to the runtime in SR_GAME_TITLE; these turn it

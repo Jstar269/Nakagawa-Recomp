@@ -352,19 +352,19 @@ static void test_variables(void) {
     native_test_set_env("XDG_CACHE_HOME", "relative/cache");
     native_test_set_env("XDG_STATE_HOME", "relative/state");
     CHECK(nk_platform_user_data_layout(&g_layout) && !g_layout.old_in_use, "a fresh install");
-    snprintf(want, sizeof(want), "%s/.local/share/Nakagawa/data", home);
+    snprintf(want, sizeof(want), "%s/.local/share/" NK_APP_DATA_FOLDER "/data", home);
     CHECK(nk_platform_resolve_path(NK_PATH_DATA, got, sizeof(got)) && strcmp(got, want) == 0,
           "a relative XDG_DATA_HOME is ignored: the data is under HOME");
-    snprintf(want, sizeof(want), "%s/.local/share/Nakagawa/config", home);
+    snprintf(want, sizeof(want), "%s/.local/share/" NK_APP_DATA_FOLDER "/config", home);
     CHECK(nk_platform_resolve_path(NK_PATH_CONFIG, got, sizeof(got)) && strcmp(got, want) == 0,
           "and so are the settings");
-    snprintf(want, sizeof(want), "%s/.cache/nakagawa-recomp", home);
+    snprintf(want, sizeof(want), "%s/.cache/" NK_APP_DESKTOP_ID, home);
     CHECK(nk_platform_resolve_path(NK_PATH_CACHE, got, sizeof(got)) && strcmp(got, want) == 0,
           "a relative XDG_CACHE_HOME is ignored: the cache stays in ~/.cache");
-    snprintf(want, sizeof(want), "%s/.local/state/nakagawa-recomp/logs", home);
+    snprintf(want, sizeof(want), "%s/.local/state/" NK_APP_DESKTOP_ID "/logs", home);
     CHECK(nk_platform_resolve_path(NK_PATH_LOGS, got, sizeof(got)) && strcmp(got, want) == 0,
           "a relative XDG_STATE_HOME is ignored: the logs stay in ~/.local/state");
-    CHECK(strcmp(g_layout.old_layout.path[NK_PATH_DATA], "relative/share/nakagawa-recomp") == 0,
+    CHECK(strcmp(g_layout.old_layout.path[NK_PATH_DATA], "relative/share/" NK_APP_DESKTOP_ID) == 0,
           "the old layout reads a relative XDG_DATA_HOME as it always did");
 
     native_test_set_env("XDG_DATA_HOME", NULL);
@@ -372,9 +372,9 @@ static void test_variables(void) {
     native_test_set_env("XDG_CACHE_HOME", NULL);
     native_test_set_env("XDG_STATE_HOME", NULL);
     CHECK(nk_platform_user_data_layout(&g_layout) && !g_layout.old_in_use, "unset XDG variables");
-    snprintf(want, sizeof(want), "%s/.local/share/Nakagawa/saves", home);
+    snprintf(want, sizeof(want), "%s/.local/share/" NK_APP_DATA_FOLDER "/saves", home);
     CHECK(strcmp(g_layout.new_layout.path[NK_PATH_SAVES], want) == 0, "the new saves are under HOME");
-    snprintf(want, sizeof(want), "%s/.config/nakagawa-recomp", home);
+    snprintf(want, sizeof(want), "%s/.config/" NK_APP_DESKTOP_ID, home);
     CHECK(strcmp(g_layout.old_layout.path[NK_PATH_CONFIG], want) == 0,
           "the old settings are in ~/.config, as before");
     /* A path too long to name (NK_MAX_PATH) is no folder, as in the tools. */
@@ -411,7 +411,7 @@ static void test_variables(void) {
     CHECK(!nk_platform_resolve_path(NK_PATH_DATA, got, sizeof(got)), "without HOME there is no folder");
     native_test_set_env("HOME", home);
     CHECK(nk_platform_user_data_layout(&g_layout), "HOME");
-    snprintf(want, sizeof(want), "%s/Library/Application Support/Nakagawa/data", home);
+    snprintf(want, sizeof(want), "%s/Library/Application Support/" NK_APP_DATA_FOLDER "/data", home);
     CHECK(strcmp(g_layout.new_layout.path[NK_PATH_DATA], want) == 0, "the new data folder");
 #endif
     (void)want;
