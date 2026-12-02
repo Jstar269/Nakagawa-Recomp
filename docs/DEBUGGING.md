@@ -1920,6 +1920,17 @@ does not submit a display list on exactly the same vblank every run. `SR_GE_CAPT
 the private `.ngef` output path. Captures remain private game-derived inputs and must not be
 committed.
 
+A capture records each GE run of the frame: where it started, the stall address it had, where it
+stopped and how many command words it executed. `ge_replay` stops each run where the captured run
+stopped, so a list the game left at its stall address is not run on into the stale words beyond
+it. A replayed run that stops elsewhere, or after a different number of command words, fails the
+replay by name (exit 3). `--runs` prints one `GE_REPLAY_RUN` line per run, and a list the capture
+ends with still stopped is named in a `GE_REPLAY_STALLED` line; the replay does not move a stall
+address to finish it. This is capture format version 3. A version 2 capture has no run records and
+still loads: each of its lists is replayed to its END, as before, so one that was taken with a
+list left stalled has to be captured again. A build from before version 3 refuses a version 3
+capture.
+
 ### Misc (→ SR_DBG_MISC)
 
 | Variable | Description |
@@ -2696,7 +2707,10 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   executed Vulkan mutants and the overlapping-blend capture (#2109): a known difference on the
   snapshot destination-read path, `NO_DIFFERENCE` on the interlock path. `--dst-read
   snapshot|interlock` picks the path for a replay (`SR_GPU_DST_READ`, `src/rt/gpu_sdl3vk/README.md`).
-  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|empty|many|deep]` writes those captures.
+  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|empty|many|deep|stall]` writes those captures.
+  The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
+  list that stops at a stall address, goes on when the address moves and is left stalled in front of
+  stale words must replay as the same two runs and the frame the live GE drew.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run
   with `SR_EXIT_AT_VBLANK` ([where it stops](#where-sr_exit_at_vblank-actually-stops)), and capture with
   `SR_FBSNAP_WINDOWS` ([both ends of a transition](#capturing-both-ends-of-a-transition--snapwindows)).

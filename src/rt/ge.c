@@ -8583,6 +8583,7 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     const int rt_phase_saved = sr_rt_phase;
     sr_rt_phase = SR_RT_PHASE_GE;
     uint32_t next_addr = ge_run_list_inner(addr, resume);
+    if (g_ge_capture_active) ge_capture_note_run_end(next_addr, g_ge_list_commands);
     sr_rt_phase = rt_phase_saved;
     if (perf_started) sr_perf_ge_cpu(perf_started);
     if (sr_perf_enabled && s_cpu_profile) {
@@ -9252,11 +9253,16 @@ static void ge_list_begin(uint32_t list_addr, int resume) {
         }
     }
     /* begin() records list_addr even when this invocation resumes a stalled list.
-     * Later fresh lists in the same frame are appended here. */
-    else if (ge_capture_active() && !resume && !ge_capture_add_list(list_addr)) {
+     * Each later run of the frame is appended here: a fresh list, or one that goes on from
+     * where an earlier run stopped. */
+    else if (ge_capture_active() &&
+             !(resume ? ge_capture_add_resume(list_addr) : ge_capture_add_list(list_addr))) {
         fprintf(stderr, "GE_CAPTURE: could not append list 0x%08" PRIx32 "\n", list_addr);
         ge_capture_abort();
     }
+    /* With the run's stall address, and where it stops (ge_run_list), a replay stops this
+     * run where it stopped here instead of running on into the words beyond (#3476). */
+    if (ge_capture_active()) ge_capture_note_stall(g_ge_stall_addr);
     g_list_writes=0; g_list_nonblack=0; g_list_clearpx=0;
     g_ge_list_through_cmds=0; g_ge_list_transform_cmds=0;
     g_ge_list_through_vertices=0; g_ge_list_transform_vertices=0;
