@@ -352,6 +352,9 @@ static void partition_arena_released(uint32_t base, uint32_t size);
  * stripped ELF has lost them. An explicit override may move the base higher, but may
  * never overlap the loaded module. */
 static int sr_user_partition_overlaps(uint32_t base, uint32_t end);
+/* Partition 2 begins 8 MiB into RAM, above kernel RAM and the volatile partition
+ * (hle_kernel_memory.c VOLATILE_PART_END, sched.c SR_STACK_ARENA_FLOOR). */
+#define USER_PARTITION_BASE (SR_RAM_BASE + 0x00800000u)
 void user_partition_init(void) {
     if (s_heap) return;
     const char *eb = getenv("SR_HEAP_BASE");
@@ -361,7 +364,7 @@ void user_partition_init(void) {
 #ifdef SR_LITE_COMPACT_MEMORY
     /* Partition 2 starts above kernel and volatile RAM. An image entirely
      * in eDRAM or scratchpad still obtains its allocations from user RAM. */
-    if (minimum_base < 0x08800000u) minimum_base = 0x08800000u;
+    if (minimum_base < USER_PARTITION_BASE) minimum_base = USER_PARTITION_BASE;
 #endif
     uint32_t base = eb ? (uint32_t)strtoul(eb, NULL, 16) : minimum_base;
     if (loaded_end == 0u || minimum_base < loaded_end) {
