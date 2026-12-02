@@ -23,6 +23,7 @@ from types import ModuleType
 from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
 from collections.abc import Mapping, Sequence
 from unittest import mock
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -2063,6 +2064,7 @@ class GradleRetryHelperTests(unittest.TestCase):
 
     step: ClassVar[list[str]]
     helper: ClassVar[str]
+    github_output: Path
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -2086,8 +2088,12 @@ class GradleRetryHelperTests(unittest.TestCase):
             (stubs / name).chmod(0o755)
         log = scratch / "log"
         log.write_text("", encoding="utf-8")
+        # The step's output file, which the helper writes `attempts` to on success.
+        self.github_output = scratch / "github_output"
+        self.github_output.write_text("", encoding="utf-8")
         env = {key: value for key, value in os.environ.items() if key != "GRADLE_USER_HOME"}
         env.update({
+            "GITHUB_OUTPUT": _bash_path(self.github_output),
             "NK_GRADLE_RETRY": self.helper,
             "NK_TEST_STUBS": _bash_path(stubs),
             "NK_TEST_LOG": _bash_path(log),
@@ -2127,6 +2133,14 @@ class GradleRetryHelperTests(unittest.TestCase):
         self.assertEqual([line for line in log if line.startswith("sleep ")], ["sleep 30", "sleep 60"])
         self.assertEqual(done.stderr.count("::warning::nk-gradle-retry: attempt "), 2, done.stderr)
         self.assertIn("BUILD SUCCESSFUL", done.stdout)
+        # #3545: a build that needed a retry never feeds the dependency store's save.
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "attempts=3\n")
+
+    def test_a_first_attempt_success_records_one_attempt(self) -> None:
+        done, log = self.run_helper(0)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(log, [f"gradle default {' '.join(self.COMMAND[1:])}"])
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "attempts=1\n")
 
     def test_an_outage_past_the_bound_fails_the_step(self) -> None:
         done, log = self.run_helper(99, _GRADLE_TRANSIENT[0])
@@ -2135,6 +2149,7 @@ class GradleRetryHelperTests(unittest.TestCase):
         self.assertEqual([line for line in log if line.startswith("sleep ")], ["sleep 30", "sleep 60"])
         self.assertIn("::error::nk-gradle-retry: fetching the build's dependencies failed on every attempt",
                       done.stderr)
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "")
 
     def test_a_build_failure_is_not_retried(self) -> None:
         done, log = self.run_helper(1, _GRADLE_PERMANENT[0])
@@ -2142,6 +2157,7 @@ class GradleRetryHelperTests(unittest.TestCase):
         self.assertEqual(log, [f"gradle default {' '.join(self.COMMAND[1:])}"])
         self.assertNotIn("nk-gradle-retry", done.stderr)
         self.assertIn("Compilation failed", done.stdout)
+        self.assertEqual(self.github_output.read_text(encoding="utf-8"), "")
 
     def test_each_repository_error_is_retried(self) -> None:
         for message in _GRADLE_TRANSIENT:
@@ -2161,6 +2177,158 @@ class GradleRetryHelperTests(unittest.TestCase):
         done, log = self.run_helper(0, command=())
         self.assertEqual(done.returncode, 2)
         self.assertEqual(log, [])
+
+
+_GRADLE_VERIFICATION = "{https://schema.gradle.org/dependency-verification}"
+_GRADLE_STORE_PATH = "path: ${{ runner.temp }}/gradle-home/caches/modules-2"
+_GRADLE_STORE_SAVE_CONDITION = (
+    "if: >- ${{ needs.classify.outputs.save_compiler_cache == 'true' && "
+    "steps.gradle-deps.outputs.cache-hit != 'true' && "
+    "steps.android-build.outputs.attempts == '1' }}"
+)
+
+
+class AndroidGradleDependencyStoreTests(unittest.TestCase):
+    """#3545: the Android build verifies every dependency against committed SHA-256 sums, and
+    only then keeps Gradle's dependency store between runs.
+
+    Maven Central refused whole Android builds with HTTP 429, because every attempt downloaded
+    every plugin and library. The store is cached, as the Windows compiler cache is: restored in
+    every run, saved only by a trusted run on main. A restored file is trusted no more than a
+    downloaded one, because Gradle checks each against android/gradle/verification-metadata.xml
+    in strict mode.
+    """
+
+    METADATA = ROOT / "android" / "gradle" / "verification-metadata.xml"
+    RESTORE = "Restore the Gradle dependency store"
+    BUILD = "Build the Android launcher APK for arm64-v8a"
+    TRIM = "Keep only the Gradle dependency store for the main save"
+    SAVE = "Save the Gradle dependency store from a main run"
+
+    block: ClassVar[list[str]]
+    restore: ClassVar[str]
+    build: ClassVar[str]
+    trim: ClassVar[str]
+    save: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.block = _ci_job_blocks()["android_build"]
+        cls.restore = "\n".join(_ci_step(cls.block, cls.RESTORE) or [])
+        cls.build = "\n".join(_ci_step(cls.block, cls.BUILD) or [])
+        cls.trim = "\n".join(_ci_step(cls.block, cls.TRIM) or [])
+        cls.save = "\n".join(_ci_step(cls.block, cls.SAVE) or [])
+
+    @staticmethod
+    def _joined(step: str) -> str:
+        return " ".join(line.strip() for line in step.splitlines())
+
+    def _components(self) -> dict[tuple[str, str, str], list[ElementTree.Element]]:
+        root = ElementTree.parse(self.METADATA).getroot()
+        components: dict[tuple[str, str, str], list[ElementTree.Element]] = {}
+        for component in root.iter(f"{_GRADLE_VERIFICATION}component"):
+            key = (component.get("group", ""), component.get("name", ""), component.get("version", ""))
+            components[key] = component.findall(f"{_GRADLE_VERIFICATION}artifact")
+        return components
+
+    def test_metadata_checks_every_artifact_and_its_metadata_by_sha256(self) -> None:
+        self.assertTrue(self.METADATA.is_file(), "android/gradle/verification-metadata.xml is missing")
+        root = ElementTree.parse(self.METADATA).getroot()
+        self.assertEqual(root.tag, f"{_GRADLE_VERIFICATION}verification-metadata")
+        self.assertEqual(root.findtext(f"{_GRADLE_VERIFICATION}configuration/{_GRADLE_VERIFICATION}verify-metadata"),
+                         "true", "POM and module files must be verified as well")
+        # Nothing is trusted without a checksum: no trusted-artifacts rule, no other algorithm.
+        self.assertIsNone(root.find(f".//{_GRADLE_VERIFICATION}trusted-artifacts"))
+        components = self._components()
+        self.assertGreater(len(components), 50, "the build resolves far more than this")
+        for (group, name, version), artifacts in components.items():
+            self.assertTrue(artifacts, f"{group}:{name}:{version} lists no artifact")
+            for artifact in artifacts:
+                with self.subTest(artifact=artifact.get("name")):
+                    children = [child.tag for child in artifact]
+                    self.assertEqual(children, [f"{_GRADLE_VERIFICATION}sha256"])
+                    digest = artifact.find(f"{_GRADLE_VERIFICATION}sha256")
+                    assert digest is not None
+                    self.assertRegex(digest.get("value", ""), r"^[0-9a-f]{64}$")
+        # Nothing may switch the check off or make it lenient for the CI build.
+        properties = (ROOT / "android" / "gradle.properties").read_text(encoding="utf-8")
+        self.assertNotIn("org.gradle.dependency.verification", properties)
+
+    def test_metadata_covers_the_pinned_plugin_and_both_build_hosts(self) -> None:
+        build = (ROOT / "android" / "build.gradle.kts").read_text(encoding="utf-8")
+        agp = _matched(re.search(r'id\("com\.android\.application"\) version "([^"]+)"', build)).group(1)
+        components = self._components()
+        self.assertIn(("com.android.tools.build", "gradle", agp), components,
+                      "regenerate the verification metadata after changing the Android Gradle plugin")
+        self.assertIn(("com.android.application", "com.android.application.gradle.plugin", agp), components)
+        # AGP resolves aapt2 for the host it runs on: Linux for CI, Windows for the documented
+        # development route (docs/ANDROID_DEVELOPMENT.md).
+        aapt2 = [(version, artifact.get("name", "")) for (group, name, version), artifacts in components.items()
+                 if (group, name) == ("com.android.tools.build", "aapt2") for artifact in artifacts]
+        self.assertTrue(aapt2, "the metadata names no aapt2")
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                self.assertTrue(any(name == f"aapt2-{version}-{host}.jar" for version, name in aapt2), aapt2)
+
+    def test_the_build_verifies_strictly_from_the_restored_home(self) -> None:
+        self.assertIn("grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml",
+                      self.build)
+        self.assertIn('export GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home"\n'
+                      '          bash -c "$NK_GRADLE_RETRY" nk-gradle-retry \\\n'
+                      '            gradle --no-daemon -p android assembleDebug -Pnk.abis=arm64-v8a \\\n'
+                      '            --dependency-verification strict "-Pnk.depsDir=$RUNNER_TEMP/android-deps"\n',
+                      self.build)
+        self.assertIn("id: android-build", self.build)
+        job = "\n".join(self.block)
+        # CI only checks the committed sums: it never writes them, and never relaxes the check.
+        for banned in ("--write-verification-metadata", "lenient", "dependency-verification off",
+                       "dependency-verification=off", "org.gradle.dependency.verification"):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, job)
+
+    def test_the_key_names_the_metadata_and_every_file_that_decides_resolution(self) -> None:
+        self.assertIn("id: gradle-deps", self.restore)
+        self.assertRegex(self.restore, r"uses: actions/cache/restore@[0-9a-f]{40} # v\d")
+        self.assertIn(_GRADLE_STORE_PATH, self.restore)
+        restore = self._joined(self.restore)
+        self.assertIn(
+            "key: >- android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ "
+            "hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', "
+            "'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts', "
+            "'android/app/build.gradle.kts') }}",
+            restore,
+        )
+        # Every Gradle file of the build is in the key: the settings' modules' build files too.
+        hashed = set(re.findall(r"'(android/[^']+)'", restore))
+        settings = (ROOT / "android" / "settings.gradle.kts").read_text(encoding="utf-8")
+        expected = {"android/gradle/verification-metadata.xml", "android/gradle/wrapper/gradle-wrapper.properties",
+                    "android/gradle.properties", "android/settings.gradle.kts", "android/build.gradle.kts"}
+        expected |= {f"android/{module}/build.gradle.kts" for module in re.findall(r'include\(":([^"]+)"\)', settings)}
+        self.assertEqual(hashed, expected)
+        # Only a run that never saves falls back to an older entry; a saving run starts from its
+        # exact key or from nothing, so it saves exactly what its own build used.
+        self.assertIn(
+            "restore-keys: >- ${{ needs.classify.outputs.save_compiler_cache != 'true' && "
+            "format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}",
+            restore,
+        )
+
+    def test_only_a_main_run_whose_first_attempt_built_saves(self) -> None:
+        self.assertRegex(self.save, r"uses: actions/cache/save@[0-9a-f]{40} # v\d")
+        self.assertIn(_GRADLE_STORE_PATH, self.save)
+        self.assertIn("key: ${{ steps.gradle-deps.outputs.cache-primary-key }}", self.save)
+        for step in (self.trim, self.save):
+            condition = " ".join(line.strip() for line in step.splitlines()
+                                 if line.strip().startswith(("if:", "${{", "steps.")))
+            self.assertEqual(condition, _GRADLE_STORE_SAVE_CONDITION)
+        # Gradle's lock files and cleanup marker never travel with a copied store.
+        self.assertIn("find \"$store\" -type f \\( -name '*.lock' -o -name gc.properties \\) -delete", self.trim)
+        self.assertIn('store="$RUNNER_TEMP/gradle-home/caches/modules-2"', self.trim)
+        order = [_ci_step_index(self.block, name) for name in (self.RESTORE, self.BUILD, self.TRIM, self.SAVE)]
+        self.assertEqual(order, sorted(order))
+        # The helper reports the attempts only on success (GradleRetryHelperTests runs it).
+        helper = _step_env_value(_required(_ci_step(self.block, self.BUILD), "build step"), "NK_GRADLE_RETRY")
+        self.assertIn('echo "attempts=$attempt" >> "$GITHUB_OUTPUT"', helper)
 
 
 class WindowsCompilerCacheTests(unittest.TestCase):
@@ -2256,7 +2424,9 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         for step in (self.trim, self.save):
             self.assertIn(_WINDOWS_MAIN_SAVE_CONDITION, " ".join(line.strip() for line in step.splitlines()))
         self.assertIn('ccache --evict-older-than "${age}s"', self.trim)
-        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 1, "the compiler cache is the only save")
+        # The other save is the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests).
+        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 2,
+                         "the compiler cache and the Gradle dependency store are the only saves")
         self.assertIn(
             "save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}",
             "\n".join(_ci_job_blocks()["classify"]),
@@ -2269,10 +2439,13 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         # save_compiler_cache alone (tools/test_ci_paths.py proves it is false for every
         # pull-request event), and no step uses the full actions/cache action, whose
         # post step would save on any event.
+        # The Android job's Gradle dependency store follows the same rule (#3545).
         ci = _workflow_text("ci.yml")
         self.assertNotIn("pull_request_target", ci)
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*ccache")
-        writes = [self.TRIM, self.SAVE]
+        self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*gradle")
+        writes = {"windows_runtime": [self.TRIM, self.SAVE],
+                  "android_build": [AndroidGradleDependencyStoreTests.SAVE]}
         for job, lines in _ci_job_blocks().items():
             step = None
             for line in lines:
@@ -2281,10 +2454,13 @@ class WindowsCompilerCacheTests(unittest.TestCase):
                     step = stripped[len("- name: "):]
                 if "actions/cache/save@" in stripped or "--evict-older-than" in stripped:
                     with self.subTest(job=job, step=step):
-                        self.assertEqual(job, "windows_runtime")
-                        self.assertIn(step, writes)
-        for step in (self.trim, self.save):
-            condition = " ".join(line.strip() for line in step.splitlines() if line.strip().startswith(("if:", "${{")))
+                        self.assertIn(job, writes)
+                        self.assertIn(step, writes[job])
+        android = _ci_job_blocks()["android_build"]
+        android_writes = [AndroidGradleDependencyStoreTests.TRIM, AndroidGradleDependencyStoreTests.SAVE]
+        for step in (self.trim, self.save, *("\n".join(_ci_step(android, name) or []) for name in android_writes)):
+            condition = " ".join(line.strip() for line in step.splitlines()
+                                 if line.strip().startswith(("if:", "${{", "steps.")))
             self.assertIn("needs.classify.outputs.save_compiler_cache == 'true'", condition)
             self.assertNotIn("github.event_name", condition)
             self.assertNotIn("||", condition, "nothing may widen the save condition")
