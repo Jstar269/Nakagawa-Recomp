@@ -634,6 +634,68 @@ class RuntimeModuleBoundaries(unittest.TestCase):
         self.assertIn(f"void {prefix}_{ctor:08x}(CpuState *s)", library,
                       "the init array seeds the constructor it lists")
 
+    def test_code_overlay_translates_constructors_after_the_data(self):
+        data, entry, ctor, _memsz = basic_code_overlay(constructors_after_data=True)
+        path = self.root / "Constructors.ovl"
+        path.write_bytes(data)
+        out = self.root / "out" / "g_recomp.c"
+        out.parent.mkdir()
+        status, _out, err = run_codegen([
+            str(self.main), str(out), "--base=0x08940000", f"--extra-elf={path}@runtime"])
+        self.assertEqual(status, 0, err)
+        digest = codegen.fnv1a64(data)
+        library = (out.parent / f"nk_lib_{digest:016x}.c").read_text(encoding="ascii")
+        registration = out.read_text(encoding="ascii")
+        dispatch = registration.split("static const SrModuleFunc sr_m0_funcs[] = {\n", 1)[1]
+        dispatch = dispatch.split("\n};", 1)[0]
+        for target in (ctor, ctor + 12, entry + 0x10):
+            symbol = f"l{digest:016x}_{target:08x}"
+            self.assertIn(f"    {{ 0x{target:08x}u, 3u, {symbol} }},", dispatch)
+            self.assertIn(f"void {symbol}(CpuState *s) {{", library)
+        init_lo = ctor + 24
+        elf = Elf(data)
+        self.assertEqual(exec_ranges(elf), [(entry, entry + 0x20), (ctor, init_lo)])
+        self.assertEqual(
+            [(section["addr"], section["addr"] + section["size"])
+             for section in elf.sections if section["nm"] == ".data"],
+            [(entry + 0x20, ctor), (init_lo, OVERLAY_LINK + len(data))],
+        )
+        spans = registration.split("static const SrModuleSpan sr_m0_spans[] = {\n", 1)[1]
+        spans = spans.split("\n};", 1)[0]
+        self.assertIn(f"    {{ 0x{ctor:08x}u, 0x{init_lo:08x}u }},", spans)
+
+    def test_code_overlay_refuses_invalid_init_array_targets_by_name(self):
+        data, entry, ctor, _memsz = basic_code_overlay(constructors_after_data=True)
+        init_lo = ctor + 24
+        last_entry = init_lo + 8
+        targets = {
+            "null": 0,
+            "header": entry - 4,
+            "unaligned_text": entry + 1,
+            "unaligned_constructor": ctor + 2,
+            "init_array": init_lo,
+            "trailing_data": last_entry + 4,
+            "bss": last_entry + 8,
+            "outside_overlay": 0x09000000,
+        }
+        for region, target in targets.items():
+            with self.subTest(region=region, target=f"0x{target:08x}"):
+                image = bytearray(data)
+                struct.pack_into("<I", image, last_entry - OVERLAY_LINK, target)
+                image = bytes(image)
+                reason = f"MWo3 invalid init-array target 0x{target:08x} at 0x{last_entry:08x}"
+                # The disc scan accepts the sound header. Package analysis names the
+                # refusal and stops the build if the module is required.
+                analyzer.check_code_overlay(image)
+                with self.assertRaisesRegex(ValueError, re.escape(reason)):
+                    Elf(image)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    module = codegen.translate_runtime_module(0, None, data=image,
+                                                              name="InvalidCtor.ovl")
+                self.assertEqual(module.unsupported_reason,
+                                 f"code overlay cannot be translated: {reason}")
+                self.assertEqual(module.functions, [])
+
     def test_a_malformed_code_overlay_gets_a_named_descriptor(self):
         data, _entry, _ctor, _memsz = basic_code_overlay()
         path = self.root / "Bad.ovl"
@@ -1193,18 +1255,32 @@ def basic_fixed_overlay(segment=FIXED_OVERLAY_SEGMENT):
     return bytes(out), OVERLAY_LINK, OVERLAY_LINK + 0x18, OVERLAY_LINK + 0x10
 
 
-def basic_code_overlay():
+def basic_code_overlay(*, constructors_after_data=False):
     """An MWo3 code overlay: a 0x40-byte header, 0x20 bytes of text holding two
     functions, 8 bytes of data whose first word is the init array (the second
-    function), and 0x10 bytes of bss. Returns (bytes, entry, constructor, memsz)."""
+    function), and 0x10 bytes of bss. With late constructors, put two more leaf
+    functions between data and the init array, and list the later one first.
+    Returns (bytes, entry, first constructor in address order of the added range
+    if present, otherwise the text constructor, memsz)."""
     entry, ctor = OVERLAY_LINK + 0x40, OVERLAY_LINK + 0x50
     text_words = [0x27BDFFF0, 0x03E00008, 0x27BD0010, 0x00000000,   # addiu sp,-16; jr ra; addiu sp,16
                   0x24020009, 0x03E00008, 0x00000000, 0x00000000]   # addiu v0,zero,9; jr ra
     text = b"".join(struct.pack("<I", w) for w in text_words)
     data_lo = OVERLAY_LINK + 0x40 + len(text)
-    data = struct.pack("<II", ctor, 0)
+    before_init = b""
+    targets = (ctor,)
+    if constructors_after_data:
+        late_ctor = data_lo + 8
+        before_init = struct.pack("<8I", 0x27BDFFF0, 0,                 # data that looks like code
+                                  0x2402000A, 0x03E00008, 0,         # return 10
+                                  0x2402000B, 0x03E00008, 0)         # return 11
+        targets = (late_ctor + 12, late_ctor, ctor)
+        ctor = late_ctor
+    init = struct.pack(f"<{len(targets)}I", *targets)
+    init_lo = data_lo + len(before_init)
+    data = before_init + init + bytes(4)
     header = struct.pack("<4s7I", b"MWo3", 1, OVERLAY_LINK, len(text), len(data), 0x10,
-                         data_lo, data_lo + 4) + b"Title.ovl".ljust(0x20, b"\0")
+                         init_lo, init_lo + len(init)) + b"Title.ovl".ljust(0x20, b"\0")
     image = header + text + data
     return image, entry, ctor, len(image) + 0x10
 
