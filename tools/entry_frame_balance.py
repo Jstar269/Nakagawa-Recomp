@@ -337,7 +337,8 @@ def linked_branch_is_call(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
     Every other target, including one this image cannot walk, is called, which
     is the o32 default ``jal`` has.  Every walker -- the analyzer's trace, the
     frame profile, codegen's flow and its emission -- asks this one question, so
-    they agree on each site.
+    they agree on each site.  Whether a branch that is no call can fall through
+    to the link is :func:`linked_branch_is_jump`'s question.
     """
     target = linked_branch_target(source, word)
     if target is None:
@@ -345,6 +346,40 @@ def linked_branch_is_call(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
     if not in_ranges(target, ranges):
         return True
     return linked_target_role(elf, target, ranges, limit) != CONTINUATION
+
+
+#: REGIMM ``rt`` selectors of the linking branches that ``rs == $zero`` makes
+#: always taken: ``bgezal`` (``bal`` is ``bgezal $zero``) and ``bgezall``.
+_ALWAYS_TAKEN_LINK_RT = frozenset({0x11, 0x13})
+
+
+def linked_branch_is_jump(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
+    """Is the linking branch ``word`` at ``source`` a jump with no fall-through (#3585)?
+
+    ``bal`` (``bgezal $zero``) and ``bgezall $zero`` are always taken.  When
+    :func:`linked_branch_is_call` finds one no call because its target releases
+    a frame it never allocated, control goes to the target and never reaches
+    ``source + 8``: the words between the delay slot and the target are the
+    data the target reads through ``$ra`` (``bal`` over inline data), not code.
+    Like the ``b`` idiom, such a branch has its taken edge only, and the words
+    after its delay slot belong to a body only when another edge reaches them.
+
+    Every other linking branch keeps ``source + 8``: a call returns there,
+    ``bal .+8`` targets it, and a form with ``rs`` set may not be taken.  The
+    answer rests on the :data:`CONTINUATION` verdict alone.  A target the image
+    cannot walk, or one whose role is indeterminate, is called (the o32 default
+    of :func:`linked_branch_is_call`), so an unproven case keeps its
+    fall-through: the words after the slot stay code, and one that does not
+    decode is still refused by name.  Every walker -- the analyzer's trace and
+    body walk, the frame profile, codegen's flow and its frame walk -- asks
+    this one question.
+    """
+    if (word >> 26 != 1 or (word >> 21) & 0x1F != 0
+            or (word >> 16) & 0x1F not in _ALWAYS_TAKEN_LINK_RT):
+        return False
+    if linked_branch_target(source, word) is None:  # `bal .+8`: its target is the link
+        return False
+    return not linked_branch_is_call(elf, source, word, ranges, limit)
 
 
 def linked_target_role(elf, target, ranges, limit=DEFAULT_STEP_LIMIT):
@@ -467,8 +502,10 @@ def _walk_frame(elf, addr, ranges, limit, gated, exact_paths=False):
                     stack.append((target, delta + slot_step))
                 if (op in (4, 20) and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) == 0) or (
                     op == 1 and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) in (1, 3)
-                ):
-                    break  # unconditional `b` / `beql $0,$0` / `bgez(l) $0`: no fall-through path
+                ) or (gated and linked_branch_is_jump(elf, pc, word, ranges, limit)):
+                    # unconditional `b` / `beql $0,$0` / `bgez(l) $0`, or a `bal` that is
+                    # a jump, not a call (#3585): no fall-through path
+                    break
                 # A branch-likely nullifies its delay slot when not taken.
                 delta += 0 if is_likely else slot_step
                 pc += 8
