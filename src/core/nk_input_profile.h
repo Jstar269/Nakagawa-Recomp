@@ -744,6 +744,37 @@ void nk_input_gate_release(NkInputGate *gate, uint32_t held, uint8_t lx, uint8_t
 void nk_input_gate_apply(NkInputGate *gate, uint32_t *held, uint32_t *pressed,
                          uint8_t *lx, uint8_t *ly);
 
+/* ---- touch controls (#3444 stage 5, #360) ----------------------------------
+ * Maps normalised SDL_EVENT_FINGER_* screen coordinates [0, 1] x [0, 1] in a
+ * landscape PSP layout (L/R triggers, D-pad, virtual analog stick, face
+ * buttons, Select/Start) to PSP button bits and analog stick bytes (0..255,
+ * centre 128). Supports multi-touch and resets cleanly on focus loss,
+ * background entry, or overlay claim so no touch ever sticks.
+ * -------------------------------------------------------------------------- */
+
+#define NK_TOUCH_MAX_FINGERS 10
+
+typedef struct {
+    bool active;
+    bool is_stick;
+    int64_t finger_id;
+    float x;
+    float y;
+    uint32_t buttons;
+} NkTouchFinger;
+
+typedef struct {
+    NkTouchFinger fingers[NK_TOUCH_MAX_FINGERS];
+} NkTouchControls;
+
+void nk_touch_controls_init(NkTouchControls *tc);
+void nk_touch_controls_reset(NkTouchControls *tc);
+void nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y);
+void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y);
+void nk_touch_controls_finger_up(NkTouchControls *tc, int64_t finger_id);
+void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
+                              uint8_t *out_lx, uint8_t *out_ly);
+
 #ifdef __cplusplus
 }
 #endif

@@ -929,9 +929,44 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(s_pad == NULL, "the removed pad stayed open");
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST, "losing the pad did not ask for the pause");
 
+    /* Touch controls (#3444 stage 5): SDL_EVENT_FINGER_* drives PSP buttons and virtual stick. */
+    SDL_Event tf;
+    memset(&tf, 0, sizeof(tf));
+    tf.type = SDL_EVENT_FINGER_DOWN;
+    tf.tfinger.fingerID = 7;
+    tf.tfinger.x = 0.86f;
+    tf.tfinger.y = 0.71f;
+    SDL_PushEvent(&tf);
+    PAUSE_CHECK((pause_test_sample() & NK_PSP_BTN_CROSS_BIT) != 0u,
+                "touch down on Cross did not set NK_PSP_BTN_CROSS_BIT");
+    tf.type = SDL_EVENT_FINGER_UP;
+    SDL_PushEvent(&tf);
+    PAUSE_CHECK((pause_test_sample() & NK_PSP_BTN_CROSS_BIT) == 0u,
+                "touch up on Cross did not release NK_PSP_BTN_CROSS_BIT");
+
+    tf.type = SDL_EVENT_FINGER_DOWN;
+    tf.tfinger.fingerID = 8;
+    tf.tfinger.x = 0.15f;
+    tf.tfinger.y = 0.78f;
+    SDL_PushEvent(&tf);
+    tf.type = SDL_EVENT_FINGER_MOTION;
+    tf.tfinger.x = 0.28f;
+    tf.tfinger.y = 0.78f;
+    SDL_PushEvent(&tf);
+    (void)pause_test_sample();
+    uint8_t tlx = 0, tly = 0;
+    sdl3vk_analog(&tlx, &tly);
+    PAUSE_CHECK(tlx == 255u && tly == 128u, "touch stick motion did not deflect analog X to 255");
+    tf.type = SDL_EVENT_FINGER_CANCELED;
+    SDL_PushEvent(&tf);
+    (void)pause_test_sample();
+    sdl3vk_analog(&tlx, &tly);
+    PAUSE_CHECK(tlx == 128u && tly == 128u, "touch cancel did not return stick to centre");
+
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     nk_input_gate_init(&s_gate);
+    nk_touch_controls_reset(&s_touch);
     s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     s_button_pulse = s_pad_pulse = 0;
     s_buttons = 0;

@@ -382,6 +382,7 @@ void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame)) {
 static uint32_t s_buttons;
 static uint8_t  s_lx = 128, s_ly = 128;
 static int      s_pad_present;
+static NkTouchControls s_touch;
 
 /* ---- validation layer (issue #57) --------------------------------------------------- */
 
@@ -1862,6 +1863,7 @@ static void poll_input_on_this_stack(void *arg) {
          * until the app is back, and the surface is replaced then. */
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
+            nk_touch_controls_reset(&s_touch);
             s_app_background = 1;
             s_surface_lost = 1;
             s_surface_proven = 1;
@@ -1886,6 +1888,7 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             aim_reset();
+            nk_touch_controls_reset(&s_touch);
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -1968,6 +1971,26 @@ static void poll_input_on_this_stack(void *arg) {
             s_pad_pulse |= bit;
             break;
         }
+        case SDL_EVENT_FINGER_DOWN: {
+            if (s_text_claim) break;
+            uint32_t before = 0, after = 0;
+            nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
+            nk_touch_controls_finger_down(&s_touch, (int64_t)ev.tfinger.fingerID,
+                                          ev.tfinger.x, ev.tfinger.y);
+            nk_touch_controls_sample(&s_touch, &after, NULL, NULL);
+            s_button_pulse |= (after & ~before);
+            break;
+        }
+        case SDL_EVENT_FINGER_MOTION:
+            if (!s_text_claim) {
+                nk_touch_controls_finger_motion(&s_touch, (int64_t)ev.tfinger.fingerID,
+                                                ev.tfinger.x, ev.tfinger.y);
+            }
+            break;
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED:
+            nk_touch_controls_finger_up(&s_touch, (int64_t)ev.tfinger.fingerID);
+            break;
         default: break;
         }
     }
@@ -2031,6 +2054,17 @@ static void poll_input_on_this_stack(void *arg) {
             (void)aim_poll(&aim_prof->aim, &lx, &ly);
         } else {
             aim_reset();
+        }
+    }
+    /* Touch controls (#3444 stage 5, #360): multi-touch buttons and virtual analog stick. */
+    if (!padscript_active() && !s_claim_sink) {
+        uint32_t touch_buttons = 0;
+        uint8_t touch_lx = 128, touch_ly = 128;
+        nk_touch_controls_sample(&s_touch, &touch_buttons, &touch_lx, &touch_ly);
+        b |= touch_buttons;
+        if ((touch_lx != 128 || touch_ly != 128) && lx == 128 && ly == 128) {
+            lx = touch_lx;
+            ly = touch_ly;
         }
     }
     s_raw_buttons = b;
@@ -2109,6 +2143,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
         }
         s_claim_sink = sink;
         s_claim_user = user;
+        nk_touch_controls_reset(&s_touch);
         s_buttons = 0;
         s_lx = 128; s_ly = 128;
         return;

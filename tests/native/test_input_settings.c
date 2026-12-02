@@ -1762,6 +1762,70 @@ static void test_binding_glyphs(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 13 PASSED!\n");
 }
 
+static void test_touch_controls(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 14: touch-to-PSP controls mapping (#3444 stage 5)\n");
+    NkTouchControls tc;
+    uint32_t btns = 0;
+    uint8_t lx = 0, ly = 0;
+
+    nk_touch_controls_init(&tc);
+    nk_touch_controls_sample(&tc, &btns, &lx, &ly);
+    assert(btns == 0u && lx == 128u && ly == 128u);
+
+    /* Individual buttons: L, R, Select, Start, Triangle, Circle, Cross, Square, D-pad. */
+    struct { float x; float y; uint32_t bit; } cases[] = {
+        { 0.08f, 0.09f, NK_PSP_BTN_LTRIGGER_BIT },
+        { 0.92f, 0.09f, NK_PSP_BTN_RTRIGGER_BIT },
+        { 0.40f, 0.91f, NK_PSP_BTN_SELECT_BIT },
+        { 0.60f, 0.91f, NK_PSP_BTN_START_BIT },
+        { 0.86f, 0.41f, NK_PSP_BTN_TRIANGLE_BIT },
+        { 0.96f, 0.56f, NK_PSP_BTN_CIRCLE_BIT },
+        { 0.86f, 0.71f, NK_PSP_BTN_CROSS_BIT },
+        { 0.76f, 0.56f, NK_PSP_BTN_SQUARE_BIT },
+        { 0.13f, 0.37f, NK_PSP_BTN_UP_BIT },
+        { 0.13f, 0.53f, NK_PSP_BTN_DOWN_BIT },
+        { 0.05f, 0.45f, NK_PSP_BTN_LEFT_BIT },
+        { 0.21f, 0.45f, NK_PSP_BTN_RIGHT_BIT },
+        { 0.19f, 0.39f, NK_PSP_BTN_UP_BIT | NK_PSP_BTN_RIGHT_BIT },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        nk_touch_controls_finger_down(&tc, 100 + (int64_t)i, cases[i].x, cases[i].y);
+        nk_touch_controls_sample(&tc, &btns, &lx, &ly);
+        assert(btns == cases[i].bit);
+        assert(lx == 128u && ly == 128u);
+        nk_touch_controls_finger_up(&tc, 100 + (int64_t)i);
+        nk_touch_controls_sample(&tc, &btns, &lx, &ly);
+        assert(btns == 0u);
+    }
+
+    /* Neutral screen centre maps to nothing. */
+    nk_touch_controls_finger_down(&tc, 1, 0.50f, 0.50f);
+    nk_touch_controls_sample(&tc, &btns, &lx, &ly);
+    assert(btns == 0u && lx == 128u && ly == 128u);
+    nk_touch_controls_finger_up(&tc, 1);
+
+    /* Multi-touch: virtual analog stick + Cross + R trigger simultaneously. */
+    nk_touch_controls_finger_down(&tc, 10, 0.15f, 0.78f);  /* stick centre */
+    nk_touch_controls_finger_down(&tc, 11, 0.86f, 0.71f);  /* Cross */
+    nk_touch_controls_finger_down(&tc, 12, 0.92f, 0.09f);  /* R trigger */
+    nk_touch_controls_finger_motion(&tc, 10, 0.28f, 0.65f); /* full right + full up */
+    nk_touch_controls_sample(&tc, &btns, &lx, &ly);
+    assert(btns == (NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_RTRIGGER_BIT));
+    assert(lx == 255u && ly == 0u);
+
+    /* Sliding Cross finger off the button clears Cross without affecting stick or R. */
+    nk_touch_controls_finger_motion(&tc, 11, 0.50f, 0.50f);
+    nk_touch_controls_sample(&tc, &btns, &lx, &ly);
+    assert(btns == NK_PSP_BTN_RTRIGGER_BIT);
+    assert(lx == 255u && ly == 0u);
+
+    /* Reset clears all active fingers cleanly. */
+    nk_touch_controls_reset(&tc);
+    nk_touch_controls_sample(&tc, &btns, &lx, &ly);
+    assert(btns == 0u && lx == 128u && ly == 128u);
+    printf("[INPUT_SETTINGS_TEST] Subtest 14 PASSED!\n");
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -1798,6 +1862,7 @@ int main(void) {
     test_stick_keys_and_saving();
     test_per_title_rebind_persists();
     test_binding_glyphs();
+    test_touch_controls();
 
     native_test_assert_real_config_untouched();
 
