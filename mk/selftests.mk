@@ -897,6 +897,22 @@ hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HE
 hle-thread-selftest: hle-thread-selftest-build
 	$(BUILD_DIR)/hle_thread_selftest.exe
 
+# hle-thread-compact-selftest -- the same fixture in Lite's compact 32 MiB layout (#3492). It
+# builds under a build root of its own, because LITE_COMPACT_MEMORY changes every runtime object,
+# runs the whole fixture, then the two modes only that layout compiles: where the user partition
+# starts and ends (--compact-partition-bounds) and the exit dumps of the scratchpad and swizzled
+# VRAM windows (--compact-exit-dump). native-core-tests runs it, so hosted Linux does too.
+HLE_COMPACT_BUILD_ROOT = $(BUILD_ROOT)/lite-compact
+HLE_COMPACT_BUILD_DIR = $(HLE_COMPACT_BUILD_ROOT)/$(GAME_NAME)
+hle-thread-compact-selftest:
+	$(MAKE) --no-print-directory LITE_COMPACT_MEMORY=1 BUILD_ROOT=$(HLE_COMPACT_BUILD_ROOT) \
+		BUILD_DIR=$(HLE_COMPACT_BUILD_DIR) hle-thread-selftest-build
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-partition-bounds
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-exit-dump
+
+native-core-tests: hle-thread-compact-selftest
+
 aot-return-boundary-thread-selftest:
 	$(MAKE) --no-print-directory hle-thread-selftest-build HLE_AOT_BOUNDARY_SELFTEST=1
 	$(BUILD_DIR)/hle_thread_selftest.exe --aot-return-boundary
