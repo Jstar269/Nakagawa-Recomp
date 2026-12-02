@@ -19979,6 +19979,19 @@ static void test_savedata_directory_read_error(void) {
     /* No PSP/SAVEDATA is no save at all: LIST stays an empty success, not an error. */
     expect(sdt_list_rows(4u) == 0u && MEM_R32(SDT_IDLIST + 4u) == 0u,
            "LIST on a Memory Stick with no PSP/SAVEDATA finds no save and succeeds");
+    /* A PSP/SAVEDATA that is there but is no directory (save_dir_state -1) cannot be listed: an
+     * access error, not an empty list. */
+    {
+        char psp[512], file[600];
+        snprintf(psp, sizeof(psp), "%s/PSP", root);
+        snprintf(file, sizeof(file), "%s/PSP/SAVEDATA", root);
+        nk_platform_mkdir_p(psp);
+        expect(sdt_write(file, "FILE", 4u), "a regular file can be planted at PSP/SAVEDATA");
+        expect(sdt_list_rows(4u) == 0x80110305u && MEM_R32(SDT_IDLIST + 4u) == 0xdeadbeefu &&
+                   MEM_R8(SDT_IDENT) == 0x5au,
+               "LIST with a regular file at PSP/SAVEDATA is LOAD_ACCESS_ERROR and writes nothing");
+        expect(remove(file) == 0, "the file at PSP/SAVEDATA is removed again");
+    }
 
     static const char *const slots[] = { "NKRDERRSLOT1", "NKRDERRSLOT2", "NKRDERRSLOT3" };
     int planted = 1;
@@ -20027,6 +20040,25 @@ static void test_savedata_directory_read_error(void) {
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110305u && sdt_loaded()[0] == 0,
            "LISTLOAD of a \"<>\" entry whose save folder read fails is LOAD_ACCESS_ERROR, not "
            "LOAD_NO_DATA, and loads nothing");
+    /* The refusal is each list mode's own access error: LISTSAVE no longer saves to saveName, and
+     * LISTDELETE no longer answers DELETE_NO_DATA. */
+    {
+        char made[600], kept[600];
+        snprintf(made, sizeof(made), "%s/PSP/SAVEDATA/NKLISTNEW", root);
+        snprintf(kept, sizeof(kept), "%s/PSP/SAVEDATA/NKLISTANY/DATA.BIN", root);
+        sr_savedata_test_dir_read_error("SAVEDATA", 0, 2);
+        sdt_list(5u /* LISTSAVE */, 1u /* FIRSTLIST */, "NEW", any);
+        fd_guest_copy(SDT_BUF, "NEW", 3u);
+        MEM_W32(SDT_PARAM + 0x7cu, 3u);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110385u && !nk_platform_dir_exists(made),
+               "LISTSAVE of a \"<>\" entry whose save folder read fails is SAVE_ACCESS_ERROR and "
+               "writes no save");
+        sr_savedata_test_dir_read_error("SAVEDATA", 0, 2);
+        sdt_list(6u /* LISTDELETE */, 1u, "", any);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110345u && nk_platform_file_exists(kept),
+               "LISTDELETE of a \"<>\" entry whose save folder read fails is DELETE_ACCESS_ERROR, "
+               "not DELETE_NO_DATA, and deletes nothing");
+    }
 
     sr_savedata_test_dir_read_error(NULL, 0, 0);
     sdt_root_end(root, old);
