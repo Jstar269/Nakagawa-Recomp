@@ -198,6 +198,26 @@ class TransferTargetTimingTests(unittest.TestCase):
         slot_report = text.index("sr_begin(s, 0x00001004u")
         self.assertLess(transfer_report, slot_report)
 
+    def test_bc2_uses_the_full_condition_index_before_its_delay_slot(self):
+        branch = (0x12 << 26) | (8 << 21) | (5 << 18) | (1 << 16) | 3  # bc2t 5
+        text = self._emit({
+            0x1000: branch, 0x1004: addu(8, 9, 0), 0x1008: JR_RA,
+            0x100C: NOP, 0x1010: JR_RA, 0x1014: NOP,
+        })
+        predicate = "uint32_t _c = (((s->vfpuCtrl[3] >> 5) & 1u) != 0u);"
+        self.assertIn(predicate, text)
+        self.assertIn("if (_c) { goto L_00001010; }", text)
+        self.assertLess(text.index(predicate), text.index("sr_begin(s, 0x00001004u"))
+
+    def test_taken_branch_to_its_own_pc_yields_after_its_delay_slot(self):
+        branch = (5 << 26) | (4 << 21) | (5 << 16) | 0xFFFF  # bne $a0, $a1, -1
+        text = self._emit({
+            0x1000: branch, 0x1004: addu(8, 9, 0), 0x1008: JR_RA, 0x100C: NOP,
+        })
+        taken = "if (_c) { SR_YIELD(s, 0x00001000u); goto L_00001000; }"
+        self.assertIn(taken, text)
+        self.assertLess(text.index("s->r[8] = (s->r[9] + 0u);"), text.index(taken))
+
 
 class TargetLowBitsTests(unittest.TestCase):
     """A jr/jalr latches its target with bits 1:0 clear.

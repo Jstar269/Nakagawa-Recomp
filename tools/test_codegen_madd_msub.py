@@ -374,6 +374,19 @@ class TestAllegrexEncodingsDocumented(unittest.TestCase):
                 self.assertIn("s->hi", stmt)
 
 
+class TestIntegerOperandEmission(unittest.TestCase):
+    def test_sltiu_sign_extends_the_immediate_for_an_unsigned_comparison(self):
+        word = (0x0B << 26) | (13 << 21) | (9 << 16) | 0xFFFD  # sltiu $t1, $t5, -3
+        stmt, _, _ = codegen.effect(0x1000, word)
+        self.assertEqual(stmt, "s->r[9] = (s->r[13] < 0xfffffffdu ? 1u : 0u);")
+
+    def test_ins_preserves_the_old_destination_outside_its_bitfield(self):
+        # Insert the low eight bits of $a0 into bits 5 through 12 of $t1.
+        word = (0x1F << 26) | (4 << 21) | (9 << 16) | (12 << 11) | (5 << 6) | 0x04
+        stmt, _, _ = codegen.effect(0x1000, word)
+        self.assertEqual(stmt, "s->r[9] = ((s->r[9] & ~0x1fe0u) | ((s->r[4] << 5) & 0x1fe0u));")
+
+
 class TestDivDivuEmission(unittest.TestCase):
     """div and divu leave the PSP's LO and HI for a zero divisor and for INT_MIN / -1 (#3031).
 
@@ -399,6 +412,11 @@ class TestDivDivuEmission(unittest.TestCase):
         ("divu", 0x1B, 0x7FFFFFFF, 0x00000000, 0xFFFFFFFF, 0x7FFFFFFF),
         ("divu", 0x1B, 0xFFFFFF9C, 0x00000007, 0x24924916, 0x00000002),
     )
+
+    def test_div_overflow_emits_the_measured_quotient_and_zero_remainder(self):
+        stmt, _, _ = codegen.effect(0x1000, encode_special(4, 5, 0, 0x1A))
+        self.assertRegex(stmt, r"if \(_a==\(int32_t\)0x80000000 && _b==-1\)\s*"
+                               r"\{s->lo=0x80000000u;\s*s->hi=0u;\}")
 
     def _run(self, flags):
         """LO and HI for every MEASURED row, from one program built with `flags`."""

@@ -228,6 +228,13 @@ class FpuFieldMappingTests(unittest.TestCase):
         )
         self.assertNotIn("s->r[0]", effect)
 
+    def test_compare_updates_fcc0_and_preserves_other_fcr31_bits(self):
+        word = (0x11 << 26) | (0x10 << 21) | (5 << 16) | (3 << 11) | 0x32  # c.eq.s f3,f5
+        stmt, _, _ = codegen.effect(0x1000, word)
+        self.assertIn("sr_fpu_condition_s(0x02u, s->fi[3], s->fi[5])", stmt)
+        self.assertIn("s->fpcond = (uint32_t)_p;", stmt)
+        self.assertIn("s->fcr31 = (s->fcr31 & ~0x00800000u) | (s->fpcond << 23);", stmt)
+
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated-C conversion regression")
 class GeneratedFpConversionTests(unittest.TestCase):

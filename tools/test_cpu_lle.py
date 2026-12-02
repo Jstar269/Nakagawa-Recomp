@@ -1605,6 +1605,32 @@ class LleDataAccessGuardTests(unittest.TestCase):
                 self.assertNotIn("sr_cpu_guard_access", stmt)
                 self.assertNotIn("_ea", stmt)
 
+    def test_default_narrow_loads_use_opcode_signedness(self):
+        address = "s->r[13] + 0xfffffffcu"
+        for opcode, width, signed in ((0x20, 8, True), (0x24, 8, False),
+                                      (0x21, 16, True), (0x25, 16, False)):
+            with self.subTest(opcode=opcode):
+                access = f"MEM_R{width}({address})"
+                value = f"((uint32_t)(int32_t)(int{width}_t){access})" if signed else access
+                self.assertEqual(codegen.effect(0x1000, _mem(opcode, 13, 14, -4)),
+                                 (f"s->r[14] = {value};", None, 0))
+
+    def test_unaligned_right_store_uses_right_helper_and_traces_aligned_word(self):
+        word = _mem(0x2E, 13, 14, -3)  # swr $t6, -3($t5)
+        address = "s->r[13] + 0xfffffffdu"
+        for lle_cpu in (False, True):
+            with self.subTest(lle_cpu=lle_cpu):
+                stmt = codegen.normal_line(0x1000, word, lle_cpu=lle_cpu)
+                self.assertIn(f"sr_swr_pc({address}, s->r[14], 0x00001000u);", stmt)
+                self.assertIn(f"sr_end(s, (({address}) & ~3u), 4);", stmt)
+
+    def test_default_halfword_store_writes_and_traces_two_bytes(self):
+        word = _mem(0x29, 13, 14, -2)  # sh $t6, -2($t5)
+        address = "s->r[13] + 0xfffffffeu"
+        stmt = codegen.normal_line(0x1000, word)
+        self.assertIn(f"MEM_W16_PC({address}, s->r[14], 0x00001000u);", stmt)
+        self.assertIn(f"sr_end(s, ({address}), 2);", stmt)
+
     def test_default_delay_slot_access_is_unchanged(self):
         lines = codegen.delay_slot_lines(0x1004, LW, 0x1000)
         self.assertNotIn("sr_cpu_guard_access", "\n".join(lines))
