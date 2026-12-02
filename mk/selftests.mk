@@ -20,8 +20,8 @@
 # ever sees the shim. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, and
 # off POSIX, and beside a clean goal, which skips build discovery (Makefile), so the check below
 # could not see an installed SDL3. Every definition sits inside the ifeq, so without the switch the
-# make database is unchanged. tools/test_sdl3_headless.py covers the refusals and runs the
-# stand-in's own selftest.
+# make database is unchanged. A Python test covers the refusals and runs the stand-in's own
+# selftest.
 # A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
 # which links the presenter) is not in the list and still needs SDL3.
 ifeq ($(NK_HEADLESS_SDL3),1)
