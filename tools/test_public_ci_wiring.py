@@ -150,6 +150,30 @@ def _cmake_sources_and_definitions() -> tuple[dict[str, set[str]], dict[str, set
 
 
 class PublicCiWiringTests(unittest.TestCase):
+    def test_every_classifier_output_a_job_reads_is_declared_and_emitted(self) -> None:
+        """#3458 review M3: a job reading a classifier output the classify job no longer
+        declares gets an empty string, so a step gated on ``== 'true'`` skips silently."""
+        blocks = _ci_job_blocks()
+        classify = blocks["classify"]
+        start = classify.index("    outputs:")
+        declared: dict[str, str] = {}
+        for line in classify[start + 1:]:
+            if not line.startswith("      "):
+                break
+            name, _, value = line.strip().partition(": ")
+            declared[name] = value
+        emitted = set(ci_paths.classify([], event_name="workflow_dispatch")) | {"linux_runner", "linux_runner_2604"}
+        for name, value in declared.items():
+            with self.subTest(declared=name):
+                self.assertEqual(value, f"${{{{ steps.paths.outputs.{name} }}}}")
+                self.assertIn(name, emitted)
+        text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        read = set(re.findall(r"needs\.classify\.outputs\.([A-Za-z0-9_]+)", text))
+        self.assertIn("run_release_prereqs", read)
+        for name in sorted(read):
+            with self.subTest(read=name):
+                self.assertIn(name, declared)
+
     def test_mypy_clean_scope_is_explicit_and_uses_the_shared_pin(self) -> None:
         expected = (
             "tools/verify_vfpu_provenance.py",
@@ -2519,6 +2543,10 @@ class VfpuFuzzShardTests(unittest.TestCase):
         self.assertIn("needs: [classify, hygiene, public_export, guest_fixtures, python_tools, native_tools, android_build, windows_runtime, windows_installer]", required)
         self.assertIn("WINDOWS_RESULT: ${{ needs.windows_runtime.result }}", required)
         self.assertIn("RUN_WINDOWS: ${{ needs.classify.outputs.run_windows }}", required)
+        # #3458: the release prerequisites steps report through WINDOWS_RESULT, so their flag
+        # is checked to be an explicit boolean (tools/ci_required.py _FOLDED_STEP_FLAGS).
+        self.assertIn("RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}", required)
+        self.assertIn("RUN_RELEASE_PREREQS", ci_required._FOLDED_STEP_FLAGS)
 
     def _fuzz(self, binary: Path, shard: str | None) -> subprocess.CompletedProcess[str]:
         env = {key: value for key, value in os.environ.items() if key not in ("FUZZ_CASE_SHARD", "FUZZ_SEED")}
@@ -5492,7 +5520,7 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertFalse(_actions_eval(_job_if(blocks["quick_checks"]), context))
         environment = self._environment(blocks["ci_required"], set(), {
             "run_markdown": "", "run_main_smoke": "", "run_python": "", "run_native": "", "run_windows": "",
-            "run_installer": "", "allow_substantive": "", "draft": "", "tier": "",
+            "run_installer": "", "run_release_prereqs": "", "allow_substantive": "", "draft": "", "tier": "",
         }, "pull_request")
         self.assertFalse(ci_required.evaluate_environment(dict(environment, CLASSIFY_RESULT="failure")))
         self.assertFalse(ci_required.evaluate_environment(environment))

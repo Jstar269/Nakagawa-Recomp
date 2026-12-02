@@ -194,17 +194,25 @@ The jobs:
   keyed by `assets/prereq_manifest.json`; staging checks each archive's pinned size and SHA-256
   before use. A cache miss downloads about 290 MB: the binaries from `repo.msys2.org` and
   `www.python.org`, and the sources whose licence files the bundle copies from `repo.msys2.org`,
-  `github.com`, `sourceware.org` and `www.bytereef.org`. It then runs
+  `github.com` (whose downloads redirect to `release-assets.githubusercontent.com` or
+  `codeload.github.com`), `sourceware.org` and `www.bytereef.org`. It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
   that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
   PACKAGE route (`tests/native/test_package_builder.c --build-package`, which takes a valid
   `prereqs/` beside its install root as the player does) with only the bundle's UCRT64 bin and Python
-  and the Windows system folders on `PATH`. The package's `SDL3.dll` and `libiconv-2.dll` must be the
-  bundle's bytes, and libiconv's notice must carry the bundle record's version.
-  `TestReleaseLayoutRules` checks each layout rule on a synthetic bundle in every Python run.
-  A pull request with the `ci-full-matrix` label does not run the step; a maintainer starts a
-  manual run on its branch instead.
+  and the Windows system folders on `PATH`. Every DLL in the package that the bundle's UCRT64 bin
+  also carries, `SDL3.dll` and `libiconv-2.dll` always among them, must be the bundle's bytes
+  (`bundle_dll_mismatches`), and libiconv's notice must carry the bundle record's version.
+  In every Python run, `TestReleaseLayoutRules` checks each layout rule on a synthetic bundle, and
+  `TestBundleRuntimeDlls` runs the package build's runtime staging step against a synthetic bundle
+  and a synthetic system MSYS2. `CI required` reads `run_release_prereqs` as a folded step flag, so a
+  missing classifier output fails it rather than skipping the step.
+  A pull request's run never takes this route, the `ci-full-matrix` label's included. A pull request
+  that changes it is checked by running the step's two commands locally on Windows (the nightly
+  covers it after landing). Do not dispatch `CI` on its branch for it: like any run that is not a
+  pull-request run, that dispatch's `CI required` check is a `FOREIGN_PRODUCER` finding at the head
+  until the next push ("Asking for the full checks on one pull request").
 
 `CI required` needs `classify`, `hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`,
 `windows_runtime`, `windows_installer` and `android_build`. The installer result is required
@@ -1606,8 +1614,10 @@ workflow therefore starts the Windows runner only after the cheaper Linux classi
 and guest fixture jobs (the second builds the fixtures it downloads), cancels superseded PR runs (runs on
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
-ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs),
-the only cache is the Windows compiler cache below. Build trees and generated
+ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, and the
+release prerequisites route's pinned archives, keyed by `assets/prereq_manifest.json` and each
+checked against its pinned size and SHA-256 before use), the only cache is the Windows compiler
+cache below. Build trees and generated
 shader/code output are not cached across jobs or runs, so the repository's
 content-addressed invalidation and freshness checks remain the source of truth.
 No volatile dollar figure is part of the repository contract.
@@ -2563,7 +2573,8 @@ developer runs locally, without private inputs:
   ran in `smoke`, measured at 8.1 minutes, rather than in `routes`, measured at 13.9, so that
   the longest Windows group stayed below a Python shard, and the `smoke` group's limit was 40,
   its former 25 plus those 15. Since #3166 they are the `homebrew` part and group, with the
-  same limit of 40. Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
+  same limit of 40, and since #3458 its limit is 75, adding the release prerequisites route's 35.
+  Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
   group after its player build, the step took a median of 510 seconds and at most 554. The first
   full run of the `homebrew` group, which starts without a restored compiler cache, records
   the figure for the new layout here.

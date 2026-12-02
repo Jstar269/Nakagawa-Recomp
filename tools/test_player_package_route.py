@@ -286,6 +286,39 @@ def release_layout_problems(release: Path, manifest: Path, path_value: str) -> l
     return problems
 
 
+#: The runtime DLLs every Windows package carries from the toolchain, so the byte match below
+#: can never pass by comparing nothing.
+BUNDLE_MATCHED_DLLS = ("SDL3.dll", "libiconv-2.dll")
+
+
+def bundle_dll_mismatches(package: Path, toolchain_bin: Path) -> list[str]:
+    """Why ``package``'s DLLs are not the bytes of the bundle's UCRT64 bin (#3458 review R2).
+
+    Every DLL in the package that the bundle also carries, by case-insensitive name, must be
+    the bundle's bytes: the build's notice records guard only some of them, and the SDL3_ttf
+    closure that ``nk_cli._stage_runtime_assets`` stages afterwards searches
+    ``stage_runtime_dlls.default_search_dirs``, which keeps a system MSYS2 as a fallback.
+    Each problem names its rule; an empty list means every such DLL, the ones in
+    ``BUNDLE_MATCHED_DLLS`` among them, came from the bundle.
+    """
+    carried = {path.name.casefold(): path for path in toolchain_bin.iterdir()
+               if path.is_file() and path.suffix.casefold() == ".dll"}
+    problems = []
+    matched = set()
+    for path in sorted(package.rglob("*")):
+        if not path.is_file() or path.suffix.casefold() != ".dll":
+            continue
+        source = carried.get(path.name.casefold())
+        if source is None:
+            continue
+        matched.add(path.name.casefold())
+        if path.read_bytes() != source.read_bytes():
+            problems.append(f"PACKAGE_DLL_NOT_BUNDLE_BYTES: {path.relative_to(package).as_posix()}")
+    problems.extend(f"PACKAGE_DLL_NOT_COMPARED: {name}" for name in BUNDLE_MATCHED_DLLS
+                    if name.casefold() not in matched)
+    return problems
+
+
 def synthetic_manifest() -> dict:
     """The hand-written title manifest this route binds the imported disc to.
 
@@ -817,6 +850,91 @@ class TestReleaseLayoutRules(unittest.TestCase):
         (outside / "gcc.exe").write_bytes(b"another gcc\n")
         self.assertEqual(self.problems(path_value=os.pathsep.join([self.bundle_path(self.release), str(outside)])),
                          [f"RELEASE_PATH_LEAK: {outside} holds gcc.exe"])
+
+    def test_a_toolchain_inside_the_release_but_beside_prereqs_is_refused(self) -> None:
+        # The exemption is prereqs/ itself, not the release folder that holds it (#3458 review L2).
+        beside = self.release / "bin"
+        (beside / "gcc.exe").write_bytes(b"another gcc\n")
+        self.assertEqual(self.problems(path_value=os.pathsep.join([self.bundle_path(self.release), str(beside)])),
+                         [f"RELEASE_PATH_LEAK: {beside} holds gcc.exe"])
+
+
+class TestBundleRuntimeDlls(unittest.TestCase):
+    """A package's runtime DLLs are the bundle's bytes, not a system MSYS2's (#3458 review R2).
+
+    The route test compares a package the Windows route built with the staged bundle. These
+    cases check the comparison itself, and run the package build's own runtime staging step
+    (``nk_cli._stage_runtime_assets``) against a synthetic bundle and a synthetic system MSYS2
+    whose DLLs share names but not bytes, as on a runner or a developer's machine. The DLLs are
+    stand-ins and never load; their imports are given, not parsed.
+    """
+
+    PLACED = ("SDL3.dll", "libiconv-2.dll")
+    CLOSURE = ("SDL3_ttf.dll", "libfreetype-6.dll", "libpng16-16.dll", "zlib1.dll")
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="nk-bundle-dlls-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bundle = self.toolchain(self.root / "release" / "prereqs" / "msys64" / "ucrt64", "bundle")
+        self.system = self.toolchain(self.root / "msys64" / "ucrt64", "system")
+        self.package = self.root / "package"
+        self.package.mkdir()
+        # tools/copy_build_assets.ps1 places these from the toolchain on PATH, the bundle's.
+        for name in self.PLACED:
+            shutil.copyfile(self.bundle / "bin" / name, self.package / name)
+
+    def toolchain(self, root: Path, label: str) -> Path:
+        """A UCRT64 root package_notices.resolve_toolchain_root accepts, its DLLs marked with label."""
+        (root / "bin").mkdir(parents=True)
+        (root / "share" / "licenses").mkdir(parents=True)
+        (root / "bin" / "gcc.exe").write_bytes(f"synthetic {label} gcc\n".encode())
+        for name in (*self.PLACED, "vulkan-1.dll", *self.CLOSURE):
+            (root / "bin" / name).write_bytes(f"synthetic {label} {name}\n".encode())
+        return root
+
+    def stage(self) -> None:
+        """Run the package build's runtime staging step with the bundle's gcc first on PATH."""
+        stager = nk_cli._runtime_dll_stager()
+        real = stager.stage_runtime_dlls
+        closure = list(self.CLOSURE[1:])
+
+        def stage_runtime_dlls(*args, **kwargs):
+            return real(*args, imports_of=lambda path: closure if path.name == "SDL3_ttf.dll" else [], **kwargs)
+
+        gcc = str(self.bundle / "bin" / "gcc.exe")
+        unset = {name: "" for name in ("SDL3_DLL", "SDL3_DIR", "SDL3_PATH", "VULKAN_SDK", "VK_SDK_PATH",
+                                       "MSYS_PATH", "MINGW_PREFIX")}
+        with patch.dict(os.environ, unset), patch("nk_cli._windows_host", return_value=True), \
+                patch.object(nk_cli.shutil, "which", side_effect=lambda name, *_args, **_kwargs:
+                             gcc if name == "gcc" else None), \
+                patch.object(stager, "DEFAULT_TOOLCHAIN_BIN", self.system / "bin"), \
+                patch.object(stager, "stage_runtime_dlls", stage_runtime_dlls):
+            nk_cli._stage_runtime_assets(self.package)
+
+    def test_the_font_closure_comes_from_the_bundle_ahead_of_a_system_msys2(self) -> None:
+        self.stage()
+        for name in ("vulkan-1.dll", *self.CLOSURE):
+            self.assertTrue((self.package / name).is_file(), name)
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"), [])
+
+    def test_a_closure_dll_from_a_system_msys2_is_named(self) -> None:
+        self.stage()
+        shutil.copyfile(self.system / "bin" / "libpng16-16.dll", self.package / "libpng16-16.dll")
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"),
+                         ["PACKAGE_DLL_NOT_BUNDLE_BYTES: libpng16-16.dll"])
+
+    def test_names_match_without_case(self) -> None:
+        (self.package / "libiconv-2.dll").rename(self.package / "LIBICONV-2.DLL")
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"), [])
+        (self.package / "LIBICONV-2.DLL").write_bytes(b"another libiconv\n")
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"),
+                         ["PACKAGE_DLL_NOT_BUNDLE_BYTES: LIBICONV-2.DLL"])
+
+    def test_a_package_without_the_toolchain_runtime_compares_nothing_and_fails(self) -> None:
+        (self.package / "SDL3.dll").unlink()
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"),
+                         ["PACKAGE_DLL_NOT_COMPARED: SDL3.dll"])
 
 
 class TestReleaseDocumentation(unittest.TestCase):
@@ -1670,9 +1788,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
 
         package_dir = self.user_root / "packages" / DISC_ID
-        for name in ("SDL3.dll", "libiconv-2.dll"):
-            self.assertEqual((package_dir / name).read_bytes(), (toolchain_bin / name).read_bytes(),
-                             f"the package's {name} is not the bundle's")
+        self.assertEqual(bundle_dll_mismatches(package_dir, toolchain_bin), [])
         record = json.loads((prereqs / "installed.json").read_text(encoding="utf-8"))
         versions = {relative: entry["package"]["version"]
                     for entry in record["installed"].values() if entry.get("package")

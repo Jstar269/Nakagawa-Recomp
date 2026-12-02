@@ -2682,9 +2682,10 @@ jobs:
     # needs.windows_runtime.result aggregates all groups, and a failing step fails
     # its group's job.
     # A group's timeout is 25 minutes for each of its parts, plus the own limit of any
-    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), so 40,
-    # as the smoke group had while they ran there (in smoke, measured at 8.1 minutes,
-    # rather than routes, at 13.9, so that no group became the run's longest job);
+    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), as the
+    # smoke group had while they ran there (in smoke, measured at 8.1 minutes, rather
+    # than routes, at 13.9, so that no group became the run's longest job), and the
+    # release prerequisites route's 35 (#3458), so 75;
     # selftests has the Windows-only Python tests' 20 minutes, so 45; smoke-ladder-fuzz
     # has three parts, so 75.
     strategy:
@@ -3577,10 +3578,12 @@ jobs:
       ANDROID_RESULT: ${{ needs.android_build.result }}
       WINDOWS_RESULT: ${{ needs.windows_runtime.result }}
       INSTALLER_RESULT: ${{ needs.windows_installer.result }}
-      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT; their
-      # run flags are still checked to be explicit booleans (tools/ci_required.py).
+      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT, and the
+      # release prerequisites route (#3458) through WINDOWS_RESULT; their run flags are
+      # still checked to be explicit booleans (tools/ci_required.py).
       RUN_MARKDOWN: ${{ needs.classify.outputs.run_markdown }}
       RUN_MAIN_SMOKE: ${{ needs.classify.outputs.run_main_smoke }}
+      RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}
       RUN_PYTHON: ${{ needs.classify.outputs.run_python }}
       RUN_NATIVE: ${{ needs.classify.outputs.run_native }}
       RUN_WINDOWS: ${{ needs.classify.outputs.run_windows }}
