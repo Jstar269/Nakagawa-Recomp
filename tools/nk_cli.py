@@ -5040,6 +5040,10 @@ def _bringup_stage_summary(report: dict) -> str:
         detail += ")"
     elif report["failure_class"] == "UNSUPPORTED_IMPORT" and report.get("runtime_boundary"):
         detail = f" ({report['runtime_boundary']} was called in a way that is not supported yet)"
+    elif report["failure_class"] == "RUNTIME_SEMANTIC_BOUNDARY" and report.get(
+            "runtime_boundary") == "GUEST_DEADLOCK":
+        detail = (" (the game deadlocked: a thread waits and nothing the runtime runs can wake "
+                  "one; the launch log lists what each thread waits on)")
     elif report["failure_class"] == "RUNTIME_SEMANTIC_BOUNDARY":
         detail = f" (the runtime stopped at {report['runtime_boundary']}, which is not supported yet)"
     elif report["failure_class"] == "ENTRY_NOT_COMPILED":
@@ -5078,6 +5082,18 @@ def _bringup_stage_summary(report: dict) -> str:
                   "once, then run this again with --user-data-root set to the player's "
                   "data folder: this run looks for the decrypted program only in its own "
                   "data folder)")
+    elif report["failure_class"] == "GUEST_EXIT_REQUESTED":
+        frames = (report.get("presentation") or {}).get("frame_submissions") or 0
+        detail = (f" (the game asked to exit, with sceKernelExitGame, after presenting {frames} "
+                  f"frame(s); the launch log shows what it printed before)")
+    elif report["failure_class"] == "GUEST_THREADS_ENDED":
+        frames = (report.get("presentation") or {}).get("frame_submissions") or 0
+        detail = (f" (every one of the game's threads ended after it presented {frames} "
+                  f"frame(s), so nothing was left to run)")
+    elif report["failure_class"] == "GUEST_THREADS_ASLEEP":
+        frames = (report.get("presentation") or {}).get("frame_submissions") or 0
+        detail = (f" (after the game presented {frames} frame(s), each of its remaining threads "
+                  f"went to sleep and nothing was left to wake one)")
     elif report["failure_class"] == "LAUNCH_TIMEOUT":
         frames = (report.get("presentation") or {}).get("frame_submissions") or 0
         detail = (
@@ -5636,6 +5652,29 @@ _RUNTIME_RUN_BUDGET_END = re.compile(
 def _runtime_run_budget_ended(launch_output: str | None) -> bool:
     """True when the runtime stopped at its vblank run budget, not at a guest exit."""
     return bool(_RUNTIME_RUN_BUDGET_END.search(launch_output or ""))
+
+
+# The runtime's own words for a run that ended with status 0 (#3382): the game's exit request
+# (src/rt/hle_kernel_module.c, h_ExitGame) and the scheduler's end once nothing can be woken
+# (src/rt/sched.c, sched_classify_end). A GUEST_DEADLOCK end has a failure status and is named
+# through runtime_stop instead.
+_RUNTIME_GUEST_EXIT_REQUEST = re.compile(r"^GAMELOG: Guest requested exit \(sceKernelExitGame\(\)\)")
+_RUNTIME_GUEST_THREADS_ENDED = re.compile(r"^GUEST_THREADS_ENDED: ")
+_RUNTIME_GUEST_THREADS_ASLEEP = re.compile(r"^GUEST_THREADS_ASLEEP: ")
+
+
+def _runtime_guest_end(launch_output: str | None) -> str | None:
+    """How a run that exited with status 0 ended, by the runtime's own line: "exit" (the game
+    called sceKernelExitGame), "ended" (every guest thread ended), "asleep" (every remaining
+    thread sleeps and nothing can wake one), or None when it said none of these."""
+    lines = [line.strip() for line in (launch_output or "").splitlines()]
+    if any(_RUNTIME_GUEST_EXIT_REQUEST.match(line) for line in lines):
+        return "exit"
+    if any(_RUNTIME_GUEST_THREADS_ENDED.match(line) for line in lines):
+        return "ended"
+    if any(_RUNTIME_GUEST_THREADS_ASLEEP.match(line) for line in lines):
+        return "asleep"
+    return None
 
 
 # A launch stopped at its time limit is named by what the game was doing then (#3382). The frame
@@ -6751,8 +6790,21 @@ def _bringup_launch(st):
                                 int((time.perf_counter() - started) * 1000),
                             )
                         else:
-                            set_stage(report, "launch", "PASS",
-                                               int((time.perf_counter() - started) * 1000))
+                            # A clean exit after frames is named by how it ended, when the
+                            # runtime said (#3382): the game asked to exit, or the scheduler
+                            # found every thread ended or asleep. Otherwise the launch passes,
+                            # as a run its budget ended does.
+                            failure = None if budget_ended else {
+                                "exit": "GUEST_EXIT_REQUESTED",
+                                "ended": "GUEST_THREADS_ENDED",
+                                "asleep": "GUEST_THREADS_ASLEEP",
+                            }.get(_runtime_guest_end(launch_output))
+                            if failure is not None:
+                                fail_stage(report, "launch", failure, [308],
+                                           int((time.perf_counter() - started) * 1000))
+                            else:
+                                set_stage(report, "launch", "PASS",
+                                          int((time.perf_counter() - started) * 1000))
             else:
                 folded = launch_output.casefold()
                 stop = runtime_stop(launch_output)

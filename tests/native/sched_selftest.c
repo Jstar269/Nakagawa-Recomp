@@ -2071,6 +2071,98 @@ static void test_module_start_thread_create_failure_stops_by_name(void) {
     sched_set_module_start_thread(32, 0u, 0u, NULL, 0u);
 }
 
+/* #3382: a run that ends because nothing can be woken says how. Every thread ended and every
+ * waiting thread asleep both end it as before (sched_run returns 0); a thread waiting on an
+ * object nothing can signal is a GUEST_DEADLOCK, which sched_run reports so the driver ends
+ * the run with a failure status instead of a clean exit.
+ * MUTANT: return 0 instead of run_status from sched_run -- the deadlock run looks clean.
+ * MUTANT: count a sleeping thread as a deadlock in sched_classify_end -- the asleep run fails.
+ * MUTANT: count a join wait as asleep -- the mixed table reads asleep. */
+enum { END_ENTRY = 0x09330000u, END_OBJECT = 0x00777001u };
+static void end_returns_body(CpuState *s) { (void)s; }
+static void end_sleeps_body(CpuState *s) { (void)s; (void)sched_thread_sleep(); }
+static void end_blocks_body(CpuState *s) { (void)s; sched_block_on(END_OBJECT); }
+
+static int run_to_end(TestBody body) {
+    reset_sched();
+    g_test_body = body;
+    return sched_run(END_ENTRY, 0u, 0u);
+}
+
+static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
+    int rc = run_to_end(end_returns_body);
+    SchedEndState end = sched_classify_end();
+    expect(rc == 0 && end.kind == SCHED_END_THREADS_ENDED && end.waiting == 0,
+           "a run whose every thread ended is GUEST_THREADS_ENDED and returns 0");
+
+    rc = run_to_end(end_sleeps_body);
+    end = sched_classify_end();
+    expect(rc == 0 && end.kind == SCHED_END_THREADS_ASLEEP && end.waiting == 1 && end.asleep == 1,
+           "a run whose last thread sleeps forever is GUEST_THREADS_ASLEEP and returns 0");
+
+    rc = run_to_end(end_blocks_body);
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.waiting == 1 && end.asleep == 0,
+           "a thread waiting on an object nothing can signal is a GUEST_DEADLOCK");
+    expect(rc == SCHED_RUN_GUEST_DEADLOCK,
+           "sched_run reports the deadlock, so the driver ends the run with a failure status");
+
+    /* The table alone decides: one sleeper beside an object wait, or beside a thread waiting
+     * for another's end, is a deadlock; sleepers alone are asleep; nothing waiting has ended. */
+    reset_sched();
+    s_ntcb = 3;
+    s_tcb[0].state = TH_WAIT_OBJ; s_tcb[0].sleeping = 1;
+    s_tcb[0].uid = s_tcb[0].wait_obj = 1u;
+    s_tcb[1].state = TH_WAIT_OBJ; s_tcb[1].wait_obj = END_OBJECT; s_tcb[1].uid = 2u;
+    s_tcb[2].state = TH_DORMANT;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.waiting == 2 && end.asleep == 1,
+           "a sleeper beside an object wait is a deadlock");
+    s_tcb[1].sleeping = 1; s_tcb[1].join_waiting = 1;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.asleep == 1,
+           "a wait for another thread's end is not a sleep");
+    s_tcb[1].join_waiting = 0;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_DEADLOCK && end.asleep == 1,
+           "a sleeping callback blocked on another object is not a sleep");
+    s_tcb[1].wait_obj = s_tcb[1].uid;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_THREADS_ASLEEP && end.asleep == 2, "two sleepers are asleep");
+    s_tcb[0].state = TH_DORMANT; s_tcb[1].state = TH_DORMANT;
+    end = sched_classify_end();
+    expect(end.kind == SCHED_END_THREADS_ENDED && end.waiting == 0, "nothing waiting has ended");
+    reset_sched();
+}
+
+static void test_deadlock_records_the_boot_event(void) {
+    const char *path = "sched_selftest_deadlock.events";
+    const char *prior = getenv("SR_BOOT_EVENT_FILE");
+    char *saved = NULL;
+    if (prior) {
+        saved = malloc(strlen(prior) + 1u);
+        expect(saved != NULL, "save the boot-event environment for the scheduler test");
+        if (!saved) return;
+        strcpy(saved, prior);
+    }
+    remove(path);
+    pause_test_set_env("SR_BOOT_EVENT_FILE", path);
+    const int rc = run_to_end(end_blocks_body);
+    pause_test_set_env("SR_BOOT_EVENT_FILE", saved);
+    free(saved);
+
+    char line[128] = {0};
+    FILE *events = fopen(path, "rb");
+    if (events) {
+        (void)fgets(line, sizeof(line), events);
+        fclose(events);
+    }
+    expect(rc == SCHED_RUN_GUEST_DEADLOCK &&
+               strcmp(line, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=guest-deadlock issue=3382\n") == 0,
+           "the scheduler deadlock records the semantic-boundary boot event");
+    remove(path);
+}
+
 static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
     expect(preempt_timer_run(16, 0) == PT_DUE_AT_YIELD,
            "a stronger thread whose delay ran out runs at the weak thread's next yield point");
@@ -7543,6 +7635,8 @@ int main(int argc, char **argv) {
     test_deterministic_clock_environment_is_validated();
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
+    test_a_run_nothing_can_wake_names_how_it_ends();
+    test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();

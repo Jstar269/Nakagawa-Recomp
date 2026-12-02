@@ -101,6 +101,9 @@ NO_CAUSE = "NONE"
 # Plain words beside the causes a reader would otherwise misread.
 CAUSE_NOTES = {
     "LAUNCH_TIMEOUT": "still running when its first launch ended",
+    "GUEST_EXIT_REQUESTED": "the game asked to exit after presenting frames",
+    "GUEST_THREADS_ENDED": "every game thread ended after presenting frames",
+    "GUEST_THREADS_ASLEEP": "every remaining game thread went to sleep with nothing left to wake it",
     "LAUNCH_TIMEOUT_PRESENTING": "still presenting new frames when its first launch's time limit ended it",
     "LAUNCH_TIMEOUT_NO_NEW_FRAMES": ("no new frame in the last 10 s of its first launch; the report "
                                      "names what the game's threads were waiting on"),
