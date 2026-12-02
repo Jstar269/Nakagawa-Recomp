@@ -38,7 +38,7 @@ does not make this file stale. `--details` prints them to stdout.
 
 - helpers: **561** (declared in `recomp.h`: 476)
 - reach class: emitter-reached 91, production-runtime-only 428, selftest-only 0, address-only 8, none 34
-- provenance class of the home definition: declared-only 1, project_authored_attested 80, upstream_derived 480
+- provenance class of the home definition: declared-only 1, project_authored_attested 81, upstream_derived 479
 
 ## Helpers
 
@@ -95,7 +95,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_analog` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_buttons` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_consume_button_pulses` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_dialog_host` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
+| `gui_dialog_host` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_guest_memory_channel_install` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_headless_acceptance_complete` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_headless_acceptance_presented_frames` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
