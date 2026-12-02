@@ -104,8 +104,18 @@ void sr_heap_note_bulk_write(uint32_t addr, uint32_t width, uint32_t pc) {
     (void)width; (void)pc;
     unexpected("sr_heap_note_bulk_write", addr);
 }
+static uint32_t s_clear_watch_addr;
+static uint32_t s_clear_watch_value;
+static unsigned s_clear_watch_writes;
+
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t value, uint32_t pc) {
-    (void)width; (void)value; (void)pc;
+    (void)pc;
+    if (s_clear_watch_addr && width == 4u &&
+        addr >= s_clear_watch_addr && addr < s_clear_watch_addr + 2u * 512u * 4u) {
+        if (addr == s_clear_watch_addr) s_clear_watch_value = value;
+        s_clear_watch_writes++;
+        return;
+    }
     unexpected("sr_note_mem_write", addr);
 }
 int sr_find_last_writer(uint32_t addr, uint32_t width, uint32_t *write_addr,
@@ -841,6 +851,282 @@ static void test_ge_fb_direct_access(void) {
            "colour accesses that overlap the depth surface keep the accessor path");
 }
 
+/* RGB-only clears (#3492). fill_sprite writes an eligible one in place (fill_rect_clear_rgb8888)
+ * and composes every other one pixel by pixel; both must leave the bytes and counts the
+ * composition gives. Each scenario seeds the first four rows of its target, clears the 2x2
+ * pixels (1..2, 1..2) with colour writes on and alpha writes off, and checks every seeded byte:
+ * each cleared pixel takes the sprite's RGB and keeps its own alpha, and nothing else changes.
+ * The others pin the rules that send a clear back to the composition: an armed last-writer
+ * probe sees each store, a colour mask keeps its component, dithering moves the colour, a
+ * scissor clips the rectangle's last or first corner, a 16-bit target keeps 16-bit pixels,
+ * and a dirty depth surface that overlaps the second row is written back before that row's
+ * colour store and dropped after it, so a later write-back cannot restore the old bytes. */
+enum {
+    RGB_CLEAR, RGB_CLEAR_WATCHED, RGB_CLEAR_MASKED, RGB_CLEAR_DITHERED, RGB_CLEAR_CLIPPED,
+    RGB_CLEAR_CLIPPED_LOW, RGB_CLEAR_5551, RGB_CLEAR_DEPTH_ALIAS, RGB_CLEAR_SCENARIOS
+};
+
+static void test_ge_rgb_only_clear(void) {
+    static const char *const names[RGB_CLEAR_SCENARIOS] = {
+        "rgb_clear", "rgb_clear_watched", "rgb_clear_masked", "rgb_clear_dithered",
+        "rgb_clear_clipped", "rgb_clear_clipped_low", "rgb_clear_5551", "rgb_clear_depth_alias",
+    };
+    const uint32_t stride = 512u;
+    const uint32_t color = 0x80775533u;           /* r 0x33, g 0x55, b 0x77, alpha 0x80 */
+    const uint32_t rgb_mask = 0x0000FF00u;
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x500u;
+    uint32_t vertex = depth_test_vertex(sprite, 1u, 1u, 0u, color);
+    (void)depth_test_vertex(vertex, 3u, 3u, 0u, color);
+    const int old_twin = ge_twin_mode();
+    ge_twin_set_mode(0);
+    extern unsigned long g_list_writes, g_list_nonblack, g_list_clearpx;
+
+    for (unsigned i = 0; i < RGB_CLEAR_SCENARIOS; i++) {
+        const char *scenario = names[i];
+        /* The alias target sits 0x1000 below the depth surface at 0x04110000 (zbw 512, whose
+         * span starts there), so row 1 is clear of it and row 2 inside it. */
+        const uint32_t fb = i == RGB_CLEAR_DEPTH_ALIAS ? 0x0410F000u : 0x04000000u;
+        const uint32_t mask = i == RGB_CLEAR_MASKED ? rgb_mask : 0u;
+        const int wide = i != RGB_CLEAR_5551;
+        /* The first and last cleared column and row. */
+        const unsigned lo = i == RGB_CLEAR_CLIPPED_LOW ? 2u : 1u, hi = i == RGB_CLEAR_CLIPPED ? 1u : 2u;
+        const unsigned cleared = (hi - lo + 1u) * (hi - lo + 1u);
+        const int add = i == RGB_CLEAR_DITHERED ? 3 : 0;          /* every dither matrix entry */
+        uint8_t expected[4u * 512u * 4u];
+        for (unsigned b = 0; b < sizeof expected; b++)
+            expected[b] = (uint8_t)(0x5Au ^ (b * 37u) ^ (b >> 7));
+        memcpy(SR_HOST(fb), expected, sizeof expected);
+        const int r = 0x33 + add, g = 0x55 + add, bl = 0x77 + add;
+        for (unsigned y = lo; y <= hi; y++) {
+            for (unsigned x = lo; x <= hi; x++) {
+                if (wide) {
+                    uint32_t old;
+                    memcpy(&old, expected + 4u * (y * stride + x), 4);
+                    const uint32_t rgb = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)bl << 16);
+                    const uint32_t value = (old & (0xFF000000u | mask)) | (rgb & ~mask);
+                    memcpy(expected + 4u * (y * stride + x), &value, 4);
+                } else {
+                    uint16_t old;
+                    memcpy(&old, expected + 2u * (y * stride + x), 2);
+                    const uint16_t value = (uint16_t)((r >> 3) | ((g >> 3) << 5) | ((bl >> 3) << 10) |
+                                                      (old & 0x8000u));
+                    memcpy(expected + 2u * (y * stride + x), &value, 2);
+                }
+            }
+        }
+        s_pc = LIST_FB_DIRECT;
+        W(0x10, 0x080000u);
+        W(0x9C, fb & 0x00FFFFFFu);
+        W(0x9D, stride);
+        W(0xD2, wide ? 3u : 1u);                                  /* 8888, or 5551 */
+        W(0xD4, i == RGB_CLEAR_CLIPPED_LOW ? (2u << 10) | 2u : 0u);
+        W(0xD5, i == RGB_CLEAR_CLIPPED ? (1u << 10) | 1u : (271u << 10) | 479u);
+        W(0x23, 0u);
+        W(0x20, i == RGB_CLEAR_DITHERED ? 1u : 0u);               /* dithering */
+        for (uint32_t row = 0; row < 4u; row++)
+            W(0xE2 + row, i == RGB_CLEAR_DITHERED ? 0x3333u : 0u);
+        W(0xE8, mask);
+        W(0xE9, 0u);
+        if (i == RGB_CLEAR_DEPTH_ALIAS) {
+            W(0x9E, 0x110000u);
+            W(0x9F, 512u);
+        }
+        W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+        /* Clear mode with colour writes; the alias scenario also clears depth, which leaves
+         * the depth surface installed and dirty when the colour pixels are written. */
+        W(0xD3, i == RGB_CLEAR_DEPTH_ALIAS ? 0x501u : 0x101u);
+        prim(6u, 2u, sprite);
+        W(0xD3, 0u);
+        W(0x20, 0u);
+        W(0x0C, 0u);
+
+        const uint32_t first = fb + (stride + 1u) * 4u;
+        s_clear_watch_addr = i == RGB_CLEAR_WATCHED ? first : 0u;
+        s_clear_watch_writes = 0;
+        s_clear_watch_value = 0;
+        g_sr_last_writer_enabled = s_clear_watch_addr != 0u;
+        unsigned long long direct0, accessor0, direct1, accessor1;
+        const unsigned long pixels0 = g_ge_pixels;
+        ge_fb_access_counts(&direct0, &accessor0);
+        expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "clear list did not reach END");
+        ge_fb_access_counts(&direct1, &accessor1);
+        g_sr_last_writer_enabled = 0;
+        s_clear_watch_addr = 0;
+        /* A depth surface still installed and dirty would be written back here, over the
+         * second row's new colour. */
+        expect(ge_zbuf_materialize_current(), scenario, "depth write-back failed");
+        expect(memcmp(SR_HOST(fb), expected, sizeof expected) == 0, scenario,
+               "the clear wrote other bytes than the composition gives");
+        expect(g_list_writes == cleared && g_list_nonblack == cleared && g_list_clearpx == cleared &&
+               g_ge_pixels - pixels0 == cleared,
+               scenario, "the clear did not count each written pixel once");
+        /* Each cleared pixel is one load and one store of the colour target. */
+        const unsigned long long direct = direct1 - direct0, accessor = accessor1 - accessor0;
+        if (i == RGB_CLEAR_WATCHED)
+            expect(direct == 0u && accessor == 2u * cleared, scenario,
+                   "a watched clear bypassed the guest accessors");
+        else if (i == RGB_CLEAR_DEPTH_ALIAS)
+            /* Pixel (1, 2) is the first access inside the dirty surface: it takes the
+             * accessors, which write the depth back and drop it, and (2, 2) is then direct. */
+            expect(direct == 2u * cleared - 2u && accessor == 2u, scenario,
+                   "a colour access inside the dirty depth surface did not take the accessors");
+        else
+            expect(direct == 2u * cleared && accessor == 0u, scenario,
+                   "an unobserved clear did not stay in place");
+        expect(s_clear_watch_writes == (i == RGB_CLEAR_WATCHED ? cleared : 0u), scenario,
+               "the clear bypassed the last-writer observer");
+        if (i == RGB_CLEAR_WATCHED) {
+            uint32_t composed;
+            memcpy(&composed, expected + 4u * (stride + 1u), 4);
+            expect(s_clear_watch_value == composed, scenario,
+                   "the last-writer observer did not receive the composed pixel");
+        }
+    }
+    ge_twin_set_mode(old_twin);
+}
+
+/* With the host twin on (#2050), an RGB-only clear is composed pixel by pixel, so the twin
+ * takes every cleared pixel. A dithered sprite leaves the guest's pixels C + 3 and the twin's
+ * C; a clear to exactly C + 3 writes the same guest bytes, and the twin must then show C + 3,
+ * not its old C, whose witness those bytes still match. */
+static void test_ge_rgb_clear_twin(void) {
+    const char *scenario = "rgb_clear_twin";
+    const uint32_t fb = 0x04000000u, stride = 512u;
+    /* Alpha stays 0: the seeded pixels hold 0 and neither list writes alpha. */
+    const uint32_t twin_before = 0x00404040u, dithered = 0x00434343u;
+    const int old_twin = ge_twin_mode();
+    if (ge_twin_set_mode(1) != 1) {
+        expect(0, scenario, "the host twin did not turn on");
+        ge_twin_set_mode(old_twin);
+        return;
+    }
+    memset(SR_HOST(fb), 0, 4u * stride * 4u);
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x600u, clear = VRAM_TEST_VERTS + 0x680u;
+    uint32_t vertex = depth_test_vertex(sprite, 1u, 1u, 0u, twin_before);
+    (void)depth_test_vertex(vertex, 3u, 3u, 0u, twin_before);
+    vertex = depth_test_vertex(clear, 1u, 1u, 0u, dithered);
+    (void)depth_test_vertex(vertex, 3u, 3u, 0u, dithered);
+
+    for (int pass = 0; pass < 2; pass++) {
+        s_pc = LIST_FB_DIRECT;
+        W(0x10, 0x080000u);
+        W(0x9C, fb & 0x00FFFFFFu);
+        W(0x9D, stride);
+        W(0xD2, 3u);
+        W(0xD4, 0u);
+        W(0xD5, (271u << 10) | 479u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+        W(0xE8, 0u);
+        W(0xE9, 0u);
+        W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+        if (pass == 0) {
+            W(0x20, 1u);
+            for (uint32_t row = 0; row < 4u; row++) W(0xE2 + row, 0x3333u);   /* +3 everywhere */
+            prim(6u, 2u, sprite);
+            W(0x20, 0u);
+        } else {
+            W(0xD3, 0x101u);
+            prim(6u, 2u, clear);
+            W(0xD3, 0u);
+        }
+        W(0x0C, 0u);
+        expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "list did not reach END");
+        uint32_t guest, shown[4] = { 0 };
+        memcpy(&guest, SR_HOST(fb + 4u * (2u * stride + 2u)), 4);
+        expect(guest == dithered, scenario, "the guest pixel is not the dithered colour");
+        expect(ge_twin_present_row(fb, 3, stride, 2, shown, 4) && shown[1] == shown[2],
+               scenario, "the twin row was not presented");
+        if (pass == 0)
+            expect(shown[2] == twin_before, scenario, "the twin did not keep the undithered colour");
+        else
+            expect(shown[2] == dithered, scenario, "the twin kept its colour from before the clear");
+    }
+    ge_twin_set_mode(old_twin);
+}
+
+static uint16_t raw_depth_word(uint32_t address) {
+    uint16_t value;
+    memcpy(&value, SR_HOST(address), sizeof value);
+    return value;
+}
+
+/* A dirty depth owner flushes on intersection with its half-open XOR span. Rebinding to a
+ * different base and stride must drop the old span, including when adopting a linear depth
+ * buffer externally. A CPU mirror write must invalidate and reload the installed owner. */
+static void test_ge_zbuf_installed_span(void) {
+    const char *scenario = "zbuf_installed_span";
+    const uint32_t a = 0x04060018u, b = 0x04160018u;
+    const uint32_t word_a = a ^ 0x2040u, word_b = b ^ 0x2040u;
+    const GeState seed = { .zbp = a, .zbw = 256u };
+    static const uint16_t seed_depth[272u * 512u];
+    ge_replay_restore(&seed, seed_depth);
+    MEM_W16(word_a, 0x1280u);
+    MEM_W16(word_b, 0x3490u);
+
+    uint16_t *depth = ge_zbuf_ptr();
+    expect(depth && depth[0] == 0x1280u, scenario, "initial depth owner did not load");
+    if (!depth) return;
+    depth[0] = 0x56A0u;
+    ge_zbuf_note_external_write();
+
+    uint32_t first = 0, end = 0;
+    if (!ge_zbuf_guest_span_bounds(a, 256u, &first, &end)) {
+        expect(0, scenario, "fixture depth span was refused");
+        return;
+    }
+    sr_ge_vram_read_prepare(first, 0);
+    sr_ge_vram_read_prepare(first - 1u, 1u);
+    sr_ge_vram_read_prepare(end, 2u);
+    expect(g_sr_vram_read_pending && raw_depth_word(word_a) == 0x1280u, scenario,
+           "an empty or touching range flushed the depth owner");
+    sr_ge_vram_read_prepare(first - 1u, 2u);
+    expect(!g_sr_vram_read_pending && raw_depth_word(word_a) == 0x56A0u, scenario,
+           "a range intersecting the first byte did not flush depth");
+
+    GeState *live = ge_state_ptr();
+    live->zbp = b;
+    live->zbw = 128u;
+    ge_state_note_external_write();
+    depth = ge_zbuf_ptr();
+    expect(depth && depth[0] == 0x3490u, scenario, "depth owner did not reload after rebind");
+    if (!depth) return;
+    /* Mark the rebound depth owner dirty through the rasterizer. Calling external-write
+     * adoption here would publish a new span and hide a broken normal rebind. */
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x580u;
+    uint32_t vertex = depth_test_vertex(sprite, 0u, 0u, 0x78B0u, 0u);
+    (void)depth_test_vertex(vertex, 1u, 1u, 0x78B0u, 0u);
+    s_pc = LIST_FB_DIRECT;
+    W(0x10, 0x080000u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xE7, 0u);
+    W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+    W(0xD3, 0x401u);
+    prim(6u, 2u, sprite);
+    W(0xD3, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_FB_DIRECT, 0) == 0 && depth[0] == 0x78B0u, scenario,
+           "the depth-only clear did not dirty the rebound owner");
+    sr_ge_vram_read_prepare(word_a, 2u);
+    expect(raw_depth_word(word_b) == 0x3490u && g_sr_vram_read_pending, scenario,
+           "a read of the old owner's span flushed the rebound owner");
+
+    MEM_W16(b + 0x00200000u, 0x9AC0u);
+    depth = ge_zbuf_ptr();
+    expect(depth && depth[0] == 0x9AC0u && raw_depth_word(word_b) == 0x9AC0u, scenario,
+           "the mirrored CPU write did not invalidate and reload the rebound owner");
+
+    live->zbp = a;
+    live->zbw = 256u;
+    ge_state_note_external_write();
+    ge_zbuf_note_external_write();
+    sr_ge_vram_read_prepare(word_b, 2u);
+    expect(g_sr_vram_read_pending && raw_depth_word(word_a) == 0x56A0u, scenario,
+           "external adoption kept the old owner's span");
+    expect(MEM_R16(a + 0x00200000u) == 0x9AC0u && !g_sr_vram_read_pending, scenario,
+           "the adopted depth layout did not publish the linear depth data");
+}
+
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV
  * register writes followed by a VAP submit. VAP bit 10:8 names PRIM type 0-6,
  * or 7 to continue the previous stream; bits 23:11 carry the primitive flags
@@ -1481,6 +1767,65 @@ static void test_ge_wide_fill(void) {
     test_ge_wide_capture(on);
     free(off);
     free(on);
+}
+
+/* An RGB-only clear (#3492) that touches the screen's left edge, 32 pixels wide and 16 rows
+ * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
+ * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
+ * Fill off leaves, beyond the sprite's 32 columns too. */
+static void test_ge_wide_rgb_clear(void) {
+    const char *scenario = "wide_rgb_clear";
+    const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
+    uint8_t *frames[2] = { (uint8_t *)malloc(WIDE_VRAM_SIZE), (uint8_t *)malloc(WIDE_VRAM_SIZE) };
+    const int old_twin = ge_twin_mode();
+    ge_twin_set_mode(0);
+    for (int on = 0; on < 2 && frames[0] && frames[1]; on++) {
+        memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+        expect(ge_wide_set_wing(on ? WIDE_D : 0) == (on ? WIDE_D : 0), scenario,
+               "the wing width is taken as given");
+        ge_wide_note_display(WIDE_FB);
+        s_pc = LIST_WIDE;
+        s_wide_vc = WIDE_VERTS;
+        W(0x10, 0x080000u);
+        W(0x13, 0u);
+        W(0x9C, WIDE_FB & 0x00FFFFFFu);
+        W(0x9D, 512u);
+        W(0xD2, 3u);
+        W(0xD4, 0u);
+        W(0xD5, (271u << 10) | 479u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+        W(0xE8, 0u);
+        W(0xE9, 0u);
+        const uint32_t at = s_wide_vc;
+        wide_vtx(WIDE_BG, 0.0f, 0.0f);
+        wide_vtx(WIDE_BG, 32.0f, 16.0f);
+        W(0xD3, 0x101u);                       /* clear colour, keep alpha */
+        W(0x12, through);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (6u << 16) | 2u);
+        W(0xD3, 0u);
+        W(0x0C, 0u);
+        expect(ge_run_list(LIST_WIDE, 0) == 0, scenario, "list did not reach END");
+        memcpy(frames[on], SR_HOST(WIDE_VRAM), WIDE_VRAM_SIZE);
+    }
+    if (frames[0] && frames[1]) {
+        const uint32_t *frame = (const uint32_t *)frames[0];
+        expect(frame[15u * 512u + 31u] == (WIDE_BG & 0x00FFFFFFu) && frame[32u] == 0u &&
+               frame[16u * 512u] == 0u, scenario, "the clear did not cover exactly its rectangle");
+        const uint32_t *canvas = ge_wide_canvas(WIDE_FB, NULL);
+        expect(ge_wide_drawn(WIDE_FB) && canvas &&
+               canvas[15u * GE_WIDE_CANVAS_W + WIDE_D - 1u] == (WIDE_BG & 0x00FFFFFFu) &&
+               canvas[15u * GE_WIDE_CANVAS_W + WIDE_D] == 0u, scenario,
+               "the left wing does not hold the clear");
+        expect(memcmp(frames[0], frames[1], WIDE_VRAM_SIZE) == 0, scenario,
+               "the wing pass wrote guest VRAM");
+    } else {
+        expect(0, scenario, "no memory");
+    }
+    ge_wide_set_wing(0);
+    ge_twin_set_mode(old_twin);
+    free(frames[0]);
+    free(frames[1]);
 }
 
 /* The GE clock charges a sprite for the columns ge.c rasterizes (#2193): on a 512 stride a
@@ -5446,6 +5791,7 @@ int main(int argc, char **argv) {
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();
+    test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_aa_lines();
@@ -5596,6 +5942,9 @@ int main(int argc, char **argv) {
     test_ge_list_window_depth();
     test_ge_list_window_backend();
     test_ge_vertex_cache_benchmark();
+    test_ge_zbuf_installed_span();
+    test_ge_rgb_only_clear();
+    test_ge_rgb_clear_twin();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,
