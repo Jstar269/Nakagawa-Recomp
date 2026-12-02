@@ -424,6 +424,8 @@ class ShortcutRefusalThroughMainTests(unittest.TestCase):
         status, err, staging, writer, recorder = self._run("--desktop-shortcut", "--start-menu-shortcut")
         self.assertEqual(status, 1)
         self.assertIn("INSTALL_SHORTCUT_OTHER_COPY", err)
+        # A default build says what it always said (#3395 keeps the default's wording).
+        self.assertIn("already starts another copy of Nakagawa (", err)
         staging.assert_not_called()
         writer.assert_not_called()
         recorder.assert_not_called()

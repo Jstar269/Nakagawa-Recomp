@@ -213,6 +213,24 @@ class IdentityRulesTests(unittest.TestCase):
         for word in words:
             self.assertNotRegex(word.replace('\\"', ""), r"[^A-Za-z0-9._+=-]", word)
 
+    def test_each_validated_pair_has_its_own_key(self):
+        """Two display names that differ only by a space and an underscore, or by letter case,
+        get different keys (the Make stamp is named by it); the default build has none."""
+        keys = {name: build_profile.app_identity_key(build_profile.app_identity(name, "Example.Fold"))
+                for name in ("Example Fold", "Example_Fold", "Example fold", "Example Fold 2")}
+        self.assertEqual(len(set(keys.values())), len(keys), keys)
+        for key in keys.values():
+            self.assertRegex(key, r"\A[0-9a-f]{16}\Z")
+        self.assertEqual(keys["Example Fold"],
+                         build_profile.app_identity_key(build_profile.app_identity("Example Fold", "Example.Fold")))
+        self.assertNotEqual(keys["Example Fold"],
+                            build_profile.app_identity_key(build_profile.app_identity("Example Fold", "Example.Fold2")))
+        self.assertEqual(build_profile.app_identity_key(build_profile.app_identity(None, None)), "")
+
+    def test_messages_call_a_default_build_nakagawa_and_a_renamed_one_by_its_name(self):
+        self.assertEqual(build_profile.app_prose_name(build_profile.app_identity(None, None)), "Nakagawa")
+        self.assertEqual(build_profile.app_prose_name(build_profile.app_identity(FORK_NAME, FORK_ID)), FORK_NAME)
+
     def test_the_subcommand_answers_make_cmake_and_json(self):
         tool = [sys.executable, str(TOOLS / "build_profile.py"), "app-identity"]
         fork = ["--name", FORK_NAME, "--id", FORK_ID]
@@ -222,7 +240,9 @@ class IdentityRulesTests(unittest.TestCase):
                                   env=_identity_env(None, None))
 
         self.assertEqual(run("--format", "make").stdout.strip(), "OK")
-        self.assertTrue(run("--format", "make", *fork).stdout.startswith("OK -DNK_APP_NAME="))
+        answer = run("--format", "make", *fork).stdout.split()
+        self.assertEqual(answer[:2], ["OK", build_profile.app_identity_key(build_profile.app_identity(FORK_NAME, FORK_ID))])
+        self.assertTrue(answer[2].startswith("-DNK_APP_NAME="))
         refused = run("--format", "make", "--name", FORK_NAME)
         self.assertEqual(refused.returncode, 0, "make reads the refusal from the output")
         self.assertTrue(refused.stdout.startswith("ERROR APP_IDENTITY_INCOMPLETE: "))
@@ -323,6 +343,8 @@ class OnePlaceTests(unittest.TestCase):
         self.assertIn("AppId={{{#AppIdGuid}}\n", script)
         self.assertIn("Uninstall\\{{#AppIdGuid}}_is1'", script)
         self.assertIn("ExpandConstant('{localappdata}') + '\\{#DataFolder}'", script)
+        self.assertIn("#ifndef OtherCopyName\n  #error OtherCopyName is required", script)
+        self.assertIn("already starts another copy of {#OtherCopyName} (", script)
 
     def test_the_licence_and_credit_text_names_the_upstream_in_every_build(self):
         text = _source("src/ui/nk_ui_text.h")
@@ -373,7 +395,8 @@ class ReleaseToolsTests(unittest.TestCase):
         self.assertIn('VALUE "FileDescription", "Nakagawa Recomp"\n', report["rc"])
         self.assertEqual(report["defines"], {
             "AppName": "Nakagawa Recomp", "AppUserModelID": "Nakagawa.Recomp",
-            "AppIdGuid": "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02", "DataFolder": "Nakagawa"})
+            "AppIdGuid": "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02", "DataFolder": "Nakagawa",
+            "OtherCopyName": "Nakagawa"})
         self.assertEqual(report["verify"], [
             "Nakagawa Recomp", "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02", "Nakagawa",
             "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{A37F65B8-FB5B-41BB-AC7B-3700FE43CB02}_is1"])
@@ -390,7 +413,8 @@ class ReleaseToolsTests(unittest.TestCase):
         self.assertIn('VALUE "ProductName", "Example Fork 2"\n', report["rc"])
         self.assertIn('VALUE "FileDescription", "Example Fork 2"\n', report["rc"])
         self.assertEqual(report["defines"], {
-            "AppName": FORK_NAME, "AppUserModelID": FORK_ID, "AppIdGuid": guid, "DataFolder": FORK_ID})
+            "AppName": FORK_NAME, "AppUserModelID": FORK_ID, "AppIdGuid": guid, "DataFolder": FORK_ID,
+            "OtherCopyName": FORK_NAME})
         self.assertEqual(report["verify"], [
             FORK_NAME, guid, FORK_ID,
             "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{" + guid + "}_is1"])
@@ -407,12 +431,23 @@ class ReleaseToolsTests(unittest.TestCase):
                 "Path('o'), 1793900000)))")
         default = _python(code).stdout.splitlines()
         for expected in ("/DAppName=Nakagawa Recomp", "/DAppUserModelID=Nakagawa.Recomp", "/DDataFolder=Nakagawa",
-                         "/DAppIdGuid=A37F65B8-FB5B-41BB-AC7B-3700FE43CB02"):
+                         "/DAppIdGuid=A37F65B8-FB5B-41BB-AC7B-3700FE43CB02", "/DOtherCopyName=Nakagawa"):
             self.assertIn(expected, default)
         renamed = _python(code, FORK_NAME, FORK_ID).stdout.splitlines()
-        for expected in ("/DAppName=Example Fork 2", "/DAppUserModelID=Example.Fork", "/DDataFolder=Example.Fork"):
+        for expected in ("/DAppName=Example Fork 2", "/DAppUserModelID=Example.Fork", "/DDataFolder=Example.Fork",
+                         "/DOtherCopyName=Example Fork 2"):
             self.assertIn(expected, renamed)
         self.assertFalse([part for part in renamed if "Nakagawa" in part and part.startswith("/DApp")])
+
+    def test_a_renamed_build_says_its_own_name_when_a_shortcut_belongs_to_another_copy(self):
+        code = ("import sys, tempfile; sys.path.insert(0, 'tools'); from pathlib import Path; "
+                "from unittest import mock; import stage_install; d = Path(tempfile.mkdtemp()); "
+                "link = d / 'x.lnk'; link.write_bytes(b'lnk'); other = d / 'other.exe'; other.write_bytes(b'MZ'); "
+                "mock.patch.object(stage_install, 'read_shortcut_target', return_value=str(other)).start()\n"
+                "try:\n    stage_install._check_shortcut_not_another_copys(link, d / 'install')\n"
+                "except stage_install.InstallError as exc:\n    print(exc)")
+        self.assertIn("already starts another copy of Example Fork 2 (", _python(code, FORK_NAME, FORK_ID).stdout)
+        self.assertIn("already starts another copy of Nakagawa (", _python(code).stdout)
 
     def test_a_bad_environment_stops_each_tool_by_name(self):
         for module in ("stage_install", "make_app_icon"):
@@ -465,7 +500,7 @@ class BuildSystemTextTests(unittest.TestCase):
     def test_the_makefile_adds_nothing_unless_the_build_is_renamed(self):
         makefile = _source("Makefile")
         start = makefile.index("NK_APP_NAME_SETTING :=")
-        guard = "ifneq ($(strip $(NK_APP_NAME_SETTING)$(NK_APP_ID_SETTING)),)\n"
+        guard = "ifneq ($(NK_APP_NAME_SETTING)$(NK_APP_ID_SETTING),)\n"
         self.assertIn(guard, makefile)
         body = makefile[makefile.index(guard):]
         for line in ("override CFLAGS += $(NK_APP_IDENTITY_FLAGS)", "export NK_APP_NAME :=", "export NK_APP_ID :=",
@@ -530,7 +565,8 @@ class MakefileTests(unittest.TestCase):
                 self.assertEqual(values["NK_APP_IDENTITY_FLAGS"], expected)
                 self.assertIn("$(NK_APP_IDENTITY_FLAGS)", values["CFLAGS"])
                 self.assertIn("$(NK_APP_IDENTITY_FLAGS)", values["PLAYER_NK_UI_DEFS"])
-                self.assertTrue(values["PLAYER_IDENTITY_STAMP"].endswith("-Example.Fork-Example_Fork_2"))
+                key = build_profile.app_identity_key(build_profile.app_identity(FORK_NAME, FORK_ID))
+                self.assertTrue(values["PLAYER_IDENTITY_STAMP"].endswith(f"-Example.Fork-{key}"))
                 self.assertEqual((values["NK_APP_NAME"], values["NK_APP_ID"]), (FORK_NAME, FORK_ID))
 
     def test_app_name_and_app_id_in_the_environment_do_not_rename_the_build(self):
@@ -540,6 +576,56 @@ class MakefileTests(unittest.TestCase):
         self.assertEqual(code, 0, output[-2000:])
         self.assertNotIn("NK_APP_IDENTITY_FLAGS", values)
         self.assertNotIn("NK_APP_IDENTITY", values["CFLAGS"])
+
+    def test_each_display_name_has_its_own_player_stamp(self):
+        """Names that differ only by a space and an underscore, or by case, must not share the
+        stamp the player and the Windows version resource are rebuilt from (#3498 review)."""
+        stamps = {}
+        for name in ("Example Fold", "Example_Fold", "Example fold"):
+            code, values, output = self._database(f"APP_NAME={name}", "APP_ID=Example.Fold")
+            self.assertEqual(code, 0, output[-2000:])
+            stamps[name] = values["PLAYER_IDENTITY_STAMP"]
+        self.assertEqual(len(set(stamps.values())), 3, stamps)
+        self.assertEqual(len({stamp.lower() for stamp in stamps.values()}), 3,
+                         "a file system that ignores case would merge two stamps")
+
+    def test_a_second_name_in_the_same_build_root_is_not_up_to_date(self):
+        """Two successive renamed builds in one build folder: after the first name's stamp is
+        made, the second name's is still to be made, so its resources are rebuilt."""
+        # The stamp is named after the commit and date too, which a "help" parse does not look up:
+        # both are fixed, so the parse and the build name the same file.
+        fixed = ("SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567", "SR_SOURCE_DATE_EPOCH=1764000000")
+        first = ("APP_NAME=Example Fold", "APP_ID=Example.Fold", *fixed)
+        second = ("APP_NAME=Example_Fold", "APP_ID=Example.Fold", *fixed)
+        _code, values, output = self._database(*first)
+        stamp = values["PLAYER_IDENTITY_STAMP"]
+        made = subprocess.run([self.make, "--no-print-directory", f"BUILD_ROOT={self.build_root.as_posix()}",
+                               *first, stamp], cwd=ROOT, env=_identity_env(None, None),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.assertTrue(Path(stamp).is_file())
+        _code, values, output = self._database(*second)
+        next_stamp = values["PLAYER_IDENTITY_STAMP"]
+        asked = subprocess.run([self.make, "--no-print-directory", "-q", f"BUILD_ROOT={self.build_root.as_posix()}",
+                                *second, next_stamp], cwd=ROOT, env=_identity_env(None, None),
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(asked.returncode, 1, "the second name's stamp must not be up to date")
+
+    def test_a_dollar_sign_or_a_blank_setting_is_refused_by_name(self):
+        """Make reads each setting as written: a "$" is not taken for a variable, and a setting
+        that is given but holds nothing never means the default build."""
+        cases = [
+            (("APP_NAME=Example$Fold", "APP_ID=Example.Fold"), "APP_IDENTITY_INVALID_CHARACTER"),
+            (("APP_NAME=Example $(SHELL) Fold", "APP_ID=Example.Fold"), "APP_IDENTITY_INVALID_CHARACTER"),
+            (("APP_NAME=",), "APP_NAME_INVALID_SHAPE"),
+            (("APP_NAME= ",), "APP_NAME_INVALID_SHAPE"),
+            (("APP_NAME=Example Fold", "APP_ID= "), "APP_ID_INVALID_SHAPE"),
+        ]
+        for settings, code_name in cases:
+            with self.subTest(settings=settings):
+                code, _values, output = self._database(*settings)
+                self.assertNotEqual(code, 0)
+                self.assertRegex(output, rf"\*\*\* {code_name}: ")
 
     def test_make_stops_by_name_on_a_pair_it_cannot_use(self):
         cases = [

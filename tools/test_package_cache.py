@@ -441,6 +441,59 @@ class PackageCacheTests(unittest.TestCase):
                     with self.assertRaises(package_cache.PackageCacheError):
                         package_cache._validate_source_iso_path(path, "test")
 
+    def test_cache_key_names_the_exact_app_identity(self) -> None:
+        # A renamed build (#3395) compiles its display name into every window caption and two
+        # names may share one application ID, so one package folder: the native key tells the
+        # exact pairs apart, and a default build's key stays what it was.
+        default = package_cache.native_compile_flags(environment={})
+        self.assertNotIn("APP_IDENTITY", default)
+        self.assertEqual(
+            package_cache.native_compile_flags(environment={"NK_APP_NAME": "", "NK_APP_ID": ""}),
+            default,
+        )
+        spaced = package_cache.native_compile_flags(
+            environment={"NK_APP_NAME": "Example Port", "NK_APP_ID": "Example.Port"}
+        )
+        underscored = package_cache.native_compile_flags(
+            environment={"NK_APP_NAME": "Example_Port", "NK_APP_ID": "Example.Port"}
+        )
+        self.assertEqual(len({default, spaced, underscored}), 3)
+        renamed = package_cache.compare_cache_keys(
+            self.key(compile_flags=underscored), self.key(compile_flags=spaced)
+        )
+        self.assertEqual(renamed.action, "native-recompile")
+        self.assertIn("native:compile_flags", renamed.reasons)
+        self.assertTrue(renamed.generated_c_reusable)
+        self.assertEqual(
+            package_cache.compare_cache_keys(
+                self.key(compile_flags=default), self.key(compile_flags=spaced)
+            ).action,
+            "native-recompile",
+        )
+
+        # The CLI's own key (what its reuse branch compares with the package already in the
+        # one destination the shared application ID gives both names): the second name is
+        # never "reuse".
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN",
+            executable_sha256="2" * 64,
+            modules=[],
+        )
+
+        def cli_key(name: str):
+            with mock.patch.dict(os.environ, {"NK_APP_NAME": name, "NK_APP_ID": "Example.Port"}):
+                return nk_cli._current_package_cache_key(
+                    manifest, manifest_path, "2" * 64, None, None, identity
+                )
+
+        built, current = cli_key("Example Port"), cli_key("Example_Port")
+        self.assertEqual(package_cache.compare_cache_keys(built, built).action, "reuse")
+        self.assertEqual(package_cache.compare_cache_keys(built, current).action, "native-recompile")
+
     def test_cache_key_differs_by_public_safe_mode(self) -> None:
         key_public = self.key(compile_flags=package_cache.native_compile_flags(public_safe=True))
         key_private = self.key(compile_flags=package_cache.native_compile_flags(public_safe=False))

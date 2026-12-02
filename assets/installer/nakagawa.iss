@@ -49,6 +49,9 @@
 #ifndef DataFolder
   #error DataFolder is required (the player's folder under %LOCALAPPDATA%, NK_APP_DATA_FOLDER)
 #endif
+#ifndef OtherCopyName
+  #error OtherCopyName is required (what the messages call the program: Nakagawa, or a renamed build's name)
+#endif
 ; The shortcut's name. Only tests override it (/DShortcutName=..., build_installer.build_installer's extra_defines), so
 ; a trial install on a PC that has the real shortcut never replaces or removes it. The other test-only define is
 ; TestProbe (the end of [Code]); a release build defines neither.
@@ -243,7 +246,7 @@ begin
   if (Target = '') and WizardIsTaskSelected('desktopicon') then
     Target := OtherCopyShortcutTarget(ExpandConstant('{userdesktop}\{#ShortcutName}.lnk'));
   if Target <> '' then
-    Result := 'A shortcut named {#ShortcutName} already starts another copy of {#AppName} (' + Target + '). Installing here would replace it, and removing either copy later would remove the shortcut of the other. Uninstall or delete that copy and its shortcut, then run Setup again.';
+    Result := 'A shortcut named {#ShortcutName} already starts another copy of {#OtherCopyName} (' + Target + '). Installing here would replace it, and removing either copy later would remove the shortcut of the other. Uninstall or delete that copy and its shortcut, then run Setup again.';
 end;
 
 { Upgrading in place. Inno Setup overwrites the files the new package carries but leaves the ones an earlier release

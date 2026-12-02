@@ -317,10 +317,21 @@ override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED -DPERF_AOT_INSTRUCTIONS=$(PERF_AO
 # NK_APP_NAME and NK_APP_ID in the environment: the names the release tools read, and what
 # a renamed player hands the builds it starts. APP_NAME and APP_ID in the environment are
 # not read, because CI systems export unrelated values under those names.
+#
+# Each is read as written ($(value)), never expanded, so a "$" in it is refused below instead
+# of being taken for a variable; and a value of only spaces is a setting the validator
+# refuses, not "unset".
 # ---------------------------------------------------------------------------
-NK_APP_NAME_SETTING := $(or $(if $(filter command% file override,$(origin APP_NAME)),$(APP_NAME)),$(NK_APP_NAME))
-NK_APP_ID_SETTING := $(or $(if $(filter command% file override,$(origin APP_ID)),$(APP_ID)),$(NK_APP_ID))
-ifneq ($(strip $(NK_APP_NAME_SETTING)$(NK_APP_ID_SETTING)),)
+NK_APP_NAME_SETTING := $(or $(if $(filter command% file override,$(origin APP_NAME)),$(value APP_NAME)),$(value NK_APP_NAME))
+NK_APP_ID_SETTING := $(or $(if $(filter command% file override,$(origin APP_ID)),$(value APP_ID)),$(value NK_APP_ID))
+# Make drops the leading spaces of a command-line value, so APP_NAME=" " arrives empty: a setting
+# that is given but holds nothing is refused by name, never taken for the default build.
+nk_app_identity_blank = $(and $(filter command% file override,$(origin $(1))),$(if $(strip $(value $(1))),,$(1)))
+NK_APP_IDENTITY_BLANK := $(firstword $(call nk_app_identity_blank,APP_NAME) $(call nk_app_identity_blank,APP_ID))
+ifneq ($(NK_APP_IDENTITY_BLANK),)
+$(error $(NK_APP_IDENTITY_BLANK)_INVALID_SHAPE: $(NK_APP_IDENTITY_BLANK) is given but holds only spaces or nothing; leave it out for the default build, or name the build)
+endif
+ifneq ($(NK_APP_NAME_SETTING)$(NK_APP_ID_SETTING),)
 # Nothing but these characters reaches the command line below; build_profile.py checks the rest.
 nk_app_identity_chars := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ + -
 nk_app_identity_strip = $(if $(1),$(call nk_app_identity_strip,$(wordlist 2,$(words $(1)),$(1)),$(subst $(firstword $(1)),,$(2))),$(2))
@@ -335,8 +346,10 @@ endif
 ifneq ($(firstword $(NK_APP_IDENTITY_ANSWER)),OK)
 $(error APP_IDENTITY_UNRESOLVED: "$(PYTHON)" tools/build_profile.py app-identity gave no answer, so APP_NAME and APP_ID cannot be checked; a renamed build is never built with Nakagawa Recomp's identity instead)
 endif
-# Empty when the two settings are the upstream's own values: that is the default build.
-NK_APP_IDENTITY_FLAGS := $(wordlist 2,$(words $(NK_APP_IDENTITY_ANSWER)),$(NK_APP_IDENTITY_ANSWER))
+# A renamed build's answer is "OK <key> <defines>"; the upstream's own two values answer "OK"
+# alone, which is the default build.
+NK_APP_IDENTITY_KEY := $(word 2,$(NK_APP_IDENTITY_ANSWER))
+NK_APP_IDENTITY_FLAGS := $(wordlist 3,$(words $(NK_APP_IDENTITY_ANSWER)),$(NK_APP_IDENTITY_ANSWER))
 ifneq ($(NK_APP_IDENTITY_FLAGS),)
 ifeq ($(NK_TARGET),android)
 $(error APP_IDENTITY_UNSUPPORTED_TARGET: an Android build takes its identity from the Gradle project (applicationId), which APP_NAME and APP_ID do not change)
@@ -347,8 +360,10 @@ override CFLAGS += $(NK_APP_IDENTITY_FLAGS)
 export NK_APP_NAME := $(NK_APP_NAME_SETTING)
 export NK_APP_ID := $(NK_APP_ID_SETTING)
 # Part of the player's identity stamp (mk/pipeline.mk), so the player and the version
-# resources are rebuilt when the build is renamed, and again when it is not.
-NK_APP_IDENTITY_STAMP_SUFFIX := -$(NK_APP_ID_SETTING)-$(subst $(SPACE),_,$(NK_APP_NAME_SETTING))
+# resources are rebuilt when the build is renamed, again when it is not, and for every other
+# pair: the key is the validated pair's (build_profile.app_identity_key), so "Example Port"
+# and "Example_Port", or two spellings that differ only in case, never share a stamp.
+NK_APP_IDENTITY_STAMP_SUFFIX := -$(NK_APP_ID_SETTING)-$(NK_APP_IDENTITY_KEY)
 endif
 endif
 # The extracted HST archive tree has a title-specific extracted-data census

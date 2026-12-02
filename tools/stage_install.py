@@ -119,6 +119,9 @@ try:
 except build_profile.AppIdentityError as _identity_error:
     raise SystemExit(f"stage_install: {_identity_error}") from None
 APP_NAME = APP_IDENTITY.name
+#: What the messages call the program: "Nakagawa" in a default build, the display name in a
+#: renamed one (build_profile.app_prose_name).
+APP_PROSE_NAME = build_profile.app_prose_name(APP_IDENTITY)
 SHORTCUT_NAME = f"{APP_NAME}.lnk"
 APP_USER_MODEL_ID = APP_IDENTITY.user_model_id
 APP_DESKTOP_ID = APP_IDENTITY.desktop_id
@@ -676,7 +679,7 @@ def _check_shortcut_not_another_copys(shortcut: Path, dest: Path) -> None:
     if existing.is_file() and os.path.normcase(os.path.realpath(existing)) != os.path.normcase(
             os.path.realpath(ours)):
         raise InstallError(
-            f"INSTALL_SHORTCUT_OTHER_COPY: {shortcut} already starts another copy of {APP_NAME} ({existing}); "
+            f"INSTALL_SHORTCUT_OTHER_COPY: {shortcut} already starts another copy of {APP_PROSE_NAME} ({existing}); "
             "writing it here would replace that copy's shortcut. Uninstall or delete that copy and its "
             "shortcut first, or choose another shortcut with --shortcut")
 

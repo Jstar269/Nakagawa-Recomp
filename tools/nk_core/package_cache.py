@@ -1233,7 +1233,17 @@ def native_compile_flags(
     flags = "|".join(values)
     # The NaN trap adds -DSR_NAN_TRAP inside the Makefile, where CFLAGS above cannot see it.
     # It is appended only when on, so every untrapped key stays exactly what it was.
-    return flags + "|NAN_TRAP=1" if nan_trap_enabled(env) else flags
+    if nan_trap_enabled(env):
+        flags += "|NAN_TRAP=1"
+    # A renamed build (#3395) compiles its display name and application ID in, from NK_APP_NAME
+    # and NK_APP_ID (the Makefile reads them, and a renamed player hands them to the builds it
+    # starts). Two names with one application ID share the package folder, so the key carries
+    # the exact pair; it is appended only when either is set, so a default build's key stays
+    # exactly what it was.
+    name, app_id = env.get("NK_APP_NAME", ""), env.get("NK_APP_ID", "")
+    if name or app_id:
+        flags += "|APP_IDENTITY=" + json.dumps([name, app_id])
+    return flags
 
 
 def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:

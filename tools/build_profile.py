@@ -234,6 +234,9 @@ APP_NAME_MAX = 64
 APP_ID_MAX = 64
 #: The engine every build is built on. Never a setting: NK_UPSTREAM_NAME in the header.
 UPSTREAM_NAME = "Nakagawa Recomp"
+#: What a default build's messages call the program ("another copy of Nakagawa"); a renamed
+#: build's say its display name (app_prose_name).
+UPSTREAM_PROSE_NAME = "Nakagawa"
 #: The Windows installer's AppId of a renamed build is the UUIDv5 of its APP_ID in this
 #: namespace, so one fork's installers upgrade each other and never another program's.
 INSTALLER_GUID_NAMESPACE = uuid.UUID("dbd41494-7f26-44cc-a6d8-b0ed2e374376")
@@ -408,6 +411,25 @@ def app_identity_from_env(env: Mapping[str, str] | None = None, *,
     """The identity NK_APP_NAME and NK_APP_ID name (the Makefile exports them to its recipes)."""
     env = os.environ if env is None else env
     return app_identity(env.get(APP_NAME_ENV), env.get(APP_ID_ENV), header=header)
+
+
+def app_identity_key(identity: AppIdentity) -> str:
+    """A short lower-case key for exactly this validated pair, "" for a default build.
+
+    The player's identity stamp (the Makefile) is named by it, so two display names that differ
+    only by a space and an underscore, or by letter case on a file system that ignores case,
+    never share a stamp, and a renamed build's version resource is rebuilt for each.
+    """
+    if not identity.renamed:
+        return ""
+    pair = f"{identity.name}\n{identity.user_model_id}".encode("utf-8")
+    return hashlib.sha256(pair).hexdigest()[:16]
+
+
+def app_prose_name(identity: AppIdentity) -> str:
+    """What a message calls the program: "Nakagawa" in a default build, as its messages always
+    did, and the display name in a renamed build."""
+    return identity.name if identity.renamed else UPSTREAM_PROSE_NAME
 
 
 def app_identity_make_flags(identity: AppIdentity) -> str:
@@ -688,8 +710,9 @@ def _app_identity_command(args: argparse.Namespace) -> int:
         sys.stderr.write(f"build_profile: {exc}\n")
         return 2
     if args.format == "make":
-        # "OK" first, so the Makefile can tell "a default build" from "no answer at all".
-        print(f"OK {app_identity_make_flags(identity)}".rstrip())
+        # "OK" first, so the Makefile can tell "a default build" from "no answer at all"; a renamed
+        # build's answer then carries its key (app_identity_key) and its defines.
+        print(f"OK {app_identity_key(identity)} {app_identity_make_flags(identity)}".rstrip())
     elif args.format == "cmake":
         print(";".join(f'{macro}="{value}"' for macro, value in identity.macros()))
     else:

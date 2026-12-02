@@ -239,6 +239,8 @@ def identity_defines() -> dict[str, str]:
         "AppUserModelID": identity.user_model_id,
         "AppIdGuid": identity.installer_guid,
         "DataFolder": identity.data_folder,
+        # What the messages call the program: "Nakagawa" in a default build, as they always did.
+        "OtherCopyName": build_profile.app_prose_name(identity),
     }
 
 
