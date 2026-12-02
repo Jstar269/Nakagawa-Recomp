@@ -138,6 +138,7 @@ static void ge_enqueue_trace_result(CpuState *s, const char *op,
 #define GE_ERROR_LIST_BUSY 0x80000021u /* sceGeListDeQueue on a stalled list; PSP-GE-CONTROL-001, PSP-measured 2026-10-15 (eligible re-run, probe c642039a). On a completed list too: PSP-GE-SYNC-001 ge-list-sync-completed-poll, captured */
 #define GE_ERROR_INVALID_MODE 0x80000107u /* sceGeListSync(qid, 2), sceGeDrawSync(2) and sceGeDrawSync(-1); PSP-GE-SYNC-001 ge-sync-invalid-mode, captured 2026-10-31 */
 #define GE_ERROR_OUT_OF_MEMORY 0x80000022u /* sceGeListEnQueue with all 64 lists in use; uofw src/kd/ge/ge.c _sceGeListEnQueue, UNMEASURED */
+#define GE_ERROR_INVALID_CALLBACK_ID 0x80000100u /* sceGeUnsetCallback with an id outside the 16-entry table; uofw src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED */
 
 /* Park the calling thread until the next GE list transition. Returns 1 to re-read the
  * list table; 0 with *result set when the wait ended without one (a released or
@@ -684,11 +685,20 @@ static uint32_t h_GeListSync(CpuState *s) {
     }
 }
 
+/* sceGeUnsetCallback(cbid): an id outside the 16-entry table, negative ones included, is
+ * refused with 0x80000100 before the table is touched, and an id inside it is cleared and
+ * returns 0 whether or not it was registered (uofw f7b06231 src/kd/ge/ge.c, UNMEASURED).
+ * Unsetting a registered id returning 0 is captured on the PSP-3000 (PSP-NULLCODE-001). */
 static uint32_t h_GeUnsetCallback(CpuState *s) {
     uint32_t cbid = A0;
-    if (cbid < (uint32_t)(sizeof(s_ge_cb) / sizeof(s_ge_cb[0]))) {
-        s_ge_cb[cbid].used = 0;
+    if (cbid >= (uint32_t)(sizeof(s_ge_cb) / sizeof(s_ge_cb[0]))) {
+        if (ge_log_on()) {
+            fprintf(stderr, "sceGeUnsetCallback: cbid=%d refused, 0x%08x\n", (int32_t)cbid,
+                    GE_ERROR_INVALID_CALLBACK_ID);
+        }
+        return GE_ERROR_INVALID_CALLBACK_ID;
     }
+    s_ge_cb[cbid].used = 0;
     if (ge_log_on()) {
         fprintf(stderr, "sceGeUnsetCallback: cbid=%u\n", cbid);
     }

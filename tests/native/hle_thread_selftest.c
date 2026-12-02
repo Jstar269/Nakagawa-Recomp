@@ -40963,6 +40963,68 @@ static void test_ge_depth_bounds_and_through_z_match_psp(void) {
            "a NaN z that stores 0 fails exactly the znan cell");
 }
 
+/* sceGeUnsetCallback refuses an id outside its 16-entry table with 0x80000100, negative ids
+ * included, before it touches the table, and clears an id inside it, registered or not, with
+ * 0 (uofw f7b06231 src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED; PPSSPP's sceGeUnsetCallback
+ * refuses the same ids with the same code). A refused id leaves the registered callbacks as
+ * they were: the next sceGeSetCallback still skips them. */
+static void test_ge_unset_callback_refuses_out_of_range_ids(void) {
+    CpuState cpu;
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    const uint32_t cb_struct = 0x08920000u;
+    for (uint32_t off = 0; off < 16u; off += 4u) MEM_W32(cb_struct + off, 0);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    const uint32_t first = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    const uint32_t second = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    expect(first < 16u && second < 16u && first != second,
+           "two sceGeSetCallback registrations return two distinct ids below 16");
+
+    static const uint32_t refused[] = {16u, 17u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu};
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = refused[i];
+        const uint32_t rc = sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+        snprintf(msg, sizeof msg,
+                 "sceGeUnsetCallback(%d) is refused with 0x80000100 (uofw), got 0x%08x",
+                 (int32_t)refused[i], rc);
+        expect(rc == 0x80000100u, msg);
+    }
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    const uint32_t third = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    expect(third < 16u && third != first && third != second,
+           "after the refused unsets both registered ids stay taken");
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 15u;
+    const uint32_t free_rc = sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    snprintf(msg, sizeof msg,
+             "sceGeUnsetCallback(15), in range and not registered, returns 0, got 0x%08x", free_rc);
+    expect(free_rc == 0u, msg);
+
+    const uint32_t held[] = {first, second, third};
+    for (size_t i = 0; i < sizeof held / sizeof held[0]; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = held[i];
+        expect(sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK) == 0u,
+               "sceGeUnsetCallback of a registered id returns 0 (PSP-NULLCODE-001)");
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    expect(sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK) == (first < second ? first : second),
+           "an unset id is free for the next sceGeSetCallback");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = (first < second ? first : second);
+    (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+}
+
 static void test_ge_guest_sentinel(void) {
     CpuState cpu;
     reset_fixture();
@@ -76604,6 +76666,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_under_psp_callback_dispatch();
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
+    test_ge_unset_callback_refuses_out_of_range_ids();
     test_hle_hot_log_switches_are_cached();
     test_ge_consumed_list_ignores_late_stall_address();
     test_ge_stall_alias_across_call_return();
