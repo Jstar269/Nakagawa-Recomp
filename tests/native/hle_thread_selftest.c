@@ -74093,10 +74093,10 @@ static void test_fbdump_exits_after_a_nextframe_flip(const char *self) {
                        "(the texture dump's finish ran)");
 }
 
-/* Every directory and file under dir, with each file's bytes, appended to out in readdir order. */
-static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, size_t cap) {
-    DIR *d = opendir(dir);
-    if (!d) return;
+/* Every directory and file under the open directory d (at dir), with each file's bytes, appended
+ * to out in readdir order. Each entry is opened once and described from that handle, never
+ * checked by path first (CodeQL cpp/toctou-race-condition). */
+static void gamedata_tree_walk(DIR *d, const char *dir, const char *rel, char *out, size_t cap) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
@@ -74104,25 +74104,39 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
         if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= (int)sizeof(path) ||
             snprintf(sub, sizeof(sub), "%s/%s", rel, de->d_name) >= (int)sizeof(sub))
             continue;
-        struct stat st;
-        if (stat(path, &st) != 0) continue;
         size_t len = strlen(out);
-        if (S_ISDIR(st.st_mode)) {
+        DIR *sd = opendir(path);
+        if (sd) {
             snprintf(out + len, cap - len, "D %s\n", sub);
-            gamedata_tree_snapshot(path, sub, out, cap);
+            gamedata_tree_walk(sd, path, sub, out, cap);
+            closedir(sd);
+            continue;
+        }
+        FILE *f = fopen(path, "rb");
+        struct stat st;
+        if (!f || fstat(fileno(f), &st) != 0) {
+            /* Still listed, so an entry that appears unreadable is a difference too. */
+            snprintf(out + len, cap - len, "F %s unreadable\n", sub);
+            if (f) fclose(f);
             continue;
         }
         snprintf(out + len, cap - len, "F %s %ld:", sub, (long)st.st_size);
         len = strlen(out);
-        FILE *f = fopen(path, "rb");
-        if (f && len + 1u < cap) {
+        if (len + 1u < cap) {
             len += fread(out + len, 1, cap - len - 1u, f);
             out[len] = '\0';
         }
-        if (f) fclose(f);
+        fclose(f);
         len = strlen(out);
         if (len + 1u < cap) { out[len] = '\n'; out[len + 1u] = '\0'; }
     }
+}
+
+/* Every directory and file under dir, with each file's bytes, appended to out in readdir order. */
+static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, size_t cap) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    gamedata_tree_walk(d, dir, rel, out, cap);
     closedir(d);
 }
 
