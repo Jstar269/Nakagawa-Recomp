@@ -100,10 +100,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SysClock2USec": {
         "status": "partial",
         "evidence": [
+            "PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other. Boot 292 measured NULL seconds at 2^32, 0x8000000000000001 and all-ones us, writing the clock's low 32 bits; the unsigned split at 2^32, 0x8000000000000001 and all-ones us; one input alias arrangement at 1234567890 us (seconds into clock.low and microseconds into clock.hi)",
             "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USec, unsigned split with 32-bit outputs",
             "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_sysclock_conversion",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured. Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. Both output spans are required by the runtime safety policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.",
+        "limitation": "Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 1234567890, 2^32, 0x8000000000000001 and all-ones us; one input alias arrangement at 1234567890 us (seconds into clock.low and microseconds into clock.hi). Other clocks are PPSSPP-derived, not PSP-measured. Both outputs NULL hung the PSP in boot 292 and stops the run by name. A NULL or unreadable clock pointer and an unwritable output are refused by runtime policy.",
     },
     "h_USec2SysClock": {
         "status": "partial",
@@ -147,10 +148,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSP-KERNEL-MISC-001 sysclock-wide, public confirmation in PR #3078: by-value 1234567890 us returned 0 and wrote 1234 and 567890 to valid outputs",
-            "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured value",
+            "PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other. Boot 292 measured NULL seconds at 2^32, 0x8000000000000001 and all-ones us, writing the clock's low 32 bits; the split at 2^32, 0x8000000000000001 and all-ones us matches the pointer form",
+            "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured values",
             "tests/native/hle_thread_selftest.c:test_unregistered_batch_sysclock_wide",
         ],
-        "limitation": "PSP-KERNEL-MISC-001 measures only by-value 1234567890 us with valid outputs. It returns 0 and writes seconds 1234 and remaining microseconds 567890. Other clock arithmetic is PPSSPP-derived, not PSP-measured. Required output spans and ordered alias writes are runtime policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.",
+        "limitation": "PSP-KERNEL-MISC-001 measures by-value 1234567890 us with valid outputs: it returns 0 and writes seconds 1234 and remaining microseconds 567890. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 2^32, 0x8000000000000001 and all-ones us. Other clocks are PPSSPP-derived, not PSP-measured. The Wide both-NULL case was not run after the pointer form hung the PSP. Both outputs NULL stops the run by name. Unwritable outputs are refused by runtime policy. Ordered alias writes are runtime policy.",
     },
     # sceMp3 low-level pair (#2640): the second tier of AGENTS.md section 7.
     "h_Mp3LowLevelInit": {
@@ -2404,9 +2406,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeUnsetCallback of the ID that sceGeSetCallback returned gave 0)",
+            "uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): an ID below 0 or at 16 or above is refused with 0x80000100 before the table is touched",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
+            "tests/native/hle_thread_selftest.c:test_ge_unset_callback_refuses_out_of_range_ids",
         ],
-        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); this runtime also returns 0 for an unregistered or out-of-range ID, which no PSP cell records (#341)",
+        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); an ID outside the 16-entry table is refused with 0x80000100 and an unregistered ID inside it returns 0, both following uOFW and recorded by no PSP cell (#341)",
     },
     "h_LockLwMutex": {
         "status": "partial",

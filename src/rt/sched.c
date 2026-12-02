@@ -2775,6 +2775,58 @@ static SchedIdleState sched_classify_idle(void) {
     return st;
 }
 
+/* How a run ends once nothing can be woken (#3382), as a pure read of the thread table, the
+ * same threads sched_classify_idle counts as waiting:
+ *   - every guest thread has ended: nothing is left to run;
+ *   - every waiting thread sleeps (sceKernelSleepThread[CB]), which only an explicit wakeup
+ *     ends: the PSP idiom for a thread whose work is done, such as a callback thread waiting
+ *     for an exit request that no one will send in this run;
+ *   - otherwise a thread waits on a kernel object, another thread's end, the pad or the
+ *     VBLANK, and nothing left can deliver it: a deadlock, which ends the run as a failure.
+ * The first two end the run as before, with status 0, under their own names. */
+typedef enum {
+    SCHED_END_THREADS_ENDED,
+    SCHED_END_THREADS_ASLEEP,
+    SCHED_END_DEADLOCK,
+} SchedEndKind;
+
+typedef struct {
+    SchedEndKind kind;
+    int waiting;   /* threads in a wait */
+    int asleep;    /* ...of them, asleep in sceKernelSleepThread[CB] */
+} SchedEndState;
+
+/* The player names a run's stop from the semantic-boundary line in its boot-event file
+ * (player_read_semantic_stop), as it does the dispatcher's boundaries. The path comes from the
+ * player in a Unicode environment, so on Windows it is read and opened wide. */
+#define SCHED_GUEST_DEADLOCK_BOUNDARY "guest-deadlock"
+static void sched_record_deadlock_stop(void) {
+#if defined(_WIN32)
+    const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
+    FILE *events = path && *path ? _wfopen(path, L"ab") : NULL;
+#else
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+    FILE *events = path && *path ? fopen(path, "ab") : NULL;
+#endif
+    if (!events) return;
+    fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+            SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
+    fclose(events);
+}
+
+static SchedEndState sched_classify_end(void) {
+    SchedEndState end = { SCHED_END_THREADS_ENDED, 0, 0 };
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ) continue;
+        end.waiting++;
+        if (t->state == TH_WAIT_OBJ && t->sleeping && t->wait_obj == t->uid) end.asleep++;
+    }
+    if (end.waiting > 0)
+        end.kind = end.asleep == end.waiting ? SCHED_END_THREADS_ASLEEP : SCHED_END_DEADLOCK;
+    return end;
+}
+
 /* Deliver every VBLANK episode the display source has raised.
  *
  * The source raises a COUNT (s_pending_vblanks), one per elapsed display period,
@@ -5875,6 +5927,7 @@ static const char *sched_pause_source_name(SrPauseSource source) {
         case SR_PAUSE_SRC_USER: return "user";
         case SR_PAUSE_SRC_PAD_LOST: return "pad_lost";
         case SR_PAUSE_SRC_SCRIPT: return "script";
+        case SR_PAUSE_SRC_BACKGROUND: return "background";
         default: return "unknown";
     }
 }
@@ -5884,6 +5937,7 @@ static const char *sched_pause_reason_name(SrPauseVerdict verdict) {
         case SR_PAUSE_REFUSED_NO_PRESENTER: return "no_presenter";
         case SR_PAUSE_REFUSED_AUTOMATION: return "automation";
         case SR_PAUSE_REFUSED_KEYBOARD: return "keyboard";
+        case SR_PAUSE_REFUSED_DIALOG: return "dialog";
         case SR_PAUSE_REFUSED_STOPPING: return "stopping";
         case SR_PAUSE_ALREADY: return "already";
         default: return "none";
@@ -5923,6 +5977,7 @@ static SrPauseVerdict sched_pause_check(SrPauseSource source) {
     if (sr_sched_pause_host && sr_sched_pause_host->busy_reason) {
         int reason = sr_sched_pause_host->busy_reason();
         if (reason == SR_PAUSE_REFUSED_KEYBOARD) return SR_PAUSE_REFUSED_KEYBOARD;
+        if (reason == SR_PAUSE_REFUSED_DIALOG) return SR_PAUSE_REFUSED_DIALOG;
         if (reason == SR_PAUSE_REFUSED_STOPPING) return SR_PAUSE_REFUSED_STOPPING;
         if (reason != 0) return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -5947,7 +6002,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 int log_request) {
     if (s_pause_requested || s_pause_active) return SR_PAUSE_ALREADY;
     if (source != SR_PAUSE_SRC_USER && source != SR_PAUSE_SRC_PAD_LOST &&
-        source != SR_PAUSE_SRC_SCRIPT) {
+        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_BACKGROUND) {
         sched_pause_log_refusal(source, SR_PAUSE_REFUSED_STOPPING);
         return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -6249,8 +6304,9 @@ static int sched_pause_run(void) {
 
 /* The scheduler loop. Runs on the main (converted) fiber. Creates the entry thread, then keeps
  * resuming the highest-priority ready thread until none remain runnable. Returns 0 once the
- * loop ends, and SCHED_RUN_NO_ENTRY_THREAD when the entry thread could not be created, so the
- * driver ends that run with a failure status instead of a clean exit. */
+ * loop ends, SCHED_RUN_NO_ENTRY_THREAD when the entry thread could not be created, and
+ * SCHED_RUN_GUEST_DEADLOCK when it ended in a GUEST_DEADLOCK (sched_classify_end), so the
+ * driver ends those runs with a failure status instead of a clean exit. */
 int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
     sched_pause_script_load();
     uint32_t uid = sched_create_thread_ex(entry, s_module_start_priority,
@@ -6278,6 +6334,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
 
     static const char *stn[] = {"DORMANT", "READY", "RUNNING", "WAIT_DELAY", "WAIT_OBJ"};
     unsigned long long iters = 0;
+    int run_status = 0;   /* SCHED_RUN_GUEST_DEADLOCK when the run ends in a deadlock (#3382) */
     const int sched_dump = getenv("SCHED_DUMP") != NULL;   /* once, not per pass (#1296) */
     /* Idle no-progress accounting; see the guard in the idle path below. */
     uint64_t idle_vbl_mark = s_vbl_count;
@@ -6312,15 +6369,32 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             const uint64_t soonest = idle.soonest;
 
             if (idle.unwakeable) {
-                if (idle.waiting_on_vblank)
-                    fprintf(stderr, "SCHED: threads wait on VBLANK but the source cannot fire "
-                                    "(interrupts_enabled=%d vbl_next_us=%s). Dumping thread states:\n",
-                            s_interrupts_enabled,
+                /* Nothing the runtime can still wake: name how the run ends (#3382), then
+                 * the thread table. Only a deadlock ends it as a failure. */
+                const SchedEndState end = sched_classify_end();
+                if (end.kind == SCHED_END_THREADS_ENDED)
+                    fprintf(stderr, "GUEST_THREADS_ENDED: every guest thread has ended; nothing "
+                                    "is left to run\n");
+                else if (end.kind == SCHED_END_THREADS_ASLEEP)
+                    fprintf(stderr, "GUEST_THREADS_ASLEEP: %d guest thread(s) sleep and nothing "
+                                    "left can wake one; nothing is left to run\n", end.asleep);
+                else if (idle.waiting_on_vblank)
+                    fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
+                                    "runtime runs can wake one (a wait on VBLANK, whose source "
+                                    "cannot fire: interrupts_enabled=%d vbl_next_us=%s); the "
+                                    "run stops here (#3382)\n",
+                            end.waiting, s_interrupts_enabled,
                             s_vbl_next_us == UINT64_MAX ? "saturated" : "live");
                 else
-                    fprintf(stderr, "SCHED: no runnable threads left (deadlock/infinite wait). Dumping thread states:\n");
+                    fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
+                                    "runtime runs can wake one; the run stops here (#3382)\n",
+                            end.waiting);
                 sched_dump_threads();
                 if (s_t111_on && s_t111_n) sr_t111_dump();
+                if (end.kind == SCHED_END_DEADLOCK) {
+                    sched_record_deadlock_stop();
+                    run_status = SCHED_RUN_GUEST_DEADLOCK;
+                }
                 break;   /* nothing the runtime can still wake */
             }
 
@@ -6445,5 +6519,5 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         s_tick++;
         sr_rt_phase = SR_RT_PHASE_SCHED;
     }
-    return 0;
+    return run_status;
 }

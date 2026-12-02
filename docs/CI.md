@@ -489,8 +489,11 @@ gate runs in exactly one part with the command it had in the serial job:
   It also runs the parser mutation fuzzers under AddressSanitizer and UndefinedBehaviorSanitizer
   with recovery off (`make CC=gcc FUZZ_ITERS=5000 fuzz-parsers`, audit finding F-6cc53528): the
   `tests/native/test_fuzz_parsers.c` harness from its fixed seed with its per-stage caps, then
-  the PSMF producer and media selftests' mutation loops at the same depth. The run is bounded
-  and deterministic and reads no outside input; `native-core-tests` runs the same harness at 100
+  the PSMF producer and media selftests' mutation loops at the same depth, and the same
+  `fuzz-parsers` suite under clang UBSan in trap mode (`-fsanitize=undefined -fsanitize-trap=all`,
+  #3523), which catches `pointer-overflow` on `NULL + 0` without needing a sanitizer runtime. The
+  run is bounded and deterministic and reads no outside input; `native-core-tests` runs the same
+  harness at 100
   iterations without a sanitizer.
 - `translation`: the HLE, scheduler and dispatch selftests, cosimulation and its mutation
   corpus, the interpreter, VFPU, strbuf and ATRAC3+
@@ -1306,10 +1309,12 @@ joins the step without an edit; a skip that depends on a tool being present (`mi
 `pwsh`) is not a platform condition and is not selected. `tools/test_installer.py` is left out
 because `windows_installer` runs it whole with the pinned compiler. The step passes only on
 unittest's bare `OK`, so a test that skips there too fails it. Two of the tests need 8.3 short
-names, which the runner's temporary volume did not create: the step turns their creation on
-for the volume of a fresh folder under `RUNNER_TEMP` (`fsutil 8dot3name`; the hosted runner is
-elevated), makes the tests' temporary folders there (`TMPDIR`), and stops by name
-(`SHORT_NAMES_UNAVAILABLE`) when a new spaced folder there still has no 8.3 alias. The rest of
+names, so the step makes the tests' temporary folders (`TMPDIR`) on the Windows system volume
+(`SYSTEMDRIVE`), turns their creation on for that volume (`fsutil 8dot3name`; the hosted runner
+is elevated), and stops by name (`SHORT_NAMES_UNAVAILABLE`) when a new spaced folder there still
+has no 8.3 alias. The volume of `RUNNER_TEMP` is not used: on part of the hosted pool it refuses
+the per-volume setting with `Error -2147024846: The request is not supported.`
+(`ERROR_NOT_SUPPORTED`), which stopped the step before any test ran (#3542). The rest of
 those modules, and every other module, runs only in the Linux shards; the full local suite builds the native
 fixtures and takes over an hour on Windows. Make-based tests need a POSIX `sh` on `PATH`
 (MSYS2 `usr/bin` or Git for Windows `bin`).

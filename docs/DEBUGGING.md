@@ -709,7 +709,7 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_GEWATCH_AFTER=N` | Start GE watch after frame N |
 | `SR_GEMATW=1` | Log GE matrix writes |
 | `SR_NO2DZ=1` | Disable 2D Z-buffer |
-| `SR_GPU_STATS=1` | Emit bounded Vulkan submission/batch/texture/snapshot counters without per-submit logging, and a `GEGPU_FALLBACK present` line for each accepted present that handed primitives to the software rasterizer: the primitives the GPU drew and, by reason, those it handed over and their readbacks (#2151) |
+| `SR_GPU_STATS=1` | Emit bounded Vulkan submission/batch/texture/snapshot counters without per-submit logging, and a `GEGPU_FALLBACK present` line for each accepted present that handed primitives to the software rasterizer: the primitives the GPU drew and, by reason, those it handed over and their readbacks (#2151), and the color test's by cause (`color_test_cause`, #3283) |
 | `SR_GPU_TIMESTAMPS=1` | Measure GPU time with Vulkan timestamp queries: each GE command buffer split by op kind (render batch, snapshot copy, upload, readback, other), printed as a `GEGPU_TS` line every 60 presents and a `GEGPU_TS_TOTAL` line at exit, and the presentation blit; with `SR_PERF_FRAMES` the times also fill the `gpu_*` columns. An op on the interlock destination-read path (#2109) takes no snapshot copy, and its time counts as render batch. Ops overlap on the GPU, so the split is an attribution and the sum is the whole execution span. It changes no rendering, guest memory or wait |
 | `SR_GPU_TWIN_COLOR=1\|native\|0\|off` | Developer override of the launch line's `twin` key (the player's "Full 32-bit colour", #2050), for the Vulkan and the software renderer. It wins whenever it is set, so it overrides the player's setting: `1` turns on full 32-bit colour without dither (also when the player left it off), `native` keeps the authentic colour (for identity checks), `0` and `off` turn off a twin the line asked for (the Ace report names `twin` unavailable: SR_GPU_TWIN_COLOR overrides it); unset or empty leaves the choice to the line. Ace Mode only. Any other value is refused. Guest VRAM is unchanged ([ENHANCEMENT_CONTRACT.md 10.11](ENHANCEMENT_CONTRACT.md#1011-full-32-bit-colour-the-host-twin)). Prints `TWIN:` lines at start and exit |
 | `SR_GPU_TWIN_CAPTURE=authentic` | With the twin on, present and capture the authentic image instead of the twin |
@@ -876,6 +876,7 @@ The diagnostic does not skip guest work or change GE execution.
 | `SR_PADSCRIPT_READ_BUDGET=N` | Vblanks a scripted press may wait for the guest to read it before the run fails (default 1800; a press whose width is in guest reads may wait for all of them); not a whole number >= 1 refuses the script |
 | `SR_OSK_SCRIPT=FILE` | Scripted on-screen-keyboard answers, one per input field in order (`CANCEL` answers that field as cancelled) |
 | `SR_OSK_TEXT=TEXT` | Answer every on-screen-keyboard field with the same text |
+| `SR_DIALOG_UI=0\|1` | The message dialog and the savedata list in the game window: `0` never shows them (each is answered at once), `1` shows them in a hidden or scripted run too, where a pad script answers them ([below](#the-message-dialog-and-the-save-list-in-the-game-window)) |
 | `SR_NOINPUT=1` | Disable the automatic START pulse; live and scripted input still work |
 | `SR_ROUTE_LEARN=1` | Print the route signature of every sampled and captured frame (`ROUTE_SIG v=<n> <hex>`) |
 | `SR_ROUTE_NO_EXIT=1` | Do not terminate on a route failure (executable regression tests only) |
@@ -992,6 +993,42 @@ Otherwise Windows uses its native input box when the presenter cannot draw the k
 that fallback, a live field stops the run at `osk-host-unavailable` without supplying an answer or
 changing the field's output. If SDL refuses the surface or renderer after opening a keyboard, the log
 names the SDL error and the next poll uses the same host rules.
+
+### The message dialog and the save list in the game window
+
+On the SDL3/Vulkan presenter a game's message dialog (`sceUtilityMsgDialog`) and its savedata
+list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`) are drawn in the game window, over the dimmed frame
+(`src/rt/msgdialog_overlay.c` and `src/rt/dialog_ui.c` for the state, `src/rt/gpu_sdl3vk/ace_ui.c`
+for the drawing), and a person answers them:
+
+- **Message dialog.** Left and Right move between Yes and No, Cross (Enter, X) confirms, and
+  Circle (Esc, Z) answers No. The cursor starts on the game's default button. A dialog with OK
+  alone is confirmed with Cross and cannot be cancelled. An error dialog shows `Game error 0x...`
+  with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
+  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP).
+- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
+  onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
+  chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
+  whose game gave no save list shows the one save it would act on as its only row, so that
+  delete or overwrite is asked about too. The modes that are not list dialogs (`SAVE`,
+  `DELETE` and the rest) show nothing and ask nothing, as before.
+- **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
+  its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
+  saved or deleted; stderr names it. A cancel is always a cancel.
+
+While a dialog is open the game's pad reads nothing and guest time keeps running, as under the
+keyboard, and Esc answers the dialog instead of opening the pause menu.
+
+A run that nobody is watching keeps the answer it has always had, at the dialog's first
+update, so no test or route waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or
+offscreen presenter, and a run with `SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`,
+`SR_PAUSE_SCRIPT`, `SR_RECORD` or `SR_REPLAY` set. There the message dialog is answered with its
+default button, `LISTLOAD` and `LISTSAVE` take the row the cursor starts on (a `LISTSAVE` over a
+save keeps the replaced version), and a `LISTDELETE` with a save list cancels unless
+`SR_SAVEDATA_LIST_SELECT` names a row; one with no save list deletes `saveName`'s save there, as
+it did before ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
+with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
+in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
 
 ### Scripted keyboard answers
 
@@ -1883,6 +1920,17 @@ does not submit a display list on exactly the same vblank every run. `SR_GE_CAPT
 the private `.ngef` output path. Captures remain private game-derived inputs and must not be
 committed.
 
+A capture records each GE run of the frame: where it started, the stall address it had, where it
+stopped and how many command words it executed. `ge_replay` stops each run where the captured run
+stopped, so a list the game left at its stall address is not run on into the stale words beyond
+it. A replayed run that stops elsewhere, or after a different number of command words, fails the
+replay by name (exit 3). `--runs` prints one `GE_REPLAY_RUN` line per run, and a list the capture
+ends with still stopped is named in a `GE_REPLAY_STALLED` line; the replay does not move a stall
+address to finish it. This is capture format version 3. A version 2 capture has no run records and
+still loads: each of its lists is replayed to its END, as before, so one that was taken with a
+list left stalled has to be captured again. A build from before version 3 refuses a version 3
+capture.
+
 ### Misc (→ SR_DBG_MISC)
 
 | Variable | Description |
@@ -1903,7 +1951,7 @@ committed.
 | `SR_FONTDIR=ABSOLUTE_PATH` | Override the project font directory (relative values are rejected; unset uses the executable's sibling `font`). The `flash0:` font device and the HLE `sceFont` shim both serve the slot files named in `src/core/nk_font_slots.h`, from the user-imported cache first and then from this directory. A cache file is served only when its manifest vouches for it (listed, size and SHA-256 match, accepted by the reader as that slot); otherwise the slot falls through to this directory with a named `flash0:` refusal. This directory never serves files from an imported cache (a directory holding `manifest.json`, or the cache itself); `SR_FONTLOG=1` names each slot's source |
 | `SR_DATAROOT=ABSOLUTE_PATH` | Override the extracted-XB data root (relative values are rejected; unset uses the executable-anchored HST tree). The executable-anchored root and walked descendants reject reparse points; an explicitly configured root is operator-trusted and may be a junction for a staged long-path fixture. Access-time replacement races inside that trusted root are not a containment boundary. |
 | `SR_FSDIR=PATH` | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root; relative paths, including `.`/`..`, are resolved against the current directory. Write/create never creates under this root |
-| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`) |
+| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). On Windows the launcher refuses by name a value that names a device (a path under the `\\.\` device namespace, or a folder named `NUL` or `COM1`) instead of falling back to the default stick |
 | `SR_HOST_TIME_ZONE=MINUTES,0\|1` | Set by the launcher from the host's local time zone: the standard offset from UTC in minutes and whether daylight saving is on now. The runtime adopts it as the console's time zone and daylight saving only when the registry overlay does not exist yet or is invalid (that save moves the invalid file to `system.json.corrupt`), and saves it there; an overlay that exists but cannot be read gets nothing seeded and is left in place; an empty or malformed value keeps the measured seed (-300, on) |
 | `SR_SYSTEM_REGISTRY=PATH` | Overlay file of the virtual PSP system registry: every `sceReg` change a game saves with `sceRegFlushCategory`/`sceRegFlushRegistry`, as schema-versioned JSON replaced atomically (default `registry/system.json` in the per-user data directory). A corrupt file is reported, ignored, and moved to `<file>.corrupt` on the next save (at start-up, when `SR_HOST_TIME_ZONE` seeds the time zone); a file that cannot be read is reported and left in place, and no save writes over it in that run |
 
@@ -2659,7 +2707,10 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   executed Vulkan mutants and the overlapping-blend capture (#2109): a known difference on the
   snapshot destination-read path, `NO_DIFFERENCE` on the interlock path. `--dst-read
   snapshot|interlock` picks the path for a replay (`SR_GPU_DST_READ`, `src/rt/gpu_sdl3vk/README.md`).
-  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|empty|many|deep]` writes those captures.
+  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|empty|many|deep|stall]` writes those captures.
+  The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
+  list that stops at a stall address, goes on when the address moves and is left stalled in front of
+  stale words must replay as the same two runs and the frame the live GE drew.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run
   with `SR_EXIT_AT_VBLANK` ([where it stops](#where-sr_exit_at_vblank-actually-stops)), and capture with
   `SR_FBSNAP_WINDOWS` ([both ends of a transition](#capturing-both-ends-of-a-transition--snapwindows)).
@@ -2859,4 +2910,7 @@ retail title is private: keep it out of the repository and every upload.
    effects on the game's page ("Partly drawn in software"); Hide hides them for that game and those effects for
    the rest of its session. With `SR_GPU_STATS=1` each accepted present that handed anything to the software
    rasterizer also prints `GEGPU_FALLBACK present gpu=<n> <name>=<software primitives>/<readbacks>...` for the
-   reasons it had, the figures the rule is checked against; a present that handed nothing prints nothing.
+   reasons it had, the figures the rule is checked against; a present that handed nothing prints nothing. When
+   `color_test` is one, a token of its own follows with its causes,
+   `color_test_cause=<cause>:<software primitives>/<readbacks>,...` (`gouraud`, `fog`, `mip_levels`, `filter`,
+   `line_func`, `run`; #3283).

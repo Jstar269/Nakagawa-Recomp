@@ -19,9 +19,24 @@ typedef struct GeCapturePage {
     uint8_t data[GE_CAPTURE_PAGE_SIZE];
 } GeCapturePage;
 
+/* One GE run of the captured frame (one ge_run_list call); list_addrs[i] is where run i
+ * starts. A run that stopped before its list's END stopped at end_addr: at its stall address,
+ * or where the scheduler stopped it. A replay stops it there too and runs nothing beyond: the
+ * words past that address are whatever the guest had there, not commands the GE executed
+ * (#3476). */
+#define GE_CAPTURE_RUN_RESUME 1u   /* goes on from where an earlier run of the capture stopped */
+#define GE_CAPTURE_RUN_ENDED  2u   /* end_addr and commands are recorded */
+typedef struct GeCaptureRun {
+    uint32_t stall_addr;   /* the stall address the run had; 0: none */
+    uint32_t end_addr;     /* what ge_run_list returned: 0 at the list's END, else where it stopped */
+    uint32_t commands;     /* command words the run executed */
+    uint32_t flags;        /* GE_CAPTURE_RUN_* */
+} GeCaptureRun;
+
 typedef struct GeCaptureFixture {
     uint32_t frame;
     uint32_t *list_addrs;
+    GeCaptureRun *runs;    /* list_count records, one per list_addrs entry */
     uint32_t list_count;
     GeState initial_state;
     GeState final_state;
@@ -49,6 +64,15 @@ extern int g_ge_capture_active;
 int  ge_capture_begin(const char *path, uint32_t frame, uint32_t start_list_addr,
                       const GeState *state, const uint16_t *zbuf);
 int  ge_capture_add_list(uint32_t list_addr);
+/* A run that goes on at `addr`, where an earlier run stopped (ge_run_list's resume). When no
+ * run of this capture stopped there, the list stopped before the capture began and the run is
+ * recorded as a replay start, as begin's is. */
+int  ge_capture_add_resume(uint32_t addr);
+/* The stall address of the run begin, add_list or add_resume just recorded (0: none). */
+void ge_capture_note_stall(uint32_t stall_addr);
+/* That run returned `next_addr` after `commands` command words. A run with no such note is
+ * replayed to its list's END, as a version 2 fixture's lists are. */
+void ge_capture_note_run_end(uint32_t next_addr, uint64_t commands);
 void ge_capture_note_memory(uint32_t addr, uint32_t bytes);
 /* Record exact retained bytes from a guest span outside the eager VRAM snapshot.
  * Return 0 on an invalid source or a contradictory observation. */
@@ -64,6 +88,8 @@ int  ge_capture_end(const GeState *final_state);
 void ge_capture_abort(void);
 int  ge_capture_active(void);
 
+/* Reads a version 3 fixture, or a version 2 one (written before the run records existed):
+ * each of its lists loads as one run with no stall address and no recorded end. */
 int  ge_capture_load(const char *path, GeCaptureFixture *out);
 int  ge_capture_apply(const GeCaptureFixture *fixture, GeState *state, uint16_t *zbuf);
 void ge_capture_free(GeCaptureFixture *fixture);

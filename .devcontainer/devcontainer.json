@@ -1,0 +1,8 @@
+{
+  "name": "Nakagawa Recomp (Ubuntu 24.04)",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "remoteUser": "vscode"
+}

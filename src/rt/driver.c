@@ -366,6 +366,10 @@ typedef struct DriverExpectedU32 {
 } DriverExpectedU32;
 
 #define DRIVER_MAX_EXPECT_U32 16
+/* The status of a run the scheduler ended in a GUEST_DEADLOCK (#3382): a guest thread waits and
+ * nothing the runtime runs can wake one. Distinct from the other stops' statuses (2, 3, 7, 10,
+ * 11) so a caller tells it apart without reading the output. */
+#define DRIVER_GUEST_DEADLOCK_EXIT 12
 
 static int parse_expected_u32(const char *argument, DriverExpectedU32 *expectations, int count) {
     static const char prefix[] = "--expect-u32=";
@@ -735,6 +739,7 @@ have_image:;
     volatile int direct_import_stop = 0;
     /* Set when a LoadExec restart could not be carried out; the run ends with status 2. */
     const char *run_refusal = NULL;
+    int guest_deadlock = 0;   /* the scheduler ended in a GUEST_DEADLOCK (#3382) */
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--sched") == 0) use_sched = 1;
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--gui") == 0) {
         char caption[SR_WINDOW_TITLE_CAP];
@@ -790,7 +795,15 @@ have_image:;
             /* No entry thread (the title's module_start parameters refused): nothing ran, so
              * the run ends with a failure status, not as a run that returned normally, after
              * the run's ordered teardown like every other refusal here. */
-            if (sched_run(entry, s.r[4], s.r[5]) != 0) {
+            const int sched_status = sched_run(entry, s.r[4], s.r[5]);
+            if (sched_status == SCHED_RUN_GUEST_DEADLOCK) {
+                /* A guest thread waits and nothing can wake one: the scheduler named it
+                 * (GUEST_DEADLOCK); no replacement program is booted after it. */
+                guest_deadlock = 1;
+                sr_hle_loadexec_finish();
+                break;
+            }
+            if (sched_status != 0) {
                 run_refusal = "the module_start thread could not be created";
                 break;
             }
@@ -916,6 +929,8 @@ have_image:;
         return driver_run_end(7, "an HLE stop ended the run without the scheduler");
     }
     if (any_failure) return driver_run_end(3, "a DRIVER_EXPECT_U32 check failed");
+    if (guest_deadlock)
+        return driver_run_end(DRIVER_GUEST_DEADLOCK_EXIT, "a guest deadlock ended the run");
 
     if (gui_headless_acceptance_requested()) {
         if (gui_headless_acceptance_complete()) {
