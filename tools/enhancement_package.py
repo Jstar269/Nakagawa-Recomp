@@ -4626,7 +4626,8 @@ def _rescale_csv_number(transform: str, text: bytes, ctype: str | None = None) -
         scaled = struct.unpack("<f", struct.pack("<f", _scale_value(transform, value)))[0]
     except OverflowError:
         raise ValueError(f"cell {text.decode('ascii')} or its rescale is outside the float32 range") from None
-    for digits in range(1, 18):
+    # A decimal grid of 10**-45 is finer than the smallest float32 spacing (2**-149).
+    for digits in range(1, 46):
         rendered = f"{scaled:.{digits}f}"
         if struct.unpack("<f", struct.pack("<f", float(rendered)))[0] == scaled:
             return rendered.encode("ascii")

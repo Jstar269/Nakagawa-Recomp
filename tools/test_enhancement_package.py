@@ -2692,6 +2692,16 @@ class TestEnhancementDataTransforms(unittest.TestCase):
         return {"id": "F1", "path": "data/p/t.csv", "sha256": hashlib.sha256(csv).hexdigest(),
                 "format": "csv", "header_row": 0, "first_data_row": 1, "cells": cells}
 
+    def test_csv_rescales_small_float32_values_to_plain_decimals(self) -> None:
+        for value in (1e-20, 2**-148, -(2**-148)):
+            with self.subTest(value=value):
+                csv = f"V\n{value:.60f}\n".encode("ascii")
+                entry = self._csv_entry(csv, [{"column": "V", "type": "f32", "transform": "step_x0.5"}])
+                _, cell = transform_data_file(entry, csv).splitlines()
+                self.assertRegex(cell, rb"^-?0\.[0-9]+$")
+                stock = struct.unpack("<f", struct.pack("<f", value))[0]
+                self.assertEqual(struct.pack("<f", float(cell)), struct.pack("<f", stock / 2))
+
     def test_csv_cells(self) -> None:
         csv = b"Key,A,B\nx,3,0.1\ny,10,2.50\n\n"
         out = transform_data_file(self._csv_entry(csv, [
