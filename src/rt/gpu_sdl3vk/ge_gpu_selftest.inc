@@ -4949,9 +4949,11 @@ typedef struct SubmitBatchRun {
     unsigned long long ops, submits, waits, open, snapshots, uploads, wraps, fallbacks;
     unsigned long long snapshot_px;        /* device pixels the snapshot copies moved */
     unsigned long long snapshot_barriers;  /* barrier commands the snapshot copies recorded */
-    /* s_snapbar_probe over the run: image barriers, those weaker than to_layout's, copy ops, and
-     * copy ops that left the target or the snapshot in another layout than its next user's */
+    /* s_snapbar_probe over the run: image barriers, those weaker than to_layout's, copy ops,
+     * copy ops that left the target or the snapshot in another layout than its next user's, and
+     * copies of a region narrower than the image */
     unsigned long long image_barriers, weak_barriers, op_copies, op_target_bad, op_snapshot_bad;
+    unsigned long long part_row_copies;
     double submit_ms, wait_ms, wall_ms;
 } SubmitBatchRun;
 
@@ -4979,6 +4981,7 @@ static int submit_batch_run(const SubmitBatchShape *sh, uint32_t tex, uint32_t c
     out->op_copies = s_snapbar_probe.op_copies - probe0.op_copies;
     out->op_target_bad = s_snapbar_probe.op_target_not_attachment - probe0.op_target_not_attachment;
     out->op_snapshot_bad = s_snapbar_probe.op_snapshot_not_sampled - probe0.op_snapshot_not_sampled;
+    out->part_row_copies = s_snapbar_probe.part_row_copies - probe0.part_row_copies;
     renders = s_cnt_submit - renders;        /* render ops recorded by the list itself */
     out->open = s_cmd_slot ? s_cmd_slot->recorded_ops : 0u;
     GeGpuFbDescriptor da = { 0x04000000u | SB_FBA_A, 3u, 512u, (uint32_t)DRAW_W, FB_H };
@@ -5085,6 +5088,16 @@ static int coherence_run_submit_batch_snapshot(void) {
             fprintf(stderr, "gpu coherence selftest [submit-batch]: cap=%u snapshot copies moved "
                             "%llu px for %llu copies of %llu px: no dirty-box copy\n",
                     cap, run.snapshot_px, run.snapshots, full_px);
+            ok = 0;
+            break;
+        }
+        /* Each copy takes the box's rows whole (#3552): the validation layer's synchronization
+         * validation tracks a narrower region as one range per row, and every later render pass
+         * of the command buffer carries those ranges, which grew the 4x points case past 10 GB. */
+        if (run.part_row_copies != 0u) {
+            fprintf(stderr, "gpu coherence selftest [submit-batch]: cap=%u %llu snapshot copies (the "
+                            "twin's included) took a region narrower than the image, want whole rows "
+                            "(%llu copies)\n", cap, run.part_row_copies, run.snapshots);
             ok = 0;
             break;
         }

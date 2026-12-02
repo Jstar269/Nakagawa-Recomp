@@ -1347,12 +1347,13 @@ static void to_layout(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspec
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* What snapshot copies left behind, read by the coherence selftest's submit-batch case: image
- * barriers weaker than to_layout's (source access, destination access, stages, mip range), and
- * copy ops that did not leave the target as the next render op's colour attachment and the
- * snapshot samplable. */
+ * barriers weaker than to_layout's (source access, destination access, stages, mip range), copy
+ * ops that did not leave the target as the next render op's colour attachment and the snapshot
+ * samplable, and copies (the twin's included) of a region narrower than the image (#3552). */
 typedef struct {
     unsigned long long image_barriers, weak_barriers;
     unsigned long long op_copies, op_target_not_attachment, op_snapshot_not_sampled;
+    unsigned long long part_row_copies;
 } SnapbarProbe;
 static SnapbarProbe s_snapbar_probe;
 #endif
@@ -2862,11 +2863,18 @@ static int op_rmw(const Target *t, const Batch *arr, uint32_t n) {
  * snapshot_refresh and submit_pending.
  *
  * When the snapshot already holds `t` and the dirty box accounts for everything drawn into it
- * since (s_snap_dirty_gen is t's current render_gen), only that box is copied: outside it the
- * snapshot already equals the target, so the result is the same image a full copy gives. Any
- * other state copies the whole target. A full copy moves scale^2 times the guest frame; a
+ * since (s_snap_dirty_gen is t's current render_gen), only the box's rows are copied: outside the
+ * box the snapshot already equals the target, so the result is the same image a full copy gives.
+ * Any other state copies the whole target. A full copy moves scale^2 times the guest frame; a
  * title that blends against the destination a hundred times a frame spent its frame time on
  * those copies at 3x and 4x.
+ *
+ * The box's rows are copied whole (#3552). The validation layer's synchronization validation
+ * tracks a region narrower than the image as one range per row, which a later whole-image access
+ * does not merge, and carries every range into each later render pass of the command buffer. The
+ * points case's stencil list at 4x, 466 copies of boxes with 240 different left and right edges,
+ * grew past 10 GB under it; with whole rows the run peaks at about 240 MB. Whole rows moved 1.5
+ * times the box's pixels there, and 0.7 times what full copies move.
  *
  * The copy records two barrier commands: one moves the target and the snapshot to their transfer
  * layouts, one moves them on. The snapshot goes back to SHADER_READ_ONLY. The target goes to
@@ -2884,6 +2892,8 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
         if (r.x1 > FB_W) r.x1 = FB_W;
         if (r.y1 > FB_H) r.y1 = FB_H;
         if (snap_rect_empty(&r)) r = (SnapRect){ 0, 0, FB_W, FB_H };
+        r.x0 = 0;
+        r.x1 = FB_W;
     }
     s_replay_stats.snapshot_barriers +=
         to_layout_pair(s_cmd, t->img, &t->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2900,6 +2910,10 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
     vkCmdCopyImage(s_cmd, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    s_snapimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
     s_replay_stats.snapshot_copy_px += (unsigned long long)ic.extent.width * ic.extent.height;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (ic.srcOffset.x != 0 || ic.extent.width != (uint32_t)(FB_W * s_scale))
+        s_snapbar_probe.part_row_copies++;
+#endif
     s_replay_stats.snapshot_barriers +=
         to_layout_pair(s_cmd, s_snapimg, &s_snap_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        t->img, &t->layout, t_after);
@@ -2924,6 +2938,10 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyImage(s_cmd, t->timg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        s_tsnapimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &tic);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (tic.srcOffset.x != 0 || tic.extent.width != (uint32_t)(FB_W * s_tscale))
+            s_snapbar_probe.part_row_copies++;
+#endif
         to_layout(s_cmd, s_tsnapimg, VK_IMAGE_ASPECT_COLOR_BIT, &s_tsnap_layout,
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         to_layout(s_cmd, t->timg, VK_IMAGE_ASPECT_COLOR_BIT, &t->tlayout,
