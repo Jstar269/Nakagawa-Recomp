@@ -1193,6 +1193,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/fbcap.c
     src/rt/videorec.c
     src/rt/replay_checkpoint.c
+    src/rt/nkstate.c
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
@@ -1250,6 +1251,8 @@ set(NK_RUNTIME_SOURCES
     src/rt/osk_text_entry.c
     src/rt/osk_overlay.c
     src/rt/osk_overlay_paint.c
+    src/rt/msgdialog_overlay.c
+    src/rt/dialog_ui.c
     src/rt/driver.c
     src/rt/gpu_sdl3vk/sdl3vk.c
     src/rt/gpu_sdl3vk/ge_gpu.c

@@ -159,6 +159,8 @@ PUBLIC_TARGETS := \
 	videorec-selftest \
 	osk-text-entry-selftest \
 	osk-overlay-selftest \
+	msgdialog-overlay-selftest \
+	dialog-ui-selftest \
 	ace-selftest \
 	fsr3-host-selftest \
 	dmac-mutants \
@@ -393,6 +395,8 @@ HELP_DESCRIPTION_fbcap-selftest := run the presenter-neutral frame capture selft
 HELP_DESCRIPTION_videorec-selftest := run the run-recorder (video and audio capture) selftest
 HELP_DESCRIPTION_osk-text-entry-selftest := run the on-screen keyboard's non-blocking text-entry selftest
 HELP_DESCRIPTION_osk-overlay-selftest := run the in-window keyboard's state-machine selftest (pure C)
+HELP_DESCRIPTION_msgdialog-overlay-selftest := run the in-window message dialog's state-machine selftest (pure C)
+HELP_DESCRIPTION_dialog-ui-selftest := run the in-window dialogs' policy and save list chooser selftest (pure C)
 HELP_DESCRIPTION_ace-selftest := run Ace Mode's CPU-only selftest (launch line, 30 Hz detector, readout, report; pure C)
 HELP_DESCRIPTION_fsr3-host-selftest := run FSR 3's host selftest against the record of AMD's host code (pure C)
 HELP_DESCRIPTION_dmac-mutants := run the sceDmacMemcpy mutation campaign (each defect must build and fail the HLE thread selftest)

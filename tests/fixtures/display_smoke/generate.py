@@ -2539,6 +2539,134 @@ def run_player(build_dir: Path) -> int:
     return 0
 
 
+def _savestate_env(**values: str | None) -> dict[str, str | None]:
+    """A save-state route's environment (#2146): the deterministic clock, checkpoints every 8
+    VBLANKs, and nothing inherited that would record, replay, save, load or rename the disc."""
+    env: dict[str, str | None] = {
+        "SR_DETERMINISTIC_CLOCK": "1",
+        "SR_NOVBPACE": None,
+        "SR_REPLAY_CHECKPOINT_EVERY": "8",
+        "SR_DISC_ID": None,
+        "SR_RECORD": None,
+        "SR_REPLAY": None,
+        "SR_REPLAY_CHECKPOINTS": None,
+        "SR_SAVESTATE_DIR": None,
+        "SR_SAVESTATE_AT": None,
+        "SR_LOADSTATE": None,
+    }
+    env.update(values)
+    return env
+
+
+def _savestate_run(build_dir: Path, env: dict[str, str | None]) -> tuple[int, str]:
+    """Run the guest offscreen with this environment; its exit code and output, kept in its log."""
+    executable = (build_dir / f"{ARTIFACT_STEM}.exe").resolve()
+    if not executable.exists():
+        executable = (build_dir / ARTIFACT_STEM).resolve()
+    manifest = _read_manifest(build_dir / "fixture")
+    frames = int(manifest["frames"])
+    final_buffer = BACK_BUFFER if "back_buffer" in manifest and frames % 2 == 0 else FRAMEBUFFER
+    command = [
+        str(executable), "--image", str((build_dir / f"{ARTIFACT_STEM}_image.bin").resolve()),
+        f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none", "--sched", "--gui",
+        f"--expect-u32=0x{final_buffer:08x}:0x{final_frame_first_pixel(frames):08x}",
+    ]
+    run_env = os.environ.copy()
+    run_env.update({
+        "SDL_VIDEO_DRIVER": "dummy", "SDL_VIDEODRIVER": "dummy",
+        "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
+        "SR_VIDEO": "offscreen",
+    })
+    for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
+                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK"):
+        run_env.pop(key, None)
+    for key, value in env.items():
+        if value is None:
+            run_env.pop(key, None)
+        else:
+            run_env[key] = value
+    completed = subprocess.run(command, cwd=ROOT, env=run_env, capture_output=True, text=True,
+                               timeout=300, check=False)
+    output = completed.stdout + completed.stderr
+    write_if_changed(build_dir / f"{ARTIFACT_STEM}.savestate.log", output.encode("utf-8"))
+    return completed.returncode, output
+
+
+def savestate_smoke(build_dir: Path) -> int:
+    """Save states, stage 1 (#2146), on the display-smoke guest in the full runtime.
+
+    Three runs on the deterministic clock, each with a checkpoint stream: the uninterrupted run;
+    one that saves at the middle VBLANK and plays on; and a fresh process that loads that state,
+    replays it, is checked at the save VBLANK (every thread's registers, the scheduler, all of RAM
+    and VRAM) and plays on to the guest's end. All three streams must be identical and every run
+    must end in the guest's exact last frame. Then two load refusals a player can meet, a damaged
+    file and the host clock, each named before anything is replayed.
+    """
+    build_dir = build_dir.resolve()
+    manifest = _read_manifest(build_dir / "fixture")
+    frames = int(manifest["frames"])
+    save_at = max(1, frames // 2)
+    expect_marker = "status=PASS"
+    with tempfile.TemporaryDirectory(prefix="display-smoke-savestate-") as temp_dir:
+        temp = Path(temp_dir)
+        streams = {name: temp / f"{name}.ckpt" for name in ("plain", "saved", "loaded")}
+        state = temp / "NODISC.nkstate"
+
+        code, out = _savestate_run(build_dir, _savestate_env(SR_REPLAY_CHECKPOINTS=str(streams["plain"])))
+        if code != 0 or expect_marker not in out:
+            sys.stderr.write(out)
+            raise RuntimeError(f"the uninterrupted run exited {code}")
+
+        code, out = _savestate_run(build_dir, _savestate_env(
+            SR_REPLAY_CHECKPOINTS=str(streams["saved"]), SR_SAVESTATE_DIR=str(temp),
+            SR_SAVESTATE_AT=str(save_at)))
+        saved = re.search(r"^SAVESTATE_SAVED frame=(\d+) bytes=(\d+) path=", out, re.MULTILINE)
+        if code != 0 or expect_marker not in out or not saved or "SAVESTATE_REFUSED" in out:
+            sys.stderr.write(out)
+            raise RuntimeError(f"the saving run exited {code} or saved nothing")
+        frame = int(saved.group(1))
+        if frame < save_at or not state.is_file() or state.stat().st_size != int(saved.group(2)):
+            raise RuntimeError(f"the state was saved at frame {frame} or is not the file it names")
+
+        code, out = _savestate_run(build_dir, _savestate_env(
+            SR_REPLAY_CHECKPOINTS=str(streams["loaded"]), SR_LOADSTATE=str(state)))
+        if (code != 0 or expect_marker not in out or
+                f"LOADSTATE_COMPLETE frame={frame} checkpoints=1 " not in out or
+                "LOADSTATE_MISMATCH" in out or "LOADSTATE_NOT_RUN" in out):
+            sys.stderr.write(out)
+            raise RuntimeError(f"the loading run exited {code} without LOADSTATE_COMPLETE at frame {frame}")
+
+        plain = streams["plain"].read_text(encoding="utf-8")
+        checkpoints = plain.count("NKCKPT v=1 frame=")
+        if checkpoints < 2:
+            raise RuntimeError(f"the uninterrupted stream holds {checkpoints} checkpoints")
+        for name in ("saved", "loaded"):
+            if streams[name].read_text(encoding="utf-8") != plain:
+                diff = subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "nkstate.py"), "ckpt-diff", str(streams["plain"]),
+                     str(streams[name])], capture_output=True, text=True, check=False)
+                raise RuntimeError(f"the {name} run's checkpoints differ: {diff.stdout.strip()}")
+
+        data = bytearray(state.read_bytes())
+        refusals = []
+        damaged = temp / "damaged.nkstate"
+        data[len(data) // 2] ^= 0x01
+        damaged.write_bytes(bytes(data))
+        refusals.append(("a damaged file", _savestate_env(SR_LOADSTATE=str(damaged)), "reason=segment-hash"))
+        refusals.append(("the host clock", _savestate_env(SR_LOADSTATE=str(state), SR_DETERMINISTIC_CLOCK=None),
+                         "reason=clock-not-deterministic"))
+        for what, env, reason in refusals:
+            code, out = _savestate_run(build_dir, env)
+            if code != 1 or f"LOADSTATE_REFUSED {reason} " not in out or "LOADSTATE: replaying" in out:
+                sys.stderr.write(out)
+                raise RuntimeError(f"a load with {what} was not refused as {reason} (exit {code})")
+    print(
+        f"DISPLAY_SMOKE_SAVESTATE status=PASS frames={frames} saved={frame} checkpoints={checkpoints} "
+        f"refusals={len(refusals)}"
+    )
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2586,6 +2714,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the guest at its manifest's 0x08810000 with cheats on: every cheat is refused",
     )
     cheats_relocated_parser.add_argument("--build-dir", type=Path, required=True)
+    savestate_parser = subparsers.add_parser(
+        "savestate",
+        help="save a state mid-run, load it in a fresh run, and compare both with an uninterrupted run",
+    )
+    savestate_parser.add_argument("--build-dir", type=Path, required=True)
     cheats_windowed_parser = subparsers.add_parser(
         "cheats-windowed",
         help="run the base-0 guest with cheats on in windows that cannot show the cheats marker",
@@ -2625,6 +2758,8 @@ def main(argv: list[str] | None = None) -> int:
             return cheats_base0(args.build_dir)
         if args.command == "cheats-relocated":
             return cheats_relocated(args.build_dir)
+        if args.command == "savestate":
+            return savestate_smoke(args.build_dir)
         if args.command == "cheats-windowed":
             return cheats_windowed(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")

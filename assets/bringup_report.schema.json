@@ -108,6 +108,8 @@
         "LOOSE_CONTENT_ROOTS_UNAVAILABLE",
         "LAUNCH_FAILED",
         "LAUNCH_TIMEOUT",
+        "LAUNCH_TIMEOUT_PRESENTING",
+        "LAUNCH_TIMEOUT_NO_NEW_FRAMES",
         "HEADLESS_UNAVAILABLE"
       ]
     },
@@ -143,6 +145,40 @@
       }
     },
     "process_exit_code": { "type": ["integer", "null"] },
+    "time_limit": {
+      "description": "What a launch its time limit stopped was doing then (#3382): still presenting new frames, or not, with the runtime's record of why. Object names and other text of the game's are left out.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "frame_window_seconds", "seconds_since_last_frame"],
+      "properties": {
+        "state": { "enum": ["PRESENTING", "NO_NEW_FRAMES"] },
+        "frame_window_seconds": { "type": "number", "minimum": 0 },
+        "seconds_since_last_frame": { "type": ["number", "null"], "minimum": 0 },
+        "refusal_since_last_frame": { "type": ["string", "null"], "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,95}$" },
+        "watchdog": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["no_frame_vblanks", "ready", "delay", "wait", "spin", "running", "busy_import", "busy_import_result", "busy_repeats"],
+          "properties": {
+            "no_frame_vblanks": { "type": "integer", "minimum": 0 },
+            "ready": { "type": "integer", "minimum": 0 },
+            "delay": { "type": "integer", "minimum": 0 },
+            "wait": { "type": "integer", "minimum": 0 },
+            "spin": { "type": "integer", "minimum": 0 },
+            "running": { "type": ["integer", "null"], "minimum": 0 },
+            "busy_import": { "$ref": "#/$defs/runtime_import_name" },
+            "busy_import_result": { "$ref": "#/$defs/runtime_result" },
+            "busy_repeats": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        "threads": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/time_limit_thread" }
+        },
+        "threads_omitted": { "type": "integer", "minimum": 0 }
+      }
+    },
     "counts": {
       "type": "object",
       "additionalProperties": false,
@@ -200,6 +236,24 @@
     }
   },
   "$defs": {
+    "runtime_import_name": { "type": ["string", "null"], "pattern": "^(nid 0x[0-9a-f]{8}|[A-Za-z_][A-Za-z0-9_]{0,95})$" },
+    "runtime_result": { "type": ["string", "null"], "pattern": "^0x[0-9a-f]{8}$" },
+    "time_limit_thread": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uid", "state", "why", "wait_forever", "waits_on", "blocked_in", "last_import", "last_import_result", "last_import_repeats"],
+      "properties": {
+        "uid": { "type": "string", "pattern": "^0x[0-9a-f]{1,8}$" },
+        "state": { "enum": ["DORMANT", "READY", "RUNNING", "WAIT_DELAY", "WAIT_OBJ"] },
+        "why": { "enum": ["-", "thread-end", "sleep", "ctrl", "vblank", "object", "delay"] },
+        "wait_forever": { "type": "boolean" },
+        "waits_on": { "type": ["string", "null"], "pattern": "^[a-z][a-z ]{0,31}$" },
+        "blocked_in": { "$ref": "#/$defs/runtime_import_name" },
+        "last_import": { "$ref": "#/$defs/runtime_import_name" },
+        "last_import_result": { "$ref": "#/$defs/runtime_result" },
+        "last_import_repeats": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
     "capture_round": {
       "type": "object",
       "additionalProperties": false,

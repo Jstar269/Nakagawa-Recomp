@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
-/* Strict C mode needs the POSIX declaration of setenv before any system header. */
-#if !defined(_WIN32) && defined(__STRICT_ANSI__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* setenv under strict C */
 #endif
 
 #include "ge_capture.h"
@@ -129,10 +128,10 @@ static int replay_parse_count(const char *text, unsigned long *out) {
 }
 
 static void usage(const char *exe) {
-    fprintf(stderr, "usage: %s <fixture.ngef> [--backend software|vulkan] [--repeat N] [--output frame.ppm]\n"
+    fprintf(stderr, "usage: %s <fixture.ngef> [--backend software|vulkan] [--repeat N] [--output frame.ppm] [--runs]\n"
                     "       %s <fixture.ngef> --first-bad-draw [--mode auto|linear|bisect] [--report PREFIX]\n"
                     "         (either Vulkan form also takes --dst-read snapshot|interlock: SR_GPU_DST_READ)\n"
-                    "       %s --write-synthetic <fixture.ngef> [basic|overlap|wide|past|empty|many|deep]\n"
+                    "       %s --write-synthetic <fixture.ngef> [basic|overlap|wide|past|empty|many|deep|stall]\n"
                     "       %s --fbd-self-check\n", exe, exe, exe, exe);
 }
 
@@ -462,6 +461,79 @@ static uint16_t *replay_apply_zbuf(void) {
     return zbuf;
 }
 
+/* ge.c counts the command words of the ge_run_list call that just returned; a run record
+ * holds the count in 32 bits. */
+extern unsigned long g_ge_list_commands;
+static uint32_t replay_run_commands(void) {
+    const uint64_t commands = g_ge_list_commands;
+    return commands > UINT32_MAX ? UINT32_MAX : (uint32_t)commands;
+}
+
+/* Run `index` of the fixture, stopped where the captured run stopped (#3476): a list the guest
+ * left at its stall address, or one the scheduler stopped at the frame's end, has only stale
+ * words past that address. The stall address is set to the address the captured run returned;
+ * a run the capture saw reach its END runs under the stall address it had. No stall address
+ * is moved here to get a list past its stop. */
+static uint32_t replay_run(const GeCaptureFixture *fixture, uint32_t index) {
+    const GeCaptureRun *run = &fixture->runs[index];
+    g_ge_stall_addr = run->end_addr ? run->end_addr : run->stall_addr;
+    uint32_t next = ge_run_list(fixture->list_addrs[index],
+                                (run->flags & GE_CAPTURE_RUN_RESUME) != 0);
+    g_ge_stall_addr = 0;
+    return next;
+}
+
+/* Whether the run just replayed did what the captured one did: the same stop and the same
+ * count of command words. A run with nothing recorded (a version 2 fixture, or a capture
+ * written without run notes) must reach its list's END, as before. Names the difference. */
+static int replay_run_matches(const GeCaptureFixture *fixture, uint32_t index, uint32_t next) {
+    const GeCaptureRun *run = &fixture->runs[index];
+    if (!(run->flags & GE_CAPTURE_RUN_ENDED)) {
+        if (next == 0) return 1;
+        fprintf(stderr, "ge_replay: list %u did not terminate\n", index);
+        return 0;
+    }
+    const uint32_t commands = replay_run_commands();
+    if (next == run->end_addr && commands == run->commands) return 1;
+    fprintf(stderr, "GE_REPLAY_RUN_MISMATCH: list %u stopped at 0x%08x after %u commands; the captured run "
+                    "stopped at 0x%08x after %u\n",
+            index, next, commands, run->end_addr, run->commands);
+    return 0;
+}
+
+/* The lists the capture ends with stopped short of their END: nothing in the capture moved
+ * their stall address again (or went on with a run the scheduler stopped), so the replay
+ * leaves them there too. One line names each; the GE queue holds 64 lists. */
+#define REPLAY_MAX_STOPPED 64u
+static void replay_report_stopped(const GeCaptureFixture *fixture) {
+    uint32_t stopped[REPLAY_MAX_STOPPED];
+    uint32_t count = 0, more = 0;
+    for (uint32_t i = 0; i < fixture->list_count; i++) {
+        const GeCaptureRun *run = &fixture->runs[i];
+        if (run->flags & GE_CAPTURE_RUN_RESUME) {
+            /* this run goes on with the newest list stopped at its address */
+            for (uint32_t k = count; k-- > 0u;) {
+                if (((fixture->runs[stopped[k]].end_addr ^ fixture->list_addrs[i]) & 0x0FFFFFFFu) != 0)
+                    continue;
+                memmove(&stopped[k], &stopped[k + 1u], (count - k - 1u) * sizeof(stopped[0]));
+                count--;
+                break;
+            }
+        }
+        if (!(run->flags & GE_CAPTURE_RUN_ENDED) || !run->end_addr) continue;
+        if (count < REPLAY_MAX_STOPPED) stopped[count++] = i; else more++;
+    }
+    for (uint32_t k = 0; k < count; k++) {
+        const GeCaptureRun *run = &fixture->runs[stopped[k]];
+        const int at_stall = run->stall_addr &&
+                             ((run->stall_addr ^ run->end_addr) & 0x0FFFFFFFu) == 0;
+        printf("GE_REPLAY_STALLED list=%u start=0x%08x addr=0x%08x stall=0x%08x reason=%s\n",
+               stopped[k], fixture->list_addrs[stopped[k]], run->end_addr, run->stall_addr,
+               at_stall ? "stall-address-not-moved" : "run-stopped-at-capture-end");
+    }
+    if (more) printf("GE_REPLAY_STALLED more=%u\n", more);
+}
+
 /* One renderer, one prefix. hooks NULL is ge.c's software rasterizer. `regions` NULL records
  * the prefix's buffers into run; otherwise the snapshot covers those regions. */
 static int fbd_pass(const GeCaptureFixture *fixture, const GeGpuHooks *hooks, unsigned long limit,
@@ -476,12 +548,9 @@ static int fbd_pass(const GeCaptureFixture *fixture, const GeGpuHooks *hooks, un
     int ok = 1;
     for (uint32_t list = 0; ok && list < fixture->list_count; list++) {
         run->list_index = list;
-        uint32_t next = ge_run_list(fixture->list_addrs[list], 0);
+        uint32_t next = replay_run(fixture, list);
         if (run->stopped) break;
-        if (next != 0) {
-            fprintf(stderr, "ge_replay: list %u did not terminate\n", list);
-            ok = 0;
-        }
+        if (!replay_run_matches(fixture, list, next)) ok = 0;
     }
     ge_set_draw_observer(NULL, NULL);
     s_fbd_current = (unsigned long)-1;
@@ -926,11 +995,70 @@ static int fbd_self_check(void) {
  *   past the stride would land on the next row.
  * - "empty": a list with no draw.
  * - "many": 33 colour targets, one sprite each: one more than the tool compares.
- * - "deep": one sprite into a target of stride 1088, past the widest the tool compares. */
+ * - "deep": one sprite into a target of stride 1088, past the widest the tool compares.
+ * - "stall" (#3476): a list the guest streams through its stall address, captured the way the
+ *   runtime captures a frame (SR_GE_CAPTURE_FRAME, ge_set_frame) instead of assembled here.
+ *   Run 0 stops at the first stall address, after the clear and one sprite, in front of stale
+ *   words. The guest then writes two more sprites there and moves the stall address past them,
+ *   and run 1 goes on to it. Nothing moves it again: the frame ends with the list stalled in
+ *   front of stale words (a 384-vertex draw from outside guest memory, a command the GE does
+ *   not handle, and no END). <path>.live.ppm is the frame the live GE drew. */
+enum { FBD_STALL_FIRST = 5, FBD_STALL_SECOND = 7 };   /* tail words before each stall address */
 static void fbd_put32(uint32_t addr, uint32_t value) { memcpy(SR_HOST_LINEAR(addr), &value, 4); }
 static void fbd_putf(uint32_t addr, float value) { memcpy(SR_HOST_LINEAR(addr), &value, 4); }
 
 typedef struct FbdSprite { float x0, y0, x1, y1, z; uint32_t abgr; } FbdSprite;
+
+void ge_set_frame(uint32_t frame);   /* ge.c: the frame boundary that begins and ends a capture */
+
+static int replay_setenv(const char *name, const char *value) {
+#ifdef _WIN32
+    return _putenv_s(name, value) == 0;
+#else
+    return setenv(name, value, 1) == 0;
+#endif
+}
+
+/* Words a list never reaches when its stall address is honoured. */
+static void fbd_put_stale(uint32_t addr) {
+    fbd_put32(addr, 0x10000000u | (0x0Fu << 16));               /* BASE 0x0F000000 ... */
+    fbd_put32(addr + 4u, 0x01000000u);                          /* ... VADDR outside guest memory */
+    fbd_put32(addr + 8u, (0x04u << 24) | (6u << 16) | 384u);    /* a 384-vertex sprite PRIM */
+    fbd_put32(addr + 12u, 0xFD000000u);                         /* no GE command */
+}
+
+/* The "stall" capture's live frame: the head and `tail` are in guest memory up to the first
+ * stall address. Returns 1 once the runtime's own capture has written `path`. */
+static int fbd_capture_stalled(const char *path, uint32_t list, unsigned nhead,
+                               const uint32_t *tail) {
+    const uint32_t first = list + (nhead + FBD_STALL_FIRST) * 4u;
+    const uint32_t second = list + (nhead + FBD_STALL_SECOND) * 4u;
+    fbd_put_stale(first);
+    ge_set_frame(1);                                            /* the armed frame begins */
+    g_ge_stall_addr = first;
+    uint32_t stop = ge_run_list(list, 0);
+    const unsigned long ran0 = g_ge_list_commands;
+    if (stop != first) return 0;
+    for (unsigned i = FBD_STALL_FIRST; i < FBD_STALL_SECOND; i++)   /* the guest streams on */
+        fbd_put32(list + (nhead + i) * 4u, tail[i]);
+    fbd_put_stale(second);
+    g_ge_stall_addr = second;                                   /* sceGeListUpdateStallAddr */
+    stop = ge_run_list(first, 1);
+    const unsigned long ran1 = g_ge_list_commands;
+    g_ge_stall_addr = 0;
+    if (stop != second) return 0;
+    ge_set_frame(2);                    /* the frame ends with the list stalled; ge.c writes it */
+    char live[1024];
+    if (ge_capture_active() || snprintf(live, sizeof live, "%s.live.ppm", path) >= (int)sizeof live ||
+        !write_ppm(live, ge_state_ptr()))
+        return 0;
+    FILE *written = fopen(path, "rb");
+    if (!written) return 0;
+    fclose(written);
+    printf("GE_REPLAY_SYNTHETIC_LIVE runs=2 commands=%lu,%lu stalled=0x%08x image=%s\n",
+           ran0, ran1, second, live);
+    return 1;
+}
 
 static int fbd_write_synthetic(const char *path, const char *variant) {
     /* Synthetic placement at the start of the user partition; no game is involved. */
@@ -998,6 +1126,12 @@ static int fbd_write_synthetic(const char *path, const char *variant) {
         sprite, sprite, sprite,                                 /* 1-3 */
         0x0F000000u, 0x0C000000u,
     };
+    const uint32_t stall_tail[FBD_STALL_SECOND] = {
+        0xD2000003u,                                            /* 8888 */
+        0xD3000701u, sprite, 0xD3000000u,                       /* 0: clear */
+        sprite,                                                 /* 1, then the first stall address */
+        sprite, sprite,                                         /* 2-3, then the second */
+    };
     const uint32_t empty_tail[] = { 0xD2000003u, 0x0F000000u, 0x0C000000u };
     const uint32_t deep_tail[] = {
         0xD2000003u, 0x9D000000u | 1088u,                       /* stride 1088 */
@@ -1037,6 +1171,8 @@ static int fbd_write_synthetic(const char *path, const char *variant) {
     } else if (strcmp(variant, "narrow") == 0) {
         sprites = wide; nsprites = 4; tail = narrow_tail;
         ntail = (unsigned)(sizeof narrow_tail / sizeof narrow_tail[0]);
+    } else if (strcmp(variant, "stall") == 0) {
+        sprites = basic; nsprites = 4; tail = stall_tail; ntail = FBD_STALL_FIRST;
     } else if (strcmp(variant, "empty") == 0) {
         sprites = one; nsprites = 0; tail = empty_tail;
         ntail = (unsigned)(sizeof empty_tail / sizeof empty_tail[0]);
@@ -1049,6 +1185,11 @@ static int fbd_write_synthetic(const char *path, const char *variant) {
         fprintf(stderr, "ge_replay: unknown synthetic capture %s\n", variant);
         return 0;
     }
+    const int stall = strcmp(variant, "stall") == 0;
+    /* The runtime's capture, armed for frame 1 before ge.c first reads its environment. */
+    if (stall && (!replay_setenv("SR_GE_CAPTURE_FRAME", "1") ||
+                  !replay_setenv("SR_GE_CAPTURE_PATH", path)))
+        return 0;
     /* ge.c's own power-on state: run an empty list once. */
     fbd_put32(init, 0x0F000000u);
     fbd_put32(init + 4u, 0x0C000000u);
@@ -1069,6 +1210,7 @@ static int fbd_write_synthetic(const char *path, const char *variant) {
     for (unsigned i = 0; i < nhead; i++) fbd_put32(list + i * 4u, head[i]);
     for (unsigned i = 0; i < ntail; i++) fbd_put32(list + (nhead + i) * 4u, tail[i]);
     memset(SR_HOST_LINEAR(GE_CAPTURE_VRAM_BASE), 0, GE_CAPTURE_VRAM_SIZE);
+    if (stall) return fbd_capture_stalled(path, list, nhead, stall_tail);
     static uint16_t zbuf[GE_CAPTURE_ZBUF_WORDS];
     if (!ge_capture_begin(path, 1, list, &initial, zbuf)) return 0;
     ge_capture_note_memory(list, (nhead + ntail) * 4u);
@@ -1145,12 +1287,14 @@ int main(int argc, char **argv) {
     const char *fbd_report = NULL;
     const char *dst_read = NULL;
     unsigned long repeat = 1;
+    int show_runs = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
         else if (strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
             if (!replay_parse_count(argv[++i], &repeat)) { usage(argv[0]); return 2; }
         }
         else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) output = argv[++i];
+        else if (strcmp(argv[i], "--runs") == 0) show_runs = 1;
         else if (strcmp(argv[i], "--first-bad-draw") == 0) { if (!fbd_mode) fbd_mode = "auto"; }
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) fbd_mode = argv[++i];
         else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) fbd_report = argv[++i];
@@ -1163,11 +1307,7 @@ int main(int argc, char **argv) {
         if (strcmp(dst_read, "snapshot") != 0 && strcmp(dst_read, "interlock") != 0) {
             usage(argv[0]); return 2;
         }
-#ifdef _WIN32
-        if (_putenv_s("SR_GPU_DST_READ", dst_read) != 0) return 2;
-#else
-        if (setenv("SR_GPU_DST_READ", dst_read, 1) != 0) return 2;
-#endif
+        if (!replay_setenv("SR_GPU_DST_READ", dst_read)) return 2;
     }
     if (fbd_mode) {
         if (strcmp(fbd_mode, "auto") != 0 && strcmp(fbd_mode, "linear") != 0 &&
@@ -1229,8 +1369,14 @@ int main(int argc, char **argv) {
         wall_phase_end(&wall_stats[REPLAY_WALL_GE_RESTORE], wall_profile, phase_started);
         phase_started = wall_phase_begin(wall_profile);
         for (uint32_t list = 0; list < fixture.list_count; list++) {
-            if (ge_run_list(fixture.list_addrs[list], 0) != 0) {
-                fprintf(stderr, "ge_replay: list %u did not terminate at iteration %lu\n", list, i);
+            uint32_t next = replay_run(&fixture, list);
+            if (show_runs && i == 0)
+                printf("GE_REPLAY_RUN list=%u addr=0x%08x resume=%u stall=0x%08x end=0x%08x "
+                       "commands=%u\n", list, fixture.list_addrs[list],
+                       fixture.runs[list].flags & GE_CAPTURE_RUN_RESUME,
+                       fixture.runs[list].stall_addr, next, replay_run_commands());
+            if (!replay_run_matches(&fixture, list, next)) {
+                fprintf(stderr, "ge_replay: the replay left the capture at iteration %lu\n", i);
                 return 3;
             }
         }
@@ -1296,6 +1442,7 @@ int main(int argc, char **argv) {
            stats.upload_ring_reservations, stats.upload_ring_bytes,
            stats.upload_ring_wraps, stats.upload_ring_fallbacks,
            stats.upload_ring_high_water, output);
+    replay_report_stopped(&fixture);
     fflush(stdout);
     if (vulkan) {
         for (unsigned i = 0; i < GEGPU_BOUNDARY_COUNT; i++) {

@@ -33,6 +33,7 @@
  */
 
 #include "hle_internal.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "nk_nickname.h" /* the owner_name default: SR_NICKNAME or the neutral one */
@@ -2186,6 +2187,7 @@ uint32_t sreg_persist(const char *caller) {
     char *path;
     uint32_t rc = 0;
     if (!s_sreg_dirty) return 0;
+    sr_savestate_user_write("registry-flush");
     path = sreg_overlay_path();
     if (!path) {
         fprintf(stderr, "%s: no per-user data directory resolves for the registry overlay; set "

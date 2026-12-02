@@ -297,6 +297,43 @@ class TestSeamGuardTest(unittest.TestCase):
         self.assertEqual(SELFTESTS_MK.count("-D" + self.GUARD), 1)
 
 
+class SaveStateWiringTest(unittest.TestCase):
+    """Save states, stage 1 (#2146): the runtime writes and reads NKSTATE1 files itself.
+
+    ``src/rt/replay_checkpoint.c`` builds a state with ``nkstate_capture`` and loads one with
+    ``nkstate_restore``, so every program that links it links the container too, and the state's one
+    segment keeps the tag and version the documentation names.
+    """
+
+    RUNTIME_SOURCES_MK = (ROOT / "mk" / "runtime_sources.mk").read_text(encoding="utf-8")
+    CMAKE = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    REPLAY_H = (ROOT / "src" / "rt" / "replay_checkpoint.h").read_text(encoding="utf-8")
+
+    def test_the_runtime_links_the_container(self) -> None:
+        rt_srcs = self.RUNTIME_SOURCES_MK[self.RUNTIME_SOURCES_MK.index("RT_SRCS    :="):].split("\n\n", 1)[0]
+        self.assertIn("src/rt/replay_checkpoint.c", rt_srcs)
+        self.assertIn("src/rt/nkstate.c", rt_srcs)
+        cmake = self.CMAKE[self.CMAKE.index("set(NK_RUNTIME_SOURCES"):].split(")", 1)[0]
+        self.assertIn("src/rt/replay_checkpoint.c", cmake)
+        self.assertIn("src/rt/nkstate.c", cmake)
+
+    def test_every_selftest_that_links_the_replay_links_the_container(self) -> None:
+        lines = [line for line in SELFTESTS_MK.splitlines()
+                 if "src/rt/replay_checkpoint.c" in line and not line.lstrip().startswith("#")]
+        self.assertGreaterEqual(len(lines), 4)
+        for line in lines:
+            self.assertIn("src/rt/nkstate.c", line, line[:160])
+
+    def test_the_state_segment_is_pinned(self) -> None:
+        self.assertIn('#define NKSTATE_RPLY_TAG "RPLY"', self.REPLAY_H)
+        self.assertIn("#define NKSTATE_RPLY_VERSION 1u", self.REPLAY_H)
+
+    def test_the_selftest_has_a_runtime_identity(self) -> None:
+        recipe = SELFTESTS_MK[SELFTESTS_MK.index("nkstate-selftest: "):].split("\n\n", 1)[0]
+        self.assertIn('-DSR_BUILD_ID=\\"$(NKSTATE_SELFTEST_BUILD_ID)\\"', recipe)
+        self.assertIn("test_save_load();", SELFTEST_C)
+
+
 class CheckpointTest(unittest.TestCase):
     def test_pinned_line_matches_c(self) -> None:
         self.assertIn('"NKCKPT v=1 frame=42 n=1 "', SELFTEST_C)

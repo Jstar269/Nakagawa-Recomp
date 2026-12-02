@@ -6617,6 +6617,9 @@ static void test_pause_s11_refusal_verdicts(void) {
     g_pause_test_busy_reason = SR_PAUSE_REFUSED_KEYBOARD;
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_KEYBOARD,
            "S11 the OSK busy reason refuses even a scripted request");
+    g_pause_test_busy_reason = SR_PAUSE_REFUSED_DIALOG;
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_DIALOG,
+           "S11 an open message dialog or save list refuses even a scripted request");
     g_pause_test_busy_reason = 0;
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "S11 scripted tests are allowed without a presenter");
