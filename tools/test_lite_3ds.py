@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
 
 
-@unittest.skipUnless(CC, "C compiler unavailable")
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
     def test_frame_scaler_and_pad(self) -> None:
         assert CC is not None

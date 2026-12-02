@@ -46,7 +46,8 @@ int main(void) {
 """
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"), "requires Linux GCC")
+@unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux libc")
+@unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: requires GCC")
 class TestLiteOffline(unittest.TestCase):
     @unittest.skipUnless(shutil.which("nm"), "requires nm")
     def test_complete_lite_objects_exclude_network_and_process_apis(self):

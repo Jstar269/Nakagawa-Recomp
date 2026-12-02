@@ -794,7 +794,7 @@ class LiteCoroutineGuardTests(unittest.TestCase):
     def test_guard_creation_refusal_and_release(self) -> None:
         compiler = shutil.which("gcc") or shutil.which("clang")
         if not compiler:
-            self.skipTest("C compiler unavailable")
+            self.skipTest("TOOLCHAIN_MISSING: C compiler unavailable")
         source = (ROOT / "src/rt/sr_coro.c").read_text(encoding="utf-8")
         helpers = "\n".join(_function_body(source, head) for head in (
             "void __wrap_mappableInit(",
