@@ -1299,7 +1299,7 @@ static void font_remove_staged(const char *cache_dir) {
     }
 }
 
-bool nk_font_import_folder(const char *user_data_root, const char *folder,
+static bool font_import(const char *user_data_root, const char *folder, const char *only_name,
                            const char *const choose[NK_FONT_SLOT_COUNT],
                            NkFontImportResult *result, char *out_error, size_t error_len) {
     FontFolderScan scan;
@@ -1325,7 +1325,14 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
     }
     memset(result, 0, sizeof(*result));
     memset(&scan, 0, sizeof(scan));
-    if (!nk_platform_list_files(folder, font_collect_pgf, &scan)) {
+    if (only_name) {
+        if (strlen(only_name) >= sizeof(scan.names[0]) ||
+            strpbrk(only_name, "/\\:") || !font_name_is_pgf(only_name)) {
+            font_copy_text(out_error, error_len, "the picked file does not have a .pgf name");
+            return false;
+        }
+        font_collect_pgf(only_name, &scan);
+    } else if (!nk_platform_list_files(folder, font_collect_pgf, &scan)) {
         font_copy_text(out_error, error_len, "the folder cannot be read");
         return false;
     }
@@ -1718,6 +1725,21 @@ int nk_font_remove_imports(const char *user_data_root,
         return -1;
     }
     return removed;
+}
+
+bool nk_font_import_folder(const char *user_data_root, const char *folder,
+                           const char *const choose[NK_FONT_SLOT_COUNT],
+                           NkFontImportResult *result, char *out_error, size_t error_len) {
+    return font_import(user_data_root, folder, NULL, choose, result, out_error, error_len);
+}
+
+bool nk_font_import_named_file(const char *user_data_root, const char *folder, const char *name,
+                               NkFontImportResult *result, char *out_error, size_t error_len) {
+    if (!name || !*name) {
+        font_copy_text(out_error, error_len, "no file was given");
+        return false;
+    }
+    return font_import(user_data_root, folder, name, NULL, result, out_error, error_len);
 }
 
 bool nk_font_resolve_directory(const char *user_data_root,

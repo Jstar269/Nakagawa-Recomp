@@ -282,44 +282,134 @@ static void player_take_picked_package(PlayerApp *app, const char *path) {
     }
     if (package.iso_ready) {
         printf("[PLAYER] PSN package %s: using its converted disc image\n", package.disc_id);
-        player_take_picked_disc(app, package.iso_path);
+        player_take_picked_disc_from(app, package.iso_path,
+            player_stage_path_is_imported_disc(path) ? path : NULL);
         return;
     }
     printf("[PLAYER] PSN package %s: converting it into a disc image\n", package.disc_id);
     player_app_psn_conversion_begin(app, &package);
 }
 
+
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancelled;
+    SDL_AtomicInt percent;
+    bool font;
+    bool ok;
+    PlayerView origin;
+    char uri[NK_MAX_PATH];
+    char data_root[NK_MAX_PATH];
+    char dir[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char sha256[65];
+    char error[256];
+    NkFontImportResult font_result;
+} PlayerContentImport;
+
+/* Only the main thread owns the job pointer. The worker owns the stream
+ * and the result until it publishes completion. */
+static PlayerContentImport *s_content_import;
+
+static bool content_import_cancelled(void *ctx) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    return SDL_GetAtomicInt(&job->cancelled) != 0;
+}
+
+static void content_import_progress(void *ctx, uint64_t copied, int64_t expected) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    if (expected > 0) {
+        int percent = copied >= (uint64_t)expected ? 100 : (int)(copied * 100 / (uint64_t)expected);
+        SDL_SetAtomicInt(&job->percent, percent);
+    }
+}
+
+static bool content_import_font(void *ctx, const char *path, const char *name,
+                                char *error, size_t error_size) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    (void)path;
+    return nk_font_import_named_file(job->data_root, job->dir, name,
+                                    &job->font_result, error, error_size);
+}
+
+static int SDLCALL content_import_worker(void *ctx) {
+    PlayerContentImport *job = (PlayerContentImport *)ctx;
+    PlayerStageImportOptions options = {
+        .max_bytes = job->font ? 64ULL * 1024 * 1024 : 2ULL * 1024 * 1024 * 1024,
+        .keep_digest = !job->font,
+        .cancelled = content_import_cancelled,
+        .progress = content_import_progress,
+        .consume = job->font ? content_import_font : NULL,
+        .callback_ctx = job,
+    };
+    job->ok = player_host_import_content_uri(job->uri, job->dir, job->font, options,
+                                            job->path, sizeof(job->path), job->sha256,
+                                            job->error, sizeof(job->error));
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+static void content_import_refused(PlayerApp *app, bool font, const char *error) {
+    if (font) {
+        (void)player_app_note_font_import(app, NULL, error);
+    } else {
+        player_show_picked_refusal(app, "DISC_IMPORT_FAILED", "Disc not added", error);
+    }
+}
+
+static void content_import_start(PlayerApp *app, const char *uri, bool font) {
+    PlayerContentImport *job = (PlayerContentImport *)calloc(1, sizeof(*job));
+    if (!job) {
+        content_import_refused(app, font, "Out of memory while starting the import.");
+        return;
+    }
+    char sep = nk_platform_path_separator();
+    int n = -1;
+    if (nk_platform_get_app_data_dir(job->data_root, sizeof(job->data_root))) {
+        n = font ? snprintf(job->dir, sizeof(job->dir), "%s%cimports%cfonts", job->data_root, sep, sep)
+                 : snprintf(job->dir, sizeof(job->dir), "%s%cimports", job->data_root, sep);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(job->dir)) {
+        free(job);
+        content_import_refused(app, font, "Nakagawa could not locate its imports folder.");
+        return;
+    }
+    if (strlen(uri) >= sizeof(job->uri)) {
+        free(job);
+        content_import_refused(app, font, "The picked document path is too long to import.");
+        return;
+    }
+    snprintf(job->uri, sizeof(job->uri), "%s", uri);
+    job->font = font;
+    job->origin = app->active_view;
+    SDL_SetAtomicInt(&job->percent, -1);
+    job->thread = SDL_CreateThread(content_import_worker, "content-import", job);
+    if (!job->thread) {
+        free(job);
+        content_import_refused(app, font, "Nakagawa could not start the import worker.");
+        return;
+    }
+    s_content_import = job;
+}
+
+static void content_import_shutdown(void) {
+    PlayerContentImport *job = s_content_import;
+    if (!job) return;
+    SDL_SetAtomicInt(&job->cancelled, 1);
+    SDL_WaitThread(job->thread, NULL);
+    if (job->ok && !job->font) (void)player_stage_remove_imported_disc(job->path);
+    free(job);
+    s_content_import = NULL;
+}
+
 /* A disc image the picker chose or the user dropped, on the main thread: remembered as
    the picker's next folder, then inspected, converted or expanded by its kind. */
 static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
-    char imported_path[NK_MAX_PATH];
-    if (app->wizard.is_extracting || app->psn_conversion_active) {
-        /* A second file cannot replace the source while a worker owns the
-           current staging transaction or conversion. */
-        return;
-    }
+    if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
     if (player_stage_is_content_uri(selected_path)) {
-        char data_root[NK_MAX_PATH];
-        char imports_dir[NK_MAX_PATH];
-        char error[256];
-        int n = 0;
-        if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root)) ||
-            (n = snprintf(imports_dir, sizeof(imports_dir), "%s%cimports",
-                          data_root, nk_platform_path_separator())) <= 0 ||
-            (size_t)n >= sizeof(imports_dir)) {
-            player_show_picked_refusal(
-                app, "DISC_IMPORT_FAILED", "Disc not added",
-                "Nakagawa could not locate its data folder to import the picked file.");
-            return;
-        }
-        if (!player_host_import_content_uri(
-                selected_path, imports_dir, "picked-image.iso",
-                2ULL * 1024ULL * 1024ULL * 1024ULL,
-                imported_path, sizeof(imported_path), error, sizeof(error))) {
-            player_show_picked_refusal(app, "DISC_IMPORT_FAILED", "Disc not added", error);
-            return;
-        }
-        selected_path = imported_path;
+        content_import_start(app, selected_path, false);
+        return;
     }
     player_ui_test_report_pick_taken("disc");
     printf("[PLAYER] ISO Selected: %s\n", selected_path);
@@ -333,6 +423,39 @@ static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
         return;
     }
     player_take_picked_disc(app, selected_path);
+}
+
+static void content_import_poll(PlayerApp *app) {
+    PlayerContentImport *job = s_content_import;
+    if (!job) return;
+    if (!SDL_GetAtomicInt(&job->done)) {
+        if (!job->font && job->origin != app->active_view) SDL_SetAtomicInt(&job->cancelled, 1);
+        if (job->origin == app->active_view && !content_import_cancelled(job)) {
+            int percent = SDL_GetAtomicInt(&job->percent);
+            char *status = job->font ? app->wizard.font_message : app->wizard.status_message;
+            size_t size = job->font ? sizeof(app->wizard.font_message) : sizeof(app->wizard.status_message);
+            if (job->font) app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
+            if (job->font || app->active_view == VIEW_SETUP_WIZARD) {
+                if (percent == 100) snprintf(status, size, "Checking the copied file...");
+                else if (percent >= 0) snprintf(status, size, "Copying the picked file (%d%%)...", percent);
+                else snprintf(status, size, "Copying the picked file...");
+            }
+        }
+        return;
+    }
+    SDL_WaitThread(job->thread, NULL);
+    s_content_import = NULL;
+    if (job->font) {
+        player_ui_test_report_pick_taken("fonts");
+        (void)player_app_note_font_import(app, job->ok ? &job->font_result : NULL, job->error);
+    } else if (app->active_view != job->origin || app->wizard.is_extracting || app->psn_conversion_active) {
+        if (job->ok) (void)player_stage_remove_imported_disc(job->path);
+    } else if (job->ok) {
+        player_take_picked_file(app, job->path);
+    } else {
+        content_import_refused(app, false, job->error);
+    }
+    free(job);
 }
 
 /* The disc picker. SDL may call its callback on another thread (player_host.h; on
@@ -358,6 +481,7 @@ static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *
 }
 
 static void player_take_disc_pick(PlayerApp *app) {
+    if (s_content_import) return;
     int state = SDL_GetAtomicInt(&s_disc_pick_state);
     if (state == 0) return;
     SDL_SetAtomicInt(&s_disc_pick_state, 0);
@@ -376,7 +500,7 @@ static void player_take_disc_pick(PlayerApp *app) {
    drop wait for the library (player_frame_requests), so each is added in turn. */
 static void player_open_next_dropped_disc(PlayerApp *app) {
     char path[NK_MAX_PATH];
-    if (app->wizard.is_extracting || app->psn_conversion_active) return;
+    if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
     if (!player_app_drop_take(app, path, sizeof(path))) return;
     player_take_picked_file(app, path);
 }
@@ -434,37 +558,18 @@ static void on_font_files_dialog_callback(void *userdata, const char *const *fil
 }
 
 static void player_take_font_pick(PlayerApp *app) {
+    if (s_content_import) return;
     char folder[NK_MAX_PATH];
     int state = SDL_GetAtomicInt(&s_font_pick_state);
     if (state == 0) return;
     SDL_SetAtomicInt(&s_font_pick_state, 0);
     if (state != 1) {
-        fprintf(stderr, "[PLAYER] The picked font file's folder could not be read from its "
-                        "path (too long, or no folder); no fonts were imported.\n");
+        content_import_refused(app, true, "The picked font path is too long to import.");
         return;
     }
     if (player_stage_is_content_uri(s_font_pick)) {
-        char data_root[NK_MAX_PATH];
-        char imports_dir[NK_MAX_PATH];
-        char imported_path[NK_MAX_PATH];
-        char error[256];
-        char sep = nk_platform_path_separator();
-        int n = 0;
-        if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root)) ||
-            (n = snprintf(imports_dir, sizeof(imports_dir), "%s%cimports%cfonts",
-                          data_root, sep, sep)) <= 0 ||
-            (size_t)n >= sizeof(imports_dir)) {
-            fprintf(stderr, "[PLAYER] Font import failed: could not locate imports folder.\n");
-            return;
-        }
-        if (!player_host_import_content_uri(
-                s_font_pick, imports_dir, "picked-font.pgf",
-                64ULL * 1024ULL * 1024ULL,
-                imported_path, sizeof(imported_path), error, sizeof(error))) {
-            fprintf(stderr, "[PLAYER] Font import failed: %s\n", error);
-            return;
-        }
-        snprintf(folder, sizeof(folder), "%s", imports_dir);
+        content_import_start(app, s_font_pick, true);
+        return;
     } else if (!player_path_parent_folder(s_font_pick, folder, sizeof(folder))) {
         fprintf(stderr, "[PLAYER] The picked font file's folder could not be read from its "
                         "path (too long, or no folder); no fonts were imported.\n");
@@ -3767,7 +3872,9 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
         player_take_picked_disc_from(app, job->package.iso_path, job->package.pbp_path);
     } else if (job->ok) {
         printf("[PLAYER] PSN package %s converted into its disc image\n", job->package.disc_id);
-        player_take_picked_disc(app, job->package.iso_path);
+        const char *source = job->package.pbp_path;
+        player_take_picked_disc_from(app, job->package.iso_path,
+            player_stage_path_is_imported_disc(source) ? source : NULL);
     } else if (strcmp(job->code, "CANCELLED") == 0) {
         if (app->active_view == VIEW_SETUP_WIZARD) {
             snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%.200s",
@@ -8182,6 +8289,7 @@ static void player_frame_requests(PlayerRun *run) {
             app->request_file_picker = false;
         }
     }
+    content_import_poll(app);
     player_take_disc_pick(app);
     /* The rest of a drop, one disc image whenever the library is showing again. */
     if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
@@ -8565,7 +8673,7 @@ static void player_frame_render(PlayerRun *run) {
         /* A finished staging or PSN job stays allocated until the next one. */
         if (cover_art_writing ||
             run->launch_job || run->package_status_job || s_update_job || run->disc_check_job ||
-            run->outdated_scan_job || s_report_job || s_cheat_db_job ||
+            run->outdated_scan_job || s_report_job || s_cheat_db_job || s_content_import ||
             (run->staging_job && !run->staging_job->completion_handled) ||
             (run->psn_job && !run->psn_job->completion_handled)) {
             /* A worker may still have a file in the user data open. */
@@ -8664,6 +8772,7 @@ static int player_shutdown(PlayerRun *run) {
     player_app_discord_shutdown(app);
     destroy_staging_job(&run->staging_job);
     destroy_psn_job(&run->psn_job);
+    content_import_shutdown();
     destroy_disc_check_job(&run->disc_check_job);
     player_cover_art_shutdown(&run->cover_art);
     if (run->package_status_job) {

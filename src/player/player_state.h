@@ -2653,6 +2653,7 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
 /* "Get fonts from my PSP": find a PSP connected by USB (nk_font_find_psp_folder: its system
    storage's font folder, or the <drive>/NAKAGAWA/fonts folder Nakagawa Font Copy filled) and
    import it. The message names the storage and the drive's own name, never the folder's path,

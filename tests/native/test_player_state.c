@@ -29,6 +29,7 @@
 #include "ace.h"
 #include "iso_reader.h"
 #include "nk_font.h"
+#include "nk_json.h"
 #include "nk_title_manifest.h"
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
@@ -16527,124 +16528,319 @@ static void prereq_resume_set_game(GameRecord *game, const char *disc_id, const 
     snprintf(game->iso_path, sizeof(game->iso_path), "%s", iso);
 }
 
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+    const char *tamper_path;
+} TestContentUriStream;
+
+static ptrdiff_t test_content_uri_read(void *ctx, void *buf, size_t cap) {
+    TestContentUriStream *s = (TestContentUriStream *)ctx;
+    size_t rem = s->len - s->pos;
+    if (rem > cap) rem = cap;
+    if (rem) {
+        memcpy(buf, s->data + s->pos, rem);
+        s->pos += rem;
+    } else if (s->tamper_path) {
+        /* The first chunk has already been written. Change one byte in that
+         * same file and leave its length untouched. */
+        FILE *f = nk_fopen_utf8(s->tamper_path, "r+b");
+        assert(f != NULL && fputc('B', f) == 'B' && fclose(f) == 0);
+        s->tamper_path = NULL;
+    }
+    return (ptrdiff_t)rem;
+}
+
+static ptrdiff_t test_content_uri_read_error(void *ctx, void *buf, size_t cap) {
+    TestContentUriStream *stream = (TestContentUriStream *)ctx;
+    return stream->pos ? -1 : test_content_uri_read(ctx, buf, cap);
+}
+
+static void test_content_uri_path(char out[NK_MAX_PATH], const char *folder, const char *name) {
+    int size = snprintf(out, NK_MAX_PATH, "%s%c%s", folder, nk_platform_path_separator(), name);
+    assert(size > 0 && size < NK_MAX_PATH);
+}
+
+static void test_content_uri_names(void) {
+    char name[256], error[256];
+    assert(player_stage_is_content_uri("content://com.example/document/Game.iso"));
+    assert(!player_stage_is_content_uri("file:///path/Game.iso"));
+    assert(!player_stage_is_content_uri(NULL));
+    assert(player_stage_content_uri_filename(
+        "content://com.example/document/primary%3ADownload%2FMy%20Game.iso?ignored=evil.pbp",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "My Game.iso") == 0);
+    assert(player_stage_content_uri_filename("content://com.example/document/Game.iso.%20.",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "Game.iso") == 0);
+    assert(player_stage_content_uri_filename("content://com.example/document/../..",
+        "synthetic.iso", name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "synthetic.iso") == 0);
+    assert(player_stage_content_uri_filename("content://com.example/document/NUL.iso",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "picked-image.iso") == 0);
+}
+
+static void test_content_uri_utf8(void) {
+    char name[256], error[256];
+    assert(!player_stage_content_uri_filename("content://com.example/document/bad%FF.iso",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(!name[0] && strstr(error, "invalid UTF-8"));
+    assert(!player_stage_content_uri_filename("content://com.example/document/%C0%AF.iso",
+        NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strstr(error, "invalid UTF-8"));
+}
+
+static void test_content_uri_long_names(void) {
+    char name[256], error[256], uri[1024];
+    snprintf(uri, sizeof(uri), "content://com.example/document/primary%%3A%0600d%%2FGame.iso", 0);
+    assert(player_stage_content_uri_filename(uri, NULL, name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "Game.iso") == 0);
+    size_t len = (size_t)snprintf(uri, sizeof(uri), "content://com.example/document/x");
+    for (int i = 0; i < 90; ++i) {
+        memcpy(uri + len, "\xe3\x81\x82", 3);
+        len += 3;
+    }
+    memcpy(uri + len, ".cso", 5);
+    assert(player_stage_content_uri_filename(uri, NULL, name, sizeof(name), error, sizeof(error)));
+    size_t name_len = strlen(name);
+    assert(name_len > 4 && name_len <= 243 && strcmp(name + name_len - 4, ".cso") == 0);
+    assert(nk_json_validate_utf8((const uint8_t *)name, name_len));
+    assert(!player_stage_content_uri_filename(uri, NULL, name, 5, error, sizeof(error)));
+    assert(strstr(error, "too long") && !strstr(error, "space"));
+}
+
+static void test_content_uri_opaque_font(void) {
+    char name[256], error[256];
+    assert(!player_stage_content_uri_font_filename("content://com.example/document/msf%3A1234",
+        name, sizeof(name), error, sizeof(error)));
+    assert(!name[0] && strstr(error, "1234"));
+    assert(player_stage_content_uri_font_filename("content://com.example/document/primary%3Afont%2Fltn0.PGF",
+        name, sizeof(name), error, sizeof(error)));
+    assert(strcmp(name, "ltn0.PGF") == 0);
+}
+
+static const uint8_t kImportAbc[] = { 'a', 'b', 'c' };
+static const char kImportAbcSha[] = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+static bool test_content_uri_copy(const char *dir, const char *name, TestContentUriStream *stream,
+                                  const PlayerStageImportOptions *options,
+                                  char path[NK_MAX_PATH], char sha[65], char error[256]) {
+    return player_stage_import_stream_verified(test_content_uri_read, stream, dir, name, options,
+                                               path, NK_MAX_PATH, sha, error, 256);
+}
+
+static void test_content_uri_cleanup(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], tmp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-cleanup");
+    assert(nk_platform_mkdir_p(dir));
+    test_content_uri_path(tmp, dir, ".previous-crash.iso.tmp");
+    write_text_file(tmp, "partial");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = -1 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "Game.iso", &stream, &options, path, sha, error));
+    assert(!nk_platform_file_exists(tmp));
+}
+
+static void test_content_uri_same_name(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-same-name");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = -1 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "Game.iso", &stream, &options, path, sha, error));
+
+    static const uint8_t different[] = { 'a', 'b', 'd' };
+    stream = (TestContentUriStream){ different, sizeof(different), 0, NULL };
+    assert(!test_content_uri_copy(dir, "Game.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "already exists") && !path[0] && !sha[0]);
+    test_content_uri_path(path, dir, "Game.iso");
+    FILE *f = nk_fopen_utf8(path, "rb");
+    char data[4] = {0};
+    assert(f && fread(data, 1, sizeof(data), f) == 3 && fclose(f) == 0);
+    assert(memcmp(data, kImportAbc, 3) == 0);
+}
+
+static void test_content_uri_digest(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-digest");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = -1, .keep_digest = true };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "With digest.iso", &stream, &options, path, sha, error));
+    assert(strcmp(sha, kImportAbcSha) == 0);
+    test_content_uri_path(digest, dir, ".With digest.iso.sha256");
+    FILE *f = nk_fopen_utf8(digest, "rb");
+    char saved[66] = {0};
+    assert(f && fgets(saved, sizeof(saved), f) && fclose(f) == 0);
+    assert(strncmp(saved, kImportAbcSha, 64) == 0 && saved[64] == '\n');
+}
+
+static void test_content_uri_short(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], tmp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-short");
+    PlayerStageImportOptions options = { .max_bytes = 8, .expected_bytes = 6 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(!test_content_uri_copy(dir, "Short.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "reported by its provider") && !path[0] && !sha[0]);
+    test_content_uri_path(path, dir, "Short.iso");
+    test_content_uri_path(tmp, dir, ".Short.iso.tmp");
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(tmp));
+}
+
+static void test_content_uri_bounds(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-bounds");
+    PlayerStageImportOptions options = { .max_bytes = sizeof(kImportAbc), .expected_bytes = -1 };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "At limit.iso", &stream, &options, path, sha, error));
+
+    stream.pos = 0;
+    assert(!test_content_uri_copy(dir, "folder/../../outside.iso", &stream, &options, path, sha, error));
+    assert(stream.pos == 0 && strstr(error, "name or destination"));
+
+    options.max_bytes = 2;
+    assert(!test_content_uri_copy(dir, "Too big.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "supported import limit"));
+    stream.pos = stream.len;
+    assert(!test_content_uri_copy(dir, "Empty.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "empty"));
+
+    options.max_bytes = 8;
+    stream.pos = 0;
+    assert(!player_stage_import_stream_verified(test_content_uri_read_error, &stream, dir,
+        "Read error.iso", &options, path, sizeof(path), sha, error, sizeof(error)));
+    assert(strstr(error, "could not be read completely"));
+    test_content_uri_path(path, dir, ".Read error.iso.tmp");
+    assert(nk_platform_path_missing(path));
+}
+
+static void test_content_uri_tamper(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], temp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-tamper");
+    test_content_uri_path(temp, dir, ".Tamper.iso.tmp");
+    static uint8_t initial[65536];
+    memset(initial, 'A', sizeof(initial));
+    TestContentUriStream stream = { initial, sizeof(initial), 0, temp };
+    PlayerStageImportOptions options = { .max_bytes = sizeof(initial), .expected_bytes = sizeof(initial) };
+    assert(!test_content_uri_copy(dir, "Tamper.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "check") && !path[0] && !sha[0]);
+    assert(stream.tamper_path == NULL && nk_platform_path_missing(temp));
+    test_content_uri_path(path, dir, "Tamper.iso");
+    assert(nk_platform_path_missing(path));
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static void test_content_uri_sync(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], temp[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-sync");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = { .max_bytes = sizeof(kImportAbc), .expected_bytes = -1 };
+
+    player_stage_import_test_fail_sync(1);
+    assert(!test_content_uri_copy(dir, "Flush.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "sync the copied file") && !path[0]);
+    test_content_uri_path(temp, dir, ".Flush.iso.tmp");
+    assert(nk_platform_path_missing(temp));
+
+    stream.pos = 0;
+    player_stage_import_test_fail_sync(2);
+    assert(!test_content_uri_copy(dir, "Flush.iso", &stream, &options, path, sha, error));
+    assert(strstr(error, "sync the imports folder") && !path[0]);
+    test_content_uri_path(path, dir, "Flush.iso");
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(temp));
+    player_stage_import_test_fail_sync(0);
+}
+#endif
+
+static bool test_content_uri_consume(void *ctx, const char *path, const char *name,
+                                     char *error, size_t error_size) {
+    (void)error;
+    (void)error_size;
+    assert(!strcmp(name, "ltn0.pgf") && nk_platform_file_exists(path));
+    *(bool *)ctx = true;
+    return true;
+}
+
+static void test_content_uri_font_cleanup(void) {
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], stale[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, native_test_get_root(), "uri-fonts");
+    assert(nk_platform_mkdir_p(dir));
+    test_content_uri_path(stale, dir, "jpn0.pgf");
+    write_text_file(stale, "crash-leftover");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    bool consumed = false;
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc),
+        .consume = test_content_uri_consume, .callback_ctx = &consumed,
+    };
+    assert(test_content_uri_copy(dir, "ltn0.pgf", &stream, &options, path, sha, error));
+    assert(consumed && !path[0] && strcmp(sha, kImportAbcSha) == 0);
+    test_content_uri_path(path, dir, "ltn0.pgf");
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(stale));
+}
+
+static void test_content_uri_remove_title(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "RMV01304");
+    PlayerApp *app = removal_test_app(&f, "RMV01304");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Import.cso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Import.cso.sha256");
+    if (!nk_platform_file_exists(digest)) write_text_file(digest, kImportAbcSha);
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    assert(player_app_remove_game(app, 0));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
+    assert(nk_platform_file_exists(f.iso));
+    free(app);
+}
+
+static bool test_content_uri_import_verified(const char *only) {
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } cases[] = {
+        { "names", test_content_uri_names },
+        { "opaque-font", test_content_uri_opaque_font },
+        { "utf8", test_content_uri_utf8 },
+        { "long-names", test_content_uri_long_names },
+        { "cleanup", test_content_uri_cleanup },
+        { "same-name", test_content_uri_same_name },
+        { "digest", test_content_uri_digest },
+        { "short", test_content_uri_short },
+        { "bounds", test_content_uri_bounds },
+        { "tamper", test_content_uri_tamper },
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        { "sync", test_content_uri_sync },
+#endif
+        { "font-cleanup", test_content_uri_font_cleanup },
+        { "remove-title", test_content_uri_remove_title },
+    };
+    bool ran = false;
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        if (only && strcmp(only, cases[i].name)) continue;
+        printf("[PLAYER_STATE_TEST] Android content URI %s\n", cases[i].name);
+        fflush(stdout);
+        cases[i].run();
+        printf("[PLAYER_STATE_TEST] Android content URI %s PASS\n", cases[i].name);
+        ran = true;
+    }
+    return ran;
+}
+
 /* Audit 2026-11-17 F-7dc315bd: after a tools download (minutes long), the build resumes
  * for the title the download was started for, found again by its image, never by its
  * index in the game list, which a title added or removed meanwhile moves.
  *
  * Failing before: the resume built app->games[<index at begin>], so a title added ahead
  * of it built the other game, and a removed one built whatever took its place. */
-typedef struct {
-    const uint8_t *data;
-    size_t len;
-    size_t pos;
-    size_t chunk_cap;
-    bool fail_after_first;
-} TestContentUriStream;
-
-static ptrdiff_t test_content_uri_read(void *ctx, void *buf, size_t cap) {
-    TestContentUriStream *s = (TestContentUriStream *)ctx;
-    if (s->fail_after_first && s->pos > 0) return -1;
-    if (s->pos >= s->len) return 0;
-    size_t rem = s->len - s->pos;
-    if (s->chunk_cap > 0 && rem > s->chunk_cap) rem = s->chunk_cap;
-    if (rem > cap) rem = cap;
-    memcpy(buf, s->data + s->pos, rem);
-    s->pos += rem;
-    return (ptrdiff_t)rem;
-}
-
-static void test_content_uri_import_verified(void) {
-    char name[256];
-    assert(player_stage_is_content_uri(
-        "content://com.android.externalstorage.documents/document/primary%3ADownload%2FGame.iso"));
-    assert(!player_stage_is_content_uri("file:///sdcard/Game.iso"));
-    assert(!player_stage_is_content_uri("/data/local/Game.iso"));
-    assert(!player_stage_is_content_uri(""));
-    assert(!player_stage_is_content_uri(NULL));
-
-    assert(player_stage_content_uri_filename(
-        "content://com.android.externalstorage.documents/document/primary%3ADownload%2FMy%20Game.iso",
-        "picked-image.iso", name, sizeof(name)));
-    assert(strcmp(name, "My Game.iso") == 0);
-
-    assert(player_stage_content_uri_filename(
-        "content://org.example/document/primary%3A..%2F..%2Fevil.cso?foo=bar",
-        "picked-image.iso", name, sizeof(name)));
-    assert(strcmp(name, "evil.cso") == 0);
-
-    assert(player_stage_content_uri_filename(
-        "content://org.example/document/..",
-        "picked-font.pgf", name, sizeof(name)));
-    assert(strcmp(name, "picked-font.pgf") == 0);
-
-    char import_dir[NK_MAX_PATH];
-    char out_path[NK_MAX_PATH];
-    char tmp_path[NK_MAX_PATH + 32];
-    char sha_hex[65];
-    char err[256];
-    char sep = nk_platform_path_separator();
-    snprintf(import_dir, sizeof(import_dir), "%s%ccontent-uri-import-test",
-             native_test_get_root(), sep);
-    (void)native_test_remove_tree(import_dir);
-
-    /* Known SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad. */
-    static const uint8_t kAbc[] = { 'a', 'b', 'c' };
-    TestContentUriStream ok_stream = { kAbc, sizeof(kAbc), 0, 2, false };
-    assert(player_stage_import_stream_verified(
-        test_content_uri_read, &ok_stream, import_dir, "My Game.iso", 1024u,
-        out_path, sizeof(out_path), sha_hex, err, sizeof(err)));
-    assert(strcmp(sha_hex,
-                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
-    assert(nk_platform_file_exists(out_path));
-    snprintf(tmp_path, sizeof(tmp_path), "%s%c.My Game.iso.tmp", import_dir, sep);
-    assert(!nk_platform_file_exists(tmp_path));
-    FILE *check_f = nk_fopen_utf8(out_path, "rb");
-    assert(check_f != NULL);
-    uint8_t got[4] = {0};
-    assert(fread(got, 1, sizeof(got), check_f) == 3u);
-    fclose(check_f);
-    assert(memcmp(got, kAbc, 3u) == 0);
-
-    /* Empty stream is refused and leaves no file or .tmp behind. */
-    TestContentUriStream empty_stream = { kAbc, 0, 0, 0, false };
-    assert(!player_stage_import_stream_verified(
-        test_content_uri_read, &empty_stream, import_dir, "empty.iso", 1024u,
-        out_path, sizeof(out_path), sha_hex, err, sizeof(err)));
-    assert(err[0] != '\0');
-    snprintf(tmp_path, sizeof(tmp_path), "%s%c.empty.iso.tmp", import_dir, sep);
-    assert(!nk_platform_file_exists(tmp_path));
-
-    /* Stream exceeding max_bytes is refused and leaves no file or .tmp behind. */
-    TestContentUriStream big_stream = { kAbc, sizeof(kAbc), 0, 2, false };
-    assert(!player_stage_import_stream_verified(
-        test_content_uri_read, &big_stream, import_dir, "too-big.iso", 2u,
-        out_path, sizeof(out_path), sha_hex, err, sizeof(err)));
-    assert(err[0] != '\0');
-    snprintf(tmp_path, sizeof(tmp_path), "%s%c.too-big.iso.tmp", import_dir, sep);
-    assert(!nk_platform_file_exists(tmp_path));
-
-    /* Mid-stream read error is refused and cleans up .tmp. */
-    TestContentUriStream fail_stream = { kAbc, sizeof(kAbc), 0, 1, true };
-    assert(!player_stage_import_stream_verified(
-        test_content_uri_read, &fail_stream, import_dir, "partial.iso", 1024u,
-        out_path, sizeof(out_path), sha_hex, err, sizeof(err)));
-    assert(err[0] != '\0');
-    snprintf(tmp_path, sizeof(tmp_path), "%s%c.partial.iso.tmp", import_dir, sep);
-    assert(!nk_platform_file_exists(tmp_path));
-
-    /* Unsafe filenames with traversal or separators are refused. */
-    TestContentUriStream ok2 = { kAbc, sizeof(kAbc), 0, 3, false };
-    assert(!player_stage_import_stream_verified(
-        test_content_uri_read, &ok2, import_dir, "../escape.iso", 1024u,
-        out_path, sizeof(out_path), sha_hex, err, sizeof(err)));
-    assert(!player_stage_import_stream_verified(
-        test_content_uri_read, &ok2, import_dir, "sub/file.iso", 1024u,
-        out_path, sizeof(out_path), sha_hex, err, sizeof(err)));
-
-    (void)native_test_remove_tree(import_dir);
-    printf("[PLAYER_STATE_TEST] Android content:// URI verified import PASS\n");
-}
-
 static void test_prerequisite_resume_follows_the_title(void) {
     printf("[PLAYER_STATE_TEST] Subtest: the build after a tools download follows its title\n");
     fflush(stdout);
@@ -16984,6 +17180,11 @@ int main(int argc, char **argv) {
         native_test_create_root("preset-fsr1-refusal");
         test_graphics_preset_fsr1_refusal();
         return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--content-uri-import") == 0) {
+        native_test_create_root("content-uri-import");
+        native_test_isolate_user_data_roots();
+        return test_content_uri_import_verified(argv[2]) ? 0 : 2;
     }
     /* Copies of this binary stand in for the bundled python and child modes above. Any other
      * arguments are a mode this binary does not have: name them and stop, instead of running
@@ -24390,7 +24591,7 @@ int main(int argc, char **argv) {
     test_game_build_check_names_the_executable_build();
     test_wizard_ready_step_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
-    test_content_uri_import_verified();
+    assert(test_content_uri_import_verified(NULL));
 
     /* Last: it changes how this whole process loads libraries. */
     printf("[PLAYER_STATE_TEST] Subtest 27: library loads leave the current folder and PATH\n");

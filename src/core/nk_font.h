@@ -238,6 +238,11 @@ bool nk_font_import_folder(const char *user_data_root, const char *folder,
                            const char *const choose[NK_FONT_SLOT_COUNT],
                            NkFontImportResult *result, char *out_error, size_t error_len);
 
+/* Import just the named .pgf in folder, using the same classification and cache
+ * write as a folder import. The name must be a single file component. */
+bool nk_font_import_named_file(const char *user_data_root, const char *folder, const char *name,
+                               NkFontImportResult *result, char *out_error, size_t error_len);
+
 /* Remove the imported font for each slot with remove[slot] set. Deletes only the cache's slot
  * files. A slot's manifest entry is dropped once its file is gone, deleted now or already
  * absent; a file that cannot be deleted keeps its entry, and the other named slots are still

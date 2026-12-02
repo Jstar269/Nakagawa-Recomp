@@ -11,6 +11,8 @@
 #ifndef PLAYER_HOST_H
 #define PLAYER_HOST_H
 
+#include "setup_staging.h"
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_dialog.h>
 #include <stdbool.h>
@@ -79,16 +81,12 @@ void player_host_set_app_identity(void);
  * could not be read or the file not written; SDL_GetError() says why. */
 bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path);
 
-/* Copy a Storage Access Framework content:// URI opened via SDL_IOFromFile into
- * dest_dir with SHA-256 verification and atomic rename (#3444 stage 4). */
-bool player_host_import_content_uri(const char *uri,
-                                    const char *dest_dir,
-                                    const char *fallback_name,
-                                    uint64_t max_bytes,
-                                    char *out_path,
-                                    size_t out_path_size,
-                                    char *error,
-                                    size_t error_size);
+/* Open, size and stage a Storage Access Framework document on the caller's
+ * worker. The digest compares the copied bytes with the stream SDL read. */
+bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool font,
+                                    PlayerStageImportOptions options,
+                                    char *out_path, size_t out_path_size, char out_sha256[65],
+                                    char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

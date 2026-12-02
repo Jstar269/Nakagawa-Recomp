@@ -16,6 +16,7 @@
 
 
 #include "player_state.h"
+#include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
 #include "ace.h"
 #include "texrepl.h"
@@ -5169,6 +5170,18 @@ void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta) {
     maybe_persist_settings(app);
 }
 
+static void player_remove_unused_import(PlayerApp *app, const char *path) {
+    if (!player_stage_path_is_imported_disc(path)) return;
+    for (int i = 0; i < app->library.count; ++i) {
+        const NkGameEntry *entry = &app->library.entries[i];
+        if (nk_platform_compare_file_names(path, entry->iso_path) == 0 ||
+            nk_platform_compare_file_names(path, entry->source_image_path) == 0) return;
+    }
+    if (!player_stage_remove_imported_disc(path)) {
+        player_dev_log_add(app, "import", "The imported disc copy could not be deleted.");
+    }
+}
+
 bool player_app_remove_game(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const char *disc_id = app->games[game_index].disc_id;
@@ -5182,8 +5195,9 @@ bool player_app_remove_game(PlayerApp *app, int game_index) {
     char iso[sizeof(app->games[game_index].iso_path)];
     snprintf(sha1, sizeof(sha1), "%s", app->games[game_index].content_sha1);
     snprintf(iso, sizeof(iso), "%s", app->games[game_index].iso_path);
-    /* Only the library entry is removed. The user's ISO file on disk is
-     * never touched. */
+    char source[sizeof(app->games[game_index].source_image_path)];
+    snprintf(source, sizeof(source), "%s", app->games[game_index].source_image_path);
+    /* Delete only our import, and only after the library accepts removal. */
     bool by_file = !sha1[0] && iso[0];
     /* As for an add: a removal the file did not take is undone in memory too,
        so the card stays while library.json keeps the title (audit 2026-11-17). */
@@ -5207,6 +5221,8 @@ bool player_app_remove_game(PlayerApp *app, int game_index) {
         return false;
     }
     free(before);
+    player_remove_unused_import(app, iso);
+    player_remove_unused_import(app, source);
     player_app_sync_library(app);
     if (app->game_count <= 0) {
         app->selected_game_index = -1;
@@ -12360,44 +12376,50 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
         return false;
     }
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
-    if (!nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error))) {
+    bool ok = nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error));
+    return player_app_note_font_import(app, ok ? &result : NULL, error);
+}
+
+bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error) {
+    if (!app) return false;
+    if (!result) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "Import stopped: %s.", error);
         app->wizard.font_message_kind = PLAYER_NOTE_ERROR;
         player_app_refresh_font_status(app);
         return false;
     }
-    if (result.imported_count == 0) {
+    if (result->imported_count == 0) {
         /* Say why, from the first file that was not used: a refusal, or several files for one slot. */
         const char *reason = "no .pgf file names a PSP font slot";
-        for (int i = 0; i < result.file_count; i++) {
-            if (result.files[i].detail[0] != '\0' && strstr(result.files[i].detail, "not imported") != NULL) {
-                reason = result.files[i].detail;
+        for (int i = 0; i < result->file_count; i++) {
+            if (result->files[i].detail[0] != '\0' && strstr(result->files[i].detail, "not imported") != NULL) {
+                reason = result->files[i].detail;
                 break;
             }
-            if (result.files[i].detail[0] != '\0' && strncmp(result.files[i].detail, "refused", 7) == 0) {
-                reason = result.files[i].detail;
+            if (result->files[i].detail[0] != '\0' && strncmp(result->files[i].detail, "refused", 7) == 0) {
+                reason = result->files[i].detail;
             }
         }
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "No font was imported: %.400s.", reason);
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
-    } else if (result.replacement_count > 0) {
+    } else if (result->replacement_count > 0) {
         /* A replacement font is imported, but it is not the PSP's own, so the message does
            not call it one and says what it changes. */
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "Imported %d font file(s) into the player's font cache. %d of them %s, not your "
                  "PSP's own, so text still looks different.",
-                 result.imported_count, result.replacement_count,
-                 result.replacement_count == 1 ? "is a replacement font" : "are replacement fonts");
+                 result->imported_count, result->replacement_count,
+                 result->replacement_count == 1 ? "is a replacement font" : "are replacement fonts");
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
     } else {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
-                 "Imported %d PSP font file(s) into the player's font cache.", result.imported_count);
+                 "Imported %d PSP font file(s) into the player's font cache.", result->imported_count);
         app->wizard.font_message_kind = PLAYER_NOTE_DONE;
     }
     player_app_refresh_font_status(app);
-    return result.imported_count > 0;
+    return result->imported_count > 0;
 }
 
 bool player_app_fonts_import_from_psp(PlayerApp *app) {

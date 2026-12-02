@@ -297,6 +297,18 @@ class AndroidAppContractTests(unittest.TestCase):
         poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
         self.assertLess(poll.index("back_key_as_escape(&ev);"), poll.index("if (s_claim_sink) {"))
 
+    def test_content_uri_copy_runs_on_the_launcher_worker(self) -> None:
+        source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
+        font_route = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("content_import_start(app, selected_path, false);", disc_route)
+        self.assertIn("content_import_start(app, s_font_pick, true);", font_route)
+        starter = source.split("static void content_import_start(", 1)[1].split("\n}", 1)[0]
+        worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
+        self.assertIn("player_host_import_content_uri(", worker)
+        self.assertEqual(source.count("player_host_import_content_uri("), 1)
+
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'
         firmware filters down to warnings: the launcher (no run log named) now also writes

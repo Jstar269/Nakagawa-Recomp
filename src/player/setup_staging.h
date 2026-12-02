@@ -126,32 +126,50 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
 /* True when path is an Android Storage Access Framework content:// URI (#3444). */
 bool player_stage_is_content_uri(const char *path);
 
-/* Extract and sanitize a safe filename (no path separators, control chars, or
- * dot segments) from a content:// URI, percent-decoding its last path/document
- * segment and falling back to fallback_name when none is usable. */
-bool player_stage_content_uri_filename(const char *uri,
-                                       const char *fallback_name,
-                                       char *out_name,
-                                       size_t out_size);
+/* Extract and sanitize the basename of a picked content:// document. Refuses
+ * malformed UTF-8 and preserves the extension when shortening a long basename. */
+bool player_stage_content_uri_filename(const char *uri, const char *fallback_name,
+                                       char *out_name, size_t out_size,
+                                       char *error, size_t error_size);
 
-/* Stream reader callback for player_stage_import_stream_verified: returns >0
- * bytes read, 0 on EOF, or <0 on read error. */
+/* Some document providers supply opaque IDs. Require a name that the PGF
+ * importer can use and report the provider's unusable name on refusal. */
+bool player_stage_content_uri_font_filename(const char *uri, char *name, size_t name_size,
+                                            char *error, size_t error_size);
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* Refuse the selected sync in the import's file-then-directory sequence. */
+void player_stage_import_test_fail_sync(unsigned nth);
+#endif
+
+/* Only direct, app-owned imports qualify. External originals and nested paths
+ * are outside the removal scope. */
+bool player_stage_path_is_imported_disc(const char *path);
+bool player_stage_remove_imported_disc(const char *path);
+
+/* A positive read returns that many bytes, zero is EOF, and a negative value
+ * is a provider read error. Expected bytes are -1 for an unknown stream size. */
 typedef ptrdiff_t (*PlayerStageReadFn)(void *ctx, void *buf, size_t cap);
+typedef struct {
+    uint64_t max_bytes;
+    int64_t expected_bytes;
+    bool keep_digest;
+    bool (*cancelled)(void *ctx);
+    void (*progress)(void *ctx, uint64_t copied, int64_t expected);
+    /* For the dedicated font inbox: process exactly this file under the
+     * import lock, then remove the temporary copy. */
+    bool (*consume)(void *ctx, const char *path, const char *name, char *error, size_t error_size);
+    void *callback_ctx;
+} PlayerStageImportOptions;
 
-/* Copy a picked document stream into <dest_dir>/<filename> via a .tmp file,
- * bounding size by max_bytes (refusing empty streams), re-reading the written
- * file to verify its SHA-256 matches the streamed bytes, and atomically
- * renaming it into place. Removes any .tmp file on failure. */
-bool player_stage_import_stream_verified(PlayerStageReadFn read_fn,
-                                         void *read_ctx,
-                                         const char *dest_dir,
-                                         const char *filename,
-                                         uint64_t max_bytes,
-                                         char *out_path,
-                                         size_t out_path_size,
-                                         char out_sha256[65],
-                                         char *error_message,
-                                         size_t error_message_size);
+/* Write, sync and hash a private temporary copy, compare its read-back to
+ * the streamed bytes, and promote the checked copy without replacing a file.
+ * A permanent copy's SHA-256 is kept beside it in a hidden write record. */
+bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_ctx,
+                                         const char *dest_dir, const char *filename,
+                                         const PlayerStageImportOptions *options,
+                                         char *out_path, size_t out_path_size, char out_sha256[65],
+                                         char *error, size_t error_size);
 
 #ifdef __cplusplus
 }
