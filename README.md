@@ -189,7 +189,9 @@ The ZIP isn't code-signed, so Windows may warn you the first time. The
 [release notes](docs/RELEASE_NOTES_v0.0.3.md) say what works, what doesn't, and
 [how to check the download](docs/RELEASE_NOTES_v0.0.3.md#checking-your-download).
 
-**Updating from v0.0.2 or v0.0.1:** extract v0.0.3 into a new folder. It finds your library, saves and settings, and
+**Updating from v0.0.2 or v0.0.1:** extract v0.0.3 into a new folder. It finds your per-user library, saves and
+settings. If you use [portable mode](docs/SETUP.md#portable-mode-portabletxt), copy `portable.txt` and `data` beside
+the new executable.
 **Rebuild all** in the library rebuilds the games an older version built. **CHECK FOR UPDATES** (Settings > Updates)
 asks GitHub for a newer version when you select it and links to its release page.
 
@@ -224,7 +226,7 @@ which has the full detail for every game and every part of the PSP. To report ho
 Nakagawa translates the game's machine code into C ahead of time and compiles it together with a runtime that stands
 in for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
-- Every game has two play modes. **Authentic** plays it as released and is the default. **Enhanced** adds options
+- **Authentic** plays the game as released and is the default. **Enhanced** adds options
   any game can turn on, such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
   scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
 - When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
@@ -234,8 +236,8 @@ in for the PSP's system software, graphics and sound. The player is written in C
   your own PSP in Settings > **PSP FONTS**, or with `python tools/nk_cli.py fonts import <folder>`
   ([how to copy them](docs/SETUP.md#copying-the-fonts-from-your-psp)).
 - The player works offline, and every connection it can make is opt-in and off by default. In v0.0.3 those are
-  fetching build tools when they aren't already present, and checking for a newer version when you ask; v0.0.3
-  doesn't download updates itself, and links to the release page instead. The development version adds more opt-in
+  fetching build tools when they aren't already present and checking for a newer version. You can check manually or
+  enable **Check at start**. v0.0.3 links to the release page. The development version adds more opt-in
   features, such as achievements, cover art, online play and a cheat database download; [network use](docs/SETUP.md#network-use) lists each one, the host it reaches and when.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#pipeline) describes the pipeline, and

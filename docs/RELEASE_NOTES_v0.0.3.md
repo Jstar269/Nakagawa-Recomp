@@ -276,7 +276,8 @@ You can check these parts of v0.0.3 yourself, with no retail ISO, PRX, save, key
   interpreter, and compares their traces, writes, memory and CPU state.
 - **Platform ladder:** `mingw32-make platform-ladder` exercises relocations, threads and scheduling, scalar floating
   point, and the filesystem over synthetic workloads.
-- **Core runtime self-tests:** `selftest`, `sched-selftest`, `hle-thread-selftest` and `public-safe-verify`.
+- **Core runtime self-tests:** `selftest`, `sched-selftest` and `hle-thread-selftest`. The
+  `public-safe-verify` target builds public-safe core objects.
 - **Showcase demos:** `mingw32-make showcase-smoke` runs both project-written demos without a window.
 
 From a clean Windows checkout with the supported toolchain, the four headline commands are:
@@ -298,8 +299,9 @@ They create their synthetic inputs under the ignored `build/` folder.
   disc image of a game you own, or the `EBOOT.PBP` of a PSN release of a UMD game you own. An enhancement package
   holds addresses and replacement values for your copy of a game, not the game.
 - **Few network connections, all yours to choose.** The player connects only when you choose to: the build-tool
-  download, which the ZIP doesn't need because the tools are in it, and Check for updates. Discord status, when you
-  turn it on, talks only to the Discord app on your PC. Enhanced and Ace run on your PC and make no connection
+  download, which the ZIP doesn't need because the tools are in it, and update checks, run manually or by enabling
+  **Check at start**. In builds that offer Discord status, it talks only to the local Discord app after you enable
+  it. Enhanced and Ace run on your PC and make no connection
   ([`SETUP.md`](SETUP.md#network-use)).
 - **Not a finished emulator.** Hot Shots Tennis is the one retail game rated **Playable**;
   [`COMPATIBILITY.md`](COMPATIBILITY.md) lists how far each tested game gets. A valid PSP disc with no title file
@@ -330,7 +332,7 @@ choose **More info** and then **Run anyway**, check that the download is the one
    ```
 
 2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
-   `SHA256SUMS.txt` there lists the SHA-256 of every file in the package.
+   `SHA256SUMS.txt` there lists the SHA-256 of every other file in the package.
 3. With the [GitHub CLI](https://cli.github.com/), check that each executable and DLL under `bin\` was
    built by this repository's release workflow. Each file carries a signed build attestation (SLSA Build
    Level 2). The GitHub CLI needs you to sign in once first (`gh auth login`). Set `$Commit` to the full commit
@@ -401,9 +403,9 @@ rehearsal build on 2026-11-14, with the same pinned tools; the release page has 
 
 ## Updating from v0.0.2
 
-- Unpack v0.0.3 into a new folder. Your library, built games, saves and settings are in the per-user data folder, so
-  v0.0.3 finds them, and the old folder can be deleted afterwards
-  ([`SETUP.md`](SETUP.md#install-update-and-uninstall-windows)).
+- Unpack v0.0.3 into a new folder. It finds your library, built games, saves and settings in the per-user folders by
+  default. If you use portable mode, copy `portable.txt` and the `data` folder beside the new executable before
+  deleting the old folder ([`SETUP.md`](SETUP.md#portable-mode-portabletxt)).
 - Settings > **CHECK FOR UPDATES** in v0.0.2 shows v0.0.3 and links to its release page. v0.0.2 does not download
   it: neither build carries an update-signing key.
 - Games built by v0.0.2 or v0.0.1 are marked as built by an older version of Nakagawa. They still start; building

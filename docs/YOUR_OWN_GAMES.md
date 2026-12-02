@@ -222,8 +222,9 @@ game is a disc image inside the package) can be added like a disc: pick the
 `EBOOT.PBP`. The player turns it back into its disc image once, on this PC, in
 `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`, checks that the result is a valid
 disc image whose disc ID matches the package, and then adds that image exactly as
-if you had picked it. The conversion shows its progress and can be cancelled; a
-cancelled or failed conversion keeps nothing. Your `EBOOT.PBP` is only read,
+if you had picked it. The conversion shows progress and can be cancelled. A
+cancelled conversion removes its partial image. If the image is complete but
+its source record cannot be saved, the next add converts it again. Your `EBOOT.PBP` is only read,
 never changed. **Remove from library** keeps the converted image in
 `<user data>/discs/<DISC_ID>/`, and the decrypted files in
 `<user data>/titles/<DISC_ID>/decrypted/`, so adding the game again is quick.
@@ -277,8 +278,8 @@ If your game needs a title manifest of its own (a file that describes the game t
 
 The player loads every `.json` manifest in this folder when it starts (in
 alphabetical order, up to 8 manifests). The command-line tool `tools/nk_cli.py
-build-package` also looks in this folder, after the titles in the repository, and
-finds the same title the player does.
+build-package` also looks in this folder, after the titles in the repository.
+It tries all `.json` files there. Keep at most 8 overlays when using both tools.
 
 ## Graphics presets
 
@@ -418,10 +419,10 @@ a black screen.
 - **PlayStation Store package:** a file that starts with the `PBP` package
   signature is a package, not a disc image, whatever it is called. The player
   turns a PSN release of a UMD game into its disc image (see
-  [What an encrypted file reports](#what-an-encrypted-file-reports)). A PSOne Classic is refused as
-  `PSONE_CLASSIC_UNSUPPORTED`, a system software update as `FIRMWARE_OUT_OF_SCOPE`,
-  and any other package as `PBP_PACKAGE_UNSUPPORTED`, each with a sentence naming
-  the title and disc ID, before any key is read. The command-line inspection
+  [What an encrypted file reports](#what-an-encrypted-file-reports)) and imports supported unencrypted
+  homebrew. A PSOne Classic is refused as `PSONE_CLASSIC_UNSUPPORTED` and a system software update as
+  `FIRMWARE_OUT_OF_SCOPE`. Unsupported programs can also get a more specific reason, such as
+  `PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED` or `HOMEBREW_KERNEL_MODE_UNSUPPORTED`. The command-line inspection
   (`tools/nk_core/iso_inspect.py`) still refuses every package with
   `PBP_PACKAGE_UNSUPPORTED`; only the package's own `PARAM.SFO` is read to write
   that sentence.
@@ -470,29 +471,28 @@ every part of the PSP, with the issues that track them.
 | Area | Today | Tracking |
 | --- | --- | --- |
 | Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. Other PSN packages and PGD data aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
-| Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). Composite glyphs and the supported revision and shadow-map variants draw too ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)); a revision-3 font's compressed character-map subtables, and any other shadow-map width, are still refused by name. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
+| Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). Composite glyphs and revision-3 glyph lookup through the first compressed character-map subtable are supported ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty one accepts a declared width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
 | Games other than the maintainer-tested ones | Other games import with the **EXPERIMENTAL** badge and stay Untested unless someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 
 See [`SETUP.md`](SETUP.md) for developer setup and the command-line tools.
 
 ## Command-line reference (`nk_cli`)
 
-`python tools/nk_cli.py` can do everything the player does without a window, plus a few diagnostic tools. Run any
-command with `--help` for its exact options; this section says what each command reads, what it writes and how it
-reports the result. The runtime's environment switches are in [`DEBUGGING.md`](DEBUGGING.md).
+`python tools/nk_cli.py` provides commands for disc inspection, preparation, package builds and diagnostics. Run
+any command with `--help` for its exact options. The runtime's environment switches are in [`DEBUGGING.md`](DEBUGGING.md).
 
 ### Common conventions
 
 - **Player data folder.** Commands that touch the library, packages or fonts use the player's per-user data
-  folder. Choose another with `--user-data-root <dir>` (named `--root` on `inspect`). Open the player on the
+  folder. Choose another with `--user-data-root <dir>` (`inspect` also accepts `--root`). Open the player on the
   same folder with `nakagawa_player.exe --user-data-root=<dir>`: its library, packages, settings, logs and
   saves then all stay in that folder (settings in `config`, saves in `saves`), and the normal profile is left
   alone. This keeps a second library, for example every disc of a collection under test, apart from the one
   you play.
-- **Machine-readable output.** `--json` (or `--progress-json` on `build-package`) prints JSON instead of text, so
-  scripts never have to parse sentences.
-- **Exit status.** `0` means success. `1` means the command ran and refused or failed, with the reason on stderr.
-  `2` means the arguments were invalid (argparse usage errors, or a disc ID that is not nine characters).
+- **Machine-readable output.** Commands that accept `--json` can print their results as JSON. `build-package`
+  can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`.
+- **Exit status.** `0` means success. `1` means the command refused or failed. `2` can mean invalid arguments
+  or, for `inspect`, that inspection completed but the disc didn't match a supported profile.
 - **Fail closed.** A step that can't be done correctly stops with a named reason; nothing reports a success it
   didn't achieve.
 
@@ -503,7 +503,7 @@ reports the result. The runtime's environment switches are in [`DEBUGGING.md`](D
 | `inspect <iso> [--json] [--user-data-root DIR]` | A PSP `.iso` and its `PSP_GAME/PARAM.SFO` | Title, disc ID, executable kind and whether packages, fonts and decrypted inputs are present |
 | `prepare <iso> [--dest DIR] [--user-data-root DIR] [--player EXE]` | A PSP `.iso` | Adds the disc to the library (raw discs may go to `--dest`); archive discs are set up through the player executable |
 | `build-package <disc_id> [--module-dir DIR] [--psp-header HDR] [--progress-json [FILE]] [--log-file FILE]` | The library entry for `disc_id`, your decrypted executable and modules | Recompiles the title into `<player data>/packages/<DISC_ID>/`; progress as one JSON object per line with `--progress-json` |
-| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared package directory with its `manifest.json` | Plans and starts the run; `--profile` is `Standard`, `Performance`, `Benchmark` or `Diagnostics`; `--software` uses the software GE rasterizer |
+| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints the launch plan. `--profile` is `Standard`, `Performance`, `Benchmark` or `Diagnostics`. `--software` selects the software GE rasterizer in the plan. |
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |

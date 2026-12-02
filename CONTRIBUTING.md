@@ -102,9 +102,8 @@ mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 
 `contrib-refresh` runs `tools/contrib_refresh.py` against `origin/main` (override with
 `CONTRIB_BASE`, as with `contrib-check`). It keeps the claim already recorded for each changed path,
-prints `claim kept <path>` for each, writes both files and stages them; for an ordinary change neither
-file's bytes change. Add `CONTRIB_REFRESH_CHECK=--check` to see what would change without writing
-anything.
+prints `claim kept <path>` for each, regenerates the ledger and export, and stages the three controls.
+For an ordinary change their bytes stay the same. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
 This is a convenience, not an authority. It cannot see the private trusted ledger, so it cannot see
 historical frozen debt or a changed executable path with no public entry, and it never invents a
@@ -321,8 +320,8 @@ make contrib-check          # Linux
 mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-check` looks at the files your branch changed against `origin/main` and runs only the
-gates that apply to them — Ruff, the Python test modules matching the changed `tools/` modules, a
+`contrib-check` looks at the files your branch changed against `origin/main` and runs the
+gates that apply to them — Ruff, Python test modules selected for the changed paths, a
 strict `-Werror` C compile of the changed C, markdownlint and the documentation-freshness lint for
 changed Markdown, and the publication-safety audit. A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg
@@ -395,8 +394,8 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | `NOT_RUN` | Your change does not touch that surface. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 
-Path routing is `tools/ci_paths.py`, the same classifier the hosted workflow uses, so the local
-selection cannot drift from the hosted one. Set `CONTRIB_BASE` to measure against a different base
+The helper uses the hosted classifier in `tools/ci_paths.py` and selects its own local gates and Python
+test modules. Set `CONTRIB_BASE` to measure against a different base
 (`CONTRIB_BASE=upstream/main make contrib-check`).
 
 ### The full gates
