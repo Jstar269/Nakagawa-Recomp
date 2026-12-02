@@ -47,6 +47,7 @@ from analyze import (
     direct_j_edges,
     in_ranges,
     is_hard_terminator,
+    jump_target,
     linked_branch_target,
     span_index,
     span_key,
@@ -432,7 +433,7 @@ def _walk_frame(elf, addr, ranges, limit, gated, exact_paths=False):
             if op == 2:  # j
                 unknown = unknown or slot_unknown
                 delta += slot_step
-                target = (pc & 0xF0000000) | ((word & 0x3FFFFFF) << 2)
+                target = jump_target(pc, word)
                 if in_ranges(target, ranges):
                     stack.append((target, delta))
                 break
