@@ -536,6 +536,7 @@ in issue #317. The measured result snapshot is in
 | `test_ge_flight_overhead.py` | Bench-output parsing, bootstrap interval and verdicts of the GE flight-recorder overhead driver. |
 | `test_funcdiff_cmp.py` | Fail-closed oracle trace comparison: divergence, empty and truncated traces fail. |
 | `test_gate_exit_resolution.py` | Shared exit-stub discovery and trace helpers used by the correctness gates. |
+| `test_gl_present.py` | The OpenGL presenter shows every pixel of a frame where the plan puts it, on desktop OpenGL 3.3 and OpenGL ES 3.0. |
 | `test_ge_capture.py` | GE capture route regressions. |
 | `test_ge_nonfinite_vertex.py` | Tests for the GE's fail-closed handling of a non-finite vertex. |
 | `test_ge_stat_windows.py` | `SR_GESTAT` windows close once per VCOUNT boundary crossing, and the window parser that reads them. |
