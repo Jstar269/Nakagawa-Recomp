@@ -944,6 +944,37 @@ def _a_load_above_the_entry_then_a_live_frame_tail(*, head: str) -> tuple[int, .
     return words
 
 
+def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str) -> tuple[int, ...]:
+    """_a_load_above_the_entry_then_a_live_frame_tail with F's $sp load replaced by the write
+    of GCC's eh_return epilogue (#3576): `addu sp, sp, t8` in the slot of F's `j G` moves $sp
+    0x40 above F's entry $sp, into an outer frame, as the unwinder's adjustment does.
+
+    The write leaves F's frame upwards, so F owes no restore and releases the ones recorded
+    before it; G's record is the chain's restore and gives G's caller the stack F moved to:
+    v0 = 0x5B, v1 = F's entry $sp + 0x40. Before #3576's run-time check F's record owed its
+    entry $sp and came first. ``head`` "owing" puts a plain H in front that sibcalls F at its
+    entry $sp and owes it, so F's release must void H's record too; "none" has no head.
+    """
+    lead = {"none": [], "owing": [_j(0x1018), _NOP]}[head]
+    f = 0x1010 + 4 * len(lead)
+    g = f + 0x14
+    piece = g + 0x1C
+    words = _probe_program([
+        *lead,                                               # 0x1010 H
+        _addiu(_SP, _SP, -0x20), _addiu(_T8, 0, 0x60),       # F
+        _NOP, _j(g), _addu(_SP, _SP, _T8),                   # the write in the slot
+        _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # G
+        _sw(_FP, 0x18, _SP), _addu(_FP, _SP, 0),
+        _addiu(_V0, 0, 0x5B),
+        _j(piece), _NOP,
+        _addu(_SP, _FP, 0), _lw(_RA, 0x1C, _SP),             # PIECE
+        _lw(_FP, 0x18, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
+        _jal(piece), _NOP, _jal(g), _NOP, _jal(f), _NOP,     # all are entries
+    ])
+    assert len(words) == (piece + 0x2C - _PROBE_BASE) // 4, "the fixture's labels moved"
+    return words
+
+
 def _a_piece_frees_an_alloca_then_hands_the_frame_on() -> tuple[int, ...]:
     """_alloca_tail_end with its alloca and free in a piece of F (#1935, review B1 of #2238).
 
@@ -2208,6 +2239,52 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 interp_upward, lambda r, loaded=loaded: stays(r, loaded),
                 codegen_args=(f"--omit-aot=0x{omitted:08x}",),
             )
+
+    def test_a_register_sp_write_above_the_entry_leaves_the_frame(self):
+        # #3576: F's `addu sp, sp, t8` lands 0x40 above its entry $sp, as eh_return's
+        # adjustment does. Generated code checks the write when it runs, as it checks a $sp
+        # load, so F's record owes no restore and G's gives back the stack F moved to. Before
+        # the check (base 0d88c59, and #3589's first commit) F owed its entry $sp, and its
+        # record came first: v1 was PIECE's write-back, 0x20 below. The interpreter does not
+        # model such a write yet, so this covers native code only.
+        for head in ("none", "owing"):
+            with self.subTest(head=head):
+                generated, results = self._probe(
+                    _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head=head), (0,))
+                rc, output, fields = results[0]
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 0x5B, output)
+                self.assertEqual(fields.get("v1"), _PROBE_SP + 0x40, output)
+                f = 0x1010 if head == "none" else 0x1018
+                body = generated[generated.index(f"void f_{f:08x}(CpuState *s) {{"):]
+                body = body[:body.index("\n}")]
+                self.assertIn("_sp_named = sr_tail_release_bound(_sp_named, _sp_load, s->r[29]);",
+                              body, "F checks its write")
+
+        def stays(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP + 0x40
+
+        for name, head, mutation in (
+            # W1: the walk checks no register write in a delay slot: F owes its entry $sp.
+            ("W1-a-register-sp-write-in-a-slot-is-not-checked", "none", {"codegen.py": (
+                "if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot):",
+                "if _loads_foreign_sp(slot, regs, slots):")}),
+            # W2: a register write leaves no exit to the guest, as before #3576.
+            ("W2-a-register-sp-write-keeps-the-contract", "none", {"codegen.py": (
+                "        if _writes_sp_from_registers(w):\n            regs.pop(_HELD_SP, None)",
+                "        if False:\n            regs.pop(_HELD_SP, None)")}),
+            # U1 again: the check drops its `>= _sp_entry` part, so a write upwards stays.
+            ("W3-a-checked-sp-write-above-the-entry-stays-in-the-frame", "owing", {"codegen.py": (
+                "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{",
+                "if (s->r[29] < _sp_load) {{")}),
+            # W4: the guest exit's record owes the entry $sp whatever the check says.
+            ("W4-a-guest-tail-owes-the-entry-sp", "owing", {"codegen.py": (
+                'return f"sr_tail_record(s, {target_expr}, {fn}, _sp_named, _sp_kept); return;{suffix}"',
+                'return f"sr_tail_record(s, {target_expr}, {fn}, _sp_entry, 1u); return;{suffix}"')}),
+        ):
+            self._assert_mutant_fails(
+                name, _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head=head),
+                (0,), mutation, stays)
 
     def test_a_switch_after_an_owing_head_keeps_the_stack_it_loaded(self):
         # #1949's limit 2 (#1935): H owes its entry $sp and its record comes first in the

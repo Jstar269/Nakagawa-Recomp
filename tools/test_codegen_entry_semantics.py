@@ -897,7 +897,8 @@ class _WalkElf:
 
 def _stock_sp_exit_walk(elf, start, insns, labels):
     """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference, with
-    the register-sourced $sp writes of #3576 (_HELD_SP) added as the walk has them."""
+    the register-sourced $sp writes of #3576 (_HELD_SP, and their run-time checks) added as
+    the walk has them."""
     read32, rt, rs, rd = codegen.read32, codegen.rt, codegen.rs, codegen.rd
     own_sp, held_sp = codegen._OWN_SP, codegen._HELD_SP
     if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
@@ -936,12 +937,14 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
         if w is None or codegen.is_eret(w):
             continue
         if not codegen.is_control(w):
-            if codegen._loads_foreign_sp(w, regs, slots):
+            if (codegen._loads_foreign_sp(w, regs, slots)
+                    or codegen._writes_sp_from_registers(w)):
                 foreign.add(addr)
             reach(addr + 4, *codegen._frame_step(w, regs, slots))
             continue
         slot = read32(elf, addr + 4)
-        if codegen._loads_foreign_sp(slot, regs, slots):
+        if (codegen._loads_foreign_sp(slot, regs, slots)
+                or codegen._writes_sp_from_registers(slot)):
             foreign.add(addr + 4)
         after = codegen._frame_step(slot, regs, slots) if slot is not None else (regs, slots)
         op, fn = w >> 26, w & 0x3F
@@ -1239,7 +1242,8 @@ class RegisterSpWriteExitTests(unittest.TestCase):
     delay slot of its `jr ra`. Restoring the entry $sp at that exit undid the adjustment. A
     sum or difference of two registers written to $sp makes the exits it reaches the guest's,
     as a $sp load does (#1935), until the body writes $sp a known value or `move sp, reg`
-    again, as an alloca's epilogue does, so such a body keeps its restore.
+    again, as an alloca's epilogue does, so such a body keeps its restore. Each such write is
+    checked when it runs, as such a load is (_sp_load_check): the third set of the walk.
     """
 
     _ADDU_SP_SP_V1 = 0x03A3E821  # addu sp, sp, v1
@@ -1272,9 +1276,13 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                     starts, ranges = analyze.analyze(elf)
                     body = "\n".join(codegen.emit_function(elf, owner, ranges, starts))
                     slot = body.index(f"sr_begin(s, 0x{owner + 12:08x}u, 0x{write:08x}u);")
-                    self.assertTrue(
-                        body[slot:].split("\n", 2)[1].strip()
-                        == "sr_tail_note_exit(_sp_kept, _sp_named); return; }", body)
+                    after = [line.strip() for line in body[slot:].split("\n")[1:4]]
+                    # The write is checked when it runs (_sp_load_check), then the exit
+                    # returns with the verdict and no restore.
+                    self.assertEqual(after[0], "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) "
+                                               "{ _sp_kept = SR_TAIL_RELEASES;", body)
+                    self.assertEqual(after[2], "sr_tail_note_exit(_sp_kept, _sp_named); return; }",
+                                     body)
                     self.assertNotIn("s->r[29] = _sp_entry; return;", body)
                     self.assertEqual(codegen.GUEST_SP_ENTRIES, {owner})
             finally:
@@ -1293,7 +1301,7 @@ class RegisterSpWriteExitTests(unittest.TestCase):
             0x03E00008,                 # 6 jr    ra
             0x00000000,                 # 7 nop
         ]
-        self.assertEqual(self._walk(words), [[2], [2, 6], []])
+        self.assertEqual(self._walk(words), [[2], [2, 6], [3]])
 
     def test_move_sp_from_an_unknown_fp_gives_the_contract_back(self):
         """A piece of a function frees an alloca through the $fp its head bound: $sp is not a
@@ -1305,7 +1313,7 @@ class RegisterSpWriteExitTests(unittest.TestCase):
             0x03E00008,                 # 3 jr    ra
             0x27BD0020,                 # 4 addiu sp, sp, 32
         ]
-        self.assertEqual(self._walk(words), [[], [3], []])
+        self.assertEqual(self._walk(words), [[], [3], [0]])
 
     def test_an_alloca_freed_through_fp_keeps_the_restore(self):
         """`subu sp, sp, v0` allocates; `move sp, fp` frees it, and a call on either side of
@@ -1322,7 +1330,7 @@ class RegisterSpWriteExitTests(unittest.TestCase):
             0x03E00008,                 # 8  jr    ra
             0x27BD0020,                 # 9  addiu sp, sp, 32
         ]
-        self.assertEqual(self._walk(words), [[], [8], []])
+        self.assertEqual(self._walk(words), [[], [8], [2]])
         start = _WALK_BASE
         elf = _WalkElf(words)
         previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)

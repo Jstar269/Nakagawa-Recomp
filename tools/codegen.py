@@ -226,8 +226,9 @@ ENHANCEMENT_SOFT_SHADOW_KEY: bytes | None = None
 # exit restores their entry $sp, so the stack census leaves them unwrapped, as it leaves resume
 # bodies.
 GUEST_SP_ENTRIES: set[int] = set()
-# The $sp loads of the body emit_function is emitting that carry their run-time verdict
-# (_sp_load_check, #1935); delay_slot_lines reads it, so its many call sites stay as they are.
+# The $sp loads and register writes of $sp of the body emit_function is emitting that carry
+# their run-time verdict (_sp_load_check, #1935, #3576); delay_slot_lines reads it, so its many
+# call sites stay as they are.
 _BODY_SP_CHECKS: set[int] = set()
 
 
@@ -1619,7 +1620,7 @@ def _loads_foreign_sp(w, regs, slots):
 
 def _sp_exit_walk(elf, start, insns, labels, work=None):
     """(the exits of a body that leave $sp as the guest set it, all of its exits, the
-    addresses of the $sp loads that made them the guest's).
+    addresses of the $sp loads and register writes of $sp that made them the guest's).
 
     A callable body owes its caller the entry $sp, and its exits restore it (F3E). A load of
     $sp from memory is a longjmp or a context switch: it moves into the frame whose $sp it
@@ -1632,9 +1633,12 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     to the guest at the exits it reaches, as such a load does: the `addu sp, sp, v1` in the
     delay slot of GCC's eh_return epilogue moves $sp by the unwinder's adjustment (#3576). A
     later write of a value known here, or `move sp, reg`, gives the contract back, as the
-    `move sp, fp` after an alloca's `subu sp, sp, v0` does. Nothing checks such a write when it
-    runs: a guest-owned exit after it returns as the guest left $sp, and a tail transfer still
-    owes the entry $sp (_sp_kept).
+    `move sp, fp` after an alloca's `subu sp, sp, v0` does. Like a load, such a write is
+    checked when it runs (_sp_load_check), and its address is in the third set too: one that
+    leaves the frame upwards, as eh_return's does into an outer frame, makes the body's tail
+    transfers owe no restore and release the restores recorded before them, and its returns
+    say so to the drain. One that stays between where $sp was and the entry $sp frees the
+    body's own space and keeps the restore.
 
     So does freeing an alloca: the body binds $fp from $sp, saves $sp in its frame and
     reloads it through $fp. It must record the entry $sp at its tail transfers, because the
@@ -1647,8 +1651,8 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     entry $sp: registers, including copies of $sp, and memory in the frame. A call keeps the
     call-saved registers and the frame; a store through a register not known here is taken
     to miss the frame. An exit is the address of a transfer that leaves the body, or the
-    address outside the body it falls into. Whether such a load really left the frame is
-    known only when it runs: emit_function checks each one there (_sp_load_check).
+    address outside the body it falls into. Whether such a load or write really left the
+    frame is known only when it runs: emit_function checks each one there (_sp_load_check).
 
     A computed jump may land on any label, so its state goes to every label. A fan-out that
     cannot change a label is skipped (`hub`, below), which keeps the walk linear in the body
@@ -1697,7 +1701,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
         if w is None or is_eret(w):
             continue
         if not is_control(w):
-            if _loads_foreign_sp(w, regs, slots):
+            if _loads_foreign_sp(w, regs, slots) or _writes_sp_from_registers(w):
                 foreign.add(addr)
             reach(addr + 4, *_frame_step(w, regs, slots))
             continue
@@ -1706,7 +1710,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg != 31}
         slot = read32(elf, addr + 4)
-        if _loads_foreign_sp(slot, regs, slots):
+        if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot):
             foreign.add(addr + 4)
         after = _frame_step(slot, regs, slots) if slot is not None else (regs, slots)
         op, fn = w >> 26, w & 0x3F
@@ -1835,6 +1839,9 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
 
 def _sp_load_check(line, indent="    "):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
+
+    A write of $sp from registers (_writes_sp_from_registers, #3576) gets the same verdict, so
+    the C names keep "load".
 
     As the interpreter decides it (sp_load_leaves_frame): a load that leaves $sp between
     where it was and the body's entry $sp frees only the body's own space, an alloca free.
@@ -4804,7 +4811,7 @@ class _BodyContext:
     and ``guest_exits`` are the exits of a body that claimed only some (#1935).
     ``sp_kept`` is a body whose guest-owned exits tell the drain whether a $sp load it ran
     left its frame (a TAIL by its record, a return by sr_tail_note_exit), and ``sp_checks``
-    are those loads (_sp_load_check).
+    are those loads and its register writes of $sp (_sp_load_check).
     """
     elf: object
     ranges: object
@@ -5370,12 +5377,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
         (frozenset(), frozenset(), frozenset())
         if resumable or _frame_walk_discarded(elf, insns, options)
         else _sp_exit_walk(elf, start, insns, labels))
-    # Whether a $sp load left the frame is known only when it runs (#1935): a body with
-    # guest-owned exits keeps its entry $sp and checks each such load. A TAIL record owes the
-    # restore exactly when every load it ran was an alloca free, and releases the restores
-    # recorded before it in the chain, up to the bound in _sp_named, when one left the
-    # frame; a return says the same to the drain (sr_tail_note_exit). The census records no
-    # restore at a TAIL, so it keeps the static verdict.
+    # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
+    # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
+    # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
+    # releases the restores recorded before it in the chain, up to the bound in _sp_named,
+    # when one left the frame; a return says the same to the drain (sr_tail_note_exit). The
+    # census records no restore at a TAIL, so it keeps the static verdict.
     sp_kept = not stack_census and bool(guest_exits)
     if guest_exits:
         if not ADDRESS_SPACE.runtime_module:
