@@ -641,7 +641,10 @@ def is_eret(w):
 def import_stub_text(addr, lib, nid, lle_import_seam=None, *, options=None):
     """Generated body for one import stub (spec section 4, PR 3).
 
-    Default (False) emits the historical sr_syscall stub byte-for-byte.
+    Both forms trace the stub's two guest words (the `jr ra` at `addr` and the
+    `syscall` at `addr + 4`, credited to Lord of Apocalypse Recompiled) so
+    `TRACE=1` attributes the syscall to the stub's own PC rather than the
+    caller's delay slot; `sr_begin` and `sr_end` compile out without `TRACE`.
     With the seam enabled the stub calls sr_import_call(s, nid, stub_pc)
     and unwinds when the seam leaves flow metadata set -- the same
     flow-propagation shape PR 2 emits for COP0/eret -- so an LLE miss
@@ -650,12 +653,22 @@ def import_stub_text(addr, lib, nid, lle_import_seam=None, *, options=None):
     options = _options_for_call(options, lle_import_seam=lle_import_seam)
     lle_import_seam = options.lle_import_seam
     symbol = ADDRESS_SPACE.symbol(addr)
+    stub_pc = G(addr)
+    slot_pc = G(addr + 4)
+    stub_word = code_word_read(32, stub_pc, options)
+    slot_word = code_word_read(32, slot_pc, options)
+    trace_head = (
+        f"    sr_begin(s, {stub_pc}, {stub_word}); sr_end(s, 0u, 0);\n"
+        f"    sr_begin(s, {slot_pc}, {slot_word});\n"
+    )
     if lle_import_seam:
         return (f"void {symbol}(CpuState *s) {{  /* import: {lib} nid 0x{nid:08x} */\n"
-                f"    sr_import_call(s, 0x{nid:08x}u, {G(addr)});\n"
+                f"{trace_head}"
+                f"    sr_import_call(s, 0x{nid:08x}u, {stub_pc});\n"
                 f"    if (s->flow_kind != 0u) {{ sr_end(s, 0u, 0); return; }}\n"
                 f"    sr_end(s, 0u, 0);\n}}")
     return (f"void {symbol}(CpuState *s) {{  /* import: {lib} nid 0x{nid:08x} */\n"
+            f"{trace_head}"
             f"    sr_syscall(s, 0x{nid:08x}u);\n"
             f"    sr_end(s, 0u, 0);\n}}")
 
