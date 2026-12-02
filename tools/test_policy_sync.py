@@ -6,6 +6,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,11 @@ class PolicySyncTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.policy = Path(tmp.name) / "policy.json"
         self.policy.write_text(json.dumps(POLICY), encoding="utf-8")
+        # A hosted runner switches --admission-pending-base off; these tests choose the environment themselves.
+        environ = patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("GITHUB_ACTIONS", None)
 
     def run_sync(self, tracked, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -155,6 +161,48 @@ class PolicySyncTests(unittest.TestCase):
             self.assertEqual(rc, 1, text)
             self.assertIn("unclassified: docs/old.md", text)
             self.assertNotIn("ADMISSION_PENDING", text)
+
+    def test_a_hosted_runner_ignores_the_admission_pending_base(self):
+        """The hosted hygiene job runs the same hook entry, ``--admission-pending-base origin/main`` included.
+
+        Failing-before: with ``GITHUB_ACTIONS=true`` the option still turned a new unadmitted path into a
+        warning, so a required hosted check passed a pull request that adds one.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                    cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+            for name in ("docs/a.md", "tools/b.py", "tools/new_tool.py"):
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text("x\n", encoding="utf-8")
+            git("init", "-q")
+            git("add", "--", "docs/a.md", "tools/b.py")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("add", "--", "tools/new_tool.py")
+
+            for value, expected in (("true", 1), ("TRUE", 1), ("false", 0), (None, 0)):
+                with self.subTest(GITHUB_ACTIONS=value):
+                    if value is None:
+                        os.environ.pop("GITHUB_ACTIONS", None)
+                    else:
+                        os.environ["GITHUB_ACTIONS"] = value
+                    out, err = io.StringIO(), io.StringIO()
+                    with patch.object(policy_sync, "ROOT", repo), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = policy_sync.main(["--policy", str(self.policy), "--admission-pending-base", base])
+                    text = out.getvalue() + err.getvalue()
+                    self.assertEqual(rc, expected, text)
+                    if expected:
+                        self.assertIn("ignored on a hosted runner (GITHUB_ACTIONS=true)", text)
+                        self.assertIn("unclassified: tools/new_tool.py", text)
+                        self.assertNotIn("ADMISSION_PENDING", text)
+                    else:
+                        self.assertIn("ADMISSION_PENDING (warning): tools/new_tool.py", text)
 
     def test_is_high_risk_classes(self):
         for path in ("assets/font/x.txt", "a/b.pgf", "x/kirk.c", "oracle/n.txt"):

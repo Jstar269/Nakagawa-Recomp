@@ -107,12 +107,15 @@ repos:
         # merge-base(HEAD, origin/main)) with a name that is not high-risk is
         # reported as awaiting the maintainer's admission and does not fail the
         # hook, so a pull request can be opened first (owner decision
-        # 2026-12-01). The hosted Trusted provenance attestation still fails
-        # until the admission. Without an origin/main nothing counts as new.
+        # 2026-12-01). A hosted run (GITHUB_ACTIONS=true, the hygiene job)
+        # ignores the option, so hosted CI still fails until the admission.
+        # Without an origin/main nothing counts as new. verbose: pre-commit
+        # hides a passing hook's output, and the warning is that output.
         entry: python tools/policy_sync.py --admission-pending-base origin/main
         language: system
         pass_filenames: false
         always_run: true
+        verbose: true
         stages: [pre-commit, pre-push]
       - id: publication-audit
         name: publication safety audit
@@ -126,11 +129,14 @@ repos:
         # without either flag fails with PROVENANCE_UNVERIFIED rather than self-authorizing.
         # --admission-pending-base: the findings that only say a path the branch adds is not
         # admitted yet (POLICY_UNCLASSIFIED, UNRESOLVED_PUBLIC, PROVENANCE_MISSING) are a
-        # warning; every other finding, and any finding of a high-risk name, stays fatal.
+        # warning; every other finding, and any finding of a high-risk name, stays fatal. A hosted
+        # run (GITHUB_ACTIONS=true, the hygiene job) ignores the option. verbose: pre-commit hides a
+        # passing hook's output, and the warning is that output.
         entry: python tools/publish_audit.py --tracked-only --public-scope --provenance-self-consistency --admission-pending-base origin/main
         language: system
         pass_filenames: false
         always_run: true
+        verbose: true
         stages: [pre-commit, pre-push]
       - id: modified-file-notice-audit
         name: inherited modified-file notice audit

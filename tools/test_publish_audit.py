@@ -2389,6 +2389,11 @@ class AdmissionPendingTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name).resolve()
+        # A hosted runner switches the option off; these tests choose the environment themselves.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("GITHUB_ACTIONS", None)
         _make_publication_fixture_repo(self.repo)
         run_git(["commit", "-qm", "base"], cwd=self.repo, check=True, capture_output=True)
         self.base = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
@@ -2428,6 +2433,22 @@ class AdmissionPendingTests(unittest.TestCase):
         self.assertEqual(report["findings"], [])
         self.assertEqual({item["path"] for item in report["admission_pending"]},
                          {"docs/new_page.md", "src/new_helper.py"})
+
+    def test_a_hosted_runner_ignores_the_option_and_fails_the_new_path(self) -> None:
+        """The hosted hygiene job runs ``pre-commit run --all-files`` with ``origin/main`` fetched, so it runs
+        this hook entry, ``--admission-pending-base origin/main`` included. Failing-before: with
+        ``GITHUB_ACTIONS=true`` the new path was only a warning there and the required check passed."""
+        self.add("docs/new_page.md", b"# New page\n\nPlain text.\n")
+        for value, expected in (("true", 1), ("TRUE", 1), ("false", 0)):
+            with self.subTest(GITHUB_ACTIONS=value), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": value}):
+                code, text = self.pending()
+                self.assertEqual(code, expected, text)
+                if expected:
+                    self.assertIn("ignored on a hosted runner (GITHUB_ACTIONS=true); every finding stays fatal", text)
+                    self.assertIn("POLICY_UNCLASSIFIED: docs/new_page.md", text)
+                    self.assertNotIn("ADMISSION_PENDING", text)
+                else:
+                    self.assertIn("ADMISSION_PENDING (warning): docs/new_page.md", text)
 
     def test_game_data_and_private_paths_still_fail(self) -> None:
         cases = {

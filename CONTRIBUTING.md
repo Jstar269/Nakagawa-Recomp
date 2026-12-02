@@ -489,10 +489,11 @@ tool checks the new files against the whitespace, end-of-file, line-ending and b
 refuses if a hook would change a byte. Run `python -m pre_commit run --files <new files>` and commit what it
 changes before asking for admission. The
 maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
-attestation** check stays red until the admission, which is expected: a pull request that is otherwise green with
-only this check red is ready for review. Edits to existing files need no admission. Until the admission, the commit
-and push hooks print an `ADMISSION_PENDING` warning for each new file and let the commit and the push go ahead;
-every other finding still stops them
+attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
+that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
+the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
+warning for each new file (the two publication hooks run verbose, so pre-commit shows their output on every run);
+every other finding still stops them. Hosted CI switches this off and still fails a new file until the admission
 ([Pushing before admission](docs/PUBLICATION_READINESS.md#pushing-before-admission)).
 
 ## Governance and roles

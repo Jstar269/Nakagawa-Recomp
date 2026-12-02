@@ -2544,9 +2544,11 @@ STALE_CONTROL_FIX = (
 # say "not admitted yet" as a warning for a path the branch adds, and the push
 # goes ahead. Nothing else changes: every other finding stays fatal, a path
 # with any other finding keeps all of its findings fatal, a name that
-# ``policy_sync.py --apply`` never adds on its own stays fatal, and the hosted
-# **Trusted provenance attestation** runs this audit with ``--committed-tree``,
-# which refuses the option, so an unadmitted path still cannot land.
+# ``policy_sync.py --apply`` never adds on its own stays fatal, a hosted run
+# (``GITHUB_ACTIONS=true``, as in the hygiene job that runs these hooks) ignores
+# the option, and the hosted **Trusted provenance attestation** runs this audit
+# with ``--committed-tree``, which refuses the option, so an unadmitted path
+# still cannot land.
 
 #: The findings an unadmitted new path produces: not classified by the profile (and so not
 #: public scope), or, once the profile lists it, no entry in the provenance ledger.
@@ -4439,8 +4441,8 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
             "Local hooks only: for a path absent from merge-base(HEAD, REF) whose only findings say the "
             "maintainer has not admitted it yet (" + ", ".join(sorted(ADMISSION_PENDING_CODES)) + "), report "
             "them as an ADMISSION_PENDING warning instead of failing. A high-risk name, and every other "
-            "finding, stays fatal. Refused with --committed-tree and --candidate-root, the trusted and "
-            "release audits"
+            "finding, stays fatal. Ignored on a hosted runner (GITHUB_ACTIONS=true). Refused with "
+            "--committed-tree and --candidate-root, the trusted and release audits"
         ),
     )
     parser.add_argument(
@@ -4589,14 +4591,21 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
     )
     pending: list[Finding] = []
     if args.admission_pending_base is not None:
-        try:
-            base_paths = admission_base_paths(args.admission_pending_base, audit_root)
-        except (OSError, RuntimeError) as error:
-            # Fail closed: without a base nothing can be shown to be new, so every finding stays fatal.
-            print(f"publication audit: no admission-pending base ({error}); every finding stays fatal",
-                  file=sys.stderr)
+        from policy_sync import hosted_runner  # noqa: PLC0415  (only this option needs it)
+
+        if hosted_runner():
+            # The hosted hygiene job runs the same hook entry as a local commit: fail closed there.
+            print("publication audit: --admission-pending-base is ignored on a hosted runner "
+                  "(GITHUB_ACTIONS=true); every finding stays fatal", file=sys.stderr)
         else:
-            findings, pending = split_admission_pending(findings, base_paths)
+            try:
+                base_paths = admission_base_paths(args.admission_pending_base, audit_root)
+            except (OSError, RuntimeError) as error:
+                # Fail closed: without a base nothing can be shown to be new, so every finding stays fatal.
+                print(f"publication audit: no admission-pending base ({error}); every finding stays fatal",
+                      file=sys.stderr)
+            else:
+                findings, pending = split_admission_pending(findings, base_paths)
     for path in sorted({finding.path for finding in pending}):
         codes = ", ".join(sorted({finding.code for finding in pending if finding.path == path}))
         print(f"ADMISSION_PENDING (warning): {path}: {codes}: {ADMISSION_PENDING_NOTE}", file=sys.stderr)
