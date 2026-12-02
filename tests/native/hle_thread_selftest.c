@@ -18780,6 +18780,49 @@ static void test_savedata_list_selection(void) {
            "LISTDELETE deletes the row SR_SAVEDATA_LIST_SELECT chose");
     hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
 
+    /* #3473: with no saveNameList, or one that holds no name, saveName's save is the one row,
+     * and the same rule holds: it is deleted only when SR_SAVEDATA_LIST_SELECT names it. */
+    {
+        static const char *const no_names[] = { NULL };
+        char gone[600], slot3[600];
+        snprintf(gone, sizeof(gone), "%s/PSP/SAVEDATA/NKLISTGONE/DATA.BIN", root);
+        snprintf(slot3, sizeof(slot3), "%s/PSP/SAVEDATA/NKLISTSLOT3/DATA.BIN", root);
+        expect(sdt_plant_list(root, "GONE", "GONE", (time_t)1200000000),
+               "a save for the list-less LISTDELETE cells can be planted");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "LISTDELETE with no saveNameList cancels and deletes nothing");
+        sdt_list(6u, 0u, "GONE", no_names);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "LISTDELETE with an empty saveNameList cancels and deletes nothing");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "CANCEL");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT=CANCEL cancels a list-less LISTDELETE");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "SLOT3");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone) &&
+                   nk_platform_file_exists(slot3),
+               "SR_SAVEDATA_LIST_SELECT naming another save cancels a list-less LISTDELETE");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+        sdt_list(6u, 0u, "NOSAVE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110347u,
+               "a list-less LISTDELETE of a save that does not exist reports DELETE_NO_DATA");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "NOSAVE");
+        sdt_list(6u, 0u, "NOSAVE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110347u,
+               "so does one SR_SAVEDATA_LIST_SELECT names");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "GONE");
+        sdt_list(6u, 0u, "GONE", no_names);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT naming saveName deletes it with an empty saveNameList");
+        expect(sdt_plant_list(root, "GONE", "GONE", (time_t)1200000000), "the save is planted again");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT naming saveName deletes it with no saveNameList");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+    }
+
     /* LISTSAVE keeps the entries that have no save: FIRSTEMPTY picks SLOT4. */
     static const char *const save_list[] = { "SLOT1", "SLOT4", "SLOT2", NULL };
     sdt_list(5u /* LISTSAVE */, 7u, "SLOT1", save_list);
@@ -18912,6 +18955,11 @@ static void test_savedata_list_in_window(void) {
     expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
                MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
            "with nobody at the window LISTDELETE still cancels and deletes nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u, 0u, "SLOT1", NULL);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "with nobody at the window a LISTDELETE with no saveNameList cancels too (#3473)");
     sr_hle_test_osk_slot_reset();
 
     /* 1. LISTLOAD: the list waits, the pad moves the cursor, Cross loads the chosen row. */
@@ -19655,6 +19703,8 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                    sdt_run(20u /* ERASE */, "NKFILE", "SLOT") == 0x80110321u &&
                    sdt_files("NKFILE", "SLOT") == 0x80110305u,
                "a file at a save's name is an access error for DELETE, ERASE and FILES, not no data");
+        expect(sdt_run(6u /* LISTDELETE */, "NKFILE", "SLOT") == 0x80110345u,
+               "a file at saveName is an access error for a list-less LISTDELETE too (#3473)");
         sdt_param(3u /* SAVE */, "NKFILE", "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "OVER", 4u);
         MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -19672,6 +19722,9 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                        sdt_files("NKLINK", "SLOT") == 0x80110305u,
                    "a dangling link at a save's name is an access error for DELETE, ERASE and "
                    "FILES, not no data");
+            expect(sdt_run(6u /* LISTDELETE */, "NKLINK", "SLOT") == 0x80110345u,
+                   "a dangling link at saveName is an access error for a list-less LISTDELETE too "
+                   "(#3473)");
             sdt_param(3u /* SAVE */, "NKLINK", "SLOT", "DATA.BIN");
             fd_guest_copy(SDT_BUF, "OVER", 4u);
             MEM_W32(SDT_PARAM + 0x7cu, 4u);

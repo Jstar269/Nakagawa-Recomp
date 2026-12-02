@@ -3137,9 +3137,11 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
  *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
  *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
  *  - LISTDELETE cancels: no save is deleted that nobody chose.
- * Every selection is logged. A list mode whose list is absent or empty, or a LISTSAVE list that
- * yields no row, uses saveName. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed
- * save (the dialog's "There is no data"), or an unreadable list. */
+ * Every selection is logged. LISTLOAD or LISTSAVE whose list is absent or empty, or a LISTSAVE
+ * list that yields no row, uses saveName. A LISTDELETE whose list is absent or empty lists
+ * saveName's save as its one row, so it too cancels unless SR_SAVEDATA_LIST_SELECT names that
+ * save. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed save (the dialog's "There
+ * is no data"), or an unreadable list. */
 static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
                              char *save, int cap, SaveChoice *choice) {
     memset(choice, 0, sizeof(*choice));
@@ -3151,14 +3153,22 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
             fprintf(stderr, "savedata: mode %" PRIu32 ": saveName \"<>\" is the empty name: the save "
                     "named by the game name alone\n", mode);
     }
+    if (!isList) return 0;
     uint32_t list = MEM_R32(param + SDP_saveNameList);
-    if (!isList || !list) return 0;
 
     SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
     size_t count = 0, entries = 0;
-    const uint32_t refused = save_list_rows(list, mode, game, rows, &count, &entries);
+    const uint32_t refused = list ? save_list_rows(list, mode, game, rows, &count, &entries) : 0u;
     if (refused) return refused;
-    if (!entries) return 0;
+    if (!entries) {
+        if (mode != SD_LISTDELETE) return 0;
+        /* A LISTDELETE with no list has saveName's save as its one row, as the in-window list
+         * shows it (sr_savedata_list_rows), and the rules below decide it like any listed row
+         * (#3473). With no save directory there, the delete runs and finds nothing to delete. */
+        save_list_add(&rows[0], game, save);
+        if (!rows[0].exists) return 0;
+        count = 1;
+    }
 
     static const char *const mode_names[] = { "LISTLOAD", "LISTSAVE", "LISTDELETE" };
     const char *mode_name = mode_names[mode - SD_LISTLOAD];
