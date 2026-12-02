@@ -667,6 +667,8 @@
     "src/rt/ge_texture_ref.c",
     "src/rt/ge_texture_ref.h",
     "src/rt/ge_vram_cli.c",
+    "src/rt/gpu_fixed/ff_plan.c",
+    "src/rt/gpu_fixed/ff_plan.h",
     "src/rt/gpu_sdl3vk/README.md",
     "src/rt/gpu_sdl3vk/ace_compose_comp.inc",
     "src/rt/gpu_sdl3vk/ace_hud.c",

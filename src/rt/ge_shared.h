@@ -158,6 +158,81 @@ static inline void ge_tex_level_pick(int detail16, uint32_t tex_filter, uint32_t
     }
 }
 
+/* The texture function (TEXFUNC, 0xC9): a textured fragment's colour from the vertex colour
+ * `v`, the texel `t` and the environment colour `tex_env` (TEXENVCOLOR, 0xCA), each 0..255 per
+ * channel, in r, g, b, a order. TEXFUNC bits 0-2 pick the function (0 modulate, 1 decal,
+ * 2 blend, 3 replace, 4-7 add), bit 8 takes alpha from the texture (GU_TCC_RGBA) and bit 16
+ * doubles the colour. Each channel of `out` is clamped to 0..255. ge.c's software fragment
+ * stage and the fixed-function plan's comparison (src/rt/gpu_fixed/ff_plan.h) use this one
+ * definition. */
+static inline int ge_clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+static inline void ge_tex_func_apply(uint32_t tex_func, uint32_t tex_env, const int v[4],
+                                     const int t[4], int out[4]) {
+    const int rgba = (tex_func & 0x100u) != 0u;
+    const int dbl = (tex_func & 0x10000u) != 0u;
+    const int vr = v[0], vg = v[1], vb = v[2], va = v[3];
+    const int tr = t[0], tg = t[1], tb = t[2], ta = t[3];
+    int r, g, b, a;
+    switch (tex_func & 7u) {
+        case 1: /* decal */
+            if (rgba) {
+                int inva = 255 - ta, div = dbl ? 128 : 256;
+                r = ((vr + 1) * inva + (tr + 1) * ta) / div;
+                g = ((vg + 1) * inva + (tg + 1) * ta) / div;
+                b = ((vb + 1) * inva + (tb + 1) * ta) / div;
+            } else { r = dbl ? tr * 2 : tr; g = dbl ? tg * 2 : tg; b = dbl ? tb * 2 : tb; }
+            a = va; break;
+        case 2: { /* blend */
+            int er = (int)(tex_env & 0xFFu), eg = (int)((tex_env >> 8) & 0xFFu);
+            int eb = (int)((tex_env >> 16) & 0xFFu), div = dbl ? 128 : 256;
+            r = ((255 - tr) * vr + tr * er + 255) / div;
+            g = ((255 - tg) * vg + tg * eg + 255) / div;
+            b = ((255 - tb) * vb + tb * eb + 255) / div;
+            a = rgba ? ((va + 1) * ta / 256) : va; break;
+        }
+        case 3: /* replace */
+            r = dbl ? tr * 2 : tr; g = dbl ? tg * 2 : tg; b = dbl ? tb * 2 : tb; a = rgba ? ta : va; break;
+        case 4: case 5: case 6: case 7: /* add */
+            r = vr + tr; g = vg + tg; b = vb + tb;
+            if (dbl) { r *= 2; g *= 2; b *= 2; }
+            a = rgba ? ((va + 1) * ta / 256) : va; break;
+        case 0: default: /* modulate */
+            r = (vr + 1) * (dbl ? tr * 2 : tr) / 256;
+            g = (vg + 1) * (dbl ? tg * 2 : tg) / 256;
+            b = (vb + 1) * (dbl ? tb * 2 : tb) / 256;
+            a = rgba ? ((va + 1) * ta / 256) : va; break;
+    }
+    out[0] = ge_clamp8(r); out[1] = ge_clamp8(g); out[2] = ge_clamp8(b); out[3] = ge_clamp8(a);
+}
+
+/* Fog on one colour channel `c` toward the fog colour's channel `fog_c` (FOGCOLOR, 0xCF). The
+ * factor `fog` is the fragment's fog value times 256, truncated, at most 255 (255: no fog), and
+ * the mix is ((c + 1) fog + (fog_c + 1)(255 - fog)) / 256, truncated (PSP-GE-RASTER-001 fog-*).
+ * Alpha is not fogged. */
+static inline int ge_fog_mix(int c, int fog_c, int fog) {
+    return ((c + 1) * fog + (fog_c + 1) * (255 - fog)) >> 8;
+}
+
+/* The alpha test's comparison (ALPHATEST, 0xDB: func | ref << 8 | mask << 16): whether alpha
+ * `a` passes. Both alpha and the reference are masked first. */
+static inline int ge_alpha_test_compare(uint32_t atest, int a) {
+    int mask = (int)((atest >> 16) & 0xFFu);
+    int ref = (int)((atest >> 8) & 0xFFu) & mask;
+    int av = a & mask;
+    switch (atest & 7u) {
+        case 0: return 0;
+        case 1: return 1;
+        case 2: return av == ref;
+        case 3: return av != ref;
+        case 4: return av < ref;
+        case 5: return av <= ref;
+        case 6: return av > ref;
+        case 7: return av >= ref;
+        default: return 1;
+    }
+}
+
 /* A rasterized vertex: screen position, reciprocal clip-w (for persp-correct interp), UV,
  * colour, and per-vertex fog factor (1 = no fog). In transform mode u/v are stored
  * pre-multiplied by rw (texel coords over w). */
