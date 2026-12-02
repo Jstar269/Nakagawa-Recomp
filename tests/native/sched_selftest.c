@@ -6614,6 +6614,10 @@ static void test_pause_s11_refusal_verdicts(void) {
     }
     expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_NO_PRESENTER,
            "S11 a user request without a presenter is refused");
+    expect(strcmp(sched_pause_source_name(SR_PAUSE_SRC_BACKGROUND), "background") == 0,
+           "S11 background pause source is named background");
+    expect(sched_pause_request(SR_PAUSE_SRC_BACKGROUND) == SR_PAUSE_REFUSED_NO_PRESENTER,
+           "S11 a background request without a presenter is refused as no_presenter, not unknown");
     g_pause_test_busy_reason = SR_PAUSE_REFUSED_KEYBOARD;
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_REFUSED_KEYBOARD,
            "S11 the OSK busy reason refuses even a scripted request");
