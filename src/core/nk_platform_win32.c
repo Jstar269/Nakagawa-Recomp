@@ -2183,6 +2183,89 @@ bool nk_platform_path_is_absolute(const char *path) {
            (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1]));
 }
 
+/* Whether the first `len` bytes of `s` equal the upper-case ASCII `upper`, ignoring ASCII
+   case. Stops at the first mismatch, so it never reads past a terminator in `s`. */
+static bool win32_ascii_iequal(const char *s, size_t len, const char *upper) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char u = (unsigned char)s[i];
+        if (u >= 'a' && u <= 'z') u = (unsigned char)(u - ('a' - 'A'));
+        if (upper[i] == '\0' || u != (unsigned char)upper[i]) return false;
+    }
+    return upper[len] == '\0';
+}
+
+/* The names Windows opens as a device in any folder: CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+   and COM or LPT followed by 1-9 or by the superscript digits 1, 2 or 3 (U+00B9, U+00B2,
+   U+00B3, written as UTF-8). */
+static bool win32_is_reserved_device_stem(const char *s, size_t len) {
+    static const char *const names[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (win32_ascii_iequal(s, len, names[i])) return true;
+    }
+    if (len != 4u && len != 5u) return false;
+    if (!win32_ascii_iequal(s, 3u, "COM") && !win32_ascii_iequal(s, 3u, "LPT")) return false;
+    unsigned char d = (unsigned char)s[3];
+    if (len == 4u) return d >= '1' && d <= '9';
+    unsigned char e = (unsigned char)s[4];
+    return d == 0xC2u && (e == 0xB9u || e == 0xB2u || e == 0xB3u);
+}
+
+bool nk_platform_path_is_device(const char *path) {
+    if (path == NULL || path[0] == '\0') return false;
+    const char *start = path;
+    /* Two separators, then '.' or '?', then a separator or the end: the device namespace
+       (\\.\) or the extended-length prefix (\\?\), in any slash mix. Every device-namespace
+       path is refused. An extended-length path stays allowed only in its two file forms,
+       a drive (a drive letter, ':' and a separator after the prefix) and a share
+       (\\?\UNC\server\...), and its last component is checked below like any other path;
+       every other \\?\ target (a volume, a disk, a port, GLOBALROOT) is refused. */
+    if (nk_platform_is_path_separator(path[0]) &&
+        nk_platform_is_path_separator(path[1]) &&
+        (path[2] == '.' || path[2] == '?') &&
+        (nk_platform_is_path_separator(path[3]) || path[3] == '\0')) {
+        if (path[2] == '.' || path[3] == '\0') return true;
+        const char *rest = path + 4;
+        if (((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) &&
+            rest[1] == ':' && nk_platform_is_path_separator(rest[2])) {
+            start = rest;
+        } else if (win32_ascii_iequal(rest, 3u, "UNC") &&
+                   nk_platform_is_path_separator(rest[3]) &&
+                   rest[4] != '\0' && !nk_platform_is_path_separator(rest[4])) {
+            start = rest + 4;
+        } else {
+            return true;
+        }
+    }
+    /* \??\ is the object-manager prefix that Win32 passes through unchanged. */
+    if (nk_platform_is_path_separator(path[0]) && path[1] == '?' && path[2] == '?' &&
+        (nk_platform_is_path_separator(path[3]) || path[3] == '\0')) {
+        return true;
+    }
+    if (((start[0] >= 'A' && start[0] <= 'Z') || (start[0] >= 'a' && start[0] <= 'z')) &&
+        start[1] == ':') {
+        start += 2;
+    }
+    size_t len = strlen(start);
+    while (len > 0u && nk_platform_is_path_separator(start[len - 1u])) {
+        len--;
+    }
+    if (len == 0u) return false;
+    size_t comp_start = len;
+    while (comp_start > 0u && !nk_platform_is_path_separator(start[comp_start - 1u])) {
+        comp_start--;
+    }
+    const char *comp = start + comp_start;
+    size_t comp_len = len - comp_start;
+    size_t stem_len = 0u;
+    while (stem_len < comp_len && comp[stem_len] != '.' && comp[stem_len] != ':') {
+        stem_len++;
+    }
+    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
+        stem_len--;
+    }
+    return win32_is_reserved_device_stem(comp, stem_len);
+}
+
 bool nk_platform_path_chars_equal(char a, char b) {
     if (a == '/') a = '\\';
     if (b == '/') b = '\\';
