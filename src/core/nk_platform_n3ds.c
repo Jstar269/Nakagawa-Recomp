@@ -5,6 +5,10 @@
  * services needed by the runtime are linked. No host path grants the guest
  * a writable Memory Stick overlay. */
 
+/* A newlib (POSIX) backend: on a Windows host nk_platform_win32.c is the
+ * backend, and MinGW has neither realpath() nor a two-argument mkdir(). */
+#if !defined(_WIN32) && !defined(_WIN64)
+
 /* realpath() is XSI, and off_t, fseeko(), ftello() and PATH_MAX are POSIX:
  * a strict C11 compile declares none of them without these. _DEFAULT_SOURCE
  * keeps the BSD and SVID declarations newlib shows by default, which an
@@ -136,3 +140,5 @@ int nk_rename_utf8(const char *from, const char *to) {
     if (!app_output_path(from) || !app_output_path(to)) { errno = EACCES; return -1; }
     return rename(from, to);
 }
+
+#endif /* !_WIN32 */
