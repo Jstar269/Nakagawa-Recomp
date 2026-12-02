@@ -325,6 +325,49 @@ class TransferRuleTests(unittest.TestCase):
         self.assertEqual(plan_signature(plan), c_signature(c_text))
         self.assertEqual((calls[0x1000], calls[0x1004]), (1, 1))
 
+    def test_load_plan_preserves_signedness_at_each_width(self):
+        for opcode, width, signed in ((0x20, 1, 1), (0x21, 2, 1), (0x23, 4, 0),
+                                      (0x24, 1, 0), (0x25, 2, 0)):
+            with self.subTest(opcode=opcode):
+                load = opcode << 26 | 4 << 21 | 2 << 16 | 0xFFFC  # load v0, -4(a0)
+                plan, _ = _plan_and_c({0x1000: load, 0x1004: JR_RA, 0x1008: NOP})
+                self.assertEqual(plan.steps[0],
+                                 P.Op(0x1000, load, "load", 2, (4,), 0xFFFFFFFC, signed, width))
+
+    def test_store_conditional_plan_keeps_base_before_value(self):
+        sc = 0x38 << 26 | 4 << 21 | 2 << 16 | 0xFFFC  # sc v0, -4(a0)
+        plan, _ = _plan_and_c({0x1000: sc, 0x1004: JR_RA, 0x1008: NOP})
+
+        self.assertEqual(plan.steps[0], P.Op(0x1000, sc, "sc", 2, (4, 2), 0xFFFFFFFC, width=4))
+
+    def test_unaligned_store_plan_keeps_base_before_value(self):
+        swr = 0x2E << 26 | 4 << 21 | 2 << 16 | 0xFFFC  # swr v0, -4(a0)
+        plan, _ = _plan_and_c({0x1000: swr, 0x1004: JR_RA, 0x1008: NOP})
+
+        self.assertEqual(plan.steps[0], P.Op(0x1000, swr, "swr", None, (4, 2), 0xFFFFFFFC, width=4))
+
+    def test_syscall_plan_preserves_the_full_code_in_a_return_slot(self):
+        code = 0xA1234
+        syscall = code << 6 | 0x0C
+        plan, _ = _plan_and_c({0x1000: JR_RA, 0x1004: syscall})
+        transfer = plan.steps[0]
+
+        self.assertEqual((transfer.kind, transfer.target_reg, transfer.slot_syscall),
+                         ("return", 31, code))
+        self.assertIsNone(transfer.slot)
+
+    def test_variable_import_reference_is_kept_in_c(self):
+        words = {0x1000: 0x3C020123, 0x1004: JR_RA, 0x1008: NOP}  # lui v0, 0x123
+        space = codegen.AddressSpace(patched={0x1000: "hi16"})
+        with mock.patch.object(codegen, "ADDRESS_SPACE", space):
+            with self.assertRaisesRegex(P.Unsupported, "variable-import reference site"):
+                P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x100C)], {0x1000})
+
+    def test_ace_parts_site_in_a_delay_slot_is_kept_in_c(self):
+        words = {0x1000: JR_RA, 0x1004: 0x24420001}  # addiu v0, v0, 1
+        with mock.patch.object(codegen, "ENHANCEMENT_ACE_SITES", {0x1004: {"id": "synthetic"}}):
+            with self.assertRaisesRegex(P.Unsupported, "enhancement-package ace_parts site"):
+                P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1008)], {0x1000})
 
 if __name__ == "__main__":
     unittest.main()

@@ -2470,6 +2470,36 @@ class DataSectionsInAnExecutableSegment(unittest.TestCase):
             entries = set(analyze.analyze(elf)[0])
         self.assertNotIn(addresses[".rodata"], entries)
 
+    def test_zero_fill_is_outside_file_backed_code(self):
+        base = 0x08804000
+        text = _words(0x03E00008, 0)
+        blob, _ = _sectioned_exec([(".text", 0x6, text)], base=base)
+        blob = bytearray(blob)
+        phoff = struct.unpack_from("<I", blob, 28)[0]
+        struct.pack_into("<I", blob, phoff + 20, len(text) + 16)  # p_memsz > p_filesz
+        elf = analyze.Elf(bytes(blob), base=base)
+
+        self.assertEqual(analyze.file_backed_exec_ranges(elf), [(base, base + len(text))])
+
+    def test_export_table_seeds_only_aligned_functions_in_code(self):
+        base = 0x08804000
+        target = base + 12
+        text = _words(0x03E00008, 0, 0, 0x24020007, 0x03E00008, 0)
+        table = base + len(text) + 16
+        record = struct.pack("<IHHBBHI", 0, 0, 0, 4, 0, 3, table)
+        exports = _words(1, 2, 3, target, target + 1, base + 0x100)
+        blob, _ = _sectioned_exec(
+            [(".text", 0x6, text), (".lib.ent", 0x2, record),
+             (".export_words", 0, exports)], base=base)
+        report = {}
+
+        entries, _ = analyze.analyze(analyze.Elf(blob, base=base), report=report)
+
+        self.assertIn(target, entries)
+        self.assertIn(target, report["hc"])
+        self.assertNotIn(target + 1, report["hc"])
+        self.assertNotIn(base + 0x100, report["hc"])
+
 
 def _lui(rt, imm):
     return (0x0F << 26) | (rt << 16) | (imm & 0xFFFF)
@@ -2566,7 +2596,8 @@ class CalledPointerArrays(unittest.TestCase):
             decoy_at,                                                # a plain data pointer
         )
         blob, _ = _sectioned_exec([(".text", 0x6, text), (".data", 0x3, data)], base=base)
-        layout = {"ctor": ctor_at, "helper": helper_at, "decoy": decoy_at, "data": data_at}
+        layout = {"ctor": ctor_at, "helper": helper_at, "decoy": decoy_at,
+                  "data": data_at, "table": table_at}
         return analyze.Elf(blob, base=base), layout
 
     def analyze(self, elf):
@@ -2617,6 +2648,30 @@ class CalledPointerArrays(unittest.TestCase):
         entries, owned = self.analyze(elf)
         self.assertNotIn(layout["ctor"], entries)
         self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def test_loading_past_the_cursor_does_not_prove_the_array_is_called(self):
+        walker = list(OPTIMISED_WALKER)
+        walker[8] = walker[14] = 0x8E020004  # lw v0, 4(s0) skips the current element
+        elf, layout = self.build(walker)
+
+        entries, owned = self.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def test_each_called_array_element_requires_its_own_relocation(self):
+        _, layout = self.build(OPTIMISED_WALKER)
+        elf, layout = self.build(OPTIMISED_WALKER, table_extra=(layout["ctor"],))
+        table = layout["table"]
+        elf.relocated_words = {elf.entry + 16: "lo16", elf.entry + 24: "lo16", table: "word32"}
+
+        entries, owned = self.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+        elf.relocated_words[table + 4] = "word32"
+        self.assert_constructor_owned(elf, layout)
 
 
 if __name__ == "__main__":
