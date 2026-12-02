@@ -3721,8 +3721,8 @@ void sr_begin_impl(CpuState *s, uint32_t pc, uint32_t op) {
 
 void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size) {
     if (!s_fp) return;
-    /* Not cleared here: an import stub's sr_end follows no sr_begin of its own and
-     * records the handler's register writes against the instruction begun last. */
+    /* Every emitted step -- import stubs included -- pairs sr_begin with sr_end,
+     * and sr_begin_impl resets s_trace_admitted on entry. */
     if (sr_trace_window_armed() && !s_trace_admitted) return;
     char line[4096];
     size_t n = 0;
