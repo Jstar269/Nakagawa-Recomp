@@ -29,11 +29,12 @@ valid arguments) are refused.
 
 A host with no C compiler skips with a `TOOLCHAIN_MISSING:` reason. A host with no pkg-config, no
 SDL3 development package or no OpenGL context through SDL (no EGL or GL driver) skips with a reason
-that names what is missing and carries no prefix: the hosted Python job has gcc but neither SDL3
-nor GL, and `TOOLCHAIN_MISSING:` is kept for a missing compiler, which fails that job. A skip is
-not a pass.
+that names what is missing and carries no prefix. The hosted Python shards have gcc but lack SDL3
+and OpenGL support. The native GPU job sets `NK_GL_PRESENT_LOG=1` to print the harness output and
+requires both APIs on llvmpipe with no skips.
 """
 
+import os
 from pathlib import Path
 import re
 import shutil
@@ -376,6 +377,8 @@ class GlPresentTests(unittest.TestCase):
                 raise AssertionError(f"harness did not build:\n{build.stdout}{build.stderr}")
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300)
         cls.output = run.stdout + run.stderr
+        if os.environ.get("NK_GL_PRESENT_LOG") == "1":
+            print(cls.output, end="", flush=True)
         if run.returncode == SKIP_STATUS:
             raise unittest.SkipTest(f"no OpenGL context through SDL3 ({cls.output.strip()}); "
                                     "the OpenGL presenter test did not run, not a pass")
