@@ -959,6 +959,64 @@ uint32_t mpeg_ringbuffer_available_size(uint32_t ring) {
     return state.packets - state.avail;
 }
 
+/* UNMEASURED MODEL (#3588). A feed mpeg_feed_closed_short closed has had its end: the last
+ * access unit and audio frame are out and the demuxes were told the stream ended. A put of
+ * packets after that says the source had not run out after all, as a title whose loader stalls
+ * can put nothing with room in mid-movie and then go on. The feed opens again at those packets:
+ * the H.264 demux and decoder and the audio demux start over there, as after
+ * sceMpegFlushAllStream, but the ring keeps its packets and the movie its counts, its queued
+ * audio frames and its audio decoder. A size the header does not give, a full ring and a put
+ * before the first packet close no feed, so they open none either. */
+static int mpeg_feed_reopens(const Mpeg *ctx) {
+    return mpeg_feed_closed_short(ctx) && (ctx->streamEnded || ctx->audioDemuxEos);
+}
+
+/* What reopening the feed now would lose, or NULL when it loses nothing the guest has not had:
+ * an access unit the end closed that is still queued, pictures the decoder still owes for units
+ * the end let out (GetAvcAu hands those units out again to be decoded out), or audio frames the
+ * full FIFO left in the audio demux. */
+static const char *mpeg_feed_reopen_loses(const Mpeg *ctx) {
+#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+    if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
+        if (sr_h264_au_peek_pts(ctx->h264, NULL)) return "an access unit is still queued";
+        if (ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units)
+            return "the decoder still owes pictures of the last units";
+    }
+#endif
+    if (ctx->audioDemux && ctx->audioDemuxEos && !ctx->audioDemuxFailed &&
+        (ctx->audioFifoCount >= MPEG_ATRAC_FIFO_DEPTH || mpeg_audio_backlog(ctx)))
+        return "audio frames are still in the audio demux";
+    return NULL;
+}
+
+/* Named once per run each, as the early end is. */
+static int s_mpeg_feed_reopen_reported, s_mpeg_feed_reopen_held_reported;
+
+static void mpeg_feed_reopen(Mpeg *ctx) {
+    if (!s_mpeg_feed_reopen_reported) {
+        s_mpeg_feed_reopen_reported = 1;
+        fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 " of the %" PRIu32 " packets "
+                        "its header counts goes on: packets were put after its end, so its feed "
+                        "opens again there (unmeasured model, #3588)\n",
+                ctx->fedPackets, ctx->totalPackets);
+    }
+#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+    if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
+        if (sr_h264_reset(ctx->h264) < 0) ctx->h264DemuxFailed = 1;
+        ctx->auPacketsDone = 0;   /* the demux's offsets start at these packets */
+    }
+#endif
+    if (ctx->audioDemux && ctx->audioDemuxEos && !ctx->audioDemuxFailed) {
+        sr_psmf_producer_reset(ctx->audioDemux);
+        ctx->audioDemuxFailed = sr_psmf_producer_failed(ctx->audioDemux);
+        ctx->audioDemuxEos = 0;
+    }
+    ctx->feedEmptyPut = 0;
+    ctx->streamEnded = 0;
+    ctx->videoEnd = 0;
+    ctx->videoDryAt = ctx->audioDryAt = 0;
+}
+
 unsigned long g_mpeg_put = 0, g_mpeg_getavc = 0, g_mpeg_avcdec = 0, g_mpeg_nodata = 0;
 /* RingbufferPut(ring, numPackets, available): call the game's fill callback, then feed the bytes
  * it wrote into PPSSPP's MediaEngine bridge. */
@@ -996,6 +1054,22 @@ uint32_t mpeg_ringbuffer_put(CpuState *s, uint32_t ring, uint32_t numPackets, ui
         (ctx && !u32_add_checked(ctx->fedPackets, addWanted, &checked)))
         return mpeg_contract_error("sceMpegRingbufferPut", "the ring's packet counters would overflow",
                                    SCE_MPEG_ERROR_INVALID_VALUE);
+
+    /* A put into a feed closed short opens it again with its first packets (#3588). While that
+     * would lose something the guest has not had yet, the put takes no packet, as a put into a
+     * full ring takes none, before the fill callback writes any: the decode thread then takes or
+     * decodes out what is left, and the next put opens the feed. */
+    int reopen = ctx && mpeg_feed_reopens(ctx);
+    const char *reopenLoses = reopen ? mpeg_feed_reopen_loses(ctx) : NULL;
+    if (reopenLoses) {
+        if (!s_mpeg_feed_reopen_held_reported) {
+            s_mpeg_feed_reopen_held_reported = 1;
+            fprintf(stderr, "MPEG_FEED: a put into a movie closed short at %" PRIu32 " packets takes "
+                            "none yet: %s (unmeasured model, #3588)\n",
+                    ctx->fedPackets, reopenLoses);
+        }
+        return 0;
+    }
 
     uint32_t cb = state.callback;
     uint32_t cbArg = state.callbackArgs;
@@ -1067,6 +1141,10 @@ uint32_t mpeg_ringbuffer_put(CpuState *s, uint32_t ring, uint32_t numPackets, ui
             return addedTotal;
         }
 
+        if (ctx && got && reopen) {
+            mpeg_feed_reopen(ctx);
+            reopen = 0;
+        }
 #if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
         if (ctx && got) {
             if (!ctx->h264Init) { ctx->h264Init = 1; ctx->h264 = sr_h264_create(); }
