@@ -292,10 +292,34 @@ static void player_take_picked_package(PlayerApp *app, const char *path) {
 /* A disc image the picker chose or the user dropped, on the main thread: remembered as
    the picker's next folder, then inspected, converted or expanded by its kind. */
 static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
+    char imported_path[NK_MAX_PATH];
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         /* A second file cannot replace the source while a worker owns the
            current staging transaction or conversion. */
         return;
+    }
+    if (player_stage_is_content_uri(selected_path)) {
+        char data_root[NK_MAX_PATH];
+        char imports_dir[NK_MAX_PATH];
+        char error[256];
+        int n = 0;
+        if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root)) ||
+            (n = snprintf(imports_dir, sizeof(imports_dir), "%s%cimports",
+                          data_root, nk_platform_path_separator())) <= 0 ||
+            (size_t)n >= sizeof(imports_dir)) {
+            player_show_picked_refusal(
+                app, "DISC_IMPORT_FAILED", "Disc not added",
+                "Nakagawa could not locate its data folder to import the picked file.");
+            return;
+        }
+        if (!player_host_import_content_uri(
+                selected_path, imports_dir, "picked-image.iso",
+                2ULL * 1024ULL * 1024ULL * 1024ULL,
+                imported_path, sizeof(imported_path), error, sizeof(error))) {
+            player_show_picked_refusal(app, "DISC_IMPORT_FAILED", "Disc not added", error);
+            return;
+        }
+        selected_path = imported_path;
     }
     player_ui_test_report_pick_taken("disc");
     printf("[PLAYER] ISO Selected: %s\n", selected_path);
@@ -414,7 +438,34 @@ static void player_take_font_pick(PlayerApp *app) {
     int state = SDL_GetAtomicInt(&s_font_pick_state);
     if (state == 0) return;
     SDL_SetAtomicInt(&s_font_pick_state, 0);
-    if (state != 1 || !player_path_parent_folder(s_font_pick, folder, sizeof(folder))) {
+    if (state != 1) {
+        fprintf(stderr, "[PLAYER] The picked font file's folder could not be read from its "
+                        "path (too long, or no folder); no fonts were imported.\n");
+        return;
+    }
+    if (player_stage_is_content_uri(s_font_pick)) {
+        char data_root[NK_MAX_PATH];
+        char imports_dir[NK_MAX_PATH];
+        char imported_path[NK_MAX_PATH];
+        char error[256];
+        char sep = nk_platform_path_separator();
+        int n = 0;
+        if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root)) ||
+            (n = snprintf(imports_dir, sizeof(imports_dir), "%s%cimports%cfonts",
+                          data_root, sep, sep)) <= 0 ||
+            (size_t)n >= sizeof(imports_dir)) {
+            fprintf(stderr, "[PLAYER] Font import failed: could not locate imports folder.\n");
+            return;
+        }
+        if (!player_host_import_content_uri(
+                s_font_pick, imports_dir, "picked-font.pgf",
+                64ULL * 1024ULL * 1024ULL,
+                imported_path, sizeof(imported_path), error, sizeof(error))) {
+            fprintf(stderr, "[PLAYER] Font import failed: %s\n", error);
+            return;
+        }
+        snprintf(folder, sizeof(folder), "%s", imports_dir);
+    } else if (!player_path_parent_folder(s_font_pick, folder, sizeof(folder))) {
         fprintf(stderr, "[PLAYER] The picked font file's folder could not be read from its "
                         "path (too long, or no folder); no fonts were imported.\n");
         return;

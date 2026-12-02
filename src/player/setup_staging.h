@@ -123,6 +123,36 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
                             char *prepared_root, size_t prepared_root_size,
                             char *message, size_t message_size);
 
+/* True when path is an Android Storage Access Framework content:// URI (#3444). */
+bool player_stage_is_content_uri(const char *path);
+
+/* Extract and sanitize a safe filename (no path separators, control chars, or
+ * dot segments) from a content:// URI, percent-decoding its last path/document
+ * segment and falling back to fallback_name when none is usable. */
+bool player_stage_content_uri_filename(const char *uri,
+                                       const char *fallback_name,
+                                       char *out_name,
+                                       size_t out_size);
+
+/* Stream reader callback for player_stage_import_stream_verified: returns >0
+ * bytes read, 0 on EOF, or <0 on read error. */
+typedef ptrdiff_t (*PlayerStageReadFn)(void *ctx, void *buf, size_t cap);
+
+/* Copy a picked document stream into <dest_dir>/<filename> via a .tmp file,
+ * bounding size by max_bytes (refusing empty streams), re-reading the written
+ * file to verify its SHA-256 matches the streamed bytes, and atomically
+ * renaming it into place. Removes any .tmp file on failure. */
+bool player_stage_import_stream_verified(PlayerStageReadFn read_fn,
+                                         void *read_ctx,
+                                         const char *dest_dir,
+                                         const char *filename,
+                                         uint64_t max_bytes,
+                                         char *out_path,
+                                         size_t out_path_size,
+                                         char out_sha256[65],
+                                         char *error_message,
+                                         size_t error_message_size);
+
 #ifdef __cplusplus
 }
 #endif
