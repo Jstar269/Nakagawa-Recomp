@@ -4762,7 +4762,7 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             return 8;
         }
         fprintf(stderr,
-                "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached child_exit=%d presented_frames=%u\n",
+                "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached child_exit=%d requested_presented_frames=%u\n",
                 child_code, app->headless_accept_presented_frames);
         return 8;
     }
