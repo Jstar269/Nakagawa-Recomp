@@ -1322,9 +1322,13 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", text)
         # The 8.3 short-name tests run, never skip: their volume creates short names, a probe
         # proves it before any test, and their temporary folders are made on that volume.
+        # The volume is the system one. RUNNER_TEMP's D: refused `fsutil 8dot3name set D: 0`
+        # with ERROR_NOT_SUPPORTED on part of the hosted pool (eleven selftests jobs from
+        # 2026-12-01, runs 46722378571 and 46741837696 among them), stopping the step (#3542).
+        self.assertNotIn("RUNNER_TEMP\")/windows-only-tmp", text)
         order = [
-            'tmp="$(cygpath -m "$RUNNER_TEMP")/windows-only-tmp"',
-            'volume="${tmp%%/*}"',
+            'volume="$SYSTEMDRIVE"',
+            'tmp="$volume/nk-windows-only-tmp"',
             'fsutil.exe 8dot3name set 2',
             'fsutil.exe 8dot3name set "$volume" 0',
             'mkdir -p "$tmp/Spaced short name probe"',
