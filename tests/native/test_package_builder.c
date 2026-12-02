@@ -1811,6 +1811,37 @@ static void test_prereq_package_record_required(void) {
     assert(list.items[0].installed);
     assert(list.items[1].installed);
     assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+
+    /* Marking the same list again reads the record afresh: an artifact counted once
+     * is not still counted after its record loses the "package" object or the
+     * whole installed.json goes away. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {\n"
+        " \"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"notices\": []},\n"
+        " \"mingw-w64-ucrt-x86_64-gcc\": {\"version\": \"16.2.0-6\", \"size_bytes\": 200,\n"
+        "  \"sha256\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n"
+        "  \"license\": \"GPL-3.0-or-later\", \"notices\": []}\n"
+        "}}\n");
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed);
+    assert(!list.items[1].installed);
+    char installed_json[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(installed_json, sizeof(installed_json), prereqs_root, "installed.json");
+    assert(remove(installed_json) == 0);
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(!list.items[0].installed);
+    assert(!list.items[1].installed);
+
+    /* A per-user install whose pinned list cannot be read is not reported as
+     * incomplete: with no pinned artifacts there is nothing it is missing. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {}}\n");
+    char missing_cli[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(missing_cli, sizeof(missing_cli), fx.root, "no-such-nk_cli.py");
+    assert(!package_builder_per_user_prerequisites_incomplete(missing_cli, data_root));
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
 }
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by

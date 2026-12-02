@@ -448,6 +448,28 @@ class CodegenIntegrationTests(unittest.TestCase):
         out, _ = self.runs["llvm"]
         return json.loads((out / "g_recomp_llvm.json").read_text(encoding="ascii"))
 
+    def test_a_regeneration_keeps_unchanged_llvm_modules(self):
+        # Each chunk's .ll is written like its .c: an unchanged module keeps its time (#3399).
+        out = Path(self.tmp.name) / "llvm_again"
+        out.mkdir()
+        command = [sys.executable, str(ROOT / "tools" / "codegen.py"),
+                   str(Path(self.tmp.name) / "fixture" / "guest.prx"), str(out / "g_recomp.c"),
+                   f"--base=0x{BASE:08x}", "--target-chunk-bytes=2000", "--stack-census",
+                   "--backend=llvm"]
+        first = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        modules = sorted(out.glob("*.ll"))
+        self.assertTrue(modules)
+        old = 1_000_000_000
+        for path in modules:
+            os.utime(path, ns=(old, old))
+        again = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(sorted(out.glob("*.ll")), modules)
+        self.assertEqual({path.name: path.stat().st_mtime_ns for path in modules},
+                         dict.fromkeys((path.name for path in modules), old))
+        self.assertEqual([path.name for path in out.iterdir() if ".tmp." in path.name], [])
+
     def test_default_backend_writes_no_llvm_output(self):
         out, stdout = self.runs["c"]
         self.assertEqual(list(out.glob("*.ll")), [])
