@@ -95,9 +95,6 @@ class TestCompactGuestmemRuntimeC(unittest.TestCase):
         source.write_text(r"""
 #include "recomp.h"
 
-/* No executable spans are registered by this memory-only fixture. */
-void sr_exec_span_reset(void) {}
-
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "reset")) {
@@ -141,14 +138,13 @@ int main(int argc, char **argv) {
         result = subprocess.run(
             # MinGW emits PE .refptr sections for unused runtime services. Eliminate
             # those callers before emitting the object that the final linker sees.
-            # recomp.c is linked for its guest-memory helpers alone: nothing here dispatches,
-            # so the interpreter floor in guest_interp.c, which this harness does not link,
-            # is never reached, and section garbage collection drops dispatch's references to it.
+            # recomp.c resets the exec-span registry that guest_interp.c keeps.
             [CC, "-O2", *(["-flto"] if sys.platform == "win32" else []),
              "-DSR_LITE_COMPACT_MEMORY", "-ffunction-sections", "-fdata-sections",
              "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
              f"-I{RT}", f"-I{ROOT / 'src' / 'core'}", str(source), str(RT / "recomp.c"),
-             str(RT / "harness_stubs.c"), str(RT / "flight_recorder.c"), "-lm", "-o", str(cls.exe)],
+             str(RT / "guest_interp.c"), str(RT / "harness_stubs.c"), str(RT / "flight_recorder.c"),
+             "-lm", "-o", str(cls.exe)],
             capture_output=True, text=True,
         )
         if result.returncode:
