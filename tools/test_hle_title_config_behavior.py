@@ -420,8 +420,12 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         section 6): a fixed-address module whose export table names a library the guest
         owns (scePsmfPlayer) is not host-served, so sceKernelStartModule runs its
         translated module_start with the module's own $gp, its export serves importers, and
-        sceKernelStopModule runs its translated module_stop. A module exporting a library
-        the guest does not own (sceMp3) keeps the host HLE bypass and runs no guest code.
+        sceKernelStopModule runs its translated module_stop. The gate also covers the two
+        other start shapes a fixed owned module can have: one that declares no module_start
+        links its exports without running guest code, and one whose entry has no translated
+        body starts without running guest code, so host HLE keeps serving it. A module
+        exporting a library the guest does not own (sceMp3) keeps the host HLE bypass and
+        runs no guest code.
         Each mutant restores one half of the pre-change shape in a private scratch build."""
         make = selftest_make()
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_fixed_owned_module_") as tmp:
@@ -429,13 +433,13 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             manifest_path = fixed_owned_selftest_manifest(tmp_path)
             result = run_libfont_selftest(make, tmp_path, manifest_path,
                                           mode="fixed-owned-startup")
-            gate = "(mod->guest_owned && !mod->host_served)"
+            gate = "(mod->fixed_guest_owned && !mod->host_served)"
             relative, source_text = hle_file_containing(gate)
             gate_mutant = run_libfont_selftest(
                 make, tmp_path, manifest_path, mode="fixed-owned-startup",
                 hle_source=(relative, source_text.replace(gate, "(0)", 1)),
             )
-            gp_line = "uint32_t gp = (mod->runtime_placed || mod->guest_owned) ? mod->gp : caller->r[28];"
+            gp_line = "uint32_t gp = (mod->runtime_placed || mod->fixed_guest_owned) ? mod->gp : caller->r[28];"
             gp_relative, gp_text = hle_file_containing(gp_line)
             gp_mutant = run_libfont_selftest(
                 make, tmp_path, manifest_path, mode="fixed-owned-startup",
@@ -443,7 +447,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                     gp_line,
                     "uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];", 1)),
             )
-            stop_gate = "!mod->runtime_placed && !mod->guest_owned &&"
+            stop_gate = "!mod->runtime_placed && !mod->fixed_guest_owned &&"
             stop_relative, stop_text = hle_file_containing(stop_gate)
             stop_mutant = run_libfont_selftest(
                 make, tmp_path, manifest_path, mode="fixed-owned-startup",

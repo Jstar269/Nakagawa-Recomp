@@ -1732,7 +1732,7 @@ static uint32_t module_start_call(CpuState *cpu, uint32_t uid) {
  * and the code it declares occupy separate ranges of the image, as a linked module
  * lays them out. */
 static int write_synthetic_module_prx(const char *path, uint32_t base, const char *libname,
-                                      uint32_t nid, uint32_t gp, int with_stop) {
+                                      uint32_t nid, uint32_t gp, int with_start, int with_stop) {
     enum { SIZE = 0x280, PHOFF = 0x34, SEG_OFF = 0x80, SEG_SIZE = 0x140,
            MODOFF = 0x100, SHSTR_OFF = 0x1c0,
            START_OFF = SYNTH_PRX_START_OFF, EXPORT_OFF = SYNTH_PRX_EXPORT_OFF,
@@ -1750,7 +1750,7 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
     fixture_wr16(image + 16, 0xFFA0);
     fixture_wr16(image + 18, 8);
     fixture_wr32(image + 20, 1);
-    fixture_wr32(image + 24, START_OFF);
+    fixture_wr32(image + 24, with_start ? START_OFF : 0xFFFFFFFFu);
     fixture_wr32(image + 28, PHOFF);
     fixture_wr32(image + 32, shoff);
     fixture_wr16(image + 40, 52);
@@ -1780,22 +1780,27 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
     uint8_t *entry = image + SEG_OFF + ENTRY_VA;
     entry[8] = 4;
     entry[9] = 0;
-    fixture_wr16(entry + 10, with_stop ? 3u : 2u);
+    fixture_wr16(entry + 10, (uint16_t)((with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u)));
     fixture_wr32(entry + 12, base + TABLE_VA);
     /* The export entry's first word names its library whether or not it exports
      * variables, and the fixed-address ownership decision reads that name. */
     fixture_wr32(entry + 0, libname ? base + NAME_VA : 0u);
     if (libname) memcpy(image + SEG_OFF + NAME_VA, libname, strlen(libname) + 1u);
-    unsigned function_count = with_stop ? 3u : 2u;
+    unsigned function_count = (with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u);
     uint8_t *table = image + SEG_OFF + TABLE_VA;
     uint8_t *addresses = table + 4u * function_count;
-    fixture_wr32(table, 0xd632acdbu);
-    fixture_wr32(table + 4, nid);
-    fixture_wr32(addresses, START_OFF);
-    fixture_wr32(addresses + 4, EXPORT_OFF);
+    unsigned entry_index = 0;
+    if (with_start) {
+        fixture_wr32(table + 4u * entry_index, 0xd632acdbu);
+        fixture_wr32(addresses + 4u * entry_index, START_OFF);
+        entry_index++;
+    }
+    fixture_wr32(table + 4u * entry_index, nid);
+    fixture_wr32(addresses + 4u * entry_index, EXPORT_OFF);
+    entry_index++;
     if (with_stop) {
-        fixture_wr32(table + 8, 0xcee8593cu);
-        fixture_wr32(addresses + 8, STOP_OFF);
+        fixture_wr32(table + 4u * entry_index, 0xcee8593cu);
+        fixture_wr32(addresses + 4u * entry_index, STOP_OFF);
     }
     fixture_wr32(image + SEG_OFF + START_OFF, 0x03e00008u); /* jr ra */
     fixture_wr32(image + SEG_OFF + EXPORT_OFF, 0x03e00008u);
@@ -1827,7 +1832,7 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
 /* The libfont fixture: no library name on its export entry, its own export NID, and no
  * declared $gp. */
 static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
-    return write_synthetic_module_prx(path, base, NULL, SYNTH_LIBFONT_EXPORT_NID, 0u,
+    return write_synthetic_module_prx(path, base, NULL, SYNTH_LIBFONT_EXPORT_NID, 0u, 1,
                                       with_stop);
 }
 
@@ -1844,6 +1849,9 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
 #define SYNTH_OWNED_LIB        "scePsmfPlayer"
 #define SYNTH_NOT_OWNED_LIB    "sceMp3"
 #define SYNTH_PSMF_CREATE_NID  0x235d8787u  /* scePsmfPlayerCreate, hle_mpeg.c */
+/* A second scePsmfPlayer export for fixtures that must not share the started export above
+ * (the started-export lookup is per NID). */
+#define SYNTH_PSMF_SECOND_NID  0x235d8788u
 #define SYNTH_MP3_INIT_NID     0x35750070u  /* sceMp3InitResource, hle_audio_codec.c */
 #define SYNTH_OWNED_START_OFF  SYNTH_PRX_START_OFF
 #define SYNTH_OWNED_EXPORT_OFF SYNTH_PRX_EXPORT_OFF
@@ -1879,7 +1887,8 @@ static void synth_owned_module_stop(CpuState *s) {
 }
 
 /* Drive the production loader for one manifest-declared module at a fixed address. */
-static uint32_t fixed_module_load(const char *guest_path, uint32_t base, int with_stop) {
+static uint32_t fixed_module_load(const char *guest_path, uint32_t base, int with_start,
+                                 int with_stop) {
     char path[1024];
     CpuState cpu;
     expect(runtime_module_path(path, sizeof(path), strrchr(guest_path, '/')
@@ -1891,7 +1900,7 @@ static uint32_t fixed_module_load(const char *guest_path, uint32_t base, int wit
                                                                : SYNTH_NOT_OWNED_LIB,
                                       base == SYNTH_OWNED_BASE ? SYNTH_PSMF_CREATE_NID
                                                                : SYNTH_MP3_INIT_NID,
-                                      SYNTH_OWNED_GP, with_stop),
+                                      SYNTH_OWNED_GP, with_start, with_stop),
            "source-owned fixed-address PRX fixture is written");
     title_hle_write_cstr(0x08906000u, guest_path);
     memset(&cpu, 0, sizeof(cpu));
@@ -1933,7 +1942,7 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
     sr_test_register_guest_fn(SYNTH_NOT_OWNED_BASE + SYNTH_OWNED_START_OFF,
                               synth_host_served_module_start);
 
-    uint32_t uid = fixed_module_load(guest_path, base, 1);
+    uint32_t uid = fixed_module_load(guest_path, base, 1, 1);
     expect(uid != 0u, "sceKernelLoadModule places the fixed-address module in guest memory");
     if (uid == 0u) return;
     expect(sr_hle_test_module_host_served(uid) == 0,
@@ -1961,7 +1970,7 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
         expect(runtime_module_path(again, sizeof(again), "owned-fixed.prx"),
                "the shared-image phase resolves the fixture path");
         expect(write_synthetic_module_prx(again, SYNTH_OWNED_BASE, SYNTH_OWNED_LIB,
-                                          SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 1),
+                                          SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 1, 1),
                "the shared-image phase writes the fixed-address PRX again");
         title_hle_write_cstr(0x08906000u, guest_path);
         memset(&cpu, 0, sizeof(cpu));
@@ -1996,11 +2005,83 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
     cpu.r[4] = uid;
     expect(sr_hle_test_unload_module(&cpu) == 0u,
            "the stopped fixed-address guest-owned module unloads");
+    /* The ownership gate also lets an owned fixed module that declares no module_start
+     * start: its exports link with no guest code running (its stop entry, if any, still
+     * runs at stop). The base is free again after the unload above. */
+    s_synth_owned_start_calls = 0;
+    s_synth_owned_export_calls = 0;
+    uint32_t no_start = fixed_module_load(guest_path, SYNTH_OWNED_BASE, 0, 0);
+    expect(no_start != 0u, "the guest-owned fixed module without a start export loads");
+    if (no_start != 0u) {
+        expect(sr_hle_test_module_host_served(no_start) == 0,
+               "a fixed module of an owned library without a start export is not host-served");
+        expect(module_start_call(&cpu, no_start) == 0u && s_synth_owned_start_calls == 0u,
+               "a fixed owned module that declares no module_start runs no guest code");
+        expect(sr_hle_test_started_export(SYNTH_PSMF_CREATE_NID) ==
+                   SYNTH_OWNED_BASE + SYNTH_OWNED_EXPORT_OFF,
+               "starting it links its export for importers");
+        memset(&cpu, 0, sizeof(cpu));
+        expect(sr_syscall(&cpu, SYNTH_PSMF_CREATE_NID) == 0x2au &&
+                   s_synth_owned_export_calls == 1u,
+               "its export serves importers without a module_start");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = no_start;
+        cpu.r[7] = status_addr;
+        MEM_W32(status_addr, 0xFFFFFFFFu);
+        expect(sr_hle_test_stop_module(&cpu) == 0u,
+               "the fixed owned module without a start export stops");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = no_start;
+        expect(sr_hle_test_unload_module(&cpu) == 0u,
+               "the fixed owned module without a start export unloads");
+    }
+
+    /* And an owned fixed module whose start entry has no translated body starts without
+     * running guest code, so host HLE keeps serving its exports. It sits at the control's
+     * address (and is rewritten there by the control below) so its started-export lookup
+     * cannot see the mark the phase above made at the other base. */
+    sr_test_guest_fn_reset();
+    s_synth_owned_start_calls = 0;
+    char untranslated_file[1024];
+    expect(runtime_module_path(untranslated_file, sizeof(untranslated_file),
+                               "not-owned-fixed.prx"),
+           "the untranslated-entry phase resolves the control fixture path");
+    expect(write_synthetic_module_prx(untranslated_file, SYNTH_NOT_OWNED_BASE,
+                                      SYNTH_OWNED_LIB, SYNTH_PSMF_SECOND_NID,
+                                      SYNTH_OWNED_GP, 1, 0),
+           "the untranslated-entry phase writes an owned fixed-address PRX");
+    title_hle_write_cstr(0x08906000u, other_path);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906000u;
+    uint32_t untranslated = sr_hle_test_load_module(&cpu);
+    remove(untranslated_file);
+    expect(untranslated != 0u, "the guest-owned fixed module with an untranslated entry loads");
+    if (untranslated != 0u) {
+        expect(sr_hle_test_module_host_served(untranslated) == 0,
+               "a fixed module of an owned library with an untranslated entry is not host-served");
+        expect(sr_hle_test_start_runs_entry(untranslated) == 0,
+               "its start entry has no translated body");
+        expect(module_start_call(&cpu, untranslated) == 0u && s_synth_owned_start_calls == 0u,
+               "starting it runs no guest code until a translated entry exists");
+        expect(sr_hle_test_started_export(SYNTH_PSMF_SECOND_NID) == 0u,
+               "its export stays unauthorized, so host HLE keeps serving it");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = untranslated;
+        cpu.r[7] = status_addr;
+        MEM_W32(status_addr, 0xFFFFFFFFu);
+        expect(sr_hle_test_stop_module(&cpu) == 0u,
+               "the fixed owned module with an untranslated entry stops");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = untranslated;
+        expect(sr_hle_test_unload_module(&cpu) == 0u,
+               "the fixed owned module with an untranslated entry unloads");
+    }
+
 
     /* Negative control: the same load and export shape for a library the guest does not
      * own stays host-served, so the export table's library is what decided the case above. */
     sr_hle_test_module_reset();
-    uint32_t not_owned = fixed_module_load(other_path, other_base, 0);
+    uint32_t not_owned = fixed_module_load(other_path, other_base, 1, 0);
     expect(not_owned != 0u, "the host-served fixed-address control loads");
     if (not_owned != 0u) {
         expect(sr_hle_test_module_host_served(not_owned) == 1,

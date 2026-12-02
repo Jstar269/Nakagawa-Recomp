@@ -419,7 +419,7 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     /* The entry thread runs with the module's own $gp, as the kernel's _StartModule does:
      * a guest-placed module's was bound at load and a fixed-address one's comes from the
      * image the loader relocated. Only a record with neither falls back to the caller's. */
-    uint32_t gp = (mod->runtime_placed || mod->guest_owned) ? mod->gp : caller->r[28];
+    uint32_t gp = (mod->runtime_placed || mod->fixed_guest_owned) ? mod->gp : caller->r[28];
     if (sched_thread_set_gp(thread_uid, gp) != 0) {
         (void)sched_delete_thread(thread_uid);
         fprintf(stderr, "PRX_MODULE_%s_THREAD_GP_SYNTHETIC: failed to seed $gp; refusing\n",
@@ -619,6 +619,11 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                     size_t got = fread(lib, 1, sizeof(lib) - 1u, f);
                     lib[got < sizeof(lib) ? got : sizeof(lib) - 1u] = '\0';
                 }
+                /* The decision belongs to the entry, not to one of its functions: an
+                 * owned library's entry marks the module even when it exports only
+                 * variables and the function loop below runs no iteration. */
+                const int owned_lib = lib[0] != '\0' && guest_module_owns_library(lib);
+                if (owned_lib) s_last_prx_guest_owned = 1;
                 for (unsigned j = 0; lib[0] != '\0' && j < nvars; j++) {
                     uint32_t target = pairs[count + nfuncs + j];
                     const char *why = target <= UINT32_MAX - base
@@ -637,16 +642,14 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                      * nonzero base; only reject the final absolute-address wrap. */
                     if (target <= UINT32_MAX - base &&
                         sr_hle_register_late_import(pairs[i], base + target)) registered++;
-                    /* A library the guest owns is the title's own module, so its exports
-                     * never make the module host-served: sceKernelStartModule runs its
+                    /* A library the guest owns is the title's own module, so none of its
+                     * exports makes the module host-served: sceKernelStartModule runs its
                      * translated module_start at a fixed address as it does for a
-                     * guest-placed one (LLE first, AGENTS.md section 6). The decision is the
-                     * library name, whether or not this runtime implements the NID. An
-                     * entry whose library name cannot be read stays host-served, as
-                     * before. */
-                    if (lib[0] != '\0' && guest_module_owns_library(lib))
-                        s_last_prx_guest_owned = 1;
-                    else if (hle_find(pairs[i]))
+                     * guest-placed one (LLE first, AGENTS.md section 6). The decision was
+                     * made from the library name above, whether or not this runtime
+                     * implements the NID. A module with any other export host HLE
+                     * implements stays host-served, as before. */
+                    if (!owned_lib && hle_find(pairs[i]))
                         s_last_prx_host_served = 1;
                     if (target <= UINT32_MAX - base) {
                         if (pairs[i] == 0xd632acdbu) {
@@ -1571,7 +1574,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         mod->module_stop = s_last_prx_stop;
         mod->image_base = s_last_prx_base;
         mod->host_served = s_last_prx_host_served;
-        mod->guest_owned = s_last_prx_guest_owned;
+        mod->fixed_guest_owned = s_last_prx_guest_owned;
         mod->gp = s_last_prx_gp;
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
     }
@@ -1908,7 +1911,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
      * runtime_placed. A trace-only stop here would leave the module STARTED, and
      * sceKernelUnloadModule would refuse it with ALREADY_LOADED. */
     if (!real_module_start_enabled() && mod &&
-        !mod->runtime_placed && !mod->guest_owned &&
+        !mod->runtime_placed && !mod->fixed_guest_owned &&
         !module_path_is(mod->path, "libfont.prx") &&
         mod->state == MODULE_STATE_STARTED && mod->start_entry_ran && mod->module_stop != 0) {
         uint32_t uid = sched_current_uid();
@@ -2381,7 +2384,7 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
     int guest_owned_start =
         module_path_is(mod->path, "libfont.prx") ||
         (mod->runtime_placed && mod->code && !mod->host_served) ||
-        (mod->guest_owned && !mod->host_served);
+        (mod->fixed_guest_owned && !mod->host_served);
     return policy == MODULE_START_ALLOW_ALL ||
            (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
 }
@@ -2528,10 +2531,12 @@ static uint32_t h_StartModule(CpuState *s) {
     /* Every module whose module_start never ran is named on each such start, not only the
      * first one in a run: a second untranslated module marked STARTED with no line would
      * hide its missing entry. */
-    if (mod->host_served || mod->guest_owned) {
-        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> host HLE "
-                        "serves this module's exports (the module's own entry was not "
-                        "translated); module_start not executed\n",
+    if (mod->host_served) {
+        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> host HLE serves this "
+                        "module's exports; module_start not executed\n", uid, path ? path : "");
+    } else if (mod->fixed_guest_owned) {
+        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> the "
+                        "module's own entry was not translated; module_start not executed\n",
                 uid, mod->path, mod->module_start);
     } else {
         fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> unknown or "

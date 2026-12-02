@@ -321,11 +321,11 @@ typedef struct {
      * implements one of its named exports. */
     int runtime_placed;
     int host_served;
-    /* The module's export table names a library the guest owns
-     * (guest_module_owns_library): the title's own implementation of that library is the
-     * one that runs, and the module starts as guest code at a fixed address as well as a
-     * guest-placed one. */
-    int guest_owned;
+    /* The manifest placed the module at a fixed address and its export table names a
+     * library the guest owns (guest_module_owns_library): the title's own implementation
+     * of that library is the one that runs, so the module starts and stops as guest code
+     * there too. Guest-placed modules take that path through `runtime_placed` and `code`. */
+    int fixed_guest_owned;
     uint32_t gp;
     const SrModuleCode *code;
     /* The kernel's record of a guest-placed module, filled from its ELF and the loader's

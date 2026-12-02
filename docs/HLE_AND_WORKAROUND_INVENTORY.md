@@ -1878,7 +1878,10 @@ Title Configuration Overrides (src/rt/title_config.c):
 #### 2. Host-Served Module Start Skip
 
 - **Location:** `src/rt/hle_kernel_module.c` (`h_StartModule`).
-- **Mechanism:** `sceKernelStartModule` does not run `module_start` for a module whose exports host HLE implements (`host_served`, decided from its export table, never from its file name, #1385), and a guest-placed module (placed by the guest allocator at run time) keeps the same bypass, so its importers stay on the host implementation. `libfont.prx`, and a module whose export table names a library the guest owns (`guest_module_owns_library`, such as `scePsmfPlayer`), run their translated `module_start` wherever the module was placed: the allocator's runtime placement, or a manifest's fixed load address (`mod->guest_owned`, copied from the export scan, and the module's own `$gp` from its module info). `psmf.prx` has no HLE handler and always runs translated (3.4).
+- **Mechanism:** `sceKernelStartModule` does not run `module_start` for a module whose exports host HLE implements (`host_served`, decided from its export table, never from its file name, #1385), and a guest-placed module (placed by the guest allocator at run time) keeps the same bypass, so its importers stay on the host implementation. `libfont.prx`, and a module whose export table names a library the guest owns (`guest_module_owns_library`, such as `scePsmfPlayer`), run their translated `module_start` wherever the module was placed: the allocator's runtime placement, or a manifest's fixed load address (`mod->fixed_guest_owned`, copied from the export scan, and the module's own `$gp` from its module info). A fixed owned module that declares no start export
+links its exports without running guest code, and one whose start entry has no translated body starts
+without running guest code, so host HLE keeps its NIDs. `psmf.prx` has no HLE handler and always runs
+translated (3.4).
 - **Root Cause:** Sony SDK initialization assumes low-level kernel callbacks and ring buffer allocation.
 - **Lower-Level Solution:** Provide faithful kernel memory partition allocation (`sceKernelAllocPartitionMemory`) and let the genuine PSMF modules execute their lifecycle.
 
