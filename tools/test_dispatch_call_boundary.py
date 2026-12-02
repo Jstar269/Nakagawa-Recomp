@@ -215,6 +215,7 @@ def _mfc0(rt: int, rd: int) -> int: return 0x40000000 | (rt << 16) | (rd << 11)
 def _mtc0(rt: int, rd: int) -> int: return 0x40800000 | (rt << 16) | (rd << 11)
 _BREAK, _ERET, _K0, _CP0_EPC = 0x0000000D, 0x42000018, 26, 14
 def _addu(rd: int, rs: int, rt: int) -> int: return (rs << 21) | (rt << 16) | (rd << 11) | 0x21
+def _subu(rd: int, rs: int, rt: int) -> int: return (rs << 21) | (rt << 16) | (rd << 11) | 0x23
 
 
 _NOP = 0
@@ -972,6 +973,35 @@ def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str) ->
         _jal(piece), _NOP, _jal(g), _NOP, _jal(f), _NOP,     # all are entries
     ])
     assert len(words) == (piece + 0x2C - _PROBE_BASE) // 4, "the fixture's labels moved"
+    return words
+
+
+def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str) -> tuple[int, ...]:
+    """F allocates by `subu sp, sp, t8`, as GCC does for alloca and VLAs, and hands its live
+    frame to P, an entry entered at the lowered $sp (review of #3589, finding 1).
+
+    ``reach`` "j" hands on by `j P` with the subu in its slot; "switch" by a computed `jr`, a
+    jump-table switch, with the subu before it. P frees through the $fp F bound and returns
+    to F's caller: v0 = 0x57 with F's entry $sp. The write lowers $sp, so it stays in F's
+    frame and F records its entry $sp; read as a switch, it would release that restore and
+    leave P's write-back of the lowered $sp, 0x30 below.
+    """
+    to_p = {
+        "j": lambda p: [_addiu(_V0, 0, 0x57), _j(p), _subu(_SP, _SP, _T8)],
+        "switch": lambda p: [_subu(_SP, _SP, _T8), _addiu(_V0, 0, 0x57),
+                             _lui(_T9, 0), _ori(_T9, _T9, p), _jr(_T9), _NOP],
+    }[reach]
+    p = 0x1024 + 4 * len(to_p(0))
+    words = _probe_program([
+        _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # 0x1010 F
+        _sw(_FP, 0x18, _SP), _addu(_FP, _SP, 0),
+        _addiu(_T8, 0, 0x10),                                # 0x1020 the alloca's size
+        *to_p(p),
+        _addu(_SP, _FP, 0), _lw(_RA, 0x1C, _SP),             # P: free through $fp
+        _lw(_FP, 0x18, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
+        _jal(p), _NOP,                                       # P is an entry
+    ])
+    assert len(words) == (p + 0x1C - _PROBE_BASE) // 4, "the fixture's labels moved"
     return words
 
 
@@ -2127,8 +2157,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self._assert_mutant_fails(
             "K2-a-checked-sp-load-always-leaves-the-frame",
             _native_head_into_an_alloca_tail_end(crossing="call", frame=_S0), (0,),
-            {"codegen.py": ("if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{",
-                            "if (1) {{")},
+            {"codegen.py": ('if write else "s->r[29] < _sp_load || s->r[29] >= _sp_entry"',
+                            'if write else "1"')},
             lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
         )
         # A1 (H's sibcall at its entry $sp records nothing) no longer changes this chain in
@@ -2148,8 +2178,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # K1: the check never clears the verdict: F's record raises $sp back to its entry.
         self._assert_mutant_fails(
             "K1-a-checked-sp-load-never-leaves-the-frame", _switch_to_a_lower_stack(), (0,),
-            {"codegen.py": ("if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{",
-                            "(void)_sp_load; if (0) {{")},
+            {"codegen.py": ('if write else "s->r[29] < _sp_load || s->r[29] >= _sp_entry"',
+                            'if write else "0"')},
             lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP - 0x60,
         )
 
@@ -2223,8 +2253,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self._assert_mutant_fails(
             "U1-a-checked-sp-load-above-the-entry-stays-in-the-frame",
             _a_load_above_the_entry_then_a_live_frame_tail(head="none"), (0,),
-            {"codegen.py": ("if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{",
-                            "if (s->r[29] < _sp_load) {{")},
+            {"codegen.py": ('if write else "s->r[29] < _sp_load || s->r[29] >= _sp_entry"',
+                            'if write else "s->r[29] < _sp_load"')},
             stays,
         )
         # U2: the interpreter's rule drops the same part, by a linked call and as a TAIL step.
@@ -2273,10 +2303,10 @@ class GeneratedCallDepthTests(unittest.TestCase):
             ("W2-a-register-sp-write-keeps-the-contract", "none", {"codegen.py": (
                 "        if _writes_sp_from_registers(w):\n            regs.pop(_HELD_SP, None)",
                 "        if False:\n            regs.pop(_HELD_SP, None)")}),
-            # U1 again: the check drops its `>= _sp_entry` part, so a write upwards stays.
+            # W3: a write's check drops its `>= _sp_entry`, so a write upwards stays.
             ("W3-a-checked-sp-write-above-the-entry-stays-in-the-frame", "owing", {"codegen.py": (
-                "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{",
-                "if (s->r[29] < _sp_load) {{")}),
+                'leaves = "s->r[29] >= _sp_entry" if write',
+                'leaves = "0" if write')}),
             # W4: the guest exit's record owes the entry $sp whatever the check says.
             ("W4-a-guest-tail-owes-the-entry-sp", "owing", {"codegen.py": (
                 'return f"sr_tail_record(s, {target_expr}, {fn}, _sp_named, _sp_kept); return;{suffix}"',
@@ -2285,6 +2315,44 @@ class GeneratedCallDepthTests(unittest.TestCase):
             self._assert_mutant_fails(
                 name, _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head=head),
                 (0,), mutation, stays)
+
+    def test_an_alloca_by_register_keeps_the_restore_of_its_frame(self):
+        # Review of #3589, finding 1: a write that lowers $sp is an alloca, not a switch, so
+        # its check releases nothing and F's tail into P keeps F's restore. At #3589's
+        # 63a8860 the write borrowed a load's verdict, read the drop as a switch, and F
+        # released its restore: v1 was P's write-back, _PROBE_SP - 0x30. A title has this
+        # shape: a VLA function whose jump-table switch is a computed tail to its cases.
+        for reach in ("j", "switch"):
+            with self.subTest(reach=reach):
+                generated, results = self._probe(
+                    _an_alloca_by_register_then_its_frame_handed_on(reach=reach), (0,))
+                rc, output, fields = results[0]
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 0x57, output)
+                self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                body = generated[generated.index("void f_00001010(CpuState *s) {"):]
+                body = body[:body.index("\n}")]
+                self.assertIn("if (s->r[29] >= _sp_entry) { _sp_kept = SR_TAIL_RELEASES;",
+                              body, "F checks its write as a write")
+
+        def released(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP
+
+        for name, reach, mutation in (
+            # W5: a write gets a load's verdict, as at 63a8860: the drop reads as a switch.
+            ("W5-a-register-sp-write-below-is-a-switch", "switch", {"codegen.py": (
+                'leaves = "s->r[29] >= _sp_entry" if write',
+                'leaves = "s->r[29] < _sp_load || s->r[29] >= _sp_entry" if write')}),
+            # W6: a write in a delay slot is checked as a load.
+            ("W6-a-register-sp-write-in-a-slot-is-checked-as-a-load", "j", {"codegen.py": (
+                "write=_writes_sp_from_registers(dsw))", "write=False)")}),
+            # W7: a write in the body is checked as a load.
+            ("W7-a-register-sp-write-in-the-body-is-checked-as-a-load", "switch", {"codegen.py": (
+                "write=_writes_sp_from_registers(w))", "write=False)")}),
+        ):
+            self._assert_mutant_fails(
+                name, _an_alloca_by_register_then_its_frame_handed_on(reach=reach), (0,),
+                mutation, released)
 
     def test_a_switch_after_an_owing_head_keeps_the_stack_it_loaded(self):
         # #1949's limit 2 (#1935): H owes its entry $sp and its record comes first in the

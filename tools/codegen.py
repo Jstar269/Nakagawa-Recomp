@@ -1837,11 +1837,13 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
     return f"sr_tail_record(s, {target_expr}, {fn}, _sp_entry, 1u); return;{suffix}"
 
 
-def _sp_load_check(line, indent="    "):
+def _sp_load_check(line, indent="    ", *, write=False):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
 
-    A write of $sp from registers (_writes_sp_from_registers, #3576) gets the same verdict, so
-    the C names keep "load".
+    A write of $sp from registers (_writes_sp_from_registers, #3576), with ``write`` set, gets
+    only the verdict's upper arm, so the C names keep "load": a write that lowers $sp is an
+    alloca (``subu sp, sp, reg``), still inside the body's frame, and keeps its restore; one
+    that leaves $sp at or above the body's entry $sp (eh_return's ``addu sp, sp, v1``) left it.
 
     As the interpreter decides it (sp_load_leaves_frame): a load that leaves $sp between
     where it was and the body's entry $sp frees only the body's own space, an alloca free.
@@ -1852,8 +1854,9 @@ def _sp_load_check(line, indent="    "):
     whose restore is at or below it, so a piece's load into a frame that an earlier body of
     the chain handed on keeps that body's restore.
     """
+    leaves = "s->r[29] >= _sp_entry" if write else "s->r[29] < _sp_load || s->r[29] >= _sp_entry"
     return (f"{indent}{{ uint32_t _sp_load = s->r[29];\n{line}\n"
-            f"{indent}  if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;\n"
+            f"{indent}  if ({leaves}) {{ _sp_kept = SR_TAIL_RELEASES;\n"
             f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, _sp_load, s->r[29]); }} }}")
 
 
@@ -4542,7 +4545,8 @@ def delay_slot_lines(ds, dsw, branch_pc, lle_cpu=None,
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
-    return [_sp_load_check(line, indent) if ds in _BODY_SP_CHECKS else line]
+    return [_sp_load_check(line, indent, write=_writes_sp_from_registers(dsw))
+            if ds in _BODY_SP_CHECKS else line]
 
 # ---------------------------------------------------------------------------
 # Offline static verification trace simulation (--static-verify).
@@ -4892,7 +4896,8 @@ def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
     line = normal_line(addr, w, options=ctx.options)
-    out.append(_sp_load_check(line) if addr in ctx.sp_checks else line)
+    out.append(_sp_load_check(line, write=_writes_sp_from_registers(w))
+               if addr in ctx.sp_checks else line)
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
         # the resulting flow before any native continuation (spec 3.4).

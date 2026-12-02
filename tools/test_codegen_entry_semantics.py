@@ -1278,8 +1278,9 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                     slot = body.index(f"sr_begin(s, 0x{owner + 12:08x}u, 0x{write:08x}u);")
                     after = [line.strip() for line in body[slot:].split("\n")[1:4]]
                     # The write is checked when it runs (_sp_load_check), then the exit
-                    # returns with the verdict and no restore.
-                    self.assertEqual(after[0], "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) "
+                    # returns with the verdict and no restore. Unlike a load, a write leaves
+                    # the frame only at or above the entry $sp: one below it is an alloca.
+                    self.assertEqual(after[0], "if (s->r[29] >= _sp_entry) "
                                                "{ _sp_kept = SR_TAIL_RELEASES;", body)
                     self.assertEqual(after[2], "sr_tail_note_exit(_sp_kept, _sp_named); return; }",
                                      body)
@@ -1302,6 +1303,23 @@ class RegisterSpWriteExitTests(unittest.TestCase):
             0x00000000,                 # 7 nop
         ]
         self.assertEqual(self._walk(words), [[2], [2, 6], [3]])
+
+    def test_a_sum_into_another_register_keeps_the_restore(self):
+        """Only a write to $sp hands $sp to the guest: `addu v0, a0, a1` and `subu v0, a0, a1`
+        are ordinary words, so the exit keeps its restore and neither is checked (review of
+        #3589, mutants MC and MC2). The alloca makes the walk run, and the sums sit after the
+        frame is freed, where nothing but them could drop the held restore."""
+        words = [
+            0x27BDFFE0,                 # 0 addiu sp, sp, -32
+            0x03A0F021,                 # 1 addu  fp, sp, zero
+            0x03A2E823,                 # 2 subu  sp, sp, v0
+            0x03C0E821,                 # 3 addu  sp, fp, zero
+            0x27BD0020,                 # 4 addiu sp, sp, 32
+            0x00851023,                 # 5 subu  v0, a0, a1
+            0x03E00008,                 # 6 jr    ra
+            0x00851021,                 # 7 addu  v0, a0, a1, in the delay slot
+        ]
+        self.assertEqual(self._walk(words), [[], [6], [2]])
 
     def test_move_sp_from_an_unknown_fp_gives_the_contract_back(self):
         """A piece of a function frees an alloca through the $fp its head bound: $sp is not a

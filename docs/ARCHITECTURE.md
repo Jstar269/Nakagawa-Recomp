@@ -761,7 +761,10 @@ restore (#1935). A body whose `$sp` load left its frame, a context switch or a l
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
 bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
 above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. Once a restore is
+alloca free in a piece keeps the restore of the body that handed it the frame. A write of `$sp`
+from two registers, such as GCC's `eh_return` epilogue `addu sp, sp, v1` (#3576), releases the
+same way when it lands at or above the body's entry `$sp`; one that lowers `$sp` is an alloca
+(`subu sp, sp, v0`), stays in the frame and releases nothing. Once a restore is
 void, the first restore recorded after the release is the chain's. A body that leaves that way by
 returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
 for the enclosing drain and for an interpreted caller's continuation.
