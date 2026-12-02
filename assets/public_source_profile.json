@@ -1944,6 +1944,7 @@
     "tools/test_codegen_retail_allocator.py",
     "tools/test_codegen_runtime_modules.py",
     "tools/test_codegen_static_verify.py",
+    "tools/test_codegen_survivors3.py",
     "tools/test_codegen_transfer_target_timing.py",
     "tools/test_codegen_vfpu_fallback.py",
     "tools/test_compat_manifest.py",
