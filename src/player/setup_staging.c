@@ -1537,11 +1537,11 @@ static bool stage_import_filename_safe(const char *name) {
     if (stem_len == 3 || stem_len == 4) {
         for (size_t i = 0; i < stem_len; ++i) {
             char ch = name[i];
-            stem[i] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 'a' + 'A') : ch;
+            stem[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
         }
-        if (strcmp(stem, "CON") == 0 || strcmp(stem, "PRN") == 0 ||
-            strcmp(stem, "AUX") == 0 || strcmp(stem, "NUL") == 0 ||
-            ((strncmp(stem, "COM", 3) == 0 || strncmp(stem, "LPT", 3) == 0) &&
+        if (strcmp(stem, "con") == 0 || strcmp(stem, "prn") == 0 ||
+            strcmp(stem, "aux") == 0 || strcmp(stem, "nul") == 0 ||
+            ((strncmp(stem, "com", 3) == 0 || strncmp(stem, "lpt", 3) == 0) &&
              stem[3] >= '0' && stem[3] <= '9')) return false;
     }
     return true;
