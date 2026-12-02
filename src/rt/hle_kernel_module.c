@@ -416,7 +416,10 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     uint32_t thread_uid = sched_create_thread_ex(entry, thread.priority, thread.stack_size,
                                                  thread.attr, k->thread_name);
     if (!thread_uid) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
-    uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];
+    /* A module's own entry runs with its own $gp: the loader's relocated value for a
+     * guest-placed module, and the same value recorded from the module info for one the
+     * manifest placed at a fixed address. A module that records no $gp keeps the caller's. */
+    uint32_t gp = (mod->runtime_placed || mod->gp != 0u) ? mod->gp : caller->r[28];
     if (sched_thread_set_gp(thread_uid, gp) != 0) {
         (void)sched_delete_thread(thread_uid);
         fprintf(stderr, "PRX_MODULE_%s_THREAD_GP_SYNTHETIC: failed to seed $gp; refusing\n",
@@ -502,6 +505,10 @@ uint32_t s_last_prx_base = 0;
 /* The last module register_prx_exports read exports a function host HLE implements: its
  * identity is the export table, never its path (#1385). */
 static int s_last_prx_host_served = 0;
+/* The $gp of the last image load_prx_image staged, as its module info records it after
+ * relocation. A manifest-placed module's start and stop entries are the module's own code,
+ * so they run with that $gp rather than whatever $gp the caller happened to hold. */
+static uint32_t s_last_prx_gp = 0;
 
 static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, uint32_t owner);
 
@@ -952,6 +959,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
          * holding module_start/module_stop addresses into a range the image owner
          * frees on its own unload, and unload would never know to keep it alive. */
         s_last_prx_base = base;
+        s_last_prx_gp = s_prx_images[i].gp;
         return 1;
     }
     if (s_prx_image_count >= sizeof(s_prx_images) / sizeof(s_prx_images[0])) return 0;
@@ -1013,7 +1021,9 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
             sr_prx_image_free(&img);
             return 0;
         }
-        s_prx_images[s_prx_image_count++] = (PrxImage){base, base + size, alloc_uid, 0, NULL};
+        s_prx_images[s_prx_image_count++] =
+            (PrxImage){base, base + size, alloc_uid, 0, NULL, img.gp};
+        s_last_prx_gp = img.gp;
         s_last_prx_base = base;
         note_psmfplayer_lib_version(&img);
         fprintf(stderr, "PRX image: %s -> [0x%08x,0x%08x) %u exports, %u import stubs\n",
@@ -1031,6 +1041,7 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
     s_last_prx_entry = 0;
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
+    s_last_prx_gp = 0;
     char image_path[1024];
     if (!guest_module_path(image_path, sizeof(image_path), file)) {
         fprintf(stderr, "GUEST_MODULE_LOAD_FAILED: manifest module path exceeds the runtime limit "
@@ -1423,7 +1434,8 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
         free_block(alloc_uid);
         return guest_module_boundary("guest-module-bind-refused", file, detail);
     }
-    s_prx_images[s_prx_image_count++] = (PrxImage){image, image + span, alloc_uid, 0, code};
+    s_prx_images[s_prx_image_count++] =
+        (PrxImage){image, image + span, alloc_uid, 0, code, img.gp};
     note_psmfplayer_lib_version(&img);
 
     /* Exports: the named libraries' functions become link targets for importers once the
@@ -1539,6 +1551,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         mod->module_stop = s_last_prx_stop;
         mod->image_base = s_last_prx_base;
         mod->host_served = s_last_prx_host_served;
+        mod->gp = s_last_prx_gp;
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
     }
     uint32_t uid = sr_alloc_uid();

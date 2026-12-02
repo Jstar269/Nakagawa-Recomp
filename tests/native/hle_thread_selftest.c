@@ -1671,17 +1671,22 @@ static int write_synthetic_guest_prx(const char *path) {
 }
 
 #define SYNTH_LIBFONT_BASE       0x09f00000u
+#define SYNTH_LIBFONT_GP_LINK    0x00023400u
+#define SYNTH_LIBFONT_GP         (SYNTH_LIBFONT_BASE + SYNTH_LIBFONT_GP_LINK)
 #define SYNTH_LIBFONT_READY_WORD 0x08905000u
 #define SYNTH_LIBFONT_EXPORT_NID 0x2990cafeu
 #define SYNTH_LIBFONT_EXPORT_OFF 0x90u
 #define SYNTH_LIBFONT_STOP_OFF   0xc0u
 
 static uint32_t s_synth_libfont_start_calls;
+static uint32_t s_synth_libfont_start_gp;
 static uint32_t s_synth_libfont_export_calls;
 static uint32_t s_synth_libfont_stop_calls;
+static uint32_t s_synth_libfont_stop_gp;
 
 static void synth_libfont_module_start(CpuState *s) {
     s_synth_libfont_start_calls++;
+    s_synth_libfont_start_gp = s->r[28];
     MEM_W32(SYNTH_LIBFONT_READY_WORD, 1u);
     s->r[2] = 0x55u;
 }
@@ -1693,6 +1698,7 @@ static void synth_libfont_export(CpuState *s) {
 
 static void synth_libfont_module_stop(CpuState *s) {
     s_synth_libfont_stop_calls++;
+    s_synth_libfont_stop_gp = s->r[28];
     s->r[2] = 0x66u;
 }
 
@@ -1721,7 +1727,7 @@ static uint32_t libfont_start_call(CpuState *cpu, uint32_t uid) {
 static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
     enum { SIZE = 0x380, PHOFF = 0x34, MODOFF = 0x100, SHSTR_OFF = 0x2c0,
            SEG_SIZE = 0x200, EXPORT_VA = 0x100, TABLE_VA = 0x140,
-           START_OFF = 0x70 };
+           START_OFF = 0x70, RELOC_OFF = 0x360 };
     static const char section_names[] = "\0.rodata.sceModuleInfo\0.shstrtab\0";
     uint32_t shoff = (SHSTR_OFF + (uint32_t)sizeof(section_names) + 3u) & ~3u;
     uint8_t image[SIZE];
@@ -1738,7 +1744,7 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
     fixture_wr32(image + 32, shoff);
     fixture_wr16(image + 40, 52);
     fixture_wr16(image + 42, 32);
-    fixture_wr16(image + 44, 1);
+    fixture_wr16(image + 44, 2);       /* PT_LOAD + format-A relocations */
     fixture_wr16(image + 46, 40);
     fixture_wr16(image + 48, 3);
     fixture_wr16(image + 50, 2);
@@ -1752,8 +1758,22 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
     fixture_wr32(ph + 20, SEG_SIZE);
     fixture_wr32(ph + 24, 5);
     fixture_wr32(ph + 28, 4);
+    /* The module info's $gp is the one relocation site, as a retail PRX carries it:
+     * link-space in the file, so only the loader's relocated value is the module's own.
+     * The export-table pointers stay base-absolute because the file-side export registrar
+     * reads them with the base; keeping them out of the relocation stream is this
+     * fixture's own convention, not a retail PRX's. */
+    uint8_t *relph = image + PHOFF + 32;
+    fixture_wr32(relph + 0, 0x700000A0u);              /* format-A relocations */
+    fixture_wr32(relph + 4, RELOC_OFF);
+    fixture_wr32(relph + 16, 8u);
+    fixture_wr32(image + RELOC_OFF + 0, 0x80u + 32u);  /* module info vaddr + $gp */
+    fixture_wr32(image + RELOC_OFF + 4, 2u);           /* R_MIPS_32, segments 0/0 */
 
     memcpy(image + MODOFF + 4, "libfont", 8);
+    /* The entry threads of this manifest-placed module must run with the relocated $gp,
+     * not with the $gp of whoever called StartModule/StopModule. */
+    fixture_wr32(image + MODOFF + 32, SYNTH_LIBFONT_GP_LINK);
     fixture_wr32(image + MODOFF + 36, base + EXPORT_VA);
     fixture_wr32(image + MODOFF + 40, base + EXPORT_VA + 16u);
     uint8_t *entry = image + 0x80 + EXPORT_VA;
@@ -1822,8 +1842,10 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     hle_test_setenv("SR_REAL_MODULE_START", NULL);
     sr_hle_test_module_reset();
     s_synth_libfont_start_calls = 0;
+    s_synth_libfont_start_gp = 0;
     s_synth_libfont_export_calls = 0;
     s_synth_libfont_stop_calls = 0;
+    s_synth_libfont_stop_gp = 0;
     MEM_W32(SYNTH_LIBFONT_READY_WORD, 0u);
     sr_test_register_guest_fn(base + 0x70u, synth_libfont_module_start);
     sr_test_register_guest_fn(base + SYNTH_LIBFONT_EXPORT_OFF, synth_libfont_export);
@@ -1853,6 +1875,8 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     expect(startup_ready,
            "guest module_start writes the readiness word exactly once");
     if (startup_ready) {
+        expect(s_synth_libfont_start_gp == SYNTH_LIBFONT_GP,
+               "the fixed-address libfont module_start thread runs with the module's own $gp");
         expect(MEM_R32(0x089060c0u) == 0x55u,
                "libfont StartModule returns the guest module_start status");
         expect(sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) ==
@@ -1887,6 +1911,8 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         expect(sr_hle_test_stop_module(&cpu) == 0u &&
                    s_synth_libfont_stop_calls == 1u && MEM_R32(status_addr) == 0x66u,
                "libfont StopModule runs the translated module_stop and reports its status");
+        expect(s_synth_libfont_stop_gp == SYNTH_LIBFONT_GP,
+               "the fixed-address libfont module_stop thread runs with the module's own $gp");
         expect(sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == export_at,
                "a stopped libfont keeps its export linked until unload");
         MEM_W32(SYNTH_LIBFONT_READY_WORD, 0x5Au);
@@ -1974,6 +2000,28 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     cpu.r[4] = without_stop;
     expect(sr_hle_test_unload_module(&cpu) == 0u,
            "libfont no-stop PRX can be unloaded after StopModule");
+
+    /* Phase 2d: a second load of the same manifest path at the same base finds the image
+     * resident; the new record still carries that image's own $gp, so a start through it
+     * runs with the module's $gp rather than the caller's. */
+    sr_hle_test_module_reset();
+    expect(write_synthetic_libfont_prx(path, base, 1),
+           "the shared-image phase writes the relocating libfont PRX again");
+    title_hle_write_cstr(0x08906000u, guest_path);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906000u;
+    uint32_t resident_uid = sr_hle_test_load_module(&cpu);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906000u;
+    uint32_t shared_uid = sr_hle_test_load_module(&cpu);
+    expect(resident_uid != 0u && shared_uid != 0u && shared_uid != resident_uid &&
+               sr_hle_test_image_count() == 1u,
+           "a second load of the same manifest module shares its resident image");
+    uint32_t starts_shared = s_synth_libfont_start_calls;
+    expect(libfont_start_call(&cpu, shared_uid) == 0u &&
+               s_synth_libfont_start_calls == starts_shared + 1u &&
+               s_synth_libfont_start_gp == SYNTH_LIBFONT_GP,
+           "a start through a shared image's record runs with the module's own $gp");
 
     /* Phase 3: SR_REAL_MODULE_START=1 keeps translated startup for every module. */
     hle_test_setenv("SR_REAL_MODULE_START", "1");

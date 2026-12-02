@@ -347,6 +347,7 @@ typedef struct {
     uint32_t alloc_uid;
     int started;
     const SrModuleCode *code;   /* translation bound at base (guest-placed images only) */
+    uint32_t gp;                /* the module info's $gp, relocated with the image */
 } PrxImage;
 #define SR_VAR_EXPORT_MAX 1024u
 #define SR_VAR_LINK_MAX 4096u

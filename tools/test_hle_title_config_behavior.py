@@ -335,6 +335,21 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 make, tmp_path, manifest_path,
                 hle_source=(relative, source_text.replace(policy, "ModuleStartPolicy policy = MODULE_START_NONE;", 1)),
             )
+            gp_line = ("uint32_t gp = (mod->runtime_placed || mod->gp != 0u) ? mod->gp : "
+                       "caller->r[28];")
+            gp_relative, gp_text = hle_file_containing(gp_line)
+            gp_mutant = run_libfont_selftest(
+                make, tmp_path, manifest_path,
+                hle_source=(gp_relative, gp_text.replace(
+                    gp_line,
+                    "uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];", 1)),
+            )
+            record_line = "mod->gp = s_last_prx_gp;"
+            record_relative, record_text = hle_file_containing(record_line)
+            record_mutant = run_libfont_selftest(
+                make, tmp_path, manifest_path,
+                hle_source=(record_relative, record_text.replace(record_line, "", 1)),
+            )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("prx image: libfont -> [0x09f00000", output.lower())
@@ -350,6 +365,18 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertIn(
             "FAIL: guest module_start writes the readiness word exactly once",
             mutant_output,
+        )
+        gp_output = gp_mutant.stdout + gp_mutant.stderr
+        self.assertNotEqual(gp_mutant.returncode, 0, gp_output)
+        self.assertIn(
+            "FAIL: the fixed-address libfont module_start thread runs with the module's own $gp",
+            gp_output,
+        )
+        record_output = record_mutant.stdout + record_mutant.stderr
+        self.assertNotEqual(record_mutant.returncode, 0, record_output)
+        self.assertIn(
+            "FAIL: the fixed-address libfont module_start thread runs with the module's own $gp",
+            record_output,
         )
 
     def test_libfont_start_respects_the_real_module_start_gate(self):
