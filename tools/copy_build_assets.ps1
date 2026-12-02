@@ -67,6 +67,25 @@ function Find-ToolchainFile {
     return ''
 }
 
+# The SHA-256 of a file's bytes. Get-FileHash is not used: in Windows PowerShell 5.1 it is a script
+# function of the Microsoft.PowerShell.Utility module, and when the build was started from PowerShell 7,
+# whose PSModulePath lists its own copy of the module first, 5.1 loads that copy, which defines no
+# script function (#3409). -Force finds a hidden file, as Get-FileHash did.
+function Get-FileSha256 {
+    param([string]$LiteralPath)
+    $stream = [System.IO.File]::OpenRead((Get-Item -LiteralPath $LiteralPath -Force).FullName)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return [System.BitConverter]::ToString($sha256.ComputeHash($stream))
+        } finally {
+            $sha256.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 $copiedSdl = $false
 if ($Sdl3DllPath -and (Test-Path $Sdl3DllPath)) {
     Copy-Item $Sdl3DllPath $BuildDir -Force
@@ -175,7 +194,7 @@ if ($toolchainDirs) {
                     }
                     throw "RUNTIME_DLL_UNRESOLVED: $($importer[$key]) imports $dll, which is in none of the toolchain directories ($($toolchainDirs -join '; ')) and is not staged in $BuildDir"
                 }
-                if ($staged -and ((Get-FileHash -LiteralPath $srcDll).Hash -eq (Get-FileHash -LiteralPath $dstDll).Hash)) {
+                if ($staged -and ((Get-FileSha256 -LiteralPath $srcDll) -eq (Get-FileSha256 -LiteralPath $dstDll))) {
                     continue
                 }
                 Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
