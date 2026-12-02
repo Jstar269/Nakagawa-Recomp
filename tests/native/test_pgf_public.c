@@ -493,6 +493,19 @@ static void test_open_headers_and_sections(void) {
     CHECK(pgf_has_char(pgf, 70) && pgf_has_char(pgf, 65) && pgf_has_char(pgf, 66));
     CHECK(!pgf_has_char(pgf, 67) && !pgf_has_char(pgf, 68));
     pgf_close(pgf);
+    /* Ranges (65,2) then (70,1): 70 is entry 2, the map's last, so the walk must still read
+       the second range when one map entry is left. */
+    config.subcharmap[0][0] = 65u;
+    config.subcharmap[0][1] = 2u;
+    config.subcharmap[1][0] = 70u;
+    config.subcharmap[1][1] = 1u;
+    CHECK(test_build_font(&font, &config));
+    pgf = test_open(&font);
+    CHECK(pgf != NULL);
+    CHECK(pgf_has_char(pgf, 65) && pgf_has_char(pgf, 66));
+    CHECK(pgf_has_char(pgf, 70));
+    CHECK(!pgf_has_char(pgf, 67) && !pgf_has_char(pgf, 69));
+    pgf_close(pgf);
     /* Overlapping ranges (65,1) then (65,3): the first range that holds 65 decides it (entry
        0), and the second still counts its whole length, so 66 is entry 2 and 67 entry 3,
        past the three-entry map. Entries 0, 1 and 2 name glyphs of widths 1, 2 and 3, so the
@@ -514,8 +527,6 @@ static void test_open_headers_and_sections(void) {
     CHECK(pgf_get_char_info(pgf, 66, 0, TEST_INFO_ADDR));
     CHECK(test_u32(test_guest(TEST_INFO_ADDR)) == 3u);
     pgf_close(pgf);
-    config.glyphs[1].width = 1u;
-    config.glyphs[2].width = 1u;
     /* Filler ranges that hold none of the font's codes leave every character absent. */
     test_default_config(&config);
     config.revision = 3u;
