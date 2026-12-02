@@ -982,7 +982,7 @@ jobs:
           # spend the step's budget, and moves to the next mirror that answered after a failed
           # attempt. The install that unpacks and configures has no per-attempt bound: the step's
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
-          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential cmake curl gcc-mipsel-linux-gnu \
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
@@ -1239,6 +1239,16 @@ jobs:
         if: matrix.part == 'core'
         timeout-minutes: 20
         run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers
+
+      # #3523: clang's -fsanitize=undefined includes pointer-overflow (catching NULL + 0,
+      # which gcc's UBSan does not trap; shown by #3506 on src/rt/psmf_producer.c). Trap mode
+      # (-fsanitize-trap=all) needs no sanitizer runtime and covers every parser selftest
+      # that fuzz-parsers runs (test_fuzz_parsers, psmf-producer-selftest,
+      # psmf-media-selftest, test_disc_expand_ubsan).
+      - name: Run the parser selftests under clang UBSan (trap mode)
+        if: matrix.part == 'core'
+        timeout-minutes: 20
+        run: make CC=clang -j4 BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-clang-ubsan-build" FUZZ_ITERS=5000 FUZZ_SAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" DISC_EXPAND_UBSAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" fuzz-parsers
 
       # tools/test_hle_title_config_behavior.py builds the production-HLE selftest for
       # synthetic title manifests (libfont startup, module-load collisions, runtime-placed
@@ -1946,7 +1956,7 @@ jobs:
           # spend the step's budget, and moves to the next mirror that answered after a failed
           # attempt. The install that unpacks and configures has no per-attempt bound: the step's
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
-          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential cmake curl gcc-mipsel-linux-gnu \
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \

@@ -724,6 +724,14 @@ static void test_python_versioned_names(void) {
     python_names_stub(dir, "python3.14", stub, sizeof(stub));
     assert_python_names_case("python-env-bare-python3.14", dir, "python3.14", stub);
 
+    /* 2c. A PYTHON value with a '/' is that path, even off PATH: a 3.14 outside PATH is
+     * the user's choice over a 3.15 on it. */
+    python_names_case_dir("python-names-env-path-off-path", dir_b, sizeof(dir_b));
+    python_names_stub(dir_b, "python3.14", stub, sizeof(stub));
+    python_names_case_dir("python-names-env-path-on-path", dir, sizeof(dir));
+    python_names_stub(dir, "python3.15", other, sizeof(other));
+    assert_python_names_case("python-env-path-off-path", dir, stub, stub);
+
     /* 3. Only a python3.14: the 3.14 pass finds it. */
     python_names_case_dir("python-names-314-only", dir, sizeof(dir));
     python_names_stub(dir, "python3.14", stub, sizeof(stub));
@@ -1820,6 +1828,37 @@ static void test_prereq_package_record_required(void) {
     assert(list.items[0].installed);
     assert(list.items[1].installed);
     assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+
+    /* Marking the same list again reads the record afresh: an artifact counted once
+     * is not still counted after its record loses the "package" object or the
+     * whole installed.json goes away. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {\n"
+        " \"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"notices\": []},\n"
+        " \"mingw-w64-ucrt-x86_64-gcc\": {\"version\": \"16.2.0-6\", \"size_bytes\": 200,\n"
+        "  \"sha256\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n"
+        "  \"license\": \"GPL-3.0-or-later\", \"notices\": []}\n"
+        "}}\n");
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed);
+    assert(!list.items[1].installed);
+    char installed_json[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(installed_json, sizeof(installed_json), prereqs_root, "installed.json");
+    assert(remove(installed_json) == 0);
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(!list.items[0].installed);
+    assert(!list.items[1].installed);
+
+    /* A per-user install whose pinned list cannot be read is not reported as
+     * incomplete: with no pinned artifacts there is nothing it is missing. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {}}\n");
+    char missing_cli[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(missing_cli, sizeof(missing_cli), fx.root, "no-such-nk_cli.py");
+    assert(!package_builder_per_user_prerequisites_incomplete(missing_cli, data_root));
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
 }
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by
