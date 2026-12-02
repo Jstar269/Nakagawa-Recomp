@@ -962,8 +962,8 @@ void nk_platform_host_shutdown(void);
  *
  * A build with neither setting is Nakagawa Recomp, and these defaults are its values.
  * tools/build_profile.py reads this block (the lines from APP-IDENTITY-DEFAULTS-BEGIN to -END)
- * for the Python tools, so stage_install.py, make_app_icon.py, build_installer.py and
- * verify_installer.py name no identity of their own.
+ * for the Python tools, so the install staging, version-resource and installer tools (and the
+ * installer's verifier) name no identity of their own.
  *
  * A renamed build sets APP_NAME and APP_ID (Makefile, CMakeLists.txt; docs/FORKING.md,
  * "Give your build its own name"). The build system validates the two and passes every macro

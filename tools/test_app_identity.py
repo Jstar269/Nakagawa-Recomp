@@ -490,9 +490,14 @@ class MakefileTests(unittest.TestCase):
         self.make = shutil.which("mingw32-make") or shutil.which("make")
         if not self.make:
             self.skipTest("GNU Make is required")
+        # Parsing the Makefile writes beneath BUILD_ROOT (the SDL3 discovery fragment), so each
+        # parse gets a scratch one and the checkout's build/ is never touched.
+        self.build_root = Path(tempfile.mkdtemp(prefix="app-identity-make-"))
+        self.addCleanup(shutil.rmtree, self.build_root, True)
 
     def _database(self, *settings: str, env: dict[str, str] | None = None) -> tuple[int, dict[str, str], str]:
-        result = subprocess.run([self.make, "--no-print-directory", "-n", "-p", "help", *settings], cwd=ROOT,
+        result = subprocess.run([self.make, "--no-print-directory", "-n", "-p", "help",
+                                 f"BUILD_ROOT={self.build_root.as_posix()}", *settings], cwd=ROOT,
                                 env=env if env is not None else _identity_env(None, None),
                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
         values = dict(re.findall(r"(?m)^(CFLAGS|PLAYER_NK_UI_DEFS|PLAYER_IDENTITY_STAMP|NK_APP_\w+) [:+]?= ?(.*)$",
@@ -556,10 +561,23 @@ class MakefileTests(unittest.TestCase):
                 self.assertRegex(output, rf"\*\*\* {code_name}: ")
 
     def test_make_never_builds_the_upstream_when_the_validator_gives_no_answer(self):
-        code, _values, output = self._database(f"APP_NAME={FORK_NAME}", f"APP_ID={FORK_ID}",
-                                               "PYTHON=nk-no-such-python-interpreter")
-        self.assertNotEqual(code, 0)
-        self.assertIn("APP_IDENTITY_UNRESOLVED: ", output)
+        # A scratch BUILD_ROOT is checked with $(PYTHON) first, so this parse, whose interpreter
+        # does not exist, runs in a copy of the files it reads instead of in the checkout.
+        tree = Path(tempfile.mkdtemp(prefix="app-identity-tree-"))
+        self.addCleanup(shutil.rmtree, tree, True)
+        shutil.copy2(ROOT / "Makefile", tree / "Makefile")
+        shutil.copytree(ROOT / "mk", tree / "mk")
+        (tree / "tools").mkdir()
+        shutil.copy2(ROOT / "tools" / "build_profile.py", tree / "tools" / "build_profile.py")
+        (tree / "src" / "core").mkdir(parents=True)
+        shutil.copy2(ROOT / "src" / "core" / "nk_platform.h", tree / "src" / "core" / "nk_platform.h")
+        result = subprocess.run(
+            [self.make, "--no-print-directory", "-n", "help", f"APP_NAME={FORK_NAME}", f"APP_ID={FORK_ID}",
+             "PYTHON=nk-no-such-python-interpreter"],
+            cwd=tree, env=_identity_env(None, None), capture_output=True, text=True, encoding="utf-8",
+            errors="replace")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("APP_IDENTITY_UNRESOLVED: ", result.stdout + result.stderr)
 
 
 class CompiledIdentityTests(unittest.TestCase):
