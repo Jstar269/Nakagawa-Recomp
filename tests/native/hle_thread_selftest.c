@@ -1732,13 +1732,19 @@ static uint32_t module_start_call(CpuState *cpu, uint32_t uid) {
  * and the code it declares occupy separate ranges of the image, as a linked module
  * lays them out. */
 static int write_synthetic_module_prx(const char *path, uint32_t base, const char *libname,
-                                      uint32_t nid, uint32_t gp, int with_start, int with_stop) {
+                                      uint32_t nid, uint32_t gp, int with_start, int with_stop,
+                                      const char *second_lib, uint32_t second_nid) {
     enum { SIZE = 0x280, PHOFF = 0x34, SEG_OFF = 0x80, SEG_SIZE = 0x140,
            MODOFF = 0x100, SHSTR_OFF = 0x1c0,
            START_OFF = SYNTH_PRX_START_OFF, EXPORT_OFF = SYNTH_PRX_EXPORT_OFF,
            STOP_OFF = SYNTH_PRX_STOP_OFF,
            ENTRY_VA = 0xf0, TABLE_VA = 0x100, NAME_VA = 0x120 };
     const char *modname = libname ? libname : "libfont";
+    /* A mixed module adds a second export entry for a library host HLE implements, after
+     * the first entry that names an owned one. Its table follows the first entry's, and
+     * its library name follows the first name. */
+    const int mixed = second_lib != NULL;
+    enum { MIXED_TABLE_VA = 0x110, MIXED_TABLE2_VA = 0x118, MIXED_NAME2_VA = 0x130 };
     static const char section_names[] = "\0.rodata.sceModuleInfo\0.shstrtab\0";
     uint32_t shoff = (SHSTR_OFF + (uint32_t)sizeof(section_names) + 3u) & ~3u;
     uint8_t image[SIZE];
@@ -1780,14 +1786,16 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
     uint8_t *entry = image + SEG_OFF + ENTRY_VA;
     entry[8] = 4;
     entry[9] = 0;
-    fixture_wr16(entry + 10, (uint16_t)((with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u)));
-    fixture_wr32(entry + 12, base + TABLE_VA);
+    fixture_wr16(entry + 10, mixed ? 1u
+                                  : (uint16_t)((with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u)));
+    fixture_wr32(entry + 12, base + (mixed ? MIXED_TABLE_VA : TABLE_VA));
     /* The export entry's first word names its library whether or not it exports
      * variables, and the fixed-address ownership decision reads that name. */
     fixture_wr32(entry + 0, libname ? base + NAME_VA : 0u);
     if (libname) memcpy(image + SEG_OFF + NAME_VA, libname, strlen(libname) + 1u);
-    unsigned function_count = (with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u);
-    uint8_t *table = image + SEG_OFF + TABLE_VA;
+    unsigned function_count = mixed ? 1u
+        : (with_start ? 1u : 0u) + 1u + (with_stop ? 1u : 0u);
+    uint8_t *table = image + SEG_OFF + (mixed ? MIXED_TABLE_VA : TABLE_VA);
     uint8_t *addresses = table + 4u * function_count;
     unsigned entry_index = 0;
     if (with_start) {
@@ -1801,6 +1809,20 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
     if (with_stop) {
         fixture_wr32(table + 4u * entry_index, 0xcee8593cu);
         fixture_wr32(addresses + 4u * entry_index, STOP_OFF);
+    }
+    if (mixed) {
+        /* The second export entry: a library host HLE implements, one function. */
+        uint8_t *entry2 = entry + 16;
+        fixture_wr32(entry2 + 0, base + MIXED_NAME2_VA);
+        entry2[8] = 4;
+        fixture_wr32(entry2 + 12, base + MIXED_TABLE2_VA);
+        fixture_wr16(entry2 + 10, 1);
+        memcpy(image + SEG_OFF + MIXED_NAME2_VA, second_lib, strlen(second_lib) + 1u);
+        fixture_wr32(image + SEG_OFF + MIXED_TABLE2_VA, second_nid);
+        fixture_wr32(image + SEG_OFF + MIXED_TABLE2_VA + 4u, base + EXPORT_OFF);
+        /* Two entries in the export range instead of one. */
+        fixture_wr32(image + MODOFF + 40, base + ENTRY_VA + 32u);
+        fixture_wr32(image + 24, 0xFFFFFFFFu);
     }
     fixture_wr32(image + SEG_OFF + START_OFF, 0x03e00008u); /* jr ra */
     fixture_wr32(image + SEG_OFF + EXPORT_OFF, 0x03e00008u);
@@ -1833,7 +1855,7 @@ static int write_synthetic_module_prx(const char *path, uint32_t base, const cha
  * declared $gp. */
 static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
     return write_synthetic_module_prx(path, base, NULL, SYNTH_LIBFONT_EXPORT_NID, 0u, 1,
-                                      with_stop);
+                                      with_stop, NULL, 0u);
 }
 
 /* A disc module the game ships at a manifest load address runs its own code (LLE first,
@@ -1900,7 +1922,7 @@ static uint32_t fixed_module_load(const char *guest_path, uint32_t base, int wit
                                                                : SYNTH_NOT_OWNED_LIB,
                                       base == SYNTH_OWNED_BASE ? SYNTH_PSMF_CREATE_NID
                                                                : SYNTH_MP3_INIT_NID,
-                                      SYNTH_OWNED_GP, with_start, with_stop),
+                                      SYNTH_OWNED_GP, with_start, with_stop, NULL, 0u),
            "source-owned fixed-address PRX fixture is written");
     title_hle_write_cstr(0x08906000u, guest_path);
     memset(&cpu, 0, sizeof(cpu));
@@ -1970,7 +1992,7 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
         expect(runtime_module_path(again, sizeof(again), "owned-fixed.prx"),
                "the shared-image phase resolves the fixture path");
         expect(write_synthetic_module_prx(again, SYNTH_OWNED_BASE, SYNTH_OWNED_LIB,
-                                          SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 1, 1),
+                                          SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 1, 1, NULL, 0u),
                "the shared-image phase writes the fixed-address PRX again");
         title_hle_write_cstr(0x08906000u, guest_path);
         memset(&cpu, 0, sizeof(cpu));
@@ -2036,6 +2058,43 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
                "the fixed owned module without a start export unloads");
     }
 
+    /* A module that names an owned library but also exports one host HLE implements stays
+     * host-served: host_served wins, so no guest code runs and the owned export stays with
+     * the host. */
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(SYNTH_OWNED_BASE + SYNTH_OWNED_START_OFF,
+                              synth_owned_module_start);
+    s_synth_owned_start_calls = 0;
+    char mixed_file[1024];
+    expect(runtime_module_path(mixed_file, sizeof(mixed_file), "not-owned-fixed.prx"),
+           "the mixed-library phase resolves the control fixture path");
+    expect(write_synthetic_module_prx(mixed_file, SYNTH_NOT_OWNED_BASE, SYNTH_OWNED_LIB,
+                                      SYNTH_PSMF_CREATE_NID, SYNTH_OWNED_GP, 0, 0,
+                                      SYNTH_NOT_OWNED_LIB, SYNTH_MP3_INIT_NID),
+           "the mixed-library phase writes the fixed-address PRX with two export entries");
+    title_hle_write_cstr(0x08906000u, other_path);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906000u;
+    uint32_t mixed = sr_hle_test_load_module(&cpu);
+    remove(mixed_file);
+    expect(mixed != 0u, "the mixed-library fixed module loads");
+    if (mixed != 0u) {
+        expect(sr_hle_test_module_host_served(mixed) == 1,
+               "a fixed module exporting an owned library and one host HLE implements stays host-served");
+        expect(module_start_call(&cpu, mixed) == 0u && s_synth_owned_start_calls == 0u,
+               "a host-served mixed module runs no guest code");
+        expect(sr_hle_test_started_export(SYNTH_PSMF_CREATE_NID) == 0u,
+               "its owned export stays with host HLE");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = mixed;
+        cpu.r[7] = status_addr;
+        MEM_W32(status_addr, 0xFFFFFFFFu);
+        expect(sr_hle_test_stop_module(&cpu) == 0u, "the mixed fixed module stops");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = mixed;
+        expect(sr_hle_test_unload_module(&cpu) == 0u, "the mixed fixed module unloads");
+    }
+
     /* And an owned fixed module whose start entry has no translated body starts without
      * running guest code, so host HLE keeps serving its exports. It sits at the control's
      * address (and is rewritten there by the control below) so its started-export lookup
@@ -2048,7 +2107,7 @@ static void test_fixed_owned_module_startup(const char *name, const char *guest_
            "the untranslated-entry phase resolves the control fixture path");
     expect(write_synthetic_module_prx(untranslated_file, SYNTH_NOT_OWNED_BASE,
                                       SYNTH_OWNED_LIB, SYNTH_PSMF_SECOND_NID,
-                                      SYNTH_OWNED_GP, 1, 0),
+                                      SYNTH_OWNED_GP, 1, 0, NULL, 0u),
            "the untranslated-entry phase writes an owned fixed-address PRX");
     title_hle_write_cstr(0x08906000u, other_path);
     memset(&cpu, 0, sizeof(cpu));
