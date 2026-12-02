@@ -160,9 +160,11 @@ def _sdl3_flags() -> list[str] | None:
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class GlPresentTests(unittest.TestCase):
     output = ""
+    returncode = -1
 
     @classmethod
     def setUpClass(cls) -> None:
+        assert CC is not None
         flags = _sdl3_flags()
         if flags is None:
             raise unittest.SkipTest("TOOLCHAIN_MISSING: no SDL3 development package (pkg-config sdl3)")
