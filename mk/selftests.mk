@@ -1274,6 +1274,46 @@ $(GPU_COHERENCE_BIN): shader-verify $(RT_GE_O)
 		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
 
+# The mutant families that build one binary per mutant (gpu-coherence-selftest-snapbar-mutants,
+# gpu-dst-read-mutants, gpu-stencil-once-mutants, gpu-logic-op-mutants, gpu-line-mutants) link what
+# GPU_COHERENCE_BIN links, in its order, and each switches on a macro only GPU_COHERENCE_MUTANT_TU
+# reads. So a family compiles the other sources once and each mutant compiles that one file with its
+# macro: the other sources were about half of every mutant's build, again for each of 44 mutants.
+# nk_mutant_objects MACRO DIR stops by name unless GPU_COHERENCE_MUTANT_TU is the only C source or
+# header under src/ and tests/native/ that names MACRO, then compiles each other source into DIR,
+# replacing the object an earlier run left; DIR's name says mutant, so the C coverage collection
+# skips its notes files as it skips a mutant's own. nk_mutant_link BIN DIR MACRO=VALUE compiles
+# GPU_COHERENCE_MUTANT_TU with the macro into BIN.o and links BIN from the objects it names.
+GPU_COHERENCE_MUTANT_TU := src/rt/gpu_sdl3vk/ge_gpu.c
+GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
+	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
+GPU_COHERENCE_MUTANT_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
+	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
+GPU_COHERENCE_MUTANT_FNS = nk_mutant_object() { printf '%s/%s.o' "$$1" "$$(printf '%s' "$$2" | tr / _)"; }; \
+	nk_mutant_objects() { \
+		nk_readers=$$(grep -rlw --include='*.[ch]' -e "$$1" src tests/native | LC_ALL=C sort | tr '\n' ' '); \
+		if [ "$$nk_readers" != "$(GPU_COHERENCE_MUTANT_TU) " ]; then \
+			echo "$$1 is named in $${nk_readers:-no source }and not in $(GPU_COHERENCE_MUTANT_TU) alone: its mutants must compile every source with it" >&2; \
+			return 1; \
+		fi; \
+		"$(PYTHON)" -c "import sys; from pathlib import Path; Path(sys.argv[1]).mkdir(parents=True, exist_ok=True)" "$$2" \
+			|| return 1; \
+		for nk_input in $(GPU_COHERENCE_LINK_INPUTS); do \
+			case "$$nk_input" in *.o|$(GPU_COHERENCE_MUTANT_TU)) continue;; esac; \
+			$(CC) $(GPU_COHERENCE_MUTANT_CFLAGS) -c "$$nk_input" -o "$$(nk_mutant_object "$$2" "$$nk_input")" || return 1; \
+		done; }; \
+	nk_mutant_link() { \
+		$(CC) $(GPU_COHERENCE_MUTANT_CFLAGS) -D"$$3" -c $(GPU_COHERENCE_MUTANT_TU) -o "$$1.o" || return 1; \
+		nk_linked=; \
+		for nk_input in $(GPU_COHERENCE_LINK_INPUTS); do \
+			case "$$nk_input" in \
+				*.o) nk_linked="$$nk_linked $$nk_input";; \
+				$(GPU_COHERENCE_MUTANT_TU)) nk_linked="$$nk_linked $$1.o";; \
+				*) nk_linked="$$nk_linked $$(nk_mutant_object "$$2" "$$nk_input")";; \
+			esac; \
+		done; \
+		$(CC) $(CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) -o "$$1" $$nk_linked $(LIBS); }
+
 gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"
@@ -1508,17 +1548,16 @@ gpu-coherence-pcache-mutant: shader-verify $(RT_GE_O)
 # exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
 gpu-coherence-selftest-snapbar-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_snapbar_mutant_objects; \
+	nk_mutant_objects SR_GPU_SNAPBAR_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3; do \
 		case $$m in \
 			1) kill="barrier commands, want";; \
 			2) kill="copy ops left the target outside COLOR_ATTACHMENT_OPTIMAL";; \
 			*) kill="weaker than to_layout";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_snapbar_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_SNAPBAR_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_SNAPBAR_MUTANT=$$m || exit 1; \
 		$$bin --case submit-batch > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "snapbar mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "snapbar mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1692,7 +1731,9 @@ vram-view-identity-selftest: $(VRAM_VIEW_BIN)
 # a SKIP line and fails the target with status 77.
 gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_dstread_mutant_objects; \
+	nk_mutant_objects SR_GPU_DSTREAD_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do \
 		case $$m in \
 			1) args="--dst-read interlock --case dst-read-order"; kill="the RMW store had no effect";; \
 			2) args="--dst-read interlock --case dst-read-order"; kill="differs from ge.c in [0-9]+ pixels .* on the interlock path";; \
@@ -1713,10 +1754,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 			*) args="--dst-read snapshot --case dst-read-pins"; kill="the snapshot path made interlock state";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_dstread_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_DSTREAD_MUTANT=$$(test $$m -eq 10 && echo 9 || echo $$m) -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_DSTREAD_MUTANT=$$(test $$m -eq 10 && echo 9 || echo $$m) || exit 1; \
 		$$bin $$args > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77 && test $$m -eq 4; then echo "dst-read mutant 4: SKIP (no Vulkan device)"; exit 77; fi; if test $$result -eq 77; then echo "dst-read mutant $$m: SKIP (no Vulkan device, or no interlock)"; continue; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "dst-read mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1739,7 +1777,9 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # status 77.
 gpu-line-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_line_mutant_objects; \
+	nk_mutant_objects SR_GPU_LINE_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do \
 		args="--case lines"; \
 		case $$m in \
 			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
@@ -1755,10 +1795,7 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LINE_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_LINE_MUTANT=$$m || exit 1; \
 		$$bin $$args > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "line mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1775,17 +1812,16 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 # line and fails the target with status 77.
 gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_stencil_once_mutant_objects; \
+	nk_mutant_objects SR_GPU_STENCIL_ONCE_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3; do \
 		case $$m in \
 			1) kill="stencil-once\]: mesh: [1-9][0-9]* pixels differ from ge.c";; \
 			2) kill="stencil-once\]: matrix fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
 			*) kill="stencil-once\]: depth leg 'GEQUAL, depth writes on' fmt=[13]: colour differs from ge.c in [1-9]";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_stencil_once_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_STENCIL_ONCE_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_STENCIL_ONCE_MUTANT=$$m || exit 1; \
 		$$bin --dst-read snapshot --case stencil-once > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "stencil-once mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "stencil-once mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1805,7 +1841,9 @@ gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 # prints a SKIP line and fails the target with status 77.
 gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_logic_mutant_objects; \
+	nk_mutant_objects SR_GPU_LOGIC_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3 4 5 6 7; do \
 		args="--dst-read snapshot --case logic-op"; \
 		case $$m in \
 			1) kill="logic-op\]: fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
@@ -1817,10 +1855,7 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 			*) args="--case fallback-reasons"; kill="fallback-reasons\]: logic XOR, stencil passes gave -1, want 2";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_logic_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LOGIC_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_LOGIC_MUTANT=$$m || exit 1; \
 		$$bin $$args > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "logic-op mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "logic-op mutant $$m unexpectedly passed" >&2; exit 1; fi; \
