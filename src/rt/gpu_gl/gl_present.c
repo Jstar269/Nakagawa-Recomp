@@ -24,12 +24,18 @@ typedef unsigned char GLboolean;
 #define GLP_NO_ERROR 0x0000u
 #define GLP_TRIANGLE_STRIP 0x0005u
 #define GLP_DEPTH_TEST 0x0B71u
+#define GLP_STENCIL_TEST 0x0B90u
 #define GLP_DITHER 0x0BD0u
 #define GLP_BLEND 0x0BE2u
 #define GLP_SCISSOR_TEST 0x0C11u
 #define GLP_CULL_FACE 0x0B44u
 #define GLP_UNPACK_ROW_LENGTH 0x0CF2u
+#define GLP_UNPACK_SKIP_ROWS 0x0CF3u
+#define GLP_UNPACK_SKIP_PIXELS 0x0CF4u
 #define GLP_UNPACK_ALIGNMENT 0x0CF5u
+#define GLP_PACK_ROW_LENGTH 0x0D02u
+#define GLP_PACK_SKIP_ROWS 0x0D03u
+#define GLP_PACK_SKIP_PIXELS 0x0D04u
 #define GLP_PACK_ALIGNMENT 0x0D05u
 #define GLP_TEXTURE_2D 0x0DE1u
 #define GLP_UNSIGNED_BYTE 0x1401u
@@ -45,11 +51,15 @@ typedef unsigned char GLboolean;
 #define GLP_CLAMP_TO_EDGE 0x812Fu
 #define GLP_RGBA8 0x8058u
 #define GLP_TEXTURE0 0x84C0u
+#define GLP_PIXEL_PACK_BUFFER 0x88EBu
+#define GLP_PIXEL_UNPACK_BUFFER 0x88ECu
 #define GLP_FRAGMENT_SHADER 0x8B30u
 #define GLP_VERTEX_SHADER 0x8B31u
 #define GLP_COMPILE_STATUS 0x8B81u
 #define GLP_LINK_STATUS 0x8B82u
+#define GLP_RASTERIZER_DISCARD 0x8C89u
 #define GLP_FRAMEBUFFER 0x8D40u
+#define GLP_FRAMEBUFFER_SRGB 0x8DB9u
 #define GLP_MAJOR_VERSION 0x821Bu
 #define GLP_MINOR_VERSION 0x821Cu
 #define GLP_COLOR_BUFFER_BIT 0x00004000u
@@ -63,6 +73,7 @@ typedef unsigned char GLboolean;
     X(void, glViewport, (GLint x, GLint y, GLsizei w, GLsizei h)) \
     X(void, glClearColor, (GLfloat r, GLfloat g, GLfloat b, GLfloat a)) \
     X(void, glClear, (GLbitfield mask)) \
+    X(void, glColorMask, (GLboolean r, GLboolean g, GLboolean b, GLboolean a)) \
     X(void, glPixelStorei, (GLenum pname, GLint param)) \
     X(void, glGenTextures, (GLsizei n, GLuint *textures)) \
     X(void, glDeleteTextures, (GLsizei n, const GLuint *textures)) \
@@ -90,10 +101,20 @@ typedef unsigned char GLboolean;
     X(void, glBindVertexArray, (GLuint array)) \
     X(void, glDeleteVertexArrays, (GLsizei n, const GLuint *arrays)) \
     X(void, glBindFramebuffer, (GLenum target, GLuint framebuffer)) \
+    X(void, glBindBuffer, (GLenum target, GLuint buffer)) \
+    X(void, glBindSampler, (GLuint unit, GLuint sampler)) \
     X(void, glDrawArrays, (GLenum mode, GLint first, GLsizei count)) \
     X(void, glReadPixels, (GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *pixels))
 
-#define GLP_DECLARE(ret, name, args) typedef ret (*Pfn_##name) args;
+/* GL entry points use the platform's APIENTRY convention: __stdcall on 32-bit x86 Windows, the
+ * default calling convention everywhere else. */
+#if defined(_WIN32) && !defined(_WIN64)
+#define GLP_APIENTRY __stdcall
+#else
+#define GLP_APIENTRY
+#endif
+
+#define GLP_DECLARE(ret, name, args) typedef ret (GLP_APIENTRY *Pfn_##name) args;
 GLP_FUNCS(GLP_DECLARE)
 #undef GLP_DECLARE
 
@@ -104,6 +125,7 @@ static struct {
 } s_gl;
 
 static GLuint s_program, s_vao, s_texture;
+static GlPresentApi s_api;
 static int s_tex_w, s_tex_h;
 static char s_version[128], s_renderer[128];
 
@@ -162,6 +184,20 @@ void gl_present_shutdown(void) {
 int gl_present_init(GlPresentApi api, GlPresentLoader load, char *why, size_t why_cap) {
     gl_present_shutdown();
     if (!load) { why_set(why, why_cap, "no function loader%s%s", NULL, NULL); return 0; }
+    /* GL_VERSION is NULL when no context is current on this thread. Asking first names that
+     * cause, where a loader would otherwise report the first function it cannot find. */
+    s_gl.glGetString = (Pfn_glGetString)load("glGetString");
+    /* A WGL loader finds nothing while no context is current, so this names both causes. */
+    if (!s_gl.glGetString) {
+        why_set(why, why_cap, "the loader has no %s: no OpenGL context is current on this thread, or the driver has none%s",
+                "glGetString", NULL);
+        return 0;
+    }
+    if (!s_gl.glGetString(GLP_VERSION)) {
+        why_set(why, why_cap, "no OpenGL context is current on this thread%s%s", NULL, NULL);
+        memset(&s_gl, 0, sizeof s_gl);
+        return 0;
+    }
 #define GLP_LOAD(ret, name, args) \
     s_gl.name = (Pfn_##name)load(#name); \
     if (!s_gl.name) { why_set(why, why_cap, "the context has no %s%s", #name, NULL); memset(&s_gl, 0, sizeof s_gl); return 0; }
@@ -218,6 +254,7 @@ int gl_present_init(GlPresentApi api, GlPresentLoader load, char *why, size_t wh
         gl_present_shutdown();
         return 0;
     }
+    s_api = api;
     return 1;
 }
 
@@ -232,18 +269,31 @@ int gl_present_frame(const uint8_t *rgba, int srcw, int srch, size_t pitch,
         dst->x > dw - dst->w || dst->y > dh - dst->h)
         return 0;
     s_gl.glBindFramebuffer(GLP_FRAMEBUFFER, 0u);
-    /* The host's own dithering would change the frame's bytes; the GE has dithered already. */
+    /* The host's own dithering would change the frame's bytes; the GE has dithered already. The
+     * rest is state another user of the context may have left set, each of which would drop or
+     * change pixels (gl_present.h lists what the presenter does not reset). */
     s_gl.glDisable(GLP_DITHER);
     s_gl.glDisable(GLP_BLEND);
     s_gl.glDisable(GLP_DEPTH_TEST);
+    s_gl.glDisable(GLP_STENCIL_TEST);
     s_gl.glDisable(GLP_SCISSOR_TEST);
     s_gl.glDisable(GLP_CULL_FACE);
+    s_gl.glDisable(GLP_RASTERIZER_DISCARD);
+    /* OpenGL ES 3.0 has no switch for sRGB writes (gl_present.h). */
+    if (s_api == GL_PRESENT_DESKTOP_33) s_gl.glDisable(GLP_FRAMEBUFFER_SRGB);
+    s_gl.glColorMask(1u, 1u, 1u, 1u);
     s_gl.glViewport(0, 0, dw, dh);
     s_gl.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     s_gl.glClear(GLP_COLOR_BUFFER_BIT);
     if (dst->w > 0 && dst->h > 0) {
         s_gl.glActiveTexture(GLP_TEXTURE0);
         s_gl.glBindTexture(GLP_TEXTURE_2D, s_texture);
+        /* A sampler object on unit 0 would override the filter set below; a bound unpack
+         * buffer would turn `rgba` into an offset into it. */
+        s_gl.glBindSampler(0u, 0u);
+        s_gl.glBindBuffer(GLP_PIXEL_UNPACK_BUFFER, 0u);
+        s_gl.glPixelStorei(GLP_UNPACK_SKIP_ROWS, 0);
+        s_gl.glPixelStorei(GLP_UNPACK_SKIP_PIXELS, 0);
         s_gl.glPixelStorei(GLP_UNPACK_ALIGNMENT, 4);
         s_gl.glPixelStorei(GLP_UNPACK_ROW_LENGTH, (GLint)(pitch / 4u));
         if (srcw != s_tex_w || srch != s_tex_h) {
@@ -278,6 +328,11 @@ int gl_present_read(uint8_t *rgba, int w, int h) {
     uint8_t *tmp = (uint8_t *)malloc(row);
     if (!tmp) return 0;
     s_gl.glBindFramebuffer(GLP_FRAMEBUFFER, 0u);
+    /* Tightly packed rows into `rgba` itself, whatever pack state another user left set. */
+    s_gl.glBindBuffer(GLP_PIXEL_PACK_BUFFER, 0u);
+    s_gl.glPixelStorei(GLP_PACK_ROW_LENGTH, 0);
+    s_gl.glPixelStorei(GLP_PACK_SKIP_ROWS, 0);
+    s_gl.glPixelStorei(GLP_PACK_SKIP_PIXELS, 0);
     s_gl.glPixelStorei(GLP_PACK_ALIGNMENT, 4);
     s_gl.glReadPixels(0, 0, w, h, GLP_RGBA, GLP_UNSIGNED_BYTE, rgba);
     /* glReadPixels returns the bottom row first; the frame's row 0 is its top. */

@@ -10,13 +10,26 @@
  *
  * gl_present_frame uploads an RGBA8 frame, row 0 at the top, and draws it into the current
  * context's default framebuffer at a destination rectangle given in window pixels from the
- * top-left, as the Vulkan presenter's plan gives it (sdl3vk_present_plan). Pixels outside the
- * rectangle are cleared to black. OpenGL's default dithering is turned off, so a pixel the plan
- * maps one to one keeps its bytes. The caller swaps the buffers; gl_present_read reads the
- * framebuffer back first, row 0 at the top, for a test or a frame capture.
+ * top-left, in one pass with one filter. Pixels outside the rectangle are cleared to black. The
+ * caller swaps the buffers; gl_present_read reads the framebuffer back first, row 0 at the top,
+ * for a test or a frame capture.
  *
- * Not here yet: drawing GE primitives (stage 2), the SDL window and input host (R1), and any
- * caller in the player. */
+ * The Vulkan presenter's plan (Sdl3VkPresentPlan, sdl3vk_present_plan) is honoured only in part:
+ * GlPresentRect takes its x, y, w, h and nearest, but not its prescale. So a plan of the sharp
+ * scaling mode (SR_PRESENT_SCALING=sharp, the default), which blits the frame nearest into an
+ * integer multiple and then filters linearly when the window is not an exact multiple, is drawn
+ * here as one linear pass: plain bilinear.
+ *
+ * A pixel the rectangle maps one to one keeps its bytes when the default framebuffer is linear.
+ * The presenter turns off dithering, and on desktop OpenGL sRGB writes; OpenGL ES 3.0 has no such
+ * switch, so there the surface must not be an sRGB one. Each call also sets the state it draws and
+ * reads with: no blending, depth, stencil, scissor, culling or rasterizer discard; all colour
+ * channels written; no sampler object on texture unit 0; no pixel pack or unpack buffer; zero
+ * pack and unpack skips. Anything else a caller sharing the context changes (the draw and read
+ * buffers, desktop polygon mode, sample coverage) must be at its default.
+ *
+ * Not here yet: the prescale pass, drawing GE primitives (stage 2), the SDL window and input host
+ * (R1), and any caller in the player. */
 #ifndef GL_PRESENT_H
 #define GL_PRESENT_H
 
@@ -43,8 +56,9 @@ typedef struct GlPresentRect {
 } GlPresentRect;
 
 /* Loads the functions, checks the context is the asked API at the asked version or later, and
- * builds the program. Returns 1, or 0 with the reason in `why` (a missing function, a version, a
- * shader the driver refused). On 0 nothing is held. */
+ * builds the program. Returns 1, or 0 with the reason in `why` (no loader, no current context, a
+ * missing function, another API or an older version, a shader the driver refused). On 0 nothing is
+ * held: gl_present_frame refuses every frame and the version and renderer strings are "". */
 int gl_present_init(GlPresentApi api, GlPresentLoader load, char *why, size_t why_cap);
 void gl_present_shutdown(void);
 
