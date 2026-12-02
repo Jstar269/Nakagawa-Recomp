@@ -2919,6 +2919,21 @@ def _package_environment(enhancement_package_path: Path | None,
     return environment
 
 
+def _planner_python_args() -> list[str]:
+    """The planner's --python-command: the interpreter running this build (#3505).
+
+    The planner hands it to Make as PYTHON, and the Makefile runs every tool with it. Left to the
+    planner's default, Make would run whatever ``python`` is on PATH: on Linux that is often
+    missing or an older CPython than the 3.15 or 3.14 the player found and started this build
+    with. The Makefile quotes ``"$(PYTHON)"``, so the absolute path is passed as it is. Windows
+    keeps the default: ``_runtime_build_environment`` puts this interpreter's folder first on
+    PATH there, so ``python`` already names it.
+    """
+    if os.name == "nt" or not sys.executable:
+        return []
+    return ["--python-command", sys.executable]
+
+
 def _planner_package_args(enhancement_package_path: Path | None, code_hook_package_path: Path | None,
                           prepared_root: str) -> list[str]:
     """The planner arguments that name a build's packages: none for an authentic build."""
@@ -3658,6 +3673,7 @@ def _package_codegen(st):
             planner.extend(("--psp-header", str(cached_header)))
         planner.extend(_planner_package_args(enhancement_package_path, st.code_hook_package_path,
                                              entry.get("prepared_root") or ""))
+        planner.extend(_planner_python_args())
         return planner
 
     def log_command(planner: list[str]) -> None:
@@ -4924,6 +4940,47 @@ def _write_private_sweep_import_report(
     )
 
 
+def _time_limit_stall_words(record: dict) -> str:
+    """A time-limit stall in plain words: how long without a frame, what the runtime refused
+    last, and what the threads were doing (#3382)."""
+    window = record.get("frame_window_seconds")
+    since = record.get("seconds_since_last_frame")
+    words = (f"no new frame for {since:g} s" if isinstance(since, (int, float))
+             else "no frame at all")
+    if isinstance(window, (int, float)):
+        words += f" (the window is {window:g} s)"
+    words += " when the launch time limit ended it"
+    if record.get("refusal_since_last_frame"):
+        words += f"; since its last frame the runtime refused {record['refusal_since_last_frame']}"
+    watchdog = record.get("watchdog") or {}
+    if watchdog.get("busy_import"):
+        words += (f"; a running thread kept calling {watchdog['busy_import']}, "
+                  f"{watchdog['busy_repeats']} time(s) in a row with result "
+                  f"{watchdog['busy_import_result']}")
+    threads = record.get("threads") or []
+    waiting = [thread for thread in threads if thread.get("why") not in (None, "-")]
+    if waiting:
+        described = []
+        for thread in waiting[:4]:
+            text = f"{thread['uid']} {thread['why']}"
+            if thread.get("waits_on"):
+                text += f" on a {thread['waits_on']}"
+            if thread.get("blocked_in"):
+                text += f" in {thread['blocked_in']}"
+            if not thread.get("wait_forever"):
+                text += " (timed)"
+            if thread.get("last_import"):
+                text += f", last import {thread['last_import']} -> {thread['last_import_result']}"
+            described.append(text)
+        more = len(waiting) - len(described)
+        words += "; waiting: " + "; ".join(described) + (f"; {more} more" if more > 0 else "")
+    elif watchdog:
+        words += "; the runtime's thread table lists no waiting thread"
+    else:
+        words += "; the runtime printed no watchdog record after its last frame"
+    return words
+
+
 def _bringup_human_summary(report: dict) -> str:
     summary = _bringup_stage_summary(report)
     capture_rounds = _bringup_capture_summary(report)
@@ -4983,6 +5040,10 @@ def _bringup_stage_summary(report: dict) -> str:
         detail += ")"
     elif report["failure_class"] == "UNSUPPORTED_IMPORT" and report.get("runtime_boundary"):
         detail = f" ({report['runtime_boundary']} was called in a way that is not supported yet)"
+    elif report["failure_class"] == "RUNTIME_SEMANTIC_BOUNDARY" and report.get(
+            "runtime_boundary") == "GUEST_DEADLOCK":
+        detail = (" (the game deadlocked: a thread waits and nothing the runtime runs can wake "
+                  "one; the launch log lists what each thread waits on)")
     elif report["failure_class"] == "RUNTIME_SEMANTIC_BOUNDARY":
         detail = f" (the runtime stopped at {report['runtime_boundary']}, which is not supported yet)"
     elif report["failure_class"] == "ENTRY_NOT_COMPILED":
@@ -5021,6 +5082,18 @@ def _bringup_stage_summary(report: dict) -> str:
                   "once, then run this again with --user-data-root set to the player's "
                   "data folder: this run looks for the decrypted program only in its own "
                   "data folder)")
+    elif report["failure_class"] == "GUEST_EXIT_REQUESTED":
+        frames = (report.get("presentation") or {}).get("frame_submissions") or 0
+        detail = (f" (the game asked to exit, with sceKernelExitGame, after presenting {frames} "
+                  f"frame(s); the launch log shows what it printed before)")
+    elif report["failure_class"] == "GUEST_THREADS_ENDED":
+        frames = (report.get("presentation") or {}).get("frame_submissions") or 0
+        detail = (f" (every one of the game's threads ended after it presented {frames} "
+                  f"frame(s), so nothing was left to run)")
+    elif report["failure_class"] == "GUEST_THREADS_ASLEEP":
+        frames = (report.get("presentation") or {}).get("frame_submissions") or 0
+        detail = (f" (after the game presented {frames} frame(s), each of its remaining threads "
+                  f"went to sleep and nothing was left to wake one)")
     elif report["failure_class"] == "LAUNCH_TIMEOUT":
         frames = (report.get("presentation") or {}).get("frame_submissions") or 0
         detail = (
@@ -5030,6 +5103,13 @@ def _bringup_stage_summary(report: dict) -> str:
             " (the game was still running when the launch time limit ended without presenting "
             "a frame; raise --launch-timeout to wait longer)"
         )
+    elif report["failure_class"] == "LAUNCH_TIMEOUT_PRESENTING":
+        frames = (report.get("presentation") or {}).get("frame_submissions") or 0
+        detail = (f" (the game was still presenting new frames when the launch time limit ended "
+                  f"it, {frames} frame(s) in all, and nothing had stopped it; raise "
+                  f"--launch-timeout to watch it longer)")
+    elif report["failure_class"] == "LAUNCH_TIMEOUT_NO_NEW_FRAMES":
+        detail = " (" + _time_limit_stall_words(report.get("time_limit") or {}) + ")"
     elif report["failure_class"] == "NO_FRAME_SUBMISSIONS":
         detail = " (no validated framebuffer was submitted to the GUI presenter)"
     elif report["failure_class"] == "DISC_IMAGE_REFUSED":
@@ -5572,6 +5652,220 @@ _RUNTIME_RUN_BUDGET_END = re.compile(
 def _runtime_run_budget_ended(launch_output: str | None) -> bool:
     """True when the runtime stopped at its vblank run budget, not at a guest exit."""
     return bool(_RUNTIME_RUN_BUDGET_END.search(launch_output or ""))
+
+
+# The runtime's own words for a run that ended with status 0 (#3382): the game's exit request
+# (src/rt/hle_kernel_module.c, h_ExitGame) and the scheduler's end once nothing can be woken
+# (src/rt/sched.c, sched_classify_end). A GUEST_DEADLOCK end has a failure status and is named
+# through runtime_stop instead.
+_RUNTIME_GUEST_EXIT_REQUEST = re.compile(r"^GAMELOG: Guest requested exit \(sceKernelExitGame\(\)\)")
+_RUNTIME_GUEST_THREADS_ENDED = re.compile(r"^GUEST_THREADS_ENDED: ")
+_RUNTIME_GUEST_THREADS_ASLEEP = re.compile(r"^GUEST_THREADS_ASLEEP: ")
+
+
+def _runtime_guest_end(launch_output: str | None) -> str | None:
+    """How a run that exited with status 0 ended, by the runtime's own line: "exit" (the game
+    called sceKernelExitGame), "ended" (every guest thread ended), "asleep" (every remaining
+    thread sleeps and nothing can wake one), or None when it said none of these."""
+    lines = [line.strip() for line in (launch_output or "").splitlines()]
+    if any(_RUNTIME_GUEST_EXIT_REQUEST.match(line) for line in lines):
+        return "exit"
+    if any(_RUNTIME_GUEST_THREADS_ENDED.match(line) for line in lines):
+        return "ended"
+    if any(_RUNTIME_GUEST_THREADS_ASLEEP.match(line) for line in lines):
+        return "asleep"
+    return None
+
+
+# A launch stopped at its time limit is named by what the game was doing then (#3382). The frame
+# window is the runtime watchdog's 600 VBLANKs, about 10 s (src/rt/hle_display.c), or half of a
+# shorter limit. It is measured in host time, as each frame line reaches the bring-up: a guest
+# that stops returning to the scheduler stops the VBLANKs the watchdog counts as well.
+BRINGUP_TIME_LIMIT_FRAME_WINDOW_SECONDS = 10.0
+BRINGUP_TIME_LIMIT_THREADS_MAX = 16
+# How long the bring-up waits for the end of a launch's output once its process has ended.
+_LAUNCH_OUTPUT_DRAIN_SECONDS = 30.0
+
+# The runtime's no-new-frame watchdog record (src/rt/hle_display.c and
+# sched_watchdog_summary_format in src/rt/sched.c), then its thread table (sched_dump_threads).
+_RUNTIME_STALL_EVENT = re.compile(
+    r"^BOOT_EVENT phase=stalled observation=no_new_flip no_frame_vblanks=(\d+) seconds=\d+ "
+    r"ready=(\d+) delay=(\d+) wait=(\d+) spin=(\d+)(?: running=(\d+))?"
+    r"(?: busy_uid=0x[0-9a-f]+ busy_pri=-?\d+ busy_import=(\S+) busy_import_ret=(0x[0-9a-f]{8})"
+    r" busy_repeats=(\d+))?(?: t_ns=\d+)?$"
+)
+_RUNTIME_THREAD_TABLE = re.compile(r"^--- threads \(\d+\) cur=-?\d+ tick=\d+ ---$")
+_RUNTIME_THREAD_ROW = re.compile(
+    r"^uid=0x([0-9a-f]+) entry=0x[0-9a-f]+ pc=0x[0-9a-f]+ ([A-Z_]+)\s+pri=-?\d+ "
+    r"wait_obj=0x[0-9a-f]+ wake=\d+ why=([a-z-]+) in=(\S+) "
+)
+_RUNTIME_THREAD_DETAIL = re.compile(r"^uid=0x([0-9a-f]+) waits(.*);( last import .*| no import returned yet)$")
+_RUNTIME_THREAD_LAST_IMPORT = re.compile(
+    r"^ last import (nid 0x[0-9a-f]{8}|[A-Za-z_][A-Za-z0-9_]{0,95}) -> (0x[0-9a-f]{8}) \(x(\d+)\)$"
+)
+_RUNTIME_THREAD_BLOCKED_IN = re.compile(r" in (nid 0x[0-9a-f]{8}|[A-Za-z_][A-Za-z0-9_]{0,95})$")
+# Only the kind of object a thread waits on is kept: the object's own name is the game's text.
+_RUNTIME_WAIT_OBJECT_KIND = re.compile(r"^ on ([a-z][a-z ]{0,31}?) 0x[0-9a-f]+\b")
+_RUNTIME_IMPORT_NAME = re.compile(r"^(nid 0x[0-9a-f]{8}|[A-Za-z_][A-Za-z0-9_]{0,95})$")
+# Operations the runtime refuses, names, and returns to the game (#341, #704, #302): a game that
+# keeps retrying one stops presenting while its threads go on running.
+_RUNTIME_CONTROLLED_REFUSAL = re.compile(
+    r"^HLE: controlled refusal: ([A-Za-z_][A-Za-z0-9_]{0,95}) \(NID 0x[0-9a-f]{8}\) "
+    r"returned 0x[0-9a-f]{8};"
+)
+_RUNTIME_GUEST_MODULE_BOUNDARY = re.compile(r"^GUEST_MODULE_BOUNDARY: ([a-z][a-z0-9-]{0,95}) ")
+_RUNTIME_MEDIA_CONTRACT = re.compile(r"^MPEG_CONTRACT: ([A-Za-z_][A-Za-z0-9_]{0,95}): ")
+
+
+def _runtime_refusal(line: str) -> str | None:
+    """The name one runtime line gives to an operation it refused or a boundary it reached."""
+    for pattern in (_RUNTIME_SEMANTIC_BOUNDARY, _RUNTIME_CONTROLLED_REFUSAL,
+                    _RUNTIME_GUEST_MODULE_BOUNDARY, _RUNTIME_MEDIA_CONTRACT):
+        if match := pattern.match(line):
+            return match.group(1)
+    for pattern in (_RUNTIME_IMPORT_STOP, _RUNTIME_NAMED_STOP):
+        if match := pattern.fullmatch(line):
+            return match.group(1)
+    return None
+
+
+def _runtime_thread_waits(lines: list[str]) -> tuple[list[dict], int]:
+    """The thread table printed right after a watchdog record: each thread's state and wait,
+    the import it blocked in and the last import it finished. Lines are stripped. Returns the
+    first BRINGUP_TIME_LIMIT_THREADS_MAX threads and how many more the table held."""
+    rows: dict[str, dict] = {}
+    started = False
+    for line in lines:
+        if not started:
+            if _RUNTIME_THREAD_TABLE.fullmatch(line):
+                started = True
+                continue
+            return [], 0
+        if match := _RUNTIME_THREAD_ROW.match(line):
+            uid, state, why, deadline = match.groups()
+            rows[uid] = {
+                "uid": f"0x{uid}", "state": state, "why": why,
+                "wait_forever": deadline == "INF",
+                "waits_on": None, "blocked_in": None,
+                "last_import": None, "last_import_result": None, "last_import_repeats": None,
+            }
+        elif match := _RUNTIME_THREAD_DETAIL.fullmatch(line):
+            row = rows.get(match.group(1))
+            if row is None:
+                continue
+            waits, last = match.group(2), match.group(3)
+            if blocked := _RUNTIME_THREAD_BLOCKED_IN.search(waits):
+                row["blocked_in"] = blocked.group(1)
+                waits = waits[:blocked.start()]
+            # A uid no kernel object has (src/rt/sched.c) is printed as `on uid 0x...`; checked
+            # first because the kind pattern would read it as a kind called "uid" (#3551).
+            if waits.startswith(" on uid 0x"):
+                row["waits_on"] = "unknown object"
+            elif kind := _RUNTIME_WAIT_OBJECT_KIND.match(waits):
+                row["waits_on"] = kind.group(1)
+            if imported := _RUNTIME_THREAD_LAST_IMPORT.fullmatch(last):
+                row["last_import"] = imported.group(1)
+                row["last_import_result"] = imported.group(2)
+                row["last_import_repeats"] = int(imported.group(3))
+        elif not line.startswith("live ") and not re.match(r"^[as][0-7]=0x[0-9a-f]{8} ", line):
+            break
+    threads = list(rows.values())
+    return threads[:BRINGUP_TIME_LIMIT_THREADS_MAX], max(0, len(threads) - BRINGUP_TIME_LIMIT_THREADS_MAX)
+
+
+def bringup_time_limit_record(output: str, seconds_since_last_frame: float | None,
+                              window_seconds: float, presented: bool) -> dict:
+    """What a launch its time limit stopped was doing then (#3382).
+
+    PRESENTING: a checked frame's submission line reached the bring-up in the last
+    `window_seconds` of the launch, so the game was still running and nothing had stopped it.
+    NO_NEW_FRAMES otherwise, with the runtime's own evidence for why, from what it printed after
+    its last frame: the last operation it refused and named, and its last no-new-frame watchdog
+    record (the scheduler's counts, the import a running thread kept repeating, and each thread's
+    wait). Object names and other text of the game's are left out.
+    """
+    presenting = (presented and seconds_since_last_frame is not None
+                  and seconds_since_last_frame <= window_seconds)
+    record: dict[str, Any] = {
+        "state": "PRESENTING" if presenting else "NO_NEW_FRAMES",
+        "frame_window_seconds": window_seconds,
+        "seconds_since_last_frame": (None if seconds_since_last_frame is None
+                                     else round(seconds_since_last_frame, 1)),
+    }
+    if presenting:
+        return record
+    lines = [line.strip() for line in output.splitlines()]
+    last_frame = max((index for index, line in enumerate(lines)
+                      if _HOST_PRESENT_SUBMITTED.fullmatch(line)), default=-1)
+    after = lines[last_frame + 1:]
+    refusal = None
+    for line in after:
+        refusal = _runtime_refusal(line) or refusal
+    watchdog = None
+    threads: list[dict] = []
+    omitted = 0
+    stall = -1
+    stall_event = None
+    for index, line in enumerate(after):
+        found = _RUNTIME_STALL_EVENT.fullmatch(line)
+        if found:
+            stall, stall_event = index, found
+    if stall_event is not None:
+        fields = stall_event.groups()
+        busy_import = fields[6] if fields[6] and _RUNTIME_IMPORT_NAME.fullmatch(fields[6]) else None
+        watchdog = {
+            "no_frame_vblanks": int(fields[0]),
+            "ready": int(fields[1]), "delay": int(fields[2]), "wait": int(fields[3]),
+            "spin": int(fields[4]),
+            "running": int(fields[5]) if fields[5] is not None else None,
+            "busy_import": busy_import,
+            "busy_import_result": fields[7] if busy_import else None,
+            "busy_repeats": int(fields[8]) if busy_import else None,
+        }
+        # The watchdog's own display and media counters sit between the record and its table.
+        table = next((index for index in range(stall + 1, min(len(after), stall + 4))
+                      if _RUNTIME_THREAD_TABLE.fullmatch(after[index])), None)
+        if table is not None:
+            threads, omitted = _runtime_thread_waits(after[table:])
+    record.update({
+        "refusal_since_last_frame": refusal,
+        "watchdog": watchdog,
+        "threads": threads,
+        "threads_omitted": omitted,
+    })
+    return record
+
+
+class _LaunchOutputPump:
+    """Reads a launched runtime's merged output on a host thread, line by line, and keeps the
+    host time the last checked frame-submission line arrived, so a launch stopped at its time
+    limit can say whether the game was still presenting (#3382)."""
+
+    def __init__(self, stream: Any, clock: Any = time.monotonic) -> None:
+        self._stream = stream
+        self._clock = clock
+        self._parts: list[str] = []
+        self.last_frame_at: float | None = None
+        self._thread = threading.Thread(target=self._run, name="bringup-launch-output",
+                                        daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            for line in self._stream:
+                self._parts.append(line)
+                if _HOST_PRESENT_SUBMITTED.fullmatch(line.strip()):
+                    self.last_frame_at = self._clock()
+        except (OSError, ValueError):
+            pass   # the pipe closed under the reader: what arrived is kept
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                self._stream.close()
+
+    def finish(self, timeout: float = _LAUNCH_OUTPUT_DRAIN_SECONDS) -> str:
+        """Everything read, once the stream has ended or `timeout` has passed."""
+        self._thread.join(timeout)
+        return "".join(list(self._parts))
 
 
 BRINGUP_LAUNCH_LOG_NAME = "bringup-launch.log"
@@ -6435,8 +6729,12 @@ def _bringup_launch(st):
             encoding="utf-8", errors="replace",
             creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
         )
+        # Read as it arrives, so the time limit can tell a game still presenting from one
+        # that stopped (#3382).
+        pump = _LaunchOutputPump(process.stdout)
         try:
-            launch_output, _ = process.communicate(timeout=timeout)
+            process.wait(timeout=timeout)
+            launch_output = pump.finish()
             st.launch_output = launch_output
             _write_bringup_launch_log(work_dir, launch_output)
             presentation_evidence_ok = _set_bringup_presentation(report, launch_output)
@@ -6494,8 +6792,21 @@ def _bringup_launch(st):
                                 int((time.perf_counter() - started) * 1000),
                             )
                         else:
-                            set_stage(report, "launch", "PASS",
-                                               int((time.perf_counter() - started) * 1000))
+                            # A clean exit after frames is named by how it ended, when the
+                            # runtime said (#3382): the game asked to exit, or the scheduler
+                            # found every thread ended or asleep. Otherwise the launch passes,
+                            # as a run its budget ended does.
+                            failure = None if budget_ended else {
+                                "exit": "GUEST_EXIT_REQUESTED",
+                                "ended": "GUEST_THREADS_ENDED",
+                                "asleep": "GUEST_THREADS_ASLEEP",
+                            }.get(_runtime_guest_end(launch_output))
+                            if failure is not None:
+                                fail_stage(report, "launch", failure, [308],
+                                           int((time.perf_counter() - started) * 1000))
+                            else:
+                                set_stage(report, "launch", "PASS",
+                                          int((time.perf_counter() - started) * 1000))
             else:
                 folded = launch_output.casefold()
                 stop = runtime_stop(launch_output)
@@ -6532,11 +6843,13 @@ def _bringup_launch(st):
                 fail_stage(report, "launch", failure, issues,
                               int((time.perf_counter() - started) * 1000))
         except subprocess.TimeoutExpired:
+            stopped_at = time.monotonic()
             process.kill()
-            launch_output, _ = process.communicate()
+            process.wait()
+            launch_output = pump.finish()
             st.launch_output = launch_output
             _write_bringup_launch_log(work_dir, launch_output)
-            _set_bringup_presentation(report, launch_output, stopped=True)
+            presented = _set_bringup_presentation(report, launch_output, stopped=True)
             # The runtime ran until the limit: its output is classified as an exit's is, so
             # the report keeps the import, miss or boundary it printed before the kill.
             report["runtime_imports"] = _runtime_import_rows(launch_output, unsupported_imports)
@@ -6546,7 +6859,18 @@ def _bringup_launch(st):
             stop = runtime_stop(launch_output)
             report["runtime_boundary"] = stop[1] if stop else None
             report["exit_classification"] = "TIMED_OUT"
-            fail_stage(report, "launch", "LAUNCH_TIMEOUT", [308],
+            # Name what the game was doing when the limit stopped it (#3382): still
+            # presenting, or stopped with the runtime's record of what its threads waited on.
+            report["time_limit"] = bringup_time_limit_record(
+                launch_output,
+                None if pump.last_frame_at is None else max(0.0, stopped_at - pump.last_frame_at),
+                min(BRINGUP_TIME_LIMIT_FRAME_WINDOW_SECONDS, timeout / 2),
+                presented,
+            )
+            failure = ("LAUNCH_TIMEOUT_PRESENTING"
+                       if report["time_limit"]["state"] == "PRESENTING"
+                       else "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
+            fail_stage(report, "launch", failure, [308],
                           int((time.perf_counter() - started) * 1000))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         # A package that cannot be launched (its executable missing, a damaged package.json

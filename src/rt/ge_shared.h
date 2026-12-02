@@ -53,6 +53,7 @@ typedef struct {
     int stencil_enable; uint32_t stencil_test, stencil_op;
     int color_test_enable; uint32_t color_test, color_ref, color_test_mask;
     int logic_op_enable; uint32_t logic_op;
+    int line_aa;              /* ANTIALIASENABLE (0x25) bit 0: antialiased lines (ge.c draw_line_vtx) */
     uint32_t tex_addr, tex_bufw, tex_fmt;   /* level-0 texture base / stride(texels) / PSM */
     uint32_t tex_wrap, tex_func, tex_env, tex_filter;
     int tex_w, tex_h;                        /* texture dimensions (from TEXSIZE log2) */

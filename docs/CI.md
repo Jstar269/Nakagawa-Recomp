@@ -489,8 +489,11 @@ gate runs in exactly one part with the command it had in the serial job:
   It also runs the parser mutation fuzzers under AddressSanitizer and UndefinedBehaviorSanitizer
   with recovery off (`make CC=gcc FUZZ_ITERS=5000 fuzz-parsers`, audit finding F-6cc53528): the
   `tests/native/test_fuzz_parsers.c` harness from its fixed seed with its per-stage caps, then
-  the PSMF producer and media selftests' mutation loops at the same depth. The run is bounded
-  and deterministic and reads no outside input; `native-core-tests` runs the same harness at 100
+  the PSMF producer and media selftests' mutation loops at the same depth, and the same
+  `fuzz-parsers` suite under clang UBSan in trap mode (`-fsanitize=undefined -fsanitize-trap=all`,
+  #3523), which catches `pointer-overflow` on `NULL + 0` without needing a sanitizer runtime. The
+  run is bounded and deterministic and reads no outside input; `native-core-tests` runs the same
+  harness at 100
   iterations without a sanitizer.
 - `translation`: the HLE, scheduler and dispatch selftests, cosimulation and its mutation
   corpus, the interpreter, VFPU, strbuf and ATRAC3+
@@ -579,6 +582,22 @@ the window's last word and in the word just past it. Each must read the backend'
 word checked, 4: no check, 5: no window, the old per-word load, 6 to 9: window kept across
 VAP, a patch, BOUNDINGBOX, or TRANSFERSTART and LOADCLUT, 10: the word past the window served,
 11: one word less checked than served) and requires each to fail with its own message.
+
+The same selftest draws antialiased lines (ANTIALIASENABLE, #3325) in through and transform mode
+and requires the values the PSP measurement of PSP-GE-AALINE-001 published (PSP-3000, system
+software 6.61): each pixel's coverage alpha, the texel a nearest and a bilinear texture give at the
+pixel's coordinate moved one pixel across the line (on both sides of it and on it), on a 512- and a
+256-texel-wide texture, the line drawn from either end, the texture function applied after the
+coverage, and the game's state on a target textured from itself. It also holds every pixel of long
+exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: flat shading keeps
+the coverage alpha. `ge-aa-line-mutants` compiles `src/rt/ge.c`
+thirteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
+3: the texel moved the other way, 4: a centre on the line moved +1, 5: bilinear forced, 6: the
+pixel's centre sampled, 7: no size / 512 scale, 8: the texel moved along the line, 9: the coverage
+applied after the texture function, 10: the distance to the line measured in float32 instead of on
+the 1/16-pixel grid, 11: u scaled by the texture's height, 12: the side of a reversed line flipped,
+13: the coverage applied before flat shading picks the alpha) and requires each to fail with its
+own message.
 
 ### Ubuntu packages and mirror outages
 
@@ -826,11 +845,13 @@ operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op b
 fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
 in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
 sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
-textured line path twelve ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
+textured line path fourteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
 line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
-gate's last pixel in transform mode, and its threshold at exactly one texel per pixel).
+gate's last pixel in transform mode, its threshold at exactly one texel per pixel, an antialiased line
+drawn on the GPU, and `hook_line` asking the textured rule alone, so an antialiased list drawn through the
+hook reaches the GPU).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -1288,10 +1309,12 @@ joins the step without an edit; a skip that depends on a tool being present (`mi
 `pwsh`) is not a platform condition and is not selected. `tools/test_installer.py` is left out
 because `windows_installer` runs it whole with the pinned compiler. The step passes only on
 unittest's bare `OK`, so a test that skips there too fails it. Two of the tests need 8.3 short
-names, which the runner's temporary volume did not create: the step turns their creation on
-for the volume of a fresh folder under `RUNNER_TEMP` (`fsutil 8dot3name`; the hosted runner is
-elevated), makes the tests' temporary folders there (`TMPDIR`), and stops by name
-(`SHORT_NAMES_UNAVAILABLE`) when a new spaced folder there still has no 8.3 alias. The rest of
+names, so the step makes the tests' temporary folders (`TMPDIR`) on the Windows system volume
+(`SYSTEMDRIVE`), turns their creation on for that volume (`fsutil 8dot3name`; the hosted runner
+is elevated), and stops by name (`SHORT_NAMES_UNAVAILABLE`) when a new spaced folder there still
+has no 8.3 alias. The volume of `RUNNER_TEMP` is not used: on part of the hosted pool it refuses
+the per-volume setting with `Error -2147024846: The request is not supported.`
+(`ERROR_NOT_SUPPORTED`), which stopped the step before any test ran (#3542). The rest of
 those modules, and every other module, runs only in the Linux shards; the full local suite builds the native
 fixtures and takes over an hour on Windows. Make-based tests need a POSIX `sh` on `PATH`
 (MSYS2 `usr/bin` or Git for Windows `bin`).

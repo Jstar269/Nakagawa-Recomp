@@ -368,6 +368,24 @@ static size_t test_iso_add_node(TestIsoNode *nodes, size_t *node_count,
  * small user libraries do. */
 static bool s_module_scan_empty_data_segment = false;
 
+/* When set, synthetic module members are 2-byte "~S" files (#3424). */
+static bool s_module_scan_short_sce_member = false;
+
+/* Seed the stack below this frame with repeated "~SCE" bytes so an uninitialised
+ * header[0x64] in player_scan_module_entry sees "CE" in bytes 2..3 (#3424). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void poison_stack_with_sce_magic(void) {
+    volatile unsigned char buf[131072];
+    for (size_t i = 0; i < sizeof(buf); i += 4) {
+        buf[i + 0] = '~';
+        buf[i + 1] = 'S';
+        buf[i + 2] = 'C';
+        buf[i + 3] = 'E';
+    }
+}
+
 static void write_module_scan_iso(const char *path, size_t candidate_count,
                                   bool duplicate_name, size_t child_directories,
                                   bool malformed_usrdir) {
@@ -418,7 +436,7 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
     for (size_t i = 0; i < node_count; i++) {
         if (nodes[i].is_directory) continue;
         nodes[i].lba = next_lba++;
-        nodes[i].size = TEST_ISO_MODULE_BYTES;
+        nodes[i].size = s_module_scan_short_sce_member ? 2u : TEST_ISO_MODULE_BYTES;
     }
     size_t image_size = (size_t)next_lba * TEST_ISO_SECTOR_BYTES;
     uint8_t *image = (uint8_t *)calloc(1, image_size);
@@ -469,9 +487,14 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
             }
         } else {
             uint8_t *module = image + (size_t)nodes[i].lba * TEST_ISO_SECTOR_BYTES;
-            memcpy(module, "~PSP", 4);
-            module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
-            module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            if (s_module_scan_short_sce_member) {
+                module[0] = '~';
+                module[1] = 'S';
+            } else {
+                memcpy(module, "~PSP", 4);
+                module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
+                module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            }
         }
     }
 
@@ -2902,10 +2925,10 @@ static void test_library_card_status_text(void) {
 
     /* Staged assets keep their count, and say why the runtime is still missing. */
     player_library_status_text(false, false, false, true, 12, NULL, out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12") == 0);
+    assert(strcmp(out, "Game files copied: 12") == 0);
     player_library_status_text(false, false, false, true, 12,
                                "Runtime package is missing.", out, sizeof(out));
-    assert(strcmp(out, "Assets staged: 12. Runtime package is missing") == 0);
+    assert(strcmp(out, "Game files copied: 12. Runtime package is missing") == 0);
 
     /* A small buffer is never overrun. */
     char tiny[8];
@@ -4143,9 +4166,9 @@ static void test_dropped_files_are_queued_and_summarised(void) {
 static void test_platform_cards_name_this_platform(void) {
     char message[1024];
     player_launcher_unavailable_message(
-        "The next UI needs the SDL_Renderer and SDL3_ttf build dependencies.", true,
+        "The launcher needs the SDL_Renderer and SDL3_ttf build dependencies.", true,
         message, sizeof(message));
-    assert(strstr(message, "can't open its launcher: The next UI needs") != NULL);
+    assert(strstr(message, "can't open its launcher: The launcher needs") != NULL);
     assert(strstr(message, "dependencies..") == NULL);
     assert(strstr(message, "compiled without the SDL_Renderer and SDL3_ttf support") != NULL);
     assert(strstr(message, "build the player again") != NULL);
@@ -5024,7 +5047,7 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
     (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
-    assert(strcmp(text, "The build queue is paused. 2 games wait.") == 0);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0);
     {
         PlayerApp *resumed = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(resumed != NULL);
@@ -11849,7 +11872,8 @@ static void test_play_mode_shadow_settings(void) {
     const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_SHADOW);
     assert(info && strcmp(info->key, "shadow") == 0 && strcmp(info->name, "Soft shadows") == 0 &&
            info->fresh == 0 && strstr(info->sentence, "Ace only") != NULL &&
-           strstr(info->sentence, "Changes what the frame shows") != NULL);
+           strstr(info->sentence, "Softens shadow edges") != NULL &&
+           strstr(info->sentence, "Save pictures show it too.") != NULL);
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_SHADOW, 1), "On") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_SHADOW, 0), "Off") == 0);
     player_app_settings_init_default(&app->settings);
@@ -12537,9 +12561,10 @@ static void test_ssaa_guard(void) {
     }
     assert(strcmp(PLAYER_SSAA_WARNING, "About 16 times the graphics work at this resolution; may stutter. "
                                        "Runs at 2x; pick 4x anyway.") == 0);
-    /* As long as the longest sentence a row has (Finer patches'), so it keeps to two lines. */
-    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
-    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_TESS)->sentence));
+    /* No longer than the longest sentence a Picture row has (32-bit depth's), so it takes no more
+       lines than a row already does. */
+    assert(strlen(PLAYER_SSAA_WARNING) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
+    assert(strlen(PLAYER_SSAA_ANYWAY_SENTENCE) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
 
     /* A file from before the guard: the library at 4x, the Resolution row at 4x. One title has 4x
        anyway, one its own plain 4x, one is Ace, one Authentic; TEST96100 follows the library. */
@@ -12752,9 +12777,9 @@ static void test_play_mode_texscale_settings(void) {
     assert(s2->fresh == 0 && s2->value_count == 2 && strcmp(s2->key, "smart2d") == 0 &&
            strcmp(s2->name, "Smart 2D filter") == 0);
     assert(strstr(xs->sentence, "xBRZ") != NULL && strstr(xs->sentence, "GPU memory") != NULL &&
-           strstr(xs->sentence, "game receives changed pictures") != NULL);
+           strstr(xs->sentence, "Save pictures show it too.") != NULL);
     assert(strstr(s2->sentence, "blocky") != NULL &&
-           strstr(s2->sentence, "game receives changed pictures") != NULL);
+           strstr(s2->sentence, "Save pictures show it too.") != NULL);
     for (int f = 2; f <= ACE_TEXSCALE_MAX; f++) {
         char label[8];
         snprintf(label, sizeof(label), "%dx", f);
@@ -12969,7 +12994,7 @@ static void test_play_mode_depth_settings(void) {
     assert(depth->fresh == 0 && depth->value_count == 2 && strcmp(depth->key, "depth") == 0 &&
            strcmp(depth->name, "32-bit depth") == 0 && !depth->ace_only);
     assert(strstr(depth->sentence, "flicker") != NULL && strstr(depth->sentence, "GPU memory") != NULL &&
-           strstr(depth->sentence, "game receives changed pictures") != NULL);
+           strstr(depth->sentence, "Save pictures show it too.") != NULL);
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 1), "On") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 0), "Off") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_DEPTH, 32), "Off") == 0);
@@ -13210,7 +13235,7 @@ static void test_play_mode_tess_settings(void) {
     player_app_settings_init_default(&app->settings);
     assert(app->settings.enhanced.part[PLAYER_PART_TESS] == 0);
     assert(player_enhanced_part(PLAYER_PART_TESS)->fresh == 0);
-    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence, "alters GE timing") != NULL);
+    assert(strstr(player_enhanced_part(PLAYER_PART_TESS)->sentence, "Slower.") != NULL);
     app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++) {
         player_app_apply_graphics_preset(app, preset);
@@ -14202,9 +14227,8 @@ static void test_play_mode_upscale_settings(void) {
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 1), "FSR 1") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_UPSCALE, 0), "Off") == 0);
     /* The row says which outputs FSR 1 changes, and which stay untouched (#2122). */
-    assert(strstr(info->sentence, "AMD FSR 1 sharpens display and recordings") != NULL &&
-           strstr(info->sentence, "game memory") != NULL &&
-           strstr(info->sentence, "screenshots do not change") != NULL);
+    assert(strstr(info->sentence, "AMD FSR 1 sharpens what you see and record") != NULL &&
+           strstr(info->sentence, "Screenshots and save pictures don't change") != NULL);
 
     PlayerSettings fresh;
     player_app_settings_init_default(&fresh);
@@ -14314,7 +14338,7 @@ static void test_play_mode_texpack_settings(void) {
     PlayerPlayResolved r;
     const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_TEXPACK);
     assert(info && strcmp(info->key, "texpack") == 0 && info->fresh == 0 && info->value_count == 2);
-    assert(strstr(info->sentence, "The game receives changed pictures.") != NULL);
+    assert(strstr(info->sentence, "Save pictures show it too.") != NULL);
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++)
         assert(player_graphics_preset_row(preset)->part[PLAYER_PART_TEXPACK] == -1);
 
@@ -15305,10 +15329,31 @@ static void test_live_ace_declarations(void) {
     assert(strstr(reason, "selected Ace declaration changed"));
     assert(nk_launch_start(&prepared) == NK_ERROR_INVALID_EXECUTABLE);
     assert(strstr(prepared.last_error, "selected Ace declaration changed") && !prepared.is_running);
+    /* An Experimental declaration is valid data, but neither legacy control can enable it. */
+    char experimental[1024];
+    int experimental_length = snprintf(experimental, sizeof(experimental),
+        "{\"schema_version\":1,\"id\":\"fixture-experimental\",\"display_name\":\"Synthetic aim\","
+        "\"version\":\"1.0.0\",\"target_title_id\":\"synthetic-allegrex-v1\","
+        "\"category\":\"guest_memory_code_hook\",\"capabilities\":[\"camera_aim\"],"
+        "\"status\":\"experimental\",\"experimental_reason\":\"Camera site is still raw.\","
+        "\"executable_sha256\":\"%s\",\"frame_input_writes\":["
+        "{\"address\":\"0x08801000\",\"width\":4,\"access\":\"write\",\"purpose\":\"Set camera yaw\"}]}",
+        FIXTURE_SHA256);
+    assert(experimental_length > 0 && (size_t)experimental_length < sizeof(experimental));
+    char cull_declaration[NK_MAX_PATH];
+    assert(nk_title_manifest_enhancement_declaration_path(
+        root, NULL, disc, true, cull_declaration, sizeof(cull_declaration), NULL));
+    write_text_file(user_declaration, experimental);
+    write_text_file(cull_declaration, experimental);
+    assert(!player_read_title_enhancement(root, sources.shipped_root, &game, &selection));
+    assert(!selection.available && !selection.package_id[0]);
+    assert(!selection.cull_available && !selection.cull_package_id[0]);
+    assert(strstr(selection.problem, "Experimental lane"));
+    assert(strstr(selection.cull_problem, "Experimental lane"));
     assert(nk_platform_remove_tree(root, NULL));
     printf("[PLAYER_STATE_TEST] live Ace declarations: warm reuse, long numeric spelling, "
            "legacy rebuild, timing/hook and symbol changes blocked before spawn, "
-           "Authentic and rebuild accepted PASS\n");
+           "Experimental discovery refused, Authentic and rebuild accepted PASS\n");
 }
 
 static void test_acceptance_launch_uses_stock_package(const char *self_executable) {
@@ -17836,6 +17881,21 @@ int main(int argc, char **argv) {
         check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
         assert(check != NULL && strstr(check->message, "0 of 1 ready") != NULL);
         assert(strstr(check->message, "module-000.prx") != NULL);
+        assert(remove(module_iso_path) == 0);
+
+        /* #3424: a 1-3 byte .PRX member ("~S") must not match "~SCE" via
+         * uninitialised stack bytes in player_scan_module_entry. */
+        snprintf(module_iso_path, sizeof(module_iso_path), "%s%cmodules-short-sce.iso",
+                 preflight_root, nk_platform_path_separator());
+        s_module_scan_short_sce_member = true;
+        write_module_scan_iso(module_iso_path, 1, false, 0, false);
+        s_module_scan_short_sce_member = false;
+        assert(strlen(module_iso_path) < sizeof(wiz->inspecting_game.iso_path));
+        memcpy(wiz->inspecting_game.iso_path, module_iso_path, strlen(module_iso_path) + 1);
+        poison_stack_with_sce_magic();
+        player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+        check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
+        assert(check == NULL);
         assert(remove(module_iso_path) == 0);
         wiz->inspecting_game.iso_path[0] = '\0';
 
@@ -20687,7 +20747,7 @@ int main(int argc, char **argv) {
             player_app_achievements_card_not_now(s_app2);
             assert(s_app2->active_view == VIEW_ONLINE_SETTINGS);
             assert(!s_app2->settings.achievements_enabled);
-            assert(strcmp(s_app2->achievements_status, "RetroAchievements was not enabled.") == 0);
+            assert(strcmp(s_app2->achievements_status, "RetroAchievements was not turned on.") == 0);
 
             assert(player_app_open_achievements_card(s_app2));
             assert(player_app_achievements_card_agree(s_app2));

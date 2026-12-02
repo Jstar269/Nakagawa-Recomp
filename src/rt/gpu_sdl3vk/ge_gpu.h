@@ -198,7 +198,7 @@ typedef struct GeGpuCpuProfileStats {
 /* Why a primitive left the Vulkan batch model for ge.c's software rasterizer. psp.frag runs the
  * color test; COLOR_TEST names only the color-test draws whose colour psp.frag cannot reproduce exactly
  * (ge_gpu.c color_test_colour_inexact), and the exact ones ge.c draws after them in the same
- * colour buffer (color_test_soft). */
+ * colour buffer (color_test_soft); GEGPU_CTEST_* below splits it by cause. */
 enum {
     GEGPU_FALLBACK_STENCIL, GEGPU_FALLBACK_COLOR_TEST, GEGPU_FALLBACK_LOGIC_OP,
     GEGPU_FALLBACK_WRITE_MASK, GEGPU_FALLBACK_RAM_FB, GEGPU_FALLBACK_WIDE_STRIDE,
@@ -229,6 +229,33 @@ _Static_assert(GEGPU_FALLBACK_REASONS == (int)NK_RENDER_EFFECT_COUNT &&
                GEGPU_FALLBACK_POINT == (int)NK_RENDER_EFFECT_POINT,
                "the render_fallback event names the GE's fallback reasons in their order");
 
+/* Why a color-test primitive went to ge.c: GEGPU_FALLBACK_COLOR_TEST split by cause (#3283). The
+ * first that applies names it, in this order: GOURAUD, Gouraud shading of vertex colours that
+ * differ (T&L: always); FOG, transform-mode fog; MIPS, mip levels; FILTER, one TEXFILTER field
+ * linear and the other nearest; LINE_FUNC, a textured line whose texture function is not REPLACE
+ * or DECAL without texture alpha; RUN, a primitive psp.frag could draw exactly, after ge.c drew
+ * the last one into the same colour buffer (ge_gpu.c color_test_soft). */
+enum {
+    GEGPU_CTEST_GOURAUD, GEGPU_CTEST_FOG, GEGPU_CTEST_MIPS, GEGPU_CTEST_FILTER,
+    GEGPU_CTEST_LINE_FUNC, GEGPU_CTEST_RUN, GEGPU_CTEST_CAUSES
+};
+
+/* Each cause's name in the GEGPU_FALLBACK line's color_test_cause token; NULL out of range. */
+static inline const char *gegpu_ctest_token(int cause) {
+    static const char *const tokens[GEGPU_CTEST_CAUSES] = {
+        "gouraud", "fog", "mip_levels", "filter", "line_func", "run",
+    };
+    return cause >= 0 && cause < GEGPU_CTEST_CAUSES ? tokens[cause] : NULL;
+}
+
+/* The color-test share of the fallback counts by cause, cumulative as gegpu_fallback_counts'
+ * own: the primitives (summing to its sw_prims[GEGPU_FALLBACK_COLOR_TEST]) and the readbacks
+ * (summing to its readbacks[GEGPU_FALLBACK_COLOR_TEST]). */
+typedef struct GeGpuColorTestCounts {
+    uint64_t sw_prims[GEGPU_CTEST_CAUSES];
+    uint64_t readbacks[GEGPU_CTEST_CAUSES];
+} GeGpuColorTestCounts;
+
 typedef struct GeGpuReplayStats {
     unsigned long long queue_submits;
     unsigned long long render_submits;
@@ -243,6 +270,8 @@ typedef struct GeGpuReplayStats {
      * colour and depth readback each), by reason: GEGPU_FALLBACK_*. */
     unsigned long long fallback_prims;
     unsigned long long fallback_readbacks[GEGPU_FALLBACK_REASONS];
+    /* fallback_readbacks[GEGPU_FALLBACK_COLOR_TEST] by cause: GEGPU_CTEST_*. */
+    unsigned long long color_test_readbacks[GEGPU_CTEST_CAUSES];
     /* Stencil primitives that started a new batch because their box met the batch's
      * earlier primitives and the state reads what it writes (a snapshot copy between). */
     unsigned long long stencil_splits;
@@ -283,6 +312,9 @@ void gegpu_movie_counts(unsigned long *tex_matches, unsigned long *tex_frames, u
  * sw_prims each primitive drawn by ge.c instead; readbacks is fallback_readbacks above. */
 typedef NkRenderFallbackCounts GeGpuFallbackCounts;
 void gegpu_fallback_counts(GeGpuFallbackCounts *out);
+/* Its color_test share by cause (GeGpuColorTestCounts above), read with it: SR_GPU_STATS's
+ * GEGPU_FALLBACK line prints it. All zero while the GPU GE is not running. */
+void gegpu_color_test_counts(GeGpuColorTestCounts *out);
 
 /* Selftest entry points: defined only in selftest builds (see ge_gpu.c), but
  * declared unconditionally so no translation unit ever sees an implicit
