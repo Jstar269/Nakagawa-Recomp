@@ -2381,12 +2381,13 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # 6. Nothing this route did reached a repository-tracked file.
         self.assertEqual(tracked_status(), before)
 
-        # The same finite source-owned fixture exits after FRAMES presents.
-        # Asking for one more must fail as an early guest exit, never become a
-        # success merely because the child happened to return code zero.
+        # The host can present the active framebuffer again between guest flips.
+        # The player's maximum valid checkpoint takes hours at native pacing,
+        # well beyond the finite fixture's run even with those extra presents.
+        requested_frames = 1_000_000
         short = self.run_launch(
             self.sandbox / "short-acceptance-perf.csv",
-            accept_presented_frames=FRAMES + 1,
+            accept_presented_frames=requested_frames,
         )
         short_output = short.stdout + short.stderr
         self.assertEqual(short.returncode, 8,
@@ -2396,7 +2397,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # NK_LAUNCH_EXIT_ACCEPTANCE_NOT_REACHED (src/core/nk_launch.h).
         self.assertIn(
             "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
-            f"child_exit=44 requested_presented_frames={FRAMES + 1}\n",
+            f"child_exit=44 requested_presented_frames={requested_frames}\n",
             short.stderr)
         self.assertNotIn("HEADLESS_ACCEPTANCE status=PASS", short_output)
         self.assertEqual(tracked_status(), before)
