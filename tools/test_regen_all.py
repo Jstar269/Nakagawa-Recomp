@@ -43,6 +43,8 @@ class StepInventoryTests(unittest.TestCase):
         self.assertEqual(sorted(set(seen) - set(listed)), [], "regen_all names outputs Git does not track")
 
     def test_every_step_either_runs_or_says_why_not(self) -> None:
+        self.assertTrue(any(not step.skip for step in regen_all.STEPS),
+                        "no public generators were selected for verification")
         for step in regen_all.STEPS:
             with self.subTest(step=step.name):
                 self.assertNotEqual(step.render is None, not step.skip, "a step runs, or it is skipped with a reason")

@@ -105,17 +105,18 @@ class RenderTest(unittest.TestCase):
         self.assertIn("duplicate NID", str(ctx.exception))
 
     def test_output_is_sorted_by_nid(self) -> None:
+        names = ("sceIoOpen", "sceIoClose", "sceIoRead", "sceIoWrite")
         text = gen.render(corpus([
             {"class": "hash-verified", "name": n}
-            for n in ("sceIoOpen", "sceIoClose", "sceIoRead", "sceIoWrite")
+            for n in names
         ]))
         nids = [int(line.split("{0x")[1][:8], 16) for line in text.splitlines()
                 if line.strip().startswith("{0x")]
-        self.assertEqual(nids, sorted(nids))
+        self.assertEqual(nids, sorted(gen.nid_of(name) for name in names))
 
     def test_render_is_deterministic(self) -> None:
-        data = corpus([{"class": "hash-verified", "name": "sceIoOpen"}])
-        self.assertEqual(gen.render(data), gen.render(data))
+        entries = [{"class": "hash-verified", "name": name} for name in ("sceIoOpen", "sceIoClose")]
+        self.assertEqual(gen.render(corpus(entries)), gen.render(corpus(entries[::-1])))
 
     def test_nid_names_is_the_rendered_table(self) -> None:
         # tools/codegen.py --name-imports names stubs from nid_names(), so it must hold

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import flight_diff
@@ -667,14 +668,14 @@ class FlightBundleTests(unittest.TestCase):
 
     def test_schema_is_read_once_per_process(self):
         bundle = make_bundle([event(1, "sched", version=3)], version=3)
-        flight_diff.validate_bundle(bundle)
-        original = flight_diff.SCHEMA_PATH
-        flight_diff.SCHEMA_PATH = Path(tempfile.gettempdir()) / "flight-diff-missing-schema.json"
-        try:
+        candidate = make_bundle([event(1, "sched", arg0=1, version=3)], version=3)
+        with mock.patch.object(flight_diff, "_SCHEMA_CACHE", None), \
+             mock.patch.object(flight_diff, "SCHEMA_PATH", wraps=flight_diff.SCHEMA_PATH) as schema_path:
             flight_diff.validate_bundle(bundle)
-            flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
-        finally:
-            flight_diff.SCHEMA_PATH = original
+            self.assertIsNone(flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence"))
+            self.assertEqual(flight_diff.diff_bundles(bundle, candidate, "sequence"),
+                             ("sequence 1", bundle["events"][0], candidate["events"][0]))
+            schema_path.read_text.assert_called_once_with(encoding="utf-8")
 
     def test_schema_v3_rejects_compiled_clock_fields(self):
         bundle = make_bundle([event(1, "sched", version=3)], version=3)

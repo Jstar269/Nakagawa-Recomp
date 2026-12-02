@@ -211,13 +211,14 @@ class Instances(unittest.TestCase):
                     self.assertTrue(0 <= reg < 31, (form.name, inst.pattern))
 
     def test_memory_base_is_never_zero(self):
-        for form in self.census.forms:
-            if not form.memory:
-                continue
-            instances, _ = fs.form_instances(form, seed=3, cap=None)
-            self.assertTrue(instances, form.name)
-            for inst in instances:
-                self.assertGreater(inst.base_reg, 0, form.name)
+        memory_forms = [form for form in self.census.forms if form.memory]
+        self.assertTrue(memory_forms, "the census classified no forms as memory operations")
+        for form in memory_forms:
+            with self.subTest(form=form.name):
+                instances, _ = fs.form_instances(form, seed=3, cap=None)
+                self.assertTrue(instances)
+                for inst in instances:
+                    self.assertGreater(inst.base_reg, 0)
 
     def test_cap_samples_but_keeps_every_pattern_and_bucket(self):
         form = self.forms["addiu"]

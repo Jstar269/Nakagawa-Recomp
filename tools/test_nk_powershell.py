@@ -118,16 +118,24 @@ class CallSiteTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "shortcut helpers are Windows only")
     def test_stage_install(self) -> None:
         calls: list[list[str]] = []
-        link = Path("x.lnk")
-        with mock.patch.object(nk_powershell.shutil, "which", _which({"powershell": "P5"})),              mock.patch.object(stage_install.subprocess, "run", self._ok(calls)):
-            for call in (lambda: stage_install._special_folder("Desktop", "0"),
-                         lambda: stage_install.read_shortcut_app_id(link),
-                         lambda: stage_install.read_shortcut_target(link),
-                         lambda: stage_install.write_shortcut(link, Path("d"))):
-                try:
-                    call()
-                except Exception:  # noqa: BLE001 - only argv[0] is under test
-                    pass
+        outputs = iter((b"  Desktop\r\n", b"  Example.App\r\n", b"  player.exe\r\n", b""))
+
+        def run(command, *, capture_output, env, check):
+            calls.append(list(command))
+            if ".Save()" in command[-1]:
+                Path(env["NK_LNK"]).write_bytes(b"synthetic shortcut")
+            return subprocess.CompletedProcess(command, 0, stdout=next(outputs), stderr=b"")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(nk_powershell.shutil, "which", _which({"powershell": "P5"})), \
+             mock.patch.object(stage_install.subprocess, "run", run):
+            root = Path(tmp)
+            link = root / "example.lnk"
+            self.assertEqual(stage_install.desktop_folder(), Path("Desktop"))
+            self.assertEqual(stage_install.read_shortcut_app_id(link), "Example.App")
+            self.assertEqual(stage_install.read_shortcut_target(link), "player.exe")
+            stage_install.write_shortcut(link, root)
+            self.assertTrue(link.is_file())
         self.assertEqual(len(calls), 4)
         for command in calls:
             self.assertEqual(command[0], "P5")

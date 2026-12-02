@@ -591,7 +591,9 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
 
     def test_every_vendored_directory_has_a_record(self) -> None:
         """Each PROVENANCE.md manifest naming an upstream has a record: a licence text in it, or source_paths into it."""
-        for directory in _vendored_directories():
+        directories = _vendored_directories()
+        self.assertTrue(directories, "no vendored provenance manifests were discovered")
+        for directory in directories:
             relative = directory.relative_to(ROOT).as_posix()
             with self.subTest(directory=relative):
                 self.assertTrue(
