@@ -2406,9 +2406,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeUnsetCallback of the ID that sceGeSetCallback returned gave 0)",
+            "uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): an ID below 0 or at 16 or above is refused with 0x80000100 before the table is touched",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
+            "tests/native/hle_thread_selftest.c:test_ge_unset_callback_refuses_out_of_range_ids",
         ],
-        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); this runtime also returns 0 for an unregistered or out-of-range ID, which no PSP cell records (#341)",
+        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); an ID outside the 16-entry table is refused with 0x80000100 and an unregistered ID inside it returns 0, both following uOFW and recorded by no PSP cell (#341)",
     },
     "h_LockLwMutex": {
         "status": "partial",

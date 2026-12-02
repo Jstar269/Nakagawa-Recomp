@@ -738,6 +738,28 @@ class PublicCiWiringTests(unittest.TestCase):
         harness = (ROOT / "tests" / "native" / "test_fuzz_parsers.c").read_text(encoding="utf-8")
         self.assertIn("static uint64_t s_rng_state = 0x5EEDF007CAFE1234ULL;", harness)
 
+    def test_parser_selftests_run_under_clang_ubsan_trap_mode(self) -> None:
+        """#3523: native_tools runs the parser selftests under clang UBSan in trap mode so
+        pointer-overflow on NULL + 0 (not trapped by gcc UBSan) is caught in CI."""
+        native_tools = _ci_job_blocks()["native_tools"]
+        deps = _ci_step(native_tools, "Install native test dependencies")
+        self.assertIsNotNone(deps)
+        assert deps is not None
+        self.assertRegex("\n".join(deps), r"\bclang\b")
+        step = _ci_step(native_tools, "Run the parser selftests under clang UBSan (trap mode)")
+        self.assertIsNotNone(step, "native_tools must run the parser selftests under clang UBSan")
+        assert step is not None
+        text = "\n".join(step)
+        self.assertIn("make CC=clang", text)
+        self.assertIn('BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-clang-ubsan-build"', text)
+        self.assertIn('FUZZ_SAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all"', text)
+        self.assertIn('DISC_EXPAND_UBSAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all"', text)
+        self.assertRegex(text, r"\bFUZZ_ITERS=[1-9][0-9]*\b")
+        self.assertRegex(text, r"\bfuzz-parsers\b")
+        self.assertNotIn("continue-on-error", text)
+        self.assertEqual([line.strip() for line in step if line.strip().startswith("if:")],
+                         ["if: matrix.part == 'core'"])
+
     def test_ffmpeg_h264_media_selftest_is_wired_in_linux_ci(self) -> None:
         """The vendored H.264 subset must build and execute its real media fixture in CI.
 
@@ -1605,6 +1627,10 @@ _NATIVE_SERIAL_GATES = {
         "run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests",
     "Run the parser mutation fuzzers under ASan and UBSan":
         'run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers',
+    "Run the parser selftests under clang UBSan (trap mode)":
+        'run: make CC=clang -j4 BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-clang-ubsan-build" '
+        'FUZZ_ITERS=5000 FUZZ_SAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" '
+        'DISC_EXPAND_UBSAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" fuzz-parsers',
     "Run title-configured HLE behaviour tests on Linux":
         'PYTHONPATH=tools python -m unittest -v test_hle_title_config_behavior 2>&1 | tee "$log"',
     "Compile GE frontend profiling mode":
@@ -3191,6 +3217,8 @@ class CoverageWiringTests(unittest.TestCase):
         "Reproduce the GLSL shaders with the pinned glslc": "shader bytes, no C",
         "Run the parser mutation fuzzers under ASan and UBSan":
             "sanitizer builds; native-core-tests measures the same harness",
+        "Run the parser selftests under clang UBSan (trap mode)":
+            "clang sanitizer builds; native-core-tests measures the same harness",
         "Configure, build, and test CMake Linux player": "an end-to-end player route",
         "Build the CMake Linux Release configuration": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",

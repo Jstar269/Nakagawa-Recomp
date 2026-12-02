@@ -21220,6 +21220,14 @@
       }
     },
     {
+      "path": "tools/test_lite_pause_pacing.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_llvm_ir.py",
       "classification": "project_authored_attested",
       "evidence": {

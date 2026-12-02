@@ -2227,6 +2227,75 @@ static void test_ge_aa_lines(void) {
     aal_end("aa_line[alpha-flat-shading]");
     aal_check_steep_alpha_msg("aa_line[alpha-flat-shading]", -1, "a coverage alpha is not the rule's");
 
+    /* ge.c's own choices where the measurement is silent (see line_aa_alpha, line_aa_grid and
+     * line_aa_dist in ge.c), held so that a change to one is made on purpose, not by accident:
+     * none of these values is a PSP measurement. */
+    /* the alpha's last unit rounds to the nearest: (100, 50) to (103, 51) puts the centres of
+     * (100, 50) and (102, 50) a third of a pixel off the line, 128 - 256/3 = 42.67 -> 43 */
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    aal_alpha_readout();
+    aal_line(0xFFFFFFFFu, 100.0f, 50.0f, 103.0f, 51.0f);
+    aal_end("aa_line[choice-alpha-rounding]");
+    static const int third[3] = { 43, 128, 43 };
+    for (int i = 0; i < 3; i++)
+        if ((int)(aal_px(100 + i, 50) & 0xFFu) != third[i]) {
+            fprintf(stderr, "aa_line[choice-alpha-rounding]: pixel (%d,50) alpha %u, the rule's %d\n", 100 + i,
+                    aal_px(100 + i, 50) & 0xFFu, third[i]);
+            expect(0, "aa_line[choice-alpha-rounding]", "a coverage alpha is not rounded to the nearest unit");
+            break;
+        }
+    /* a vertex off the 1/16 grid goes to the nearest 1/16: y = 12.34375 (197.5 / 16) is 12.375, so
+     * row 12's centres lie 0.125 off the line, alpha 96 (the triangle snap or truncation: 80) */
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    aal_alpha_readout();
+    aal_line(0xFFFFFFFFu, 100.0f, 12.34375f, 116.0f, 12.34375f);
+    aal_end("aa_line[choice-grid]");
+    for (int x = 100; x < 116; x++)
+        if ((aal_px(x, 12) & 0xFFu) != 96u) {
+            fprintf(stderr, "aa_line[choice-grid]: pixel (%d,12) alpha %u, the rule's 96\n", x, aal_px(x, 12) & 0xFFu);
+            expect(0, "aa_line[choice-grid]", "a vertex off the 1/16 grid is not rounded to the nearest 1/16");
+            break;
+        }
+    /* a line with no length on the grid still has a distance: (100, 60.1875) to itself draws
+     * (100, 60), whose centre lies 0.3125 below the point, alpha 48 */
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    aal_alpha_readout();
+    aal_line(0xFFFFFFFFu, 100.0f, 60.1875f, 100.0f, 60.1875f);
+    aal_end("aa_line[choice-zero-length]");
+    if ((aal_px(100, 60) & 0xFFu) != 48u) {
+        fprintf(stderr, "aa_line[choice-zero-length]: pixel (100,60) alpha %u, the rule's 48\n", aal_px(100, 60) & 0xFFu);
+        expect(0, "aa_line[choice-zero-length]", "a line with no length on the grid lost its distance");
+    }
+    /* a centre more than half a pixel off the line takes alpha 0, not less: on the grid the line
+     * (100, 51.03125) to (116, 50.02) passes (100, 50)'s centre 0.53 below it, and an alpha test
+     * that passes alpha 0 alone draws that pixel */
+    aal_fill(aal_black, 272);
+    aal_begin(1);
+    W(0x22, 1u);
+    W(0xDB, 2u | (0xFFu << 16));                                  /* alpha test: equal to 0 */
+    aal_line(0xFFFFFFFFu, 100.0f, 51.03125f, 116.0f, 50.02f);
+    aal_end("aa_line[choice-alpha-clamp]");
+    if ((aal_px(100, 50) & 0x00FFFFFFu) != 0x00FFFFFFu) {
+        fprintf(stderr, "aa_line[choice-alpha-clamp]: pixel (100,50) is %08x, the rule's alpha 0 draws it\n",
+                aal_px(100, 50));
+        expect(0, "aa_line[choice-alpha-clamp]", "a coverage alpha below 0 was not clamped to 0");
+    }
+    /* 0x25 reads its bit 0 alone, as the other enables do: 2 leaves antialiasing off */
+    aal_fill(aal_black, 272);
+    aal_begin(0);
+    W(0x25, 2u);
+    aal_alpha_readout();
+    aal_steep(0xFFFFFFFFu);
+    aal_end("aa_line[choice-enable-bit]");
+    for (int i = 0; i < AAL_NSTEEP; i++)
+        if ((aal_px(k_aal_steep[i].x, k_aal_steep[i].y) & 0xFFu) != 255u) {
+            expect(0, "aa_line[choice-enable-bit]", "0x25 with bit 0 clear turned antialiasing on");
+            break;
+        }
+
     /* leave the memory this case used as it found it */
     memset(SR_HOST(AAL_FB), 0, 512u * 512u * 4u);
     memset(SR_HOST(AAL_COORD), 0, 512u * 512u * 4u);

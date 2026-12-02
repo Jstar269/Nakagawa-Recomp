@@ -18792,6 +18792,49 @@ static void test_savedata_list_selection(void) {
            "LISTDELETE deletes the row SR_SAVEDATA_LIST_SELECT chose");
     hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
 
+    /* #3473: with no saveNameList, or one that holds no name, saveName's save is the one row,
+     * and the same rule holds: it is deleted only when SR_SAVEDATA_LIST_SELECT names it. */
+    {
+        static const char *const no_names[] = { NULL };
+        char gone[600], slot3[600];
+        snprintf(gone, sizeof(gone), "%s/PSP/SAVEDATA/NKLISTGONE/DATA.BIN", root);
+        snprintf(slot3, sizeof(slot3), "%s/PSP/SAVEDATA/NKLISTSLOT3/DATA.BIN", root);
+        expect(sdt_plant_list(root, "GONE", "GONE", (time_t)1200000000),
+               "a save for the list-less LISTDELETE cells can be planted");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "LISTDELETE with no saveNameList cancels and deletes nothing");
+        sdt_list(6u, 0u, "GONE", no_names);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "LISTDELETE with an empty saveNameList cancels and deletes nothing");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "CANCEL");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT=CANCEL cancels a list-less LISTDELETE");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "SLOT3");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone) &&
+                   nk_platform_file_exists(slot3),
+               "SR_SAVEDATA_LIST_SELECT naming another save cancels a list-less LISTDELETE");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+        sdt_list(6u, 0u, "NOSAVE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110347u,
+               "a list-less LISTDELETE of a save that does not exist reports DELETE_NO_DATA");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "NOSAVE");
+        sdt_list(6u, 0u, "NOSAVE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110347u,
+               "so does one SR_SAVEDATA_LIST_SELECT names");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "GONE");
+        sdt_list(6u, 0u, "GONE", no_names);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT naming saveName deletes it with an empty saveNameList");
+        expect(sdt_plant_list(root, "GONE", "GONE", (time_t)1200000000), "the save is planted again");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT naming saveName deletes it with no saveNameList");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+    }
+
     /* LISTSAVE keeps the entries that have no save: FIRSTEMPTY picks SLOT4. */
     static const char *const save_list[] = { "SLOT1", "SLOT4", "SLOT2", NULL };
     sdt_list(5u /* LISTSAVE */, 7u, "SLOT1", save_list);
@@ -18924,6 +18967,11 @@ static void test_savedata_list_in_window(void) {
     expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
                MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
            "with nobody at the window LISTDELETE still cancels and deletes nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u, 0u, "SLOT1", NULL);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "with nobody at the window a LISTDELETE with no saveNameList cancels too (#3473)");
     sr_hle_test_osk_slot_reset();
 
     /* 1. LISTLOAD: the list waits, the pad moves the cursor, Cross loads the chosen row. */
@@ -19667,6 +19715,8 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                    sdt_run(20u /* ERASE */, "NKFILE", "SLOT") == 0x80110321u &&
                    sdt_files("NKFILE", "SLOT") == 0x80110305u,
                "a file at a save's name is an access error for DELETE, ERASE and FILES, not no data");
+        expect(sdt_run(6u /* LISTDELETE */, "NKFILE", "SLOT") == 0x80110345u,
+               "a file at saveName is an access error for a list-less LISTDELETE too (#3473)");
         sdt_param(3u /* SAVE */, "NKFILE", "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "OVER", 4u);
         MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -19684,6 +19734,9 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
                        sdt_files("NKLINK", "SLOT") == 0x80110305u,
                    "a dangling link at a save's name is an access error for DELETE, ERASE and "
                    "FILES, not no data");
+            expect(sdt_run(6u /* LISTDELETE */, "NKLINK", "SLOT") == 0x80110345u,
+                   "a dangling link at saveName is an access error for a list-less LISTDELETE too "
+                   "(#3473)");
             sdt_param(3u /* SAVE */, "NKLINK", "SLOT", "DATA.BIN");
             fd_guest_copy(SDT_BUF, "OVER", 4u);
             MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -19955,6 +20008,127 @@ static void test_savedata_nested_outputs(void) {
     sdt_root_end(root, old);
 }
 
+/* #3408: a directory read that fails partway is an access error, never a shorter listing. The
+ * seam fails one listing of one directory after a few reads, as a host read error (EIO) on a
+ * flaky disk or card would; the save folders are synthetic. What a PSP returns for a Memory
+ * Stick it cannot read is UNMEASURED; the codes are each mode's access error. */
+extern void sr_savedata_test_dir_read_error(const char *leaf, int listing, int after);
+
+static uint32_t sdt_list_rows(uint32_t max) {
+    sdt_param(11u /* LIST */, "NKRDERR", "", "");
+    memset(SR_HOST_LINEAR(SDT_IDENT), 0x5a, 72u * 4u);
+    MEM_W32(SDT_IDLIST + 0u, max);
+    MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
+    MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
+    MEM_W32(SDT_PARAM + 0x5f4u, SDT_IDLIST);
+    return sr_savedata_execute(SDT_PARAM);
+}
+
+/* SIZES of NKRDERRSLOT1 through msData, its used-space words preset to 0x5a. */
+static uint32_t sdt_sizes_slot1(void) {
+    sdt_param(8u /* SIZES */, "NKRDERR", "", "");
+    memset(SR_HOST_LINEAR(SDT_BLOBS), 0x5a, 64u);
+    fd_guest_copy(SDT_BLOBS + 0u, "NKRDERR", 8u);
+    fd_guest_copy(SDT_BLOBS + 16u, "SLOT1", 6u);
+    MEM_W32(SDT_PARAM + 0x5d4u, SDT_BLOBS);
+    return sr_savedata_execute(SDT_PARAM);
+}
+
+static void test_savedata_directory_read_error(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_dir_read";
+    static const char *const any[] = { "<>", NULL };
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+
+    /* No PSP/SAVEDATA is no save at all: LIST stays an empty success, not an error. */
+    expect(sdt_list_rows(4u) == 0u && MEM_R32(SDT_IDLIST + 4u) == 0u,
+           "LIST on a Memory Stick with no PSP/SAVEDATA finds no save and succeeds");
+    /* A PSP/SAVEDATA that is there but is no directory (save_dir_state -1) cannot be listed: an
+     * access error, not an empty list. */
+    {
+        char psp[512], file[600];
+        snprintf(psp, sizeof(psp), "%s/PSP", root);
+        snprintf(file, sizeof(file), "%s/PSP/SAVEDATA", root);
+        nk_platform_mkdir_p(psp);
+        expect(sdt_write(file, "FILE", 4u), "a regular file can be planted at PSP/SAVEDATA");
+        expect(sdt_list_rows(4u) == 0x80110305u && MEM_R32(SDT_IDLIST + 4u) == 0xdeadbeefu &&
+                   MEM_R8(SDT_IDENT) == 0x5au,
+               "LIST with a regular file at PSP/SAVEDATA is LOAD_ACCESS_ERROR and writes nothing");
+        expect(remove(file) == 0, "the file at PSP/SAVEDATA is removed again");
+    }
+
+    static const char *const slots[] = { "NKRDERRSLOT1", "NKRDERRSLOT2", "NKRDERRSLOT3" };
+    int planted = 1;
+    for (int i = 0; i < 3; i++)
+        planted = planted && sdt_plant_sfo(root, slots[i], 0u) &&
+                  sdt_plant(root, slots[i], "DATA.BIN", "DATA");
+    planted = planted && sdt_plant(root, "NKRDERRSLOT1", "EXTRA.BIN", "EXTRA") &&
+              sdt_plant_sfo(root, "NKLISTANY", 0u) && sdt_plant(root, "NKLISTANY", "DATA.BIN", "ANY");
+    expect(planted, "four synthetic saves are planted");
+
+    /* LIST: the read of PSP/SAVEDATA fails after 3 reads, partway through its entries. */
+    expect(sdt_list_rows(4u) == 0u && MEM_R32(SDT_IDLIST + 4u) == 3u,
+           "LIST with no read error finds the three saves");
+    sr_savedata_test_dir_read_error("SAVEDATA", 0, 3);
+    expect(sdt_list_rows(4u) == 0x80110305u && MEM_R32(SDT_IDLIST + 4u) == 0xdeadbeefu &&
+               MEM_R8(SDT_IDENT) == 0x5au,
+           "LIST whose save folder read fails partway is LOAD_ACCESS_ERROR and writes nothing");
+
+    /* FILES: listing 0 of the save is the recovery scan, listing 1 the file listing. */
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    expect(sdt_files("NKRDERR", "SLOT1") == 0u && MEM_R32(SDT_FILELIST + 16u) == 2u &&
+               MEM_R32(SDT_FILELIST + 20u) == 1u,
+           "FILES with no read error lists the save's two data files and its PARAM.SFO");
+    sr_savedata_test_dir_read_error("NKRDERRSLOT1", 0, 2);
+    expect(sdt_files("NKRDERR", "SLOT1") == 0x80110305u && sdt_files_counts_are(0u),
+           "FILES whose recovery scan fails partway is LOAD_ACCESS_ERROR with no file listed");
+    sr_savedata_test_dir_read_error("NKRDERRSLOT1", 1, 3);
+    expect(sdt_files("NKRDERR", "SLOT1") == 0x80110305u && sdt_files_counts_are(0u),
+           "FILES whose file listing fails partway is LOAD_ACCESS_ERROR with no file listed");
+
+    /* SIZES: listing 1 of the save is the one that counts its files. */
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 3u,
+           "SIZES with no read error counts the save's three clusters");
+    sr_savedata_test_dir_read_error("NKRDERRSLOT1", 1, 3);
+    expect(sdt_sizes_slot1() == 0x801103c5u && MEM_R32(SDT_BLOBS + 36u) == 0x5a5a5a5au,
+           "SIZES whose file listing fails partway is SIZES_ACCESS_ERROR, not a smaller size");
+
+    /* A "<>" list entry needs the whole save folder listing. */
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", any);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u && !strcmp(sdt_loaded(), "ANY"),
+           "LISTLOAD of a \"<>\" entry with no read error loads the save it finds");
+    sr_savedata_test_dir_read_error("SAVEDATA", 0, 2);
+    sdt_list(4u, 1u, "", any);
+    expect(sr_savedata_execute(SDT_PARAM) == 0x80110305u && sdt_loaded()[0] == 0,
+           "LISTLOAD of a \"<>\" entry whose save folder read fails is LOAD_ACCESS_ERROR, not "
+           "LOAD_NO_DATA, and loads nothing");
+    /* The refusal is each list mode's own access error: LISTSAVE no longer saves to saveName, and
+     * LISTDELETE no longer answers DELETE_NO_DATA. */
+    {
+        char made[600], kept[600];
+        snprintf(made, sizeof(made), "%s/PSP/SAVEDATA/NKLISTNEW", root);
+        snprintf(kept, sizeof(kept), "%s/PSP/SAVEDATA/NKLISTANY/DATA.BIN", root);
+        sr_savedata_test_dir_read_error("SAVEDATA", 0, 2);
+        sdt_list(5u /* LISTSAVE */, 1u /* FIRSTLIST */, "NEW", any);
+        fd_guest_copy(SDT_BUF, "NEW", 3u);
+        MEM_W32(SDT_PARAM + 0x7cu, 3u);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110385u && !nk_platform_dir_exists(made),
+               "LISTSAVE of a \"<>\" entry whose save folder read fails is SAVE_ACCESS_ERROR and "
+               "writes no save");
+        sr_savedata_test_dir_read_error("SAVEDATA", 0, 2);
+        sdt_list(6u /* LISTDELETE */, 1u, "", any);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110345u && nk_platform_file_exists(kept),
+               "LISTDELETE of a \"<>\" entry whose save folder read fails is DELETE_ACCESS_ERROR, "
+               "not DELETE_NO_DATA, and deletes nothing");
+    }
+
+    sr_savedata_test_dir_read_error(NULL, 0, 0);
+    sdt_root_end(root, old);
+}
+
 /* #1386 against PSPAutotests tests/utility/dialog/{status,sizes}.expected (hrydgard/pspautotests
  * master, recorded on a PSP): message dialog sizes and wrong-state results, a busy slot reported
  * before a bad size, and the message dialog's default button. */
@@ -20061,13 +20235,13 @@ static void test_osk_nested_ranges(void) {
  * and sharing have no capture of their own (PSPAutotests utility/dialog measures message and
  * savedata, #363 the OSK); each refuses Update and ShutdownStart at NONE and a repeated
  * ShutdownStart, as every measured type does. Their refusals during INIT and RUNNING are
- * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). */
+ * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install never
+ * reaches FINISHED: its first Update while RUNNING stops the run by name
+ * (test_gamedata_install_update_stops_by_name, #3387). */
 static void test_utility_dialog_wrong_states_unmeasured_types(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilityNetconf", NID_NETCONF_DIALOG_INIT, NID_NETCONF_DIALOG_UPDATE,
           NID_NETCONF_DIALOG_STATUS, NID_NETCONF_DIALOG_SHUTDOWN },
-        { "sceUtilityGamedataInstall", NID_GAMEDATA_DIALOG_INIT, NID_GAMEDATA_DIALOG_UPDATE,
-          NID_GAMEDATA_DIALOG_STATUS, NID_GAMEDATA_DIALOG_SHUTDOWN },
         { "sceUtilityGameSharing", NID_SHARING_DIALOG_INIT, NID_SHARING_DIALOG_UPDATE,
           NID_SHARING_DIALOG_STATUS, NID_SHARING_DIALOG_SHUTDOWN },
     };
@@ -40988,6 +41162,68 @@ static void test_ge_depth_bounds_and_through_z_match_psp(void) {
            "a NaN z that stores 0 fails exactly the znan cell");
 }
 
+/* sceGeUnsetCallback refuses an id outside its 16-entry table with 0x80000100, negative ids
+ * included, before it touches the table, and clears an id inside it, registered or not, with
+ * 0 (uofw f7b06231 src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED; PPSSPP's sceGeUnsetCallback
+ * refuses the same ids with the same code). A refused id leaves the registered callbacks as
+ * they were: the next sceGeSetCallback still skips them. */
+static void test_ge_unset_callback_refuses_out_of_range_ids(void) {
+    CpuState cpu;
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    const uint32_t cb_struct = 0x08920000u;
+    for (uint32_t off = 0; off < 16u; off += 4u) MEM_W32(cb_struct + off, 0);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    const uint32_t first = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    const uint32_t second = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    expect(first < 16u && second < 16u && first != second,
+           "two sceGeSetCallback registrations return two distinct ids below 16");
+
+    static const uint32_t refused[] = {16u, 17u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu};
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = refused[i];
+        const uint32_t rc = sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+        snprintf(msg, sizeof msg,
+                 "sceGeUnsetCallback(%d) is refused with 0x80000100 (uofw), got 0x%08x",
+                 (int32_t)refused[i], rc);
+        expect(rc == 0x80000100u, msg);
+    }
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    const uint32_t third = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    expect(third < 16u && third != first && third != second,
+           "after the refused unsets both registered ids stay taken");
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 15u;
+    const uint32_t free_rc = sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    snprintf(msg, sizeof msg,
+             "sceGeUnsetCallback(15), in range and not registered, returns 0, got 0x%08x", free_rc);
+    expect(free_rc == 0u, msg);
+
+    const uint32_t held[] = {first, second, third};
+    for (size_t i = 0; i < sizeof held / sizeof held[0]; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = held[i];
+        expect(sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK) == 0u,
+               "sceGeUnsetCallback of a registered id returns 0 (PSP-NULLCODE-001)");
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    expect(sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK) == (first < second ? first : second),
+           "an unset id is free for the next sceGeSetCallback");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = (first < second ? first : second);
+    (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+}
+
 static void test_ge_guest_sentinel(void) {
     CpuState cpu;
     reset_fixture();
@@ -45040,6 +45276,33 @@ static void test_ge_block_transfer_span_atomicity(void) {
                s_gpu_dirty_bytes == 4u,
            "a valid two-row transfer reports each completed destination row");
 
+    /* The same rectangle two pixels wide: row 0 lies inside the arena and row 1, which starts
+     * inside it, ends 4 bytes past the end. The whole rectangle is refused and named before any
+     * write (#3474's ge_transfer_rect checks the last row's end, not only its start). */
+    MEM_W32((SR_GUEST_RAM_END - 0x1004u), 0x5a5a5a5au);
+    MEM_W32((SR_GUEST_RAM_END - 0x4u), 0x6b6b6b6bu);
+    memcpy(past_ram, &(uint32_t){0x7c7c7c7cu}, 4u);
+    {
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        char log[1024] = {0};
+        int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        gpu_dirty_reset();
+        (void)ge_transfer_enqueue(0x08030000u, 8u, 0u, 0u,
+                                  (SR_GUEST_RAM_END - 0x1010u), 1024u, 3u, 0u,
+                                  2u, 2u, 4u);
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        uint32_t past_end = 0u;
+        memcpy(&past_end, past_ram, 4u);
+        expect(capturing && strstr(log, "ge_block_transfer: invalid rectangle") != NULL,
+               "a rectangle whose last row ends past the arena is skipped and named");
+        expect(MEM_R32((SR_GUEST_RAM_END - 0x1004u)) == 0x5a5a5a5au &&
+                   MEM_R32((SR_GUEST_RAM_END - 0x4u)) == 0x6b6b6b6bu && past_end == 0x7c7c7c7cu,
+               "a last row ending past the arena writes no row and no byte past the arena");
+        expect(s_gpu_dirty_calls == 0u,
+               "a rectangle whose last row ends past the arena reports nothing dirty");
+    }
+
     /* PSP transfers permit width greater than stride; the rows overlap in the
      * bounding span but remain a valid, fully contained memory shape. */
     for (uint32_t i = 0; i < 48u; i++) {
@@ -45270,6 +45533,129 @@ static void test_ge_block_transfer_span_atomicity(void) {
     g_mem_base = saved_base;
     g_mem = saved_base + FIXTURE_RAM_BACKING_OFFSET;
     free(scratch);
+}
+
+static unsigned s_mirror_xfer_offers;
+
+/* A GPU blit hook that counts what it is offered and declines it, so the CPU copy runs. */
+static int mirror_stub_xfer(uint32_t startdata) {
+    (void)startdata;
+    s_mirror_xfer_offers++;
+    return 0;
+}
+
+static const GeGpuHooks s_mirror_xfer_hooks = {
+    .vram_dirty = selftest_vram_dirty_hook,
+    .xfer = mirror_stub_xfer,
+};
+
+/* #3474: a block transfer whose destination runs from VRAM into the 0x04200000 mirror (the
+ * rectangle Elite Squadron's first match sends: 0x041fdf00, stride 128, 128x17, 32-bit) was
+ * skipped whole. Its last row ends 0x100 bytes into the mirror. Each byte must land where a
+ * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
+ * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
+ * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
+ * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+static void test_ge_block_transfer_vram_mirror(void) {
+    const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    for (uint32_t i = 0; i < w * h; i++) MEM_W32(src + i * 4u, 0x5a000001u ^ (i * 0x00010203u));
+    for (uint32_t o = 0; o < h * pitch; o += 4u) MEM_W32(dst + o, 0xa5a5a5a5u);
+    for (uint32_t o = 0; o < 0x100u; o += 4u) MEM_W32(0x04000000u + o, 0xc3c3c3c3u);
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[2048] = {0};
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    gpu_dirty_reset();
+    (void)ge_transfer_enqueue(src, w, 0u, 0u, dst, w, 0u, 0u, w, h, 4u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+    int guest_ok = 1, physical_ok = 1, start_kept = 1;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            if (MEM_R32(dst + y * pitch + x * 4u) != MEM_R32(src + (y * w + x) * 4u)) guest_ok = 0;
+    const uint32_t tail = src + w * h * 4u - 0x100u;   /* the source bytes past 0x04200000 */
+    for (uint32_t o = 0; o < 0x100u; o += 4u) {
+        if (MEM_R32(0x04000000u + (o ^ 0x2040u)) != MEM_R32(tail + o)) physical_ok = 0;
+        if (MEM_R32(0x04000000u + o) != 0xc3c3c3c3u) start_kept = 0;
+    }
+    expect(capturing && !strstr(log, "ge_block_transfer") && !strstr(log, "VRAM_MIRROR_BULK_UNSUPPORTED"),
+           "a block transfer into the 0x04200000 mirror is carried out, not skipped and named");
+    expect(guest_ok, "every byte of a transfer into the 0x04200000 mirror reads back at its guest address");
+    expect(physical_ok, "the bytes past 0x04200000 land at physical offset o ^ 0x2040");
+    expect(start_kept, "the start of VRAM keeps its bytes: the tail is not wrapped to 0x04000000");
+    expect(s_gpu_dirty_calls != 0u, "the transfer into the mirror reports its destination dirty");
+
+    const uint32_t views[2] = { 0x04201f00u, 0x04603040u }, out = 0x08310000u;
+    for (uint32_t v = 0; v < 2u; v++) {
+        for (uint32_t i = 0; i < 64u * 4u; i++) {
+            MEM_W32(views[v] + i * 4u, 0x3c000001u ^ (i * 0x01000193u) ^ (v << 20));
+            MEM_W32(out + i * 4u, 0u);
+        }
+        (void)ge_transfer_enqueue(views[v], 64u, 0u, 0u, out, 64u, 0u, 0u, 64u, 4u, 4u);
+        int same = 1;
+        for (uint32_t i = 0; i < 64u * 4u; i++)
+            if (MEM_R32(out + i * 4u) != MEM_R32(views[v] + i * 4u)) same = 0;
+        expect(same, v == 0u ? "a transfer from the 0x04200000 view copies what scalar loads there read"
+                             : "a transfer from the 0x04600000 view copies what scalar loads there read");
+    }
+
+    /* A whole 1024-pixel, 32-bit row (the largest a transfer has) into the 0x04200000 view is
+     * staged in one piece and lands at its guest addresses. */
+    const uint32_t wide = 0x04220000u;
+    for (uint32_t i = 0; i < 1024u; i++) {
+        MEM_W32(src + i * 4u, 0x69000001u ^ (i * 0x00010001u));
+        MEM_W32(wide + i * 4u, 0u);
+    }
+    (void)ge_transfer_enqueue(src, 1024u, 0u, 0u, wide, 1024u, 0u, 0u, 1024u, 1u, 4u);
+    int wide_ok = 1;
+    for (uint32_t i = 0; i < 1024u; i++)
+        if (MEM_R32(wide + i * 4u) != MEM_R32(src + i * 4u)) wide_ok = 0;
+    expect(wide_ok, "a 1024-pixel 32-bit row into the 0x04200000 view is copied whole");
+
+    /* The GPU-side blit (s_gpu->xfer) addresses VRAM by the offset within its 2 MiB, not where a
+     * swizzled view puts the bytes, so a transfer that touches one is never offered to it: not
+     * the #3474 rectangle, and not one that stays inside one 64-byte block of the 0x04200000
+     * view or one 32-byte block of the 0x04600000 view, which one host pointer can cover. A
+     * plain-view VRAM transfer still is. The stub declines each, so the CPU copy runs. */
+    static const struct {
+        uint32_t src, src_stride, dst, dst_stride, w, h;
+        unsigned offers;
+        const char *what;
+    } blit[] = {
+        { 0x04100000u, 16u, 0x04110000u, 16u, 16u, 1u, 1u,
+          "a plain-view VRAM transfer is offered to the GPU blit" },
+        { 0x08300000u, 128u, 0x041fdf00u, 128u, 128u, 17u, 0u,
+          "the #3474 rectangle into the 0x04200000 mirror is not offered to the GPU blit" },
+        { 0x04200000u, 16u, 0x04210000u, 16u, 16u, 1u, 0u,
+          "a 64-byte transfer inside one block of the 0x04200000 view is not offered to the GPU blit" },
+        { 0x04600000u, 8u, 0x04610000u, 8u, 8u, 1u, 0u,
+          "a 32-byte transfer inside one block of the 0x04600000 view is not offered to the GPU blit" },
+        { 0x04100000u, 16u, 0x04200040u, 16u, 16u, 1u, 0u,
+          "a plain-view source into one block of the 0x04200000 view is not offered to the GPU blit" },
+    };
+    ge_set_gpu_hooks(&s_mirror_xfer_hooks);
+    for (size_t k = 0; k < sizeof blit / sizeof blit[0]; k++) {
+        const uint32_t row = blit[k].w * 4u;
+        for (uint32_t y = 0; y < blit[k].h; y++)
+            for (uint32_t x = 0; x < row; x += 4u) {
+                MEM_W32(blit[k].src + y * blit[k].src_stride * 4u + x, 0x4b000001u ^ ((y << 16) | x) ^ (uint32_t)k);
+                MEM_W32(blit[k].dst + y * blit[k].dst_stride * 4u + x, 0u);
+            }
+        s_mirror_xfer_offers = 0u;
+        (void)ge_transfer_enqueue(blit[k].src, blit[k].src_stride, 0u, 0u, blit[k].dst, blit[k].dst_stride,
+                                  0u, 0u, blit[k].w, blit[k].h, 4u);
+        int copied = 1;
+        for (uint32_t y = 0; y < blit[k].h; y++)
+            for (uint32_t x = 0; x < row; x += 4u)
+                if (MEM_R32(blit[k].dst + y * blit[k].dst_stride * 4u + x) !=
+                    MEM_R32(blit[k].src + y * blit[k].src_stride * 4u + x))
+                    copied = 0;
+        expect(s_mirror_xfer_offers == blit[k].offers && copied, blit[k].what);
+    }
+    ge_set_gpu_hooks(NULL);
+    sr_hle_test_ge_lists_reset();
 }
 
 
@@ -76003,6 +76389,14 @@ static void texdump_stop_probe(void) {
     fclose(f);
 }
 
+/* The gamedata route's run-end probe: the result word of the dialog's block when the run ended. */
+static void gamedata_stop_probe(void) {
+    FILE *f = fopen(s_texdump_probe, "wb");
+    if (!f) return;
+    fprintf(f, "result=0x%08x\n", (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
+    fclose(f);
+}
+
 static int run_texdump_stop_child(const char *arg) {
     char route[16], log[MAX_PATH];
     const char *colon = strchr(arg, ':');
@@ -76091,6 +76485,40 @@ static int run_texdump_stop_child(const char *arg) {
         sr_display_advance_vcount(1u);
         (void)display_set(0x04000000u, 512, 3, 1);
         sr_vblank_tick();
+    } else if (strcmp(route, "gamedata") == 0 || strcmp(route, "gamedata-update") == 0) {
+        /* #3387: let a vblank end INIT, then exercise both GetStatus-first and Update-first
+         * polling. The parent prepared the Memory Stick. */
+        char ms[MAX_PATH], events[MAX_PATH];
+        const char *root = colon + 1;
+        if (snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
+            snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
+                (int)sizeof(events))
+            return 96;
+        hle_test_setenv("SR_MEMSTICK", ms);
+        hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+        sr_texdump_exit_hook(gamedata_stop_probe);
+        CpuState cpu;
+        utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+        if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u ||
+            utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u)
+            return 95;
+        /* utility_status delivered the vblank. Only the GetStatus-first route polls again. */
+        if (strcmp(route, "gamedata") == 0 &&
+            utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u)
+            return 95;
+        /* InitStart cleared the result word; any later write by the dialog replaces this. */
+        MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
+        const uint32_t update = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+        /* Reached only when the Update came back: poll as a title does and report what it reads. */
+        uint32_t status = 2u;
+        for (int k = 0; k < 8 && status == 2u; k++) {
+            (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+            status = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+        }
+        fprintf(stderr, "GAMEDATA_UPDATE_RETURNED update=0x%08x status=%u result=0x%08x\n",
+                (unsigned)update, (unsigned)status,
+                (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
+        fflush(stderr);
     } else if (strcmp(route, "regfull") == 0) {
         /* Synthetic NIDs no table uses, past HLE_CAP: each one the registry cannot hold is
          * named as it is refused (audit 2026-11-17, F-dc2bea8c). Not a stop: returns 0. */
@@ -76205,6 +76633,114 @@ static void test_fbdump_exits_after_a_nextframe_flip(const char *self) {
            "exits with the policy status (1: nothing published)");
     expect(pf != NULL, "the SR_FBDUMP exit after a NEXTFRAME flip goes through the run end "
                        "(the texture dump's finish ran)");
+}
+
+/* Every directory and file under the open directory d (at dir), with each file's bytes, appended
+ * to out in readdir order. Each entry is opened once and described from that handle, never
+ * checked by path first (CodeQL cpp/toctou-race-condition). */
+static void gamedata_tree_walk(DIR *d, const char *dir, const char *rel, char *out, size_t cap) {
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char path[MAX_PATH], sub[MAX_PATH];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= (int)sizeof(path) ||
+            snprintf(sub, sizeof(sub), "%s/%s", rel, de->d_name) >= (int)sizeof(sub))
+            continue;
+        size_t len = strlen(out);
+        DIR *sd = opendir(path);
+        if (sd) {
+            snprintf(out + len, cap - len, "D %s\n", sub);
+            gamedata_tree_walk(sd, path, sub, out, cap);
+            closedir(sd);
+            continue;
+        }
+        FILE *f = fopen(path, "rb");
+        struct stat st;
+        if (!f || fstat(fileno(f), &st) != 0) {
+            /* Still listed, so an entry that appears unreadable is a difference too. */
+            snprintf(out + len, cap - len, "F %s unreadable\n", sub);
+            if (f) fclose(f);
+            continue;
+        }
+        snprintf(out + len, cap - len, "F %s %ld:", sub, (long)st.st_size);
+        len = strlen(out);
+        if (len + 1u < cap) {
+            len += fread(out + len, 1, cap - len - 1u, f);
+            out[len] = '\0';
+        }
+        fclose(f);
+        len = strlen(out);
+        if (len + 1u < cap) { out[len] = '\n'; out[len + 1u] = '\0'; }
+    }
+}
+
+/* Every directory and file under dir, with each file's bytes, appended to out in readdir order. */
+static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, size_t cap) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    gamedata_tree_walk(d, dir, rel, out, cap);
+    closedir(d);
+}
+
+/* #3387: sceUtilityGamedataInstall no longer reports an install it did not perform. A gamedata
+ * install dialog that reached RUNNING used to finish with result 0 at its next Updates, after
+ * creating PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR. Now the Update that would
+ * start the install stops the run by name (status 7) on the production NID path: the guest never
+ * gets an answer, the block's result word is never written, the Memory Stick is byte for byte as
+ * it was, and the named line and the semantic-boundary event appear once each. */
+static void test_gamedata_install_update_stops_by_name(const char *self, const char *route) {
+    static char text[65536], before[8192], after[8192];
+    char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
+        log[MAX_PATH], leftover[MAX_PATH];
+    if (!hle_scratch_root(root, sizeof(root)) ||
+        snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
+        snprintf(marker, sizeof(marker), "%s/MARKER.BIN", ms) >= (int)sizeof(marker) ||
+        snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
+            (int)sizeof(events) ||
+        !texdump_stop_paths(probe, log, sizeof(probe), root, route)) {
+        expect(0, "gamedata install stop: the selftest knows its scratch root");
+        return;
+    }
+    /* A Memory Stick holding one file, and nothing left from an earlier run. */
+    if (snprintf(leftover, sizeof(leftover), "%s/PSP/SAVEDATA", ms) < (int)sizeof(leftover))
+        rmdir(leftover);
+    if (snprintf(leftover, sizeof(leftover), "%s/PSP", ms) < (int)sizeof(leftover))
+        rmdir(leftover);
+    nk_platform_mkdir_p(ms);
+    FILE *m = fopen(marker, "wb");
+    if (m) {
+        fputs("on the stick before the install\n", m);
+        fclose(m);
+    }
+    remove(events);
+    before[0] = after[0] = '\0';
+    gamedata_tree_snapshot(ms, "ms0:", before, sizeof(before));
+
+    const int status = run_end_child(self, root, route, text, sizeof(text));
+    gamedata_tree_snapshot(ms, "ms0:", after, sizeof(after));
+    char probed[256], logged[1024];
+    (void)run_end_read_file(probe, probed, sizeof(probed));
+    (void)run_end_read_file(events, logged, sizeof(logged));
+
+    expect(m != NULL && strstr(before, "F ms0:/MARKER.BIN") != NULL,
+           "gamedata install stop: the Memory Stick fixture holds its one file");
+    expect(status == 7,
+           "sceUtilityGamedataInstallUpdate while RUNNING stops the run (status 7) instead of "
+           "reporting an install it did not perform");
+    expect(strstr(text, "GAMEDATA_UPDATE_RETURNED") == NULL,
+           "the guest never gets an answer from the install Update: no FINISHED, no result");
+    expect(strcmp(probed, "result=0xdeadbeef\n") == 0,
+           "the gamedata block's result word is never written: no success (0) reaches the guest");
+    expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
+                                   "would install PSP_GAME/INSDIR") == 1,
+           "the refused install is named once in the log");
+    expect(count_occurrences(logged, "BOOT_EVENT phase=stop reason=semantic-boundary "
+                                     "boundary=gamedata-install-unmeasured issue=3387\n") == 1,
+           "the stop writes the player's semantic-boundary event line once");
+    expect(strcmp(before, after) == 0,
+           "the gamedata install stop leaves the Memory Stick byte for byte unchanged: no "
+           "PSP/SAVEDATA directory, no PARAM.SFO, no file");
+    remove(events);
 }
 
 static void test_texdump_finished_by_run_stops(const char *self) {
@@ -76701,6 +77237,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_commit_faults();
     test_savedata_nested_outputs();
+    test_savedata_directory_read_error();
     test_utility_dialog_measured_states();
     test_osk_nested_ranges();
     test_utility_dialog_wrong_states_unmeasured_types();
@@ -76777,6 +77314,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_under_psp_callback_dispatch();
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
+    test_ge_unset_callback_refuses_out_of_range_ids();
     test_hle_hot_log_switches_are_cached();
     test_ge_consumed_list_ignores_late_stall_address();
     test_ge_stall_alias_across_call_return();
@@ -76790,6 +77328,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_mip_cells_match_psp();
     test_ge_clut_mip_cells_match_psp();
     test_ge_block_transfer_span_atomicity();
+    test_ge_block_transfer_vram_mirror();
     test_ge_depth_span_stays_inside_vram();
     test_ge_replay_restore_reloads_depth_from_vram();
     test_ge_reads_vram_under_the_status_word();
@@ -76990,6 +77529,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_registry_full_is_named(argc > 0 ? argv[0] : NULL);
     test_watchdog_stop_runs_the_run_end(argc > 0 ? argv[0] : NULL);
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
+    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata");
+    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata-update");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();

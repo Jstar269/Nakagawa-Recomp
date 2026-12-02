@@ -526,7 +526,42 @@ static void free_names(char **names, size_t count) {
 /* Directory listing and status by path. Every path here starts with the Memory Stick root,
  * which is UTF-8 on every host (sr_ms0_root). Windows' narrow CRT calls would read it in the
  * ANSI code page, so a root with a character outside ASCII (a user name in a per-user path)
- * would name another folder or none; that host lists and stats through the wide calls. */
+ * would name another folder or none; that host lists and stats through the wide calls.
+ *
+ * A listing ends at sd_host_dir_next's NULL. A read that fails partway also returns NULL, with
+ * the host's errno in SdHostDir.error, so a caller tells a complete listing from a short one and
+ * never takes the short one for the whole directory (#3408). */
+
+/* Test builds only: a directory read that fails partway (#3408). The listing number `listing`
+ * (0 the next one) of a directory whose last path component is `leaf` fails after `after`
+ * reads, "." and ".." included: the read returns NULL with errno EIO, as a host read that fails
+ * does. A NULL leaf turns it off. */
+#ifdef SR_HLE_THREAD_SELFTEST
+static char s_sd_dir_fault_leaf[64];
+static int s_sd_dir_fault_listing, s_sd_dir_fault_after;
+void sr_savedata_test_dir_read_error(const char *leaf, int listing, int after) {
+    snprintf(s_sd_dir_fault_leaf, sizeof(s_sd_dir_fault_leaf), "%s", leaf ? leaf : "");
+    s_sd_dir_fault_listing = listing;
+    s_sd_dir_fault_after = after;
+}
+/* The read after which a listing of `path` fails, or -1. */
+static int sd_dir_fault_arm(const char *path) {
+    const char *leaf = strrchr(path, '/');
+    leaf = leaf ? leaf + 1 : path;
+    if (!s_sd_dir_fault_leaf[0] || strcmp(leaf, s_sd_dir_fault_leaf) != 0) return -1;
+    return s_sd_dir_fault_listing-- == 0 ? s_sd_dir_fault_after : -1;
+}
+/* 1, with errno EIO, when the read about to be made is the one that fails. */
+static int sd_dir_fault_due(int fault_after, int *reads) {
+    if (fault_after < 0 || (*reads)++ < fault_after) return 0;
+    errno = EIO;
+    return 1;
+}
+#else
+#define sd_dir_fault_arm(path) (-1)
+#define sd_dir_fault_due(fault_after, reads) 0
+#endif
+
 #ifdef _WIN32
 static wchar_t *sd_wide_path(const char *path) {
     int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
@@ -540,26 +575,37 @@ static wchar_t *sd_wide_path(const char *path) {
 
 typedef struct SdHostDir {
     _WDIR *d;
+    int error;                      /* errno of a read that failed, 0 */
+    int fault_after, reads;         /* the test seam above */
     char name[MAX_PATH * 3 + 1];
 } SdHostDir;
 
 static int sd_host_dir_open(SdHostDir *h, const char *path) {
     wchar_t *wpath = sd_wide_path(path);
+    h->error = 0;
+    h->fault_after = sd_dir_fault_arm(path);
+    h->reads = 0;
     h->d = wpath ? _wopendir(wpath) : NULL;
     free(wpath);
     return h->d != NULL;
 }
 
 /* The next entry's name in UTF-8; a name that is not valid UTF-16 names no file a UTF-8 path
- * can reach and is passed over. NULL at the end. */
+ * can reach and is passed over. NULL at the end, or with h->error set when the read fails:
+ * MinGW's _wreaddir clears errno and leaves it 0 at the end of the directory
+ * (ERROR_NO_MORE_FILES), and leaves the CRT's errno for any other failure. */
 static const char *sd_host_dir_next(SdHostDir *h) {
-    struct _wdirent *de;
-    while ((de = _wreaddir(h->d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct _wdirent *de = sd_dir_fault_due(h->fault_after, &h->reads) ? NULL : _wreaddir(h->d);
+        if (!de) {
+            h->error = errno;
+            return NULL;
+        }
         if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, de->d_name, -1, h->name,
                                 (int)sizeof(h->name), NULL, NULL) > 0)
             return h->name;
     }
-    return NULL;
 }
 
 static void sd_host_dir_close(SdHostDir *h) {
@@ -580,15 +626,24 @@ static int sd_host_stat(const char *path, int *is_dir, int64_t *mtime) {
 #else
 typedef struct SdHostDir {
     DIR *d;
+    int error;                      /* errno of a read that failed, 0 */
+    int fault_after, reads;         /* the test seam above */
 } SdHostDir;
 
 static int sd_host_dir_open(SdHostDir *h, const char *path) {
+    h->error = 0;
+    h->fault_after = sd_dir_fault_arm(path);
+    h->reads = 0;
     h->d = opendir(path);
     return h->d != NULL;
 }
 
+/* The next entry's name. NULL at the end, or with h->error set when the read fails: readdir
+ * returns NULL for both and sets errno only for a failure. */
 static const char *sd_host_dir_next(SdHostDir *h) {
-    struct dirent *de = readdir(h->d);
+    errno = 0;
+    struct dirent *de = sd_dir_fault_due(h->fault_after, &h->reads) ? NULL : readdir(h->d);
+    if (!de) h->error = errno;
     return de ? de->d_name : NULL;
 }
 
@@ -639,6 +694,11 @@ static int savedata_sorted_names(const char *dir, char ***names_out, size_t *cou
         if (!copy) { ok = 0; break; }
         memcpy(copy, entry, len + 1u);
         names[count++] = copy;
+    }
+    if (ok && d.error) {
+        fprintf(stderr, "savedata: reading the directory %s failed after %zu names (errno=%d); "
+                "refusing a short listing\n", dir, count, d.error);
+        ok = 0;
     }
     sd_host_dir_close(&d);
     if (!ok) {
@@ -1279,6 +1339,12 @@ static int sd_scan(SavedataDir *d, char names[][40], int cap, int *has_prev) {
         const size_t len = strlen(entry);
         if (n < cap && len < 40u) memcpy(names[n++], entry, len + 1u);
         else n = cap + 1;               /* more than the scan holds: the caller fails closed */
+    }
+    if (dd.error) {
+        /* A short scan could miss a stage or prev file, so it is no scan (#3408). */
+        fprintf(stderr, "savedata: reading the directory %s failed (errno=%d); its bookkeeping "
+                "files cannot be checked\n", d->dir, dd.error);
+        n = -1;
     }
     sd_host_dir_close(&dd);
     return n;
@@ -2513,7 +2579,14 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
     const char **rows = NULL;
     int64_t *times = NULL;
     size_t gl = strlen(game);
-    if (gl && savedata_sorted_names(root, &names, &name_count) && name_count) {
+    /* No PSP/SAVEDATA is no save at all. One that is there, or may be, but cannot be listed in
+     * full is an access error, never a shorter list (#3408); the game's buffers are untouched. */
+    if (gl && !savedata_sorted_names(root, &names, &name_count) && save_dir_state(root) != 0) {
+        fprintf(stderr, "savedata: LIST refused: the save folder %s could not be listed in full\n",
+                root);
+        return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+    }
+    if (name_count) {
         rows = (const char **)calloc(name_count, sizeof(*rows));
         times = (int64_t *)calloc(name_count, sizeof(*times));
         if (!rows || !times) {
@@ -2726,15 +2799,20 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
             uint64_t used = 0;
             char **names = NULL;
             size_t name_count = 0;
-            if (savedata_sorted_names(dir, &names, &name_count)) {
-                for (size_t i = 0; i < name_count; i++) {
-                    uint64_t fsize = 0;
-                    if (!path_sanitize(names[i]) || !host_file_stat(dir, names[i], &fsize, NULL))
-                        continue;
-                    used += (fsize + CLUSTER - 1) / CLUSTER * CLUSTER;
-                }
-                free_names(names, name_count);
+            /* A save that cannot be listed in full has no known size: an access error, as for
+             * one that cannot be settled, never the size of the files read so far (#3408). */
+            if (!savedata_sorted_names(dir, &names, &name_count)) {
+                fprintf(stderr, "savedata: SIZES refused: the save folder %s could not be listed "
+                        "in full\n", dir);
+                return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
             }
+            for (size_t i = 0; i < name_count; i++) {
+                uint64_t fsize = 0;
+                if (!path_sanitize(names[i]) || !host_file_stat(dir, names[i], &fsize, NULL))
+                    continue;
+                used += (fsize + CLUSTER - 1) / CLUSTER * CLUSTER;
+            }
+            free_names(names, name_count);
             MEM_W32(msData + 36, (uint32_t)(used / CLUSTER));
             MEM_W32(msData + 40, (uint32_t)(used / 0x400));
             wr_fixed(msData + 44, "", 8);
@@ -2995,8 +3073,9 @@ typedef struct {
 } SaveChoice;
 
 /* The rows of a list-mode dialog (the rule is resolve_save's, below): `*entries_out` counts the
- * saveNameList names read, `*count_out` the rows they give. Returns 0, or the mode's parameter
- * error when a list entry is not readable. */
+ * saveNameList names read, `*count_out` the rows they give. Returns 0, the mode's parameter
+ * error when a list entry is not readable, or its access error when a "<>" entry needs a save
+ * folder that cannot be listed in full. */
 static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, SaveListRow *rows,
                                size_t *count_out, size_t *entries_out) {
     size_t count = 0, entries = 0;
@@ -3018,6 +3097,14 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
         if (!ent[0]) break;
         if (!strcmp(ent, "<>")) {
             if (!names_read) names_read = savedata_sorted_names(root, &names, &name_count) ? 1 : -1;
+            /* "<>" names a save only a full listing can find: a save folder that is there, or
+             * may be, but cannot be listed in full is the mode's access error, not a missing
+             * row (#3408). No PSP/SAVEDATA has no save for it. */
+            if (names_read < 0 && save_dir_state(root) != 0) {
+                fprintf(stderr, "savedata: list mode %" PRIu32 " refused: the save folder %s could "
+                        "not be listed in full for the \"<>\" entry\n", mode, root);
+                return savedata_access_error(mode);
+            }
             size_t gl = strlen(game);
             for (size_t i = 0; names_read > 0 && gl && i < name_count; i++) {
                 const char *name = names[i];
@@ -3056,9 +3143,11 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
  *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
  *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
  *  - LISTDELETE cancels: no save is deleted that nobody chose.
- * Every selection is logged. A list mode whose list is absent or empty, or a LISTSAVE list that
- * yields no row, uses saveName. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed
- * save (the dialog's "There is no data"), or an unreadable list. */
+ * Every selection is logged. LISTLOAD or LISTSAVE whose list is absent or empty, or a LISTSAVE
+ * list that yields no row, uses saveName. A LISTDELETE whose list is absent or empty lists
+ * saveName's save as its one row, so it too cancels unless SR_SAVEDATA_LIST_SELECT names that
+ * save. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed save (the dialog's "There
+ * is no data"), or an unreadable list. */
 static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
                              char *save, int cap, SaveChoice *choice) {
     memset(choice, 0, sizeof(*choice));
@@ -3070,14 +3159,22 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
             fprintf(stderr, "savedata: mode %" PRIu32 ": saveName \"<>\" is the empty name: the save "
                     "named by the game name alone\n", mode);
     }
+    if (!isList) return 0;
     uint32_t list = MEM_R32(param + SDP_saveNameList);
-    if (!isList || !list) return 0;
 
     SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
     size_t count = 0, entries = 0;
-    const uint32_t refused = save_list_rows(list, mode, game, rows, &count, &entries);
+    const uint32_t refused = list ? save_list_rows(list, mode, game, rows, &count, &entries) : 0u;
     if (refused) return refused;
-    if (!entries) return 0;
+    if (!entries) {
+        if (mode != SD_LISTDELETE) return 0;
+        /* A LISTDELETE with no list has saveName's save as its one row, as the in-window list
+         * shows it (sr_savedata_list_rows), and the rules below decide it like any listed row
+         * (#3473). With no save directory there, the delete runs and finds nothing to delete. */
+        save_list_add(&rows[0], game, save);
+        if (!rows[0].exists) return 0;
+        count = 1;
+    }
 
     static const char *const mode_names[] = { "LISTLOAD", "LISTSAVE", "LISTDELETE" };
     const char *mode_name = mode_names[mode - SD_LISTLOAD];

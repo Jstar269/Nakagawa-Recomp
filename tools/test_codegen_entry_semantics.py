@@ -1278,10 +1278,10 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         return (result, start in codegen.GUEST_SP_ENTRIES,
                 tuple(tuple(sorted(table.items())) for table in cls._STATS))
 
-    def _module_entries(self):
+    def _module_entries(self, slot_word=True):
         """Six entries that each branch into one shared region (ten-word blocks with labels,
         computed jumps and a `lw sp`) and then to a shared `jr ra` holding a `j` in its delay
-        slot."""
+        slot, or, without slot_word, ending the image so that its delay slot cannot be read."""
         region = SpExitWalkFanOutTests._blocks_body(300, 3462)
         tail = 48 + len(region)
         entries, words = [], []
@@ -1291,8 +1291,10 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
             words += [0x27BDFFF0, _beq_words(at + 1, 48), 0,  # addiu sp,-16; beq -> region; nop
                       0x27BD0010, _beq_words(at + 4, tail, 0, 0), 0,  # addiu sp,16; b tail; nop
                       0, 0]
-        words += region + [0x03E00008, _j_word(0)]           # tail: jr ra; j (in the slot)
-        slot = _WALK_BASE + 4 * (len(words) - 1)
+        words += region + [0x03E00008]                       # tail: jr ra
+        if slot_word:
+            words.append(_j_word(0))                         # j (in the slot)
+        slot = _WALK_BASE + 4 * (len(words) - 1 if slot_word else len(words))
         span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
         return _WalkElf(words), entries, span, slot
 
@@ -1315,6 +1317,32 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
             # Before #3462 each entry walked its body: 6 walks, every answer thrown away.
             self.assertEqual(walked, [])
             # With the walk, emission refuses the same way, at the same word.
+            with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
+                                            lambda *_args: False):
+                walked_outcomes = [self._emission(elf, e, span, set(entries), options)
+                                   for e in entries]
+            self.assertEqual(walked_outcomes, outcomes)
+            self.assertEqual(walked, entries)
+
+    def test_entries_refused_at_an_unreadable_delay_slot_are_never_walked(self):
+        """The other refusal _frame_walk_discarded foresees: the shared `jr ra` is the image's
+        last word, so its delay slot cannot be read and emission refuses every body there."""
+        elf, entries, span, slot = self._module_entries(slot_word=False)
+        codegen.ADDRESS_SPACE = codegen.AddressSpace("sr_test_module_base", "m0")
+        walked = []
+        stock_walk = codegen._sp_exit_walk
+
+        def counting_walk(*args, **kwargs):
+            walked.append(args[1])
+            return stock_walk(*args, **kwargs)
+
+        options = codegen.CodegenOptions()
+        refusal = ("Unsupported", f"unreadable delay slot at 0x{slot:08x}")
+        with unittest.mock.patch.object(codegen, "_sp_exit_walk", counting_walk):
+            outcomes = [self._emission(elf, e, span, set(entries), options) for e in entries]
+            self.assertEqual([outcome[:2] for outcome in outcomes],
+                             [(refusal, False)] * len(entries))
+            self.assertEqual(walked, [])
             with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
                                             lambda *_args: False):
                 walked_outcomes = [self._emission(elf, e, span, set(entries), options)

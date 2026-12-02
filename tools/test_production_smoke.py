@@ -4071,6 +4071,22 @@ class TestSanitizedBringup(unittest.TestCase):
             self.assertEqual(command[at:at + 2], expected, command)
         nk_cli.validate_bringup_report(report)
 
+    def test_the_planner_python_command_is_this_interpreter_off_windows_only(self):
+        """#3505: off Windows the planner is handed the interpreter running the build; on
+        Windows, or when Python cannot name its own interpreter, the planner keeps its default
+        rather than being handed an empty command."""
+        with mock.patch.object(nk_cli.sys, "executable", "/opt/python3.15/bin/python3.15"):
+            with mock.patch.object(nk_cli.os, "name", "posix"):
+                self.assertEqual(nk_cli._planner_python_args(),
+                                 ["--python-command", "/opt/python3.15/bin/python3.15"])
+            with mock.patch.object(nk_cli.os, "name", "nt"):
+                self.assertEqual(nk_cli._planner_python_args(), [])
+        for executable in ("", None):
+            with self.subTest(executable=executable), \
+                    mock.patch.object(nk_cli.sys, "executable", executable), \
+                    mock.patch.object(nk_cli.os, "name", "posix"):
+                self.assertEqual(nk_cli._planner_python_args(), [])
+
     def test_archive_disc_staging_failure_is_a_named_bringup_boundary(self):
         from nk_core import PreparationResult
 
@@ -4569,6 +4585,20 @@ class TestSanitizedBringup(unittest.TestCase):
                          {"state": "PRESENTING", "frame_window_seconds": 10.0,
                           "seconds_since_last_frame": 0.1})
 
+    def test_a_wait_on_a_uid_with_no_kernel_object_reads_as_an_unknown_object(self):
+        """#3551: the runtime prints a wait on a uid no kernel object has as `on uid 0x...`;
+        that is an unknown object, not a kind of object called "uid"."""
+        threads, omitted = nk_cli._runtime_thread_waits([
+            "--- threads (1) cur=0 tick=1 ---",
+            "uid=0x117 entry=0x08804000 pc=0x08804000 WAIT_OBJ   pri=32 wait_obj=0x117 wake=0 "
+            "why=object in=INF cb=0 wakeups=0 join=0x0 susp=0 deleted=0",
+            "uid=0x117 waits on uid 0x117 (no kernel object has this uid) in sceKernelWaitSema; "
+            "no import returned yet",
+        ])
+        self.assertEqual(omitted, 0)
+        self.assertEqual([(t["waits_on"], t["blocked_in"]) for t in threads],
+                         [("unknown object", "sceKernelWaitSema")])
+
     _TIME_LIMIT_FRAME_LINES = (
         "BOOT_EVENT phase=frame_present backend=offscreen frame={n}\n"
         "HOST_PRESENT_SUBMITTED f={n} buf=0x04000000 fmt=3 stride=512\n"
@@ -4619,6 +4649,124 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(record["watchdog"]["no_frame_vblanks"], 1200)
         self.assertEqual(record["watchdog"]["busy_import"], "sceKernelDelayThread")
         self.assertEqual(record["watchdog"]["busy_repeats"], 1624)
+
+    @staticmethod
+    def _time_limit_thread_row(uid: int, why: str = "object", deadline: str = "INF") -> str:
+        state = "WAIT_DELAY" if why == "delay" else "WAIT_OBJ"
+        return (f"  uid=0x{uid:x} entry=0x08804000 pc=0x08804000 {state}   pri=32 wait_obj=0x0 "
+                f"wake=0 why={why} in={deadline} cb=0 wakeups=0 join=0x0 susp=0 deleted=0\n")
+
+    def test_a_frame_exactly_one_window_old_is_still_presenting(self):
+        """The window is the last `window_seconds` of the launch, its far end included."""
+        frame = self._TIME_LIMIT_FRAME_LINES.format(n=1)
+        self.assertEqual(nk_cli.bringup_time_limit_record(frame, 10.0, 10.0, True)["state"],
+                         "PRESENTING")
+        self.assertEqual(nk_cli.bringup_time_limit_record(frame, 10.05, 10.0, True)["state"],
+                         "NO_NEW_FRAMES")
+
+    def test_a_busy_import_that_is_not_an_import_name_is_left_out(self):
+        """The watchdog's busy import is kept only when it reads as an import's name or NID:
+        anything else is not named, nor its result or repeat count."""
+        stall = self._time_limit_stall(600, "Private'Name", 812)
+        record = nk_cli.bringup_time_limit_record(stall, None, 10.0, False)
+        self.assertEqual(record["watchdog"]["no_frame_vblanks"], 600)
+        self.assertIsNone(record["watchdog"]["busy_import"])
+        self.assertIsNone(record["watchdog"]["busy_import_result"])
+        self.assertIsNone(record["watchdog"]["busy_repeats"])
+        self.assertNotIn("Private", json.dumps(record))
+
+    def test_a_time_limit_record_keeps_the_first_sixteen_threads_and_counts_the_rest(self):
+        table = ("--- threads (17) cur=-1 tick=99 ---\n"
+                 + "".join(self._time_limit_thread_row(0x100 + n) for n in range(17)))
+        record = nk_cli.bringup_time_limit_record(
+            self._time_limit_stall(600, "sceKernelDelayThread", 1) + table, None, 10.0, False)
+        self.assertEqual([thread["uid"] for thread in record["threads"]],
+                         [f"0x{0x100 + n:x}" for n in range(nk_cli.BRINGUP_TIME_LIMIT_THREADS_MAX)])
+        self.assertEqual(record["threads_omitted"], 17 - nk_cli.BRINGUP_TIME_LIMIT_THREADS_MAX)
+
+    def test_a_thread_table_ends_at_its_first_line_that_is_not_its_own(self):
+        """The table's rows, their detail lines and its `live` register lines belong to it; the
+        first other line ends it, and a row-shaped line after that is not one of its threads."""
+        output = (self._time_limit_stall(600, "sceKernelDelayThread", 1)
+                  + "--- threads (1) cur=0 tick=99 ---\n"
+                  + "  live uid=0x110 pc=0x08804000 ra=0x08804008 sp=0x09ff0000 a0=0x00000000 "
+                    "a1=0x00000000 a2=0x00000000 a3=0x00000000\n"
+                  + self._time_limit_thread_row(0x110)
+                  + "WATCHDOG_MPEG: put=0 getavc=0 avcdec=0 nodata=0\n"
+                  + self._time_limit_thread_row(0x200))
+        record = nk_cli.bringup_time_limit_record(output, None, 10.0, False)
+        self.assertEqual([thread["uid"] for thread in record["threads"]], ["0x110"])
+        self.assertEqual(record["threads_omitted"], 0)
+
+    def test_a_time_limit_summary_names_four_waits_says_which_are_timed_and_counts_the_rest(self):
+        table = ("--- threads (6) cur=-1 tick=99 ---\n"
+                 + self._time_limit_thread_row(0x110, why="-", deadline="-")
+                 + self._time_limit_thread_row(0x111, why="delay", deadline="82236us")
+                 + "".join(self._time_limit_thread_row(0x112 + n) for n in range(4)))
+        record = nk_cli.bringup_time_limit_record(
+            self._time_limit_stall(600, "sceKernelDelayThread", 1) + table, None, 10.0, False)
+        words = nk_cli._time_limit_stall_words(record)
+        self.assertIn("; waiting: 0x111 delay (timed); 0x112 object; 0x113 object; "
+                      "0x114 object; 1 more", words)
+        self.assertNotIn("0x115", words)
+        self.assertNotIn("0x110", words)
+
+    def test_a_watchdog_record_whose_table_lists_no_waiting_thread_says_so(self):
+        table = ("--- threads (1) cur=0 tick=99 ---\n"
+                 + self._time_limit_thread_row(0x110, why="-", deadline="-"))
+        record = nk_cli.bringup_time_limit_record(
+            self._time_limit_stall(600, "sceKernelDelayThread", 1) + table, None, 10.0, False)
+        self.assertTrue(nk_cli._time_limit_stall_words(record).endswith(
+            "; the runtime's thread table lists no waiting thread"))
+
+    def test_every_kind_of_runtime_refusal_is_named_after_the_last_frame(self):
+        """Each line the runtime prints when it refuses an operation or reaches a boundary names
+        it, as a time-limit record reads them."""
+        cases = (
+            ("MPEG_CONTRACT: scePsmfPlayerStart: the stream's video is not decoded yet\n",
+             "scePsmfPlayerStart"),
+            ("GUEST_MODULE_BOUNDARY: libfont-init the translated module stops here\n",
+             "libfont-init"),
+            ("UNSUPPORTED_IMPORT: sceKernelAllocMemoryBlock placement kind 1 is not supported "
+             "yet; the run stops here (#308)\n", "sceKernelAllocMemoryBlock"),
+            ("LIBFONT_STARTUP_UNAVAILABLE: the translated libfont image was refused at load; "
+             "the run stops at libfont-startup-unavailable\n", "LIBFONT_STARTUP_UNAVAILABLE"),
+        )
+        for line, name in cases:
+            with self.subTest(name=name):
+                output = self._TIME_LIMIT_FRAME_LINES.format(n=1) + line
+                record = nk_cli.bringup_time_limit_record(output, 12.0, 10.0, True)
+                self.assertEqual(record["refusal_since_last_frame"], name)
+
+    def test_the_launch_output_pump_times_frame_submissions_alone(self):
+        """Only a checked frame-submission line moves the last frame's time: the lines after it
+        do not."""
+        lines = [self._TIME_LIMIT_FRAME_LINES.format(n=1).splitlines(keepends=True)[1],
+                 "WATCHDOG: no new frame presented for 600 vblanks\n",
+                 "HOST_PRESENT_SUBMITTED f=2 buf=0x04000000 fmt=9 stride=512\n"]
+        ticks = iter(range(100, 200))
+        pump = nk_cli._LaunchOutputPump(io.StringIO("".join(lines)), clock=lambda: next(ticks))
+        self.assertEqual(pump.finish(), "".join(lines))
+        self.assertEqual(pump.last_frame_at, 100)
+
+    def test_frames_the_presentation_check_refuses_do_not_make_a_launch_presenting(self):
+        """#3382: submission lines that keep arriving without their present events are not
+        presented frames, so the limit names the launch as no longer presenting."""
+        script = self._TIME_LIMIT_FRAMES + (
+            "n = 0\n"
+            "while True:\n"
+            "    n += 1\n"
+            "    print('HOST_PRESENT_SUBMITTED f=%d buf=0x04000000 fmt=3 stride=512' % n)\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.05)\n"
+        )
+        status, report = self._run_case(case_name="time-limit-unpaired",
+                                        launch_script=script, launch_timeout=3)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
+        self.assertEqual(report["time_limit"]["state"], "NO_NEW_FRAMES")
+        self.assertLessEqual(report["time_limit"]["seconds_since_last_frame"],
+                             report["time_limit"]["frame_window_seconds"])
 
     def test_a_named_runtime_stop_is_its_own_failure_and_names_the_boundary(self):
         cases = (

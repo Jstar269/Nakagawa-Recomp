@@ -12,11 +12,13 @@ that selects code.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from typing import ClassVar
 import unittest
 import sys
 
@@ -978,6 +980,181 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertIn(target, documented, f"gpu-coherence-selftest runs {target}, which docs/CI.md does not list")
         self.assertEqual(len(run), len(set(run)), f"gpu-coherence-selftest runs a mutant target twice: {run}")
+
+
+# The gpu-coherence mutant families that build one binary per mutant, each with the macro it switches on.
+_GPU_MUTANT_FAMILIES = {
+    "gpu-coherence-selftest-snapbar-mutants": "SR_GPU_SNAPBAR_MUTANT",
+    "gpu-dst-read-mutants": "SR_GPU_DSTREAD_MUTANT",
+    "gpu-stencil-once-mutants": "SR_GPU_STENCIL_ONCE_MUTANT",
+    "gpu-logic-op-mutants": "SR_GPU_LOGIC_MUTANT",
+    "gpu-line-mutants": "SR_GPU_LINE_MUTANT",
+}
+
+# A stand-in for gcc: logs each call, one line of arguments, and creates the file it names with -o.
+_LOGGING_CC = (
+    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$NK_TEST_CC_LOG"\nout=\n'
+    'while [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; fi; shift; done\n'
+    '[ -z "$out" ] || : > "$out"\n'
+)
+# Windows' own sort.exe, which a default Git for Windows PATH finds before the POSIX one: it ends each
+# line with CRLF. The recipe must not depend on which sort it finds.
+_CRLF_SORT = '#!/bin/sh\nwhile IFS= read -r line; do printf "%s\\r\\n" "$line"; done\n'
+
+
+class GpuMutantSharedObjectTests(unittest.TestCase):
+    """A gpu-coherence mutant family compiles the binary's unchanged sources once, not per mutant.
+
+    Every family's macro is read by src/rt/gpu_sdl3vk/ge_gpu.c alone, yet each of the 44 mutants
+    compiled every source of the selftest again, about half of each build. The family's recipe, as
+    make prints it, runs here against a logging compiler.
+    """
+
+    TU = "src/rt/gpu_sdl3vk/ge_gpu.c"
+    make: ClassVar[str | None]
+    shell: ClassVar[str | None]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.make = shutil.which("mingw32-make") or shutil.which("make")
+        cls.shell = shutil.which("sh")
+
+    def setUp(self) -> None:
+        if not self.make or not self.shell:
+            self.skipTest("GNU Make and a POSIX sh are required to print and run the recipe")
+        holder = tempfile.TemporaryDirectory(prefix="nk-gpu-mutant-objects-")
+        self.addCleanup(holder.cleanup)
+        self.scratch = Path(holder.name)
+        self.build_root = (self.scratch / "build").as_posix()
+        self.build_dir = f"{self.build_root}/gpu"
+
+    def _printed(self, *goals: str) -> str:
+        assert self.make is not None
+        done = subprocess.run(
+            [self.make, "-n", "-B", "--no-print-directory", "CC=gcc", f"BUILD_ROOT={self.build_root}",
+             f"BUILD_DIR={self.build_dir}", *goals],
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout
+
+    def _bin_command(self) -> tuple[list[str], list[str]]:
+        """GPU_COHERENCE_BIN's own rule: the flags before its -o, and what it links, in its order."""
+        binary = f"{self.build_dir}/gpu_coherence_selftest.exe"
+        text = self._printed(binary).replace("\\\n", " ")
+        command = next(line for line in text.splitlines() if f"-o {binary} " in line)
+        flags, inputs = command.split(f"-o {binary} ", 1)
+        return flags.split(), [word for word in inputs.split() if word.endswith((".c", ".o"))]
+
+    def _run(self, functions: str, script: str,
+             cwd: Path = ROOT) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        assert self.shell is not None
+        stubs = self.scratch / "bin"
+        stubs.mkdir(exist_ok=True)
+        for name, body in (("gcc", _LOGGING_CC), ("sort", _CRLF_SORT)):
+            (stubs / name).write_text(body, encoding="utf-8", newline="\n")
+            (stubs / name).chmod(0o755)
+        log = self.scratch / "cc.log"
+        log.write_text("", encoding="utf-8")
+        env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+               "NK_TEST_CC_LOG": str(log)}
+        done = subprocess.run([self.shell, "-c", f"{functions}\n{script}"], cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=120)
+        return done, [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
+
+    def _functions(self, family: str) -> str:
+        """The recipe's shell functions, as make passes them to the shell."""
+        recipe = self._printed(family)
+        self.assertIn("nk_mutant_object() {", recipe, f"{family} builds no mutant from shared objects")
+        start = recipe.index("nk_mutant_object() {")
+        return recipe[start:recipe.index("nk_objdir=", start)]
+
+    def test_each_family_names_its_own_macro_to_both_steps(self) -> None:
+        makefile = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        for family, macro in _GPU_MUTANT_FAMILIES.items():
+            with self.subTest(family=family):
+                start = makefile.index(f"\n{family}: ")
+                recipe = makefile[start:makefile.index("\n\n", start)]
+                self.assertEqual(re.findall(r"nk_mutant_objects (\S+) ", recipe), [macro])
+                self.assertEqual(re.findall(r'nk_mutant_link "\$\$bin" "\$\$nk_objdir" (\w+)=', recipe), [macro])
+                self.assertNotIn("$(GEGPU_SRCS)", recipe, f"{family} still compiles every source per mutant")
+                self.assertLess(recipe.index("nk_mutant_objects "), recipe.index("for m in "))
+
+    def test_a_family_compiles_the_other_sources_once_and_the_mutant_file_per_mutant(self) -> None:
+        bin_flags, inputs = self._bin_command()
+        self.assertIn(self.TU, inputs)
+        for flag in ("-ffunction-sections", "-fdata-sections"):
+            self.assertIn(flag, bin_flags)
+        gc_sections = [flag for flag in bin_flags if flag.endswith(("--gc-sections", "-dead_strip"))]
+        self.assertEqual(len(gc_sections), 1, bin_flags)
+        sources = [word for word in inputs if word.endswith(".c") and word != self.TU]
+        objdir = (self.scratch / "family_mutant_objects").as_posix()
+        binaries = [(self.scratch / f"family_mutant{m}.exe").as_posix() for m in (1, 2)]
+        done, calls = self._run(
+            self._functions("gpu-stencil-once-mutants"),
+            f'nk_mutant_objects SR_GPU_STENCIL_ONCE_MUTANT "{objdir}" || exit 1\n'
+            + "".join(f'nk_mutant_link "{binary}" "{objdir}" SR_GPU_STENCIL_ONCE_MUTANT={m} || exit 1\n'
+                      for m, binary in zip((1, 2), binaries, strict=True)),
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        compiles = [call for call in calls if "-c" in call]
+        compiled = [call[call.index("-c") + 1] for call in compiles]
+        self.assertEqual(compiled, sources + [self.TU, self.TU])
+        for call in compiles:
+            for flag in ("-DSR_GPU_COHERENCE_SELFTEST", "-ffunction-sections", "-fdata-sections"):
+                self.assertIn(flag, call, "a mutant compiles with GPU_COHERENCE_BIN's flags")
+        for call in compiles[:len(sources)]:
+            self.assertFalse(any("MUTANT" in word for word in call), call)
+            self.assertTrue(call[call.index("-o") + 1].startswith(objdir + "/"), call)
+        for m, (call, binary) in enumerate(zip(compiles[len(sources):], binaries, strict=True), start=1):
+            self.assertIn(f"-DSR_GPU_STENCIL_ONCE_MUTANT={m}", call)
+            self.assertEqual(call[call.index("-o") + 1], f"{binary}.o")
+        links = [call for call in calls if "-c" not in call]
+        self.assertEqual(len(links), 2, links)
+        for link, binary in zip(links, binaries, strict=True):
+            self.assertEqual(link[link.index("-o") + 1], binary)
+            self.assertIn(gc_sections[0], link, "a mutant links with GPU_COHERENCE_BIN's flags")
+            linked = [word for word in link if word.endswith(".o")]
+            objects = {source: f"{objdir}/{source.replace('/', '_')}.o" for source in sources}
+            expected = [f"{binary}.o" if word == self.TU else objects.get(word, word) for word in inputs]
+            self.assertEqual(linked, expected, "a mutant links what GPU_COHERENCE_BIN links, in its order")
+
+    def test_a_macro_another_file_reads_is_refused_before_anything_compiles(self) -> None:
+        """The selftest itself reads SR_GPU_MIPS_SELFTEST: shared objects would build it without."""
+        objdir = (self.scratch / "refused_mutant_objects").as_posix()
+        done, calls = self._run(self._functions("gpu-line-mutants"),
+                                f'nk_mutant_objects SR_GPU_MIPS_SELFTEST "{objdir}"')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("SR_GPU_MIPS_SELFTEST is named in ", done.stderr)
+        for reader in (self.TU, "tests/native/gpu_coherence_selftest.c"):
+            self.assertIn(f" {reader} ", done.stderr)
+        self.assertIn(f"and not in {self.TU} alone", done.stderr)
+        self.assertEqual(calls, [])
+        self.assertFalse(Path(objdir).exists())
+
+    def test_a_header_inc_or_third_party_reader_is_refused(self) -> None:
+        """A shared source also compiles the headers, .inc files and third_party sources it reads."""
+        functions = self._functions("gpu-line-mutants")
+        for number, reader in enumerate(("", "src/rt/gpu_sdl3vk/ge_gpu.h", "src/rt/gpu_sdl3vk/sdl3vk_selftest.inc",
+                                         "third_party/xbrz/xbrz.c")):
+            with self.subTest(reader=reader or "the mutant file alone"):
+                tree = self.scratch / f"tree{number}"
+                for directory in ("src/rt/gpu_sdl3vk", "tests/native", "third_party/xbrz"):
+                    (tree / directory).mkdir(parents=True, exist_ok=True)
+                for path in (self.TU, reader):
+                    if path:
+                        (tree / path).write_text("#ifdef SR_GPU_LINE_MUTANT\n#endif\n", encoding="utf-8")
+                objdir = (tree / "line_mutant_objects").as_posix()
+                done, calls = self._run(functions, f'nk_mutant_objects SR_GPU_LINE_MUTANT "{objdir}"', cwd=tree)
+                if not reader:
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertTrue(calls)
+                    continue
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(reader, done.stderr)
+                self.assertIn(f"and not in {self.TU} alone", done.stderr)
+                self.assertEqual(calls, [])
+                self.assertFalse(Path(objdir).exists())
 
 
 if __name__ == "__main__":

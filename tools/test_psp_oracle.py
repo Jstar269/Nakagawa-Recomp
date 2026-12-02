@@ -69,8 +69,10 @@ from psp_oracle.run_psplink import (
     _split_command,
     _validate_host0_capture,
     annotate_terminal_outcome,
+    evaluate_exception_report,
     evaluate_teardown_snapshots,
     main as run_psplink_main,
+    parse_psplink_exception_report,
     write_ge_corpus_probe_runs,
     parse_psplink_meminfo,
     parse_psplink_module_list,
@@ -188,6 +190,22 @@ META = (
 
 MEASURED_SHA = "a" * 64
 MEASURED_COMMIT = "b" * 40
+#: PSPLink's clean `exprint` reply, as a teardown check receives it (#3343).
+CLEAN_EXPRINT = {"exprint_command_status": "PROCESS_EXITED", "exprint_reply": "No exception occurred\n"}
+#: A synthetic `exprint` frame in PSPLink's layout, every value invented: an address-store
+#: exception in another module's thread, the shape #3343's teardown recorded.
+EXCEPTION_FRAME = (
+    "Exception - Address store\n"
+    "Thread ID - 0x00ABCDEF\n"
+    "Th Name   - SCE_VSH_GRAPHICS\n"
+    "Module ID - 0x01234567\n"
+    "Mod Name  - scePaf_Module\n"
+    "EPC       - 0x08800000\n"
+    "Cause     - 0x10000014\n"
+    "BadVAddr  - 0x11111111\n"
+    "Status    - 0x60088613\n"
+    "zr:0x00000000 at:0x00000000 v0:0x00000000 v1:0x00000000\n"
+)
 STAGED_PRX = b"synthetic PSP oracle probe"
 STAGED_SHA = hashlib.sha256(STAGED_PRX).hexdigest()
 
@@ -2656,25 +2674,33 @@ class PspOracleRunnerTests(unittest.TestCase):
             verify_roundtrip.assert_called_once_with()
             self.assertFalse(roundtrip.exists())
 
-    def test_campaign_plan_exprint_status_reports_the_command_status(self) -> None:
+    def test_campaign_plan_exprint_status_is_the_exception_verdict(self) -> None:
+        """#3343: `exprint_status` is the verdict on PSPLink's exception report, not the
+        command's exit status, and the command status and reply are kept beside it."""
         before = PsplinkSnapshot(
             threads=frozenset({("0x00000001", "PspLink")}),
             memory_free_bytes=(),
             modules=frozenset({("0x00000003", "PspLink")}),
         )
-        report = evaluate_teardown_snapshots(
-            before,
-            before,
-            before,
-            "0x00000008",
-            frozenset(),
-            unload_confirmed=True,
-            sentinel_status="PASS",
-            shell_qualified=True,
-            host0_roundtrip=True,
-            exprint_command_status="PROCESS_EXITED",
-        )
-        self.assertEqual(report["exprint_status"], "PROCESS_EXITED")
+        for reply, verdict in (("No exception occurred\n", "PASS"), (EXCEPTION_FRAME, "FAIL"),
+                               ("", "BLOCKED")):
+            with self.subTest(verdict=verdict):
+                report = evaluate_teardown_snapshots(
+                    before,
+                    before,
+                    before,
+                    "0x00000008",
+                    frozenset(),
+                    unload_confirmed=True,
+                    sentinel_status="PASS",
+                    shell_qualified=True,
+                    host0_roundtrip=True,
+                    exprint_command_status="PROCESS_EXITED",
+                    exprint_reply=reply,
+                )
+                self.assertEqual(report["exprint_status"], verdict)
+                self.assertEqual(report["exprint_command_status"], "PROCESS_EXITED")
+                self.assertEqual(report["exprint_reply"], reply)
 
     def test_dmac_host0_capture_uses_the_runner_validation_path(self) -> None:
         args = SimpleNamespace(
@@ -3219,6 +3245,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             before, after_probe, after_unload, self.PROBE_MODULE[0], {self.PROBE_MAIN},
             unload_confirmed=True, sentinel_status="PASS", shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
 
     def test_recorded_shape_thread_lists_parse_and_probe_main_is_the_only_delta(self) -> None:
@@ -3325,21 +3352,124 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["issues"], [])
 
-    def test_unqualified_exprint_response_is_diagnostic_not_a_teardown_gate(self) -> None:
+    def _clean_teardown(self, **exprint: str) -> dict[str, Any]:
         before, after_probe, after_unload, module_main = self.clean_triplet()
-        report = evaluate_teardown_snapshots(
+        return cast(dict[str, Any], evaluate_teardown_snapshots(
             before, after_probe, after_unload, "0x00000008", {module_main},
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True, host0_roundtrip=True,
-            exprint_command_status="PROCESS_EXITED",
-        )
+            **exprint,
+        ))
+
+    def test_exprint_clean_report_passes_the_teardown(self) -> None:
+        report = self._clean_teardown(**CLEAN_EXPRINT)
         self.assertEqual(report["status"], "PASS")
-        self.assertEqual(report["exprint_status"], "PROCESS_EXITED")
-        self.assertEqual(report["exprint_command_status"], "PROCESS_EXITED")
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["exprint_status"], "PASS")
+        self.assertEqual(report["exprint_reply"], "No exception occurred\n")
+        self.assertIsNone(report["exprint_exception"])
+        # PSPLink's line endings and surrounding blank lines do not change the reading.
+        self.assertEqual(self._clean_teardown(
+            exprint_command_status="PROCESS_EXITED",
+            exprint_reply="\r\nNo exception occurred\r\n\r\n")["status"], "PASS")
+
+    def test_exprint_exception_report_fails_the_teardown_by_name(self) -> None:
+        """#3343: an exception frame, in any thread, fails a teardown that is otherwise clean;
+        the issue names the exception, thread and module and stops launches on this boot,
+        the report is kept whole, and the failure never enters the reset ladder."""
+        report = self._clean_teardown(exprint_command_status="PROCESS_EXITED",
+                                      exprint_reply=EXCEPTION_FRAME)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["exprint_status"], "FAIL")
+        self.assertFalse(report["recovery_eligible"])
+        self.assertEqual(report["exprint_reply"], EXCEPTION_FRAME)
+        self.assertEqual(report["exprint_exception"], {
+            "Exception": "Address store", "Thread ID": "0x00ABCDEF", "Th Name": "SCE_VSH_GRAPHICS",
+            "Module ID": "0x01234567", "Mod Name": "scePaf_Module", "EPC": "0x08800000",
+            "Cause": "0x10000014", "BadVAddr": "0x11111111", "Status": "0x60088613",
+        })
+        self.assertEqual(report["issues"], [
+            "PSPLink exprint reports an exception after the case: Address store in thread "
+            "SCE_VSH_GRAPHICS (0x00ABCDEF), module scePaf_Module (0x01234567); no further launch "
+            "on this boot: a soft reset has requalified the PSP after a probe's deliberate exception, "
+            "and a console that hangs needs a power cycle"
+        ])
+
+    def test_exprint_exception_report_is_never_recovery_eligible(self) -> None:
+        before, after_probe, _after_unload, module_main = self.clean_triplet()
+        after_unload = self.snapshot(threads=set(before.threads) | {module_main})
+        common = dict(unload_confirmed=True, sentinel_status="PASS", shell_qualified=True,
+                      host0_roundtrip=True, exprint_command_status="PROCESS_EXITED")
+        leaked = evaluate_teardown_snapshots(
+            before, after_probe, after_unload, "0x00000008", {module_main},
+            exprint_reply="No exception occurred\n", **common)
+        self.assertTrue(leaked["recovery_eligible"])
+        both = evaluate_teardown_snapshots(
+            before, after_probe, after_unload, "0x00000008", {module_main},
+            exprint_reply=EXCEPTION_FRAME, **common)
+        self.assertEqual(both["status"], "FAIL")
+        self.assertFalse(both["recovery_eligible"])
+
+    def test_exprint_any_other_reply_is_an_exception_report(self) -> None:
+        """Only the exact clean line passes: an unrecognised reply, a partial frame from a
+        command that timed out, or a clean line with more text after it all fail."""
+        for status, reply in (
+            ("PROCESS_EXITED", "Synthetic exception query is unqualified\n"),
+            ("TIMEOUT", "Exception - Bus error (data)\nTh Name   - probe_main\n"),
+            ("PROCESS_EXITED", "No exception occurred\nException - Breakpoint\n"),
+            ("PROCESS_EXITED", "No exception occurred."),
+        ):
+            with self.subTest(reply=reply):
+                report = self._clean_teardown(exprint_command_status=status, exprint_reply=reply)
+                self.assertEqual(report["exprint_status"], "FAIL")
+                self.assertEqual(report["status"], "FAIL")
+                self.assertIn("power cycle", report["issues"][-1])
+                self.assertEqual(report["exprint_reply"], reply)
+        unnamed = self._clean_teardown(exprint_command_status="PROCESS_EXITED",
+                                       exprint_reply="Synthetic exception query is unqualified\n")
+        self.assertIn('the reply is not "No exception occurred"', unnamed["issues"][0])
+        partial = self._clean_teardown(exprint_command_status="TIMEOUT",
+                                       exprint_reply="Exception - Bus error (data)\nTh Name   - probe_main\n")
+        self.assertIn("Bus error (data) in thread probe_main, module an unnamed module",
+                      partial["issues"][0])
+
+    def test_exprint_without_a_report_blocks_the_teardown(self) -> None:
+        """No report cannot rule out an exception: a teardown with no `exprint`, an empty
+        reply or a clean line from a command that did not exit is BLOCKED, not PASS."""
+        for exprint, issue in (
+            ({}, "PSPLink exprint was not issued after the case"),
+            ({"exprint_command_status": "PROCESS_EXITED", "exprint_reply": ""},
+             "PSPLink exprint gave no complete report after the case (command status PROCESS_EXITED)"),
+            ({"exprint_command_status": "TIMEOUT", "exprint_reply": ""},
+             "PSPLink exprint gave no complete report after the case (command status TIMEOUT)"),
+            ({"exprint_command_status": "TIMEOUT", "exprint_reply": "No exception occurred\n"},
+             "PSPLink exprint gave no complete report after the case (command status TIMEOUT)"),
+            ({"exprint_command_status": "ERROR", "exprint_reply": "No exception occurred\n"},
+             "PSPLink exprint gave no complete report after the case (command status ERROR)"),
+        ):
+            with self.subTest(exprint=exprint):
+                report = self._clean_teardown(**exprint)
+                self.assertEqual(report["status"], "BLOCKED")
+                self.assertEqual(report["exprint_status"], "BLOCKED")
+                self.assertFalse(report["recovery_eligible"])
+                self.assertEqual(len(report["issues"]), 1)
+                self.assertTrue(report["issues"][0].startswith(issue), report["issues"])
+                self.assertIn("cannot be ruled out", report["issues"][0])
+
+    def test_exprint_report_parser_reads_the_psplink_frame(self) -> None:
+        self.assertEqual(parse_psplink_exception_report("No exception occurred\n"), ("CLEAN", {}))
+        self.assertEqual(parse_psplink_exception_report(" \n\n"), ("EMPTY", {}))
+        kind, fields = parse_psplink_exception_report(EXCEPTION_FRAME)
+        self.assertEqual(kind, "EXCEPTION")
+        self.assertEqual((fields["Th Name"], fields["Mod Name"]), ("SCE_VSH_GRAPHICS", "scePaf_Module"))
+        self.assertNotIn("zr", fields)
+        self.assertEqual(evaluate_exception_report("PROCESS_EXITED", "No exception occurred\n"),
+                         ("PASS", None, {}))
 
     def test_three_snapshot_check_reports_allocator_drift_without_failing_teardown(self) -> None:
         before, after_probe, _after_unload, module_main = self.clean_triplet()
@@ -3357,6 +3487,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
 
         self.assertEqual(report["status"], "PASS")
@@ -3388,6 +3519,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertTrue(any("child thread" in issue for issue in report["issues"]))
@@ -3404,6 +3536,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertTrue(report["recovery_eligible"])
@@ -3425,6 +3558,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("post-unload thread set differs from S0", report["issues"])
@@ -3438,6 +3572,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=False, sentinel_status="PASS",
             shell_qualified=True,
             host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertTrue(any("modstun" in issue for issue in report["issues"]))
@@ -3464,6 +3599,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             before, None, None, "0x00000008", {module_main},
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True, host0_roundtrip=True,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "BLOCKED")
         self.assertIn("S1 snapshot unavailable", report["issues"])
@@ -3483,6 +3619,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             unload_confirmed=True, sentinel_status="PASS",
             shell_qualified=True, host0_roundtrip=True,
             module_threads_available=False,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "BLOCKED")
         self.assertIn("module thread query unavailable", report["issues"])
@@ -3514,6 +3651,7 @@ class PspLinkTeardownSnapshotTests(unittest.TestCase):
             before, after_probe, after_unload, "0x00000008", {module_main},
             unload_confirmed=True, sentinel_status="NOT_RUN",
             shell_qualified=True, host0_roundtrip=None,
+            **CLEAN_EXPRINT,
         )
         self.assertEqual(report["status"], "BLOCKED")
         self.assertIn("probe completion sentinel reports NOT_RUN", report["issues"])
@@ -14049,12 +14187,13 @@ class DmaTimingProbeTests(unittest.TestCase):
         self.assertIn(shared, self.probe)
 
     def test_section_calls_only_dmac_memory_and_thread_imports_and_is_bounded(self) -> None:
+        # sceDisplayGetFrameBuf is the #3343 scanout check, the one read before anything else.
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
             "sceDmacMemcpy", "sceDmacTryMemcpy", "sceKernelAllocPartitionMemory",
             "sceKernelGetBlockHeadAddr", "sceKernelFreePartitionMemory",
             "sceKernelDcacheWritebackInvalidateRange", "sceKernelCreateThread",
             "sceKernelStartThread", "sceKernelWaitThreadEnd", "sceKernelDeleteThread",
-            "sceKernelTerminateDeleteThread", "sceKernelGetSystemTimeLow"})
+            "sceKernelTerminateDeleteThread", "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf"})
         self.assertNotIn("while (", self.section)
         for banned in ("for (;;)", "do {", "goto ", "malloc("):
             self.assertNotIn(banned, self.section)
@@ -14736,7 +14875,7 @@ class _GeNewCaseMixin:
         # Every loop runs to a constant, a table count or a fixed read size.
         for loop in re.finditer(r"\bfor \(", self.section):
             header = self.section[loop.end():_c_close(self.section, loop.end() - 1)]
-            test.assertRegex(header, r"^(?:unsigned|uint32_t) (\w+) = 0; (?:!overlap && )?\1 < "
+            test.assertRegex(header, r"^(?:unsigned|uint32_t) (\w+) = 0; (?:!refuse && )?\1 < "
                                      r"(?:\d+u|[A-Z][A-Z0-9_]*"
                                      r"(?: \* [A-Z][A-Z0-9_]*)?|rows|cols|3u && c->w\[i\] != 0u); \1\+\+$")
         for delay in re.findall(r"sceKernelDelayThread\((\w+)\)", self.section):
@@ -15065,16 +15204,22 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertIn("if (!fits) {", read)
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
-        self.assertNotIn("#include <pspdisplay.h>", self.probe[:self.probe.index(
-            "#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")])
+        # Before this section the display header is included only for the four #3343 scanout-refusal
+        # cases, under their own guard; no other case's PRX imports sceDisplay.
+        before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
+        guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n\n"
+                 "#include <pspdisplay.h>\n")
+        self.assertEqual(before.count("#include <pspdisplay.h>"), 1)
+        self.assertIn(guard, before)
 
     def test_display_check_and_ge_idle_come_before_any_vram_or_ge_use(self) -> None:
         run = self.bodies["hle_run"]
         check = run.index("sceDisplayGetFrameBuf(&top, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE)")
         idle = run.index("if (sceGeDrawSync(1) == PSP_GE_LIST_DONE) {")
-        record = run.index('hle_record("display-check", overlap || !ge_idle ? "SKIP" : "PASS", '
+        record = run.index('hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", '
                            "address, check, 9);")
-        skip = run.index("if (overlap || !ge_idle) {\n        grb_skip_all(address);\n"
+        skip = run.index("if (refuse || !ge_idle) {\n        grb_skip_all(address);\n"
                          "        return 1;\n    }")
         first_vram = min(run.index(token) for token in ("sceGeEdramGetAddr(", "s_grb_vram", "grb_draw("))
         self.assertEqual(run.index('hle_step("display-check");'), run.index("hle_step("))
@@ -15082,18 +15227,20 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(idle, record)
         self.assertLess(record, skip)
         self.assertLess(skip, first_vram)
-        # The span compared, as VRAM offsets with the cached/uncached and mirror bits masked off;
-        # an unreadable display counts as an overlap.
+        # #3343: any scanout or an unreadable display refuses; the overlap of a scanned-out span with
+        # the block (as VRAM offsets with the cached/uncached and mirror bits masked off) is recorded
+        # as a diagnostic only.
         for fragment in (
             "const int known = fb_rc >= 0 && top != NULL && width > 0 && width <= 4096 && format >= 0 &&",
             "const uint32_t span = known ? (uint32_t)width * GRB_ROWS * (format == 3 ? 4u : 2u) : 0u;",
             "const int in_vram = (address & 0x0f800000u) == 0x04000000u;",
             "const uint32_t offset = address & 0x001fffffu;",
-            "const int overlap = !known || (in_vram && offset < GRB_FB_OFFSET + 2u * GRB_BLOCK_BYTES &&",
-            "offset + span > GRB_FB_OFFSET);",
-            "for (unsigned i = 0; !overlap && i < GRB_WAIT_POLLS; i++) {",
+            "const int overlap = known && in_vram && offset < GRB_FB_OFFSET + 2u * GRB_BLOCK_BYTES &&",
+            "offset + span > GRB_FB_OFFSET;",
+            "const int refuse = !(fb_rc >= 0 && top == NULL);",
+            "for (unsigned i = 0; !refuse && i < GRB_WAIT_POLLS; i++) {",
             "const uint32_t check[9] = {(uint32_t)fb_rc, address, (uint32_t)width, (uint32_t)format,",
-            "offset, span, (uint32_t)overlap, (uint32_t)ge_idle, idle_polls};"):
+            "offset, span, (uint32_t)(refuse | (overlap << 1)), (uint32_t)ge_idle,"):
             self.assertIn(fragment, run)
         # The skip path writes every later record as SKIP with its usual word count.
         skip_from = self.bodies["grb_skip_from"]
@@ -15952,6 +16099,188 @@ def _gal_stream(windows: dict[str, dict[tuple[int, int], int]] | None = None, st
     return "".join(lines)
 
 
+def _campaign_stream(case: str, *, status: str = "PASS", result: int = 0,
+                     records: dict[str, tuple[str, int, int]] | None = None,
+                     display: tuple[int, int, int, int] | None = None) -> str:
+    """A complete synthetic stream of a registered campaign case: every record `status` with
+    `result` and all-zero words, except the (status, result, out0) `records` names. `display`
+    fills a display-check record's (result, address, flags, GE idle)."""
+    spec, counts = CAMPAIGN_PROBE_CASES[case]
+    lines = [META.format(source="psp", model="PSP-3000", firmware="6.61-ARK", binary=MEASURED_SHA,
+                         commit=MEASURED_COMMIT)]
+    for case_id in spec.semantic_cases:
+        row_status, row_result, out0 = (records or {}).get(case_id, (status, result, 0))
+        words = [out0] + [0] * (counts[case_id] - 1)
+        if case_id == "display-check" and display is not None:
+            rc, address, flags, idle = display
+            words = [rc, address, 512 if address else 0, 3 if address else 0xFFFFFFFF,
+                     address & 0x1FFFFF, 0x88000 if address else 0, flags, idle, 0]
+            row_result = address
+        outs = " ".join(f"out{i}=0x{word:08x}" for i, word in enumerate(words))
+        lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={case_id} "
+                     f"status={row_status} result=0x{row_result:08x} {outs}\n")
+    lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={spec.terminal_case} "
+                 f"status=PASS result=0x00000000 out0=0x{len(spec.semantic_cases):08x}\n")
+    return "".join(lines)
+
+
+class XmbVramRefusalTests(unittest.TestCase):
+    """#3343: the XMB keeps live data in VRAM 0x110000..0x13ffff, so every probe case that writes
+    there draws only when no framebuffer is scanned out (the game context). ge-raster-bounds and
+    ge-depth-bounds apply ge-aa-line's display rule to their `display-check` record; dma-timing,
+    ge-raster, ge-through-z, ge-rtt and ge-depth-round refuse without a new record, so their
+    measured streams keep their shape, and a refused launch is every record SKIP with the
+    scanned-out address (or the failed call's result) as its result."""
+
+    ge: ClassVar[str]
+    dmac: ClassVar[str]
+
+    XMB = 0x04088000          # the scanout PSP-GE-RASTER-004's boot 230 run read in the XMB
+    FAILED = 0x80000107       # a failed sceDisplayGetFrameBuf result (any negative value)
+    REFUSAL_WRITERS = {"ge-raster": "gr_refuse", "ge-through-z": "gtz_refuse", "ge-rtt": "grt_refuse",
+                       "ge-depth-round": "gdr_skip_from"}
+    MACROS = {"ge-raster": "GE_CASE_RASTER", "ge-through-z": "GE_CASE_THROUGH_Z",
+              "ge-rtt": "GE_CASE_RTT", "ge-depth-round": "GE_CASE_DEPTH_ROUND",
+              "ge-raster-bounds": "GE_CASE_RASTER_BOUNDS", "ge-depth-bounds": "GE_CASE_DEPTH_BOUNDS"}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.ge = _c_code(probe_source(fixture / "probe_ge_sample.c"))
+        cls.dmac = _c_code(probe_source(fixture / "probe_dmac_timing.c"))
+
+    def _section(self, case: str) -> dict[str, str]:
+        macro = self.MACROS[case]
+        start = self.ge.index(f"#if PSP_ORACLE_CASE == {macro}\n")
+        return _c_function_bodies(self.ge[start:self.ge.index("#endif", start + 1)])
+
+    def test_refusal_cases_are_the_ones_that_write_the_block(self) -> None:
+        self.assertEqual(parse_golden.SCANOUT_REFUSAL_CASES,
+                         ("dma-timing", "ge-raster", "ge-through-z", "ge-rtt", "ge-depth-round"))
+        self.assertEqual(set(parse_golden.GE_DISPLAY_RULE_CASES),
+                         {"ge-raster-bounds", "ge-depth-bounds", "ge-aa-line"})
+        # The shared helper is compiled only into the four ge cases that use it.
+        guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n")
+        self.assertIn(guard, self.ge)
+        helper = self.ge[self.ge.index(guard):]
+        helper = helper[:helper.index("#endif")]
+        flat = " ".join(helper.split())
+        self.assertIn("const int fb_rc = sceDisplayGetFrameBuf(&top, &width, &format, "
+                      "PSP_DISPLAY_SETBUF_IMMEDIATE); if (fb_rc < 0) { return (uint32_t)fb_rc; } "
+                      "return (uint32_t)(uintptr_t)top;", flat)
+        dmac = " ".join(_c_function_bodies(self.dmac)["dt_scanout_refusal"].split())
+        self.assertIn("if (fb_rc < 0) { return (uint32_t)fb_rc; } return (uint32_t)(uintptr_t)top;", dmac)
+
+    def test_each_ge_refusal_case_refuses_before_it_touches_vram(self) -> None:
+        for case, writer in self.REFUSAL_WRITERS.items():
+            with self.subTest(case=case):
+                run = " ".join(self._section(case)["hle_run"].split())
+                first = (f"{{ const uint32_t refusal = gs_scanout_refusal(); if (refusal != 0u) {{ "
+                         f"{writer}({'0u, ' if writer == 'gdr_skip_from' else ''}refusal); return 1; }}")
+                self.assertTrue(run.startswith(first), run[:200])
+
+    def test_dma_timing_refuses_before_it_allocates_and_every_cell_records_skip(self) -> None:
+        bodies = _c_function_bodies(self.dmac)
+        run = " ".join(bodies["hle_run"].split())
+        self.assertTrue(run.startswith("{ s_dt_refusal = dt_scanout_refusal(); if (s_dt_refusal != 0u) { "
+                                       "dt_timing_cells(); dt_busy_cells(); dt_followup_cells(); return 1; }"),
+                        run[:200])
+        # Every function that records a cell first records it SKIP when refused, with the same
+        # word count as its own record.
+        cells = {name: body for name, body in bodies.items()
+                 if "hle_record(" in body and name not in ("dt_refused", "hle_run")}
+        self.assertEqual(set(cells), {"dt_time_cell", "dt_b1", "dt_b2_cell", "dt_b3_cell", "dt_b4_cell",
+                                      "dt_c_cell", "dt_b5_cell", "dt_c4_cell"})
+        for name, body in cells.items():
+            with self.subTest(cell=name):
+                count = re.search(r"hle_record\(([^;]*), out, (\d+)\);", body)
+                self.assertIsNotNone(count)
+                ident = '"b1-try-dest"' if name == "dt_b1" else "case_id"
+                self.assertTrue(" ".join(body.split()).startswith(
+                    f"{{ if (dt_refused({ident}, {_matched(count).group(2)}u)) {{ return; }}"), name)
+        busy = " ".join(bodies["dt_busy_cells"].split())
+        self.assertIn("if (s_dt_refusal == 0u) { dt_fill(DT_VRAM_SRC, DT_VRAM_BYTES, 0x300u); }", busy)
+        self.assertIn("if (s_dt_refusal == 0u) { dt_fill(s_dt_a, 0x100u, 0x302u); }", busy)
+
+    def test_display_rule_cases_refuse_any_scanout(self) -> None:
+        for case in ("ge-raster-bounds", "ge-depth-bounds"):
+            with self.subTest(case=case):
+                run = " ".join(self._section(case)["hle_run"].split())
+                self.assertIn("const int refuse = !(fb_rc >= 0 && top == NULL);", run)
+                self.assertIn("(uint32_t)(refuse | (overlap << 1))", run)
+                self.assertIn('hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", '
+                              "address, check, 9);", run)
+                self.assertNotIn("const int overlap = !known", run)
+
+    def test_scanout_refusal_decision_table(self) -> None:
+        for case in parse_golden.SCANOUT_REFUSAL_CASES:
+            spec, _counts = CAMPAIGN_PROBE_CASES[case]
+            first, last = spec.semantic_cases[0], spec.semantic_cases[-1]
+            parse = functools.partial(parse_campaign_probe_output, campaign_case=case)
+            refusal = functools.partial(parse_golden.scanout_refusal, campaign_case=case)
+            with self.subTest(case=case, launch="game context"):
+                self.assertEqual(refusal(parse(_campaign_stream(case))), (None, ()))
+            for value in (self.XMB, self.FAILED):
+                with self.subTest(case=case, refusal=hex(value)):
+                    refused = parse(_campaign_stream(case, status="SKIP", result=value))
+                    self.assertTrue(refused.complete)
+                    self.assertFalse(refused.all_passed)
+                    self.assertEqual(refusal(refused), (value, ()))
+            with self.subTest(case=case, launch="refused, then drew"):
+                value, problems = refusal(parse(_campaign_stream(
+                    case, status="SKIP", result=self.XMB, records={last: ("PASS", 0, 0)})))
+                self.assertEqual(value, self.XMB)
+                self.assertEqual(problems, (f"{last} is not SKIP with the refusal 0x{self.XMB:08x}",))
+            with self.subTest(case=case, launch="refused with result 0"):
+                self.assertIn(f"{first} refuses with result 0, which the rule draws for",
+                              refusal(parse(_campaign_stream(case, status="SKIP")))[1])
+            with self.subTest(case=case, launch="refused with words"):
+                self.assertEqual(refusal(parse(_campaign_stream(
+                    case, status="SKIP", result=self.XMB, records={last: ("SKIP", self.XMB, 1)})))[1],
+                    (f"{last} carries words in a refused launch",))
+            with self.subTest(case=case, launch="drew, then a SKIP"):
+                self.assertEqual(refusal(parse(_campaign_stream(case, records={last: ("SKIP", self.XMB, 0)})))[1],
+                                 (f"{last} is SKIP in a launch that did not refuse",))
+        # ge-depth-round's wedge SKIPs (a GE reset that left the GE busy) are not a refusal.
+        wedged = {case_id: ("SKIP", 0xFFFFFFFF, 0) for case_id in
+                  CAMPAIGN_PROBE_CASES["ge-depth-round"][0].semantic_cases[6:]}
+        self.assertEqual(parse_golden.scanout_refusal(parse_campaign_probe_output(
+            _campaign_stream("ge-depth-round", records=wedged), "ge-depth-round"), "ge-depth-round"), (None, ()))
+        with self.assertRaisesRegex(ProtocolError, "does not refuse a scanout"):
+            parse_golden.scanout_refusal(parse_campaign_probe_output(
+                _campaign_stream("ge-depth-bounds"), "ge-depth-bounds"), "ge-depth-bounds")
+
+    def test_display_rule_decision_table_for_the_bounds_cases(self) -> None:
+        for case in ("ge-raster-bounds", "ge-depth-bounds"):
+            rows = parse_golden.GE_DISPLAY_RULE_CASES[case]
+            later = rows[2 if case == "ge-depth-bounds" else 1][0]
+            problems = functools.partial(parse_golden.ge_display_rule_problems, campaign_case=case)
+            parse = functools.partial(parse_campaign_probe_output, campaign_case=case)
+            with self.subTest(case=case, launch="game context"):
+                self.assertEqual(problems(parse(_campaign_stream(case, display=(0, 0, 0, 1)))), ())
+            for rc, address in ((0, self.XMB), (self.FAILED, 0)):
+                with self.subTest(case=case, rc=hex(rc), address=hex(address)):
+                    refused = parse(_campaign_stream(case, status="SKIP", display=(rc, address, 1, 0)))
+                    self.assertEqual(problems(refused), ())
+                    drawn = problems(parse(_campaign_stream(case, display=(rc, address, 1, 1))))
+                    self.assertIn("display-check is PASS, the rule gives SKIP", drawn)
+                    self.assertIn(f"{later} is not SKIP after a refused display or eDRAM check", drawn)
+                    self.assertIn("vram-restore is not SKIP after a refused display or eDRAM check", drawn)
+            with self.subTest(case=case, launch="the measured XMB runs' rule"):
+                # Before #3343 an XMB scanout clear of the block drew, with flags 0.
+                old = problems(parse(_campaign_stream(case, display=(0, self.XMB, 0, 1))))
+                self.assertIn("display-check records refuse=0, the rule gives 1", old)
+                self.assertIn("display-check is PASS, the rule gives SKIP", old)
+            with self.subTest(case=case, launch="busy GE"):
+                self.assertEqual(problems(parse(_campaign_stream(case, status="SKIP",
+                                                                 display=(0, 0, 0, 0)))), ())
+        edram_skip = parse_golden.ge_display_rule_problems(parse_campaign_probe_output(
+            _campaign_stream("ge-depth-bounds", display=(0, 0, 0, 1), records={"edram": ("SKIP", 0, 0)}),
+            "ge-depth-bounds"), "ge-depth-bounds")
+        self.assertIn("ctl-zbw512-draw is not SKIP after a refused display or eDRAM check", edram_skip)
+
+
 class GeDepthRoundProbeTests(_GeNewCaseMixin, unittest.TestCase):
     """CASE=ge-depth-round (188, PSP-GE-RASTER-003) in probe_ge_sample.c: #343's three depth
     rounding cells in the ge-raster window, list and record shape, without touching the cell block
@@ -16092,11 +16421,13 @@ class GeDepthRoundProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertTrue(draw.rstrip().endswith("return wedged;\n}"))
         run = self.bodies["hle_run"]
         branch = run.index("if (gdr_draw(&gdr_cells[i], gdr_phys(s_gdr_tex))) {")
-        self.assertLess(branch, run.index("gdr_skip_from(i + 1u);"))
+        self.assertLess(branch, run.index("gdr_skip_from(i + 1u, GDR_SKIP_WEDGED);"))
+        # The skip writer takes its result: GDR_SKIP_WEDGED here, the refusal value for a refused
+        # launch (#3343, XmbVramRefusalTests).
         skip = self.bodies["gdr_skip_from"]
-        for fragment in ('hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, 9);',
-                         'hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, GDR_WW);',
-                         'hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, 4);'):
+        for fragment in ('hle_record(row, "SKIP", result, zero, 9);',
+                         'hle_record(row, "SKIP", result, zero, GDR_WW);',
+                         'hle_record(row, "SKIP", result, zero, 4);'):
             self.assertIn(fragment, skip)
         self.assertNotIn("sceGe", skip)
 
