@@ -253,7 +253,13 @@ static void queue_clear(AuQueue *q) {
 
 /* ---- per-track elementary byte accumulator ------------------------------------------- */
 
-static uint8_t *track_ptr(Track *t) { return t->buf + t->head; }
+/* A track that has never received a byte has no buffer yet, and adding even a zero offset to
+ * a null pointer is undefined in C11 (6.5.6p8), so an empty track yields no address at all.
+ * Every caller reads through the pointer only after checking track_len(), which is 0 here. */
+static uint8_t *track_ptr(Track *t) {
+    if (!t->buf) return NULL;
+    return t->buf + t->head;
+}
 static uint32_t track_len(const Track *t) { return t->tail - t->head; }
 
 /* Drop fully consumed history: marks that end at or before the head can never be
