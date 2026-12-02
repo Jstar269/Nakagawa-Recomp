@@ -7,8 +7,9 @@
 #include <string.h>
 
 /* The largest difference, per channel in codes, between each approximation and the GE over
- * every input, under every GeFfRounding: measured by tools/test_ge_ff_plan.py, which fails when
- * a bound is too small or larger than the measurement. A doubled colour carries the product's
+ * every input, under every GeFfRounding: measured by ge-scene-selftest's check 5
+ * (tests/native/ge_scene_selftest.c), which fails when a bound is too small or larger than the
+ * measurement. A doubled colour carries the product's
  * difference twice, plus the truncation of the GE's own halved division: 3 codes. */
 #define FF_BOUND_MODULATE 1
 #define FF_BOUND_MODULATE_DOUBLED 3

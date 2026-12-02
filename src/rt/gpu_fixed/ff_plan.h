@@ -23,9 +23,9 @@
  * ge_ff_model_eval runs a plan in integers: the PC model the comparison tests run against. The
  * console's own multiplier rounding has not been measured; the model offers the candidates in
  * GeFfRounding, and a plan's verdict must hold for every one of them until a console
- * measurement names the right one. tools/test_ge_ff_plan.py compares the model with ge.c's
- * arithmetic (ge_shared.h ge_tex_func_apply, ge_fog_mix, ge_alpha_test_compare) over every
- * input of each plan.
+ * measurement names the right one. ge-scene-selftest's check 5 (tests/native/ge_scene_selftest.c)
+ * compares the model with ge.c's arithmetic (ge_shared.h ge_tex_func_apply, ge_fog_mix,
+ * ge_alpha_test_compare) over every input of each plan.
  *
  * What this file does not cover yet: blending, the logic operation, depth, stencil, the colour
  * mask, dither and texture formats. Each later stage adds its part of the GE feature map here
