@@ -394,8 +394,11 @@ class PublicCiWiringTests(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         lock = json.loads((ROOT / "assets" / "upstream" / "pspdev.lock.json").read_text(encoding="utf-8"))
         evidence = json.loads((ROOT / "assets" / "upstream" / "pspdev.evidence.json").read_text(encoding="utf-8"))
-        self.assertIn("Build pinned SDL3 for headless Linux runtime", ci)
-        self.assertIn("4efb4a0d95e8187a77f2574d197e6843e483c5bf", ci)
+        # The showcase build runs in native_tools, so the SDL3 pin it links must be that job's.
+        native_tools = "\n".join(_ci_job_blocks()["native_tools"])
+        self.assertIn("Build pinned SDL3 for headless Linux runtime", native_tools)
+        self.assertIn("SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf", native_tools)
+        self.assertIn("make CC=gcc showcase-linux", native_tools)
         self.assertIn("libvulkan-dev", ci)
         self.assertIn("SDL_UNIX_CONSOLE_BUILD=ON", ci)
         self.assertIn("pspdev.lock.json", ci)

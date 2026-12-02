@@ -368,7 +368,7 @@ class TestRuntimeManifestBinding(unittest.TestCase):
         (self.bin / "SDL3_ttf.dll").write_bytes(b"MZ sdl3_ttf bytes")
         (self.bin / "THIRD_PARTY_NOTICES" / "index.json").write_text(json.dumps({
             "schema_version": 1,
-            "components": [{"name": "SDL3", "binary": "SDL3.dll", "version": "3.4.22",
+            "components": [{"name": "SDL3", "binary": "SDL3.dll", "version": "3.4.20",
                             "spdx_id": "Zlib", "source_path": "share/licenses/SDL3/LICENSE.txt"},
                            {"name": "SDL3_ttf", "binary": "SDL3_ttf.dll", "version": "3.2.2",
                             "spdx_id": "Zlib", "source_path": "share/licenses/SDL3_ttf/LICENSE.txt"}],
