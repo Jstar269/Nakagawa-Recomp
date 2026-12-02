@@ -18537,6 +18537,7 @@ static void test_savedata_getsize_free_space(void) {
  * PSPSaveDialog::Init (revision c9e2afb6) as the behaviour reference. */
 extern void sr_savedata_test_fault(int mode, int at);
 extern int sr_savedata_test_fault_ops(void);
+extern void sr_savedata_test_mtime(const char *name, int64_t when);
 extern uint64_t sr_savedata_guest_rtc_tick(void);
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
 enum { SDT_FAULT_OFF = 0, SDT_FAULT_ONCE = 1, SDT_FAULT_FROM = 2, SDT_FAULT_EFFECT = 3 };
@@ -19305,6 +19306,76 @@ static void test_savedata_listing_times(void) {
         s_vtime_us = saved_vtime;
         sr_hle_test_reset_rtc_epoch();
     }
+    sysreg_scratch_clean();
+    sysreg_restart();
+    sdt_root_end(root, old);
+}
+
+/* #3426: a file system that stores 64-bit seconds (tmpfs, btrfs) can report a modification
+ * time near INT64_MIN or INT64_MAX. With the console zone at +9:00, the offset addition and the
+ * negation in the civil-date arithmetic overflow int64_t for such a time, which is undefined
+ * behaviour (a build with -fsanitize=signed-integer-overflow stops there). The listing gives the
+ * zero date instead, and the last second of year 65535 in the console's zone still converts. The
+ * times come from the test-build seam, so the case is the same on every host file system. */
+static void test_savedata_listing_time_extremes(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_time_extremes";
+    char *old = sdt_root_begin(root);
+    uint32_t rc;
+    reset_fixture(); sr_hle_init(); sysreg_scratch_clean(); sysreg_restart();
+    sr_hle_test_register_iofilemgr();
+    uint32_t reg = sysreg_open_registry(2u, &rc);
+    uint32_t cat = sysreg_open_category(reg, "/CONFIG/DATE", 2u, &rc);
+    expect(sysreg_set_int(cat, "time_zone_offset", 540u) == 0u && sysreg_set_int(cat, "summer_time", 0u) == 0u,
+           "the console time zone is set to +9:00 for the extreme-time case");
+    expect(sdt_plant(root, "NKEDGESLOT", "PARAM.SFO", "SFO") && sdt_plant(root, "NKEDGESLOT", "DATA.BIN", "DATA"),
+           "a save for the extreme-time case can be planted");
+
+    static const struct {
+        int64_t when;
+        unsigned y, mo, d, h, mi, s;
+        const char *what;
+    } list_cases[] = {
+        { INT64_MIN, 0, 0, 0, 0, 0, 0, "LIST gives the zero date for a PARAM.SFO time of INT64_MIN" },
+        { INT64_MAX, 0, 0, 0, 0, 0, 0, "LIST gives the zero date for a PARAM.SFO time of INT64_MAX" },
+        { 2005949113199ll, 65535, 12, 31, 23, 59, 59,
+          "LIST still converts the last second of year 65535 in the console's zone" },
+        { 2005949113200ll, 0, 0, 0, 0, 0, 0, "LIST gives the zero date for the first second of year 65536" },
+    };
+    for (size_t i = 0; i < sizeof(list_cases) / sizeof(list_cases[0]); i++) {
+        sr_savedata_test_mtime("PARAM.SFO", list_cases[i].when);
+        sdt_param(11u /* LIST */, "NKEDGE", "", "");
+        memset(g_mem_base + SDT_IDENT, 0xa5, 72u);
+        MEM_W32(SDT_IDLIST + 0u, 1u);
+        MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
+        MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
+        MEM_W32(SDT_PARAM + 0x5f4u, SDT_IDLIST);
+        const unsigned y = list_cases[i].y, mo = list_cases[i].mo, d = list_cases[i].d;
+        const unsigned h = list_cases[i].h, mi = list_cases[i].mi, s = list_cases[i].s;
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_IDLIST + 4u) == 1u &&
+                   sdt_date_is(SDT_IDENT + 4u, y, mo, d, h, mi, s) &&
+                   sdt_date_is(SDT_IDENT + 20u, y, mo, d, h, mi, s) &&
+                   sdt_date_is(SDT_IDENT + 36u, y, mo, d, h, mi, s),
+               list_cases[i].what);
+    }
+    sr_savedata_test_mtime("", 0);
+
+    static const int64_t file_times[] = { INT64_MAX, INT64_MIN };
+    for (size_t i = 0; i < sizeof(file_times) / sizeof(file_times[0]); i++) {
+        sr_savedata_test_mtime("DATA.BIN", file_times[i]);
+        sdt_param(12u /* FILES */, "NKEDGE", "SLOT", "");
+        memset(g_mem_base + SDT_FILES, 0xa5, 80u);
+        memset(g_mem_base + SDT_FILELIST, 0, 36u);
+        MEM_W32(SDT_FILELIST + 4u, 1u);              /* maxNormal */
+        MEM_W32(SDT_FILELIST + 28u, SDT_FILES);      /* normal entries */
+        MEM_W32(SDT_PARAM + 0x5f8u, SDT_FILELIST);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_FILELIST + 16u) == 1u &&
+                   sdt_date_is(SDT_FILES + 16u, 0, 0, 0, 0, 0, 0) &&
+                   sdt_date_is(SDT_FILES + 32u, 0, 0, 0, 0, 0, 0) &&
+                   sdt_date_is(SDT_FILES + 48u, 0, 0, 0, 0, 0, 0),
+               i == 0 ? "FILES gives the zero date for a file time of INT64_MAX"
+                      : "FILES gives the zero date for a file time of INT64_MIN");
+    }
+    sr_savedata_test_mtime("", 0);
     sysreg_scratch_clean();
     sysreg_restart();
     sdt_root_end(root, old);
@@ -76524,6 +76595,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_in_window();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();
+    test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_commit_faults();
