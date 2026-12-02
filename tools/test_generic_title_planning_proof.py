@@ -149,8 +149,8 @@ class GenericTitleProofFixtures(unittest.TestCase):
         # No HST disc, no .exe semantics, portable paths only.
         self.assertEqual(normalized["filesystem"]["data_root"], "tests/fixtures/profile_zero")
         self.assertFalse(any("\\" in p or ":" in p for p in [normalized["filesystem"]["data_root"]]))
-        # Runtime bindings are disjoint from the other two synthetics.
-        self.assertEqual(len(normalized["runtime_bindings"]["dispatch_aliases"]), 2)
+        # No retired binding collection is carried.
+        self.assertNotIn("dispatch_aliases", normalized["runtime_bindings"])
         self.assertNotIn("callback_terminators", normalized["runtime_bindings"])
 
     def test_three_fixtures_are_pairwise_disjoint(self) -> None:
@@ -166,12 +166,10 @@ class GenericTitleProofFixtures(unittest.TestCase):
             # Address-valued bindings only: schema_version is a format number, not an address.
             used = {v for k, v in bindings.items()
                     if isinstance(v, int) and not isinstance(v, bool) and k != "schema_version"}
-            for alias in bindings.get("dispatch_aliases", []):
-                used |= {alias["from"], alias["to"]}
             # check against HST retired span/modules
             self.assertNotIn(HST_SPAN[0], used)
             used_by_fixture[path.name] = used
-        # No binding or dispatch-alias address is shared by two fixtures.
+        # No binding address is shared by two fixtures.
         names = sorted(used_by_fixture)
         for i, first in enumerate(names):
             for second in names[i + 1:]:
@@ -423,7 +421,9 @@ class InvalidManifestsFailClosed(unittest.TestCase):
             ("disc_on_synthetic", lambda m: m.update({"disc": {"id": "TEST00001", "region": "NA", "revision_policy": "exact-disc-id"}}), "only for retail"),
             ("zero_fallback", lambda m: m["runtime_bindings"].update({"fallback_entry": 0}), "must not be zero"),
             ("misaligned_addr", lambda m: m["runtime_bindings"].update({"fallback_entry": 0x0A401001}), "must be 4-byte aligned"),
-            ("empty_dispatch", lambda m: m["runtime_bindings"].update({"dispatch_aliases": []}), "must not be empty"),
+            ("retired_dispatch_aliases",
+             lambda m: m["runtime_bindings"].update({"dispatch_aliases": [{"from": 0x0A401000, "to": 0x0A401100}]}),
+             "DISPATCH_ALIAS_RETIRED"),
         ]
         for label, mutate, fragment in cases:
             with self.subTest(case=label):

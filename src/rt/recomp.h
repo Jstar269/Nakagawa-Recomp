@@ -2487,6 +2487,11 @@ void     gui_init(const char *title);
 int      gui_guest_memory_channel_install(void);
 int      gui_on(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
+/* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
+ * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
+ * hidden, headless or automated run, which keeps the answer given at once. Makes the in-game UI
+ * on first use. */
+int      gui_dialog_host(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2546,6 +2551,7 @@ typedef enum {
     SR_PAUSE_REFUSED_NO_PRESENTER,
     SR_PAUSE_REFUSED_AUTOMATION,
     SR_PAUSE_REFUSED_KEYBOARD,
+    SR_PAUSE_REFUSED_DIALOG,      /* the message dialog or the save list is open in the window */
     SR_PAUSE_REFUSED_STOPPING
 } SrPauseVerdict;
 typedef enum {

@@ -580,8 +580,8 @@ under them says what the last action did, in `ready` when it worked. A `LABEL_S`
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
 
-RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your saves now are
-backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
+RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
+are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
 (`PRIMARY`). ADD A SAVE opens the system's folder picker; the folder picked is a save's own folder, the one holding
 its `PARAM.SFO` inside a `SAVEDATA` folder, and it is copied into the game's `PSP/SAVEDATA`. A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
@@ -695,7 +695,7 @@ GRAPHICS PRESET and PLAY MODE remain pinned above six category tabs: PICTURE, MO
 ADVANCED. L and R on a controller, or Q and E on a keyboard, switch tabs; clicking a tab selects it. The explicit
 part-group table covers every PlayerEnhancedPart once, with the existing part IDs, values and settings keys intact.
 PICTURE contains TEXTURE FILTERING; WIDESCREEN; SHARPER ENLARGING; TEXTURE PACK; FULL 32-BIT COLOUR; SUPERSAMPLING;
-SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; CRISP SYSTEM TEXT. MOTION contains SMOOTH MOTION and the
+SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT. MOTION contains SMOOTH MOTION and the
 existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
@@ -797,7 +797,7 @@ second draw of each render op and its GPU memory stay off unless asked for. Wher
 1, the normal scaling filter stays, as for the part. `fsr1-selftest` reports the pass's cost at each of these sizes
 (`docs/SETUP.md`). No preset sets frame pacing, the play mode, SMOOTH MOTION, WIDESCREEN, TEXTURE FILTERING, CLEAN
 PITCHED SOUND, FINER PATCHES, STICK DEAD ZONE, LOADING SPEED, WIDER CULLING, LATE PAD SAMPLING, SOFT SHADOWS, UNCLIPPED
-SOUND, TEXTURE SCALING, the SMART 2D FILTER, the SPEED READOUT or
+SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, the SPEED READOUT or
 the GAME BADGE: they change timing, framing, input, sound, guest-visible output or the HUD, or have no measured cost on
 low-end GPUs, so they stay the library's and each game's. FULL 32-BIT COLOUR stays out of every preset but ULTRA for
 the same reason: its cost (a second draw of each render op and the twin's GPU memory) is not measured on any GPU, so
@@ -1039,7 +1039,12 @@ could not be written or Python is missing, and the warning names what to run ins
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action
 on its button; say what is sent and what is not; describe what the build does, never what it may do later
-([Principles](#principles)); never ask for or name a key file. A rule against blaming the user, and a check on
+([Principles](#principles)); never ask for or name a key file. A setting's sentence says what changes on screen
+or in the sound and what it costs, in the words a player would use, not how it works inside. An Enhanced part
+that changes the frame the game itself keeps
+([guest-visible](ENHANCEMENT_CONTRACT.md#111-what-makes-an-item-guest-visible)) says so with the effect a player
+can see ("Save pictures show it too."). One thing has one name on every screen: build tools, never prerequisites;
+copying a game's files, never staging or extracting assets. A rule against blaming the user, and a check on
 wording, do not exist yet.
 
 ## Accessibility

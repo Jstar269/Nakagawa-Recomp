@@ -3139,6 +3139,20 @@ class AndroidTreeMetadataTests(unittest.TestCase):
                 self.assertEqual(disp, "included")
                 self.assertFalse(public, "metadata alone must never make a path public")
 
+    def test_ios_sources_are_project_authored(self):
+        # The iOS host target (ios/, the iPod touch route) is project source like android/. Its
+        # app template is a .plist.in file, an extension no other rule knows, so before ios/ had
+        # its own rule that file was "unclassified" and the audit reported UNCLASSIFIED_PATH.
+        for path in ("ios/Info.plist.in", "ios/CMakeLists.txt", "ios/nk_ios_app.c",
+                     "ios/include/stdio.h"):
+            with self.subTest(path=path):
+                prov, _lic, _notice, _gen, disp, public = publish_audit._default_provenance(path, None)
+                self.assertEqual(prov, "project_authored")
+                self.assertEqual(disp, "included")
+                self.assertFalse(public, "metadata alone must never make a path public")
+        prov, *_rest = publish_audit._default_provenance("iosx/Info.plist.in", None)
+        self.assertEqual(prov, "unclassified", "only the ios/ folder itself is covered")
+
     def test_a_vendored_glsl_shader_is_classified_like_other_third_party_source(self):
         # Anime4K's upstream shader is a .glsl file under third_party/ (#1273); a path with no
         # classification is an UNCLASSIFIED_PATH finding, so the path must be classified. It is an

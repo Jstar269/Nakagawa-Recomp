@@ -1,0 +1,210 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 the Nakagawa Recomp authors */
+/*
+ * dialog_ui.c - when a system dialog waits on a person, the save list chooser and the session
+ * that routes input to the open dialog (contract in dialog_ui.h). Pure C: no window, no SDL.
+ *
+ * Adapted in part from pataport (https://github.com/AlessioGiacobbe/pataport,
+ * GPL-3.0-or-later), revision 8c47d59a93d52e25e4611635311ae8b0e7428bd5,
+ * src/rt/msgdialog_overlay.c by Danilo Civati: the instance and session
+ * structure (reset, open, press, pad; a session returned to idle with its held pad state
+ * kept), and savelist_overlay_pad's button table and rising-edge line, which follow
+ * msgdialog_overlay_pad. Modified for Nakagawa Recomp, November 2026: the list's rows, cursor
+ * and questions, one press per pad sample and the cancel rule are new here.
+ */
+#include "dialog_ui.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* PSPSDK psputility_msgdialog.h option bits, as msgdialog_overlay_open reads them. */
+#define DIALOG_UI_OPTION_YESNO      0x10u
+#define DIALOG_UI_OPTION_DEFAULT_NO 0x100u
+
+/* ---- the save list chooser ---------------------------------------------------------------- */
+
+void savelist_overlay_reset(SaveListOverlay *l) {
+    memset(l, 0, sizeof *l);
+}
+
+void savelist_overlay_open(SaveListOverlay *l, SaveListMode mode, const SaveListEntry *rows,
+                           int count, int focus) {
+    /* The held pad state survives an open, as the message dialog's does: a button already
+     * down does not act on the new request. */
+    const uint32_t held = l->pad_prev;
+    savelist_overlay_reset(l);
+    l->pad_prev = held;
+    if (!rows || count <= 0) return;
+    if (count > SAVELIST_ROWS_MAX) count = SAVELIST_ROWS_MAX;
+    for (int i = 0; i < count; i++) {
+        l->rows[i] = rows[i];
+        l->rows[i].name[SAVELIST_NAME_MAX - 1] = '\0';
+        l->rows[i].title[SAVELIST_TITLE_MAX - 1] = '\0';
+        l->rows[i].when[SAVELIST_WHEN_MAX - 1] = '\0';
+        l->rows[i].exists = rows[i].exists != 0;
+    }
+    l->mode = mode;
+    l->count = count;
+    l->cursor = focus < 0 ? 0 : focus >= count ? count - 1 : focus;
+    l->status = SAVELIST_OVERLAY_OPEN;
+}
+
+/* The question a choice must pass first, or NULL when Cross chooses at once: loading changes
+ * nothing on the Memory Stick, and neither does saving to a row that holds no save. */
+static const char *savelist_question(const SaveListOverlay *l) {
+    if (l->mode == SAVELIST_MODE_DELETE) return "Delete this save data?";
+    if (l->mode == SAVELIST_MODE_SAVE && l->rows[l->cursor].exists)
+        return "Overwrite this save data?";
+    return NULL;
+}
+
+static void savelist_ask(SaveListOverlay *l, const char *question) {
+    uint16_t text[64];
+    size_t n = 0;
+    while (question[n] && n + 1u < sizeof text / sizeof text[0]) {
+        text[n] = (uint16_t)(unsigned char)question[n];
+        n++;
+    }
+    text[n] = 0;
+    msgdialog_overlay_reset(&l->confirm);
+    msgdialog_overlay_open(&l->confirm, text, 0, 0u,
+                           DIALOG_UI_OPTION_YESNO | DIALOG_UI_OPTION_DEFAULT_NO);
+    l->status = SAVELIST_OVERLAY_CONFIRM;
+}
+
+int savelist_overlay_press(SaveListOverlay *l, MsgDialogKey key) {
+    if (l->status == SAVELIST_OVERLAY_CONFIRM) {
+        const int changed = msgdialog_overlay_press(&l->confirm, key);
+        const int answer = msgdialog_overlay_answer(&l->confirm);
+        if (answer) {
+            msgdialog_overlay_reset(&l->confirm);
+            /* Yes carries the choice out; No (and Circle) returns to the rows. */
+            l->status = answer == 1 ? SAVELIST_OVERLAY_CHOSEN : SAVELIST_OVERLAY_OPEN;
+        }
+        return changed;
+    }
+    if (l->status != SAVELIST_OVERLAY_OPEN) return 0;
+    switch (key) {
+    case MSGDIALOG_KEY_UP:
+        if (l->cursor <= 0) return 0;
+        l->cursor--;
+        return 1;
+    case MSGDIALOG_KEY_DOWN:
+        if (l->cursor + 1 >= l->count) return 0;
+        l->cursor++;
+        return 1;
+    case MSGDIALOG_KEY_SELECT: {
+        const char *question = savelist_question(l);
+        if (question) savelist_ask(l, question);
+        else l->status = SAVELIST_OVERLAY_CHOSEN;
+        return 1;
+    }
+    case MSGDIALOG_KEY_CANCEL:
+        l->status = SAVELIST_OVERLAY_CANCELLED;
+        return 1;
+    case MSGDIALOG_KEY_LEFT:
+    case MSGDIALOG_KEY_RIGHT:
+        return 0;
+    }
+    return 0;
+}
+
+static int savelist_waiting(const SaveListOverlay *l) {
+    return l->status == SAVELIST_OVERLAY_OPEN || l->status == SAVELIST_OVERLAY_CONFIRM;
+}
+
+void savelist_overlay_pad(SaveListOverlay *l, uint32_t scripted, uint32_t pulses) {
+    static const struct { uint32_t bit; MsgDialogKey key; } map[] = {
+        { MSGDIALOG_BTN_UP,     MSGDIALOG_KEY_UP },
+        { MSGDIALOG_BTN_DOWN,   MSGDIALOG_KEY_DOWN },
+        { MSGDIALOG_BTN_LEFT,   MSGDIALOG_KEY_LEFT },
+        { MSGDIALOG_BTN_RIGHT,  MSGDIALOG_KEY_RIGHT },
+        { MSGDIALOG_BTN_CROSS,  MSGDIALOG_KEY_SELECT },
+        { MSGDIALOG_BTN_CIRCLE, MSGDIALOG_KEY_CANCEL },
+    };
+    const uint32_t rising = (scripted & ~l->pad_prev) | pulses;
+    l->pad_prev = scripted;
+    if (!savelist_waiting(l)) return;
+    for (size_t k = 0; k < sizeof map / sizeof map[0]; k++) {
+        if (!(rising & map[k].bit)) continue;
+        /* One sample is one step: the press that opens the question does not also answer it,
+         * and the press that answers it does not also act on the rows. */
+        (void)savelist_overlay_press(l, map[k].key);
+        return;
+    }
+}
+
+int savelist_overlay_result(const SaveListOverlay *l, int *row) {
+    if (l->status == SAVELIST_OVERLAY_CANCELLED) return 2;
+    if (l->status != SAVELIST_OVERLAY_CHOSEN) return 0;
+    if (row) *row = l->cursor;
+    return 1;
+}
+
+/* ---- session --------------------------------------------------------------------------------
+ * One list per process, beside the one message dialog (msgdialog_overlay.c). The utility slot
+ * lets one dialog run at a time, and the two open calls below refuse each other as well, so
+ * one press can never answer both. Scheduler thread only. */
+
+static SaveListOverlay s_list;
+static int s_msg_no_cancel;      /* the open message dialog refuses Circle */
+
+static void list_idle(void) {
+    const uint32_t held = s_list.pad_prev;
+    savelist_overlay_reset(&s_list);
+    s_list.pad_prev = held;
+}
+
+int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_code,
+                          uint32_t options, int no_cancel) {
+    if (s_list.status != SAVELIST_OVERLAY_IDLE) return 0;
+    if (!sr_msgdialog_overlay_open_request(text, error_mode, error_code, options)) return 0;
+    s_msg_no_cancel = no_cancel != 0;
+    return 1;
+}
+
+int sr_savelist_overlay_open_request(SaveListMode mode, const SaveListEntry *rows, int count,
+                                     int focus) {
+    if (!sr_msgdialog_overlay_host()) return 0;
+    if (s_list.status != SAVELIST_OVERLAY_IDLE || sr_msgdialog_overlay_active()) return 0;
+    savelist_overlay_open(&s_list, mode, rows, count, focus);
+    return s_list.status == SAVELIST_OVERLAY_OPEN;
+}
+
+int sr_savelist_overlay_poll(char *name, int cap) {
+    int row = 0;
+    const int result = savelist_overlay_result(&s_list, &row);
+    if (!result) return 0;
+    if (result == 1 && name && cap > 0) snprintf(name, (size_t)cap, "%s", s_list.rows[row].name);
+    list_idle();
+    return result;
+}
+
+void sr_savelist_overlay_abandon(void) { list_idle(); }
+
+int sr_savelist_overlay_active(void) { return savelist_waiting(&s_list); }
+
+const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_list; }
+
+int sr_dialog_ui_active(void) {
+    return sr_msgdialog_overlay_active() || sr_savelist_overlay_active();
+}
+
+void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
+    /* A message dialog that refuses Circle never sees it. Its held state then does not carry
+     * Circle either, so a Circle held from before that dialog until after the next one opens
+     * reads as a new press there; a person lets go long before. */
+    const uint32_t keep = sr_msgdialog_overlay_active() && s_msg_no_cancel
+                              ? ~(uint32_t)MSGDIALOG_BTN_CIRCLE : ~(uint32_t)0;
+    sr_msgdialog_overlay_pad_feed(scripted & keep, pulses & keep);
+    savelist_overlay_pad(&s_list, scripted, pulses);
+}
+
+void sr_dialog_ui_key(MsgDialogKey key) {
+    if (sr_msgdialog_overlay_active()) {
+        if (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel) return;
+        sr_msgdialog_overlay_key(key);
+        return;
+    }
+    (void)savelist_overlay_press(&s_list, key);
+}

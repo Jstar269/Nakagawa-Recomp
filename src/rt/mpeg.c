@@ -847,9 +847,14 @@ uint32_t mpeg_malloc_avc_es_buf(uint32_t mpegAddr) {
     for (int i = 0; i < 2; i++) if (!ctx->esBuffers[i]) { ctx->esBuffers[i] = 1; return (uint32_t)(i + 1); }
     return 0;
 }
+/* sceMpegFreeAvcEsBuf: index 0, which Malloc never returns, is refused with INVALID_VALUE; any
+ * other index outside 1..2 is ignored and answered 0 (hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceMpeg.cpp, sceMpegFreeAvcEsBuf;
+ * PPSSPP-derived, not PSP-measured). */
 uint32_t mpeg_free_avc_es_buf(uint32_t mpegAddr, uint32_t esBuf) {
     Mpeg *ctx = mpeg_find(mpegAddr);
     if (!ctx) return (uint32_t)-1;
+    if (esBuf == 0) return SCE_MPEG_ERROR_INVALID_VALUE;
     if (esBuf >= 1 && esBuf <= 2) ctx->esBuffers[esBuf - 1] = 0;
     return 0;
 }
@@ -857,12 +862,19 @@ uint32_t mpeg_free_avc_es_buf(uint32_t mpegAddr, uint32_t esBuf) {
  * esSize=2048/dts=0; the others (Atrac) get esSize=2112/dts=-1. esBuffer is zeroed (PPSSPP abuses
  * it for the stream id later). pts/dts are stored 32-bit-word-swapped (au_write_pts). */
 /* sceMpegQueryAtracEsSize(mpeg, esSizeAddr, outSizeAddr): ES packet size 2112, decoded output
- * size 8192 (PPSSPP MPEG_ATRAC_ES_SIZE / MPEG_ATRAC_ES_OUTPUT_SIZE). */
+ * size 8192 (PPSSPP MPEG_ATRAC_ES_SIZE / MPEG_ATRAC_ES_OUTPUT_SIZE; pspautotests
+ * tests/video/mpeg/basic.expected, rev ea71108f, records 0x840 and 0x2000 on a PSP).  Either
+ * output word missing, unwritable or not 4-aligned is refused with -1 before the handle is looked
+ * at, and nothing is written (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceMpeg.cpp, sceMpegQueryAtracEsSize; PPSSPP-derived, not PSP-measured). */
 uint32_t mpeg_query_atrac_es_size(uint32_t mpegAddr, uint32_t esSizeAddr, uint32_t outSizeAddr) {
+    if ((esSizeAddr & 3u) || (outSizeAddr & 3u) || !esSizeAddr || !outSizeAddr ||
+        !sr_guest_span_writable(esSizeAddr, 4u) || !sr_guest_span_writable(outSizeAddr, 4u))
+        return (uint32_t)-1;
     Mpeg *ctx = mpeg_find(mpegAddr);
     if (!ctx) return (uint32_t)-1;
-    if (esSizeAddr) MEM_W32(esSizeAddr, MPEG_ATRAC_ES_SIZE);
-    if (outSizeAddr) MEM_W32(outSizeAddr, MPEG_ATRAC_ES_OUTPUT_SIZE);
+    MEM_W32(esSizeAddr, MPEG_ATRAC_ES_SIZE);
+    MEM_W32(outSizeAddr, MPEG_ATRAC_ES_OUTPUT_SIZE);
     return 0;
 }
 uint32_t mpeg_init_au(uint32_t mpegAddr, uint32_t esBuffer, uint32_t auAddr) {
@@ -2244,10 +2256,20 @@ uint32_t mpeg_atrac_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufferAd
     }
     return 0;
 }
+/* sceMpegAvcDecodeStop(mpeg, frameWidth, buffer, status): no picture is left to give, so the
+ * status word is 0.  An unusable buffer or status address, then a handle no context has, is
+ * refused with -1 and nothing is written (hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceMpeg.cpp, sceMpegAvcDecodeStop;
+ * PPSSPP-derived, not PSP-measured).  The buffer is never written here; it is checked as the
+ * display destination it names, through any VRAM view. */
 uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t bufferAddr, uint32_t statusAddr) {
-    (void)frameWidth; (void)bufferAddr;
-    if (statusAddr) MEM_W32(statusAddr, 0);   /* no frames left */
-    (void)mpegAddr; return 0;
+    (void)frameWidth;
+    if (!bufferAddr || !sr_guest_span_writable_any_view(bufferAddr, 1u) ||
+        !statusAddr || !sr_guest_span_writable(statusAddr, 4u))
+        return (uint32_t)-1;
+    if (!mpeg_find(mpegAddr)) return (uint32_t)-1;
+    MEM_W32(statusAddr, 0);   /* no frames left */
+    return 0;
 }
 
 /* sceMpegFlushAllStream(mpeg): clear the queued packets and start the audio and video demuxes

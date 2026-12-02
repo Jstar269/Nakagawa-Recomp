@@ -354,9 +354,20 @@ class EnvRegistryTests(unittest.TestCase):
             for rel in entry["readers"].split(","):
                 self.assertTrue(
                     (RT / rel).is_file() or (NATIVE_TESTS / rel).is_file()
-                    or (rel.startswith("core/") and (SRC / rel).is_file()),
+                    or (rel.startswith(("core/", "player/")) and (SRC / rel).is_file()),
                     f"{entry['name']}: reader {rel} does not exist",
                 )
+
+    def test_player_readers_name_the_variable(self):
+        """A src/player reader (the player honours a runtime switch, as player_host.c honours
+        SR_WINDOW_HIDDEN) keeps the literal name its row is for."""
+        readers = [(entry["name"], rel) for entry in self.entries
+                   for rel in entry["readers"].split(",") if rel.startswith("player/")]
+        self.assertIn(("SR_WINDOW_HIDDEN", "player/player_host.c"), readers)
+        for name, rel in readers:
+            with self.subTest(name=name, reader=rel):
+                text = (SRC / rel).read_text(encoding="utf-8")
+                self.assertIn(f'getenv("{name}")', text)
 
     def test_player_options_have_stability_classes(self):
         options = player_cli_options(PLAYER.read_text(encoding="utf-8"))

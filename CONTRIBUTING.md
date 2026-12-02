@@ -4,6 +4,14 @@ Thanks for helping with Nakagawa Recomp. This page is the short path to a first 
 The rules it links to decide whether a change can land, so read them once. To maintain a fork of
 your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.md).
 
+## Three ways to help
+
+- **Report a game.** Try a game you own. Use the [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml) to tell us how far it got. You do not need to set up development tools.
+- **Fix something small.** Pick a [good first issue](https://github.com/Jstar269/Nakagawa-Recomp/labels/good%20first%20issue). Check that nobody has taken it and leave a comment to claim it. Follow [Contributing without a game disc](#contributing-without-a-game-disc) to try the checks.
+- **Make a game's Ace Mode.** Start with the [Ace Mode or mod proposal form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=ace_mode_proposal.yml). List what you want to improve in the game. Read the [enhancement rules](docs/ENHANCEMENT_CONTRACT.md) before writing the mod.
+
+[Open in Codespaces](https://codespaces.new/Jstar269/Nakagawa-Recomp) for a ready-to-use Linux setup ([container settings](.devcontainer/devcontainer.json), [tool list](.devcontainer/Dockerfile)).
+
 ## Start here
 
 1. **Set up.** Follow [docs/SETUP.md](docs/SETUP.md), the authoritative development baseline. Build
@@ -208,7 +216,8 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Fork provenance check | Runs only in a fork, in place of the attestation: the trusted publication audit and public-ledger self-consistency on your exact tree ([docs/FORKING.md](docs/FORKING.md)) | Read the listed findings; the fork's maintainer admits new paths |
 | dependency-review, OSV, CodeQL | Dependency and static security scans | Read the finding; ask if unsure |
 | CodeQL (waiting) | CodeQL runs when a maintainer batches or dispatches the pull request | Nothing: a waiting CodeQL check is not a failure |
-| Public export audit and profile-zero fixture | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path; then, when the Python or Windows gates run, the profile-zero fixture build from source, checked against its digests | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
+| Public export audit | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
+| Guest fixtures built from source | When the Python or Windows gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
 | Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run on pushes to `main`, manual runs and merge-queue groups, and are skipped on pull requests | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | Generated files and repository lints | On a quick run: every generated file is current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
@@ -340,6 +349,21 @@ run up to that many lanes of modules in parallel, packed by those measured secon
 shards are (one lane per 300 measured seconds at most). The modules that change tracked files (that
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
+
+What the Python step does not stop or catch:
+
+- On Linux and macOS a process that leaves its module's process group (`setsid`) keeps running, and a
+  module stopped at its limit is still reported with "its processes were stopped". If the gate itself
+  is killed with `SIGKILL`, the module running then is not stopped either.
+- On Windows a module's processes cannot leave its job object: a test that starts a process with
+  `CREATE_BREAKAWAY_FROM_JOB` gets `PermissionError`.
+- The `OK` rule reads `unittest`'s output. A line that begins `Ran N tests in`, printed after the `OK`
+  line, fails a module that passed; a test that prints a summary and `OK` of its own and then ends its
+  process with `os._exit(0)` passes.
+- Known from the code, not seen in a run: restoring a `SIGTERM` or `SIGBREAK` handler that was
+  installed outside Python raises `TypeError`; a failure to stop a module's processes when the module
+  ends normally is not reported; and on Linux and macOS that stop signals the module's process group
+  after its first process has exited, so it could in principle reach a new group that reused the id.
 
 It is a local pre-push helper with its own smaller gate set — not a representation of the hosted
 matrix, and not evidence that a pull request is ready to merge. A green `contrib-check` does **not**

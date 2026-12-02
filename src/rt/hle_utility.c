@@ -289,8 +289,22 @@ static uint32_t h_UtilityUnloadUsbModule(CpuState *s) { return utility_usb_modul
 /* sceUtilitySavedata: real persistence on a virtual memory stick (src/rt/savedata.c). */
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
 uint32_t sr_savedata_prepare_utility(unsigned kind);
+int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, SaveListEntry *out,
+                          int max, int *focus_out);
+uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const char *name);
 
-enum { SR_UTILITY_STORAGE_GAMEDATA = 1, SR_UTILITY_STORAGE_GAMESHARING = 2 };
+/* ---- the dialogs a person answers in the game window (#3389, dialog_ui.h) --------------------
+ * A message dialog or a savedata list waits on a person only when the presenter says one is at
+ * a visible window and it can draw the dialog (gui_dialog_host). Otherwise, in a hidden,
+ * headless or automated run, every dialog keeps the answer it had before there was a UI, at its
+ * first Update, so no test or route waits. The overlay's own host flag follows that answer. */
+static int dialog_ui_host(void) {
+    const int host = gui_dialog_host() != 0;
+    sr_msgdialog_overlay_set_host(host);
+    return host;
+}
+
+enum { SR_UTILITY_STORAGE_GAMEDATA = 1 };
 
 /* One utility dialog slot (#1386). Savedata, message, netconf, gamedata-install, game-sharing
  * and the OSK share it: only one utility dialog runs at a time. InitStart takes the slot only
@@ -343,9 +357,11 @@ int utility_slot_busy(void) {
  * Nested ranges, per dialog (#1386): the common result word (+0x1c) and the message dialog's
  * buttonPressed (+0x240, only from the 0x244 version on) lie inside the block this proves, and
  * they are the only guest words the message, netconf, gamedata-install and game-sharing handlers
- * write; none of them follows a pointer out of the block. The savedata operation does follow
- * pointers (its buffers, lists and size info) and checks each as a complete span before it writes
- * (src/rt/savedata.c). The OSK's field array and strings are checked in osk_collect. */
+ * write. None of them writes through a pointer out of the block; netconf reads its ad hoc
+ * parameter's group name through one, a span it checks first (netconf_begin). The savedata
+ * operation does follow pointers (its buffers, lists and size info) and checks each as a
+ * complete span before it writes (src/rt/savedata.c). The OSK's field array and strings are
+ * checked in osk_collect. */
 static int utility_param_size_ok(uint32_t param, const uint32_t *sizes, size_t count) {
     if (!param || !sr_guest_span_readable(param, 4u)) return 0;
     const uint32_t size = MEM_R32(param);
@@ -356,6 +372,28 @@ static int utility_param_size_ok(uint32_t param, const uint32_t *sizes, size_t c
 }
 uint32_t s_dlg_param = 0, s_dlg_param_size = 0, s_dlg_result = 0, s_dlg_generation = 0;
 unsigned s_dlg_work_started, s_dlg_work_done;
+/* The savedata dialog's list is open in the window and the person's answer has not been taken
+ * yet: the dialog stays RUNNING and its operation has not run. It is cleared, under the lock,
+ * by the Update that takes the answer, before the operation runs: a chosen SAVE can hand the
+ * CPU to a stronger thread (savedata_preempt_point), and that thread's Update must find a
+ * dialog whose work is in flight, not a list to poll again. Written under dialog_lock. */
+static unsigned s_dlg_list_waiting;
+static SaveListEntry s_dlg_list_rows[SAVELIST_ROWS_MAX];
+
+/* Open the in-window list for a LISTLOAD, LISTSAVE or LISTDELETE dialog. Returns 1 when a
+ * person can now choose a row; 0 when the operation should run as it always has (no person, no
+ * list, no row: sr_savedata_list_rows). */
+static int savedata_list_open(uint32_t param, uint32_t size) {
+    uint32_t mode = 0;
+    int focus = 0;
+    if (!dialog_ui_host()) return 0;
+    const int count = sr_savedata_list_rows(param, size, &mode, s_dlg_list_rows, SAVELIST_ROWS_MAX,
+                                            &focus);
+    if (count <= 0) return 0;
+    const SaveListMode list_mode = mode == 4u ? SAVELIST_MODE_LOAD
+                                 : mode == 5u ? SAVELIST_MODE_SAVE : SAVELIST_MODE_DELETE;
+    return sr_savelist_overlay_open_request(list_mode, s_dlg_list_rows, count, focus);
+}
 static uint32_t h_SavedataInitStart(CpuState *s) {
     /* The block's first word is its size: the 0x5c8, 0x5dc and 0x600-byte versions are
      * accepted and any other size is refused (pspautotests e2d098fc), after the busy check. */
@@ -372,10 +410,12 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
     s_dlg_param = A0; s_dlg_param_size = size; s_dlg_status = 1;
     s_utility_step_vcount = sr_display_vcount();
     s_dlg_work_started = s_dlg_work_done = 0;
+    s_dlg_list_waiting = 0;
     s_dlg_generation++;
     s_dlg_result = 0;
     MEM_W32(A0 + 0x1c, 0);
     dialog_unlock();
+    sr_savelist_overlay_abandon();       /* the slot was free: a list still open is nobody's */
     if (getenv("SR_DLGLOG")) { static int n=0; fprintf(stderr, "** SavedataInitStart #%d **\n", ++n);
         uint32_t p = A0;
         char gn[16], sn[24];
@@ -408,6 +448,7 @@ static uint32_t h_DlgGetStatus(CpuState *s) {
 static uint32_t h_SavedataUpdate(CpuState *s) {
     (void)s;
     uint32_t param = 0, size = 0, generation = 0;
+    int list_poll = 0;                     /* the in-window list is open: poll the person */
     dialog_lock();
     if (s_utility_slot != UTILITY_SLOT_SAVEDATA) {
         dialog_unlock();
@@ -423,6 +464,13 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         param = s_dlg_param;
         size = s_dlg_param_size;
         generation = s_dlg_generation;
+    } else if (s_dlg_status == 2 && s_dlg_list_waiting) {
+        /* The list a person is choosing from keeps the dialog RUNNING; each Update polls the
+         * choice (#3389). */
+        param = s_dlg_param;
+        size = s_dlg_param_size;
+        generation = s_dlg_generation;
+        list_poll = 1;
     } else if (s_dlg_status == 2 && s_dlg_work_done) {
         /* The work completed: FINISHED on the next Update. The Update count is a model and
          * UNMEASURED: the 2026-11-12 captures (mode 22 GETSIZE on a save that does not exist,
@@ -435,7 +483,36 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
                                          s_dlg_result, s_dlg_param + 0x1c);
     }
     dialog_unlock();
+    if (param && list_poll) {
+        char name[SAVELIST_NAME_MAX];
+        const int answer = sr_savelist_overlay_poll(name, (int)sizeof(name));
+        if (!answer && sr_savelist_overlay_active()) return 0;      /* still choosing */
+        dialog_lock();
+        const int taken = generation == s_dlg_generation && s_dlg_list_waiting;
+        if (taken) s_dlg_list_waiting = 0;
+        dialog_unlock();
+        if (!taken) return 0;
+        /* The row the person chose, with any overwrite or delete confirmed on the list, carried
+         * out from the list as it was opened (savedata.c). A list that went away without an
+         * answer is a cancel: nothing is loaded, saved or deleted that nobody chose. */
+        const uint32_t result = sr_savedata_execute_list_choice(param, size, answer == 1 ? name : NULL);
+        dialog_lock();
+        if (generation == s_dlg_generation) {
+            s_dlg_result = result;
+            s_dlg_work_done = 1;
+        }
+        dialog_unlock();
+        return 0;
+    }
     if (param) {
+        /* A list-mode dialog with a person at the window: the list opens and the operation
+         * waits for their choice. Any other dialog runs its operation now. */
+        if (savedata_list_open(param, size)) {
+            dialog_lock();
+            if (generation == s_dlg_generation) s_dlg_list_waiting = 1;
+            dialog_unlock();
+            return 0;
+        }
         uint32_t result = sr_savedata_execute_sized(param, size);
         dialog_lock();
         if (generation == s_dlg_generation) {
@@ -537,14 +614,15 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     d->result = 0;
     d->generation++;
     d->status = 1;
-    d->work_started = d->work_done = d->aborted = 0;
+    d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
     s_utility_step_vcount = sr_display_vcount();
     MEM_W32(param + 0x1c, 0);
     dialog_unlock();
     return 0;
 }
-/* The answer a message dialog confirmed at once gives: its default button. There is no message
- * dialog UI, so the runtime presses the button the cursor starts on, which is what a person
+/* The answer a message dialog confirmed at once gives: its default button. With nobody to
+ * answer (a hidden, headless or automated run, or a presenter that cannot draw the dialog:
+ * dialog_ui_host), the runtime presses the button the cursor starts on, which is what a person
  * pressing X straight away gets. PSPSDK psputility_msgdialog.h: options bit 0x10 asks for
  * YES/NO buttons and bit 0x100 puts the cursor on NO; buttonPressed reads 1 for YES (and OK) and
  * 2 for NO. A "delete this save? (default No)" prompt is therefore answered No, never Yes. */
@@ -553,13 +631,205 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
 static uint32_t msg_dialog_default_answer(uint32_t param) {
     const uint32_t options = MEM_R32(param + 0x23c);
     const int no = (options & MSG_DIALOG_OPTION_YESNO) && (options & MSG_DIALOG_OPTION_DEFAULT_NO);
-    fprintf(stderr, "sceUtilityMsgDialog: no dialog UI; answered %s, the default button "
-            "(options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
+    fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; answered %s, the default "
+            "button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
     return no ? 2u : 1u;
 }
+
+/* The message as UTF-16 units for the in-window dialog (msgdialog_overlay.h). PSPSDK
+ * psputility_msgdialog.h declares `char message[512]` between errorValue (+0x38) and options
+ * (+0x23c), so the field is [+0x3c, +0x23c) and a message with no terminator ends at the
+ * field's end, never in the options word after it (the bound is Alessio Giacobbe's, pataport
+ * 8c47d59a, set there for its own reader). Reading the bytes as UTF-8 is a project choice, UNMEASURED on a PSP: the
+ * SDK says only `char`. A byte sequence that is not UTF-8, or that the field's end cuts short,
+ * reads as U+FFFD. `max` units with the terminator. */
+#define MSG_DIALOG_MESSAGE_AT    0x3cu
+#define MSG_DIALOG_MESSAGE_BYTES 0x200u
+static void msg_dialog_read_message(uint32_t param, uint16_t *out, int max) {
+    int n = 0;
+    uint32_t i = 0;
+    while (i < MSG_DIALOG_MESSAGE_BYTES && n < max - 1) {
+        const uint32_t c = MEM_R8(param + MSG_DIALOG_MESSAGE_AT + i);
+        if (!c) break;
+        uint32_t more = c < 0x80u ? 0u : (c & 0xE0u) == 0xC0u ? 1u
+                      : (c & 0xF0u) == 0xE0u ? 2u : (c & 0xF8u) == 0xF0u ? 3u : 4u;
+        uint32_t cp = more == 0u ? c : more == 1u ? (c & 0x1Fu) : more == 2u ? (c & 0x0Fu) : (c & 0x07u);
+        int whole = more != 4u && more < MSG_DIALOG_MESSAGE_BYTES - i;
+        for (uint32_t j = 1; whole && j <= more; j++) {
+            const uint32_t t = MEM_R8(param + MSG_DIALOG_MESSAGE_AT + i + j);
+            if ((t & 0xC0u) != 0x80u) whole = 0;
+            else cp = (cp << 6) | (t & 0x3Fu);
+        }
+        if (!whole || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+            cp = 0xFFFDu;
+            more = 0u;                               /* resume at the next byte */
+        }
+        if (cp >= 0x10000u) {
+            if (n + 2 > max - 1) break;
+            out[n++] = (uint16_t)(0xD800u | ((cp - 0x10000u) >> 10));
+            out[n++] = (uint16_t)(0xDC00u | ((cp - 0x10000u) & 0x3FFu));
+        } else {
+            out[n++] = (uint16_t)cp;
+        }
+        i += more + 1u;
+    }
+    out[n] = 0;
+}
+
+/* Open the in-window dialog for this message. Returns 1 when a person can now answer it. The
+ * block is the size InitStart proved: a V1 block has no options word, so it is an OK dialog.
+ * PSPSDK psputility_msgdialog.h: mode at +0x34 with PSP_UTILITY_MSGDIALOG_MODE_ERROR 0, and
+ * errorValue at +0x38; showing the code as "Game error 0x..." is a project choice (what a PSP
+ * shows for an error code is UNMEASURED). Which button Circle answers is the overlay's choice
+ * too (msgdialog_overlay.c, from pataport: No on a yes/no dialog, nothing on an OK dialog),
+ * UNMEASURED on a PSP; the SDK also names a BACK answer (3) that this model never writes.
+ *
+ * Option bit 0x80 on a V3 block takes Circle away, so the person must choose a button.
+ * PPSSPP-derived, not PSP-measured: PPSSPP 9e430c9729d2c0db6aeb0563d662a6f2c5a7a209,
+ * Core/Dialog/PSPMsgDialog.cpp PSPMsgDialog::Init (SCE_UTILITY_MSGDIALOG_OPTION_NOCANCEL, read
+ * only for SCE_UTILITY_MSGDIALOG_SIZE_V3). Its first use is logged once per run. */
+#define MSG_DIALOG_OPTION_NOCANCEL 0x80u
+static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
+    uint16_t text[MSGDIALOG_TEXT_MAX];
+    if (!dialog_ui_host()) return 0;
+    const uint32_t options = param_size >= 0x244u ? MEM_R32(param + 0x23c) : 0u;
+    const int error_mode = MEM_R32(param + 0x34) == 0u;
+    const int no_cancel = param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
+    if (no_cancel) {
+        static int s_no_cancel_logged;
+        if (!s_no_cancel_logged) {
+            s_no_cancel_logged = 1;
+            fprintf(stderr, "sceUtilityMsgDialog: option 0x80 on a 708-byte block: Circle does not "
+                            "cancel this dialog (PPSSPP-derived, not PSP-measured)\n");
+        }
+    }
+    msg_dialog_read_message(param, text, MSGDIALOG_TEXT_MAX);
+    if (getenv("SR_DLGLOG"))
+        fprintf(stderr, "MsgDialog: open in the window: type=%" PRIu32 " error=0x%08" PRIx32
+                " options=0x%08" PRIx32 "\n", MEM_R32(param + 0x34), MEM_R32(param + 0x38), options);
+    return sr_dialog_ui_msg_open(text, error_mode, MEM_R32(param + 0x38), options, no_cancel);
+}
+
+/* sceUtilityNetconf's block (PSPSDK psputility_netconf.h, pspUtilityNetconfData): the action at
+ * +0x30 and the address of its ad hoc parameter at +0x34, both inside every accepted version
+ * (0x38 and up). The ad hoc parameter (pspUtilityNetconfAdhoc) is the 8-byte group name, not
+ * NUL-terminated when all 8 bytes are used, then a timeout word. Actions 0 to 2 are PSPSDK's
+ * (CONNECTAP, DISPLAYSTATUS, CONNECT_ADHOC), 3 to 5 PPSSPP's (CONNECT_APNET_LAST, CREATE_ADHOC,
+ * JOIN_ADHOC; rev 3bc60270, Core/Dialog/PSPNetconfDialog.cpp:39-44). The timeout word is not
+ * used: PPSSPP at that revision ignores it as well, and what a PSP does with it is UNMEASURED
+ * (Hot Shots Tennis leaves its ad hoc handler's id there, #3365). */
+#define NETCONF_ACTION_OFFSET    0x30u
+#define NETCONF_ADHOC_OFFSET     0x34u
+#define NETCONF_ADHOC_PARAM_SIZE 12u
+
+static const char *netconf_action_name(uint32_t action) {
+    switch (action) {
+    case 0u: return "access point connection";
+    case 1u: return "access point status";
+    case 3u: return "connection to the last access point";
+    case HLE_NETCONF_ADHOC_CONNECT: return "connect";
+    case HLE_NETCONF_ADHOC_CREATE: return "create";
+    case HLE_NETCONF_ADHOC_JOIN: return "join";
+    default: return "unknown action";
+    }
+}
+
+/* The group name at `addr` (8 bytes, ended early by a NUL) as printable text, for the log. */
+static void netconf_group_text(uint32_t addr, char out[9]) {
+    size_t n = 0;
+    if (addr && sr_guest_span_readable(addr, 8u)) {
+        for (; n < 8u; n++) {
+            const uint8_t c = MEM_R8(addr + (uint32_t)n);
+            if (c == 0u) break;
+            out[n] = c >= 0x20u && c < 0x7fu ? (char)c : '?';
+        }
+    }
+    out[n] = '\0';
+}
+
+/* The first Update of a netconf dialog (outside dialog_lock). Returns 1 when an ad hoc action
+ * runs on the online tier and later Updates follow it (*action and *group set), 0 when the dialog
+ * finishes with *result. Nakagawa has no infrastructure network (docs/ONLINE_FEATURES.md, "Never"),
+ * so an access point action never connects; an ad hoc action connects only while Online play is
+ * on, through the ad hoc control library the game started (hle_net_netconf_adhoc_step). Every
+ * refusal is named on stderr and finishes the dialog the way a person backing out of it does,
+ * CANCEL, never 0, which a caller reads as a connection that was made. A PSP with no access point
+ * kept the dialog RUNNING until the person acted (PSP-HLE-UTILITY-DIALOG-001 captures, not
+ * acceptance-eligible); the result it then writes is UNMEASURED. */
+static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint32_t *group_out) {
+    const uint32_t action = MEM_R32(param + NETCONF_ACTION_OFFSET);
+    const uint32_t adhoc = MEM_R32(param + NETCONF_ADHOC_OFFSET);
+    const char *what = netconf_action_name(action);
+    *result = UTILITY_DIALOG_RESULT_CANCEL;
+    if (action != HLE_NETCONF_ADHOC_CONNECT && action != HLE_NETCONF_ADHOC_CREATE &&
+        action != HLE_NETCONF_ADHOC_JOIN) {
+        fprintf(stderr, "sceUtilityNetconf: %s (action %" PRIu32 ") refused: %s; the dialog "
+                "finishes CANCELLED (result %u, UNMEASURED)\n", what, action,
+                action <= 1u || action == 3u ? "Nakagawa has no infrastructure network"
+                                             : "not a PSP netconf action",
+                (unsigned)*result);
+        return 0;
+    }
+    const int readable = adhoc && sr_guest_span_readable(adhoc, NETCONF_ADHOC_PARAM_SIZE);
+    char group[9];
+    netconf_group_text(readable ? adhoc : 0u, group);
+    if (!hle_net_online_play()) {
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" refused: Online play is off; "
+                "the dialog finishes CANCELLED (result %u, UNMEASURED)\n", what, group,
+                (unsigned)*result);
+        return 0;
+    }
+    if (!readable) {
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s refused: its ad hoc parameter 0x%08" PRIx32
+                " is not 12 readable bytes; the dialog finishes CANCELLED (result %u, UNMEASURED)\n",
+                what, adhoc, (unsigned)*result);
+        return 0;
+    }
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        fprintf(stderr, "sceUtilityNetconf: ad hoc actions run the ad hoc control library "
+                "(PPSSPP-derived, not PSP-measured; rev 3bc60270, Core/Dialog/PSPNetconfDialog.cpp)\n");
+    }
+    *action_out = (int)action;
+    *group_out = adhoc;    /* the group name is the parameter's first 8 bytes */
+    return 1;
+}
+
+/* One step of a running ad hoc action: 1 when the dialog finishes with *result, 0 while it
+ * keeps running. In the group: result 0, as PPSSPP's dialog finishes once the library is
+ * CONNECTED. A request that failed: CANCEL, named. */
+static int netconf_adhoc_poll(int action, uint32_t group, int *phase, uint32_t *result) {
+    uint32_t error = 0u;
+    const int step = hle_net_netconf_adhoc_step(action, group, phase, &error);
+    if (step == HLE_NETCONF_ADHOC_WAITING) return 0;
+    const char *what = netconf_action_name((uint32_t)action);
+    char name[9];
+    netconf_group_text(group, name);
+    if (step == HLE_NETCONF_ADHOC_IN_GROUP) {
+        *result = 0u;
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s: in group \"%s\"; the dialog finishes with "
+                "result 0 (PPSSPP-derived, not PSP-measured)\n", what, name);
+        return 1;
+    }
+    *result = UTILITY_DIALOG_RESULT_CANCEL;
+    if (error)
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" failed (0x%08" PRIx32 "); the "
+                "dialog finishes CANCELLED (result %u, UNMEASURED)\n", what, name, error,
+                (unsigned)*result);
+    else
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" ended without the console in "
+                "the group; the dialog finishes CANCELLED (result %u, UNMEASURED)\n", what, name,
+                (unsigned)*result);
+    return 1;
+}
+
 static uint32_t utility_dialog_update(UtilityDialog *d) {
-    uint32_t param = 0, param_size = 0, generation = 0, result = 0;
+    uint32_t param = 0, param_size = 0, generation = 0, result = 0, adhoc_group = 0;
     unsigned kind = 0;
+    int msg_poll = 0;                      /* a message dialog waiting on the person */
+    int msg_waiting = 0;                   /* this Update opened that dialog */
+    int adhoc = 0, adhoc_action = 0, adhoc_phase = 0;
     dialog_lock();
     if (s_utility_slot != (int)d->kind) {
         dialog_unlock();
@@ -586,26 +856,66 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         param_size = d->param_size;
         generation = d->generation;
         kind = d->kind;
+    } else if (d->status == 2 && d->kind == UTILITY_MSG && !d->work_done) {
+        /* A message dialog the window shows stays RUNNING until the person answers; each
+         * Update polls the answer (#3389; this branch and the poll below are copied from
+         * pataport 8c47d59a, Danilo Civati's, with the calls renamed). On a
+         * PSP a visible message dialog reports status 2 until it ends (pspautotests
+         * tests/utility/msgdialog/abort.expected); how long that is with nobody pressing is
+         * the person's doing, not a measured count. */
+        param = d->param;
+        param_size = d->param_size;
+        generation = d->generation;
+        msg_poll = 1;
     } else if (d->status == 2 && d->work_done) {  /* the work completed: FINISHED */
         d->status = 3;
         if (d->param) MEM_W32(d->param + 0x1c, d->result);
+    } else if (d->status == 2 && d->adhoc_pending) {
+        /* A netconf ad hoc action still running: this Update takes its next step, and another
+         * Update meanwhile does not (adhoc_pending is set again below while it runs on). */
+        d->adhoc_pending = 0;
+        adhoc = 1;
+        adhoc_action = d->adhoc_action;
+        adhoc_phase = d->adhoc_phase;
+        adhoc_group = d->adhoc_group;
+        generation = d->generation;
     }
     dialog_unlock();
 
+    if (param && msg_poll) {
+        /* The person's answer, or the default button when the request went away without one.
+         * It goes to buttonPressed (+0x240), which a V1 block does not have (below). */
+        int answer = sr_msgdialog_overlay_poll();
+        if (!answer && sr_msgdialog_overlay_active()) return 0;     /* still choosing */
+        if (param_size >= 0x244u)
+            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_default_answer(param));
+        dialog_lock();
+        if (generation == d->generation) {
+            d->result = 0;
+            d->work_done = 1;
+        }
+        dialog_unlock();
+        return 0;
+    }
     if (param) {
         if (kind == UTILITY_GAMEDATA)
             result = sr_savedata_prepare_utility(SR_UTILITY_STORAGE_GAMEDATA);
-        else if (kind == UTILITY_GAMESHARING)
-            result = sr_savedata_prepare_utility(SR_UTILITY_STORAGE_GAMESHARING);
-        /* There is no network behind netconf (the runtime is offline and network HLE is
-         * fail-closed), so the dialog never connects: it finishes the way a person backing out
-         * of it does, CANCEL, never 0, which a caller reads as a connection that was made. A PSP
-         * with no access point kept the dialog RUNNING until the person acted (PSP-HLE-UTILITY-
-         * DIALOG-001 captures, not acceptance-eligible); the result it then writes is UNMEASURED. */
-        else if (kind == UTILITY_NETCONF) {
+        /* Game Sharing sends a program from the game disc to another console, and Nakagawa never
+         * shares anything built from a user's game (AGENTS.md section 5), so the dialog never
+         * sends: it finishes the way a person backing out of it does, CANCEL in the common result
+         * word, never 0, which a caller reads as a program that was sent. On a PSP the dialog
+         * stayed RUNNING with no receiver (PSP-HLE-UTILITY-DIALOG-002 capture, not
+         * acceptance-eligible); what it writes when a person backs out is UNMEASURED. The
+         * sharing result word at +0x4c is left as the game set it: its values are UNMEASURED,
+         * and Hot Shots Tennis starts its disc file transfer when it reads 1 there (#3365). */
+        else if (kind == UTILITY_GAMESHARING) {
             result = UTILITY_DIALOG_RESULT_CANCEL;
-            fprintf(stderr, "sceUtilityNetconf: no network; the dialog finishes CANCELLED "
-                    "(result %u, UNMEASURED)\n", (unsigned)result);
+            fprintf(stderr, "sceUtilityGameSharing: refused: Game Sharing sends a program from the "
+                    "game disc to another console, which Nakagawa never does; the dialog finishes "
+                    "CANCELLED (result %u, UNMEASURED)\n", (unsigned)result);
+        }
+        else if (kind == UTILITY_NETCONF) {
+            if (netconf_begin(param, &result, &adhoc_action, &adhoc_group)) adhoc = 1;
         }
         /* The message dialog answers with its default button (msg_dialog_default_answer). The
          * answer goes to buttonPressed at +0x240, which exists from the 580-byte (V2) parameter
@@ -614,12 +924,27 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * at 572 bytes, V2 adds options and buttonPressed, V3 is 708 bytes). Writing the
          * answer into options left buttonPressed 0, which a yes/no caller reads as "no". The
          * version is the size InitStart proved, never a re-read of the guest's size word. */
-        else if (kind == UTILITY_MSG && param_size >= 0x244u)
-            MEM_W32(param + 0x240, msg_dialog_default_answer(param));
+        else if (kind == UTILITY_MSG) {
+            /* With a person at the window the dialog opens there and stays RUNNING: its answer
+             * lands on a later Update (above). Otherwise the default button answers now. */
+            if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
+            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_default_answer(param));
+        }
+    }
+    if (param || adhoc) {
+        /* An ad hoc action takes its first step in the Update that starts it. */
+        const int done = !adhoc || netconf_adhoc_poll(adhoc_action, adhoc_group, &adhoc_phase, &result);
         dialog_lock();
-        if (generation == d->generation) {
-            d->result = result;
-            d->work_done = 1;
+        if (!msg_waiting && generation == d->generation) {
+            if (done) {
+                d->result = result;
+                d->work_done = 1;
+            } else {
+                d->adhoc_pending = 1;
+                d->adhoc_action = adhoc_action;
+                d->adhoc_phase = adhoc_phase;
+                d->adhoc_group = adhoc_group;
+            }
         }
         dialog_unlock();
     }
@@ -656,6 +981,9 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
     d->status = 4;                       /* NONE on the next vblank (utility_slot_settle_locked) */
     s_utility_step_vcount = sr_display_vcount();
     dialog_unlock();
+    /* Nobody is left to answer a request that is still open: a late answer is discarded (as
+     * pataport 8c47d59a closes it here and on Abort). */
+    if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
     return 0;
 }
 /* sceUtilityMsgDialogAbort(void). Measured on a PSP by pspautotests
@@ -668,7 +996,8 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
  * The result an aborted dialog writes to the common block is not in the capture: it is
  * SCE_UTILITY_DIALOG_RESULT_ABORT (2) as PPSSPP Core/Dialog writes it (a behaviour reference, not
  * a PSP measurement). An answer this model already wrote at the dialog's first Update (the default
- * button, utility_dialog_update) stays; what buttonPressed holds after an abort is not measured. */
+ * button, utility_dialog_update) stays; what buttonPressed holds after an abort is not measured.
+ * An abort while the window shows the dialog closes it there and writes no answer (#3389). */
 static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_lock();
     if (s_utility_slot != (int)d->kind) {
@@ -682,6 +1011,9 @@ static uint32_t utility_dialog_abort(UtilityDialog *d) {
     }
     d->aborted = 1;
     dialog_unlock();
+    /* The aborted dialog finishes on its next Update; the request a person was answering is
+     * closed now, so its answer is discarded. */
+    if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
     return 0;
 }
 static uint32_t h_MsgDialogAbort(CpuState *s);
@@ -692,7 +1024,9 @@ static uint32_t h_MsgDialogInit(CpuState *s) {
     static const uint32_t sizes[] = { 0x23cu, 0x244u, 0x2c4u };
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
     if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
-    return utility_dialog_init(&s_msg_dialog, A0);
+    const uint32_t started = utility_dialog_init(&s_msg_dialog, A0);
+    if (!started) sr_msgdialog_overlay_abandon();   /* the slot was free: an open request is nobody's */
+    return started;
 }
 #define UTILITY_DIALOG_HANDLERS(prefix, slot) \
     static uint32_t prefix##Update(CpuState *s) { (void)s; return utility_dialog_update(&(slot)); } \
@@ -766,7 +1100,7 @@ static void utility_dialog_settle(UtilityDialog *d) {
         d->status = 0;
         d->param = 0;
         d->param_size = 0;
-        d->work_started = d->work_done = d->aborted = 0;
+        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
     }
 }
 void utility_slot_settle_locked(void) {
@@ -1240,6 +1574,9 @@ void sr_hle_loadexec_reset_guest_state(void) {
     hle_sas_guest_reset();
     hle_videocodec_guest_reset();     /* sceVideocodec, sceAudiocodec and the ME RAM model */
 
+    sr_msgdialog_overlay_abandon();
+    sr_savelist_overlay_abandon();
+    s_dlg_list_waiting = 0;
     osk_abandon_request();
     s_osk_status = OSK_NONE;
     s_osk_param = 0u;

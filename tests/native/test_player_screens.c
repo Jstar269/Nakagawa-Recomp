@@ -116,7 +116,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_SHADOW] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_PEAK] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_TEXSCALE] = ENHANCED_WORDS(k_enhanced_texscale_labels),
-    [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels)};
+    [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -694,8 +695,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         }
     }
     settings.pacing = "PSP timing";
-    settings.pacing_sentence = "Sets whether every game, in every play mode, follows PSP timing "
-                               "or adds no frame cap.";
+    settings.pacing_sentence = "PSP timing matches original frame rate. No extra cap "
+                               "shows every frame.";
     settings.scaling = "Sharp";
     settings.preset = "Medium";
     if (g_enhanced_preset_note != NULL) {
@@ -3917,12 +3918,12 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
 static const struct {
     const char *tab;
     int count;
-    int parts[10];
+    int parts[11];
 } k_enhanced_shown[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
-    {"PICTURE", 10,
+    {"PICTURE", 11,
      {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_UPSCALE, PLAYER_PART_TEXPACK,
       PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS, PLAYER_PART_TEXSCALE,
-      PLAYER_PART_SMART2D, PLAYER_PART_TEXT}},
+      PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
     {"MOTION", 1, {PLAYER_PART_SMOOTH}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
@@ -4473,8 +4474,8 @@ static void test_settings_pages(void) {
                            "%d%% text", views[v].w, views[v].h, views[v].text);
             CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, views[v].w, views[v].h,
                                        "Graphics preset", "Ultra",
-                                       "Library-wide for Enhanced and Ace; Authentic ignores "
-                                       "it, and each game's part choices win.",
+                                       "Applies to every game in Enhanced and Ace, not in "
+                                       "Authentic. A game's own part choices come first.",
                                        g_enhanced_preset_note, true),
                   message);
         }
@@ -4623,7 +4624,8 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_PEAK) == 0x4685u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXSCALE) == 0x4686u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
-              PLAYER_PART_COUNT >= 21,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
+              PLAYER_PART_COUNT >= 22,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -4799,8 +4801,8 @@ static void test_settings_pages(void) {
               "Frame pacing, on the Motion tab, switches in every play mode");
         g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_PACING;
         CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 1280, 720, "Frame pacing", "PSP timing",
-                                   "Sets whether every game, in every play mode, follows PSP "
-                                   "timing or adds no frame cap.", NULL, true),
+                                   "PSP timing matches original frame rate. No extra cap "
+                                   "shows every frame.", NULL, true),
               "focusing Frame pacing shows its value and what it changes");
         g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
@@ -11752,7 +11754,7 @@ static void test_host_words_on_android(void) {
                   strstr(dump, "this window") == NULL && strstr(dump, "drop an") == NULL,
               "on Android the wizard never says this PC, a PC or this window");
         if (step == 0) {
-            CHECK(strstr(dump, "stages its files on this device") != NULL &&
+            CHECK(strstr(dump, "copies its files to this device") != NULL &&
                       strstr(dump, "Your games stay on this device.") != NULL &&
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
                       strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,
