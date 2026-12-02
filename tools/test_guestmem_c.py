@@ -141,6 +141,9 @@ int main(int argc, char **argv) {
         result = subprocess.run(
             # MinGW emits PE .refptr sections for unused runtime services. Eliminate
             # those callers before emitting the object that the final linker sees.
+            # recomp.c is linked for its guest-memory helpers alone: nothing here dispatches,
+            # so the interpreter floor in guest_interp.c, which this harness does not link,
+            # is never reached, and section garbage collection drops dispatch's references to it.
             [CC, "-O2", *(["-flto"] if sys.platform == "win32" else []),
              "-DSR_LITE_COMPACT_MEMORY", "-ffunction-sections", "-fdata-sections",
              "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
