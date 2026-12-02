@@ -205,6 +205,7 @@ The **Where** column of each table names the places a code can appear:
 | `PACKAGE_OUTPUT_CONFLICT` | route | The output folder holds files from a different build. |
 | `PACKAGE_OUTPUT_NOT_DEDICATED` | route | The output folder is the repository, its `build/` folder, or a folder that contains the repository. |
 | `PACKAGE_OUTPUT_NOT_UNTRACKED` | route | The output folder is inside the repository but not ignored by Git. |
+| `PACKAGE_OVERLAY_REFUSED` | route | A required code overlay cannot be translated because its MWo3 constructor list names a target outside its code, so the build stops. An optional one is left out of the analysis and named in the build's diagnostics. |
 | `PACKAGE_PRIVATE_IDENTITY_PATH` | route | A retail title's package, which records local executable and module hashes, would be written inside the repository. |
 | `PACKAGE_PSP_HEADER_REQUIRED` | route | The manifest takes BSS metadata from the PSP header, and no `--psp-header` was given. |
 | `PACKAGE_REBUILD_NOT_INCOMPATIBLE` | player | Rebuild was asked for, but the package is not marked incompatible (it is missing or already usable). |
@@ -226,6 +227,9 @@ The **Where** column of each table names the places a code can appear:
 | `EXITED_ZERO_BEFORE_HLE` | report | The runtime exited cleanly before the game's first system call. |
 | `EXPERIMENTAL_LAUNCH_UNAVAILABLE` | player | Launch now was asked for an experimental title; it is refused and the title is not added. Add and build it from its page, then start it with `--launch-title=<disc ID>` ([Experimental titles from the command line](TITLE_TESTING.md#experimental-titles-from-the-command-line)). |
 | `GUEST_ACTIVITY_UNVERIFIED` | report | The runtime's telemetry did not show a system call. |
+| `GUEST_EXIT_REQUESTED` | report | After presenting frames, the game asked to exit (`sceKernelExitGame`) and the runtime ended with status 0. The launch log holds what the game printed first. |
+| `GUEST_THREADS_ASLEEP` | report | After presenting frames, every remaining game thread went to sleep (`sceKernelSleepThread`) and nothing was left to wake one, so the runtime ended with status 0 (`GUEST_THREADS_ASLEEP` in its output). |
+| `GUEST_THREADS_ENDED` | report | After presenting frames, every game thread ended, so nothing was left to run and the runtime ended with status 0 (`GUEST_THREADS_ENDED` in its output). |
 | `HEADLESS_UNAVAILABLE` | report | The run needs video output, and none is available. |
 | `LAUNCH_DETAILS_UNAVAILABLE` | player | The player could not create the boot-event file it follows the launch with, so the game was not started. |
 | `LAUNCH_FAILED` | report | The runtime exited with an error its output does not name, or could not be started. |
@@ -373,6 +377,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |
 | `host-fiber-stack-exhausted` | 118 | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |
 | `incomplete-executable-span` | 118 | An instruction fetch ran past the end of an executable span. |

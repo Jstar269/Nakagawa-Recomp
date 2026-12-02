@@ -309,8 +309,11 @@ Please don't share game files, decrypted files, private paths or personal data a
 
 ## Contributing
 
-Testing is the most useful help right now: try a game you own and
-[report how far it gets](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
+- **Report a game.** Try a game you own. Tell us how it went in the [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml). You do not need development tools.
+- **Fix something small.** Pick a [good first issue](https://github.com/Jstar269/Nakagawa-Recomp/labels/good%20first%20issue). Check that it is free before you claim it. Use [Contributing without a game disc](CONTRIBUTING.md#contributing-without-a-game-disc) to get started.
+- **Make a game's Ace Mode.** Start with the [Ace Mode or mod proposal form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=ace_mode_proposal.yml). Give each improvement its own line. Read the [enhancement rules](docs/ENHANCEMENT_CONTRACT.md) before you build it.
+
+To talk about how a game ran, use [Compatibility reports in Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
 
 For code, most work needs no game, no disc and no PSP: the repository tests itself with fixtures it generates.
 

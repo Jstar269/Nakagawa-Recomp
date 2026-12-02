@@ -3516,6 +3516,9 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
         snprintf(problem, problem_cap, "Its %s has no valid id.", noun);
     } else if (!target || strcmp(target, game->title_id) != 0) {
         snprintf(problem, problem_cap, "Its %s is for another game.", noun);
+    } else if (nk_json_obj_get(package, "status")) {
+        snprintf(problem, problem_cap, "Its %s declares a status. The Experimental lane cannot be enabled here.",
+                 noun);
     } else if (category && (!own_category || strcmp(own_category, category) != 0)) {
         snprintf(problem, problem_cap, "Its %s is not a %s package.", noun, category);
     } else {
@@ -8222,6 +8225,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       make_path, sizeof(make_path));
     }
     bool missing_toolchain = !have_gcc || !have_make;
+    if (!missing_toolchain && bundle_status != PACKAGE_BUNDLE_VALID &&
+        package_builder_toolchain_download_available() &&
+        package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
+        missing_toolchain = true;
+    }
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
            gcc and make, so the card names the first one missing and the
