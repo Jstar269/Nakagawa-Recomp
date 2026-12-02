@@ -66,6 +66,9 @@ void gui_shutdown(void) {
     if (s_hid) { hidExit(); s_hid = 0; }
 }
 
+/* Lite has no presenter for host utility dialogs. */
+int gui_dialog_host(void) { return 0; }
+
 void gui_pump(void) {
     if (!s_ready || s_quit) return;
     if (!aptMainLoop()) {

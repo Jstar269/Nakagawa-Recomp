@@ -56,7 +56,8 @@ LITE_RT := $(PORTABLE_CORE_SRCS) $(HLE_SRCS) \
 	src/rt/audio_resample.c src/rt/audio_sdl3.c src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) \
 	src/rt/mp3_bridge.c src/rt/flash0_font.c src/rt/prx_loader.c src/rt/psmf_producer.c \
 	src/rt/fbcap.c src/rt/fbcap_policy.c src/rt/replay_checkpoint.c src/rt/cheats.c \
-	src/rt/videorec.c src/rt/texrepl.c src/rt/osk_win.c src/rt/osk_text_entry.c src/rt/osk_overlay.c
+	src/rt/videorec.c src/rt/texrepl.c src/rt/osk_win.c src/rt/osk_text_entry.c src/rt/osk_overlay.c \
+	src/rt/nkstate.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c
 LITE_CORE := nk_platform_n3ds nk_shared_helpers nk_input_profile nk_font nk_json \
 	nk_xb nk_zip nk_psp_inflate nk_cheats nk_adhoc_net nk_adhoc_relay
 LITE_SRCS := $(sort $(LITE_RT) $(addprefix src/core/,$(addsuffix .c,$(LITE_CORE))) \
