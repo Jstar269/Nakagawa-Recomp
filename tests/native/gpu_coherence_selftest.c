@@ -190,9 +190,9 @@ static int validation_clean(void) {
  * `--validation` runs the leg under the Khronos validation layer with synchronization validation on
  * (SR_VULKAN_VALIDATION=1 and the layer's own VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true), where a
  * reported error fails the run (validation_clean); a machine without the layer prints a SKIP line
- * and runs nothing. SR_VULKAN_VALIDATION from the shell is held to the same rule. Either way the
- * layer's shader-access heuristic is on unless the shell set
- * VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC.
+ * and runs nothing; it also turns on the layer's shader-access heuristic unless the shell set
+ * VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC. SR_VULKAN_VALIDATION from the shell is
+ * held to the same rule, with the layer settings the shell chose.
  * Recipes pass arguments, not a `VAR=value` prefix, which cmd.exe does not accept. */
 int main(int argc, char **argv) {
     int twin_arg = 0, twin_key = 0, twin_key_on = 0, authentic = 0, repl_only = 0, pcache_arg = 0, depth_arg = 0;
@@ -310,16 +310,17 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (!set_env("SR_VULKAN_VALIDATION", "1") || !set_env("VK_KHRONOS_VALIDATION_VALIDATE_SYNC", "true")) return 2;
-    }
-    /* The layer's newer releases (SDK 1.4.363) check what a draw reads through its descriptors, the
-     * sampled render targets of #3479 among them, only with the shader-access heuristic, which the
-     * FSR 3 selftests turn on too (fsr3_pass_selftest.c); 1.3.275 checks those reads by default and
-     * has no such setting. So a run under the layer turns it on, unless the shell set it: false there
-     * compares a run with the layer's default. */
-    {
+        /* The layer's newer releases (SDK 1.4.363) check what a draw reads through its descriptors,
+         * the sampled render targets of #3479 among them, only with the shader-access heuristic,
+         * which the FSR 3 selftests turn on too (fsr3_pass_selftest.c); 1.3.275 checks those reads
+         * by default and has no such setting. So a `--validation` leg turns it on, unless the shell
+         * set it (false compares with the layer's default). A run under SR_VULKAN_VALIDATION from
+         * the shell keeps what the shell chose: on the SDK layer the heuristic also reports the
+         * interlock path's draws writing the target's storage image, which the fragment shader
+         * interlock orders (docs/DEBUGGING.md). */
         static const char heuristic[] = "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC";
-        const char *on = getenv("SR_VULKAN_VALIDATION"), *set = getenv(heuristic);
-        if (on && on[0] && atoi(on) != 0 && (!set || !set[0]) && !set_env(heuristic, "true")) return 2;
+        const char *set = getenv(heuristic);
+        if ((!set || !set[0]) && !set_env(heuristic, "true")) return 2;
     }
     (void)repl_only;   /* read only in the texture scaling build */
     (void)scene_hash;  /* read only in the sharp game text build */

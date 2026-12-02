@@ -2714,18 +2714,22 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 - **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the Vulkan
   SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
   `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run
-  `gpu-coherence-selftest`. The selftest binaries then also turn on the layer's shader-access heuristic
-  (`VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, unless the shell set it): the Vulkan SDK's newer
-  layer checks what a draw reads through its descriptors, such as a sampled render target, only with it, while layer
-  1.3.275 checks those reads by default. Each message is a `[VulkanValidation]` line on stderr, so count those
-  lines: a synchronization hazard's line names a `SYNC-HAZARD-` check on layer 1.3.275 (Ubuntu 24.04's package) and
-  says `hazard detected` on the Vulkan SDK's newer layer. A leg whose run the layer reported an error in fails with
-  `FAIL the Vulkan validation layer reported N error(s)`, and a clean leg prints `PASS validation`. The whole target
-  takes several times as long this way, so check one cell first: `build/<game>/gpu_coherence_selftest.exe
-  --validation --case rtt-vram-view` turns both switches on itself (`--scale`, `--twin` and `--dst-read` pick the
-  configuration, as in the recipe in `mk/selftests.mk`). The plain target already runs selected legs with
-  `--validation`; on a machine without the layer each prints a `SKIP` line. The layer checks the calls the run makes
-  on the device it runs on: a clean run is evidence for those paths, not for every driver.
+  `gpu-coherence-selftest`. Each message is a `[VulkanValidation]` line on stderr, so count those lines: a
+  synchronization hazard's line names a `SYNC-HAZARD-` check on layer 1.3.275 (Ubuntu 24.04's package) and says
+  `hazard detected` on the Vulkan SDK's newer layer. A leg whose run the layer reported an error in fails with `FAIL
+  the Vulkan validation layer reported N error(s)`, and a clean leg prints `PASS validation`. The whole target takes
+  several times as long this way, so check one cell first: `build/<game>/gpu_coherence_selftest.exe --validation
+  --case rtt-vram-view` turns both switches on itself (`--scale`, `--twin` and `--dst-read` pick the configuration,
+  as in the recipe in `mk/selftests.mk`), and with them the layer's shader-access heuristic
+  (`VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, unless the shell set it). The Vulkan SDK's newer
+  layer checks what a draw reads through its descriptors, such as a sampled render target, only with that heuristic;
+  layer 1.3.275 checks those reads by default and has no such setting. A whole-target run keeps the setting the
+  shell gives: with the heuristic on, the newer layer also reports `WRITE_AFTER_WRITE` between draws on the
+  interlock destination-read path, whose fragment shaders write the target's storage image in the order the fragment
+  shader interlock gives them, which the layer does not model; the snapshot path (`--dst-read snapshot`) has no such
+  writes. The plain target already runs selected legs with `--validation`; on a machine without the layer each
+  prints a `SKIP` line. The layer checks the calls the run makes on the device it runs on: a clean run is evidence
+  for those paths, not for every driver.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run
   with `SR_EXIT_AT_VBLANK` ([where it stops](#where-sr_exit_at_vblank-actually-stops)), and capture with
   `SR_FBSNAP_WINDOWS` ([both ends of a transition](#capturing-both-ends-of-a-transition--snapwindows)).
