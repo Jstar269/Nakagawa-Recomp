@@ -123,6 +123,19 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
   psmf-media-selftest atrac3p-selftest atrac3p-bridge-selftest cosim-selftest
 ```
 
+On a Linux host with no SDL3 installed, `NK_HEADLESS_SDL3=1` builds the selftests that open no
+window and touch no GPU or audio device against a test-only stand-in for the SDL3 thread, timer and
+atomic calls (`tests/native/sdl3_headless.h`). It covers `sched-selftest`, `hle-thread-selftest`,
+`heap-selftest`, `profiler-selftest`, `vfpu-tables-selftest`, `vfpu-interp-selftest`,
+`watchpoints-file-selftest` and `dispatch-isolation-selftest`; `native-core-tests` and
+`psmf-media-selftest` still need SDL3. Make refuses the switch when it finds SDL3 or when
+`NK_REQUIRE_SDL3=1` is set, so a build with SDL3 is unchanged.
+
+```bash
+make CC=gcc GAME_NAME=ci BUILD_DIR=build/headless NK_HEADLESS_SDL3=1 \
+  sched-selftest hle-thread-selftest heap-selftest profiler-selftest
+```
+
 `psmf-media-selftest` builds the vendored FFmpeg H.264 subset by default on Linux
 (`H264_FFMPEG=1`). When a change routes the native jobs, hosted `native_tools` runs it with that
 backend and the Windows job runs it on Media Foundation ([CI](CI.md)).
