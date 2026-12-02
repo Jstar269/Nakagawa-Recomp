@@ -707,6 +707,14 @@ static void test_python_versioned_names(void) {
     python_names_stub(dir, "python3.14", stub, sizeof(stub));
     assert_python_names_case("python-env-bare-python3.14", dir, "python3.14", stub);
 
+    /* 2c. A PYTHON value with a '/' is that path, even off PATH: a 3.14 outside PATH is
+     * the user's choice over a 3.15 on it. */
+    python_names_case_dir("python-names-env-path-off-path", dir_b, sizeof(dir_b));
+    python_names_stub(dir_b, "python3.14", stub, sizeof(stub));
+    python_names_case_dir("python-names-env-path-on-path", dir, sizeof(dir));
+    python_names_stub(dir, "python3.15", other, sizeof(other));
+    assert_python_names_case("python-env-path-off-path", dir, stub, stub);
+
     /* 3. Only a python3.14: the 3.14 pass finds it. */
     python_names_case_dir("python-names-314-only", dir, sizeof(dir));
     python_names_stub(dir, "python3.14", stub, sizeof(stub));
