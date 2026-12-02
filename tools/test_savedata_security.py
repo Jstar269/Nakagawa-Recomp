@@ -79,6 +79,9 @@ int sr_hle_memstick_free_bytes(uint64_t *free_bytes) { *free_bytes = 0x40000000u
  * 2001-09-09 01:46:40 UTC and UTC here. */
 uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
+/* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
+ * runs here. */
+void sr_savestate_user_write(const char *what) { (void)what; }
 /* src/rt/sched.c supplies the preemption timer's flag, its edge inside a long call and the
  * driver's stop check (#1296). The stub stands for the stronger thread that edge runs: it notes,
  * the first time, what the SAVE had published by then, keeps that thread due again when
@@ -1446,6 +1449,9 @@ void sched_preempt_point(void) {}
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes) { *free_bytes = 0; return 0; }
 uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
+/* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
+ * runs here. */
+void sr_savestate_user_write(const char *what) { (void)what; }
 
 #include "savedata.c"
 

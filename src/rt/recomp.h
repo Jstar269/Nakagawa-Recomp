@@ -2545,6 +2545,11 @@ void     gui_init(const char *title);
 int      gui_guest_memory_channel_install(void);
 int      gui_on(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
+/* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
+ * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
+ * hidden, headless or automated run, which keeps the answer given at once. Makes the in-game UI
+ * on first use. */
+int      gui_dialog_host(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2604,12 +2609,14 @@ typedef enum {
     SR_PAUSE_REFUSED_NO_PRESENTER,
     SR_PAUSE_REFUSED_AUTOMATION,
     SR_PAUSE_REFUSED_KEYBOARD,
+    SR_PAUSE_REFUSED_DIALOG,      /* the message dialog or the save list is open in the window */
     SR_PAUSE_REFUSED_STOPPING
 } SrPauseVerdict;
 typedef enum {
     SR_PAUSE_SRC_USER = 1,
     SR_PAUSE_SRC_PAD_LOST,
-    SR_PAUSE_SRC_SCRIPT
+    SR_PAUSE_SRC_SCRIPT,
+    SR_PAUSE_SRC_BACKGROUND
 } SrPauseSource;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
@@ -3256,8 +3263,11 @@ static inline SrResumeStatus sched_resume_describe(uint32_t uid, SrResumeFrame *
     return sr_resume_describe(stack, s_cpu, frames, capacity, count, detail, detail_cap);
 }
 /* Run from the entry thread. 0 when the scheduler loop ends; SCHED_RUN_NO_ENTRY_THREAD when the
- * entry (module_start) thread could not be created and no guest thread ran. */
+ * entry (module_start) thread could not be created and no guest thread ran;
+ * SCHED_RUN_GUEST_DEADLOCK when it ended because a guest thread waits and nothing the runtime
+ * runs can wake one (GUEST_DEADLOCK, #3382), which the driver ends with a failure status. */
 #define SCHED_RUN_NO_ENTRY_THREAD 1
+#define SCHED_RUN_GUEST_DEADLOCK  2
 int      sched_run(uint32_t entry, uint32_t arglen, uint32_t argp);
 
 /* PSP callback ABI: SceKernelCallbackFunction(int count, int arg, void *common).

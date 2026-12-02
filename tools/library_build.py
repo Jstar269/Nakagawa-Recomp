@@ -292,6 +292,8 @@ def summarize_report(report: dict) -> dict[str, Any]:
             "runtime_imports": runtime_imports,
             "runtime_boundary": report.get("runtime_boundary"),
             "failure_class": report.get("failure_class") if built else None,
+            # What the game was doing when the launch's time limit stopped it (#3382).
+            "time_limit": report.get("time_limit"),
         },
     }
 
@@ -786,6 +788,20 @@ def render_markdown(manifest: dict[str, Any]) -> str:
         lines += ["", "## Where first launches stopped", "", "| Failure | Runtime stop | Titles |",
                   "| --- | --- | --- |"]
         lines += [f"| {failure} | `{stop}` | {count} |" for (failure, stop), count in stops.most_common()]
+    # A launch its time limit stopped after it stopped presenting (#3382): what the runtime had
+    # refused and named since the game's last frame.
+    stalls = Counter(
+        (((record.get("launch") or {}).get("time_limit") or {}).get("refusal_since_last_frame"))
+        for record in titles
+        if record["outcome"] == "BUILT"
+        and isinstance((record.get("launch") or {}).get("time_limit"), dict)
+        and record["launch"]["time_limit"].get("state") == "NO_NEW_FRAMES"
+    )
+    if stalls:
+        lines += ["", "## Stopped presenting before the time limit", "",
+                  "| The runtime's last refusal since the last frame | Titles |", "| --- | --- |"]
+        lines += [f"| {f'`{name}`' if name else 'none named'} | {count} |"
+                  for name, count in stalls.most_common()]
     imports = Counter(name for record in titles for name in record.get("unsupported_imports") or [])
     if imports:
         lines += ["", "## Unsupported imports found at build (top 40)", "",

@@ -11,6 +11,7 @@
  * the /DATA/FONT list. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 
 /* The SR_IOLOG and SR_FONTLOG switches, read once (hle_env_switch): sceIoOpen and sceIoIoctl
@@ -2685,6 +2686,9 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
 }
 
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
+    /* Write access, append, create or truncate (PSP_O_WRONLY 0x2, PSP_O_APPEND 0x100,
+     * PSP_O_CREAT 0x200, PSP_O_TRUNC 0x400) can change a user file (save states, #2146). */
+    if (flags & 0x0702u) sr_savestate_user_write("sceIoOpen-write");
     uint32_t rc = h_io_open_path_stock(path, flags, forced_slot);
     if (rc < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) && s_fds[rc].used &&
         hle_enhancement_attach((int)rc, path, flags) < 0) {

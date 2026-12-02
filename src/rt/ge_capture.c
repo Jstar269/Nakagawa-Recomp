@@ -8,7 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GE_CAPTURE_VERSION 2u
+/* Version 3 adds one GeCaptureRun per list address, after the addresses (#3476). Version 2
+ * has none and still loads. */
+#define GE_CAPTURE_VERSION 3u
+#define GE_CAPTURE_VERSION_NO_RUNS 2u
+_Static_assert(sizeof(GeCaptureRun) == 16, "a run record is four 32-bit words in the file");
 #define GE_CAPTURE_ARENA_SIZE 0x0c000000u
 #define GE_CAPTURE_MAX_PAGES (GE_CAPTURE_ARENA_SIZE / GE_CAPTURE_PAGE_SIZE)
 
@@ -49,7 +53,8 @@ typedef struct CaptureState {
 
 static CaptureState s_capture;
 int g_ge_capture_active;
-static const char k_magic[8] = { 'N', 'G', 'E', 'F', '0', '0', '0', '2' };
+static const char k_magic[8] = { 'N', 'G', 'E', 'F', '0', '0', '0', '3' };
+static const char k_magic_no_runs[8] = { 'N', 'G', 'E', 'F', '0', '0', '0', '2' };
 
 static int write_exact(FILE *file, const void *data, size_t size) {
     return size == 0 || fwrite(data, 1, size, file) == size;
@@ -64,6 +69,7 @@ void ge_capture_free(GeCaptureFixture *fixture) {
     free(fixture->initial_zbuf);
     free(fixture->initial_vram);
     free(fixture->list_addrs);
+    free(fixture->runs);
     free(fixture->pages);
     memset(fixture, 0, sizeof(*fixture));
 }
@@ -109,7 +115,7 @@ int ge_capture_begin(const char *path, uint32_t frame, uint32_t start_list_addr,
     return 1;
 }
 
-int ge_capture_add_list(uint32_t list_addr) {
+static int append_run(uint32_t addr, uint32_t flags) {
     if (!s_capture.active) return 0;
     GeCaptureFixture *f = &s_capture.fixture;
     if (f->list_count == s_capture.list_cap) {
@@ -117,10 +123,50 @@ int ge_capture_add_list(uint32_t list_addr) {
         uint32_t *lists = (uint32_t *)realloc(f->list_addrs, (size_t)next * sizeof(*lists));
         if (!lists) return 0;
         f->list_addrs = lists;
+        GeCaptureRun *runs = (GeCaptureRun *)realloc(f->runs, (size_t)next * sizeof(*runs));
+        if (!runs) return 0;
+        f->runs = runs;
         s_capture.list_cap = next;
     }
-    f->list_addrs[f->list_count++] = list_addr;
+    memset(&f->runs[f->list_count], 0, sizeof(f->runs[0]));
+    f->runs[f->list_count].flags = flags;
+    f->list_addrs[f->list_count++] = addr;
     return 1;
+}
+
+int ge_capture_add_list(uint32_t list_addr) { return append_run(list_addr, 0u); }
+
+/* The stall check in ge.c compares 28-bit addresses: a list pointer and a stall address may
+ * spell one guest word through different mirrors. */
+static int same_list_word(uint32_t a, uint32_t b) {
+    return ((a ^ b) & 0x0FFFFFFFu) == 0;
+}
+
+int ge_capture_add_resume(uint32_t addr) {
+    if (!s_capture.active) return 0;
+    const GeCaptureFixture *f = &s_capture.fixture;
+    uint32_t flags = 0u;
+    for (uint32_t i = f->list_count; i-- > 0u && !flags;) {
+        const GeCaptureRun *run = &f->runs[i];
+        if ((run->flags & GE_CAPTURE_RUN_ENDED) && run->end_addr &&
+            same_list_word(run->end_addr, addr))
+            flags = GE_CAPTURE_RUN_RESUME;
+    }
+    return append_run(addr, flags);
+}
+
+void ge_capture_note_stall(uint32_t stall_addr) {
+    if (!s_capture.active || s_capture.fixture.list_count == 0) return;
+    s_capture.fixture.runs[s_capture.fixture.list_count - 1u].stall_addr = stall_addr;
+}
+
+void ge_capture_note_run_end(uint32_t next_addr, uint64_t commands) {
+    if (!s_capture.active || s_capture.fixture.list_count == 0) return;
+    GeCaptureRun *run = &s_capture.fixture.runs[s_capture.fixture.list_count - 1u];
+    if (run->flags & GE_CAPTURE_RUN_ENDED) return;   /* one end per run */
+    run->end_addr = next_addr;
+    run->commands = commands > UINT32_MAX ? UINT32_MAX : (uint32_t)commands;
+    run->flags |= GE_CAPTURE_RUN_ENDED;
 }
 
 /* The whole VRAM aperture, 0x04000000-0x047FFFFF with its linear and swizzled mirrors, folds
@@ -280,6 +326,7 @@ int ge_capture_end(const GeState *final_state) {
     if (ok) ok = write_exact(file, &f->initial_state, sizeof(f->initial_state));
     if (ok) ok = write_exact(file, &f->final_state, sizeof(f->final_state));
     if (ok) ok = write_exact(file, f->list_addrs, (size_t)h.list_count * sizeof(uint32_t));
+    if (ok) ok = write_exact(file, f->runs, (size_t)h.list_count * sizeof(GeCaptureRun));
     if (ok) ok = write_exact(file, f->initial_zbuf, h.zbuf_bytes);
     if (ok) ok = write_exact(file, f->initial_vram, h.vram_bytes);
     for (uint32_t i = 0; ok && i < f->page_count; i++) {
@@ -291,7 +338,8 @@ int ge_capture_end(const GeState *final_state) {
         fprintf(stderr, "GE_CAPTURE: wrote %s frame=%u lists=%u pages=%u bytes=%llu\n",
                 s_capture.path, f->frame, f->list_count, f->page_count,
                 (unsigned long long)(sizeof(h) + 2u * sizeof(GeState) +
-                                     (uint64_t)h.list_count * sizeof(uint32_t) + h.zbuf_bytes +
+                                     (uint64_t)h.list_count *
+                                     (sizeof(uint32_t) + sizeof(GeCaptureRun)) + h.zbuf_bytes +
                                      h.vram_bytes + (uint64_t)f->page_count *
                                      (sizeof(uint32_t) + GE_CAPTURE_PAGE_SIZE)));
     } else {
@@ -318,6 +366,16 @@ static int state_valid(const GeState *g) {
     return g->tex_max_level <= 7u && g->tex_level_mode <= 3u;
 }
 
+/* A run record comes from the file too. One without GE_CAPTURE_RUN_ENDED records nothing, and
+ * a run stops at a command word inside the arena or at its list's END. */
+static int run_valid(const GeCaptureRun *run, uint32_t index) {
+    if (run->flags & ~(GE_CAPTURE_RUN_RESUME | GE_CAPTURE_RUN_ENDED)) return 0;
+    if ((run->flags & GE_CAPTURE_RUN_RESUME) && index == 0u) return 0;
+    if (!(run->flags & GE_CAPTURE_RUN_ENDED)) return run->end_addr == 0u && run->commands == 0u;
+    return (run->end_addr & 3u) == 0 &&
+           (run->end_addr == 0u || SR_PHYS(run->end_addr) < GE_CAPTURE_ARENA_SIZE);
+}
+
 int ge_capture_load(const char *path, GeCaptureFixture *out) {
     if (!path || !out) return 0;
     memset(out, 0, sizeof(*out));
@@ -325,8 +383,10 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
     if (!file) return 0;
     GeCaptureHeader h;
     int ok = read_exact(file, &h, sizeof(h));
-    ok = ok && memcmp(h.magic, k_magic, sizeof(h.magic)) == 0;
-    ok = ok && h.version == GE_CAPTURE_VERSION && h.header_size == sizeof(h);
+    /* The magic and the version name one layout between them. */
+    const int has_runs = ok && h.version == GE_CAPTURE_VERSION;
+    ok = ok && memcmp(h.magic, has_runs ? k_magic : k_magic_no_runs, sizeof(h.magic)) == 0;
+    ok = ok && (has_runs || h.version == GE_CAPTURE_VERSION_NO_RUNS) && h.header_size == sizeof(h);
     ok = ok && h.ge_state_size == sizeof(GeState) && h.page_size == GE_CAPTURE_PAGE_SIZE;
     ok = ok && h.zbuf_bytes == GE_CAPTURE_ZBUF_WORDS * sizeof(uint16_t);
     ok = ok && h.vram_base == GE_CAPTURE_VRAM_BASE && h.vram_bytes == GE_CAPTURE_VRAM_SIZE;
@@ -338,11 +398,12 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
     out->list_count = h.list_count;
     out->page_count = h.page_count;
     out->list_addrs = (uint32_t *)malloc((size_t)h.list_count * sizeof(uint32_t));
+    out->runs = (GeCaptureRun *)calloc(h.list_count, sizeof(GeCaptureRun));
     out->initial_zbuf = (uint16_t *)malloc(h.zbuf_bytes);
     out->initial_vram = (uint8_t *)malloc(h.vram_bytes);
     if (h.page_count)
         out->pages = (GeCapturePage *)calloc(h.page_count, sizeof(*out->pages));
-    if (!out->list_addrs || !out->initial_zbuf || !out->initial_vram ||
+    if (!out->list_addrs || !out->runs || !out->initial_zbuf || !out->initial_vram ||
         (h.page_count && !out->pages)) ok = 0;
     if (ok) ok = read_exact(file, &out->initial_state, sizeof(out->initial_state));
     if (ok) ok = read_exact(file, &out->final_state, sizeof(out->final_state));
@@ -350,6 +411,10 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
     if (ok) ok = read_exact(file, out->list_addrs, (size_t)h.list_count * sizeof(uint32_t));
     for (uint32_t i = 0; ok && i < h.list_count; i++)
         ok = (out->list_addrs[i] & 3u) == 0 && SR_PHYS(out->list_addrs[i]) < GE_CAPTURE_ARENA_SIZE;
+    /* A version 2 fixture has no run records: its lists stay runs with nothing recorded. */
+    if (ok && has_runs)
+        ok = read_exact(file, out->runs, (size_t)h.list_count * sizeof(GeCaptureRun));
+    for (uint32_t i = 0; ok && i < h.list_count; i++) ok = run_valid(&out->runs[i], i);
     if (ok) ok = read_exact(file, out->initial_zbuf, h.zbuf_bytes);
     if (ok) ok = read_exact(file, out->initial_vram, h.vram_bytes);
     uint8_t *seen = ok ? (uint8_t *)calloc(GE_CAPTURE_MAX_PAGES, 1) : NULL;

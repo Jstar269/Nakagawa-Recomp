@@ -254,6 +254,15 @@ void sr_cheats_init(void) {
                         "recording has to replay without a cheat file; nothing is applied\n");
         return;
     }
+    /* A save state is the run's own recording (#2146), so the same holds for it. */
+    record = getenv("SR_SAVESTATE_DIR");
+    replay = getenv("SR_LOADSTATE");
+    if ((record && record[0]) || (replay && replay[0])) {
+        fprintf(stderr, "CHEATS: refused: this run saves or loads states (SR_SAVESTATE_DIR, "
+                        "SR_LOADSTATE), and a state has to replay without a cheat file; nothing is "
+                        "applied\n");
+        return;
+    }
     /* The acceptance checkpoint is evidence of the game as it is. The launcher and the player
      * refuse the combination before they start a run; a runtime started by hand or by a tool
      * refuses it here, before a file is opened. */

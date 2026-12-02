@@ -30,7 +30,9 @@ caller:
   UTF-8 `main` arguments, the GUI program's standard streams, the system UI font, the SDL3_ttf
   library names, path-name comparison, and `nk_platform_host_kind()`.
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
-  pickers and their filters, showing a folder in the file manager, and the window icon.
+  pickers and their filters, showing a folder in the file manager, the window icon, and every
+  message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
+  (`tools/test_platform_seam.py` refuses a message box opened anywhere else).
 - Feature capabilities are asked, not inferred from the host: `package_builder_toolchain_download_available()`
   and `nk_update_install_supported()`.
 - User-facing text that names a host's own tools or folders takes an `NkHostKind`
