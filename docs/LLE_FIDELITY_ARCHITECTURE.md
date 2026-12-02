@@ -226,7 +226,9 @@ end to end by source-owned tests:
   `00 00 01` and `00 00 00 01` (the latter keeps its leading zero in the first access unit).
 - `scePsmfPlayer` is a guest-owned library: a title that ships and translates
   `libpsmfplayer.prx` runs it as guest code through `guest_module_owns_library` in
-  `src/rt/hle_kernel_module.c` (#1782). The host `scePsmfPlayer*` handlers remain only for
+  `src/rt/hle_kernel_module.c` (#1782), whether the allocator places the module at run time or
+  the manifest names its fixed load address: either way its translated `module_start` runs with
+  the module's own `$gp`. The host `scePsmfPlayer*` handlers remain only for
   titles that do not stage and translate the module and for the public synthetic fixtures
   (#286); there they own the guest control block and the output contract, and drive that
   producer plus the host codecs (Media
