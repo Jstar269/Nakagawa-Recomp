@@ -18780,6 +18780,45 @@ static void test_savedata_list_selection(void) {
            "LISTDELETE deletes the row SR_SAVEDATA_LIST_SELECT chose");
     hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
 
+    /* #3473: with no saveNameList, or one that holds no name, saveName's save is the one row,
+     * and the same rule holds: it is deleted only when SR_SAVEDATA_LIST_SELECT names it. */
+    {
+        static const char *const no_names[] = { NULL };
+        char gone[600], slot3[600];
+        snprintf(gone, sizeof(gone), "%s/PSP/SAVEDATA/NKLISTGONE/DATA.BIN", root);
+        snprintf(slot3, sizeof(slot3), "%s/PSP/SAVEDATA/NKLISTSLOT3/DATA.BIN", root);
+        expect(sdt_plant_list(root, "GONE", "GONE", (time_t)1200000000),
+               "a save for the list-less LISTDELETE cells can be planted");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "LISTDELETE with no saveNameList cancels and deletes nothing");
+        sdt_list(6u, 0u, "GONE", no_names);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "LISTDELETE with an empty saveNameList cancels and deletes nothing");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "CANCEL");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT=CANCEL cancels a list-less LISTDELETE");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "SLOT3");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 1u && nk_platform_file_exists(gone) &&
+                   nk_platform_file_exists(slot3),
+               "SR_SAVEDATA_LIST_SELECT naming another save cancels a list-less LISTDELETE");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "NOSAVE");
+        sdt_list(6u, 0u, "NOSAVE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110347u,
+               "a list-less LISTDELETE of a save that does not exist reports DELETE_NO_DATA");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "GONE");
+        sdt_list(6u, 0u, "GONE", no_names);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT naming saveName deletes it with an empty saveNameList");
+        expect(sdt_plant_list(root, "GONE", "GONE", (time_t)1200000000), "the save is planted again");
+        sdt_list(6u, 0u, "GONE", NULL);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(gone),
+               "SR_SAVEDATA_LIST_SELECT naming saveName deletes it with no saveNameList");
+        hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+    }
+
     /* LISTSAVE keeps the entries that have no save: FIRSTEMPTY picks SLOT4. */
     static const char *const save_list[] = { "SLOT1", "SLOT4", "SLOT2", NULL };
     sdt_list(5u /* LISTSAVE */, 7u, "SLOT1", save_list);
@@ -18912,6 +18951,11 @@ static void test_savedata_list_in_window(void) {
     expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
                MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
            "with nobody at the window LISTDELETE still cancels and deletes nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u, 0u, "SLOT1", NULL);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "with nobody at the window a LISTDELETE with no saveNameList cancels too (#3473)");
     sr_hle_test_osk_slot_reset();
 
     /* 1. LISTLOAD: the list waits, the pad moves the cursor, Cross loads the chosen row. */
@@ -19308,6 +19352,90 @@ static void test_savedata_listing_times(void) {
     sysreg_scratch_clean();
     sysreg_restart();
     sdt_root_end(root, old);
+}
+
+/* #3426: a host that stores 64-bit seconds (tmpfs, btrfs) can date a save's files near
+ * INT64_MIN or INT64_MAX. No 16-bit year holds such a time, so LIST, FILES and the in-window
+ * list show the zero date, and neither zone offset (+9:00, then -12:00) nor the negation in the
+ * date arithmetic overflows. A plain build happens to wrap into the same zero date: only a build
+ * with -fsanitize=signed-integer-overflow -fno-sanitize-recover fails without the range check.
+ * ext4 and xfs clamp the times when they are set, and the case is a named SKIP there. */
+static void test_savedata_listing_time_extremes(void) {
+#ifdef _WIN32
+    fprintf(stderr, "SKIP: savedata time extremes: Win32 file times cannot reach INT64_MIN or INT64_MAX\n");
+#else
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_time_edge";
+    static const uint32_t zones[] = { 540u, (uint32_t)-720 };
+    char *old = sdt_root_begin(root);
+    char sfo[600], data[600];
+    uint32_t rc;
+    CpuState cpu;
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    reset_fixture(); sr_hle_init(); sysreg_scratch_clean(); sysreg_restart();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    snprintf(sfo, sizeof(sfo), "%s/PSP/SAVEDATA/NKLISTEDGE/PARAM.SFO", root);
+    snprintf(data, sizeof(data), "%s/PSP/SAVEDATA/NKLISTEDGE/DATA.BIN", root);
+    const int planted = sdt_plant(root, "NKLISTEDGE", "PARAM.SFO", "SFO") &&
+                        sdt_plant(root, "NKLISTEDGE", "DATA.BIN", "DATA");
+    expect(planted, "a save for the time-extreme cases can be planted");
+    struct stat sfo_st, data_st;
+    const int extreme = planted && sdt_set_times(sfo, 0, (time_t)INT64_MIN) &&
+                        sdt_set_times(data, 0, (time_t)INT64_MAX) && stat(sfo, &sfo_st) == 0 &&
+                        stat(data, &data_st) == 0 && (int64_t)sfo_st.st_mtime == INT64_MIN &&
+                        (int64_t)data_st.st_mtime == INT64_MAX;
+    if (!extreme)
+        fprintf(stderr, "SKIP: savedata time extremes: this file system clamps file times (ext4, "
+                        "xfs); INT64_MIN and INT64_MAX need one that stores 64-bit seconds\n");
+    for (size_t z = 0; extreme && z < sizeof(zones) / sizeof(zones[0]); z++) {
+        uint32_t reg = sysreg_open_registry(2u, &rc);
+        uint32_t cat = sysreg_open_category(reg, "/CONFIG/DATE", 2u, &rc);
+        expect(sysreg_set_int(cat, "time_zone_offset", zones[z]) == 0u &&
+                   sysreg_set_int(cat, "summer_time", 0u) == 0u,
+               "the console time zone is set for the time-extreme case");
+
+        /* LIST: the save's time is its PARAM.SFO's, INT64_MIN. */
+        sdt_param(11u /* LIST */, "NKLIST", "", "");
+        memset(g_mem_base + SDT_IDENT, 0x5a, 72u);
+        MEM_W32(SDT_IDLIST + 0u, 1u);
+        MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
+        MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
+        MEM_W32(SDT_PARAM + 0x5f4u, SDT_IDLIST);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_IDLIST + 4u) == 1u &&
+                   sdt_date_is(SDT_IDENT + 4u, 0, 0, 0, 0, 0, 0) &&
+                   sdt_date_is(SDT_IDENT + 20u, 0, 0, 0, 0, 0, 0) &&
+                   sdt_date_is(SDT_IDENT + 36u, 0, 0, 0, 0, 0, 0),
+               "LIST dates a save whose PARAM.SFO time is INT64_MIN with the zero date");
+
+        /* FILES: DATA.BIN's own time, INT64_MAX. */
+        sdt_param(12u /* FILES */, "NKLIST", "EDGE", "");
+        memset(g_mem_base + SDT_FILES, 0x5a, 80u);
+        memset(g_mem_base + SDT_FILELIST, 0, 36u);
+        MEM_W32(SDT_FILELIST + 4u, 1u);              /* maxNormal */
+        MEM_W32(SDT_FILELIST + 28u, SDT_FILES);      /* normal entries */
+        MEM_W32(SDT_PARAM + 0x5f8u, SDT_FILELIST);
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_FILELIST + 16u) == 1u &&
+                   sdt_date_is(SDT_FILES + 16u, 0, 0, 0, 0, 0, 0) &&
+                   sdt_date_is(SDT_FILES + 32u, 0, 0, 0, 0, 0, 0) &&
+                   sdt_date_is(SDT_FILES + 48u, 0, 0, 0, 0, 0, 0),
+               "FILES dates a file whose time is INT64_MAX with the zero date");
+
+        /* The in-window list shows the save with no date, and Circle closes it. */
+        s_test_dialog_host = 1;
+        sdt_list(4u /* LISTLOAD */, 0u, "EDGE", NULL);
+        expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active() && view->count == 1 &&
+                   !strcmp(view->rows[0].name, "EDGE") && view->rows[0].when[0] == 0,
+               "the in-window list shows a save dated INT64_MIN with no date");
+        (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+        expect(sd_ui_finished_cancelled(&cpu), "and Circle cancels that list");
+        s_test_dialog_host = 0;
+        sr_hle_test_osk_slot_reset();
+    }
+    sysreg_scratch_clean();
+    sysreg_restart();
+    sdt_root_end(root, old);
+#endif
 }
 
 /* A PARAM.SFO holding only SAVEDATA_PARAMS, whose first byte is the encryption mode. */
@@ -76524,6 +76652,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_in_window();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();
+    test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_commit_faults();

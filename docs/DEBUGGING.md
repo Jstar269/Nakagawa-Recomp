@@ -1024,9 +1024,10 @@ update, so no test or route waits: a hidden window (`SR_WINDOW_HIDDEN`), a headl
 offscreen presenter, and a run with `SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`,
 `SR_PAUSE_SCRIPT`, `SR_RECORD` or `SR_REPLAY` set. There the message dialog is answered with its
 default button, `LISTLOAD` and `LISTSAVE` take the row the cursor starts on (a `LISTSAVE` over a
-save keeps the replaced version), and a `LISTDELETE` with a save list cancels unless
-`SR_SAVEDATA_LIST_SELECT` names a row; one with no save list deletes `saveName`'s save there, as
-it did before ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
+save keeps the replaced version), and a `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT`
+names a row; one with no save list has `saveName`'s save as its one row, so it deletes that
+save only when `SR_SAVEDATA_LIST_SELECT` names it
+([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
 in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
 
