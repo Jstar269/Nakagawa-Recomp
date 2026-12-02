@@ -20049,13 +20049,13 @@ static void test_osk_nested_ranges(void) {
  * and sharing have no capture of their own (PSPAutotests utility/dialog measures message and
  * savedata, #363 the OSK); each refuses Update and ShutdownStart at NONE and a repeated
  * ShutdownStart, as every measured type does. Their refusals during INIT and RUNNING are
- * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). */
+ * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install never
+ * reaches FINISHED: its first Update while RUNNING stops the run by name
+ * (test_gamedata_install_update_stops_by_name, #3387). */
 static void test_utility_dialog_wrong_states_unmeasured_types(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilityNetconf", NID_NETCONF_DIALOG_INIT, NID_NETCONF_DIALOG_UPDATE,
           NID_NETCONF_DIALOG_STATUS, NID_NETCONF_DIALOG_SHUTDOWN },
-        { "sceUtilityGamedataInstall", NID_GAMEDATA_DIALOG_INIT, NID_GAMEDATA_DIALOG_UPDATE,
-          NID_GAMEDATA_DIALOG_STATUS, NID_GAMEDATA_DIALOG_SHUTDOWN },
         { "sceUtilityGameSharing", NID_SHARING_DIALOG_INIT, NID_SHARING_DIALOG_UPDATE,
           NID_SHARING_DIALOG_STATUS, NID_SHARING_DIALOG_SHUTDOWN },
     };
@@ -75842,6 +75842,14 @@ static void texdump_stop_probe(void) {
     fclose(f);
 }
 
+/* The gamedata route's run-end probe: the result word of the dialog's block when the run ended. */
+static void gamedata_stop_probe(void) {
+    FILE *f = fopen(s_texdump_probe, "wb");
+    if (!f) return;
+    fprintf(f, "result=0x%08x\n", (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
+    fclose(f);
+}
+
 static int run_texdump_stop_child(const char *arg) {
     char route[16], log[MAX_PATH];
     const char *colon = strchr(arg, ':');
@@ -75930,6 +75938,40 @@ static int run_texdump_stop_child(const char *arg) {
         sr_display_advance_vcount(1u);
         (void)display_set(0x04000000u, 512, 3, 1);
         sr_vblank_tick();
+    } else if (strcmp(route, "gamedata") == 0 || strcmp(route, "gamedata-update") == 0) {
+        /* #3387: let a vblank end INIT, then exercise both GetStatus-first and Update-first
+         * polling. The parent prepared the Memory Stick. */
+        char ms[MAX_PATH], events[MAX_PATH];
+        const char *root = colon + 1;
+        if (snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
+            snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
+                (int)sizeof(events))
+            return 96;
+        hle_test_setenv("SR_MEMSTICK", ms);
+        hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+        sr_texdump_exit_hook(gamedata_stop_probe);
+        CpuState cpu;
+        utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+        if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u ||
+            utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u)
+            return 95;
+        /* utility_status delivered the vblank. Only the GetStatus-first route polls again. */
+        if (strcmp(route, "gamedata") == 0 &&
+            utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u)
+            return 95;
+        /* InitStart cleared the result word; any later write by the dialog replaces this. */
+        MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
+        const uint32_t update = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+        /* Reached only when the Update came back: poll as a title does and report what it reads. */
+        uint32_t status = 2u;
+        for (int k = 0; k < 8 && status == 2u; k++) {
+            (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+            status = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+        }
+        fprintf(stderr, "GAMEDATA_UPDATE_RETURNED update=0x%08x status=%u result=0x%08x\n",
+                (unsigned)update, (unsigned)status,
+                (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
+        fflush(stderr);
     } else if (strcmp(route, "regfull") == 0) {
         /* Synthetic NIDs no table uses, past HLE_CAP: each one the registry cannot hold is
          * named as it is refused (audit 2026-11-17, F-dc2bea8c). Not a stop: returns 0. */
@@ -76044,6 +76086,100 @@ static void test_fbdump_exits_after_a_nextframe_flip(const char *self) {
            "exits with the policy status (1: nothing published)");
     expect(pf != NULL, "the SR_FBDUMP exit after a NEXTFRAME flip goes through the run end "
                        "(the texture dump's finish ran)");
+}
+
+/* Every directory and file under dir, with each file's bytes, appended to out in readdir order. */
+static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, size_t cap) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char path[MAX_PATH], sub[MAX_PATH];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= (int)sizeof(path) ||
+            snprintf(sub, sizeof(sub), "%s/%s", rel, de->d_name) >= (int)sizeof(sub))
+            continue;
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        size_t len = strlen(out);
+        if (S_ISDIR(st.st_mode)) {
+            snprintf(out + len, cap - len, "D %s\n", sub);
+            gamedata_tree_snapshot(path, sub, out, cap);
+            continue;
+        }
+        snprintf(out + len, cap - len, "F %s %ld:", sub, (long)st.st_size);
+        len = strlen(out);
+        FILE *f = fopen(path, "rb");
+        if (f && len + 1u < cap) {
+            len += fread(out + len, 1, cap - len - 1u, f);
+            out[len] = '\0';
+        }
+        if (f) fclose(f);
+        len = strlen(out);
+        if (len + 1u < cap) { out[len] = '\n'; out[len + 1u] = '\0'; }
+    }
+    closedir(d);
+}
+
+/* #3387: sceUtilityGamedataInstall no longer reports an install it did not perform. A gamedata
+ * install dialog that reached RUNNING used to finish with result 0 at its next Updates, after
+ * creating PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR. Now the Update that would
+ * start the install stops the run by name (status 7) on the production NID path: the guest never
+ * gets an answer, the block's result word is never written, the Memory Stick is byte for byte as
+ * it was, and the named line and the semantic-boundary event appear once each. */
+static void test_gamedata_install_update_stops_by_name(const char *self, const char *route) {
+    static char text[65536], before[8192], after[8192];
+    char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
+        log[MAX_PATH], leftover[MAX_PATH];
+    if (!hle_scratch_root(root, sizeof(root)) ||
+        snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
+        snprintf(marker, sizeof(marker), "%s/MARKER.BIN", ms) >= (int)sizeof(marker) ||
+        snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
+            (int)sizeof(events) ||
+        !texdump_stop_paths(probe, log, sizeof(probe), root, route)) {
+        expect(0, "gamedata install stop: the selftest knows its scratch root");
+        return;
+    }
+    /* A Memory Stick holding one file, and nothing left from an earlier run. */
+    if (snprintf(leftover, sizeof(leftover), "%s/PSP/SAVEDATA", ms) < (int)sizeof(leftover))
+        rmdir(leftover);
+    if (snprintf(leftover, sizeof(leftover), "%s/PSP", ms) < (int)sizeof(leftover))
+        rmdir(leftover);
+    nk_platform_mkdir_p(ms);
+    FILE *m = fopen(marker, "wb");
+    if (m) {
+        fputs("on the stick before the install\n", m);
+        fclose(m);
+    }
+    remove(events);
+    before[0] = after[0] = '\0';
+    gamedata_tree_snapshot(ms, "ms0:", before, sizeof(before));
+
+    const int status = run_end_child(self, root, route, text, sizeof(text));
+    gamedata_tree_snapshot(ms, "ms0:", after, sizeof(after));
+    char probed[256], logged[1024];
+    (void)run_end_read_file(probe, probed, sizeof(probed));
+    (void)run_end_read_file(events, logged, sizeof(logged));
+
+    expect(m != NULL && strstr(before, "F ms0:/MARKER.BIN") != NULL,
+           "gamedata install stop: the Memory Stick fixture holds its one file");
+    expect(status == 7,
+           "sceUtilityGamedataInstallUpdate while RUNNING stops the run (status 7) instead of "
+           "reporting an install it did not perform");
+    expect(strstr(text, "GAMEDATA_UPDATE_RETURNED") == NULL,
+           "the guest never gets an answer from the install Update: no FINISHED, no result");
+    expect(strcmp(probed, "result=0xdeadbeef\n") == 0,
+           "the gamedata block's result word is never written: no success (0) reaches the guest");
+    expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
+                                   "would install PSP_GAME/INSDIR") == 1,
+           "the refused install is named once in the log");
+    expect(count_occurrences(logged, "BOOT_EVENT phase=stop reason=semantic-boundary "
+                                     "boundary=gamedata-install-unmeasured issue=3387\n") == 1,
+           "the stop writes the player's semantic-boundary event line once");
+    expect(strcmp(before, after) == 0,
+           "the gamedata install stop leaves the Memory Stick byte for byte unchanged: no "
+           "PSP/SAVEDATA directory, no PARAM.SFO, no file");
+    remove(events);
 }
 
 static void test_texdump_finished_by_run_stops(const char *self) {
@@ -76817,6 +76953,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_registry_full_is_named(argc > 0 ? argv[0] : NULL);
     test_watchdog_stop_runs_the_run_end(argc > 0 ? argv[0] : NULL);
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
+    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata");
+    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata-update");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();
