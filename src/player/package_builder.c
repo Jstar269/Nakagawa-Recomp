@@ -254,9 +254,19 @@ done:
     return ok;
 }
 
+/* An MSYS2 package archive (.pkg.tar.*) must carry a "package" object in
+ * installed.json (#3457, #3480), written by prereq_fetcher.py so the notices
+ * step can identify copied LGPL/GPL DLLs without a pacman database. */
+static bool prerequisite_needs_package_record(const PackagePrerequisite *item) {
+    return item && strstr(item->filename, ".pkg.tar.") != NULL;
+}
+
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root) {
     if (!list || !prerequisites_root || !prerequisites_root[0]) return;
+    for (size_t i = 0; i < list->count; i++) {
+        list->items[i].installed = false;
+    }
     char path[NK_MAX_PATH];
     int n = snprintf(path, sizeof(path), "%s%cinstalled.json",
                      prerequisites_root, nk_platform_path_separator());
@@ -289,6 +299,10 @@ void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *li
         PackagePrerequisite *item = &list->items[i];
         NkJsonNode *record = nk_json_obj_get(installed, item->id);
         if (!record || !nk_json_is_object(record)) continue;
+        if (prerequisite_needs_package_record(item)) {
+            NkJsonNode *pkg = nk_json_obj_get(record, "package");
+            if (!pkg || !nk_json_is_object(pkg)) continue;
+        }
         item->installed = true;
         NkJsonNode *version = nk_json_obj_get(record, "version");
         NkJsonNode *license = nk_json_obj_get(record, "license");
@@ -315,6 +329,25 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                      data_root, nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(prerequisites_root)) return;
     package_builder_mark_prerequisites_installed_at(list, prerequisites_root);
+}
+
+bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
+                                                       const char *data_root) {
+    if (!cli_path || !cli_path[0] || !data_root || !data_root[0]) return false;
+    char installed_path[NK_MAX_PATH];
+    char sep = nk_platform_path_separator();
+    int n = snprintf(installed_path, sizeof(installed_path), "%s%cprerequisites%cinstalled.json",
+                     data_root, sep, sep);
+    if (n < 0 || (size_t)n >= sizeof(installed_path) || !nk_platform_file_exists(installed_path)) {
+        return false;
+    }
+    PackagePrerequisiteList list;
+    if (!package_builder_load_prerequisites(cli_path, &list, NULL, 0)) return false;
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    for (size_t i = 0; i < list.count; i++) {
+        if (!list.items[i].installed) return true;
+    }
+    return false;
 }
 
 /* ---- Bundled prerequisites (#1285) ---------------------------------------

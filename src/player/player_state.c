@@ -8218,6 +8218,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       make_path, sizeof(make_path));
     }
     bool missing_toolchain = !have_gcc || !have_make;
+    if (!missing_toolchain && bundle_status != PACKAGE_BUNDLE_VALID &&
+        package_builder_toolchain_download_available() &&
+        package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
+        missing_toolchain = true;
+    }
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
            gcc and make, so the card names the first one missing and the
