@@ -173,11 +173,15 @@ typedef struct {
     int videoEnd;
     uint32_t totalPackets;       /* streamSize/packetSize: whole-movie packet count */
     uint32_t fedPackets;         /* cumulative packets the game has put into the ring */
-    int streamEnded;             /* the fed stream ran out with the whole movie in: nothing follows */
+    int streamEnded;             /* the feed stopped (mpeg_feed_stopped): nothing follows */
     /* A put whose fill callback returned fewer packets than it was asked for, and fedPackets after
      * it: with no stream size known, that and no put since is the end of the feed (#286). */
     int feedShort;
     uint32_t feedShortAt;
+    /* A put of no packets while the ring had room, and fedPackets at it: with the stream size
+     * known, that and no put since closes the feed short of the header's count (#3386). */
+    int feedEmptyPut;
+    uint32_t feedEmptyPutAt;
     uint32_t videoDryAt, audioDryAt; /* fedPackets when a getter last found nothing to hand out */
     int h264;                    /* host H.264 backend id (-1 = none) */
     int h264Init, h264Frames;
@@ -402,6 +406,29 @@ static void mpeg_audio_feed(Mpeg *ctx, const uint8_t *bytes, uint32_t len) {
     mpeg_audio_pump(ctx);
 }
 
+/* UNMEASURED MODEL (#3386). A title that knows the movie's size can still put fewer packets than
+ * the header counts: Patapon 3 puts 4474 of a movie whose header counts 4475, as the pataport
+ * project found, and then puts nothing. Its sceMpegRingbufferPut of no packets while the ring has
+ * room says the source has run out, as a fill callback that returns fewer packets than it was asked
+ * for says it when the size is unknown (#286). With no put since, the feed is closed short of the
+ * header's count. A put of nothing into a full ring says only that the ring is full, and one
+ * before any packet has been put says only that the title has not started. The signal is this
+ * project's reading of that call; no PSP measurement covers it. */
+static int mpeg_feed_closed_short(const Mpeg *ctx) {
+    return ctx->totalPackets && ctx->fedPackets && ctx->fedPackets < ctx->totalPackets &&
+           ctx->feedEmptyPut && ctx->feedEmptyPutAt == ctx->fedPackets;
+}
+
+/* A movie that ends short of its header is named once per run, so an early end can be traced. */
+static int s_mpeg_feed_closed_short_reported;
+static void mpeg_report_feed_closed_short(const Mpeg *ctx) {
+    if (s_mpeg_feed_closed_short_reported) return;
+    s_mpeg_feed_closed_short_reported = 1;
+    fprintf(stderr, "MPEG_FEED: a movie ends at %" PRIu32 " of the %" PRIu32 " packets its header counts, "
+                    "after a sceMpegRingbufferPut of no packets with room in the ring "
+                    "(unmeasured model, #3386)\n", ctx->fedPackets, ctx->totalPackets);
+}
+
 /* The last unit of a stream stays open in the demux, since only the next one would end it. Every
  * packet the header counts being in says nothing yet: a title that loops a movie keeps putting
  * packets past that count, from the start of the file, as slowly as it likes. The stream has ended
@@ -417,18 +444,23 @@ static int mpeg_feed_stopped(const Mpeg *ctx, uint32_t *dryAt) {
      * 0 bytes and FFmpeg's demuxer takes that as EOF). No PSP measurement covers this yet: a probe
      * of the last-unit behaviour needs a game-context AV load on the PSP. */
     if (!ctx->totalPackets) return ctx->feedShort && ctx->feedShortAt == ctx->fedPackets;
-    if (ctx->fedPackets < ctx->totalPackets) return 0;
-    if (*dryAt == ctx->fedPackets) return 1;
+    if (ctx->fedPackets < ctx->totalPackets && !mpeg_feed_closed_short(ctx)) return 0;
+    if (*dryAt == ctx->fedPackets) {
+        if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
+        return 1;
+    }
     *dryAt = ctx->fedPackets;
     return 0;
 }
 
 /* Every complete frame is out and the feed has stopped with the whole movie put since the demux
- * (re)started: the demux may close its last frame. Audio runs out long before the video does, with
- * the ring full and no room to put, so a movie's video says when it has ended. */
+ * (re)started, or closed short of it: the demux may close its last frame. Audio runs out long
+ * before the video does, with the ring full and no room to put, so a movie's video says when it
+ * has ended. */
 static void mpeg_audio_close_stream(Mpeg *ctx) {
     if (!ctx->audioDemux || ctx->audioDemuxFailed || ctx->audioDemuxEos || ctx->audioFifoCount ||
-        !ctx->totalPackets || ctx->audioFedPackets < ctx->totalPackets) return;
+        !ctx->totalPackets ||
+        (ctx->audioFedPackets < ctx->totalPackets && !mpeg_feed_closed_short(ctx))) return;
     if (ctx->h264Init && ctx->h264 >= 0 ? !ctx->streamEnded : !mpeg_feed_stopped(ctx, &ctx->audioDryAt))
         return;
     ctx->audioDemuxEos = 1;
@@ -605,6 +637,7 @@ static void analyze(uint32_t buffer, Mpeg *ctx) {
     ctx->totalPackets = ctx->streamSize / 2048u;
     ctx->streamEnded = 0;
     ctx->feedShort = 0;
+    ctx->feedEmptyPut = 0;
     ctx->videoDryAt = ctx->audioDryAt = 0;
 }
 
@@ -938,7 +971,15 @@ uint32_t mpeg_ringbuffer_put(CpuState *s, uint32_t ring, uint32_t numPackets, ui
     if (!rb_read_valid(ring, &state, 1))
         return mpeg_contract_error("sceMpegRingbufferPut", "the ring fails its layout checks",
                                    SCE_MPEG_ERROR_INVALID_VALUE);
-    if (numPackets == 0 || available == 0) return 0;
+    if (numPackets == 0 || available == 0) {
+        Mpeg *idle = numPackets == 0 && state.avail < state.packets && state.mpeg
+            ? mpeg_find(state.mpeg) : 0;
+        if (idle) {   /* nothing to put, with room for it: mpeg_feed_closed_short */
+            idle->feedEmptyPut = 1;
+            idle->feedEmptyPutAt = idle->fedPackets;
+        }
+        return 0;
+    }
     uint32_t avail = state.avail;
     uint32_t total = state.packets;
     uint32_t mpegAddr = state.mpeg;
@@ -1098,8 +1139,9 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
      * decoded out. The one picture the PSP's own YCbCr decoder holds back is not among them:
      * sceMpegAvcDecodeStopYCbCr hands it over, as on the PSP. */
     int held = ctx->streamEnded && ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units;
-    /* With no stream size known, the feed's end is the one mpeg_feed_stopped found (#286). */
-    if (!held && (ctx->totalPackets ? ctx->fedPackets >= ctx->totalPackets : ctx->streamEnded) &&
+    /* With no stream size known, or a feed closed short of it, the feed's end is the one
+     * mpeg_feed_stopped found (#286, #3386). */
+    if (!held && ((ctx->totalPackets && ctx->fedPackets >= ctx->totalPackets) || ctx->streamEnded) &&
         rb_get(ring, RB_packetsAvail) == 0) ctx->videoEnd = 1;
     if (!held && (rb_get(ring, RB_packetsRead) == 0 || rb_get(ring, RB_packetsAvail) == 0)) {
         g_mpeg_nodata++;
@@ -2279,6 +2321,7 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     Mpeg *ctx = mpeg_find(mpegAddr);
     if (!ctx) return (uint32_t)-1;
     ctx->feedShort = 0;   /* the game refills from a new position */
+    ctx->feedEmptyPut = 0;
     if (ctx->ringAddr && sr_guest_span_writable(ctx->ringAddr, RB_BYTES)) {
         rb_set(ctx->ringAddr, RB_packetsRead, 0);
         rb_set(ctx->ringAddr, RB_packetsWritePos, 0);
