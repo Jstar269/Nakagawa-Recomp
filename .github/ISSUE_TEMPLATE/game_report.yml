@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Game report
+description: Tell us how far a PSP game gets in Nakagawa Recomp
+title: "Game report: "
+labels:
+  - compatibility
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tell us what you tried, even if the game played well.
+        Put the game's name and disc ID in the title if you know them.
+        Search the [open issues](https://github.com/Jstar269/Nakagawa-Recomp/issues) for an existing report first.
+        Share only what you saw or heard. Keep game files and personal details out of the report.
+
+  - type: checkboxes
+    id: prerequisites
+    attributes:
+      label: Before you send this report
+      options:
+        - label: I searched the open issues for this game.
+          required: true
+        - label: I removed private folder paths, passwords, keys, and data taken from the game.
+          required: true
+        - label: I left out game files, decrypted files, extracted images or sounds, full logs, and raw captures.
+          required: true
+
+  - type: input
+    id: disc_id
+    attributes:
+      label: Disc ID
+      description: Look on the game's page in the player. If you could not find it, write "unsure".
+    validations:
+      required: true
+
+  - type: input
+    id: region
+    attributes:
+      label: Game region
+      description: For example, North America, Europe, or Japan. Write "unsure" if you do not know.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Nakagawa version
+      description: Enter the version you downloaded or the commit you built from. Write "unsure" if you do not know.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: system
+    attributes:
+      label: What system did you use?
+      options:
+        - Windows
+        - Linux
+    validations:
+      required: true
+
+  - type: dropdown
+    id: progress
+    attributes:
+      label: How far did the game get?
+      options:
+        - Does not build
+        - Builds but does not start
+        - Reaches the menus
+        - Gets into the game
+        - Plays to the end
+    validations:
+      required: true
+
+  - type: textarea
+    id: observations
+    attributes:
+      label: What looked, sounded, or felt wrong?
+      description: Say where it happened and what you were doing. If it failed to build or start, tell us what you saw. If it ran well, say so.
+    validations:
+      required: true
+
+  - type: input
+    id: video
+    attributes:
+      label: Link to a video (optional)
+      description: If you have a clip, paste its link here. Leave out anything that shows personal details or private paths.
