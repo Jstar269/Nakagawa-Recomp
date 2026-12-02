@@ -3450,10 +3450,10 @@ static void selftest_pause_notice_layout_and_paint(const char *argv0) {
     };
     static const char *const reasons[] = {
         /* nk_ui_ttf's words when the library is not beside the runtime: the case #3403 names */
-        "cannot load C:/Games/Some Port/runtime/SDL3_ttf.dll: The specified module could not be found.",
+        "cannot load C:/path/to/Some Port/runtime/SDL3_ttf.dll: The specified module could not be found.",
         "the bundled UI font assets/fonts/ui/NotoSansJP-Regular.otf was not found",
         /* a path with no space, longer than any line: broken inside the word, nothing lost */
-        "the UI font D:/Ports/SomePortWithAVeryLongFolderName/AndASecondLongFolderName/runtime/assets/"
+        "the UI font C:/path/to/SomePortWithAVeryLongFolderName/AndASecondLongFolderName/runtime/assets/"
         "fonts/ui/AnotherFolderThatKeepsGoing/NotoSansJP-Regular.otf could not be read",
         "out of memory",
     };
@@ -3462,8 +3462,8 @@ static void selftest_pause_notice_layout_and_paint(const char *argv0) {
     int glyph_100 = 0;
 
     /* The why as the font draws it: a sentence, one '?' for a character outside ASCII. */
-    pause_notice_why("the UI font C:/Jos\xC3\xA9/x.ttf could not be read", why, sizeof(why));
-    assert(strcmp(why, "The UI font C:/Jos?/x.ttf could not be read.") == 0);
+    pause_notice_why("the UI font C:/path/to/Jos\xC3\xA9/x.ttf could not be read", why, sizeof(why));
+    assert(strcmp(why, "The UI font C:/path/to/Jos?/x.ttf could not be read.") == 0);
     pause_notice_why("out of memory\n", why, sizeof(why));
     assert(strcmp(why, "Out of memory.") == 0);
     pause_notice_why("", why, sizeof(why));
