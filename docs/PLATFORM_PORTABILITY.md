@@ -164,6 +164,11 @@ It does not add runtime hot-switching or change player process boundaries. Audit
 sites in `gui.c`, `hle_display.c` and `ge_replay.c` together so snapshot, flip and recovery
 accounting cannot drift.
 
+`tools/test_ge_renderer_table.py` holds the R0 table to that: it links the Vulkan adapter
+against stand-ins with the `ge_gpu.h` prototypes and checks that each member is, and calls,
+its own function. It also checks that `GE_RENDERER_SEAM=1` alone adds the adapter, and that the
+HLE selftest's fixture table fills every member the display HLE calls. It needs no Vulkan device.
+
 ### R1. Separate the SDL window and input host
 
 Move window operations and platform input to the SDL host. Keep main-thread creation,

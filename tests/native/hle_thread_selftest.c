@@ -822,6 +822,10 @@ int gegpu_sync_guest_fb(const GeGpuFbDescriptor *desc) {
 }
 void gegpu_note_guest_flip(void) { s_test_gpu_guest_flips++; }
 #if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
+/* The display HLE's renderer table for this fixture. It fills only the members hle_display.c
+ * calls through ge_renderer_get(); the others stay NULL. A later stage that routes another
+ * display operation through the table must add that member here too, or the opt-in selftest
+ * calls a NULL pointer. The Python renderer-table test fails first, naming the member. */
 const GeRendererOps *ge_renderer_get(void) {
     static const GeRendererOps renderer = {
         .sync_guest_fb = gegpu_sync_guest_fb,

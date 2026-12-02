@@ -1980,6 +1980,7 @@
     "tools/test_ge_draw_identity.py",
     "tools/test_ge_flight_overhead.py",
     "tools/test_ge_nonfinite_vertex.py",
+    "tools/test_ge_renderer_table.py",
     "tools/test_ge_stat_windows.py",
     "tools/test_ge_transition_trace.py",
     "tools/test_gen_credits_table.py",
