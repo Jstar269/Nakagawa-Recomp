@@ -699,7 +699,7 @@ presents and compare with the rule.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
-  reported an error, and runs three legs under it with synchronization validation by itself
+  reported an error, and runs selected legs under it with synchronization validation by itself
   (`--validation`). See `docs/DEBUGGING.md` (Quick recipes) for that run and for FBSNAP/FBDUMP
   capture controls.
 

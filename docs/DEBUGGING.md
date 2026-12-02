@@ -2714,8 +2714,9 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 - **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the
   Vulkan SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
   `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run
-  `gpu-coherence-selftest`. Each message is a `[VulkanValidation]` line on stderr; a synchronization hazard's line
-  says `hazard detected`. A leg whose run the layer reported an error in fails with `FAIL the Vulkan validation
+  `gpu-coherence-selftest`. Each message is a `[VulkanValidation]` line on stderr, so count those lines: a
+  synchronization hazard's line names a `SYNC-HAZARD-` check on layer 1.3.275 (Ubuntu 24.04's package) and says
+  `hazard detected` on the Vulkan SDK's newer layer. A leg whose run the layer reported an error in fails with `FAIL the Vulkan validation
   layer reported N error(s)`, and a clean leg prints `PASS validation`. The whole target takes several times as
   long this way, so check one cell first: `build/<game>/gpu_coherence_selftest.exe --validation --case
   rtt-vram-view` turns both switches on itself (`--scale`, `--twin` and `--dst-read` pick the configuration, as
