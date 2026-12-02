@@ -13,13 +13,16 @@
 // written from SDL3's public API documentation, so code compiled against this header calls the
 // same functions with the same types as against SDL3. sdl3_headless.c implements them on
 // pthreads and the monotonic clock. A call outside this list fails to compile or link by name.
+// Make refuses the switch off POSIX; the header itself has no host check, so the strict compile of
+// contrib-check reads it on any host with a C compiler.
+//
+// Where the stand-in knowingly differs from SDL3, in ways no headless selftest relies on: its
+// threads keep the creating thread's signal mask (SDL3 blocks the terminal, pipe and timer signals
+// in each thread it creates, so there a SIGPIPE in a created thread reports EPIPE rather than
+// ending the process), and thread priorities are set only as sdl3_headless.c describes.
 
 #ifndef NK_SDL3_HEADLESS_H
 #define NK_SDL3_HEADLESS_H
-
-#if defined(_WIN32) || defined(_WIN64)
-#error "sdl3_headless.h is for a POSIX host without SDL3; Windows builds use the real SDL3"
-#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -39,8 +42,10 @@ typedef uint32_t Uint32;
 typedef int64_t Sint64;
 typedef uint64_t Uint64;
 
-#define SDL_NS_PER_SECOND 1000000000ULL
-#define SDL_NS_PER_MS     1000000ULL
+/* The same types as SDL3's: a signed 64-bit second and a plain int millisecond, so a signed
+ * operand stays signed (-2000000 / SDL_NS_PER_MS is -2, as with SDL3). */
+#define SDL_NS_PER_SECOND 1000000000LL
+#define SDL_NS_PER_MS     1000000
 #define SDL_MS_TO_NS(ms)  (((Uint64)(ms)) * SDL_NS_PER_MS)
 #define SDL_NS_TO_MS(ns)  ((ns) / SDL_NS_PER_MS)
 

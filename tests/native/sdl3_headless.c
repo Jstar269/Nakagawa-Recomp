@@ -120,7 +120,7 @@ NK_SDL3_SHIM SDL_Mutex *SDL_CreateMutex(void) {
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     const int rc = pthread_mutex_init(&mutex->m, &attr);
     pthread_mutexattr_destroy(&attr);
-    if (rc != 0) { set_error("pthread_mutex_init() failed: %s", strerror(rc)); free(mutex); return NULL; }
+    if (rc != 0) { set_error("sdl3_headless: a new mutex could not be initialized (%s)", strerror(rc)); free(mutex); return NULL; }
     return mutex;
 }
 
@@ -158,7 +158,7 @@ NK_SDL3_SHIM SDL_Condition *SDL_CreateCondition(void) {
 #endif
     const int rc = pthread_cond_init(&cond->c, &attr);
     pthread_condattr_destroy(&attr);
-    if (rc != 0) { set_error("pthread_cond_init() failed: %s", strerror(rc)); free(cond); return NULL; }
+    if (rc != 0) { set_error("sdl3_headless: a new condition could not be initialized (%s)", strerror(rc)); free(cond); return NULL; }
     return cond;
 }
 
@@ -221,7 +221,14 @@ NK_SDL3_SHIM void SDL_DestroySemaphore(SDL_Semaphore *sem) {
 
 static bool semaphore_wait(SDL_Semaphore *sem, Sint32 timeoutMS);
 
-NK_SDL3_SHIM void SDL_WaitSemaphore(SDL_Semaphore *sem) { (void)semaphore_wait(sem, -1); }
+/* An untimed wait returns only with a count taken; anything else is a broken stand-in, stopped by
+ * name rather than left to surface as a scheduler or HLE selftest failure. */
+NK_SDL3_SHIM void SDL_WaitSemaphore(SDL_Semaphore *sem) {
+    if (!semaphore_wait(sem, -1)) {
+        fprintf(stderr, "sdl3_headless: an untimed SDL_WaitSemaphore returned without a count\n");
+        abort();
+    }
+}
 
 NK_SDL3_SHIM bool SDL_TryWaitSemaphore(SDL_Semaphore *sem) { return semaphore_wait(sem, 0); }
 
@@ -300,12 +307,15 @@ NK_SDL3_SHIM SDL_Thread *SDL_CreateThread(SDL_ThreadFunction fn, const char *nam
     thread->data = data;
     if (name) snprintf(thread->name, sizeof thread->name, "%s", name);
     const int rc = pthread_create(&thread->handle, NULL, thread_main, thread);
-    if (rc != 0) { set_error("pthread_create() failed: %s", strerror(rc)); free(thread); return NULL; }
+    if (rc != 0) { set_error("sdl3_headless: a new thread could not be started (%s)", strerror(rc)); free(thread); return NULL; }
     return thread;
 }
 
 NK_SDL3_SHIM void SDL_WaitThread(SDL_Thread *thread, int *status) {
-    if (!thread) return;
+    if (!thread) {
+        if (status) *status = -1; /* as SDL3 reports a NULL thread */
+        return;
+    }
     pthread_join(thread->handle, NULL);
     if (status) *status = thread->status;
     free(thread);
@@ -333,7 +343,8 @@ NK_SDL3_SHIM bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority) {
     case SDL_THREAD_PRIORITY_TIME_CRITICAL: nice_value = -20; break;
     }
     if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice_value) < 0) {
-        set_error("setpriority() failed");
+        set_error("sdl3_headless: the thread's nice value could not be set to %d (%s)", nice_value,
+                  strerror(errno));
         return false;
     }
     return true;

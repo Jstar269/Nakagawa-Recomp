@@ -18,19 +18,24 @@
 # tests/native/sdl3_headless_selftest.c checks the shim's SDL3 contracts before any of them runs.
 # It is opt-in and changes nothing unless set: no other target, and no build with a real SDL3,
 # ever sees the shim. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, and
-# off POSIX.
+# off POSIX, and beside a clean goal, which skips build discovery (Makefile), so the check below
+# could not see an installed SDL3. Every definition sits inside the ifeq, so without the switch the
+# make database is unchanged. tools/test_sdl3_headless.py covers the refusals and runs the
+# stand-in's own selftest.
 # A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
 # which links the presenter) is not in the list and still needs SDL3.
-NK_HEADLESS_SDL3 ?=
+ifeq ($(NK_HEADLESS_SDL3),1)
 NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
                             vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
                             dispatch-isolation-selftest-one
-ifeq ($(NK_HEADLESS_SDL3),1)
 ifneq ($(NK_TARGET_OS),posix)
 $(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
 endif
 ifeq ($(NK_REQUIRE_SDL3),1)
 $(error NK_HEADLESS_SDL3=1 and NK_REQUIRE_SDL3=1 contradict each other: the first stands in for SDL3, the second requires it)
+endif
+ifneq ($(and $(filter clean distclean clean-preview,$(MAKECMDGOALS)),$(filter-out clean distclean clean-preview,$(MAKECMDGOALS))),)
+$(error NK_HEADLESS_SDL3=1 is refused beside a clean goal, which skips the build discovery that checks for SDL3; run the clean goal on its own first)
 endif
 ifneq ($(and $(filter-out none,$(SDL3_PROVIDER)),$(if $(strip $(SDL3_ERROR)),,yes)),)
 $(error NK_HEADLESS_SDL3=1 is refused: build discovery found SDL3 ($(SDL3_PROVIDER) $(SDL3_VERSION)), and a build with SDL3 uses it; drop NK_HEADLESS_SDL3)
