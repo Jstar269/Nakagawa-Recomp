@@ -6098,7 +6098,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         if (ge.clear_mode & 0x400)
             zbuf_fill_rect(xa, ya, xb - 1, yb - 1, (uint16_t)p1->z);
         who_init();
-        if (s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
+        if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
             s_pixwho_n++;
             fprintf(stderr, "PIXWHO f=%" PRIu32 " CLEARSPR mode=0x%03" PRIx32 " z=%.0f rect=(%d,%d)-(%d,%d) rgba=(%d,%d,%d,%d)\n",
                     s_ge_frame, ge.clear_mode, p1->z, xa, ya, xb, yb, p1->r, p1->g, p1->b, p1->a);
@@ -6153,7 +6153,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
      * state here -- rectangle, the texel coordinate the probe pixel actually reads, the
      * texture window, and the filter/wrap bits that decide what happens outside it. */
     who_init();
-    if (s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
+    if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
         s_pixwho_n++;
         fprintf(stderr,
                 "PIXWHO f=%" PRIu32 " SPRITE persp=%d rect=(%d,%d)-(%d,%d) uv=(%.2f,%.2f) "
