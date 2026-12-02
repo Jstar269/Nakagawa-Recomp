@@ -656,6 +656,17 @@
       }
     },
     {
+      "path": "android/gradle/verification-metadata.xml",
+      "classification": "generated_from_public_source",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "gradle-verify-3545-20261202",
+        "evidence_tier": "S",
+        "generator": "documented public-source data path",
+        "source_family": "public source data"
+      }
+    },
+    {
       "path": "android/gradle/wrapper/gradle-wrapper.properties",
       "classification": "project_authored_attested",
       "evidence": {

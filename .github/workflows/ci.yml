@@ -2549,7 +2549,33 @@ jobs:
           test -x "$gradle_bin/gradle"
           echo "$gradle_bin" >> "$GITHUB_PATH"
 
+      # #3545: Gradle's dependency store (the plugins and libraries the build downloads, never a
+      # build output) is kept between runs, so a run that restores it asks the public Maven
+      # repositories only for what it lacks. Before, every attempt downloaded the whole set, and
+      # Maven Central refused some runs with HTTP 429. The build runs with
+      # --dependency-verification strict: Gradle checks every dependency it uses, from this store
+      # or from a repository, against the SHA-256 sums committed in
+      # android/gradle/verification-metadata.xml, so a restored file is trusted no more than a
+      # downloaded one. The key names that file and the files that decide what Gradle resolves.
+      # Only a trusted run on main saves (save_compiler_cache, as for the Windows compiler cache),
+      # and such a run restores only its exact key, so what it saves is what its own build used.
+      # Every other run may fall back to an older entry and download only what that lacks.
+      - name: Restore the Gradle dependency store
+        id: gradle-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gradle-home/caches/modules-2
+          key: >-
+            android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties',
+            'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts',
+            'android/app/build.gradle.kts') }}
+          restore-keys: >-
+            ${{ needs.classify.outputs.save_compiler_cache != 'true' &&
+            format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}
+
       - name: Build the Android launcher APK for arm64-v8a
+        id: android-build
         env:
           # On 2026-11-20 one blip of the public Maven repositories failed this build with
           # "Could not find <group>:<artifact>:<version>" and "Could not parse POM" for ordinary
@@ -2558,7 +2584,10 @@ jobs:
           # runs it again: three attempts in all, 30 s and then 60 s apart, each retry with an
           # empty Gradle user home, since Gradle's cache records a module's absence from a
           # repository and could replay the miss. Any other failure (Java, CMake, the APK checks
-          # below) ends the step at once. tools/test_public_ci_wiring.py runs it against a stub.
+          # below) ends the step at once. On success it records how many attempts the build took
+          # as the step output `attempts`: the restored dependency store is saved only when the
+          # first attempt built, since a retry leaves that store with the failed attempt's state.
+          # tools/test_public_ci_wiring.py runs it against a stub.
           NK_GRADLE_RETRY: |
             set -euo pipefail
             if [ "$#" -eq 0 ]; then
@@ -2580,6 +2609,9 @@ jobs:
               status="${PIPESTATUS[0]}"
               set -e
               if [ "$status" -eq 0 ]; then
+                if [ -n "${GITHUB_OUTPUT:-}" ]; then
+                  echo "attempts=$attempt" >> "$GITHUB_OUTPUT"
+                fi
                 exit 0
               fi
               if ! grep -Eq "$transient" "$output"; then
@@ -2596,9 +2628,13 @@ jobs:
         run: |
           set -euo pipefail
           export JAVA_HOME="$JAVA_HOME_21_X64"
+          # Without its verification metadata Gradle checks nothing, whatever the mode says.
+          grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml
+          # The first attempt runs in the Gradle user home the store was restored into.
+          export GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home"
           bash -c "$NK_GRADLE_RETRY" nk-gradle-retry \
             gradle --no-daemon -p android assembleDebug -Pnk.abis=arm64-v8a \
-            "-Pnk.depsDir=$RUNNER_TEMP/android-deps"
+            --dependency-verification strict "-Pnk.depsDir=$RUNNER_TEMP/android-deps"
           apk=android/app/build/outputs/apk/debug/app-debug.apk
           listing=$(unzip -l "$apk")
           for library in libmain.so libSDL3.so libSDL3_ttf.so; do
@@ -2611,6 +2647,32 @@ jobs:
             echo "nk.abis=arm64-v8a still packaged x86_64 libraries" >&2
             exit 1
           fi
+
+      # A trusted run on main saves the dependency store under the exact key computed above,
+      # unless that key was the one restored, and only when the first attempt built: a retry
+      # runs in an empty Gradle user home, and the restored one then holds the failed attempt's
+      # state. Gradle's lock files and its cleanup marker are left out, as Gradle's
+      # documentation asks of a copied dependency cache.
+      - name: Keep only the Gradle dependency store for the main save
+        if: >-
+          ${{ needs.classify.outputs.save_compiler_cache == 'true' &&
+              steps.gradle-deps.outputs.cache-hit != 'true' &&
+              steps.android-build.outputs.attempts == '1' }}
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/gradle-home/caches/modules-2"
+          find "$store" -type f \( -name '*.lock' -o -name gc.properties \) -delete
+          du -sh "$store"
+
+      - name: Save the Gradle dependency store from a main run
+        if: >-
+          ${{ needs.classify.outputs.save_compiler_cache == 'true' &&
+              steps.gradle-deps.outputs.cache-hit != 'true' &&
+              steps.android-build.outputs.attempts == '1' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gradle-home/caches/modules-2
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
 
       - name: Keep the debug APK for installing on a phone
         # docs/ANDROID_DEVELOPMENT.md, "Test on a phone": the APK is installed on a physical
