@@ -944,6 +944,9 @@ _LOGGING_CC = (
     'while [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; fi; shift; done\n'
     '[ -z "$out" ] || : > "$out"\n'
 )
+# Windows' own sort.exe, which a default Git for Windows PATH finds before the POSIX one: it ends each
+# line with CRLF. The recipe must not depend on which sort it finds.
+_CRLF_SORT = '#!/bin/sh\nwhile IFS= read -r line; do printf "%s\\r\\n" "$line"; done\n'
 
 
 class GpuMutantSharedObjectTests(unittest.TestCase):
@@ -982,25 +985,27 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return done.stdout
 
-    def _bin_inputs(self) -> list[str]:
-        """The sources and objects GPU_COHERENCE_BIN's own rule links, in its order."""
+    def _bin_command(self) -> tuple[list[str], list[str]]:
+        """GPU_COHERENCE_BIN's own rule: the flags before its -o, and what it links, in its order."""
         binary = f"{self.build_dir}/gpu_coherence_selftest.exe"
         text = self._printed(binary).replace("\\\n", " ")
         command = next(line for line in text.splitlines() if f"-o {binary} " in line)
-        words = command.split(f"-o {binary} ", 1)[1].split()
-        return [word for word in words if word.endswith((".c", ".o"))]
+        flags, inputs = command.split(f"-o {binary} ", 1)
+        return flags.split(), [word for word in inputs.split() if word.endswith((".c", ".o"))]
 
-    def _run(self, functions: str, script: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    def _run(self, functions: str, script: str,
+             cwd: Path = ROOT) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         assert self.shell is not None
         stubs = self.scratch / "bin"
         stubs.mkdir(exist_ok=True)
-        (stubs / "gcc").write_text(_LOGGING_CC, encoding="utf-8", newline="\n")
-        (stubs / "gcc").chmod(0o755)
+        for name, body in (("gcc", _LOGGING_CC), ("sort", _CRLF_SORT)):
+            (stubs / name).write_text(body, encoding="utf-8", newline="\n")
+            (stubs / name).chmod(0o755)
         log = self.scratch / "cc.log"
         log.write_text("", encoding="utf-8")
         env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
                "NK_TEST_CC_LOG": str(log)}
-        done = subprocess.run([self.shell, "-c", f"{functions}\n{script}"], cwd=ROOT, env=env,
+        done = subprocess.run([self.shell, "-c", f"{functions}\n{script}"], cwd=cwd, env=env,
                               capture_output=True, text=True, timeout=120)
         return done, [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
 
@@ -1023,8 +1028,12 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
                 self.assertLess(recipe.index("nk_mutant_objects "), recipe.index("for m in "))
 
     def test_a_family_compiles_the_other_sources_once_and_the_mutant_file_per_mutant(self) -> None:
-        inputs = self._bin_inputs()
+        bin_flags, inputs = self._bin_command()
         self.assertIn(self.TU, inputs)
+        for flag in ("-ffunction-sections", "-fdata-sections"):
+            self.assertIn(flag, bin_flags)
+        gc_sections = [flag for flag in bin_flags if flag.endswith(("--gc-sections", "-dead_strip"))]
+        self.assertEqual(len(gc_sections), 1, bin_flags)
         sources = [word for word in inputs if word.endswith(".c") and word != self.TU]
         objdir = (self.scratch / "family_mutant_objects").as_posix()
         binaries = [(self.scratch / f"family_mutant{m}.exe").as_posix() for m in (1, 2)]
@@ -1038,6 +1047,9 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
         compiles = [call for call in calls if "-c" in call]
         compiled = [call[call.index("-c") + 1] for call in compiles]
         self.assertEqual(compiled, sources + [self.TU, self.TU])
+        for call in compiles:
+            for flag in ("-DSR_GPU_COHERENCE_SELFTEST", "-ffunction-sections", "-fdata-sections"):
+                self.assertIn(flag, call, "a mutant compiles with GPU_COHERENCE_BIN's flags")
         for call in compiles[:len(sources)]:
             self.assertFalse(any("MUTANT" in word for word in call), call)
             self.assertTrue(call[call.index("-o") + 1].startswith(objdir + "/"), call)
@@ -1048,6 +1060,7 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
         self.assertEqual(len(links), 2, links)
         for link, binary in zip(links, binaries, strict=True):
             self.assertEqual(link[link.index("-o") + 1], binary)
+            self.assertIn(gc_sections[0], link, "a mutant links with GPU_COHERENCE_BIN's flags")
             linked = [word for word in link if word.endswith(".o")]
             objects = {source: f"{objdir}/{source.replace('/', '_')}.o" for source in sources}
             expected = [f"{binary}.o" if word == self.TU else objects.get(word, word) for word in inputs]
@@ -1059,10 +1072,36 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
         done, calls = self._run(self._functions("gpu-line-mutants"),
                                 f'nk_mutant_objects SR_GPU_MIPS_SELFTEST "{objdir}"')
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn(f"SR_GPU_MIPS_SELFTEST is named in {self.TU} tests/native/gpu_coherence_selftest.c "
-                      f"and not in {self.TU} alone", done.stderr)
+        self.assertIn("SR_GPU_MIPS_SELFTEST is named in ", done.stderr)
+        for reader in (self.TU, "tests/native/gpu_coherence_selftest.c"):
+            self.assertIn(f" {reader} ", done.stderr)
+        self.assertIn(f"and not in {self.TU} alone", done.stderr)
         self.assertEqual(calls, [])
         self.assertFalse(Path(objdir).exists())
+
+    def test_a_header_inc_or_third_party_reader_is_refused(self) -> None:
+        """A shared source also compiles the headers, .inc files and third_party sources it reads."""
+        functions = self._functions("gpu-line-mutants")
+        for number, reader in enumerate(("", "src/rt/gpu_sdl3vk/ge_gpu.h", "src/rt/gpu_sdl3vk/sdl3vk_selftest.inc",
+                                         "third_party/xbrz/xbrz.c")):
+            with self.subTest(reader=reader or "the mutant file alone"):
+                tree = self.scratch / f"tree{number}"
+                for directory in ("src/rt/gpu_sdl3vk", "tests/native", "third_party/xbrz"):
+                    (tree / directory).mkdir(parents=True, exist_ok=True)
+                for path in (self.TU, reader):
+                    if path:
+                        (tree / path).write_text("#ifdef SR_GPU_LINE_MUTANT\n#endif\n", encoding="utf-8")
+                objdir = (tree / "line_mutant_objects").as_posix()
+                done, calls = self._run(functions, f'nk_mutant_objects SR_GPU_LINE_MUTANT "{objdir}"', cwd=tree)
+                if not reader:
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertTrue(calls)
+                    continue
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(reader, done.stderr)
+                self.assertIn(f"and not in {self.TU} alone", done.stderr)
+                self.assertEqual(calls, [])
+                self.assertFalse(Path(objdir).exists())
 
 
 if __name__ == "__main__":

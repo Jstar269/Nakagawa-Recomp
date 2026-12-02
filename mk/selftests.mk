@@ -1268,42 +1268,45 @@ GPU_COHERENCE_LEG = nk_leg() { echo "$(GPU_COHERENCE_BIN) $$*"; leg_rc=0; \
 	sed "s|^|  [$$*] |" >> "$(GPU_COHERENCE_SKIPS)"; return $$leg_rc; }; nk_leg
 GPU_COHERENCE_RUN = @$(GPU_COHERENCE_LEG)
 
+# GPU_COHERENCE_BIN's compile flags, its link flags, and its inputs in link order; the mutant families
+# below build from the same three, so their binaries cannot drift from it.
+GPU_COHERENCE_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
+	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
+GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS)
+GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
+	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
+
 $(GPU_COHERENCE_BIN): shader-verify $(RT_GE_O)
-	$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(GPU_COHERENCE_BIN) \
-		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
+	$(CC) $(GPU_COHERENCE_CFLAGS) $(GPU_COHERENCE_LDFLAGS) -o $(GPU_COHERENCE_BIN) $(GPU_COHERENCE_LINK_INPUTS) $(LIBS)
 
 # The mutant families that build one binary per mutant (gpu-coherence-selftest-snapbar-mutants,
 # gpu-dst-read-mutants, gpu-stencil-once-mutants, gpu-logic-op-mutants, gpu-line-mutants) link what
 # GPU_COHERENCE_BIN links, in its order, and each switches on a macro only GPU_COHERENCE_MUTANT_TU
 # reads. So a family compiles the other sources once and each mutant compiles that one file with its
 # macro: the other sources were about half of every mutant's build, again for each of 44 mutants.
-# nk_mutant_objects MACRO DIR stops by name unless GPU_COHERENCE_MUTANT_TU is the only C source or
-# header under src/ and tests/native/ that names MACRO, then compiles each other source into DIR,
+# nk_mutant_objects MACRO DIR stops by name unless GPU_COHERENCE_MUTANT_TU is the only C source,
+# header or .inc file under src/, tests/native/ and third_party/ that names MACRO (so a .inc file
+# only GPU_COHERENCE_MUTANT_TU includes is refused too: the guard reads files, not includes), then
+# compiles each other source into DIR,
 # replacing the object an earlier run left; DIR's name says mutant, so the C coverage collection
 # skips its notes files as it skips a mutant's own. nk_mutant_link BIN DIR MACRO=VALUE compiles
 # GPU_COHERENCE_MUTANT_TU with the macro into BIN.o and links BIN from the objects it names.
 GPU_COHERENCE_MUTANT_TU := src/rt/gpu_sdl3vk/ge_gpu.c
-GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
-	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
-GPU_COHERENCE_MUTANT_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
-	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
 GPU_COHERENCE_MUTANT_FNS = nk_mutant_object() { printf '%s/%s.o' "$$1" "$$(printf '%s' "$$2" | tr / _)"; }; \
 	nk_mutant_objects() { \
-		nk_readers=$$(grep -rlw --include='*.[ch]' -e "$$1" src tests/native | LC_ALL=C sort | tr '\n' ' '); \
-		if [ "$$nk_readers" != "$(GPU_COHERENCE_MUTANT_TU) " ]; then \
-			echo "$$1 is named in $${nk_readers:-no source }and not in $(GPU_COHERENCE_MUTANT_TU) alone: its mutants must compile every source with it" >&2; \
+		nk_readers=$$(grep -rlw --include='*.[ch]' --include='*.inc' -e "$$1" src tests/native third_party); \
+		if [ "$$nk_readers" != "$(GPU_COHERENCE_MUTANT_TU)" ]; then \
+			echo "$$1 is named in" $${nk_readers:-no source} "and not in $(GPU_COHERENCE_MUTANT_TU) alone: its mutants must compile every source with it" >&2; \
 			return 1; \
 		fi; \
 		"$(PYTHON)" -c "import sys; from pathlib import Path; Path(sys.argv[1]).mkdir(parents=True, exist_ok=True)" "$$2" \
 			|| return 1; \
 		for nk_input in $(GPU_COHERENCE_LINK_INPUTS); do \
 			case "$$nk_input" in *.o|$(GPU_COHERENCE_MUTANT_TU)) continue;; esac; \
-			$(CC) $(GPU_COHERENCE_MUTANT_CFLAGS) -c "$$nk_input" -o "$$(nk_mutant_object "$$2" "$$nk_input")" || return 1; \
+			$(CC) $(GPU_COHERENCE_CFLAGS) -c "$$nk_input" -o "$$(nk_mutant_object "$$2" "$$nk_input")" || return 1; \
 		done; }; \
 	nk_mutant_link() { \
-		$(CC) $(GPU_COHERENCE_MUTANT_CFLAGS) -D"$$3" -c $(GPU_COHERENCE_MUTANT_TU) -o "$$1.o" || return 1; \
+		$(CC) $(GPU_COHERENCE_CFLAGS) -D"$$3" -c $(GPU_COHERENCE_MUTANT_TU) -o "$$1.o" || return 1; \
 		nk_linked=; \
 		for nk_input in $(GPU_COHERENCE_LINK_INPUTS); do \
 			case "$$nk_input" in \
@@ -1312,7 +1315,7 @@ GPU_COHERENCE_MUTANT_FNS = nk_mutant_object() { printf '%s/%s.o' "$$1" "$$(print
 				*) nk_linked="$$nk_linked $$(nk_mutant_object "$$2" "$$nk_input")";; \
 			esac; \
 		done; \
-		$(CC) $(CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) -o "$$1" $$nk_linked $(LIBS); }
+		$(CC) $(CFLAGS) $(GPU_COHERENCE_LDFLAGS) -o "$$1" $$nk_linked $(LIBS); }
 
 gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
