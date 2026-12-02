@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 the Nakagawa Recomp authors
+
+/* The OpenGL presenter, stage 1 of the OpenGL ES renderer (#3493): it shows a finished frame.
+ *
+ * One source serves desktop OpenGL 3.3 core and OpenGL ES 3.0; only the shader preamble differs.
+ * The unit includes no GL header and links no GL library. Every function it calls comes from the
+ * loader the caller passes (SDL_GL_GetProcAddress, eglGetProcAddress, ...) for the context that is
+ * current on the calling thread, so the presenter runs wherever that context does.
+ *
+ * gl_present_frame uploads an RGBA8 frame, row 0 at the top, and draws it into the current
+ * context's default framebuffer at a destination rectangle given in window pixels from the
+ * top-left, as the Vulkan presenter's plan gives it (sdl3vk_present_plan). Pixels outside the
+ * rectangle are cleared to black. OpenGL's default dithering is turned off, so a pixel the plan
+ * maps one to one keeps its bytes. The caller swaps the buffers; gl_present_read reads the
+ * framebuffer back first, row 0 at the top, for a test or a frame capture.
+ *
+ * Not here yet: drawing GE primitives (stage 2), the SDL window and input host (R1), and any
+ * caller in the player. */
+#ifndef GL_PRESENT_H
+#define GL_PRESENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum GlPresentApi {
+    GL_PRESENT_DESKTOP_33 = 0,  /* desktop OpenGL 3.3 core profile */
+    GL_PRESENT_ES_30 = 1,       /* OpenGL ES 3.0 */
+} GlPresentApi;
+
+/* Returns the named function of the current context, or NULL. */
+typedef void *(*GlPresentLoader)(const char *name);
+
+/* Where the frame goes, in window pixels from the top-left corner. w or h 0 draws nothing.
+ * nearest 1 samples the nearest texel, 0 filters linearly. */
+typedef struct GlPresentRect {
+    int x, y, w, h;
+    int nearest;
+} GlPresentRect;
+
+/* Loads the functions, checks the context is the asked API at the asked version or later, and
+ * builds the program. Returns 1, or 0 with the reason in `why` (a missing function, a version, a
+ * shader the driver refused). On 0 nothing is held. */
+int gl_present_init(GlPresentApi api, GlPresentLoader load, char *why, size_t why_cap);
+void gl_present_shutdown(void);
+
+/* The context's GL_VERSION and GL_RENDERER strings, after a successful init; "" before. */
+const char *gl_present_version(void);
+const char *gl_present_renderer(void);
+
+/* Draws a srcw x srch RGBA8 frame whose rows are `pitch` bytes apart into a dw x dh default
+ * framebuffer at `dst`. Returns 1, or 0 when the arguments are invalid or GL reported an error. */
+int gl_present_frame(const uint8_t *rgba, int srcw, int srch, size_t pitch,
+                     const GlPresentRect *dst, int dw, int dh);
+
+/* Reads the w x h default framebuffer into `rgba` (w * h * 4 bytes), row 0 at the top. Returns 1,
+ * or 0 when GL reported an error. */
+int gl_present_read(uint8_t *rgba, int w, int h);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GL_PRESENT_H */
