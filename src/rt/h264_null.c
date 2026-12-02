@@ -18,6 +18,8 @@ typedef struct {
     int has_pts;
 } SrH264AuMetadata;
 
+#define SR_H264_PARAM_SET_MAX 1024u   /* the largest SPS or PPS kept for sr_h264_reopen */
+
 typedef struct {
     int used;
     const SrH264Backend *backend;
@@ -26,6 +28,12 @@ typedef struct {
     SrH264AuMetadata *au_metadata;
     uint32_t au_metadata_head, au_metadata_count, au_metadata_capacity;
     int ps_failed, ps_eos, ps_failure_reported;
+    /* The last SPS and PPS the stream gave, byte for byte from their start code, for
+     * sr_h264_reopen; whether the decoder was asked to drain since it was created or reset; and
+     * whether the next unit takes the parameter sets after a reopen. */
+    uint8_t sps[SR_H264_PARAM_SET_MAX], pps[SR_H264_PARAM_SET_MAX];
+    uint32_t sps_len, pps_len;
+    int drain_requested, resend_param_sets;
 } SrH264Instance;
 
 static SrH264Instance s_instances[SR_H264_MAX_INSTANCES];
@@ -184,6 +192,64 @@ static int au_metadata_reserve_one(SrH264Instance *instance) {
     return 1;
 }
 
+/* The offset of the next start code prefix (00 00 01) at or after `at`, or `len`. */
+static uint32_t next_start_code(const uint8_t *d, uint32_t len, uint32_t at) {
+    for (; at + 3u <= len; at++)
+        if (d[at] == 0 && d[at + 1] == 0 && d[at + 2] == 1) return at;
+    return len;
+}
+
+/* Where the NAL unit whose start code prefix is at `sc` begins and ends in `d`, each start code
+ * taken whole (with the zero byte that makes it four bytes long): [*from, *to), and the next
+ * start code prefix at *next. */
+static void nal_span(const uint8_t *d, uint32_t len, uint32_t sc, uint32_t *from, uint32_t *to,
+                     uint32_t *next) {
+    *from = sc && d[sc - 1u] == 0 ? sc - 1u : sc;
+    *next = next_start_code(d, len, sc + 3u);
+    *to = *next < len && d[*next - 1u] == 0 ? *next - 1u : *next;
+}
+
+/* Keep the access unit's SPS and PPS (NAL types 7 and 8) for sr_h264_reopen, as the stream gave
+ * them. An access unit carries its parameter sets ahead of its first slice, so the scan stops
+ * at the first slice; a set larger than the store is not kept. */
+static void keep_param_sets(SrH264Instance *instance, const uint8_t *d, uint32_t len) {
+    uint32_t sc = next_start_code(d, len, 0);
+    while (sc + 3u < len) {
+        const unsigned type = d[sc + 3u] & 0x1fu;
+        if (type >= 1u && type <= 5u) return;
+        uint32_t from, to, next;
+        nal_span(d, len, sc, &from, &to, &next);
+        if ((type == 7u || type == 8u) && to - from <= SR_H264_PARAM_SET_MAX) {
+            memcpy(type == 7u ? instance->sps : instance->pps, d + from, to - from);
+            if (type == 7u) instance->sps_len = to - from;
+            else instance->pps_len = to - from;
+        }
+        sc = next;
+    }
+}
+
+/* A copy of the access unit with the kept SPS and PPS after its access unit delimiter (ahead of
+ * everything when it begins with none), or NULL when it cannot be allocated. */
+static uint8_t *with_param_sets(const SrH264Instance *instance, const uint8_t *d, uint32_t len,
+                                uint32_t *len_out) {
+    uint32_t at = 0;
+    const uint32_t sc = next_start_code(d, len, 0);
+    if (sc + 3u < len && (d[sc + 3u] & 0x1fu) == 9u) {
+        uint32_t from, next;
+        nal_span(d, len, sc, &from, &at, &next);
+    }
+    const uint32_t sets = instance->sps_len + instance->pps_len;
+    if (len > UINT32_MAX - sets) return NULL;
+    uint8_t *out = (uint8_t *)malloc((size_t)len + sets);
+    if (!out) return NULL;
+    memcpy(out, d, at);
+    memcpy(out + at, instance->sps, instance->sps_len);
+    memcpy(out + at + instance->sps_len, instance->pps, instance->pps_len);
+    memcpy(out + at + sets, d + at, len - at);
+    *len_out = len + sets;
+    return out;
+}
+
 static int pump_program_stream(SrH264Instance *instance) {
     if (!instance || !instance->ps_demux || instance->ps_failed) return -1;
     for (;;) {
@@ -207,11 +273,28 @@ static int pump_program_stream(SrH264Instance *instance) {
             backend_au.size = au.size;
             backend_au.pts = au.pts;
             backend_au.has_pts = au.has_pts != 0;
-            if (instance->backend->submit_au(instance->backend_id, &backend_au) < 0) {
+            /* The first unit after sr_h264_reopen takes the stream's last SPS and PPS. */
+            uint8_t *with_sets = NULL;
+            if (instance->resend_param_sets) {
+                uint32_t size = 0;
+                with_sets = with_param_sets(instance, au.data, au.size, &size);
+                if (!with_sets) {
+                    sr_psmf_au_release(&au);
+                    instance->ps_failed = 1;
+                    return -1;
+                }
+                backend_au.data = with_sets;
+                backend_au.size = size;
+            }
+            const int submitted = instance->backend->submit_au(instance->backend_id, &backend_au);
+            free(with_sets);
+            if (submitted < 0) {
                 sr_psmf_au_release(&au);
                 instance->ps_failed = 1;
                 return -1;
             }
+            instance->resend_param_sets = 0;
+            keep_param_sets(instance, au.data, au.size);
             uint32_t at = instance->au_metadata_head + instance->au_metadata_count++;
             instance->au_metadata[at].ps_offset = au.ps_offset;
             instance->au_metadata[at].pts = au.pts;
@@ -291,6 +374,28 @@ int sr_h264_reset(int id) {
     instance->au_metadata_head = 0;
     instance->au_metadata_count = 0;
     instance->ps_failed = instance->ps_eos = instance->ps_failure_reported = 0;
+    instance->drain_requested = instance->resend_param_sets = 0;
+    return 0;
+}
+
+int sr_h264_can_reopen(int id) {
+    const SrH264Instance *instance = instance_for(id);
+    return instance && instance->backend && instance->ps_demux && !instance->ps_failed &&
+           (!instance->drain_requested || (instance->sps_len && instance->pps_len));
+}
+
+int sr_h264_reopen(int id) {
+    SrH264Instance *instance = instance_for(id);
+    if (!sr_h264_can_reopen(id)) return -1;
+    if (instance->drain_requested) {
+        if (sr_h264_reset(id) < 0) return -1;
+        instance->resend_param_sets = 1;
+        return 1;
+    }
+    sr_psmf_producer_reset(instance->ps_demux);
+    instance->au_metadata_head = 0;
+    instance->au_metadata_count = 0;
+    instance->ps_eos = 0;
     return 0;
 }
 
@@ -330,6 +435,7 @@ int sr_h264_frame_ex(int id, int eos, const SrH264FrameTarget *target,
         memset(info, 0, sizeof(*info));
         info->pts = -1;
     }
+    if (eos) instance->drain_requested = 1;
     uint64_t perf_started = sr_perf_now_ns();
     int result = instance->backend->frame(instance->backend_id, eos, target, info);
     if (perf_started) sr_perf_h264(perf_started, result);

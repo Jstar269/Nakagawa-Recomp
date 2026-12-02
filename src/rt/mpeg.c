@@ -979,8 +979,9 @@ uint32_t mpeg_ringbuffer_available_size(uint32_t ring) {
  * packets after that says the source had not run out after all, as a title whose loader stalls
  * can put nothing with room in mid-movie and then go on. Such a feed closed at a program-stream
  * packet boundary (mpeg_feed_inside_packet), so it opens again cleanly at those packets: each
- * demux that was told the stream ended starts over there, the H.264 one with its decoder, as
- * after sceMpegFlushAllStream, but the ring keeps its packets and the movie its counts, its queued
+ * demux that was told the stream ended starts over there. A video decoder that drained at the end
+ * starts over too and is given the stream's own last SPS and PPS again (sr_h264_reopen); one that
+ * did not drain goes on as it is. The ring keeps its packets and the movie its counts, its queued
  * audio frames and its audio decoder. A size the header does not give, a full ring, a put before
  * the first packet and a put of nothing inside a packet close no feed, so they open none either. */
 static int mpeg_feed_reopens(const Mpeg *ctx) {
@@ -1006,22 +1007,39 @@ static const char *mpeg_feed_reopen_loses(const Mpeg *ctx) {
 }
 
 /* Named once per run each, as the early end is. */
-static int s_mpeg_feed_reopen_reported, s_mpeg_feed_reopen_held_reported;
+static int s_mpeg_feed_reopen_reported, s_mpeg_feed_reopen_held_reported,
+    s_mpeg_feed_reopen_refused_reported;
+
+/* Whether the feed cannot open again at all: its decoder drained at the end and its stream
+ * gave no SPS and PPS to send it again (sr_h264_can_reopen). */
+static int mpeg_feed_cannot_reopen(const Mpeg *ctx) {
+#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+    return ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0 && !ctx->h264DemuxFailed &&
+           !sr_h264_can_reopen(ctx->h264);
+#else
+    (void)ctx;
+    return 0;
+#endif
+}
 
 static void mpeg_feed_reopen(Mpeg *ctx) {
+    int sets = 0;   /* sr_h264_reopen: 1 when the parameter sets go to the decoder again */
+#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+    if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
+        sets = sr_h264_reopen(ctx->h264);
+        if (sets < 0) ctx->h264DemuxFailed = 1;
+        ctx->auPacketsDone = 0;   /* the demux's offsets start at these packets */
+    }
+#endif
     if (!s_mpeg_feed_reopen_reported) {
         s_mpeg_feed_reopen_reported = 1;
         fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 " of the %" PRIu32 " packets "
                         "its header counts goes on: packets were put after its end, so its feed "
-                        "opens again there (unmeasured model, #3588)\n",
-                ctx->fedPackets, ctx->totalPackets);
+                        "opens again there%s (unmeasured model, #3588)\n",
+                ctx->fedPackets, ctx->totalPackets,
+                sets > 0 ? ", and its last SPS and PPS go to the decoder again ahead of the next unit"
+                         : "");
     }
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
-    if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
-        if (sr_h264_reset(ctx->h264) < 0) ctx->h264DemuxFailed = 1;
-        ctx->auPacketsDone = 0;   /* the demux's offsets start at these packets */
-    }
-#endif
     if (ctx->audioDemux && ctx->audioDemuxEos && !ctx->audioDemuxFailed) {
         sr_psmf_producer_reset(ctx->audioDemux);
         ctx->audioDemuxFailed = sr_psmf_producer_failed(ctx->audioDemux);
@@ -1074,8 +1092,18 @@ uint32_t mpeg_ringbuffer_put(CpuState *s, uint32_t ring, uint32_t numPackets, ui
     /* A put into a feed closed short opens it again with its first packets (#3588). While that
      * would lose something the guest has not had yet, the put takes no packet, as a put into a
      * full ring takes none, before the fill callback writes any: the decode thread then takes or
-     * decodes out what is left, and the next put opens the feed. */
+     * decodes out what is left, and the next put opens the feed. A feed that can never open again
+     * is refused. */
     int reopen = ctx && mpeg_feed_reopens(ctx);
+    if (reopen && mpeg_feed_cannot_reopen(ctx)) {
+        if (!s_mpeg_feed_reopen_refused_reported) {
+            s_mpeg_feed_reopen_refused_reported = 1;
+            fprintf(stderr, "MPEG_FEED: a put into a movie closed short at %" PRIu32 " packets is "
+                            "refused: its decoder drained at the end and its stream gave no SPS and "
+                            "PPS to send it again (unmeasured model, #3588)\n", ctx->fedPackets);
+        }
+        return SCE_MPEG_ERROR_INVALID_VALUE;
+    }
     const char *reopenLoses = reopen ? mpeg_feed_reopen_loses(ctx) : NULL;
     if (reopenLoses) {
         if (!s_mpeg_feed_reopen_held_reported) {
