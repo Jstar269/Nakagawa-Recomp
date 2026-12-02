@@ -45243,6 +45243,61 @@ static void test_ge_block_transfer_span_atomicity(void) {
     free(scratch);
 }
 
+/* #3474: a block transfer whose destination runs from VRAM into the 0x04200000 mirror (the
+ * rectangle Elite Squadron's first match sends: 0x041fdf00, stride 128, 128x17, 32-bit) was
+ * skipped whole. Its last row ends 0x100 bytes into the mirror. Each byte must land where a
+ * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
+ * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
+ * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
+ * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+static void test_ge_block_transfer_vram_mirror(void) {
+    const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    for (uint32_t i = 0; i < w * h; i++) MEM_W32(src + i * 4u, 0x5a000001u ^ (i * 0x00010203u));
+    for (uint32_t o = 0; o < h * pitch; o += 4u) MEM_W32(dst + o, 0xa5a5a5a5u);
+    for (uint32_t o = 0; o < 0x100u; o += 4u) MEM_W32(0x04000000u + o, 0xc3c3c3c3u);
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[2048] = {0};
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    gpu_dirty_reset();
+    (void)ge_transfer_enqueue(src, w, 0u, 0u, dst, w, 0u, 0u, w, h, 4u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+    int guest_ok = 1, physical_ok = 1, start_kept = 1;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            if (MEM_R32(dst + y * pitch + x * 4u) != MEM_R32(src + (y * w + x) * 4u)) guest_ok = 0;
+    const uint32_t tail = src + w * h * 4u - 0x100u;   /* the source bytes past 0x04200000 */
+    for (uint32_t o = 0; o < 0x100u; o += 4u) {
+        if (MEM_R32(0x04000000u + (o ^ 0x2040u)) != MEM_R32(tail + o)) physical_ok = 0;
+        if (MEM_R32(0x04000000u + o) != 0xc3c3c3c3u) start_kept = 0;
+    }
+    expect(capturing && !strstr(log, "ge_block_transfer") && !strstr(log, "VRAM_MIRROR_BULK_UNSUPPORTED"),
+           "a block transfer into the 0x04200000 mirror is carried out, not skipped and named");
+    expect(guest_ok, "every byte of a transfer into the 0x04200000 mirror reads back at its guest address");
+    expect(physical_ok, "the bytes past 0x04200000 land at physical offset o ^ 0x2040");
+    expect(start_kept, "the start of VRAM keeps its bytes: the tail is not wrapped to 0x04000000");
+    expect(s_gpu_dirty_calls != 0u, "the transfer into the mirror reports its destination dirty");
+
+    const uint32_t views[2] = { 0x04201f00u, 0x04603040u }, out = 0x08310000u;
+    for (uint32_t v = 0; v < 2u; v++) {
+        for (uint32_t i = 0; i < 64u * 4u; i++) {
+            MEM_W32(views[v] + i * 4u, 0x3c000001u ^ (i * 0x01000193u) ^ (v << 20));
+            MEM_W32(out + i * 4u, 0u);
+        }
+        (void)ge_transfer_enqueue(views[v], 64u, 0u, 0u, out, 64u, 0u, 0u, 64u, 4u, 4u);
+        int same = 1;
+        for (uint32_t i = 0; i < 64u * 4u; i++)
+            if (MEM_R32(out + i * 4u) != MEM_R32(views[v] + i * 4u)) same = 0;
+        expect(same, v == 0u ? "a transfer from the 0x04200000 view copies what scalar loads there read"
+                             : "a transfer from the 0x04600000 view copies what scalar loads there read");
+    }
+    ge_set_gpu_hooks(NULL);
+    sr_hle_test_ge_lists_reset();
+}
+
 
 /* The software depth surface lies inside the 2 MiB of physical VRAM, seen through the linear
  * 0x040 view. Its accessors copy it through SR_HOST_LINEAR, which does not translate the
@@ -76617,6 +76672,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_mip_cells_match_psp();
     test_ge_clut_mip_cells_match_psp();
     test_ge_block_transfer_span_atomicity();
+    test_ge_block_transfer_vram_mirror();
     test_ge_depth_span_stays_inside_vram();
     test_ge_replay_restore_reloads_depth_from_vram();
     test_ge_reads_vram_under_the_status_word();

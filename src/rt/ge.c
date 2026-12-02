@@ -3739,6 +3739,19 @@ static __attribute__((noinline)) void ge_twin_copy_row(uint32_t dst, uint32_t sr
     }
 }
 
+/* The twin of a block-transfer row through a swizzled VRAM mirror (ge_transfer_row_any_view):
+ * the destination slots of each piece are emptied, so those pixels show their new bytes. */
+static __attribute__((noinline)) void ge_twin_clear_any_view(uint32_t dst, uint32_t bytes) {
+    while (bytes != 0u) {
+        const uint32_t run = sr_guest_host_run(dst, bytes);
+        uint32_t di;
+        if (sr_vram_cpu_aperture(dst) && ge_twin_index(sr_vram_cpu_address(dst), run, &di))
+            memset(&s_twin_fmt[di], 0, run >> 1);
+        dst += run;
+        bytes -= run;
+    }
+}
+
 int ge_twin_present_row(uint32_t fbaddr, int fmt, uint32_t stride, int y, uint32_t *out_rgba, int width) {
 #ifdef SR_GE_VRAM_DECODER_CLI
     (void)fbaddr; (void)fmt; (void)stride; (void)y; (void)out_rgba; (void)width;
@@ -8659,6 +8672,36 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     return next_addr;
 }
 
+/* A block-transfer rectangle: checked arithmetic and a whole span inside the guest arena. A
+ * span through a swizzled VRAM mirror is accepted; ge_transfer_row_any_view copies its rows. */
+static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stride, uint32_t w,
+                            uint32_t h, uint32_t bpp, SrGuestRectSpan *out) {
+    return sr_guest_rect_geometry(base, x, y, stride, w, h, bpp, out) &&
+           sr_guest_span_writable_any_view(out->first, out->total_bytes);
+}
+
+/* One block-transfer row whose source or destination runs through a swizzled VRAM mirror (the
+ * 0x04200000 and 0x04600000 views, #3474). One host pointer cannot cover it, so the row is staged
+ * whole (the plain path's per-row memmove contract) and copied in pieces by sr_guest_copy_in and
+ * sr_guest_copy_out: each byte is read and written at the physical VRAM byte a scalar load or
+ * store to its guest address uses. That mapping is the CPU view PSP-VRAM-MIRROR-001 measured on a
+ * PSP-3000, which the texture decode already applies to GE reads through these views (#1049).
+ * A span past 0x04200000 goes on into the mirror, as PSP-MEMEDGE-001 measured for the DMA engine
+ * reading a source. What the GE's own transfer engine does at these addresses is not measured
+ * (#3578). A row is at most 1024 pixels of 4 bytes. */
+static int ge_transfer_row_any_view(uint32_t dofs, uint32_t so, uint32_t bytes) {
+    uint8_t row[1024u * 4u];
+    if (bytes > sizeof row || !sr_guest_copy_in(row, so, bytes)) return 0;
+    ge_capture_note_memory(so, bytes);
+    if (g_ge_capture_active) ge_capture_note_write(dofs, row, bytes);
+    if (g_sr_heap_watch) sr_heap_note_bulk_write(dofs, bytes, 0u);
+    s_ge_capture_own_store = 1;
+    const int ok = sr_guest_copy_out(dofs, row, bytes);
+    s_ge_capture_own_store = 0;
+    if (__builtin_expect(s_twin_mode > 0, 0) && !s_gpu) ge_twin_clear_any_view(dofs, bytes);
+    return ok;
+}
+
 /* GE block transfer (the "memcpy engine"): rectangle copy between guest buffers, used for
  * framebuffer effects (pause capture, blur, scene transitions). Decode masks follow PPSSPP
  * GPUState.h. With a GPU backend the source may live in a GPU image — flush("xfersrc")
@@ -8689,8 +8732,8 @@ static void ge_block_transfer(uint32_t startdata) {
      * than stride, so the generic rectangle contract deliberately allows overlapping
      * rows; it only proves checked arithmetic and complete arena containment. */
     SrGuestRectSpan src, dst;
-    if (!sr_guest_rect_readable(srcBase, srcX, srcY, srcStride, w, h, bpp, &src) ||
-        !sr_guest_rect_writable(dstBase, dstX, dstY, dstStride, w, h, bpp, &dst)) {
+    if (!ge_transfer_rect(srcBase, srcX, srcY, srcStride, w, h, bpp, &src) ||
+        !ge_transfer_rect(dstBase, dstX, dstY, dstStride, w, h, bpp, &dst)) {
         fprintf(stderr,
                 "ge_block_transfer: invalid rectangle src=0x%08" PRIx32 "/%" PRIu32 "+(%" PRIu32 ",%" PRIu32 ") "
                 "dst=0x%08" PRIx32 "/%" PRIu32 "+(%" PRIu32 ",%" PRIu32 ") size=%" PRIu32 "x%" PRIu32 " bpp=%" PRIu32 ", skipping blit\n",
@@ -8700,11 +8743,20 @@ static void ge_block_transfer(uint32_t startdata) {
     }
     if (sr_perf_enabled) sr_perf_note_render(dst.first, dst.total_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
-    if (s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
+    /* The GPU-side blit addresses its images by the offset within the 2 MiB of VRAM, which is not
+     * where a swizzled view puts the bytes: such a transfer takes the copy below. */
+    const int any_view = sr_guest_span_hits_swizzled_vram_mirror(src.first, src.total_bytes) ||
+                         sr_guest_span_hits_swizzled_vram_mirror(dst.first, dst.total_bytes);
+    if (!any_view && s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");
     for (uint32_t y = 0; y < h; y++) {
         uint32_t so = src.first + y * src.row_pitch;
         uint32_t dofs = dst.first + y * dst.row_pitch;
+        if (any_view && (sr_guest_span_hits_swizzled_vram_mirror(so, src.row_bytes) ||
+                         sr_guest_span_hits_swizzled_vram_mirror(dofs, dst.row_bytes))) {
+            if (!ge_transfer_row_any_view(dofs, so, src.row_bytes)) return;
+            continue;
+        }
         if (!sr_guest_span_readable_current(so, src.row_bytes)) return;
         ge_capture_note_memory(so, src.row_bytes);
         if (g_ge_capture_active) ge_capture_note_write(dofs, SR_HOST(so), src.row_bytes);
