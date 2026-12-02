@@ -981,7 +981,7 @@ jobs:
           # spend the step's budget, and moves to the next mirror that answered after a failed
           # attempt. The install that unpacks and configures has no per-attempt bound: the step's
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
-          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential cmake curl gcc-mipsel-linux-gnu \
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
@@ -1238,6 +1238,16 @@ jobs:
         if: matrix.part == 'core'
         timeout-minutes: 20
         run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers
+
+      # #3523: clang's -fsanitize=undefined includes pointer-overflow (catching NULL + 0,
+      # which gcc's UBSan does not trap; shown by #3506 on src/rt/psmf_producer.c). Trap mode
+      # (-fsanitize-trap=all) needs no sanitizer runtime and covers every parser selftest
+      # that fuzz-parsers runs (test_fuzz_parsers, psmf-producer-selftest,
+      # psmf-media-selftest, test_disc_expand_ubsan).
+      - name: Run the parser selftests under clang UBSan (trap mode)
+        if: matrix.part == 'core'
+        timeout-minutes: 20
+        run: make CC=clang -j4 BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-clang-ubsan-build" FUZZ_ITERS=5000 FUZZ_SAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" DISC_EXPAND_UBSAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" fuzz-parsers
 
       # tools/test_hle_title_config_behavior.py builds the production-HLE selftest for
       # synthetic title manifests (libfont startup, module-load collisions, runtime-placed
@@ -1945,7 +1955,7 @@ jobs:
           # spend the step's budget, and moves to the next mirror that answered after a failed
           # attempt. The install that unpacks and configures has no per-attempt bound: the step's
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
-          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential cmake curl gcc-mipsel-linux-gnu \
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
@@ -3295,12 +3305,15 @@ jobs:
       # they skip. tools/ci_test_shards.py --windows-only names them from their skip conditions,
       # so a new one joins without an edit; tools/test_installer.py's run in windows_installer.
       # Only unittest's bare OK passes, so a test that skips here too fails the step.
-      # Two of them need 8.3 short names, which the volume of the tests' temporary folders
-      # did not create here (both skipped): fsutil turns their creation on for the volume
-      # of a fresh folder under RUNNER_TEMP (the Windows default per-volume mode, then that
-      # volume; the hosted runner is elevated and the volume is its own), the tests' temporary
-      # folders are made in that folder (TMPDIR), and a probe stops the step by name when a
-      # new spaced folder there still has no 8.3 alias.
+      # Two of them need 8.3 short names, so the tests' temporary folders (TMPDIR) are made on
+      # the Windows system volume (SYSTEMDRIVE), which makes them on hosted runners: the
+      # installer job's short-name test runs, not skips, in the default temporary folder
+      # there. RUNNER_TEMP's volume (D:) is not used: on part of the hosted pool it refuses
+      # the per-volume setting ("Error -2147024846: The request is not supported.",
+      # ERROR_NOT_SUPPORTED), which stopped the step before any test (#3542). fsutil turns
+      # their creation on for the system volume (the Windows default per-volume mode, then
+      # that volume; the hosted runner is elevated and the volume is its own), and a probe
+      # stops the step by name when a new spaced folder there still has no 8.3 alias.
       - name: Run the Windows-only Python tests
         if: contains(matrix.parts, 'selftests')
         shell: msys2 {0}
@@ -3315,8 +3328,8 @@ jobs:
           py="$(cygpath -u "$PYTHON")"
           tests="$("$py" tools/ci_test_shards.py --windows-only | tr -d '\r')"
           test -n "$tests"
-          tmp="$(cygpath -m "$RUNNER_TEMP")/windows-only-tmp"
-          volume="${tmp%%/*}"
+          volume="$SYSTEMDRIVE"
+          tmp="$volume/nk-windows-only-tmp"
           fsutil.exe 8dot3name set 2
           fsutil.exe 8dot3name set "$volume" 0
           fsutil.exe 8dot3name query "$volume"
