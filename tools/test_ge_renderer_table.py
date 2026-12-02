@@ -242,7 +242,7 @@ def _variable_words(database: str, name: str) -> list[str]:
 
 
 class RendererTableHarnessTests(unittest.TestCase):
-    def test_header_declares_the_members_in_order(self) -> None:
+    def test_header_declares_every_member_and_no_others(self) -> None:
         text = RENDERER_H.read_text(encoding="utf-8")
         body = text[text.index("typedef struct GeRendererOps {"):text.index("} GeRendererOps;")]
         found = [member for member, _ in EXPECTED_MEMBERS if f"(*{member})(" in body]
@@ -270,12 +270,14 @@ class RendererTableHarnessTests(unittest.TestCase):
 
     @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
     def test_adapter_maps_each_member_to_its_vulkan_function(self) -> None:
+        cc = CC
+        assert cc is not None  # the skip condition guarantees a compiler
         with tempfile.TemporaryDirectory(prefix="nk-renderer-table-") as tmp:
             harness = Path(tmp) / "renderer_table_harness.c"
             harness.write_text(HARNESS, encoding="utf-8")
             exe = Path(tmp) / "renderer_table_harness.exe"
             cmd = [
-                CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
                 f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness), str(ADAPTER_C),
             ]
             build = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -290,14 +292,18 @@ class RendererTableHarnessTests(unittest.TestCase):
 @unittest.skipUnless(MAKE, "TOOLCHAIN_MISSING: no make on PATH")
 class RendererSeamMakeSwitchTests(unittest.TestCase):
     def test_default_build_has_no_adapter(self) -> None:
-        database = _make_database(MAKE)
+        make = MAKE
+        assert make is not None  # the class skip condition guarantees make
+        database = _make_database(make)
         self.assertIn("RT_SRCS", database, "Make printed no database")
         self.assertNotIn(ADAPTER_MAKE_PATH, _variable_words(database, "RT_SRCS"))
         self.assertNotIn(ADAPTER_MAKE_PATH, _variable_words(database, "GEGPU_SRCS"))
         self.assertNotIn(SEAM_DEFINE, _variable_words(database, "CFLAGS"))
 
     def test_opt_in_build_adds_one_adapter_and_the_define(self) -> None:
-        database = _make_database(MAKE, "GE_RENDERER_SEAM=1")
+        make = MAKE
+        assert make is not None  # the class skip condition guarantees make
+        database = _make_database(make, "GE_RENDERER_SEAM=1")
         self.assertEqual(_variable_words(database, "RT_SRCS").count(ADAPTER_MAKE_PATH), 1)
         self.assertEqual(_variable_words(database, "GEGPU_SRCS").count(ADAPTER_MAKE_PATH), 1)
         self.assertIn(SEAM_DEFINE, _variable_words(database, "CFLAGS"))
