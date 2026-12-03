@@ -1394,6 +1394,16 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         return v7_bundle(events, triggers=v7_triggers("pc", pc=PC_TRIGGER, fired=1),
                          reason="trigger", sequence=3, kind=1, arg0=PC_TRIGGER)
 
+    def _checkpoint_triggered(self):
+        events = [event(1, "sched", kind=3, arg1=0x110),
+                  event(2, "sched", kind=4, arg0=0x110, arg1=0x110),
+                  event(3, "sched", kind=3, arg0=0x110, arg1=0x111),
+                  event(4, "sched", kind=4, arg0=0x111, arg1=0x111),
+                  event(5, "sched", kind=3, arg0=0x111, arg1=0x112)]
+        checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
+        return v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
+                         reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
+
     def test_untriggered_schema_7_bundle_validates(self):
         flight_diff.validate_bundle(v7_bundle([event(1, "sched", kind=3, version=7)]))
 
@@ -1452,6 +1462,13 @@ class TriggerPolicySchemaTests(unittest.TestCase):
                 with self.assertRaises(flight_diff.FlightDiffError):
                     flight_diff.validate_bundle(bundle)
 
+    def test_pc_trigger_rejects_the_wrong_pc_in_the_matched_event(self):
+        bundle = self._pc_triggered()
+        flight_diff.validate_bundle(bundle)
+        bundle["events"][-1]["arg2"] = PC_TRIGGER + 4
+        with self.assertRaises(flight_diff.FlightDiffError):
+            flight_diff.validate_bundle(bundle)
+
     def test_trigger_policy_rejects_kinds_it_cannot_record(self):
         for case, triggers, classes in (
             ("watch class disabled", v7_triggers("watch"), ["sched"]),
@@ -1475,14 +1492,7 @@ class TriggerPolicySchemaTests(unittest.TestCase):
             flight_diff.validate_bundle(bundle)
 
     def test_checkpoint_window_is_bounded_by_after_and_the_limit(self):
-        events = [event(1, "sched", kind=3, arg1=0x110),
-                  event(2, "sched", kind=4, arg0=0x110, arg1=0x110),
-                  event(3, "sched", kind=3, arg0=0x110, arg1=0x111),
-                  event(4, "sched", kind=4, arg0=0x111, arg1=0x111),
-                  event(5, "sched", kind=3, arg0=0x111, arg1=0x112)]
-        checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
-        bundle = v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
-                           reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
+        bundle = self._checkpoint_triggered()
         flight_diff.validate_bundle(bundle)
         too_long = copy.deepcopy(bundle)
         too_long["recorder"]["triggers"]["checkpoint"]["after"] = 1
@@ -1501,11 +1511,7 @@ class TriggerPolicySchemaTests(unittest.TestCase):
     def test_a_shorter_checkpoint_window_is_a_divergence_not_a_match(self):
         # A run that ends inside the post-trigger window keeps the trigger terminal, so the
         # terminals agree; the event missing from the shorter window is the divergence.
-        events = [event(index, "sched", kind=3 if index % 2 else 4, version=7)
-                  for index in range(1, 6)]
-        checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
-        baseline = v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
-                             reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
+        baseline = self._checkpoint_triggered()
         candidate = copy.deepcopy(baseline)
         candidate["events"].pop()
         candidate["recorder"]["recorded"] = 4

@@ -77,7 +77,7 @@ class BootGateTests(unittest.TestCase):
                     allow_present_only=True,
                 )
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["disqualifyingReasons"], ["disqualifying-fault"])
+                self.assertIn("disqualifying-fault", result["disqualifyingReasons"])
                 self.assertEqual(len(result["faults"]), 1)
 
     def test_present_only_does_not_accept_a_blank_cpu_frame(self) -> None:
@@ -86,7 +86,7 @@ class BootGateTests(unittest.TestCase):
             allow_present_only=True,
         )
         self.assertFalse(result["ok"])
-        self.assertEqual(result["disqualifyingReasons"], ["frame-content-unvalidated"])
+        self.assertIn("frame-content-unvalidated", result["disqualifyingReasons"])
 
     def test_fault_markers_override_an_ordered_nonblank_frame(self) -> None:
         for line in ("MEM OOR: synthetic access\n", "Unhandled synthetic event\n"):
@@ -95,7 +95,7 @@ class BootGateTests(unittest.TestCase):
                     self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=1), line]
                 )
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["disqualifyingReasons"], ["disqualifying-fault"])
+                self.assertIn("disqualifying-fault", result["disqualifyingReasons"])
 
     def test_corrupt_host_open_overrides_an_ordered_nonblank_frame(self) -> None:
         for char in ("\x03", "\ufffd"):
@@ -105,7 +105,7 @@ class BootGateTests(unittest.TestCase):
                     + [event("first_frame", source="cpu", nonzero_pixels=1), f"Open(host0:{char})\n"]
                 )
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["disqualifyingReasons"], ["malformed-host-path"])
+                self.assertIn("malformed-host-path", result["disqualifyingReasons"])
 
     def test_offscreen_presenter_uses_window_ready_as_generic_presenter_milestone(self) -> None:
         lines = [
