@@ -1007,6 +1007,16 @@ class AndroidBundledDemoTests(unittest.TestCase):
     cmake = (ANDROID / "app" / "CMakeLists.txt").read_text(encoding="utf-8")
     docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
 
+    def test_native_build_maps_host_paths_before_creating_targets(self) -> None:
+        """ELF stripping leaves source locations in diagnostic strings."""
+        before_dependencies = self.cmake.split('add_subdirectory("${NK_SDL3_DIR}"', 1)[0]
+        for root in ("NK_REPO_ROOT", "NK_ANDROID_DEPS_DIR", "CMAKE_CURRENT_BINARY_DIR", "CMAKE_ANDROID_NDK"):
+            with self.subTest(root=root):
+                self.assertIn(f"-ffile-prefix-map=${{{root}}}=", before_dependencies)
+        title_setup = self.cmake.split('foreach(pair IN LISTS NK_ANDROID_TITLES)', 1)[1]
+        before_runtime = title_setup.split("nk_add_title_runtime(", 1)[0]
+        self.assertIn("-ffile-prefix-map=${package_dir}=", before_runtime)
+
     def _demo_discs(self) -> dict[str, str]:
         """Each showcase demo's catalogue id and its disc id, from showcase.py's DEMOS."""
         sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
