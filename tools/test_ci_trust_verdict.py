@@ -829,6 +829,43 @@ class ProtectedPathTests(unittest.TestCase):
         self.assertNotIn("tools/nk_cli.py", paths)
         self.assertNotIn("tools/hle_registry_meta.py", paths)
 
+    def test_a_test_module_a_workflow_names_is_not_protected(self) -> None:
+        """Owner decision 2026-12-01 (rules relief, narrower protected list): a workflow naming a test module does
+        not make it gate code. Failing-before: ``pages.yml`` names ``tools/test_site_mobile.py`` in its path
+        filter, so every edit of that test needed the CI-change approval."""
+        texts = [path.read_text(encoding="utf-8") for path in sorted(WORKFLOWS.glob("*.y*ml"))]
+        self.assertTrue(any("tools/test_site_mobile.py" in ctv.referenced_tools(text) for text in texts))
+        tree = {path.relative_to(ROOT).as_posix(): "x" for path in (ROOT / "tools").iterdir()}
+        self.assertNotIn("tools/test_site_mobile.py", ctv.protected_paths(tree, {}, texts))
+        text = ("    paths: [tools/test_gate.py]\n"
+                "      - run: python tools/test_gate.py\n"
+                "      - run: python tools/gate.py --tests tools/nested/test_case.py\n")
+        trusted = {"tools/test_gate.py": "1", "tools/gate.py": "2", "tools/nested/test_case.py": "3"}
+        candidate = trusted | {"tools/test_gate.py": "9", "tools/nested/test_case.py": "9"}
+        paths = ctv.protected_paths(trusted, candidate, [text])
+        self.assertIn("tools/gate.py", paths)
+        self.assertNotIn("tools/test_gate.py", paths)
+        self.assertNotIn("tools/nested/test_case.py", paths)
+        self.assertEqual(ctv.protected_changes(trusted, candidate, trusted, paths), [])
+
+    def test_gate_code_stays_protected(self) -> None:
+        """The verdict, the publication audit, a workflow and a module the verdict imports stay protected changes,
+        and so does a tool a workflow newly runs as a gate. A name that only looks like a test is not a test
+        module: the rule reads the file name under ``tools/``, not a word in the path."""
+        text = "      - run: python tools/new_gate.py\n      - run: python tools/attest_test_x.py\n"
+        trusted = {path: "1" for path in (
+            "tools/ci_trust_verdict.py", "tools/publish_audit.py", "tools/provenance_mode.py",
+            ".github/workflows/ci.yml", "tools/new_gate.py", "tools/attest_test_x.py", "src/test_x.py")}
+        candidate = {path: "2" for path in trusted}
+        paths = ctv.protected_paths(trusted, candidate, [text])
+        changed = {change["path"] for change in ctv.protected_changes(trusted, candidate, trusted, paths)}
+        self.assertEqual(changed, set(trusted) - {"src/test_x.py"})
+        for path in ("tools/test_x.py", "tools/sub/test_y.py"):
+            self.assertTrue(ctv._is_test_module(path), path)
+        for path in ("tools/testx.py", "tools/test_x.json", "src/test_x.py", "tools/attest_test_x.py",
+                     "tests/tools/test_x.py"):
+            self.assertFalse(ctv._is_test_module(path), path)
+
     def test_an_added_osv_scanner_configuration_is_a_protected_change(self) -> None:
         """OSV-Scanner reads an osv-scanner.toml beside a scanned lockfile or in a parent directory, and its
         [[IgnoredVulns]] turn the required 'OSV Vulnerability Scan' green. Failing-before: no rule named the
@@ -2476,6 +2513,17 @@ class ApprovalDigestTests(unittest.TestCase):
         third = self.push()
         self.write("tools/third.py", "print(2)\n")
         self.assertNotEqual(self.push(), third)
+
+    def test_a_test_module_the_candidates_workflow_names_is_not_hashed(self) -> None:
+        """Owner decision 2026-12-01 (rules relief): editing a test module withdraws no approval, even when a
+        workflow of the head names it. Failing-before: the digest hashed every tool a candidate workflow named."""
+        self.write(".github/workflows/ci.yml", self.WORKFLOW + "      - run: python tools/test_gate.py\n")
+        self.write("tools/test_gate.py", "print('a test')\n")
+        approved = self.push()
+        self.write("tools/test_gate.py", "print('the test, edited')\n")
+        self.assertEqual(self.push(), approved)
+        self.write("tools/gate.py", "raise SystemExit(0)\n")   # the gate tool beside it still counts
+        self.assertNotEqual(self.push(), approved)
 
     def test_a_file_mode_change_changes_the_digest(self) -> None:
         first = self.push()

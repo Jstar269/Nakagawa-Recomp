@@ -152,6 +152,9 @@ static bool nk_iso_pvd_root_extent(const uint8_t *pvd, uint64_t file_size,
 
 NkIsoReader *nk_iso_reader_open(const char *iso_path) {
     if (!iso_path || !iso_path[0]) return NULL;
+    /* Every reader of a disc image opens it here: a path that names a Windows device (\\.\,
+       \??\, a reserved name such as NUL or COM1) is never opened (#3337). */
+    if (nk_shared_path_is_device(iso_path)) return NULL;
 
     FILE *f = nk_fopen_utf8(iso_path, "rb");
     if (!f) return NULL;
@@ -1332,6 +1335,26 @@ NkResult nk_iso_inspect(const char *iso_path, NkIsoMetadata *out_meta) {
        "1.00". The default is applied after parsing, only if the key was
        actually absent. */
 
+    /* A path that names a Windows device is refused by name before it is looked up or
+       opened (#3337); nk_iso_reader_open refuses it as well. */
+    if (nk_shared_path_is_device(iso_path)) {
+        static const char code[] = "DISC_PATH_IS_DEVICE";
+        _Static_assert(sizeof(code) <= sizeof(out_meta->boundary_code),
+                       "the device-path code fits the boundary code field");
+        memcpy(out_meta->boundary_code, code, sizeof(code));
+        int written = snprintf(out_meta->error_message, sizeof(out_meta->error_message),
+                               "This path names a Windows device, not a disc image file: %s",
+                               iso_path);
+        if (written < 0 || (size_t)written >= sizeof(out_meta->error_message)) {
+            static const char shorter[] =
+                "This path names a Windows device, not a disc image file.";
+            _Static_assert(sizeof(shorter) <= sizeof(out_meta->error_message),
+                           "the short device-path message fits the message field");
+            memcpy(out_meta->error_message, shorter, sizeof(shorter));
+        }
+        return NK_ERROR_INVALID_ISO;
+    }
+
     if (!nk_platform_file_exists(iso_path)) {
         snprintf(out_meta->error_message, sizeof(out_meta->error_message), "ISO file does not exist: %s", iso_path);
         return NK_ERROR_FILE_NOT_FOUND;
@@ -2119,6 +2142,8 @@ NkResult nk_iso_classify_executables(const char *iso_path,
 
 NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, const char *host_dest_path) {
     if (!iso_path || !disc_rel_path || !host_dest_path) return NK_ERROR_GENERIC;
+    /* A device path is refused before the probe below opens it (#3337). */
+    if (nk_shared_path_is_device(iso_path)) return NK_ERROR_INVALID_ISO;
 
     /* The path resolves through nk_iso_reader_open and the reader's lookup, so
        this route accepts exactly the images, directory sizes
@@ -3033,6 +3058,8 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
                 return NK_ERROR_INVALID_ISO;
         }
     }
+    /* A device path is refused before it is opened (#3337). */
+    if (nk_shared_path_is_device(iso_path)) return NK_ERROR_INVALID_ISO;
     FILE *iso = nk_fopen_utf8(iso_path, "rb");
     if (!iso) return NK_ERROR_FILE_NOT_FOUND;
     if (nk_fseek64(iso, 0, SEEK_END) != 0) {

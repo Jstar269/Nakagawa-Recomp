@@ -5605,6 +5605,17 @@
       }
     },
     {
+      "path": "src/rt/ge_renderer.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "render-seam-3493-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/rt/ge_replay.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -5670,6 +5681,28 @@
         "upstream": "documented upstream family",
         "license": "GPL-2.0-or-later",
         "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/rt/gpu_gl/gl_present.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "gl-present-3493-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/rt/gpu_gl/gl_present.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "gl-present-3493-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -6402,6 +6435,17 @@
         "upstream": "documented upstream family",
         "license": "GPL-2.0-or-later",
         "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/rt/gpu_sdl3vk/ge_renderer_vk.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "render-seam-3493-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -20697,6 +20741,14 @@
       }
     },
     {
+      "path": "tools/test_ge_renderer_table.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_ge_stat_windows.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -20771,6 +20823,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_gl_present.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
@@ -21124,6 +21184,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_lite_pause_pacing.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {

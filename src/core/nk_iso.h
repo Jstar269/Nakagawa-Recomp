@@ -54,7 +54,10 @@ typedef bool (*NkIsoModuleWalkCallback)(const char *member_path,
                                         const NkIsoDirEntry *entry,
                                         void *userdata);
 
-/* Open an ISO image for reading. Returns NULL on failure. */
+/* Open an ISO image for reading. Returns NULL on failure, and without opening anything
+ * when iso_path names a Windows device rather than a file (nk_shared_path_is_device: \\.\,
+ * \??\, a reserved name such as NUL or COM1). Every reader of a disc image below refuses
+ * such a path before opening it; nk_iso_inspect names it DISC_PATH_IS_DEVICE. */
 NkIsoReader *nk_iso_reader_open(const char *iso_path);
 
 /* Close an open ISO reader. */
@@ -251,6 +254,8 @@ bool nk_disc_id_is_non_retail_key(const char *disc_id);
 /* Inspect a raw PSP ISO9660 disc image directly.
  * Parses PVD, locates PSP_GAME/PARAM.SFO, extracts metadata,
  * and matches against the generated native title catalog.
+ * A path that names a Windows device is NK_ERROR_INVALID_ISO with boundary_code
+ * DISC_PATH_IS_DEVICE, before the path is looked up or opened.
  */
 NkResult nk_iso_inspect(const char *iso_path, NkIsoMetadata *out_meta);
 
@@ -272,9 +277,10 @@ NkResult nk_iso_classify_executables(const char *iso_path,
  * The path resolves as nk_iso_reader_lookup resolves it. A path that names a
  * directory, or that is not on the disc, is NK_ERROR_FILE_NOT_FOUND; a damaged
  * image or directory is NK_ERROR_INVALID_ISO; a path refused before the disc is
- * read (too long, or a ".." component) is NK_ERROR_GENERIC. A zero-length file
- * is extracted as an empty file. A read, write or close failure is NK_ERROR_IO
- * and leaves no file at host_dest_path.
+ * read (too long, or a ".." component) is NK_ERROR_GENERIC. An iso_path that
+ * names a Windows device is NK_ERROR_INVALID_ISO, before it is opened. A
+ * zero-length file is extracted as an empty file. A read, write or close failure
+ * is NK_ERROR_IO and leaves no file at host_dest_path.
  */
 NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, const char *host_dest_path);
 
@@ -298,12 +304,12 @@ typedef bool (*NkIsoProgressCallback)(const char *relative_path,
  * PSP_GAME/USRDIR into a caller-owned staging root. Each root is a validated
  * relative path and is also the destination path below host_root. The ISO is
  * walked from its own directory records; no host-side directory listing or
- * external extractor is involved. Every staged member becomes its own host
- * file and none replaces another: a member whose host file already exists
- * (the host aliases its name onto an earlier member's) stops the staging by
- * name with NK_ERROR_INVALID_ISO, as do member names outside ASCII and a
- * member named like the "<archive>.d" folder an XB archive beside it unpacks
- * into (nk_xb_is_archive_name). */
+ * external extractor is involved. An iso_path that names a Windows device is
+ * NK_ERROR_INVALID_ISO, before it is opened. Staging never replaces an
+ * earlier member's file. A member that aliases an existing host file, has
+ * bytes outside ASCII in its name, or matches an adjacent XB archive's
+ * "<archive>.d" output folder (nk_xb_is_archive_name) is refused by name
+ * with NK_ERROR_INVALID_ISO. */
 NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
                              const char *const *loose_content_roots,
                              size_t loose_content_root_count,

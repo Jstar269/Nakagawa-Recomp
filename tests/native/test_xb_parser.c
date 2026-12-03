@@ -3369,6 +3369,54 @@ static void test_title_staging_recovers_an_interrupted_promotion(void) {
     printf("[XB_TEST] An interrupted promotion is recovered, not discarded PASSED\n");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* A disc image path that names a Windows device is refused by name before setup looks it up,
+ * makes a folder or opens it (#3337). The device-namespace spellings name the fixture's own
+ * image, which Windows opens as that file, so a missing refusal sets the game up instead. */
+static void test_title_staging_refuses_device_paths(void) {
+    TitleStageFixture fixture;
+    title_stage_fixture(&fixture, "TEST90021");
+    char absolute_iso[NATIVE_TEST_PATH_MAX];
+    assert(nk_platform_absolute_path(fixture.iso_path, absolute_iso, sizeof(absolute_iso)));
+    static const char *const prefixes[] = { "\\\\.\\", "\\??\\", "\\\\?\\GLOBALROOT\\??\\" };
+    char device_isos[4][NATIVE_TEST_PATH_MAX + 32];
+    for (size_t i = 0; i < 3u; i++) {
+        int written = snprintf(device_isos[i], sizeof(device_isos[i]), "%s%s", prefixes[i],
+                               absolute_iso);
+        assert(written > 0 && (size_t)written < sizeof(device_isos[i]));
+    }
+    title_join(device_isos[3], sizeof(device_isos[3]), native_test_get_root(), "NUL");
+
+    PlayerStageSummary summary;
+    PlayerStageTitleOutcome outcome;
+    char prepared_root[NK_MAX_PATH];
+    char message[1024];
+    char stage_root[NATIVE_TEST_PATH_MAX];
+    for (size_t i = 0; i < 4u; i++) {
+        fixture.request.iso_path = device_isos[i];
+        assert(run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) ==
+               NK_ERROR_INVALID_ISO);
+        assert(strstr(message, "[DISC_PATH_IS_DEVICE]") != NULL);
+        assert(!nk_platform_dir_exists(fixture.paths.games_root));
+
+        title_join(stage_root, sizeof(stage_root), native_test_get_root(), "device-stage");
+        assert(player_stage_game_with_summary(device_isos[i], stage_root, NULL, 0, NULL,
+                                              &summary, message, sizeof(message)) ==
+               NK_ERROR_INVALID_ISO);
+        assert(strstr(message, "[DISC_PATH_IS_DEVICE]") != NULL);
+        assert(!nk_platform_dir_exists(stage_root));
+    }
+
+    /* The image's own path sets the game up. */
+    fixture.request.iso_path = fixture.iso_path;
+    assert(run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_STAGED);
+    printf("[XB_TEST] A disc image path naming a Windows device is refused by name PASSED\n");
+}
+#endif
+
 /* nk_xb_unpack writes a file-backed archive's members under one destination
  * tree: nested member folders are made, each member holds its own bytes, and
  * the progress callback sees one call per written member carrying the
@@ -3544,6 +3592,9 @@ int main(void) {
     test_title_staging_skips_a_broken_support_prx();
     test_title_staging_reuses_past_a_stuck_leftover();
     test_title_staging_recovers_an_interrupted_promotion();
+#if defined(_WIN32) || defined(_WIN64)
+    test_title_staging_refuses_device_paths();
+#endif
     test_nk_xb_unpack();
     if (g_skipped_cases != 0u) {
         printf("[XB_TEST] NATIVE XB PARSER TESTS PASSED WITH %u SKIP (see the SKIP lines above)\n",

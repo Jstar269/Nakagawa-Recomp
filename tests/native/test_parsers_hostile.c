@@ -2689,6 +2689,117 @@ static void test_iso_stage_refuses_device_names(const char *test_dir) {
     printf("[HOSTILE_TEST] ISO staging refuses Windows device member names.\n");
 }
 
+/* Writes `prefix` then `path` into out and asserts that the result fits. */
+static void device_join(char *out, size_t out_size, const char *prefix, const char *path) {
+    int written = snprintf(out, out_size, "%s%s", prefix, path);
+    assert(written > 0 && (size_t)written < out_size);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* Every reader of a disc image refuses a path that names a Windows device before it opens
+ * it (#3337). The device-namespace spellings name this test's own image, which Windows opens
+ * as that file, so a missing refusal reads the disc instead of failing; the reserved names
+ * open the null or console device. Ordinary, forward-slash and extended-length spellings of
+ * the same image are files and stay readable. */
+static void test_iso_readers_refuse_device_paths(const char *test_dir) {
+    printf("[HOSTILE_TEST] Testing disc image readers refuse Windows device paths...\n");
+    fflush(stdout);
+    const char sep = nk_platform_path_separator();
+    char iso_path[700];
+    device_join(iso_path, sizeof(iso_path), test_dir, "\\device_reader.iso");
+    build_stage_iso_test(iso_path, "OK.BIN;1", false, NULL, NULL);
+    char absolute_iso[700];
+    assert(nk_platform_absolute_path(iso_path, absolute_iso, sizeof(absolute_iso)));
+
+    char device_isos[6][760];
+    device_join(device_isos[0], sizeof(device_isos[0]), "\\\\.\\", absolute_iso);
+    device_join(device_isos[1], sizeof(device_isos[1]), "\\??\\", absolute_iso);
+    device_join(device_isos[2], sizeof(device_isos[2]), "\\\\?\\GLOBALROOT\\??\\", absolute_iso);
+    device_join(device_isos[3], sizeof(device_isos[3]), "//./", absolute_iso);
+    device_join(device_isos[4], sizeof(device_isos[4]), test_dir, "\\NUL");
+    device_join(device_isos[5], sizeof(device_isos[5]), test_dir, "\\CON.iso");
+    const char *const roots[] = { "DATA" };
+    char probe[800], host_root[800];
+    for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
+        const char *device = device_isos[i];
+        assert(nk_iso_reader_open(device) == NULL);
+
+        NkIsoMetadata meta;
+        assert(nk_iso_inspect(device, &meta) == NK_ERROR_INVALID_ISO);
+        assert(strcmp(meta.boundary_code, "DISC_PATH_IS_DEVICE") == 0);
+        assert(strstr(meta.error_message, "names a Windows device") != NULL);
+
+        NkIsoExecutableReport report;
+        assert(nk_iso_classify_executables(device, &report) == NK_ERROR_INVALID_ISO);
+
+        snprintf(probe, sizeof(probe), "%s%cdevice_extract_%u.bin", test_dir, sep, (unsigned)i);
+        assert(nk_iso_extract_file(device, "PSP_GAME/SYSDIR/EBOOT.BIN", probe) ==
+               NK_ERROR_INVALID_ISO);
+        assert(!nk_platform_file_exists(probe));
+
+        snprintf(host_root, sizeof(host_root), "%s%cdevice_stage_%u", test_dir, sep, (unsigned)i);
+        assert(nk_iso_extract_game(device, host_root, roots, 1, NULL, NULL) ==
+               NK_ERROR_INVALID_ISO);
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* The same image through spellings that are files: each reader reads it. */
+    char forward_iso[700];
+    device_join(forward_iso, sizeof(forward_iso), "", absolute_iso);
+    for (char *p = forward_iso; *p; p++) if (*p == '\\') *p = '/';
+    char extended_iso[760];
+    device_join(extended_iso, sizeof(extended_iso), "\\\\?\\", absolute_iso);
+    const char *const files[] = { absolute_iso, forward_iso, extended_iso };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        NkIsoReader *reader = nk_iso_reader_open(files[i]);
+        assert(reader != NULL);
+        nk_iso_reader_close(reader);
+
+        NkIsoMetadata meta;
+        (void)nk_iso_inspect(files[i], &meta);
+        assert(strcmp(meta.boundary_code, "DISC_PATH_IS_DEVICE") != 0);
+
+        NkIsoExecutableReport report;
+        assert(nk_iso_classify_executables(files[i], &report) == NK_OK);
+
+        snprintf(probe, sizeof(probe), "%s%cfile_extract_%u.bin", test_dir, sep, (unsigned)i);
+        assert(nk_iso_extract_file(files[i], "PSP_GAME/SYSDIR/EBOOT.BIN", probe) == NK_OK);
+        assert(nk_platform_get_file_size(probe) == 5);
+
+        snprintf(host_root, sizeof(host_root), "%s%cfile_stage_%u", test_dir, sep, (unsigned)i);
+        assert(nk_iso_extract_game(files[i], host_root, roots, 1, NULL, NULL) == NK_OK);
+        snprintf(probe, sizeof(probe), "%s%cDATA%cOK.BIN", host_root, sep, sep);
+        assert(nk_platform_get_file_size(probe) == 7);
+    }
+    remove(iso_path);
+    printf("[HOSTILE_TEST] Disc image readers refuse Windows device paths.\n");
+}
+#else
+/* POSIX has no device namespace or reserved names: an image whose file is named like a
+ * Windows device is read like any other. */
+static void test_iso_readers_take_windows_device_names_on_posix(const char *test_dir) {
+    printf("[HOSTILE_TEST] Testing disc image readers take Windows device names on POSIX...\n");
+    fflush(stdout);
+    char iso_path[700];
+    device_join(iso_path, sizeof(iso_path), test_dir, "/NUL");
+    build_stage_iso_test(iso_path, "OK.BIN;1", false, NULL, NULL);
+    NkIsoReader *reader = nk_iso_reader_open(iso_path);
+    assert(reader != NULL);
+    nk_iso_reader_close(reader);
+    NkIsoMetadata meta;
+    (void)nk_iso_inspect(iso_path, &meta);
+    assert(strcmp(meta.boundary_code, "DISC_PATH_IS_DEVICE") != 0);
+    NkIsoExecutableReport report;
+    assert(nk_iso_classify_executables(iso_path, &report) == NK_OK);
+    char probe[800];
+    device_join(probe, sizeof(probe), test_dir, "/posix_nul_extract.bin");
+    assert(nk_iso_extract_file(iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", probe) == NK_OK);
+    assert(nk_platform_get_file_size(probe) == 5);
+    remove(iso_path);
+    printf("[HOSTILE_TEST] Disc image readers take Windows device names on POSIX.\n");
+}
+#endif
+
 /* Issue #3273: "." and ".." name a folder itself and its parent. Win32 drops a name's trailing
  * dots and spaces, so there a member made only of dots and spaces (". ", ".. ", " ") names one
  * of those two, or nothing. Such a member is refused on every host while the disc is counted,
@@ -4156,6 +4267,11 @@ int main(void) {
     test_iso_inspect_root_extent_matches_reader(hostile_dir);
     test_iso_inspect_uses_reader_name_rules(hostile_dir);
     test_iso_stage_refuses_device_names(hostile_dir);
+#if defined(_WIN32) || defined(_WIN64)
+    test_iso_readers_refuse_device_paths(hostile_dir);
+#else
+    test_iso_readers_take_windows_device_names_on_posix(hostile_dir);
+#endif
     test_iso_stage_refuses_dot_space_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
