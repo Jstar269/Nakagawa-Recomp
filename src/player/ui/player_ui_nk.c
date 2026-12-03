@@ -3718,7 +3718,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
 
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                                                    const PlayerApp *app,
-                                                   int index,
+                                                   int index, bool on_title_page,
                                                    PlayerUiTitle *out) {
     const GameRecord *game;
     NkRuntimePackageStatus package_status;
@@ -3792,7 +3792,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     }
     bool android_import_ready = package_status == NK_RUNTIME_PACKAGE_MISSING &&
         !checking && !check_failed && !starting && !running &&
-        (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE) &&
+        on_title_page &&
         index == app->selected_game_index && player_app_android_package_available(app, game);
     build_blocker = (package_ready || checking || check_failed || starting || running || android_import_ready)
         ? NULL : player_app_package_build_preflight_blocker(app, index);
@@ -4011,7 +4011,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
 static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
                                   size_t count) {
     for (size_t i = 0u; i < count; ++i) {
-        (void)player_ui_fill_title(player, app, (int)i, &player->titles[i]);
+        (void)player_ui_fill_title(player, app, (int)i, false, &player->titles[i]);
     }
 }
 
@@ -4976,7 +4976,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)player_app_build_package_preflight(app, index, false);
             }
             /* The page shows this title alone, so only it is filled. */
-            (void)player_ui_fill_title(player, app, index, &player->titles[index]);
+            (void)player_ui_fill_title(player, app, index, true, &player->titles[index]);
             {
                 char value[PLAYER_LAUNCH_TITLE_VALUE_MAX];
                 player->titles[index].can_add_to_steam =
