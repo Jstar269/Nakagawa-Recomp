@@ -145,6 +145,32 @@ The package route passes the same choice through: `python tools/nk_cli.py build-
 id> --target android` (the default when nk_cli itself runs on Android). The package then records
 `lib<id>.so` as its executable.
 
+### Import a PC package for a disc in the library
+
+Build the stock arm64 package on your PC using your own disc. Transfer these two
+folders from the PC's Nakagawa data folder to the app's external
+`files/package-import/` folder, preserving the directory names:
+
+- `packages/<disc-id>/`, including the completion manifest and the modules it lists.
+- `title-input-identities/<disc-id>/`, including `title-input-identity.json`.
+
+For the default app ID on the primary Android user, a PC with USB debugging can run:
+
+```bash
+inbox=/sdcard/Android/data/io.github.jstar269.nakagawa/files/package-import
+adb shell mkdir -p "$inbox/packages" "$inbox/title-input-identities"
+adb push "<pc-data>/packages/<disc-id>" "$inbox/packages/"
+adb push "<pc-data>/title-input-identities/<disc-id>" "$inbox/title-input-identities/"
+```
+
+Open the matching disc's title card and tap **Import and play**. The launcher
+copies the listed files into private staging and checks them against the
+completion manifest and the disc already registered in the library. A valid
+arm64 package is installed and started through the normal Play path. The import
+preserves an existing package or different identity record. The disc and any
+required staged data must already be in the library. Importing a package leaves
+disc picking and staging to the ordinary disc setup route.
+
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
 `lib*.so` files. `nk_platform_spawn_tool` starts only programs in that folder, and on Android the
@@ -435,7 +461,7 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
 | Disc import | Picking the user's own ISO through the system document picker (SAF) is not wired. |
-| Packages from a PC | A package can be built for Android on a PC (`NK_TARGET=android`), and `TitleActivity` loads a built library from the files folder. Only the showcase demos reach the phone, inside the APK (`nk.demos`); copying another package to it is not wired. |
+| Packages from a PC | A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
 | Input | Touch controls are not built; SDL gamepads reach the runtime's ordinary input path. |
