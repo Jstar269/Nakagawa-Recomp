@@ -27,22 +27,11 @@
 #define SR_TITLE_CFG_WORKER_ENTRY     0x2u
 #define SR_TITLE_CFG_LAUNCHER_ENTRY   0x4u
 /* 0x8u retired (#643): VBLANK counter binding removed */
-/* Collection bits. Set only when the configuration supplied a NON-EMPTY collection;
- * the manifest validator rejects an empty one, so a set bit always means >= 1 entry. */
-#define SR_TITLE_CFG_DISPATCH_ALIASES      0x10u
+/* 0x10u retired (#363): dispatch-alias collection removed */
 /* 0x20u retired (#363): forced-completion collection removed */
 /* 0x40u, 0x80u and 0x200u retired (#363): display bring-up, runtime sync and frame latch
  * bindings removed */
 #define SR_TITLE_CFG_EXPECTED_DATA_FILE_COUNT 0x400u
-
-/* One dispatch alias: a computed call to `from` must enter the body registered at `to`.
- * This does not invent behavior -- the runtime still executes an ordinary registered
- * function -- it only covers a registration gap, such as a tail call that lands past a
- * callee's prologue at an address codegen never registered separately. */
-typedef struct SrTitleDispatchAlias {
-    uint32_t from;
-    uint32_t to;
-} SrTitleDispatchAlias;
 
 typedef struct SrTitleRuntimeConfig {
     unsigned    valid;                        /* OR of the SR_TITLE_CFG_* bits above */
@@ -51,11 +40,6 @@ typedef struct SrTitleRuntimeConfig {
     uint32_t    launcher_thread_entry;        /* thread entry that carries the title's launcher role */
     uint32_t    expected_data_file_count;     /* 0 = no census; else exact file count under data_root */
     const char *source_id;                    /* validated title id, or "none" */
-
-    /* Typed collection. Empty (count 0) in a generic build. The pointer is never NULL
-     * so a caller cannot dereference it by mistake; count is the authority. */
-    const SrTitleDispatchAlias       *dispatch_aliases;
-    unsigned                          dispatch_alias_count;
 } SrTitleRuntimeConfig;
 
 /* The build's configuration. Never NULL; a generic build reports valid == 0. */
@@ -76,14 +60,6 @@ uint32_t sr_title_config_fallback_entry(void);
  * role by accident. */
 int sr_title_config_is_worker_entry(uint32_t entry);
 int sr_title_config_is_launcher_entry(uint32_t entry);
-
-/* Dispatch alias lookup. Returns 1 and writes the aliased body's address to *to_addr
- * when `from` is a configured alias source, 0 otherwise (leaving *to_addr untouched).
- * An unconfigured build answers 0 for every address, so a generic runtime inherits no
- * redirect at all -- an address that a previous release happened to redirect included.
- * Matching is exact: a neighbouring address is not an alias of anything. */
-int sr_title_config_dispatch_alias(uint32_t from, uint32_t *to_addr);
-
 
 /* How a guest PRX module declared by the title manifest is placed in guest memory. */
 typedef enum SrGuestModulePlacement {

@@ -200,7 +200,8 @@ void player_app_init(PlayerApp *app) {
     snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
              app->achievements_store_available
                  ? "Sign in to connect."
-                 : "Sign-in requires Windows Credential Manager; this platform is unsupported.");
+                 : "Sign-in needs Windows Credential Manager, which this platform does not "
+                   "provide.");
 
     nk_library_init(&app->library);
     NkResult lib_res = nk_library_load(&app->library, NULL);
@@ -567,9 +568,9 @@ size_t player_library_status_text(bool has_runtime, bool checking, bool check_fa
                            first[0] ? first : "the package could not be checked");
     } else if (assets_staged) {
         written = first[0]
-            ? snprintf(out, out_size, "Assets staged: %u. %s",
+            ? snprintf(out, out_size, "Game files copied: %u. %s",
                        (unsigned)staged_asset_count, first)
-            : snprintf(out, out_size, "Assets staged: %u",
+            : snprintf(out, out_size, "Game files copied: %u",
                        (unsigned)staged_asset_count);
     } else if (first[0]) {
         written = snprintf(out, out_size, "Not prepared: %s", first);
@@ -1326,6 +1327,7 @@ static const char *const k_part_upscale_words[] = {"fsr1", "off"};
 static const int k_part_texscale_values[] = {2, 3, 4, 5, 6, 0};
 static const char *const k_part_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
 static const char *const k_part_texscale_words[] = {"2", "3", "4", "5", "6", "off"};
+static const char *const k_part_depth_words[] = {"32", "off"};
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -1343,7 +1345,8 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* Host-only (contract 10.8): what a game reads is unchanged. Objects a game skips as off
        screen are missing from the sides until that title has its own culling item. */
     {"wide", "Widescreen",
-     "Shows more 3D space; HUD stays shaped. Some objects pop in. Smooth motion disables it.",
+     "Shows more 3D space; the HUD keeps its shape. Some objects pop in. Smooth motion disables "
+     "it.",
      2, k_part_switch_values, k_part_switch_labels, k_part_wide_words, 0, false},
     {"smooth", "Smooth motion",
      "Smooths steady 30 FPS scenes only where it can follow the motion. Adds about 17 ms of delay.",
@@ -1351,12 +1354,12 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 11.3.1): off by default until its "nothing worse" runs
        exist (11.2 item 4), with its own off switch in the library and each title (item 2). */
     {"sas", "Clean pitched sound",
-     "Resamples pitched effects without aliasing. The game receives changed samples.",
+     "Sounds played at a changed pitch come out cleaner. The game reads the changed sound too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_sas_words, 0, false},
     /* A guest-visible item (contract 11.3.7) that alters GE timing (SR_GE_TIMING): off by default
        and in no preset, with its own off switch in the library and each title. */
     {"tess", "Finer patches",
-     "More triangles per curved patch. Slower; alters GE timing; the game receives changed pictures.",
+     "Rounder curved surfaces. Slower. Save pictures show it too.",
      4, k_part_tess_values, k_part_tess_labels, k_part_tess_words, 0, false},
     /* A guest-visible item (contract 11.3.6): off by default; it matters only for a title whose own
        package carries the culling hook, and only with Widescreen on. */
@@ -1365,7 +1368,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, true},
     /* Presentation only (contract section 2.2): the window and its recording, never the guest. */
     {"upscale", "Sharper enlarging",
-     "AMD FSR 1 sharpens display and recordings; game memory and screenshots do not change.",
+     "AMD FSR 1 sharpens what you see and record. Screenshots and save pictures don't change.",
      2, k_part_switch_values, k_part_upscale_labels, k_part_upscale_words, 0, false},
     /* A guest-visible item (contract 11.3.11): off by default; it acts only for a title whose
        catalog entry declares the stick dead zone the game ignores. */
@@ -1394,7 +1397,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 11.3.4): off by default, in no preset, and in effect only for
        a title with a pack of the player's own chosen on its page. */
     {"texpack", "Texture pack",
-     "Draws the texture pack chosen on a game's page. The game receives changed pictures.",
+     "Draws the texture pack chosen on a game's page. Save pictures show it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
     /* A guest-visible item (contract 11.3.9): it moves when each logic update starts, so it is off
        by default, in no preset, and matters only for a title running its 60 FPS game logic package. */
@@ -1405,7 +1408,8 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
        title whose own package declares its shadow textures, and only in Ace. The softened shadows
        reach the frame the game reads. */
     {"shadow", "Soft shadows",
-     "Ace only, in games whose package names their shadows. Changes what the frame shows.",
+     "Ace only, in games whose package names their shadows. Softens shadow edges. Save pictures "
+     "show it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_shadow_words, 0, true},
     /* Host sound only (contract 10.22, #2137): the guest's SAS buffer keeps the PSP's saturated
        bytes. Off by default and in every preset; the limiter's output is 71 frames (1.6 ms) late. */
@@ -1419,11 +1423,20 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
        sentence fits two lines beside its button at the design text size: a third line would move
        every row's sentence under its button (scr_wizard_column). */
     {"texscale", "Texture scaling",
-     "Redraws textures with xBRZ. Uses GPU memory; the game receives changed pictures.",
+     "Redraws textures with xBRZ. Uses GPU memory. Save pictures show it too.",
      6, k_part_texscale_values, k_part_texscale_labels, k_part_texscale_words, 0, false},
     {"smart2d", "Smart 2D filter",
-     "Sharp HUD art above 1x, but blocky soft text. The game receives changed pictures.",
+     "Sharp HUD art above 1x, but soft text turns blocky. Save pictures show it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
+    /* A guest-visible item (contract 11.3.12): every present commits the frame, whose colour
+       changes where two surfaces lie within one 16-bit depth step, to guest VRAM; the depth bytes
+       stay the PSP's. Off by default and in no preset until its "nothing worse" runs exist (11.2
+       item 4), with its own off switch in the library and each title (item 2). On, the line
+       carries depth=32 (10.20). */
+    {"depth", "32-bit depth",
+     "Far surfaces flicker less, but decals can speckle. Uses more GPU memory. Save pictures show "
+     "it too.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_depth_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -2826,7 +2839,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
-   reach the guest and stay off by default, 11.3.3): those stay the library's and each game's own
+   reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
+   stays off by default, 11.3.12): those stay the library's and each game's own
    (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
@@ -2834,7 +2848,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(FILTERING, -1) X(TEXT, (text)) X(READOUT, -1) X(NOTICE, -1) X(WIDE, -1) X(SMOOTH, -1) \
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
-    X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1)
+    X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -3502,6 +3516,9 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
         snprintf(problem, problem_cap, "Its %s has no valid id.", noun);
     } else if (!target || strcmp(target, game->title_id) != 0) {
         snprintf(problem, problem_cap, "Its %s is for another game.", noun);
+    } else if (nk_json_obj_get(package, "status")) {
+        snprintf(problem, problem_cap, "Its %s declares a status. The Experimental lane cannot be enabled here.",
+                 noun);
     } else if (category && (!own_category || strcmp(own_category, category) != 0)) {
         snprintf(problem, problem_cap, "Its %s is not a %s package.", noun, category);
     } else {
@@ -3873,11 +3890,11 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         /* The upscaler travels as SR_PRESENT_UPSCALE (player_play_present_upscale), which the
            launcher exports for every session; the runtime's SR_ACE line has no such key. Stick,
-           load, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in the Ace
-           line's own order (src/rt/ace.c), whatever the enum's. */
+           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in
+           the Ace line's own order (src/rt/ace.c), whatever the enum's. */
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
-            p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_SHADOW ||
-            p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
+            p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
+            p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
             p == PLAYER_PART_CULL) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
@@ -3905,6 +3922,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         if (!launch_line_append(out, cap, &used, ";load=%s", enhanced_part_word(PLAYER_PART_LOAD, load))) {
             return false;
         }
+    }
+    /* 32-bit depth is an Enhanced part (contract 10.20, 11.3.12): a missing depth is the PSP's 16
+       bits, so either tier carries depth=32 only when the part is on, after load and before ssaa,
+       as ace_format writes it. */
+    if (play->part[PLAYER_PART_DEPTH] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_DEPTH)) return false;
     }
     /* Supersampling is an Enhanced part (contract 10.21): Enhanced and Ace carry it when it is on. */
     if (play->part[PLAYER_PART_SSAA] == 2 || play->part[PLAYER_PART_SSAA] == 4) {
@@ -4478,7 +4501,7 @@ void player_app_set_achievements_enabled(PlayerApp *app, bool enabled) {
     if (!app) return;
     if (enabled && !app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in requires Windows Credential Manager; this platform is unsupported.");
+                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
         return;
     }
     if (app->settings.achievements_enabled == enabled) return;
@@ -4494,7 +4517,7 @@ bool player_app_open_achievements_card(PlayerApp *app) {
     if (!app) return false;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in requires Windows Credential Manager; this platform is unsupported.");
+                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
         return false;
     }
     if (app->settings.achievements_enabled) return false;
@@ -4516,7 +4539,7 @@ void player_app_achievements_card_not_now(PlayerApp *app) {
     if (!app) return;
     if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "RetroAchievements was not enabled.");
+                 "RetroAchievements was not turned on.");
         player_dev_log_add(app, "settings", "RetroAchievements consent card: NOT NOW");
     }
     player_app_set_view(app, VIEW_ONLINE_SETTINGS);
@@ -4527,7 +4550,7 @@ bool player_app_open_achievements_sign_in(PlayerApp *app) {
     if ((!app->settings.achievements_enabled && !app->achievements_preview) ||
         !app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Enable RetroAchievements first; this platform needs Windows Credential "
+                 "Turn RetroAchievements on first. Sign-in also needs Windows Credential "
                  "Manager.");
         return false;
     }
@@ -7195,7 +7218,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             "PROCESS_SPAWN_FAILED",
             "Couldn't launch the game",
-            app->launch_session.last_error[0] ? app->launch_session.last_error : "Operating system failed to start the runtime process (CreateProcess failed).",
+            app->launch_session.last_error[0] ? app->launch_session.last_error : "The operating system could not start the game's program.",
             "Back to library",
             VIEW_LIBRARY
         );
@@ -8202,6 +8225,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       make_path, sizeof(make_path));
     }
     bool missing_toolchain = !have_gcc || !have_make;
+    if (!missing_toolchain && bundle_status != PACKAGE_BUNDLE_VALID &&
+        package_builder_toolchain_download_available() &&
+        package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
+        missing_toolchain = true;
+    }
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
            gcc and make, so the card names the first one missing and the
@@ -8394,7 +8422,8 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
              "%s", code && code[0] ? code : "PREREQUISITE_INSTALL_FAILED");
     snprintf(app->prerequisites.error_message, sizeof(app->prerequisites.error_message),
              "%s", message && message[0] ? message :
-             "The prerequisite could not be installed. Check the connection and free disk space, then retry.");
+             "The build tools could not be installed. Check your internet connection and free "
+             "disk space, then try again.");
     app->prerequisites.phase = PLAYER_PREREQ_FAILED;
     if (strcmp(app->prerequisites.error_code, "CLI_NOT_FOUND") == 0) {
         player_app_set_cli_not_found_error(app, "Retry download",
@@ -8575,7 +8604,8 @@ void player_app_remove_prerequisites(PlayerApp *app) {
         app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP ||
         app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             "Wait for the prerequisite operation to finish or cancel it before removing downloaded tools.",
+                             "The build tools are being downloaded or installed. Wait for that to "
+                             "finish, or cancel it, then remove them.",
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
@@ -8593,13 +8623,13 @@ void player_app_remove_prerequisites(PlayerApp *app) {
         app->prerequisites.item_count = 0;
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
         snprintf(app->settings_notice, sizeof(app->settings_notice),
-                 "Downloaded build tools removed from app data.");
+                 "The downloaded build tools were removed.");
         player_app_set_view(app, VIEW_SETTINGS);
         return;
     }
     player_app_set_error(app, code[0] ? code : "TOOLS_REMOVE_FAILED",
                          "Downloaded build tools could not be removed",
-                         message[0] ? message : "Close applications using the tools and retry.",
+                         message[0] ? message : "Close any program that is using the tools, then try again.",
                          "Back to settings", VIEW_SETTINGS);
 }
 
@@ -9937,7 +9967,7 @@ void player_app_wizard_begin_extraction(PlayerApp *app) {
     app->wizard.extraction_current_file[0] = '\0';
     app->wizard.extraction_error[0] = '\0';
     snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-             "Extracting game assets into local application data…");
+             "Copying the game's files into Nakagawa's data folder…");
 }
 
 void player_app_wizard_back(PlayerApp *app) {
@@ -9958,7 +9988,7 @@ void player_app_wizard_back(PlayerApp *app) {
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                          "%s", app->psn_conversion_active
                                    ? "Cancelling the conversion…"
-                                   : "Cancelling asset extraction…");
+                                   : "Cancelling the copy…");
                 break;
             }
             app->wizard.step = WIZARD_STEP_SELECT_GAME;
@@ -9988,7 +10018,7 @@ void player_app_wizard_cancel(PlayerApp *app) {
         app->wizard.extraction_cancel_requested = true;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                  "%s", app->psn_conversion_active ? "Cancelling the conversion…"
-                                                  : "Cancelling asset extraction…");
+                                                  : "Cancelling the copy…");
         return;
     }
     app->active_view = VIEW_LIBRARY;
@@ -10054,7 +10084,7 @@ void player_app_wizard_finish_extraction(PlayerApp *app, NkResult result,
         app->wizard.extraction_failed = false;
         app->wizard.extraction_percent = 100;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "Game assets extracted and staged successfully.");
+                 "The game's files are copied.");
         /* A worker completion that already carries a promoted staging root is
          * the end of the first-run transaction. The caller registers the
          * record before reaching here, so the next rendered frame is the
@@ -10072,7 +10102,7 @@ void player_app_wizard_finish_extraction(PlayerApp *app, NkResult result,
         app->wizard.extraction_complete = false;
         app->wizard.extraction_failed = true;
         snprintf(app->wizard.extraction_error, sizeof(app->wizard.extraction_error),
-                 "%s", error_message && error_message[0] ? error_message : "Asset extraction failed.");
+                 "%s", error_message && error_message[0] ? error_message : "The game's files could not be copied.");
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                  "%s", app->wizard.extraction_error);
     }
@@ -10563,6 +10593,9 @@ bool player_path_is_pbp_package(const char *path) {
     FILE *file;
     bool pbp;
     if (path == NULL || path[0] == '\0') return false;
+    /* A path that names a Windows device is not opened to look (#3337): it is no package,
+       and the disc inspector refuses it by name (DISC_PATH_IS_DEVICE). */
+    if (nk_platform_path_is_device(path)) return false;
     file = nk_fopen_utf8(path, "rb");
     if (file == NULL) return false;
     pbp = fread(magic, 1, sizeof(magic), file) == sizeof(magic) &&
@@ -11721,7 +11754,7 @@ static bool player_scan_module_entry(const char *member_path,
                                      const NkIsoDirEntry *entry,
                                      void *userdata) {
     PlayerModuleScanContext *context = (PlayerModuleScanContext *)userdata;
-    unsigned char header[0x64];
+    unsigned char header[0x64] = {0};
     uint32_t header_size;
     bool encrypted = false;
     if (entry->multi_extent || !player_module_name_is_safe(entry->name)) return true;
@@ -11730,7 +11763,7 @@ static bool player_scan_module_entry(const char *member_path,
     if (player_module_name_is_executable(entry->name, context->selected_name)) {
         return true;
     }
-    if (entry->size == 0 || entry->size > 64u * 1024u * 1024u) return true;
+    if (entry->size < 4u || entry->size > 64u * 1024u * 1024u) return true;
     header_size = entry->size < (uint32_t)sizeof(header)
                       ? entry->size : (uint32_t)sizeof(header);
     if (nk_iso_reader_read(context->reader, entry->lba, 0, header, header_size) !=
@@ -12555,6 +12588,11 @@ static void player_build_compatibility_preflight_for_game(
     /* What the disc's program input is (#308): counted below, as the EXECUTABLE
        and GUEST_MODULES checks look at each program file. */
     PlayerInputReport *input = &preflight->input;
+    /* A disc image path that names a Windows device is never read (#3337): nothing below
+       opens it (the build identity, the decryption of the disc's EBOOT.BIN, the module
+       scan), and the disc step names why. */
+    const bool device_path = nk_platform_path_is_device(game->iso_path);
+    if (device_path) disc_readable = false;
     bool input_unsupported = !disc_readable;
 
     if (game->is_experimental) {
@@ -12564,7 +12602,15 @@ static void player_build_compatibility_preflight_for_game(
                              issues, 1);
     }
 
-    if (!disc_readable) {
+    if (device_path) {
+        player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
+                             "DISC_PATH_IS_DEVICE: the disc image path names a Windows device, "
+                             "not a file, so the disc was not read.",
+                             NULL, 0);
+        player_preflight_set_plain(preflight,
+            "This game's disc image path names a Windows device, not a file. Add the "
+            "disc again from its .iso file.");
+    } else if (!disc_readable) {
         player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
                              "Disc metadata could not be read safely; PARAM.SFO and executables were not trusted.",
                              NULL, 0);
@@ -12596,8 +12642,15 @@ static void player_build_compatibility_preflight_for_game(
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));
         const char *decrypt_status = "";
         char decrypt_detail[320] = "";
-        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && disc_readable &&
-            game->iso_path[0]) {
+        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
+            /* Never opened (#3337): the result of a disc that cannot be read, with why. */
+            decrypt_status = "IO_FAILURE";
+            (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
+                                      "DISC_PATH_IS_DEVICE: the disc image path names a "
+                                      "Windows device, not a file",
+                                      NK_SHARED_TEXT_COPY_TRUNCATE);
+        } else if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && disc_readable &&
+                   game->iso_path[0]) {
             /* No EBOOT.elf yet: decrypt the disc's own with the built-in
              * tables (#295). A copy the user put there is never replaced. */
             decrypt_status = player_decrypt_disc_eboot(game->iso_path, decrypted_dir,
@@ -13544,8 +13597,8 @@ size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t ou
         int total = 0;
         (void)player_app_build_queue_place(app, "", &total);
         written = total == 1
-            ? snprintf(out, out_size, "The build queue is paused. 1 game waits.")
-            : snprintf(out, out_size, "The build queue is paused. %d games wait.", total);
+            ? snprintf(out, out_size, "The build queue is paused. 1 game is waiting.")
+            : snprintf(out, out_size, "The build queue is paused. %d games are waiting.", total);
     } else {
         int count = app->outdated.count;
         written = count == 1

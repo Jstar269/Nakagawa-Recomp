@@ -54,7 +54,10 @@ typedef bool (*NkIsoModuleWalkCallback)(const char *member_path,
                                         const NkIsoDirEntry *entry,
                                         void *userdata);
 
-/* Open an ISO image for reading. Returns NULL on failure. */
+/* Open an ISO image for reading. Returns NULL on failure, and without opening anything
+ * when iso_path names a Windows device rather than a file (nk_shared_path_is_device: \\.\,
+ * \??\, a reserved name such as NUL or COM1). Every reader of a disc image below refuses
+ * such a path before opening it; nk_iso_inspect names it DISC_PATH_IS_DEVICE. */
 NkIsoReader *nk_iso_reader_open(const char *iso_path);
 
 /* Close an open ISO reader. */
@@ -81,7 +84,11 @@ int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index
 
 /* Visit files recursively below PSP_GAME/SYSDIR and PSP_GAME/USRDIR. The
  * walk skips KMODULE subtrees, bounds depth and directory count, and reports
- * each member's complete ISO path. A callback returning false stops the walk. */
+ * each member's complete ISO path. It reads each directory it visits once. A
+ * directory it would enter whose extent starts where the one being walked
+ * does, or one above it up to the disc root, is a cycle and
+ * NK_ISO_MODULE_WALK_INVALID_TREE; at the depth bound no directory is entered,
+ * so none is compared. A callback returning false stops the walk. */
 NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
     NkIsoReader *reader, NkIsoModuleWalkCallback callback, void *userdata);
 
@@ -90,6 +97,10 @@ const char *nk_iso_reader_volume_id(const NkIsoReader *reader);
 
 /* Return total file size in bytes */
 uint64_t nk_iso_reader_file_size(const NkIsoReader *reader);
+
+/* The bytes of directory extents this reader has read since it was opened, for
+ * tests: what a lookup, a listing or a walk cost. */
+uint64_t nk_iso_reader_directory_bytes_read(const NkIsoReader *reader);
 
 /* Read exactly `bytes` bytes at `offset` from the start of one image (a file or
  * an ISO extent). Returns false when the range is not fully readable. */
@@ -243,6 +254,8 @@ bool nk_disc_id_is_non_retail_key(const char *disc_id);
 /* Inspect a raw PSP ISO9660 disc image directly.
  * Parses PVD, locates PSP_GAME/PARAM.SFO, extracts metadata,
  * and matches against the generated native title catalog.
+ * A path that names a Windows device is NK_ERROR_INVALID_ISO with boundary_code
+ * DISC_PATH_IS_DEVICE, before the path is looked up or opened.
  */
 NkResult nk_iso_inspect(const char *iso_path, NkIsoMetadata *out_meta);
 
@@ -264,15 +277,20 @@ NkResult nk_iso_classify_executables(const char *iso_path,
  * The path resolves as nk_iso_reader_lookup resolves it. A path that names a
  * directory, or that is not on the disc, is NK_ERROR_FILE_NOT_FOUND; a damaged
  * image or directory is NK_ERROR_INVALID_ISO; a path refused before the disc is
- * read (too long, or a ".." component) is NK_ERROR_GENERIC. A zero-length file
- * is extracted as an empty file. A read, write or close failure is NK_ERROR_IO
- * and leaves no file at host_dest_path.
+ * read (too long, or a ".." component) is NK_ERROR_GENERIC. An iso_path that
+ * names a Windows device is NK_ERROR_INVALID_ISO, before it is opened. A
+ * zero-length file is extracted as an empty file. A read, write or close failure
+ * is NK_ERROR_IO and leaves no file at host_dest_path.
  */
 NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, const char *host_dest_path);
 
 /* Progress callback used by the first-time setup staging route. The callback
  * is invoked while a selected file is copied and once more after that file is
- * closed successfully. Returning false aborts the walk with NK_ERROR_CANCELLED.
+ * closed successfully. It is also invoked, under the path of the file that is
+ * kept, while a later member of its directory that shares its host name is
+ * compared with it; on the first pass that is before anything is written, with
+ * the totals counted so far. Returning false aborts the walk with
+ * NK_ERROR_CANCELLED.
  * `bytes_complete` and `bytes_total` are cumulative across the selected
  * EBOOT.BIN and the configured loose-content roots found in the ISO. */
 typedef bool (*NkIsoProgressCallback)(const char *relative_path,
@@ -286,7 +304,8 @@ typedef bool (*NkIsoProgressCallback)(const char *relative_path,
  * PSP_GAME/USRDIR into a caller-owned staging root. Each root is a validated
  * relative path and is also the destination path below host_root. The ISO is
  * walked from its own directory records; no host-side directory listing or
- * external extractor is involved. */
+ * external extractor is involved. An iso_path that names a Windows device is
+ * NK_ERROR_INVALID_ISO, before it is opened. */
 NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
                              const char *const *loose_content_roots,
                              size_t loose_content_root_count,

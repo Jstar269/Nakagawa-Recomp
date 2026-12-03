@@ -1590,9 +1590,9 @@ def _frame_step(w, regs, slots):
     return regs, slots
 
 
-def guest_sp_exits(elf, start, insns, labels):
+def guest_sp_exits(elf, start, insns, labels, ranges):
     """The exits of a body that leave $sp as the guest set it (#1892, #1935)."""
-    return _sp_exit_walk(elf, start, insns, labels)[0]
+    return _sp_exit_walk(elf, start, insns, labels, ranges=ranges)[0]
 
 
 def _loads_foreign_sp(w, regs, slots):
@@ -1601,7 +1601,7 @@ def _loads_foreign_sp(w, regs, slots):
             and _OWN_SP not in _frame_step(w, {**regs, _OWN_SP: 0}, slots)[0])
 
 
-def _sp_exit_walk(elf, start, insns, labels, work=None):
+def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     """(the exits of a body that leave $sp as the guest set it, all of its exits, the
     addresses of the $sp loads that made them the guest's).
 
@@ -1622,9 +1622,12 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     The walk follows every path from the entry and keeps what is known as an offset from the
     entry $sp: registers, including copies of $sp, and memory in the frame. A call keeps the
     call-saved registers and the frame; a store through a register not known here is taken
-    to miss the frame. An exit is the address of a transfer that leaves the body, or the
-    address outside the body it falls into. Whether such a load really left the frame is
-    known only when it runs: emit_function checks each one there (_sp_load_check).
+    to miss the frame. A linking branch that is no call (is_linked_call, over ``ranges``, the
+    spans function_flow walked) is a branch that writes $ra before its slot: it keeps every
+    other register, and one that is a jump (ends_straight_line, #3585) has no not-taken
+    path. An exit is the address of a transfer that leaves the body, or the address outside
+    the body it falls into. Whether such a load really left the frame is known only when it
+    runs: emit_function checks each one there (_sp_load_check).
 
     A computed jump may land on any label, so its state goes to every label. A fan-out that
     cannot change a label is skipped (`hub`, below), which keeps the walk linear in the body
@@ -1677,7 +1680,8 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
             reach(addr + 4, *_frame_step(w, regs, slots))
             continue
         pc_read = is_jal_pc_read(addr, w) and not ADDRESS_SPACE.unrelocated_jump(addr)
-        if pc_read and 31 in regs:
+        linked_branch = is_link(w) and not is_linked_call(elf, addr, w, ranges)
+        if (pc_read or linked_branch) and 31 in regs:
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg != 31}
         slot = read32(elf, addr + 4)
@@ -1703,20 +1707,66 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
                         {k: v for k, v in hub[1].items() if after[1].get(k) == v})
         elif pc_read:
             reach(addr + 8, *after)
-        elif op == 3 or (op == 0 and fn == 0x09) or is_link(w):
+        elif op == 3 or (op == 0 and fn == 0x09) or (is_link(w) and not linked_branch):
             kept = {k: v for k, v in after[0].items() if k in _CALL_SAVED_GPRS or k == _OWN_SP}
             reach(addr + 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
-            reach(addr + 8, *((regs, slots) if is_likely(w) else after))
+            # The `b` idiom still reaches the word after its slot here, as before #3585.
+            if not (linked_branch and ends_straight_line(elf, addr, w, ranges)):
+                reach(addr + 8, *((regs, slots) if is_likely(w) else after))
     if work is not None:
         work.update(counts)
     return frozenset(guest), frozenset(exits), frozenset(foreign)
 
 
-def guest_owns_entry_sp(elf, start, insns, labels):
+def _frame_walk_discarded(elf, insns, options):
+    """True when emit_function is certain to throw away the frame walk's answer for a body of a
+    runtime-placed module (#3462), so it need not run.
+
+    Its word loop is certain to refuse the body when some word of it is a transfer other than
+    `eret` whose delay slot holds a transfer (is_control) or cannot be read. The loop meets that
+    word either as a transfer, and delay_slot_lines refuses its slot ("control in delay slot",
+    "unreadable delay slot"), or as the slot of the transfer before it, and delay_slot_lines
+    refuses the word itself. AddressSpace.instruction_word gives such a word back unchanged or
+    refuses it, so the raw words decide. An earlier word may refuse first; that is the refusal
+    either way, because what the loop refuses, and in what order, never depends on the walk's
+    answer: guest_exits, resumable, stack_census and sp_kept only choose the text of an exit, and
+    the $sp-load checks only wrap a line's text. Register promotion reads the checks too (it never
+    promotes a checked word), and its try_line and flush count what they do in PROMOTION_STATS,
+    which outlives a refusal (the CODEGEN_PROMOTION line), so a body it may promote keeps the walk.
+    Nothing else of the answer outlives a refusal in a runtime-placed module: GUEST_SP_ENTRIES
+    records primary-image entries only.
+
+    The walk itself can refuse in one place, the relocation of a pseudo-direct `jal .+8`
+    (AddressSpace.unrelocated_jump), and it meets the words in its own order. A body with such a
+    word whose relocation is refused keeps the walk, so a refusal there comes first as before.
+    """
+    space = ADDRESS_SPACE
+    if not space.runtime_module or options.promote_registers:
+        return False
+    walk_may_refuse = space.relocations is not None and space.relocations.relocatable
+    refused = False
+    for addr in insns:
+        w = read32(elf, addr)
+        if w is None or not is_control(w) or is_eret(w):
+            continue
+        if walk_may_refuse and is_jal_pc_read(addr, w):
+            try:
+                space.unrelocated_jump(addr)
+            except Unsupported:
+                return False
+        if not refused:
+            slot = read32(elf, addr + 4)
+            refused = slot is None or is_control(slot)
+            if refused and not walk_may_refuse:
+                return True
+    return refused
+
+
+def guest_owns_entry_sp(elf, start, insns, labels, ranges):
     """True when some exit of a body leaves $sp as the guest set it (guest_sp_exits)."""
-    return bool(guest_sp_exits(elf, start, insns, labels))
+    return bool(guest_sp_exits(elf, start, insns, labels, ranges))
 
 
 def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False):
@@ -3978,17 +4028,21 @@ def is_control(w):
         return True
     return op in (2, 3) or (op == 0 and fn in (0x08, 0x09)) or is_cond_branch(w)
 
-def ends_straight_line(pc, w):
+def ends_straight_line(elf, pc, w, ranges):
     """Whether control never continues past the delay slot of the transfer at ``pc``.
 
-    True for `j`, `jr`, `jalr $zero` and the `b` idiom (beq $zero, $zero; the analyzer's
-    BRANCH_UNCOND), unless a guest patch or an enhancement rewrite replaces that `b`: the
-    replacement may fall through, so its not-taken path stays in the body.
+    True for `j`, `jr`, `jalr $zero`, the `b` idiom (beq $zero, $zero; the analyzer's
+    BRANCH_UNCOND) and a `bal` that is a jump, not a call (#3585;
+    entry_frame_balance.linked_branch_is_jump), unless a guest patch or an enhancement
+    rewrite replaces that branch: the replacement may fall through, so its not-taken path
+    stays in the body.
     """
     op, fn = w >> 26, w & 0x3F
     if op == 2 or (op == 0 and (fn == 0x08 or (fn == 0x09 and rd(w) == 0))):
         return True
-    if not is_cond_branch(w) or branch_kind(w) != BRANCH_UNCOND:
+    if not is_cond_branch(w) or (
+            branch_kind(w) != BRANCH_UNCOND
+            and not entry_frame_balance.linked_branch_is_jump(elf, pc, w, ranges)):
         return False
     return pc not in GUEST_PATCHES and (pc not in ENHANCEMENT_SITES
                                         or ADDRESS_SPACE.runtime_module)
@@ -4053,6 +4107,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
     # successor, as the analyzer's CFG says (analyze.branch_kind). The words after its
     # delay slot join the body only when another edge reaches them; walking on into them
     # copied the next function's code, never run from this entry, into every body (#1730).
+    # A `bal` that is a jump, not a call, is always taken too: the words after its slot are
+    # the data its target reads through $ra, translated as code before #3585.
     continuations = {}
     # Delay slots of transfers that never fall through (j, jr, jalr $zero, `b`). A
     # branch may also land on such a slot: on that path the slot is an ordinary
@@ -4158,7 +4214,9 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 # bal/bgezal/bltzal to a callable is a CALL shaped exactly like `jal`
                 # (#968): its target is an entry, never a label of this body, and both
                 # paths continue at the link. `bal .+8` and a frame-releasing
-                # continuation target are jumps with a link and stay two-way branches.
+                # continuation target are jumps with a link and stay branches; an
+                # always-taken one of the latter (`bal` over inline data) has no
+                # not-taken successor, like the `b` idiom (ends_straight_line, #3585).
                 insns.add(pc + 4)
                 seen.add(pc + 4)
                 next_pc = pc + 8
@@ -4180,7 +4238,7 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                     stack.append(t)
                 insns.add(pc + 4)
                 seen.add(pc + 4)
-                if ends_straight_line(pc, w):
+                if ends_straight_line(elf, pc, w, ranges):
                     terminator_slots.add(pc + 4)
                     break
                 # Both successors of any other conditional branch belong to one native
@@ -4764,7 +4822,7 @@ def _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges):
         # whatever block the address order puts next.
         owner_word = read32(elf, label - 4) if label - 4 in insns else None
         slot_word = read32(elf, label)
-        if (owner_word is not None and ends_straight_line(label - 4, owner_word)
+        if (owner_word is not None and ends_straight_line(elf, label - 4, owner_word, ranges)
                 and slot_word is not None and continues_to_next_word(slot_word)
                 and label + 4 not in insns and label not in continuations
                 and in_ranges(label + 4, ranges)):
@@ -5293,9 +5351,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             elf, start, ranges, known, resume_owners=resume_owners,
             dispatch_boundaries=dispatch_boundaries, options=options)
     insns, labels, continuations = flow
-    # An exit that a load of $sp reaches leaves $sp to the guest, as a resume body's do.
-    guest_exits, exits, foreign_loads = (frozenset(), frozenset(), frozenset()) if resumable \
-        else _sp_exit_walk(elf, start, insns, labels)
+    # An exit that a load of $sp reaches leaves $sp to the guest, as a resume body's do. A body
+    # whose emission is certain to be refused gives the same refusal without the walk.
+    guest_exits, exits, foreign_loads = (
+        (frozenset(), frozenset(), frozenset())
+        if resumable or _frame_walk_discarded(elf, insns, options)
+        else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
     # Whether a $sp load left the frame is known only when it runs (#1935): a body with
     # guest-owned exits keeps its entry $sp and checks each such load. A TAIL record owes the
     # restore exactly when every load it ran was an alloca free, and releases the restores
@@ -5937,7 +5998,11 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
             layout = code_overlay_layout(data)
             module.overlay_check_len = layout.check_bytes
             module.overlay_check_fnv1a64 = fnv1a64(data[:layout.check_bytes])
-        data = code_overlay_elf(data)
+        try:
+            data = code_overlay_elf(data)
+        except ValueError as exc:
+            module.unsupported_reason = f"code overlay cannot be translated: {exc}"
+            return module
     try:
         relocations = prx_reloc_model.model_relocations(data, name)
     except prx_reloc_model.RelocationModelError as exc:
@@ -6456,6 +6521,37 @@ def shared_library_source_text(module, texts, options=None):
     return "\n".join(lines) + "\n" + "\n\n".join(texts) + "\n"
 
 
+def _replace_if_changed(staged, path):
+    """Move ``staged`` over ``path`` unless ``path`` already holds the same bytes.
+
+    A regeneration rewrites every chunk, and Make rebuilds each chunk object from its source
+    and the shared header, so keeping a file whose bytes are unchanged keeps its time and
+    recompiles only the units that did change (#3399). Returns whether ``path`` was replaced.
+    """
+    try:
+        with open(path, "rb") as current, open(staged, "rb") as fresh:
+            same = current.read() == fresh.read()
+    except FileNotFoundError:
+        same = False
+    if same:
+        os.remove(staged)
+        return False
+    os.replace(staged, path)
+    return True
+
+
+def _write_generated(path, text):
+    """Write generated ASCII ``text`` to ``path`` through a staged copy, keeping an identical file."""
+    staged = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(staged, "w", encoding="ascii", newline="\n") as f:
+            f.write(text)
+        return _replace_if_changed(staged, path)
+    finally:
+        if os.path.exists(staged):
+            os.remove(staged)
+
+
 def write_shared_library_sources(out_dir, module_translations, options=None):
     """Write each shared module's translation units and remove ones a previous run left.
 
@@ -6471,8 +6567,8 @@ def write_shared_library_sources(out_dir, module_translations, options=None):
             row = fallback_unit_row(name[:-2], texts)
             if row is not None:
                 fallbacks.append(row)
-            with open(os.path.join(out_dir, name), "w", encoding="ascii", newline="\n") as f:
-                f.write(shared_library_source_text(module, texts, options=options))
+            _write_generated(os.path.join(out_dir, name),
+                             shared_library_source_text(module, texts, options=options))
     for entry in os.listdir(out_dir):
         stem, suffix = os.path.splitext(entry)
         source = stem + ".c"
@@ -7534,14 +7630,12 @@ def _write_chunks(base_name, boundaries, renames, backend, llvm_lowered, llvm_fa
                     parts.append(f"    sr_resume_register_body(0x{a_val:08x}u, "
                                  f"{prefix}_{a_val:08x});\n")
         parts.append("}\n")
-        with open(f"{base_name}_{i}.c", "w", encoding="ascii", newline="\n") as f:
-            f.write(rename_generated_entries("".join(parts), renames))
+        _write_generated(f"{base_name}_{i}.c", rename_generated_entries("".join(parts), renames))
         llvm_bodies = [ft for ft in chunk if isinstance(ft, codegen_llvm.LLVMBody)]
         llvm_path = f"{base_name}_{i}.ll"
         if llvm_bodies:
             module = codegen_llvm.chunk_module(os.path.basename(llvm_path), llvm_bodies, renames)
-            with open(llvm_path, "w", encoding="ascii", newline="\n") as f:
-                f.write(module.render())
+            _write_generated(llvm_path, module.render())
         else:
             for stale in (llvm_path, f"{base_name}_{i}_ll.o", f"{base_name}_{i}_ll.bc"):
                 if os.path.exists(stale):
@@ -8142,7 +8236,9 @@ def _translate(argv):
     # The main Make targets publish only after every chunk, report and stale-file cleanup has
     # succeeded. Stage each file beside its destination so a failed write never truncates a
     # previously complete translation; .DELETE_ON_ERROR handles a failure between the two
-    # final replacements in mk/pipeline.mk.
+    # final replacements in mk/pipeline.mk. The shared header keeps its time when its bytes
+    # are unchanged, so the chunks that include it do not all recompile (#3399); <game>_recomp.c
+    # is always replaced, because it is the target that tells Make this run happened.
     funcs_h_tmp = f"{funcs_h_path}.tmp.{os.getpid()}"
     out_c_tmp = f"{out_c}.tmp.{os.getpid()}"
     try:
@@ -8150,7 +8246,7 @@ def _translate(argv):
                            enhancement=ENHANCEMENT_PKG_META is not None, options=options)
         with open(out_c_tmp, "w", encoding="ascii", newline="\n") as f:
             f.write(rename_generated_entries("\n".join(main_out), renames))
-        os.replace(funcs_h_tmp, funcs_h_path)
+        _replace_if_changed(funcs_h_tmp, funcs_h_path)
         os.replace(out_c_tmp, out_c)
     finally:
         for temporary in (funcs_h_tmp, out_c_tmp):

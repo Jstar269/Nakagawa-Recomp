@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryFile
 
 try:
     from .nk_core.git_isolation import isolated_git_env
@@ -407,40 +409,55 @@ def _binary_magic(data: bytes) -> str | None:
     return None
 
 
-def _read_blobs(repo_root: Path, blobs: dict[str, str]):
+def _read_blobs(repo_root: Path, blobs: dict[str, str]) -> Iterator[tuple[str, str, bytes]]:
     """Yield ``(object id, path, bytes)`` for every blob, or raise if git could not read all.
 
     ``git cat-file --batch`` that dies partway (a corrupt object, a failed pack read)
     leaves short output. A scan that stopped there and reported OK would pass a history it
     never read, so the exit status, every header and every byte count are checked.
     """
-    ids = list(blobs)
-    proc = subprocess.Popen(
-        ["git", "cat-file", "--batch"], cwd=repo_root,
-        env=isolated_git_env(root=repo_root),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    output, errors = proc.communicate(("".join(f"{object_id}\n" for object_id in ids)).encode("ascii"))
-    if proc.returncode != 0:
-        err = errors.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git cat-file --batch failed: {err}")
-    pos = 0
-    for object_id in ids:
-        end = output.find(b"\n", pos)
-        header = output[pos:end].split() if end >= 0 else []
-        if (len(header) != 3 or header[0].decode("ascii", errors="replace") != object_id
-                or header[1] != b"blob" or not header[2].isdigit()):
-            shown = output[pos:end if end >= 0 else pos + 80]
-            raise RuntimeError(f"git cat-file --batch did not return blob {object_id}: {shown!r}")
-        size = int(header[2])
-        pos = end + 1
-        data = output[pos:pos + size]
-        if len(data) != size or output[pos + size:pos + size + 1] != b"\n":
-            raise RuntimeError(f"git cat-file --batch returned {len(data)} of {size} bytes of {object_id}")
-        pos += size + 1
-        yield object_id, blobs[object_id], data
-    if pos != len(output):
-        raise RuntimeError("git cat-file --batch returned output past the last requested blob")
+    # Use files for requests and diagnostics so neither can fill a pipe while
+    # Git is writing an object. Only one blob is read from stdout at a time.
+    with TemporaryFile() as requests, TemporaryFile() as errors:
+        for object_id in blobs:
+            requests.write(f"{object_id}\n".encode("ascii"))
+        requests.seek(0)
+        with subprocess.Popen(
+            ["git", "cat-file", "--batch"], cwd=repo_root,
+            env=isolated_git_env(root=repo_root),
+            stdin=requests, stdout=subprocess.PIPE, stderr=errors,
+        ) as proc:
+            output = proc.stdout
+            assert output is not None
+            try:
+                for object_id, path in blobs.items():
+                    # Git's header holds an object ID, a type and a decimal size.
+                    header = output.readline(256)
+                    fields = header.split()
+                    if (not header.endswith(b"\n") or len(fields) != 3 or fields[0] != object_id.encode("ascii")
+                            or fields[1] != b"blob" or not fields[2].isdigit()):
+                        raise RuntimeError(f"git cat-file --batch did not return blob {object_id}: {header.rstrip()!r}")
+                    size = int(fields[2])
+                    try:
+                        data = output.read(size)
+                    except OverflowError as exc:
+                        raise RuntimeError(f"git cat-file --batch returned an invalid size for {object_id}") from exc
+                    if len(data) != size:
+                        raise RuntimeError(f"git cat-file --batch returned {len(data)} of {size} bytes of {object_id}")
+                    if output.read(1) != b"\n":
+                        raise RuntimeError(f"git cat-file --batch omitted the separator after blob {object_id}")
+                    yield object_id, path, data
+                if output.read(1):
+                    raise RuntimeError("git cat-file --batch returned output past the last requested blob")
+                if proc.wait() != 0:
+                    errors.seek(0)
+                    err = errors.read().decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"git cat-file --batch failed: {err}")
+            finally:
+                # A malformed response or an abandoned iterator can leave Git
+                # writing to our pipe. Stop it before the process context waits.
+                if proc.poll() is None:
+                    proc.kill()
 
 
 def _has_secret(text: str) -> bool:

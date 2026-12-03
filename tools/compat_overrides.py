@@ -374,17 +374,12 @@ SCHEDULER_HOOKS = [
 TITLE_CONFIGURED_SCHEDULER_COMPAT: "list[dict]" = []
 
 # --- src/rt/recomp.c: dispatch bindings owned by TITLE CONFIGURATION ----------
-# No dispatch binding is a numeric literal compiled into generic dispatch. A title
-# declares one as a typed entry in a validated title manifest's runtime_bindings block
-# (dispatch_aliases / callback_terminators), so it reaches dispatch() only as
-# configuration, and an unconfigured build applies none. The three former literals are
-# retired; their addresses are in RETIRED_TITLE_CONFIGURED_DISPATCH below.
-#
-# A binding a title still declares is inventoried here, because moving an override
-# behind configuration makes it honest, not absent: its entry names the generic
-# mechanism, the executable test that proves it acts only where configured, and what
-# would retire it. No title declares one now
-# (tools/test_title_runtime_config.py TitleDeclaredDispatchBindings).
+# None exists. The three former numeric literals moved into typed collections of a title
+# manifest's runtime_bindings block (dispatch aliases and callback terminators), and
+# #363 then retired each binding and both collections: a manifest that still names one
+# is refused, and dispatch() reads no title configuration
+# (tools/test_title_runtime_config.py DispatchReadsNoTitleConfiguration, which also
+# holds this list empty). Their addresses are in RETIRED_TITLE_CONFIGURED_DISPATCH below.
 TITLE_CONFIGURED_DISPATCH: "list[dict]" = [
     # 0x00030950 (TC30950, a dispatch alias into the body registered at 0x00030948):
     # retired under #363 (2026-11-11). It was recorded as a computed tail call landing 8

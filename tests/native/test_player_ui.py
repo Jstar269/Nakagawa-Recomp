@@ -4071,8 +4071,8 @@ class NativePlayerUiTests(unittest.TestCase):
         if os.name != "nt":
             self.assertNotIn(self.SETTINGS_ACHIEVEMENTS, trail)
             self.assertEqual(
-                said, ["Sign-in requires Windows Credential Manager; this platform is "
-                       "unsupported."],
+                said, ["Sign-in needs Windows Credential Manager, which this platform does "
+                       "not provide."],
                 "no credential store here: the row is its reason, and nothing is asked")
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
@@ -4086,7 +4086,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("achievements_card", views, "the switch opens the consent card")
         self.assertEqual(views[-1], "online_settings", "NOT NOW returns to the page")
         self.assertIn(self.ACHIEVEMENTS_NOT_NOW, trail, "the card's focus starts on NOT NOW")
-        self.assertEqual(said, ["Sign in to connect.", "RetroAchievements was not enabled."])
+        self.assertEqual(said, ["Sign in to connect.", "RetroAchievements was not turned on."])
 
         agree = self.next_ui_run(
             "settings", to_switch + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
@@ -4095,7 +4095,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             self.achievements_said(agree),
             ["Sign in to connect.", "RetroAchievements is not available in a UI regression run.",
-             "RetroAchievements was not enabled."],
+             "RetroAchievements was not turned on."],
             "AGREE is refused before anything starts; Esc then leaves the card as NOT NOW does")
         self.assertEqual([view for view, _ in self.screens(agree)][-1], "online_settings")
 
@@ -4840,7 +4840,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 1)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1)),
         ("Motion", (5,)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
@@ -4851,7 +4851,7 @@ class NativePlayerUiTests(unittest.TestCase):
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth")
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -4917,7 +4917,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,text",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text",
                 "Motion:smooth",
                 "Sound:sas,peak",
                 "Controls:stick",
@@ -5003,7 +5003,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "enhanced": {
                 "default": "enhanced", "af": "16", "wide": "off", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
-                "texscale": "off", "smart2d": "off", "text": "off", "smooth": "off",
+                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
+                "smooth": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
                 "cull": "off", "load": "off", "pad": "off", "shadow": "off",
                 "readout": "off", "notice": "off",
@@ -9295,6 +9296,33 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["game_running"], "1")
 
+    def test_hidden_window_answers_the_quit_box_with_cancel(self) -> None:
+        """SR_WINDOW_HIDDEN (every test and agent run): the quit confirmation opens no box,
+        writes its title and text to stderr and takes Cancel, its Escape default, so the
+        running game is not closed and the close is not taken as a failed confirmation.
+        Failing before: the player asked SDL for the box whatever SR_WINDOW_HIDDEN said
+        (the dummy driver here has none, so it failed instead of opening one).
+
+        The faked game then ends (GAME_EXIT, which passes only while it still runs), so the
+        route's closing quit needs no confirmation: a run whose every close answers Cancel
+        would never end."""
+        run = self.run_player(
+            "library",
+            ("WAIT_MS=1000", "CLOSE", "WAIT_MS=200", "GAME_EXIT=0", "WAIT_MS=300"),
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "1", "SR_WINDOW_HIDDEN": "1"},
+        )
+        stderr = str(run["stderr"])
+        self.assertEqual(
+            [line for line in stderr.splitlines() if "DIALOG_HIDDEN" in line],
+            ["[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): Quit Nakagawa?: "
+             "A game is still running.\\nQuitting closes it, and anything since the game's last "
+             "save is lost. [answered: Cancel]"],
+            stderr)
+        self.assertNotIn("Close confirmation failed", stderr)
+        self.assertEqual(len(self.quit_dialogs(str(run["stdout"]))), 1, run["stdout"])
+        # Cancel left the game running until it ended on its own.
+        self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+
 def library_disc_ids(scratch: Path) -> list[str]:
     """Disc IDs in every library.json this run wrote below its isolated LOCALAPPDATA."""
     ids: list[str] = []
@@ -9871,6 +9899,46 @@ class FirstRunRouteTests(unittest.TestCase):
             self.assertEqual(both.returncode, 2, both.stdout + both.stderr)
             self.assertIn("not both", both.stderr)
 
+    def test_hidden_window_keeps_the_launch_title_box_off_the_desktop(self) -> None:
+        """SR_WINDOW_HIDDEN (set for every test and agent run) opens no message box. A refused
+        --launch-title start, what a Steam shortcut runs, writes the box's title and text to
+        stderr and ends as if the user had clicked OK. Failing before: the player asked SDL
+        for the box whatever SR_WINDOW_HIDDEN said, and a release check's
+        --launch-title=TEST00007 left one on the owner's desktop until it was clicked.
+
+        SDL's dummy video driver (scratch_env) has no message boxes, so neither run here can
+        open a real one: with SR_WINDOW_HIDDEN=0 the player asks SDL, which refuses, and the
+        player names the refusal."""
+        title = "Nakagawa Recomp could not start the game"
+        refusal = "No game with disc ID TEST00007 is in this Nakagawa library."
+        runs: dict[str, subprocess.CompletedProcess[str]] = {}
+        with tempfile.TemporaryDirectory(prefix=".first-run-hidden-dialog-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            user_root = scratch / "user data"
+            user_root.mkdir()
+            for hidden in ("1", "0"):
+                env = self.scratch_env(scratch)
+                env.update({"SR_WINDOW_HIDDEN": hidden, "SDL_VIDEO_DRIVER": "dummy"})
+                runs[hidden] = subprocess.run(
+                    [str(PLAYER_EXE), f"--user-data-root={user_root}", "--launch-title=TEST00007",
+                     f"--runtime-root={scratch / 'runtime'}"],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+                )
+        for hidden, run in runs.items():
+            with self.subTest(SR_WINDOW_HIDDEN=hidden):
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                self.assertIn(f"[PLAYER] --launch-title: {refusal}", run.stderr)
+        lines = [line for line in runs["1"].stderr.splitlines() if "DIALOG_HIDDEN" in line]
+        self.assertEqual(len(lines), 1, runs["1"].stderr)
+        self.assertTrue(lines[0].startswith(
+            "[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): "
+            f"{title}: {refusal}"), lines[0])
+        self.assertTrue(lines[0].endswith("choose Add to Steam on its page again. [answered: OK]"),
+                        lines[0])
+        self.assertNotIn("could not be shown", runs["1"].stderr, "SDL was asked for a box")
+        self.assertNotIn("DIALOG_HIDDEN", runs["0"].stderr)
+        self.assertIn(f'[PLAYER] The message box "{title}" could not be shown', runs["0"].stderr)
+
     def test_demo_launch_index_names_its_bundled_entry_as_a_sample(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-demo-", dir=ROOT) as tmp:
             scratch = Path(tmp)
@@ -10121,6 +10189,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     SOURCES = ("src/player/ui", "src/ui")
     # The in-game overlay's pages (#2953) resolve the same catalog through the shared UI core.
     OVERLAY_SOURCES = ("src/rt/overlay",)
+    # The update check's and installer's errors (#2953) reach the launcher's error page.
+    UPDATE_CHECK_SOURCE = "src/player/update_check.c"
     # These files provide data or backend diagnostics rather than composing screen text.
     # Still check their text-sink calls. New files get the full check by default.
     SINK_ONLY = frozenset({
@@ -10184,6 +10254,13 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     OVERLAY_GE_FORMATS = frozenset({
         '"CLUT4"', '"CLUT8"', '"CLUT16"', '"CLUT32"', '"DXT1"', '"DXT3"', '"DXT5"', '"DEPTH16"',
+    })
+    # File names and download fields the update check formats, never shown as words.
+    UPDATE_CHECK_FILE_NAMES = frozenset({
+        '"nakagawa-recomp-%s-windows-x64.zip"', '"%s.sha256"', '"%s.minisig"', '"%s.partial"',
+        '"%.*s%cSTART HERE.txt"', '"%.*s%cunins000.exe"', '"%s\\\\SHA256SUMS.txt"', '"SHA256SUMS.txt"',
+        '"%s\\\\tar.exe"', '"%s\\\\bin\\\\nakagawa_player.exe"', '"bin\\\\nakagawa_player.exe"',
+        '"nakagawa-update"', '"github.com"',
     })
     # These strings are protocol names, paths, units or proper names. Keep the
     # source/call context with each exception to catch the same word in copy.
@@ -10257,6 +10334,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     @classmethod
     def keep_data_literal(
         cls, path: str, token: str, before: str, after: str, in_compatibility_lookup: bool,
+        call: str = "",
     ) -> bool:
         """Data displayed verbatim or consumed by a specific non-text declaration."""
         context = cls.DATA_CONTEXTS.get(path, {}).get(token)
@@ -10293,6 +10371,18 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             # Input-profile key names looked up by nk_host_key_from_name, never shown.
             return (token in cls.OVERLAY_KEY_NAMES
                     and re.search(r"\bk_(?:arrows|shift|ctrl|alt)\[\]\s*=\s*\{", before) is not None)
+        if path == cls.UPDATE_CHECK_SOURCE:
+            # Error codes, GitHub release JSON keys, file names, tar's arguments and the
+            # marker file's line are data. The titles and bodies beside them are copy.
+            if re.fullmatch(r'"[A-Z][A-Z0-9_]*"', token):
+                return call in {"set_error", "download_error"}
+            if call in {"json_string", "nk_json_obj_get"}:
+                return re.fullmatch(r'"[a-z_]+"', token) is not None
+            if call == "snprintf":
+                return token in cls.UPDATE_CHECK_FILE_NAMES
+            if call == "fputs":
+                return token == '"Nakagawa is unpacking an update here.\\n"'
+            return token in {'"https://"', '"-xf"', '"-C"'} and call == ""
         if path == "src/rt/overlay/overlay_dev.c":
             # The GE's texture format mnemonics and a hexadecimal guest address, shown verbatim.
             return ((token in cls.OVERLAY_GE_FORMATS and re.fullmatch(r'\s*(?:"\w+",\s*)*', before) is not None)
@@ -10341,7 +10431,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     and not (call == "player_app_set_error"
                              and re.fullmatch(r'"(?:SAVES_\w+|REMOVE_PLAN)_FAILED"', token))
                     and not (not in_sink and line in test_lines)
-                    and not cls.keep_data_literal(path, token, before, after, in_compatibility_lookup)):
+                    and not cls.keep_data_literal(path, token, before, after, in_compatibility_lookup,
+                                                  call)):
                     problems.append(f"{path}:{line}: use NK_UI_STR for {token}")
             previous = token
         return problems
@@ -10369,6 +10460,30 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                                               path.read_text(encoding="utf-8")))
         self.assertGreater(scanned, 0, "no overlay sources found")
         self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_update_check_strings_come_from_the_catalog(self) -> None:
+        """#2953: the update check's titles and bodies come from the catalog."""
+        path = ROOT / self.UPDATE_CHECK_SOURCE
+        problems = self.problems(self.UPDATE_CHECK_SOURCE, path.read_text(encoding="utf-8"))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_guard_finds_update_check_copy_and_keeps_its_data(self) -> None:
+        source = (
+            'set_error(error, "UPDATE_OFFLINE", NK_UI_STR(UPDATE_TITLE_OFFLINE), "Try again later.");\n'
+            'const char *tag = json_string(release, "tag_name");\n'
+            'snprintf(sums, sizeof(sums), "SHA256SUMS.txt");\n'
+            'snprintf(text, sizeof(text), "Unpacking left out %.200s.", missing);\n'
+            'set_error(error, "Update failed", NK_UI_STR(UPDATE_TITLE_OFFLINE), text);\n'
+            'const char *code = "UPDATE_OFFLINE";\n'
+            'const char *label = json_string(release, "Release notes");\n'
+            'fputs("Nakagawa is unpacking an update here.\\n", file);\n'
+            'fputs("Unpacking an update", file);\n'
+            'const char *argv[] = { tar_exe, "-xf", zip_path, "-C", staging, NULL };\n'
+        )
+        problems = self.problems(self.UPDATE_CHECK_SOURCE, source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1", "4", "5", "6", "7", "9"])
+        # Another file gets no update-check exemptions.
+        self.assertEqual(len(self.problems("src/player/ui/scr_future.c", source)), 12)
 
     def test_guard_finds_overlay_copy_and_keeps_its_data(self) -> None:
         source = (

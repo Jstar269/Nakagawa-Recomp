@@ -25,8 +25,10 @@
  * the descriptor-relative primitives it needs are hidden and the seam would
  * silently fall back to its fail-closed backend. */
 #include "vfs_contained.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "recomp.h"
 #include "vfs_path.h"
+#include "dialog_ui.h"      /* SaveListEntry: the rows the in-window list shows (#3389) */
 #include "../core/nk_shared_helpers.h"
 #include <dirent.h>
 #include <errno.h>
@@ -256,7 +258,9 @@ static int ms_canonical_root(wchar_t *out, size_t cap) {
 }
 #endif
 
+static int dir_exists(const char *dir);
 static int mkdirs(const char *path) {
+    if (!dir_exists(path)) sr_savestate_user_write("savedata-mkdir");
 #ifdef _WIN32
     /* F114-2 ordering: resolve the canonical ROOT first, then create owned
      * components top-down with a containment verdict before anything deeper is
@@ -305,7 +309,6 @@ uint32_t sr_savedata_prepare_utility(unsigned kind) {
     const char *leaf;
     switch (kind) {
         case 1: leaf = "PSP/SAVEDATA"; break; /* gamedata-install persistence */
-        case 2: leaf = "PSP/GAME"; break;     /* game-sharing destination */
         default: return 0x80110004u;           /* SCE_ERROR_UTILITY_INVALID_PARAM */
     }
     if (snprintf(path, sizeof(path), "%s/%s", ms_root(), leaf) >= (int)sizeof(path))
@@ -401,6 +404,26 @@ static int host_read_file(const char *dir, const char *name, uint8_t *data, uint
 #endif
 }
 
+/* Test builds only: every file with this name reports this modification time, as a host file
+ * system that stores 64-bit seconds (tmpfs, btrfs) can, whatever the test host's own file system
+ * keeps (#3426). An empty name turns it off. */
+#ifdef SR_HLE_THREAD_SELFTEST
+static char s_sd_mtime_name[64];
+static int64_t s_sd_mtime_value;
+void sr_savedata_test_mtime(const char *name, int64_t when) {
+    snprintf(s_sd_mtime_name, sizeof(s_sd_mtime_name), "%s", name ? name : "");
+    s_sd_mtime_value = when;
+}
+#endif
+
+static int64_t sd_reported_mtime(const char *name, int64_t when) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_sd_mtime_name[0] && !strcmp(name, s_sd_mtime_name)) return s_sd_mtime_value;
+#endif
+    (void)name;
+    return when;
+}
+
 /* One regular file's size and modification time (seconds since 1970-01-01 UTC), through the
  * same contained routes as host_read_file. A link, directory or special file is refused, so a
  * listing never reports an object outside the save directory. */
@@ -426,7 +449,7 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     ft.LowPart = info.ftLastWriteTime.dwLowDateTime;
     ft.HighPart = info.ftLastWriteTime.dwHighDateTime;
     if (size) *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
-    if (mtime) *mtime = (int64_t)(ft.QuadPart / 10000000u) - 11644473600;
+    if (mtime) *mtime = sd_reported_mtime(name, (int64_t)(ft.QuadPart / 10000000u) - 11644473600);
     return 1;
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     char rel[SR_CD_REL_MAX];
@@ -442,7 +465,7 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     if (fclose(f) != 0) ok = 0;
     if (!ok) return 0;
     if (size) *size = (uint64_t)info.st_size;
-    if (mtime) *mtime = (int64_t)info.st_mtime;
+    if (mtime) *mtime = sd_reported_mtime(name, (int64_t)info.st_mtime);
     return 1;
 #else
     (void)dir; (void)size; (void)mtime;
@@ -523,7 +546,42 @@ static void free_names(char **names, size_t count) {
 /* Directory listing and status by path. Every path here starts with the Memory Stick root,
  * which is UTF-8 on every host (sr_ms0_root). Windows' narrow CRT calls would read it in the
  * ANSI code page, so a root with a character outside ASCII (a user name in a per-user path)
- * would name another folder or none; that host lists and stats through the wide calls. */
+ * would name another folder or none; that host lists and stats through the wide calls.
+ *
+ * A listing ends at sd_host_dir_next's NULL. A read that fails partway also returns NULL, with
+ * the host's errno in SdHostDir.error, so a caller tells a complete listing from a short one and
+ * never takes the short one for the whole directory (#3408). */
+
+/* Test builds only: a directory read that fails partway (#3408). The listing number `listing`
+ * (0 the next one) of a directory whose last path component is `leaf` fails after `after`
+ * reads, "." and ".." included: the read returns NULL with errno EIO, as a host read that fails
+ * does. A NULL leaf turns it off. */
+#ifdef SR_HLE_THREAD_SELFTEST
+static char s_sd_dir_fault_leaf[64];
+static int s_sd_dir_fault_listing, s_sd_dir_fault_after;
+void sr_savedata_test_dir_read_error(const char *leaf, int listing, int after) {
+    snprintf(s_sd_dir_fault_leaf, sizeof(s_sd_dir_fault_leaf), "%s", leaf ? leaf : "");
+    s_sd_dir_fault_listing = listing;
+    s_sd_dir_fault_after = after;
+}
+/* The read after which a listing of `path` fails, or -1. */
+static int sd_dir_fault_arm(const char *path) {
+    const char *leaf = strrchr(path, '/');
+    leaf = leaf ? leaf + 1 : path;
+    if (!s_sd_dir_fault_leaf[0] || strcmp(leaf, s_sd_dir_fault_leaf) != 0) return -1;
+    return s_sd_dir_fault_listing-- == 0 ? s_sd_dir_fault_after : -1;
+}
+/* 1, with errno EIO, when the read about to be made is the one that fails. */
+static int sd_dir_fault_due(int fault_after, int *reads) {
+    if (fault_after < 0 || (*reads)++ < fault_after) return 0;
+    errno = EIO;
+    return 1;
+}
+#else
+#define sd_dir_fault_arm(path) (-1)
+#define sd_dir_fault_due(fault_after, reads) 0
+#endif
+
 #ifdef _WIN32
 static wchar_t *sd_wide_path(const char *path) {
     int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
@@ -537,26 +595,37 @@ static wchar_t *sd_wide_path(const char *path) {
 
 typedef struct SdHostDir {
     _WDIR *d;
+    int error;                      /* errno of a read that failed, 0 */
+    int fault_after, reads;         /* the test seam above */
     char name[MAX_PATH * 3 + 1];
 } SdHostDir;
 
 static int sd_host_dir_open(SdHostDir *h, const char *path) {
     wchar_t *wpath = sd_wide_path(path);
+    h->error = 0;
+    h->fault_after = sd_dir_fault_arm(path);
+    h->reads = 0;
     h->d = wpath ? _wopendir(wpath) : NULL;
     free(wpath);
     return h->d != NULL;
 }
 
 /* The next entry's name in UTF-8; a name that is not valid UTF-16 names no file a UTF-8 path
- * can reach and is passed over. NULL at the end. */
+ * can reach and is passed over. NULL at the end, or with h->error set when the read fails:
+ * MinGW's _wreaddir clears errno and leaves it 0 at the end of the directory
+ * (ERROR_NO_MORE_FILES), and leaves the CRT's errno for any other failure. */
 static const char *sd_host_dir_next(SdHostDir *h) {
-    struct _wdirent *de;
-    while ((de = _wreaddir(h->d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct _wdirent *de = sd_dir_fault_due(h->fault_after, &h->reads) ? NULL : _wreaddir(h->d);
+        if (!de) {
+            h->error = errno;
+            return NULL;
+        }
         if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, de->d_name, -1, h->name,
                                 (int)sizeof(h->name), NULL, NULL) > 0)
             return h->name;
     }
-    return NULL;
 }
 
 static void sd_host_dir_close(SdHostDir *h) {
@@ -577,15 +646,24 @@ static int sd_host_stat(const char *path, int *is_dir, int64_t *mtime) {
 #else
 typedef struct SdHostDir {
     DIR *d;
+    int error;                      /* errno of a read that failed, 0 */
+    int fault_after, reads;         /* the test seam above */
 } SdHostDir;
 
 static int sd_host_dir_open(SdHostDir *h, const char *path) {
+    h->error = 0;
+    h->fault_after = sd_dir_fault_arm(path);
+    h->reads = 0;
     h->d = opendir(path);
     return h->d != NULL;
 }
 
+/* The next entry's name. NULL at the end, or with h->error set when the read fails: readdir
+ * returns NULL for both and sets errno only for a failure. */
 static const char *sd_host_dir_next(SdHostDir *h) {
-    struct dirent *de = readdir(h->d);
+    errno = 0;
+    struct dirent *de = sd_dir_fault_due(h->fault_after, &h->reads) ? NULL : readdir(h->d);
+    if (!de) h->error = errno;
     return de ? de->d_name : NULL;
 }
 
@@ -636,6 +714,11 @@ static int savedata_sorted_names(const char *dir, char ***names_out, size_t *cou
         if (!copy) { ok = 0; break; }
         memcpy(copy, entry, len + 1u);
         names[count++] = copy;
+    }
+    if (ok && d.error) {
+        fprintf(stderr, "savedata: reading the directory %s failed after %zu names (errno=%d); "
+                "refusing a short listing\n", dir, count, d.error);
+        ok = 0;
     }
     sd_host_dir_close(&d);
     if (!ok) {
@@ -937,6 +1020,7 @@ static int sd_content(SavedataDir *d, const char *name, SdContent *c) {
  * volume. One fault step. */
 static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, uint32_t n,
                         int64_t mtime, int *nospace) {
+    sr_savestate_user_write("savedata-write");
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if ((n > 0 && !data) || !path_sanitize(name)) return 0;
@@ -985,6 +1069,7 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
  * is refused) and checked to be in this very directory; POSIX: sr_cd_rename_file_ex. One fault
  * step. */
 static int sd_rename(SavedataDir *d, const char *from, const char *to, int replace) {
+    sr_savestate_user_write("savedata-rename");
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(from) || !path_sanitize(to)) return 0;
@@ -1055,6 +1140,7 @@ static int sd_rename(SavedataDir *d, const char *from, const char *to, int repla
  * is deleted too where the host allows it (FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE): a
  * member a game made read-only must not leave its previous version stuck. One fault step. */
 static int sd_delete(SavedataDir *d, const char *name) {
+    sr_savestate_user_write("savedata-delete");
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(name)) return 0;
@@ -1273,6 +1359,12 @@ static int sd_scan(SavedataDir *d, char names[][40], int cap, int *has_prev) {
         const size_t len = strlen(entry);
         if (n < cap && len < 40u) memcpy(names[n++], entry, len + 1u);
         else n = cap + 1;               /* more than the scan holds: the caller fails closed */
+    }
+    if (dd.error) {
+        /* A short scan could miss a stage or prev file, so it is no scan (#3408). */
+        fprintf(stderr, "savedata: reading the directory %s failed (errno=%d); its bookkeeping "
+                "files cannot be checked\n", d->dir, dd.error);
+        n = -1;
     }
     sd_host_dir_close(&dd);
     return n;
@@ -1713,7 +1805,21 @@ static int64_t savedata_guest_unix_seconds(void) {
  * an instant in seconds since 1970-01-01 UTC, in the console's local time. The civil date is
  * computed here (days-from-civil inverse), not by the host's localtime, which applies the host
  * process's zone. */
-static void put_psp_time(uint32_t addr, int64_t unix_seconds) {
+typedef struct {
+    int64_t year, month, day, hour, minute, second;   /* all 0 when the year does not fit 16 bits */
+} SdCivilTime;
+
+/* Years 0 to 65535 lie within about 2.1e12 seconds of 1970 and a zone offset within 1.3e11
+ * (32-bit minutes), so any time beyond 1e13 seconds already maps to the zero date. A host file
+ * system that stores 64-bit seconds (tmpfs, btrfs) can report one near INT64_MIN or INT64_MAX;
+ * answering it here keeps the offset addition and the negation below inside int64_t (#3426). */
+#define SD_CIVIL_SECONDS_LIMIT 10000000000000ll
+
+static void sd_civil_time(int64_t unix_seconds, SdCivilTime *c) {
+    if (unix_seconds > SD_CIVIL_SECONDS_LIMIT || unix_seconds < -SD_CIVIL_SECONDS_LIMIT) {
+        memset(c, 0, sizeof(*c));
+        return;
+    }
     int64_t t = unix_seconds + (int64_t)sr_savedata_console_offset_minutes() * 60;
     int64_t days = t >= 0 ? t / 86400 : -((-t + 86399) / 86400);
     int64_t secs = t - days * 86400;
@@ -1727,10 +1833,21 @@ static void put_psp_time(uint32_t addr, int64_t unix_seconds) {
     int64_t month = mp < 10 ? mp + 3 : mp - 9;
     int64_t year = yoe + era * 400 + (month <= 2);
     if (year < 0 || year > 0xffff) year = 0, month = 0, day = 0, secs = 0;
-    MEM_W16(addr + 0, (uint16_t)year);
-    MEM_W16(addr + 2, (uint16_t)month); MEM_W16(addr + 4, (uint16_t)day);
-    MEM_W16(addr + 6, (uint16_t)(secs / 3600)); MEM_W16(addr + 8, (uint16_t)(secs / 60 % 60));
-    MEM_W16(addr + 10, (uint16_t)(secs % 60)); MEM_W32(addr + 12, 0);
+    c->year = year;
+    c->month = month;
+    c->day = day;
+    c->hour = secs / 3600;
+    c->minute = secs / 60 % 60;
+    c->second = secs % 60;
+}
+
+static void put_psp_time(uint32_t addr, int64_t unix_seconds) {
+    SdCivilTime c;
+    sd_civil_time(unix_seconds, &c);
+    MEM_W16(addr + 0, (uint16_t)c.year);
+    MEM_W16(addr + 2, (uint16_t)c.month); MEM_W16(addr + 4, (uint16_t)c.day);
+    MEM_W16(addr + 6, (uint16_t)c.hour); MEM_W16(addr + 8, (uint16_t)c.minute);
+    MEM_W16(addr + 10, (uint16_t)c.second); MEM_W32(addr + 12, 0);
 }
 
 /* The three ScePspDateTime fields of a listing entry (created, accessed, modified), all one
@@ -2353,6 +2470,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
  * unsafe by-name fallback -- it gets SR_CD_UNSUPPORTED_HOST and deletes
  * nothing. See vfs_contained.h for the per-backend anchoring proofs. */
 static uint32_t do_delete(const char *game, const char *save) {
+    sr_savestate_user_write("savedata-delete");
     char rel[SR_CD_REL_MAX], dir[PATH_MAX];
     if (!save_rel(rel, sizeof(rel), game, save) || !save_dir(dir, sizeof(dir), game, save))
         return ERR_DELETE_NO_DATA;
@@ -2388,6 +2506,7 @@ static uint32_t do_delete(const char *game, const char *save) {
 
 /* ERASE/ERASESECURE: remove just the named data file inside the save dir (PPSSPP DeleteData). */
 static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
+    sr_savestate_user_write("savedata-erase");
     char rel[SR_CD_REL_MAX], dir[PATH_MAX], fileName[16];
     rd_cstr(param + SDP_fileName, fileName, SDP_FILENAME_CAP);
     if (!fileName[0] || !path_sanitize(fileName) || savedata_is_reserved_name(fileName))
@@ -2484,7 +2603,14 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
     const char **rows = NULL;
     int64_t *times = NULL;
     size_t gl = strlen(game);
-    if (gl && savedata_sorted_names(root, &names, &name_count) && name_count) {
+    /* No PSP/SAVEDATA is no save at all. One that is there, or may be, but cannot be listed in
+     * full is an access error, never a shorter list (#3408); the game's buffers are untouched. */
+    if (gl && !savedata_sorted_names(root, &names, &name_count) && save_dir_state(root) != 0) {
+        fprintf(stderr, "savedata: LIST refused: the save folder %s could not be listed in full\n",
+                root);
+        return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+    }
+    if (name_count) {
         rows = (const char **)calloc(name_count, sizeof(*rows));
         times = (int64_t *)calloc(name_count, sizeof(*times));
         if (!rows || !times) {
@@ -2697,15 +2823,20 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
             uint64_t used = 0;
             char **names = NULL;
             size_t name_count = 0;
-            if (savedata_sorted_names(dir, &names, &name_count)) {
-                for (size_t i = 0; i < name_count; i++) {
-                    uint64_t fsize = 0;
-                    if (!path_sanitize(names[i]) || !host_file_stat(dir, names[i], &fsize, NULL))
-                        continue;
-                    used += (fsize + CLUSTER - 1) / CLUSTER * CLUSTER;
-                }
-                free_names(names, name_count);
+            /* A save that cannot be listed in full has no known size: an access error, as for
+             * one that cannot be settled, never the size of the files read so far (#3408). */
+            if (!savedata_sorted_names(dir, &names, &name_count)) {
+                fprintf(stderr, "savedata: SIZES refused: the save folder %s could not be listed "
+                        "in full\n", dir);
+                return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
             }
+            for (size_t i = 0; i < name_count; i++) {
+                uint64_t fsize = 0;
+                if (!path_sanitize(names[i]) || !host_file_stat(dir, names[i], &fsize, NULL))
+                    continue;
+                used += (fsize + CLUSTER - 1) / CLUSTER * CLUSTER;
+            }
+            free_names(names, name_count);
             MEM_W32(msData + 36, (uint32_t)(used / CLUSTER));
             MEM_W32(msData + 40, (uint32_t)(used / 0x400));
             wr_fixed(msData + 44, "", 8);
@@ -2965,39 +3096,12 @@ typedef struct {
     int keep_previous;      /* an automatic LISTSAVE onto an existing save keeps what it replaces */
 } SaveChoice;
 
-/* Resolve the effective saveName (PPSSPP SavedataParam::SetPspParam and GetSaveName).
- *
- * A saveName of "<>" is the empty name. Only the list modes read saveNameList: the dialog lists
- * one row per entry in list order, LISTSAVE keeping the entries that have no save yet and
- * LISTLOAD/LISTDELETE dropping them, and a "<>" entry stands for the first save of this game,
- * in sorted directory order, that the list does not already hold. The cursor starts on the row
- * the focus field names.
- *
- * There is no savedata list UI, so a person cannot move the cursor. SR_SAVEDATA_LIST_SELECT
- * picks for them: a saveName chooses that row, CANCEL (or a name that is not a row) cancels.
- * Without it:
- *  - LISTLOAD loads the focus row, as a person pressing X at once would;
- *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
- *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
- *  - LISTDELETE cancels: no save is deleted that nobody chose.
- * Every selection is logged. A list mode whose list is absent or empty, or a LISTSAVE list that
- * yields no row, uses saveName. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed
- * save (the dialog's "There is no data"), or an unreadable list. */
-static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
-                             char *save, int cap, SaveChoice *choice) {
-    memset(choice, 0, sizeof(*choice));
-    rd_cstr(param + SDP_saveName, save, cap);
-    const int isList = (mode == SD_LISTLOAD || mode == SD_LISTSAVE || mode == SD_LISTDELETE);
-    if (!strcmp(save, "<>")) {
-        save[0] = 0;
-        if (!isList)
-            fprintf(stderr, "savedata: mode %" PRIu32 ": saveName \"<>\" is the empty name: the save "
-                    "named by the game name alone\n", mode);
-    }
-    uint32_t list = MEM_R32(param + SDP_saveNameList);
-    if (!isList || !list) return 0;
-
-    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+/* The rows of a list-mode dialog (the rule is resolve_save's, below): `*entries_out` counts the
+ * saveNameList names read, `*count_out` the rows they give. Returns 0, the mode's parameter
+ * error when a list entry is not readable, or its access error when a "<>" entry needs a save
+ * folder that cannot be listed in full. */
+static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, SaveListRow *rows,
+                               size_t *count_out, size_t *entries_out) {
     size_t count = 0, entries = 0;
     char **names = NULL;
     size_t name_count = 0;
@@ -3017,6 +3121,14 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
         if (!ent[0]) break;
         if (!strcmp(ent, "<>")) {
             if (!names_read) names_read = savedata_sorted_names(root, &names, &name_count) ? 1 : -1;
+            /* "<>" names a save only a full listing can find: a save folder that is there, or
+             * may be, but cannot be listed in full is the mode's access error, not a missing
+             * row (#3408). No PSP/SAVEDATA has no save for it. */
+            if (names_read < 0 && save_dir_state(root) != 0) {
+                fprintf(stderr, "savedata: list mode %" PRIu32 " refused: the save folder %s could "
+                        "not be listed in full for the \"<>\" entry\n", mode, root);
+                return savedata_access_error(mode);
+            }
             size_t gl = strlen(game);
             for (size_t i = 0; names_read > 0 && gl && i < name_count; i++) {
                 const char *name = names[i];
@@ -3034,7 +3146,59 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
         if (rows[count].exists || mode == SD_LISTSAVE) count++;
     }
     free_names(names, name_count);
-    if (!entries) return 0;
+    *count_out = count;
+    *entries_out = entries;
+    return 0;
+}
+
+/* Resolve the effective saveName (PPSSPP SavedataParam::SetPspParam and GetSaveName).
+ *
+ * A saveName of "<>" is the empty name. Only the list modes read saveNameList: the dialog lists
+ * one row per entry in list order, LISTSAVE keeping the entries that have no save yet and
+ * LISTLOAD/LISTDELETE dropping them, and a "<>" entry stands for the first save of this game,
+ * in sorted directory order, that the list does not already hold. The cursor starts on the row
+ * the focus field names.
+ *
+ * This is the path with nobody at the window (a hidden, headless or automated run). A person's
+ * choice on the in-window list never comes through here: it acts on the list as it was opened
+ * (sr_savedata_execute_list_choice, below). Here SR_SAVEDATA_LIST_SELECT picks: a saveName
+ * chooses that row, CANCEL (or a name that is not a row) cancels. Without it:
+ *  - LISTLOAD loads the focus row, as a person pressing X at once would;
+ *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
+ *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
+ *  - LISTDELETE cancels: no save is deleted that nobody chose.
+ * Every selection is logged. LISTLOAD or LISTSAVE whose list is absent or empty, or a LISTSAVE
+ * list that yields no row, uses saveName. A LISTDELETE whose list is absent or empty lists
+ * saveName's save as its one row, so it too cancels unless SR_SAVEDATA_LIST_SELECT names that
+ * save. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed save (the dialog's "There
+ * is no data"), or an unreadable list. */
+static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
+                             char *save, int cap, SaveChoice *choice) {
+    memset(choice, 0, sizeof(*choice));
+    rd_cstr(param + SDP_saveName, save, cap);
+    const int isList = (mode == SD_LISTLOAD || mode == SD_LISTSAVE || mode == SD_LISTDELETE);
+    if (!strcmp(save, "<>")) {
+        save[0] = 0;
+        if (!isList)
+            fprintf(stderr, "savedata: mode %" PRIu32 ": saveName \"<>\" is the empty name: the save "
+                    "named by the game name alone\n", mode);
+    }
+    if (!isList) return 0;
+    uint32_t list = MEM_R32(param + SDP_saveNameList);
+
+    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+    size_t count = 0, entries = 0;
+    const uint32_t refused = list ? save_list_rows(list, mode, game, rows, &count, &entries) : 0u;
+    if (refused) return refused;
+    if (!entries) {
+        if (mode != SD_LISTDELETE) return 0;
+        /* A LISTDELETE with no list has saveName's save as its one row, as the in-window list
+         * shows it (sr_savedata_list_rows), and the rules below decide it like any listed row
+         * (#3473). With no save directory there, the delete runs and finds nothing to delete. */
+        save_list_add(&rows[0], game, save);
+        if (!rows[0].exists) return 0;
+        count = 1;
+    }
 
     static const char *const mode_names[] = { "LISTLOAD", "LISTSAVE", "LISTDELETE" };
     const char *mode_name = mode_names[mode - SD_LISTLOAD];
@@ -3145,16 +3309,158 @@ static uint32_t savedata_dispatch(uint32_t param, uint32_t size, uint32_t mode, 
     }
 }
 
-/* size is the parameter block's own size word, one of the three versions InitStart accepts
- * (0x5c8, 0x5dc, 0x600; pspautotests e2d098fc): nothing past it is read or written. The whole
- * operation runs under the root lock (savedata_lock). */
-uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
-    if (!param || (size != 0x5c8u && size != 0x5dcu && size != 0x600u) ||
-        !sr_guest_span_readable(param, size) || !sr_guest_span_writable(param, size)) return 0x80110381u;
-    uint32_t mode = MEM_R32(param + SDP_mode);
-    char game[16], save[24];
-    SaveChoice choice;
+/* A save's title for the in-window list: PARAM.SFO SAVEDATA_TITLE, else TITLE, as UTF-8 with
+ * control characters as spaces; "" when the save has neither or the text is not UTF-8. A title
+ * longer than the row's field keeps its whole characters that fit. */
+static void save_list_title(const char *dir, char *out, size_t cap) {
+    static const char *const keys[] = { "SAVEDATA_TITLE", "TITLE" };
+    uint32_t n = 0;
+    out[0] = '\0';
+    uint8_t *b = sfo_read(dir, &n);
+    if (!b) return;
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]) && !out[0]; k++) {
+        uint16_t fmt;
+        const uint8_t *val;
+        uint32_t len;
+        if (!sfo_find(b, n, keys[k], &fmt, &val, &len) || fmt != 0x0204) continue;
+        size_t used = 0;
+        int valid = 1;
+        uint32_t i = 0;
+        while (i < len && val[i]) {
+            const uint8_t c = val[i];
+            const uint32_t more = c < 0x80u ? 0u : (c & 0xE0u) == 0xC0u ? 1u
+                                : (c & 0xF0u) == 0xE0u ? 2u : (c & 0xF8u) == 0xF0u ? 3u : 4u;
+            if (more == 4u || more >= len - i) {      /* a stray byte, or a sequence cut short */
+                valid = 0;
+                break;
+            }
+            for (uint32_t j = 1; j <= more; j++)
+                if ((val[i + j] & 0xC0u) != 0x80u) valid = 0;
+            if (!valid || used + more + 2u > cap) break;
+            out[used++] = c < 0x20u ? ' ' : (char)c;
+            for (uint32_t j = 1; j <= more; j++) out[used++] = (char)val[i + j];
+            i += more + 1u;
+        }
+        out[valid ? used : 0] = '\0';
+    }
+    free(b);
+}
+
+/* ---- the in-window list acts on what it showed (#3389) -----------------------------------------
+ * The list stays open for as long as the person takes, and the game keeps running under it. So
+ * everything a choice depends on is captured when the list opens: the mode, the game name, the
+ * rows and whether each held a save, and the bytes of the parameter block and of the
+ * saveNameList. A choice is then carried out from this snapshot, never from a second reading of
+ * the guest's words (sr_savedata_execute_list_choice). */
+#define SAVEDATA_PARAM_MAX 0x600u
+typedef struct {
+    int open;
+    uint32_t param, size, mode;
+    char game[16];
+    size_t count;
+    SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+    uint8_t block[SAVEDATA_PARAM_MAX];                 /* the block, `size` bytes */
+    uint32_t list;                                     /* saveNameList, or 0 */
+    uint32_t list_bytes;                               /* its entries, the "" that ends them included */
+    uint8_t list_raw[(SAVEDATA_MAX_FILE_ENTRIES + 1u) * SAVEDATA_LIST_ENTRY];
+} SaveListSnapshot;
+static SaveListSnapshot s_list_open;
+
+/* Whether the guest's block and list still hold the bytes the list was opened on. */
+static int save_list_unchanged(const SaveListSnapshot *snap) {
+    if (!sr_guest_span_readable(snap->param, snap->size)) return 0;
+    for (uint32_t i = 0; i < snap->size; i++)
+        if (MEM_R8(snap->param + i) != snap->block[i]) return 0;
+    if (!snap->list_bytes) return 1;
+    if (!sr_guest_span_readable(snap->list, snap->list_bytes)) return 0;
+    for (uint32_t i = 0; i < snap->list_bytes; i++)
+        if (MEM_R8(snap->list + i) != snap->list_raw[i]) return 0;
+    return 1;
+}
+
+/* The rows of a list-mode dialog a person can choose from, for the in-window list (dialog_ui.h):
+ * the same rows, in the same order, with the cursor on the same row as the operation itself
+ * would use (resolve_save). A list dialog whose saveNameList is absent or empty would act on
+ * saveName; with a person at the window it shows that one save as its only row, so a delete or
+ * an overwrite there is asked about like any other (LISTLOAD and LISTDELETE only when the save
+ * exists). Returns the number of rows written to `out` (at most `max`), with the mode in
+ * *mode_out (4 LISTLOAD, 5 LISTSAVE, 6 LISTDELETE) and the focus row in *focus_out, and keeps
+ * the snapshot the choice will act on. 0 when there is nothing to choose and the operation
+ * should simply run: another mode, no row, an unreadable block or list, SR_SAVEDATA_LIST_SELECT
+ * set, or the Memory Stick busy (the operation then reports that itself). Reads the Memory
+ * Stick under the root lock; writes nothing to the guest. */
+int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, SaveListEntry *out,
+                          int max, int *focus_out) {
+    SaveListSnapshot *snap = &s_list_open;
+    snap->open = 0;
+    if (!param || !out || max <= 0 || (size != 0x5c8u && size != 0x5dcu && size != 0x600u) ||
+        !sr_guest_span_readable(param, size)) return 0;
+    const uint32_t mode = MEM_R32(param + SDP_mode);
+    if (mode != SD_LISTLOAD && mode != SD_LISTSAVE && mode != SD_LISTDELETE) return 0;
+    const uint32_t list = MEM_R32(param + SDP_saveNameList);
+    const char *select = getenv("SR_SAVEDATA_LIST_SELECT");
+    if ((select && *select) || s_sd_flight.active) return 0;
+    char game[16], save[24], dir[PATH_MAX];
     rd_cstr(param + SDP_gameName, game, 14);
+    rd_cstr(param + SDP_saveName, save, 21);
+    if (!strcmp(save, "<>")) save[0] = 0;
+    const int lock = savedata_lock(0);
+    if (lock == SD_LOCK_BUSY) return 0;
+    size_t count = 0, entries = 0;
+    const uint32_t refused = list ? save_list_rows(list, mode, game, snap->rows, &count, &entries) : 0u;
+    if (!refused && !entries) {
+        /* No list: the one save the operation would act on is the list. */
+        save_list_add(&snap->rows[0], game, save);
+        count = snap->rows[0].exists || mode == SD_LISTSAVE ? 1u : 0u;
+    }
+    if (refused || !count) {
+        savedata_unlock(lock);
+        return 0;
+    }
+    if (count > (size_t)max) count = (size_t)max;
+    const uint32_t focus = SDP_focus + 4u <= size ? MEM_R32(param + SDP_focus) : FOCUS_NAME;
+    for (size_t i = 0; i < count; i++) {
+        SaveListEntry *e = &out[i];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->name, sizeof(e->name), "%s", snap->rows[i].name);
+        e->exists = snap->rows[i].exists;
+        if (!e->exists || !save_dir(dir, sizeof(dir), game, snap->rows[i].name)) continue;
+        save_list_title(dir, e->title, sizeof(e->title));
+        SdCivilTime c;
+        sd_civil_time(snap->rows[i].time, &c);
+        if (c.year)
+            snprintf(e->when, sizeof(e->when), "%04d-%02d-%02d %02d:%02d", (int)c.year, (int)c.month,
+                     (int)c.day, (int)c.hour, (int)c.minute);
+    }
+    savedata_unlock(lock);
+    /* The snapshot. A list longer than the dialog can hold, or one that stops being readable,
+     * opens no list: the operation runs as it does with nobody at the window. */
+    const uint32_t list_bytes = entries
+        ? (uint32_t)(entries < SAVEDATA_MAX_FILE_ENTRIES ? entries + 1u : entries) * SAVEDATA_LIST_ENTRY : 0u;
+    if (list_bytes && !sr_guest_span_readable(list, list_bytes)) return 0;
+    for (uint32_t i = 0; i < size; i++) snap->block[i] = MEM_R8(param + i);
+    for (uint32_t i = 0; i < list_bytes; i++) snap->list_raw[i] = MEM_R8(list + i);
+    snap->param = param;
+    snap->size = size;
+    snap->mode = mode;
+    snprintf(snap->game, sizeof(snap->game), "%s", game);
+    snap->count = count;
+    snap->list = list_bytes ? list : 0u;
+    snap->list_bytes = list_bytes;
+    snap->open = 1;
+    *mode_out = mode;
+    *focus_out = (int)save_list_focus(snap->rows, count, focus, save);
+    return (int)count;
+}
+
+/* One savedata operation under the root lock (savedata_lock). `chosen` is the row a person chose
+ * on the in-window list, already checked against the list as it was opened; NULL resolves the
+ * save from the block (resolve_save). `chosen_held_save` says whether that row held a save
+ * when the person chose it. */
+static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const char *game,
+                             const char *chosen, int chosen_held_save) {
+    char save[24];
+    SaveChoice choice;
     const int writes = mode == SD_AUTOSAVE || mode == SD_SAVE || mode == SD_LISTSAVE ||
                        mode == SD_MAKEDATA || mode == SD_MAKEDATASECURE ||
                        mode == SD_WRITEDATA || mode == SD_WRITEDATASECURE;
@@ -3173,13 +3479,95 @@ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
     s_sd_flight.owner = sched_current_uid();
     s_sd_flight.mode = mode;
     s_sd_flight.lock = lock;
-    uint32_t r = resolve_save(param, size, mode, game, save, 21, &choice);
+    uint32_t r = 0;
+    if (chosen) {
+        char dir[PATH_MAX];
+        memset(&choice, 0, sizeof(choice));
+        snprintf(save, sizeof(save), "%s", chosen);
+        /* The person confirmed an overwrite only for a row that showed a save. A row that was
+         * empty then and holds one now was filled behind the list: the version this save
+         * replaces is kept, as for a save nobody was asked about. */
+        if (mode == SD_LISTSAVE && !chosen_held_save && save_dir(dir, sizeof(dir), game, save) &&
+            dir_exists(dir))
+            choice.keep_previous = 1;
+    } else {
+        r = resolve_save(param, size, mode, game, save, 21, &choice);
+    }
     if (sdlog()) fprintf(stderr, "savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
     if (!r) r = choice.cancel ? SAVEDATA_DIALOG_RESULT_CANCEL
                               : savedata_dispatch(param, size, mode, game, save, &choice);
     memset(&s_sd_flight, 0, sizeof(s_sd_flight));
     savedata_unlock(lock);
     return r;
+}
+
+/* size is the parameter block's own size word, one of the three versions InitStart accepts
+ * (0x5c8, 0x5dc, 0x600; pspautotests e2d098fc): nothing past it is read or written. The whole
+ * operation runs under the root lock (savedata_lock). */
+uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
+    if (!param || (size != 0x5c8u && size != 0x5dcu && size != 0x600u) ||
+        !sr_guest_span_readable(param, size) || !sr_guest_span_writable(param, size)) return 0x80110381u;
+    const uint32_t mode = MEM_R32(param + SDP_mode);
+    char game[16];
+    rd_cstr(param + SDP_gameName, game, 14);
+    return savedata_run(param, size, mode, game, NULL, 0);
+}
+
+/* Carry out what a person chose on the in-window list: `name` is the row's saveName, or NULL
+ * for a cancel. The mode, the game name and the row come from the snapshot taken when the list
+ * opened (sr_savedata_list_rows), never from the block as it is now.
+ *
+ *  - A cancel finishes CANCEL before anything of the guest's is read.
+ *  - A name that was not a row of that list finishes CANCEL.
+ *  - A block or a saveNameList whose bytes differ from the snapshot finishes CANCEL, named on
+ *    stderr, and nothing is loaded, saved or deleted. The operation still takes its buffers,
+ *    sizes and texts from the block, so a block that changed under the dialog no longer
+ *    describes what the person was shown and confirmed; a cancel changes nothing on the Memory
+ *    Stick and is an answer every title already handles. What a PSP does with a block rewritten
+ *    during the dialog is UNMEASURED.
+ *
+ * So a cancel is always a cancel, and a load never becomes a delete or an overwrite, whatever
+ * the guest writes while the list is open. */
+uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const char *name) {
+    static SaveListSnapshot snap;                      /* scheduler thread only, like the dialog */
+    static const char *const mode_names[] = { "LISTLOAD", "LISTSAVE", "LISTDELETE" };
+    snap = s_list_open;
+    s_list_open.open = 0;                              /* a choice is for one operation only */
+    if (!snap.open || snap.param != param || snap.size != size) {
+        fprintf(stderr, "savedata: a list choice arrived with no open list for block 0x%08" PRIx32
+                "; cancelled\n", param);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    const char *mode_name = mode_names[snap.mode - SD_LISTLOAD];
+    if (!name) {
+        fprintf(stderr, "savedata: %s cancelled on the in-window list (%zu rows)\n", mode_name,
+                snap.count);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    size_t chosen = snap.count;
+    for (size_t i = 0; i < snap.count; i++)
+        if (!strcmp(snap.rows[i].name, name)) chosen = i;
+    if (chosen == snap.count) {
+        fprintf(stderr, "savedata: %s cancelled: '%s' was not a row of the list\n", mode_name, name);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    if (!sr_guest_span_writable(param, size) || !save_list_unchanged(&snap)) {
+        fprintf(stderr, "savedata: %s cancelled: the game changed its parameter block or save list "
+                "while the list was open (mode word now %" PRIu32 "); nothing is loaded, saved or "
+                "deleted\n", mode_name,
+                sr_guest_span_readable(param, size) ? MEM_R32(param + SDP_mode) : 0u);
+        return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
+    fprintf(stderr, "savedata: %s list of %zu rows: the person chose row %zu '%s'%s\n", mode_name,
+            snap.count, chosen, snap.rows[chosen].name,
+            snap.mode == SD_LISTSAVE && snap.rows[chosen].exists ? " and confirmed the overwrite"
+                : snap.mode == SD_LISTDELETE ? " and confirmed the delete" : "");
+    /* The operation can hand the CPU to another thread (savedata_preempt_point): it works on
+     * its own copies, not on the static snapshot. */
+    char game[16], save[24];
+    snprintf(game, sizeof(game), "%s", snap.game);
+    snprintf(save, sizeof(save), "%s", snap.rows[chosen].name);
+    return savedata_run(param, size, snap.mode, game, save, snap.rows[chosen].exists);
 }
 
 /* Internal callers pass a full-sized (0x600-byte) block. */

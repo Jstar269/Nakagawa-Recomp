@@ -4,6 +4,8 @@
 from pathlib import Path
 import tempfile
 import sys
+import time
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -691,34 +693,109 @@ class TestHistoryAudit(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "batch-check failed"):
                     history_audit.audit_large_blobs(root, size_threshold=1, raw_objects=listing)
 
-    def test_short_cat_file_output_fails_the_audit(self):
-        # A cat-file --batch that dies partway leaves short output; the scan stopped
-        # there and reported what it had read as the whole history.
+    def test_blob_scan_memory_is_bounded_by_blob_size(self):
+        mib = 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_git(["init", "-q"], cwd=root, check=True, capture_output=True)
+            for revision in range(16):
+                # Distinct one-MiB blobs. Only the oldest revision triggers a finding.
+                prefix = b"\x7fELF" if revision == 0 else b"data"
+                data = prefix + bytes([revision]) + bytes(mib - len(prefix) - 1)
+                (root / "payload.dat").write_bytes(data)
+                run_git(["add", "payload.dat"], cwd=root, check=True)
+                run_git(["commit", "-qm", f"fixture {revision}"], cwd=root, check=True)
+            tracemalloc.start()
+            try:
+                findings = history_audit.audit_history_blob_contents(root, private_roots=())
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+        self.assertEqual([(f.code, f.path) for f in findings], [("HISTORICAL_BLOB_MAGIC", "payload.dat")])
+        self.assertLess(peak, 8 * mib, f"scanning 16 one-MiB blobs allocated {peak:,} bytes at peak")
+
+    def test_incomplete_or_invalid_cat_file_response_fails_the_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_git(("init", "-q"), cwd=root, check=True, capture_output=True)
-            for name in ("a.txt", "b.txt"):
-                (root / name).write_text(name + " synthetic\n", encoding="utf-8")
+            for name, body in (("a.txt", b"aaa"), ("b.txt", b"bbb")):
+                (root / name).write_bytes(body)
+            run_git(["add", "-A"], cwd=root, check=True)
+            run_git(["commit", "-qm", "fixture"], cwd=root, check=True)
+            blobs = history_audit._reachable_blob_ids(root)
+            first, second = blobs
+            first_frame = f"{first} blob 3\naaa\n".encode("ascii")
+            second_header = f"{second} blob 3\n".encode("ascii")
+            valid = first_frame + second_header + b"bbb\n"
+            real_popen = history_audit.subprocess.Popen
+
+            for response, exit_code, error in (
+                (first_frame, 0, f"did not return blob {second}"),
+                (first_frame + second_header + b"b", 0, f"returned 1 of 3 bytes of {second}"),
+                (valid[:-1], 0, f"omitted the separator after blob {second}"),
+                (first_frame + first_frame, 0, f"did not return blob {second}"),
+                (valid.replace(second_header, second_header.replace(b" blob ", b" tree ")), 0,
+                 f"did not return blob {second}"),
+                (valid + b"extra", 0, "returned output past the last requested blob"),
+                (valid, 1, "failed: batch fixture error"),
+                # A header cut off before its newline is not a header, even with three fields.
+                (first_frame + second_header[:-1], 0, f"did not return blob {second}"),
+                # An ID that shares only its abbreviation with the request names another object.
+                (valid.replace(second_header, second_header.replace(
+                    second.encode("ascii"),
+                    (second[:7] + ("1" if second[7] == "0" else "0") + second[8:]).encode("ascii"))), 0,
+                 f"did not return blob {second}"),
+                # A size too large to read is reported as git's fault, not as a crash.
+                (first_frame + f"{second} blob 99999999999999999999999\n".encode("ascii"), 0,
+                 f"returned an invalid size for {second}"),
+            ):
+                with self.subTest(error=error):
+                    def faulting_popen(argv, *args, response=response, exit_code=exit_code, **kwargs):
+                        if list(argv[-2:]) == ["cat-file", "--batch"]:
+                            argv = [sys.executable, "-c",
+                                    "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1])); "
+                                    "sys.stderr.write('batch fixture error'); sys.exit(int(sys.argv[2]))",
+                                    response.hex(), str(exit_code)]
+                        return real_popen(argv, *args, **kwargs)
+
+                    with mock.patch.object(history_audit.subprocess, "Popen", side_effect=faulting_popen):
+                        with self.assertRaisesRegex(RuntimeError, f"cat-file --batch {error}"):
+                            history_audit.audit_history_blob_contents(root)
+
+    def _audit_with_batch_output(self, script):
+        """Run the audit on a two-blob repository with ``cat-file --batch`` replaced by ``script``."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_git(("init", "-q"), cwd=root, check=True, capture_output=True)
+            for name, body in (("a.txt", b"aaa"), ("b.txt", b"bbb")):
+                (root / name).write_bytes(body)
             run_git(["add", "-A"], cwd=root, check=True)
             run_git(["commit", "-qm", "fixture"], cwd=root, check=True)
             real_popen = history_audit.subprocess.Popen
 
-            def truncating_popen(argv, *args, **kwargs):
-                proc = real_popen(argv, *args, **kwargs)
-                if list(argv[-2:]) != ["cat-file", "--batch"]:
-                    return proc
-                real_communicate = proc.communicate
+            def faulting_popen(argv, *args, **kwargs):
+                if list(argv[-2:]) == ["cat-file", "--batch"]:
+                    argv = [sys.executable, "-c", script]
+                return real_popen(argv, *args, **kwargs)
 
-                def communicate(data=None):
-                    out, err = real_communicate(data)
-                    return out[: len(out) // 2], err
-
-                proc.communicate = communicate  # type: ignore[method-assign]
-                return proc
-
-            with mock.patch.object(history_audit.subprocess, "Popen", side_effect=truncating_popen):
-                with self.assertRaisesRegex(RuntimeError, "cat-file --batch"):
+            with mock.patch.object(history_audit.subprocess, "Popen", side_effect=faulting_popen):
+                with self.assertRaisesRegex(RuntimeError, "cat-file --batch did not return blob") as caught:
                     history_audit.audit_history_blob_contents(root)
+            return caught.exception
+
+    def test_a_malformed_response_stops_git_instead_of_waiting_for_it(self):
+        # Git may still be writing when a bad header ends the read. The audit has to stop
+        # it, or the process context waits for a reader that has already given up.
+        started = time.monotonic()
+        self._audit_with_batch_output(
+            "import sys, time; sys.stdout.buffer.write(b'not a header\\n'); sys.stdout.flush(); time.sleep(30)")
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_a_header_read_is_bounded(self):
+        # A response with no newline must not be read whole into the header.
+        error = self._audit_with_batch_output("import sys; sys.stdout.buffer.write(b'x' * 100000)")
+        self.assertLess(len(str(error)), 1000)
 
     def test_blob_naming_a_private_root_is_a_finding(self):
         # private_roots were checked in commit messages only, so a historical blob naming

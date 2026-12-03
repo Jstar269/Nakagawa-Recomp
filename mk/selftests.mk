@@ -371,6 +371,31 @@ osk-overlay-selftest:
 		tests/native/osk_overlay_selftest.c src/rt/osk_overlay.c
 	$(BUILD_DIR)/osk_overlay_selftest$(EXE_EXT)
 
+# msgdialog-overlay-selftest - the in-window message dialog's state machine
+# (src/rt/msgdialog_overlay.c, imported from pataport with this test: src/rt/PROVENANCE.md): the
+# message copy and its cap, the options' buttons and default, cursor moves, Cross confirming,
+# Circle answering No (and doing nothing on an OK-only dialog), edge-based pad input, the PSP
+# button codes the answer carries, and the session the HLE dialog polls. Pure C with no window,
+# no SDL and no game data.
+native-core-tests: msgdialog-overlay-selftest
+msgdialog-overlay-selftest:
+	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+		-o $(BUILD_DIR)/msgdialog_overlay_selftest$(EXE_EXT) \
+		tests/native/msgdialog_overlay_selftest.c src/rt/msgdialog_overlay.c
+	$(BUILD_DIR)/msgdialog_overlay_selftest$(EXE_EXT)
+
+# dialog-ui-selftest - the in-window system dialogs' own rules (src/rt/dialog_ui.c, #3389): a
+# hidden or automated run never waits on a dialog, the save list chooser (moving, choosing a row,
+# cancelling, the overwrite and delete questions with the cursor on No), one press per pad
+# sample, the message dialog that refuses Circle, and the session the HLE dialogs poll. Pure C
+# with no window, no SDL and no game data.
+native-core-tests: dialog-ui-selftest
+dialog-ui-selftest:
+	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+		-o $(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT) \
+		tests/native/dialog_ui_selftest.c src/rt/dialog_ui.c src/rt/msgdialog_overlay.c
+	$(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT)
+
 # atrac3p-selftest — standalone ATRAC3+ decoder regression suite (PR-A,
 # src/rt/atrac3p/). Public checks are source-owned (create validation, NULL/
 # oversized/garbage rejection with the nb_samples=0 contract, a deterministic
@@ -556,6 +581,43 @@ ge-list-window-mutants: $(RT_GE_O)
 		if test $$result -eq 0; then cat $$bin.log; echo "list window mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "list window mutant $$m failed for another reason" >&2; exit 1; fi; \
 		echo "ge-list-window-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+native-core-tests: ge-aa-line-mutants
+
+# ge-aa-line-mutants — the selftest's antialiased-line cases (#3325, PSP-GE-AALINE-001) must kill
+# each SR_GE_AA_LINE_MUTANT in ge.c: 1 ignores ANTIALIASENABLE, 2 keeps the vertex alpha, 3 moves
+# the texel point the other way across the line, 4 moves a pixel centre on the line +1, 5 forces
+# bilinear filtering, 6 samples at the pixel's centre, 7 drops the size / 512 scale, 8 moves the
+# texel point along the line, 9 applies the coverage after the texture function, 10 measures the
+# distance to the line in float32 instead of on the 1/16 grid, 11 scales u by the texture's height,
+# 12 flips the side of a line drawn in reverse and 13 applies the coverage before flat shading
+# picks the alpha. Each builds its own ge.c object and binary in its own subdirectory and must fail
+# with its own message.
+ge-aa-line-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-aa-line-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
+		case $$m in \
+			1|2) kill="FAIL aa_line\[alpha-through\]: a coverage alpha is not the measured one";; \
+			3|5|8) kill="FAIL aa_line\[texel-nearest-through\]: a texel is not the measured one";; \
+			4) kill="FAIL aa_line\[texel-on-line\]: a texel is not the measured one";; \
+			6|7) kill="FAIL aa_line\[texel-bilinear\]: a bilinear texel is not the measured one";; \
+			10) kill="FAIL aa_line\[texel-diagonal\]: a texel is not the measured rule's";; \
+			11) kill="FAIL aa_line\[texel-256\]: a texel is not the measured one";; \
+			12) kill="FAIL aa_line\[texel-reverse\]: a texel is not the measured one";; \
+			13) kill="FAIL aa_line\[alpha-flat-shading\]: a coverage alpha is not the rule's";; \
+			*) kill="FAIL aa_line\[replace-rgba\]: a pixel's alpha after the texture function is not the measured one";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_AA_LINE_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "antialiased-line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "antialiased-line mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "ge-aa-line-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # ge-tnl-census-selftest -- why ge.c keeps its own T&L for a PRIM it could offer to the GPU T&L
@@ -827,7 +889,7 @@ hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HE
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
 		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(BUILD_DIR)/hle_thread_selftest.exe \
-		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
@@ -867,7 +929,7 @@ hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/t
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
 		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
@@ -907,7 +969,7 @@ $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE
 		-Wno-infinite-recursion -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign \
 		-I"$(PSP_ORACLE_SMOKE_DIR)" $(LDFLAGS) \
 		$(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o "$(PSP_ORACLE_SMOKE_EXE)" \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c \
@@ -994,36 +1056,40 @@ domain-mode-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 # armed with that checkpoint trigger from the start (this fixture has no thread table and no
 # refusals, which are read when a bundle is written); when the ring lost the last matching
 # checkpoint, the trigger it names for the next run keeps the first events after that
-# checkpoint. Exit code 0 = all hold.
+# checkpoint. Save states (#2146 stage 1): a child saves at frame 12 (SR_SAVESTATE_DIR) and plays
+# on; a fresh child loads the state (SR_LOADSTATE), is checked at frame 12 and plays on; both end
+# in the uninterrupted run's state with its checkpoint stream, a load chains into a second save,
+# and each save and load refusal is named. Exit code 0 = all hold.
+# The save-state children need a runtime identity (save states refuse a build without one): a
+# fixed one, so the test depends neither on git nor on the commit it runs at.
+NKSTATE_SELFTEST_BUILD_ID := 0123456789abcdef0123456789abcdef01234567
 nkstate-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/nkstate_selftest.exe \
-		-DNK_NKSTATE_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
+		-DNK_NKSTATE_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -DSR_BUILD_ID=\"$(NKSTATE_SELFTEST_BUILD_ID)\" \
 		tests/native/nkstate_selftest.c src/rt/nkstate.c src/rt/replay_checkpoint.c \
 		src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/domain_mode.c src/rt/stale_code.c \
 		src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c -lm
 	$(BUILD_DIR)/nkstate_selftest.exe
 
-# dispatch-isolation-selftest — executable proof that the TYPED dispatch binding a
-# title configuration owns (dispatch aliases) acts only where that configuration names
-# it. No game inputs needed; tests/native/dispatch_isolation_selftest.c
+# dispatch-isolation-selftest — executable proof that dispatch() treats every target by
+# the generic rules alone. No game inputs needed; tests/native/dispatch_isolation_selftest.c
 # #includes recomp.c and drives the real dispatch() entry point, asserting its observable
 # effect on CpuState.
 #
-# Same three-configuration matrix as sched-selftest, and for the same reason: the SAME
-# dispatch source is built against a generic, a fixture-A and a fixture-B configuration,
-# so a binding that leaked back into generic dispatch fails at least one of the three.
-# The two fixtures carry deliberately DISJOINT synthetic address families, so neither can
-# satisfy the other's expectations by coincidence. Exit code 0 = all invariants hold.
-DISPATCH_ISO_CONFIGS := generic fixture-a fixture-b
+# One configuration, the generic one. Until #363 removed the dispatch-alias collection this
+# was the same generic/fixture-a/fixture-b matrix as sched-selftest, because dispatch()
+# read a title binding. It reads none now, so a build against a title fixture would behave
+# exactly as the generic build and prove nothing; the selftest refuses such a build by name.
+# tools/test_title_runtime_config.py (DispatchReadsNoTitleConfiguration) fails when recomp.c
+# reads title configuration again: that change brings the fixture builds back, with a test
+# of its binding. Exit code 0 = all invariants hold.
+DISPATCH_ISO_CONFIGS := generic
 DISPATCH_ISO_MANIFEST_generic :=
-DISPATCH_ISO_MANIFEST_fixture-a := assets/titles/pspdev-phase5.json
-DISPATCH_ISO_MANIFEST_fixture-b := assets/titles/synthetic.json
 
 dispatch-isolation-selftest:
 	@$(foreach cfg,$(DISPATCH_ISO_CONFIGS),$(MAKE) --no-print-directory dispatch-isolation-selftest-one DISPATCH_ISO_CONFIG=$(cfg)$(NEWLINE)	)
 
-# One configuration of the matrix. The generated header lands in its own directory so the
-# three builds cannot share one.
+# One configuration. The generated header lands in a directory named for it.
 DISPATCH_ISO_CONFIG ?= generic
 DISPATCH_ISO_DIR := $(BUILD_DIR)/title-config/$(DISPATCH_ISO_CONFIG)
 DISPATCH_ISO_MANIFEST := $(DISPATCH_ISO_MANIFEST_$(DISPATCH_ISO_CONFIG))
@@ -1190,6 +1256,17 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # eviction drain, and submit-fail injects a failed queue submit, after which the backend records
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
+# Selected legs run under the Khronos validation layer with synchronization validation on
+# (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
+# read back while draws that bind its image are queued), and the dst-read and logic-op cells on
+# the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
+# finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
+# final layout transition), and the 4x snapshot points leg, whose destination snapshot copies the
+# layer tracks (#3552). Those legs also turn on the layer's shader-access heuristic, without which
+# newer layers do not check a draw's reads through its descriptors (the sampled targets here);
+# layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
+# without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
+# the same way, when SR_VULKAN_VALIDATION=1 is set for it (docs/DEBUGGING.md).
 GPU_COHERENCE_BIN := $(BUILD_DIR)/gpu_coherence_selftest.exe
 # One leg of gpu-coherence-selftest: the binary's output as it printed it, and every SKIP line it printed (a device
 # that refuses the interlock, supersampling or the twin returns exit 0 with that line) added to GPU_COHERENCE_SKIPS
@@ -1202,11 +1279,54 @@ GPU_COHERENCE_LEG = nk_leg() { echo "$(GPU_COHERENCE_BIN) $$*"; leg_rc=0; \
 	sed "s|^|  [$$*] |" >> "$(GPU_COHERENCE_SKIPS)"; return $$leg_rc; }; nk_leg
 GPU_COHERENCE_RUN = @$(GPU_COHERENCE_LEG)
 
+# GPU_COHERENCE_BIN's compile flags, its link flags, and its inputs in link order; the mutant families
+# below build from the same three, so their binaries cannot drift from it.
+GPU_COHERENCE_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
+	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
+GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS)
+GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
+	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
+
 $(GPU_COHERENCE_BIN): shader-verify $(RT_GE_O)
-	$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(GPU_COHERENCE_BIN) \
-		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
+	$(CC) $(GPU_COHERENCE_CFLAGS) $(GPU_COHERENCE_LDFLAGS) -o $(GPU_COHERENCE_BIN) $(GPU_COHERENCE_LINK_INPUTS) $(LIBS)
+
+# The mutant families that build one binary per mutant (gpu-coherence-selftest-snapbar-mutants,
+# gpu-dst-read-mutants, gpu-stencil-once-mutants, gpu-logic-op-mutants, gpu-line-mutants) link what
+# GPU_COHERENCE_BIN links, in its order, and each switches on a macro only GPU_COHERENCE_MUTANT_TU
+# reads. So a family compiles the other sources once and each mutant compiles that one file with its
+# macro: the other sources were about half of every mutant's build, again for each of 44 mutants.
+# nk_mutant_objects MACRO DIR stops by name unless GPU_COHERENCE_MUTANT_TU is the only C source,
+# header or .inc file under src/, tests/native/ and third_party/ that names MACRO (so a .inc file
+# only GPU_COHERENCE_MUTANT_TU includes is refused too: the guard reads files, not includes), then
+# compiles each other source into DIR,
+# replacing the object an earlier run left; DIR's name says mutant, so the C coverage collection
+# skips its notes files as it skips a mutant's own. nk_mutant_link BIN DIR MACRO=VALUE compiles
+# GPU_COHERENCE_MUTANT_TU with the macro into BIN.o and links BIN from the objects it names.
+GPU_COHERENCE_MUTANT_TU := src/rt/gpu_sdl3vk/ge_gpu.c
+GPU_COHERENCE_MUTANT_FNS = nk_mutant_object() { printf '%s/%s.o' "$$1" "$$(printf '%s' "$$2" | tr / _)"; }; \
+	nk_mutant_objects() { \
+		nk_readers=$$(grep -rlw --include='*.[ch]' --include='*.inc' -e "$$1" src tests/native third_party); \
+		if [ "$$nk_readers" != "$(GPU_COHERENCE_MUTANT_TU)" ]; then \
+			echo "$$1 is named in" $${nk_readers:-no source} "and not in $(GPU_COHERENCE_MUTANT_TU) alone: its mutants must compile every source with it" >&2; \
+			return 1; \
+		fi; \
+		"$(PYTHON)" -c "import sys; from pathlib import Path; Path(sys.argv[1]).mkdir(parents=True, exist_ok=True)" "$$2" \
+			|| return 1; \
+		for nk_input in $(GPU_COHERENCE_LINK_INPUTS); do \
+			case "$$nk_input" in *.o|$(GPU_COHERENCE_MUTANT_TU)) continue;; esac; \
+			$(CC) $(GPU_COHERENCE_CFLAGS) -c "$$nk_input" -o "$$(nk_mutant_object "$$2" "$$nk_input")" || return 1; \
+		done; }; \
+	nk_mutant_link() { \
+		$(CC) $(GPU_COHERENCE_CFLAGS) -D"$$3" -c $(GPU_COHERENCE_MUTANT_TU) -o "$$1.o" || return 1; \
+		nk_linked=; \
+		for nk_input in $(GPU_COHERENCE_LINK_INPUTS); do \
+			case "$$nk_input" in \
+				*.o) nk_linked="$$nk_linked $$nk_input";; \
+				$(GPU_COHERENCE_MUTANT_TU)) nk_linked="$$nk_linked $$1.o";; \
+				*) nk_linked="$$nk_linked $$(nk_mutant_object "$$2" "$$nk_input")";; \
+			esac; \
+		done; \
+		$(CC) $(CFLAGS) $(GPU_COHERENCE_LDFLAGS) -o "$$1" $$nk_linked $(LIBS); }
 
 gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
@@ -1225,6 +1345,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	done
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
+	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
+	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
@@ -1262,11 +1385,16 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --scale 4 --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 2 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --twin native --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
@@ -1377,8 +1505,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case logic-op
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case dst-read
@@ -1439,17 +1569,16 @@ gpu-coherence-pcache-mutant: shader-verify $(RT_GE_O)
 # exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
 gpu-coherence-selftest-snapbar-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_snapbar_mutant_objects; \
+	nk_mutant_objects SR_GPU_SNAPBAR_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3; do \
 		case $$m in \
 			1) kill="barrier commands, want";; \
 			2) kill="copy ops left the target outside COLOR_ATTACHMENT_OPTIMAL";; \
 			*) kill="weaker than to_layout";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_snapbar_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_SNAPBAR_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_SNAPBAR_MUTANT=$$m || exit 1; \
 		$$bin --case submit-batch > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "snapbar mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "snapbar mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1623,7 +1752,9 @@ vram-view-identity-selftest: $(VRAM_VIEW_BIN)
 # a SKIP line and fails the target with status 77.
 gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_dstread_mutant_objects; \
+	nk_mutant_objects SR_GPU_DSTREAD_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do \
 		case $$m in \
 			1) args="--dst-read interlock --case dst-read-order"; kill="the RMW store had no effect";; \
 			2) args="--dst-read interlock --case dst-read-order"; kill="differs from ge.c in [0-9]+ pixels .* on the interlock path";; \
@@ -1644,10 +1775,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 			*) args="--dst-read snapshot --case dst-read-pins"; kill="the snapshot path made interlock state";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_dstread_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_DSTREAD_MUTANT=$$(test $$m -eq 10 && echo 9 || echo $$m) -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_DSTREAD_MUTANT=$$(test $$m -eq 10 && echo 9 || echo $$m) || exit 1; \
 		$$bin $$args > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77 && test $$m -eq 4; then echo "dst-read mutant 4: SKIP (no Vulkan device)"; exit 77; fi; if test $$result -eq 77; then echo "dst-read mutant $$m: SKIP (no Vulkan device, or no interlock)"; continue; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "dst-read mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1663,13 +1791,16 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
 # sees only a texture that starts inside the framebuffer, 11 skips the footprint of a transform-mode
-# line's last pixel, and 12 calls exactly one texel per pixel minified (fallback-reasons catches 9 to
-# 12). Each builds its own binary and must fail
+# line's last pixel, 12 calls exactly one texel per pixel minified, 13 draws an antialiased line on the
+# GPU (fallback-reasons catches 9 to 13), and 14 has hook_line ask the textured rule alone instead of
+# line_forced, so the lines case's antialiased list reaches the GPU. Each builds its own binary and must fail
 # with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with
 # status 77.
 gpu-line-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_line_mutant_objects; \
+	nk_mutant_objects SR_GPU_LINE_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do \
 		args="--case lines"; \
 		case $$m in \
 			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
@@ -1680,13 +1811,12 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
 			11) args="--case fallback-reasons"; kill="fallback-reasons\]: line transform, minified at its last pixel only gave -1";; \
 			12) args="--case fallback-reasons"; kill="fallback-reasons\]: line one texel per pixel, min linear gave [0-9]";; \
+			13) args="--case fallback-reasons"; kill="fallback-reasons\]: antialiased line, untextured gave -1";; \
+			14) kill="lines\]: aa-8888 list took the software fallback for 0 primitives";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LINE_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_LINE_MUTANT=$$m || exit 1; \
 		$$bin $$args > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "line mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1703,17 +1833,16 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 # line and fails the target with status 77.
 gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_stencil_once_mutant_objects; \
+	nk_mutant_objects SR_GPU_STENCIL_ONCE_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3; do \
 		case $$m in \
 			1) kill="stencil-once\]: mesh: [1-9][0-9]* pixels differ from ge.c";; \
 			2) kill="stencil-once\]: matrix fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
 			*) kill="stencil-once\]: depth leg 'GEQUAL, depth writes on' fmt=[13]: colour differs from ge.c in [1-9]";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_stencil_once_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_STENCIL_ONCE_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_STENCIL_ONCE_MUTANT=$$m || exit 1; \
 		$$bin --dst-read snapshot --case stencil-once > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "stencil-once mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "stencil-once mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -1733,7 +1862,9 @@ gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 # prints a SKIP line and fails the target with status 77.
 gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 2 3 4 5 6 7; do \
+	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_logic_mutant_objects; \
+	nk_mutant_objects SR_GPU_LOGIC_MUTANT "$$nk_objdir" || exit 1; \
+	for m in 1 2 3 4 5 6 7; do \
 		args="--dst-read snapshot --case logic-op"; \
 		case $$m in \
 			1) kill="logic-op\]: fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
@@ -1745,10 +1876,7 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 			*) args="--case fallback-reasons"; kill="fallback-reasons\]: logic XOR, stencil passes gave -1, want 2";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_logic_mutant$$m.exe; \
-		$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_LOGIC_MUTANT=$$m -ffunction-sections -fdata-sections \
-			-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
-			tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
-			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
+		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_LOGIC_MUTANT=$$m || exit 1; \
 		$$bin $$args > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 77; then echo "logic-op mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
 		if test $$result -eq 0; then cat $$bin.log; echo "logic-op mutant $$m unexpectedly passed" >&2; exit 1; fi; \
@@ -2222,6 +2350,12 @@ ge-replay: shader-verify $(RT_GE_O)
 # the stride, 512 at most), 33 targets
 # (one past the limit) and a stride past 1024 are INCOMPLETE (exit 5), and a capture with no
 # draw is NO_DRAWS (exit 6); none is ever NO_DIFFERENCE.
+# Before any of that, and with no Vulkan device: the stall capture (#3476), a list the runtime's
+# own capture recorded stopping at a stall address, going on when the address moved and left
+# stalled in front of stale words. Each replay must run the same two runs (14 and 2 command
+# words), name the list as still stalled, log nothing from the stale words and write the frame
+# the live GE drew: twice in separate processes and once as the third pass of --repeat 3. The
+# same capture must then compare as NO_DIFFERENCE with its 4 draws.
 # Exit 77 (no Vulkan device) is a SKIP, as for gpu-coherence-selftest (GE_FBD_SKIP_STATUS).
 GE_FBD_DIR = $(BUILD_DIR)/ge_first_bad_draw
 # The exit status of a skip: 77 run alone, which fails the target. gpu-coherence-selftest passes
@@ -2232,7 +2366,37 @@ ge-first-bad-draw-selftest: ge-replay
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(GE_FBD_DIR)').mkdir(parents=True, exist_ok=True)"
 	@$(BUILD_DIR)/ge_replay.exe --fbd-self-check
+	@$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_FBD_DIR)/stall.ngef stall
+	@for n in 1 2 3; do \
+		log=$(GE_FBD_DIR)/stall-$$n.log; result=0; repeat=1; if test $$n -eq 3; then repeat=3; fi; \
+		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall.ngef --runs --repeat $$repeat \
+			--output $(GE_FBD_DIR)/stall-$$n.ppm > $$log 2>&1 || result=$$?; \
+		if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+		   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x08800038 end=0x08800038 commands=14" $$log || \
+		   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800040 end=0x08800040 commands=2" $$log || \
+		   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 stall=0x08800040 reason=stall-address-not-moved" $$log || \
+		   grep -Eq "unhandled command|out-of-range|did not terminate" $$log; then \
+			cat $$log; echo "FAIL ge-first-bad-draw-selftest: the stalled list was not replayed run by run to its stall address (replay $$n)" >&2; exit 1; fi; \
+		if ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+			$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-$$n.ppm; then \
+			echo "FAIL ge-first-bad-draw-selftest: replay $$n of the stalled list is not the frame the live GE drew" >&2; exit 1; fi; \
+	done; \
+	echo "ge-first-bad-draw-selftest: the stalled list stops at each stall address and stays stalled; three replays draw the live frame"
+	@# Capture header: two GE states, list addresses, then 16-byte run records. Run 0's count is at +8.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<I', data, h + 2 * state + 4 * lists + 8, 13); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-mismatch.ngef
+	@log=$(GE_FBD_DIR)/stall-mismatch.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-mismatch.ngef --output $(GE_FBD_DIR)/stall-mismatch.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 3 || ! grep -Fq 'GE_REPLAY_RUN_MISMATCH: list 0 stopped at 0x08800038 after 14 commands; the captured run stopped at 0x08800038 after 13' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the altered run count must exit 3 and name the mismatch" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: the altered run count exits 3 and names the mismatch"
 	@$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_FBD_DIR)/synthetic.ngef
+	@# Version 2 has the same payload except for the run records and its magic and version fields.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); runs = h + 2 * state + 4 * lists; del data[runs:runs + 16 * lists]; struct.pack_into('<8sI', data, 0, b'NGEF0002', 2); output.write_bytes(data)" $(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-v2.ngef
+	@log=$(GE_FBD_DIR)/synthetic-v2.log; \
+	if ! $(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic-v2.ngef --runs --output $(GE_FBD_DIR)/synthetic-v2.ppm > $$log 2>&1 || \
+	   ! grep -Eq '^GE_REPLAY_RUN list=0 .* end=0x00000000 commands=[1-9][0-9]*$$' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the version 2 capture must replay to END" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"
 	@for mode in linear bisect; do \
 		log=$(GE_FBD_DIR)/clean-$$mode.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --first-bad-draw --mode $$mode \
@@ -2305,6 +2469,12 @@ ge-first-bad-draw-selftest: ge-replay
 	if test $$result -ne 0 || ! grep -Fq "result=NO_DIFFERENCE draws=4 " $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the narrow capture (scissor 480 on a 256 stride) was not compared as NO_DIFFERENCE" >&2; exit 1; fi; \
 	echo "ge-first-bad-draw-selftest: the narrow capture is compared up to its stride, NO_DIFFERENCE"
+	@log=$(GE_FBD_DIR)/stall-fbd.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall.ngef --first-bad-draw --report $(GE_FBD_DIR)/stall-fbd > $$log 2>&1 || result=$$?; \
+	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest stall (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \
+	if test $$result -ne 0 || ! grep -Fq "result=NO_DIFFERENCE draws=4 " $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the stalled capture was not compared as NO_DIFFERENCE up to its stall address" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: the stalled capture is compared up to its stall address, NO_DIFFERENCE"
 	@for cell in "past 5 reason=raster-bound" "empty 6 result=NO_DRAWS" "many 5 reason=region-limit" "deep 5 reason=stride"; do \
 		set -- $$cell; log=$(GE_FBD_DIR)/$$1.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/$$1.ngef --first-bad-draw --report $(GE_FBD_DIR)/$$1 > $$log 2>&1 || result=$$?; \

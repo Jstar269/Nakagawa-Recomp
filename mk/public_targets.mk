@@ -142,6 +142,7 @@ PUBLIC_TARGETS := \
 	ge-cpu-profile-validate-selftest \
 	ge-vertex-cache-mutants \
 	ge-list-window-mutants \
+	ge-aa-line-mutants \
 	ge-tnl-census-selftest \
 	xr-selftest \
 	ge-patch-tess-selftest \
@@ -158,6 +159,8 @@ PUBLIC_TARGETS := \
 	videorec-selftest \
 	osk-text-entry-selftest \
 	osk-overlay-selftest \
+	msgdialog-overlay-selftest \
+	dialog-ui-selftest \
 	ace-selftest \
 	fsr3-host-selftest \
 	dmac-mutants \
@@ -375,6 +378,7 @@ HELP_DESCRIPTION_ge-float24-selftest := run the GE float24/row-sum/reciprocal re
 HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile validator selftest on the production GE object
 HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills four broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM)
 HELP_DESCRIPTION_ge-list-window-mutants := prove the GE CPU-profile selftest kills eleven broken VRAM display-list windows (kept across a draw, VAP, a patch, BOUNDINGBOX or a transfer/CLUT load, no lower bound, the word past its end served, a short check, no check, never opened)
+HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills nine broken antialiased-line rules (enable ignored, vertex alpha kept, texel moved the wrong way or along the line, on-line tie, bilinear forced, pixel centre sampled, no size scale, coverage after the texture function)
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
@@ -391,6 +395,8 @@ HELP_DESCRIPTION_fbcap-selftest := run the presenter-neutral frame capture selft
 HELP_DESCRIPTION_videorec-selftest := run the run-recorder (video and audio capture) selftest
 HELP_DESCRIPTION_osk-text-entry-selftest := run the on-screen keyboard's non-blocking text-entry selftest
 HELP_DESCRIPTION_osk-overlay-selftest := run the in-window keyboard's state-machine selftest (pure C)
+HELP_DESCRIPTION_msgdialog-overlay-selftest := run the in-window message dialog's state-machine selftest (pure C)
+HELP_DESCRIPTION_dialog-ui-selftest := run the in-window dialogs' policy and save list chooser selftest (pure C)
 HELP_DESCRIPTION_ace-selftest := run Ace Mode's CPU-only selftest (launch line, 30 Hz detector, readout, report; pure C)
 HELP_DESCRIPTION_fsr3-host-selftest := run FSR 3's host selftest against the record of AMD's host code (pure C)
 HELP_DESCRIPTION_dmac-mutants := run the sceDmacMemcpy mutation campaign (each defect must build and fail the HLE thread selftest)

@@ -363,7 +363,7 @@
       "boundary": "Canonical title-manifest JSON",
       "entry": "src/core/nk_title_manifest.c:nk_title_manifest_parse_buffer",
       "max_input": "262144 bytes.",
-      "tables_nesting": "JSON depth 16; modules 32, compatibility IDs 16, executable spans 64, device prefixes 16, feature requirements 64, dispatch aliases 32.",
+      "tables_nesting": "JSON depth 16; modules 32, compatibility IDs 16, executable spans 64, device prefixes 16, feature requirements 64.",
       "arithmetic": {
         "safe": "SAFE",
         "evidence": [
@@ -2925,7 +2925,7 @@
       "test_paths": [
         "tools/test_soak_audit.py"
       ],
-      "max_input": "No byte cap on the run stderr log; tools/soak_audit.py:_iter_log_pieces streams physical lines in bounded reads of at most tools/soak_audit.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS) and scans continuation pieces with a bounded tools/soak_audit.py:LINE_CARRY_CHARS (256-char) overlap so unanchored markers are never missed.",
+      "max_input": "No byte cap on the run stderr log; tools/soak_audit.py:_iter_log_pieces streams physical lines in bounded reads of at most tools/soak_audit.py:MAX_LINE_CHARS + 1 characters (4096 + 1, matching tools/perf_attribution.py:MAX_LINE_CHARS) and starts each continuation piece with the end of the piece before it: at least the last tools/soak_audit.py:LINE_CARRY_CHARS (256) characters, and from the first marker not yet matched or a match still open at the boundary, capped at MAX_LINE_CHARS + LINE_CARRY_CHARS characters (tools/soak_audit.py:_iter_log_pieces). Every row up to MAX_LINE_CHARS characters whose optional tail is shorter than LINE_CARRY_CHARS is counted once with its complete numbers (a longer tail cut by a boundary is lost); a longer match cut by a boundary goes uncounted, never counted with a cut number.",
       "tables_nesting": "Flat line-by-line regex extraction and CSV row scans; no nesting.",
       "arithmetic": {
         "safe": "SAFE",

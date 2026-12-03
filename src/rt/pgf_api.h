@@ -51,9 +51,18 @@ typedef struct PgfVerdict {
 
 /* Run the reader's own open checks on an in-memory image without copying it or keeping
  * it. Returns 1 when the reader would accept the image, and then fills every verdict field.
- * Returns 0 and sets verdict->refusal to the first rule the image fails. Never touches
- * guest memory. */
+ * Returns 0 and sets verdict->refusal to the first rule the image fails, or leaves it
+ * PGF_REFUSE_NONE when the host could not allocate the reader's subcharmap index, so the
+ * image was not judged. Never touches guest memory. */
 int pgf_validate_memory(const void *data, size_t size, PgfVerdict *verdict);
+
+/* Built with PGF_COUNT_RANGE_STEPS (test_pgf_public only), every subcharmap range the reader
+ * reads, every entry it visits while filling its subcharmap index, and every lookup in that
+ * index counts here, so a test can bound what a font with many ranges costs. Without it the
+ * count compiles to nothing. */
+#ifdef PGF_COUNT_RANGE_STEPS
+extern unsigned long long pgf_range_steps;
+#endif
 
 PGF *pgf_open(const char *path);
 #ifdef _WIN32

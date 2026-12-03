@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **559** (declared in `recomp.h`: 474)
-- reach class: emitter-reached 91, production-runtime-only 427, selftest-only 0, address-only 8, none 33
-- provenance class of the home definition: declared-only 1, project_authored_attested 54, upstream_derived 504
+- helpers: **560** (declared in `recomp.h`: 475)
+- reach class: emitter-reached 91, production-runtime-only 427, selftest-only 0, address-only 8, none 34
+- provenance class of the home definition: declared-only 1, project_authored_attested 54, upstream_derived 505
 
 ## Helpers
 
@@ -95,6 +95,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_analog` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_buttons` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_consume_button_pulses` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
+| `gui_dialog_host` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_guest_memory_channel_install` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_headless_acceptance_complete` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
 | `gui_headless_acceptance_presented_frames` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
@@ -350,7 +351,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_guest_memmove` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_rect_geometry` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_rect_readable` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
-| `sr_guest_rect_writable` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
+| `sr_guest_rect_writable` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
 | `sr_guest_span_hits_swizzled_vram_mirror` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_span_physical_hull` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_span_prefix` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |

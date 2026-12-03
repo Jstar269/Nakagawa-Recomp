@@ -1133,6 +1133,13 @@ void ge_test_set_raster_mutant(int mutant) { s_raster_mutant = mutant; }
 static uint16_t s_zbuf[272 * 512];
 static uint32_t s_zbuf_guest_base;
 static uint32_t s_zbuf_guest_stride;
+/* The installed surface's guest span, [first, end): ge_zbuf_guest_span_bounds of the base and
+ * stride above, stored by each path that sets s_zbuf_guest_valid and read only while it is set.
+ * Every colour pixel the rasteriser loads or stores and every CPU access to VRAM asks whether it
+ * overlaps this span. Looking it up in the thread-local span cache below was a call and a scan
+ * per ask; reading these instead cut the software GE's time per frame on a New 3DS by a fifth
+ * (#3492). */
+static uint32_t s_zbuf_guest_first, s_zbuf_guest_end;
 static int s_zbuf_guest_valid;
 static int s_zbuf_guest_dirty;
 static int s_zbuf_layout_accepted;   /* ge_zbuf_layout_valid() passed for the cached pair */
@@ -1224,7 +1231,9 @@ static void ge_zbuf_boundary(const char *code, const char *sentence) {
     fprintf(stderr, "SEMANTIC_BOUNDARY: %s; %s\n", code, sentence);
 }
 
-static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride) {
+/* On success *first and *end hold the surface's span, for the caller that installs it. */
+static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride,
+                                uint32_t *first, uint32_t *end) {
     if (stride == 0u || stride > 512u) {
         ge_zbuf_boundary("VRAM_DEPTH_STRIDE_UNSUPPORTED",
                          "depth strides above 512 pixels are not supported yet.");
@@ -1238,9 +1247,8 @@ static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride) {
     /* The surface must lie in the 2 MiB of physical VRAM through the linear 0x040 view: its
      * accessors copy through SR_HOST_LINEAR, which does not translate the 0x042-0x046
      * mirrors, so a span past 0x04200000 or based in a mirror would miss VRAM. */
-    uint32_t first, end;
-    if (!ge_zbuf_guest_span_bounds(base, stride, &first, &end) ||
-        first < SR_VRAM_CPU_BASE || end > SR_VRAM_CPU_BASE + 0x00200000u) {
+    if (!ge_zbuf_guest_span_bounds(base, stride, first, end) ||
+        *first < SR_VRAM_CPU_BASE || *end > SR_VRAM_CPU_BASE + 0x00200000u) {
         ge_zbuf_boundary("VRAM_DEPTH_SPAN_UNSUPPORTED",
                          "depth buffers that cross the end of VRAM are not supported yet.");
         return 0;
@@ -1257,11 +1265,8 @@ static uint32_t ge_zbuf_guest_address(uint32_t x, uint32_t y,
 
 static int ge_zbuf_range_overlaps(uint32_t addr, uint32_t width) {
     if (!s_zbuf_guest_valid || width == 0u) return 0;
-    uint32_t surface_first, surface_end;
-    if (!ge_zbuf_guest_span_bounds(s_zbuf_guest_base, s_zbuf_guest_stride,
-                                   &surface_first, &surface_end)) return 0;
-    uint64_t access_end = (uint64_t)addr + width;
-    return (uint64_t)addr < surface_end && surface_first < access_end;
+    const uint64_t access_end = (uint64_t)addr + width;
+    return addr < s_zbuf_guest_end && s_zbuf_guest_first < access_end;
 }
 
 int ge_zbuf_materialize_current(void) {
@@ -1289,7 +1294,8 @@ int ge_zbuf_prepare_current(void) {
     if (s_zbuf_layout_accepted && s_zbuf_guest_valid && s_zbuf_guest_base == base &&
         s_zbuf_guest_stride == stride)
         return 1;
-    if (!ge_zbuf_layout_valid(base, stride)) return 0;
+    uint32_t first, end;
+    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return 0;
 
     if (!s_zbuf_guest_valid || s_zbuf_guest_base != base ||
         s_zbuf_guest_stride != stride) {
@@ -1311,9 +1317,11 @@ int ge_zbuf_prepare_current(void) {
         }
         s_zbuf_guest_base = base;
         s_zbuf_guest_stride = stride;
-        s_zbuf_guest_valid = 1;
         s_zbuf_guest_dirty = 0;
     }
+    s_zbuf_guest_first = first;
+    s_zbuf_guest_end = end;
+    s_zbuf_guest_valid = 1;
     s_zbuf_layout_accepted = 1;
     return 1;
 }
@@ -1328,9 +1336,12 @@ void ge_zbuf_note_external_write(void) {
     uint32_t base = ge.zbp ? SR_PHYS(ge.zbp) : SR_VRAM_CPU_BASE;
     if (base < 0x00200000u) base += SR_VRAM_CPU_BASE;
     uint32_t stride = zbuf_stride();
-    if (!ge_zbuf_layout_valid(base, stride)) return;
+    uint32_t first, end;
+    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return;
     s_zbuf_guest_base = base;
     s_zbuf_guest_stride = stride;
+    s_zbuf_guest_first = first;
+    s_zbuf_guest_end = end;
     s_zbuf_guest_valid = 1;
     s_zbuf_layout_accepted = 1;
     ge_zbuf_note_write();
@@ -3319,16 +3330,30 @@ static float clampf01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
  * a CPU-side shim and was never meant to replace a pixel of a colour target at 0x04000000. */
 static unsigned long long s_fb_direct_accesses, s_fb_accessor_accesses;
 
+/* Whether the guest bytes [phys, phys + width) may be read and written in place, by the rule
+ * above. One pixel asks for its own bytes; the RGB-only clear asks once for its whole
+ * rectangle, row padding included, which holds for every pixel inside it when it holds for
+ * the span. The span is bounded before the subtraction, so no width can wrap it. */
+static inline int ge_fb_direct_span(uint32_t phys, uint32_t width) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)phys; (void)width;
+    return 0;
+#else
+    const uint32_t vram_end = SR_VRAM_CPU_BASE + 0x00200000u;
+    return !s_gpu && !g_ge_capture_active && !g_sr_mem_watch_count && !g_sr_store_context_pc &&
+           !g_sr_last_writer_enabled && !g_sr_heap_watch && !SR_WATCH_ACTIVE() &&
+           phys >= SR_VRAM_CPU_BASE && phys <= vram_end && width <= vram_end - phys &&
+           !ge_zbuf_range_overlaps(phys, width);
+#endif
+}
+
 static uint8_t *ge_fb_host(uint32_t addr, uint32_t width) {
 #ifdef SR_GE_VRAM_DECODER_CLI
     (void)addr; (void)width;
     return NULL;
 #else
     uint32_t phys = SR_PHYS(addr);
-    if (s_gpu || g_ge_capture_active || g_sr_mem_watch_count || g_sr_store_context_pc ||
-        g_sr_last_writer_enabled || g_sr_heap_watch || SR_WATCH_ACTIVE() ||
-        phys < SR_VRAM_CPU_BASE || phys > 0x04200000u - width ||
-        ge_zbuf_range_overlaps(phys, width)) {
+    if (!ge_fb_direct_span(phys, width)) {
         s_fb_accessor_accesses++;
         return NULL;
     }
@@ -3736,6 +3761,19 @@ static __attribute__((noinline)) void ge_twin_copy_row(uint32_t dst, uint32_t sr
         s_twin_units_copied += n;
     } else {
         memset(&s_twin_fmt[di], 0, n);
+    }
+}
+
+/* The twin of a block-transfer row through a swizzled VRAM mirror (ge_transfer_row_any_view):
+ * the destination slots of each piece are emptied, so those pixels show their new bytes. */
+static __attribute__((noinline)) void ge_twin_clear_any_view(uint32_t dst, uint32_t bytes) {
+    while (bytes != 0u) {
+        const uint32_t run = sr_guest_host_run(dst, bytes);
+        uint32_t di;
+        if (sr_vram_cpu_aperture(dst) && ge_twin_index(sr_vram_cpu_address(dst), run, &di))
+            memset(&s_twin_fmt[di], 0, run >> 1);
+        dst += run;
+        bytes -= run;
     }
 }
 
@@ -4667,6 +4705,101 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
     if (s_motion_tap) s_motion_tap->rastered(s_motion_tap->user, A, B, C);
 }
 
+/* Antialiased lines (ANTIALIASENABLE, 0x25), measured on a PSP-3000 with system software 6.61
+ * (PSP-GE-AALINE-001, #3325, issuecomment-7266785572). With the bit on, outside clear mode:
+ *   - a line lights the same pixels as with it off;
+ *   - a pixel's primary alpha is 128 - 256 * |d|, to within 1, where d is the minor-axis
+ *     distance in pixels from the pixel's centre to the line (positive below or right of it).
+ *     It replaces the vertex alpha outright, before the texture function, so REPLACE RGB keeps
+ *     it, MODULATE multiplies it by the texel's alpha and REPLACE RGBA overwrites it;
+ *   - the vertex texture coordinates are ignored: the texel point is the pixel's integer drawing
+ *     coordinate, moved one pixel across the line on the minor axis (+1 when the centre lies
+ *     above or left of the line, -1 when below, right of or on it), scaled by size / 512 on each
+ *     axis, in through and transform mode alike;
+ *   - the texture's own filter samples that point (nearest: one texel; bilinear: a texel
+ *     boundary on a 512-texel axis, so the two texels either side).
+ * d and its sign come from the vertices on the GE's 1/16-pixel grid in integer arithmetic
+ * (line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
+ * long exact diagonal land a hair to either side and would move their texel the wrong way.
+ * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
+ * those drawn, clear mode, flat shading, mip levels and the joins of a line strip are not measured
+ * (each strip segment takes the single-segment rule). Rounding to the nearest unit is this file's
+ * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
+ * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
+ * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
+ * or transform mode, is rounded to the nearest 1/16 (line_aa_grid). Every published vertex lies on
+ * the grid, so the measurement cannot tell that rule from another, and it differs from the
+ * triangle snap (floor(x * 16 + 0.375) in raster_tri and wide_tri, itself taken from PPSSPP, not
+ * from a PSP measurement). An immediate-mode line (VAP, ge_imm_draw) takes
+ * antialiasing from 0x25 like any other: VAP's own antialias flag is not applied, and how the PSP
+ * combines the two is not measured.
+ *
+ * SR_GE_AA_LINE_MUTANT (ge-aa-line-mutants in mk/selftests.mk) breaks the rule one way per value,
+ * each of which ge-cpu-profile-validate-selftest's antialiased-line cases must catch; 0, the
+ * default, is the real code. */
+#ifndef SR_GE_AA_LINE_MUTANT
+#define SR_GE_AA_LINE_MUTANT 0
+#endif
+
+static int line_aa_on(void) {
+#if SR_GE_AA_LINE_MUTANT == 1
+    return 0;                                   /* the enable ignored */
+#else
+    return ge.line_aa && !ge.clear;
+#endif
+}
+
+/* The coverage alpha of a pixel whose centre lies `dist` pixels from the line on the minor axis. */
+static int line_aa_alpha(float dist) {
+    const int a = (int)floorf(128.0f - 256.0f * fabsf(dist) + 0.5f);
+    return a < 0 ? 0 : a > 128 ? 128 : a;
+}
+
+/* The level-0 texel coordinate an antialiased line's pixel (x, y) samples. */
+static void line_aa_texel(int x, int y, int xmajor, float dist, float *u, float *v) {
+#if SR_GE_AA_LINE_MUTANT == 3
+    const int step = dist < 0.0f ? -1 : 1;      /* moved the other way */
+#elif SR_GE_AA_LINE_MUTANT == 4
+    const int step = dist > 0.0f ? -1 : 1;      /* a centre on the line moved +1 */
+#else
+    const int step = dist < 0.0f ? 1 : -1;
+#endif
+#if SR_GE_AA_LINE_MUTANT == 8
+    if (xmajor) x += step; else y += step;      /* moved along the line */
+#else
+    if (xmajor) y += step; else x += step;
+#endif
+#if SR_GE_AA_LINE_MUTANT == 6
+    const float px = (float)x + 0.5f, py = (float)y + 0.5f;   /* the pixel's centre */
+#else
+    const float px = (float)x, py = (float)y;
+#endif
+#if SR_GE_AA_LINE_MUTANT == 7
+    *u = px; *v = py;                           /* not scaled by size / 512 */
+#elif SR_GE_AA_LINE_MUTANT == 11
+    *u = px * (float)ge.tex_h / 512.0f;         /* u scaled by the height */
+    *v = py * (float)ge.tex_h / 512.0f;
+#else
+    *u = px * (float)ge.tex_w / 512.0f;
+    *v = py * (float)ge.tex_h / 512.0f;
+#endif
+}
+
+/* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: this file's choice,
+ * which the measurement cannot distinguish (see the rule above), not the triangle snap's +0.375. */
+static long long line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
+
+/* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through
+ * (amaj, amin) with deltas (dmaj, dmin), all on the 1/16 grid: positive below or right of the line,
+ * and exactly 0 on it. Positions are within GE_RASTER_COORD_LIMIT (2^28 on the grid), so each
+ * product stays inside 64 bits. */
+static float line_aa_dist(long long amaj, long long amin, long long dmaj, long long dmin, int p, int q) {
+    const long long cmaj = 16LL * p + 8, cmin = 16LL * q + 8;
+    if (dmaj == 0) return (float)(cmin - amin) / 16.0f;
+    const long long num = (cmin - amin) * dmaj - dmin * (cmaj - amaj);   /* 16 * dmaj * d */
+    return (float)((double)num / (16.0 * (double)dmaj));
+}
+
 /* Line rasterizer (DDA), used for prim types 1/2 in both modes. */
 /* Motion tap: every point and line raster call is reported on entry, so what the tap cannot
  * place is seen whichever path drew it (a PRIM, a patch, immediate mode). */
@@ -4689,6 +4822,7 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
     int use_z    = persp ? ge.ztest_enable : thru_ztest();
     int use_fog  = persp && ge.fog_enable && !ge.clear;
+    const int aa = line_aa_on();
     s_in3d = persp;
     /* The PSP steps the major axis one pixel at a time from the first endpoint's pixel and
      * leaves the last endpoint's pixel out; the minor coordinate is the line's value at
@@ -4697,15 +4831,32 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
     float a_minor = xmajor ? A->y : A->x, d_minor = xmajor ? dy : dx;
     int p0 = (int)floorf(a_major), dir = d_major < 0.0f ? -1 : 1;
+    /* The antialiased line on the 1/16 grid (line_aa_dist). */
+    const long long g_amaj = line_aa_grid(a_major), g_amin = line_aa_grid(a_minor);
+    const long long g_dmaj = line_aa_grid(xmajor ? B->x : B->y) - g_amaj;
+    const long long g_dmin = line_aa_grid(xmajor ? B->y : B->x) - g_amin;
     for (int i=0; i<steps; i++) {
         int p = p0 + i * dir;
         float t = d_major != 0.0f ? ((float)p + 0.5f - a_major) / d_major : 0.0f;
-        int q = (int)floorf(a_minor + d_minor * t);
+        const float minor_at = a_minor + d_minor * t;
+        int q = (int)floorf(minor_at);
         t = clampf01(t);
         int x = xmajor ? p : q, y = xmajor ? q : p;
         float u=0, fv=0;
         float rho2 = 0.0f, lq = 1.0f;
-        if (textured) {
+        /* An antialiased line's coverage alpha and texel point (line_aa_texel): the distance of
+         * the pixel's centre from the line along the minor axis, positive below or right of it. */
+#if SR_GE_AA_LINE_MUTANT == 10
+        const float aa_dist = (float)q + 0.5f - minor_at;                 /* float32, not the grid */
+        (void)g_amaj; (void)g_amin; (void)g_dmaj; (void)g_dmin; (void)line_aa_dist;
+#elif SR_GE_AA_LINE_MUTANT == 12
+        const float aa_dist = (float)dir * line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q);   /* side flipped in reverse */
+#else
+        const float aa_dist = aa ? line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
+#endif
+        if (aa && textured) {
+            line_aa_texel(x, y, xmajor, aa_dist, &u, &fv);
+        } else if (textured) {
             float du_dt = B->u - A->u;
             float dv_dt = B->v - A->v;
             u  = A->u + du_dt*t;
@@ -4725,12 +4876,31 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         }
         int r=(int)(A->r+(B->r-A->r)*t), g=(int)(A->g+(B->g-A->g)*t);
         int b=(int)(A->b+(B->b-A->b)*t), a=(int)(A->a+(B->a-A->a)*t);
+#if SR_GE_AA_LINE_MUTANT == 13
+        if (aa) a = line_aa_alpha(aa_dist);         /* before flat shading picks the alpha */
+#endif
         if (!ge.shade_gouraud) { r=B->r; g=B->g; b=B->b; a=B->a; }
+#if SR_GE_AA_LINE_MUTANT == 2
+        if (aa) (void)line_aa_alpha(aa_dist);       /* the vertex alpha kept */
+#elif SR_GE_AA_LINE_MUTANT != 9 && SR_GE_AA_LINE_MUTANT != 13
+        if (aa) a = line_aa_alpha(aa_dist);
+#endif
         float lz = A->z+(B->z-A->z)*t;
         if (!zrange_ok(lz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
         int fog = use_fog ? (int)(clampf01(A->fog+(B->fog-A->fog)*t)*256.0f) : 256;
         int sr,sg,sb,sa;
+#if SR_GE_AA_LINE_MUTANT == 5
+        const uint32_t filter_kept = ge.tex_filter;
+        if (aa) ge.tex_filter |= 0x101u;            /* bilinear forced */
+        const int shaded = shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,&sr,&sg,&sb,&sa);
+        ge.tex_filter = filter_kept;
+        if (!shaded) continue;
+#else
         if (!shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,&sr,&sg,&sb,&sa)) continue;
+#endif
+#if SR_GE_AA_LINE_MUTANT == 9
+        if (aa) sa = line_aa_alpha(aa_dist);        /* coverage after the texture function */
+#endif
         put_px_rgba_tested(x,y,clamp_z(lz),use_z,sr,sg,sb,sa);
     }
 }
@@ -5941,6 +6111,64 @@ static void fill_rect_clear_fast(int xa, int ya, int xb, int yb, int r, int g, i
     g_ge_pixels += (unsigned long)(xb - xa) * (unsigned long)(yb - ya);
 }
 
+/* A clear-mode sprite that writes colour but not alpha, undithered and unmasked, on an 8888
+ * target: each pixel takes the sprite's RGB and keeps its own alpha (compose_px_rgba's clear
+ * branch), so its rows are written in place here instead of composing pixel by pixel. It
+ * writes the same bytes and adds the same counts as put_px_rgba over the rectangle, and runs
+ * only when nothing else would see the difference: no wing pass (whose pixels go to its
+ * canvas), SR_GESTAT statistics or host twin (which each pixel also updates), both corners
+ * inside the drawable area (pixel_in_bounds is a rectangle), and the whole span from the
+ * first pixel to the last, padding included, eligible for in-place access
+ * (ge_fb_direct_span), where each pixel's own load and store would be in place too. Otherwise
+ * it returns 0 and the caller composes each pixel. */
+static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *color) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)xa; (void)ya; (void)xb; (void)yb; (void)color;
+    return 0;
+#else
+    const uint32_t stride = ge.fbw ? ge.fbw : 512u;
+    if (s_wing || s_stat_on > 0 || s_twin_mode != 0 || (ge.fbfmt & 3u) != 3u ||
+        xa >= xb || ya >= yb || !pixel_in_bounds(xa, ya) || !pixel_in_bounds(xb - 1, yb - 1))
+        return 0;
+
+    /* Pixel (x, y) is at SR_PHYS(fb + 4 * (y * stride + x)), the sum write_fb_raw forms. The
+     * 29-bit mask commutes with the addition, and the span is below 4 * (272 * 0xFFFF + 512)
+     * bytes, far below 2^29, so once ge_fb_direct_span has put [first, end) inside VRAM each
+     * pixel lies at first + 4 * ((y - ya) * stride + x - xa); a span that wrapped would have an
+     * end below its first and fail that check. pixel_in_bounds keeps x below the stride, so no
+     * two rows share a pixel. */
+    const uint32_t fb = ge_fb_addr();
+    const uint32_t first = SR_PHYS(fb + 4u * ((uint32_t)ya * stride + (uint32_t)xa));
+    const uint32_t end = SR_PHYS(fb + 4u * ((uint32_t)(yb - 1) * stride + (uint32_t)xb));
+    if (!ge_fb_direct_span(first, end - first)) return 0;
+
+    const uint32_t rgb = pack8888(clamp8(color->r), clamp8(color->g), clamp8(color->b), 0);
+    uint8_t *row = SR_HOST_LINEAR(first);
+    const unsigned columns = (unsigned)(xb - xa);
+    for (int y = ya; y < yb; ++y) {
+        for (unsigned x = 0; x < columns; ++x) {
+            uint8_t *pixel = row + 4u * x;
+            uint32_t old;
+            memcpy(&old, pixel, sizeof old);
+            const uint32_t value = rgb | (old & 0xFF000000u);
+            memcpy(pixel, &value, sizeof value);
+        }
+        if (y + 1 < yb) row += 4u * stride;
+    }
+
+    /* compose_px_rgba's counts: one load and one store per pixel, each through ge_fb_host. */
+    const unsigned long pixels = (unsigned long)columns * (unsigned long)(yb - ya);
+    extern unsigned long g_list_writes, g_list_nonblack, g_list_clearpx;
+    s_fb_direct_accesses += 2ull * pixels;
+    g_ge_pixels += pixels;
+    if (s_in3d) s_stat.px3d += pixels; else s_stat.px2d += pixels;
+    g_list_writes += pixels;
+    if (rgb) g_list_nonblack += pixels;
+    g_list_clearpx += pixels;
+    return 1;
+#endif
+}
+
 /* Rasterise a sprite (axis-aligned rect from two corner vertices). Used by both modes;
  * persp=1 recovers UV from the over-w storage and depth-tests with the second vertex's z.
  * During a wing pass (s_wing) it draws into that canvas, host-only, like raster_tri. */
@@ -5966,7 +6194,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         if (ge.clear_mode & 0x400)
             zbuf_fill_rect(xa, ya, xb - 1, yb - 1, (uint16_t)p1->z);
         who_init();
-        if (s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
+        if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
             s_pixwho_n++;
             fprintf(stderr, "PIXWHO f=%" PRIu32 " CLEARSPR mode=0x%03" PRIx32 " z=%.0f rect=(%d,%d)-(%d,%d) rgba=(%d,%d,%d,%d)\n",
                     s_ge_frame, ge.clear_mode, p1->z, xa, ya, xb, yb, p1->r, p1->g, p1->b, p1->a);
@@ -5980,6 +6208,9 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
             fill_rect_clear_fast(xa, ya, xb, yb, p1->r, p1->g, p1->b, p1->a);
             return;
         }
+        if (wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
+            fill_rect_clear_rgb8888(xa, ya, xb, yb, p1))
+            return;
         for (int y=ya; y<yb; y++) for (int x=xa; x<xb; x++)
             put_px_rgba(x, y, p1->r, p1->g, p1->b, p1->a);
         return;
@@ -6021,7 +6252,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
      * state here -- rectangle, the texel coordinate the probe pixel actually reads, the
      * texture window, and the filter/wrap bits that decide what happens outside it. */
     who_init();
-    if (s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
+    if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
         s_pixwho_n++;
         fprintf(stderr,
                 "PIXWHO f=%" PRIu32 " SPRITE persp=%d rect=(%d,%d)-(%d,%d) uv=(%.2f,%.2f) "
@@ -8167,7 +8398,10 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
  * previous vertices across other commands and every primitive is drawn with the state
  * in effect when its last vertex is submitted. Vertices go to the same raster entry
  * points (and GPU hooks) as through-mode PRIM data. Not modelled: perspective Q (VTCQ),
- * the secondary colour (VSCV), fog on these vertices, and the VAP clip flags (17:12). */
+ * the secondary colour (VSCV), fog on these vertices, the VAP clip flags (17:12), and VAP's
+ * antialias flag (bit 11 in that model): an immediate line takes antialiasing from command
+ * 0x25 like any other line (draw_line_vtx, #3325), and how the PSP combines the two is not
+ * measured. */
 #define GE_IMM_SHADING     0x00040000u
 #define GE_IMM_CULLENABLE  0x00080000u
 #define GE_IMM_CULLFACE    0x00100000u
@@ -8448,6 +8682,7 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     const int rt_phase_saved = sr_rt_phase;
     sr_rt_phase = SR_RT_PHASE_GE;
     uint32_t next_addr = ge_run_list_inner(addr, resume);
+    if (g_ge_capture_active) ge_capture_note_run_end(next_addr, g_ge_list_commands);
     sr_rt_phase = rt_phase_saved;
     if (perf_started) sr_perf_ge_cpu(perf_started);
     if (sr_perf_enabled && s_cpu_profile) {
@@ -8523,6 +8758,48 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     return next_addr;
 }
 
+/* Does [addr, addr + size) touch a swizzled VRAM view (0x04200000 or 0x04600000) at all? Unlike
+ * sr_guest_span_hits_swizzled_vram_mirror, which asks whether one host pointer covers the span,
+ * a span inside one swizzle block of a view counts. */
+static int ge_span_touches_swizzled_view(uint32_t addr, uint32_t size) {
+    const uint64_t first = SR_PHYS(addr), end = first + (uint64_t)size;
+    return size != 0u && ((first < 0x04400000ull && end > 0x04200000ull) ||
+                          (first < 0x04800000ull && end > 0x04600000ull));
+}
+
+/* A block-transfer rectangle: checked arithmetic and a whole span inside the guest arena. A
+ * span through a swizzled VRAM mirror is accepted; ge_transfer_row_any_view copies its rows. */
+static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stride, uint32_t w,
+                            uint32_t h, uint32_t bpp, SrGuestRectSpan *out) {
+    return sr_guest_rect_geometry(base, x, y, stride, w, h, bpp, out) &&
+           sr_guest_span_writable_any_view(out->first, out->total_bytes);
+}
+
+/* One block-transfer row whose source or destination runs through a swizzled VRAM mirror (the
+ * 0x04200000 and 0x04600000 views, #3474). One host pointer cannot cover it, so the row is staged
+ * whole (the plain path's per-row memmove contract) and copied in pieces by sr_guest_copy_in and
+ * sr_guest_copy_out: each byte is read and written at the physical VRAM byte a scalar load or
+ * store to its guest address uses. That mapping is the CPU view PSP-VRAM-MIRROR-001 measured on a
+ * PSP-3000, which the texture decode already applies to GE reads through these views (#1049).
+ * PSP-MEMEDGE-001 (captured, not acceptance-eligible) saw a DMA source read past 0x04200000
+ * complete, neither refused nor cut short; its counts of changed bytes cannot tell a read through
+ * the mirror from a wrap to 0x04000000, and it measured no write past an edge. So a tail past
+ * 0x04200000 landing at offset ^ 0x2040 rather than wrapping, and any write there, is the
+ * project's model from the CPU mapping, unmeasured for the GE (#3578). A row is at most 1024
+ * pixels of 4 bytes. */
+static int ge_transfer_row_any_view(uint32_t dofs, uint32_t so, uint32_t bytes) {
+    uint8_t row[1024u * 4u];
+    if (bytes > sizeof row || !sr_guest_copy_in(row, so, bytes)) return 0;
+    ge_capture_note_memory(so, bytes);
+    if (g_ge_capture_active) ge_capture_note_write(dofs, row, bytes);
+    if (g_sr_heap_watch) sr_heap_note_bulk_write(dofs, bytes, 0u);
+    s_ge_capture_own_store = 1;
+    const int ok = sr_guest_copy_out(dofs, row, bytes);
+    s_ge_capture_own_store = 0;
+    if (__builtin_expect(s_twin_mode > 0, 0) && !s_gpu) ge_twin_clear_any_view(dofs, bytes);
+    return ok;
+}
+
 /* GE block transfer (the "memcpy engine"): rectangle copy between guest buffers, used for
  * framebuffer effects (pause capture, blur, scene transitions). Decode masks follow PPSSPP
  * GPUState.h. With a GPU backend the source may live in a GPU image — flush("xfersrc")
@@ -8553,8 +8830,8 @@ static void ge_block_transfer(uint32_t startdata) {
      * than stride, so the generic rectangle contract deliberately allows overlapping
      * rows; it only proves checked arithmetic and complete arena containment. */
     SrGuestRectSpan src, dst;
-    if (!sr_guest_rect_readable(srcBase, srcX, srcY, srcStride, w, h, bpp, &src) ||
-        !sr_guest_rect_writable(dstBase, dstX, dstY, dstStride, w, h, bpp, &dst)) {
+    if (!ge_transfer_rect(srcBase, srcX, srcY, srcStride, w, h, bpp, &src) ||
+        !ge_transfer_rect(dstBase, dstX, dstY, dstStride, w, h, bpp, &dst)) {
         fprintf(stderr,
                 "ge_block_transfer: invalid rectangle src=0x%08" PRIx32 "/%" PRIu32 "+(%" PRIu32 ",%" PRIu32 ") "
                 "dst=0x%08" PRIx32 "/%" PRIu32 "+(%" PRIu32 ",%" PRIu32 ") size=%" PRIu32 "x%" PRIu32 " bpp=%" PRIu32 ", skipping blit\n",
@@ -8564,11 +8841,21 @@ static void ge_block_transfer(uint32_t startdata) {
     }
     if (sr_perf_enabled) sr_perf_note_render(dst.first, dst.total_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
-    if (s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
+    /* The GPU-side blit addresses its images by the offset within the 2 MiB of VRAM, which is not
+     * where a swizzled view puts the bytes: a transfer that touches one, even inside one swizzle
+     * block, takes the copy below. */
+    const int any_view = ge_span_touches_swizzled_view(src.first, src.total_bytes) ||
+                         ge_span_touches_swizzled_view(dst.first, dst.total_bytes);
+    if (!any_view && s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");
     for (uint32_t y = 0; y < h; y++) {
         uint32_t so = src.first + y * src.row_pitch;
         uint32_t dofs = dst.first + y * dst.row_pitch;
+        if (any_view && (sr_guest_span_hits_swizzled_vram_mirror(so, src.row_bytes) ||
+                         sr_guest_span_hits_swizzled_vram_mirror(dofs, dst.row_bytes))) {
+            if (!ge_transfer_row_any_view(dofs, so, src.row_bytes)) return;
+            continue;
+        }
         if (!sr_guest_span_readable_current(so, src.row_bytes)) return;
         ge_capture_note_memory(so, src.row_bytes);
         if (g_ge_capture_active) ge_capture_note_write(dofs, SR_HOST(so), src.row_bytes);
@@ -8648,7 +8935,7 @@ static int ge_cmd_pipeline_state(uint32_t cmd, uint32_t data, uint32_t addr) {
         case GE_COLORTESTMASK:     ge.color_test_mask=data&0x00FFFFFFu; break;
         case GE_LOGICOPENABLE:     ge.logic_op_enable=data&1; break;
         case GE_LOGICOP:           ge.logic_op=data&15; break;
-        case GE_ANTIALIASENABLE: break;
+        case GE_ANTIALIASENABLE: ge.line_aa=data&1; break;
         case GE_PATCHCULLENABLE: ge.patch_cull_enable=data&1; break;
         case GE_PATCHDIVISION:   ge.patch_division=data; break;
         case GE_PATCHPRIMITIVE:  ge.patch_primitive=data&3; break;
@@ -9117,11 +9404,16 @@ static void ge_list_begin(uint32_t list_addr, int resume) {
         }
     }
     /* begin() records list_addr even when this invocation resumes a stalled list.
-     * Later fresh lists in the same frame are appended here. */
-    else if (ge_capture_active() && !resume && !ge_capture_add_list(list_addr)) {
+     * Each later run of the frame is appended here: a fresh list, or one that goes on from
+     * where an earlier run stopped. */
+    else if (ge_capture_active() &&
+             !(resume ? ge_capture_add_resume(list_addr) : ge_capture_add_list(list_addr))) {
         fprintf(stderr, "GE_CAPTURE: could not append list 0x%08" PRIx32 "\n", list_addr);
         ge_capture_abort();
     }
+    /* With the run's stall address, and where it stops (ge_run_list), a replay stops this
+     * run where it stopped here instead of running on into the words beyond (#3476). */
+    if (ge_capture_active()) ge_capture_note_stall(g_ge_stall_addr);
     g_list_writes=0; g_list_nonblack=0; g_list_clearpx=0;
     g_ge_list_through_cmds=0; g_ge_list_transform_cmds=0;
     g_ge_list_through_vertices=0; g_ge_list_transform_vertices=0;
