@@ -993,14 +993,14 @@
         "recorded_from": "installed dist-info compiledb-0.10.7.dist-info/METADATA (License: GPL-3.0-or-later; Classifier: License :: OSI Approved :: GNU General Public License v3 (GPLv3)); License-File: LICENSE"
       },
       "ruff": {
-        "version": "0.17.5",
+        "version": "0.17.6",
         "spdx_id": "MIT",
-        "recorded_from": "PyPI release metadata https://pypi.org/pypi/ruff/0.17.5/json (license_expression: MIT; license_files: LICENSE)"
+        "recorded_from": "PyPI release metadata https://pypi.org/pypi/ruff/0.17.6/json (license_expression: MIT; license_files: LICENSE)"
       },
       "click": {
-        "version": "8.5.0",
+        "version": "8.5.1",
         "spdx_id": "BSD-3-Clause",
-        "recorded_from": "installed dist-info click-8.5.0.dist-info/METADATA (License-Expression: BSD-3-Clause); License-File: LICENSE.txt"
+        "recorded_from": "PyPI release metadata https://pypi.org/pypi/click/8.5.1/json (license_expression: BSD-3-Clause; license_files: LICENSE.txt)"
       },
       "bashlex": {
         "version": "0.18",
@@ -1008,9 +1008,9 @@
         "recorded_from": "installed dist-info bashlex-0.18.dist-info/METADATA (License: GPLv3+; Classifier: License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)); License-File: LICENSE"
       },
       "coverage": {
-        "version": "7.17.2",
+        "version": "7.17.5",
         "spdx_id": "Apache-2.0",
-        "recorded_from": "PyPI release metadata https://pypi.org/pypi/coverage/7.17.2/json (license: Apache-2.0; license_files: LICENSE.txt, NOTICE.txt)"
+        "recorded_from": "PyPI release metadata https://pypi.org/pypi/coverage/7.17.5/json (license: Apache-2.0; license_files: LICENSE.txt, NOTICE.txt)"
       }
     }
   }

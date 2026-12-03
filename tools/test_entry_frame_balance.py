@@ -2031,6 +2031,30 @@ class LinkedBranchCallTests(unittest.TestCase):
                 self.assertIs(efb.linked_branch_is_call(elf, here, word, ranges), expected)
         self.assertEqual(efb.linked_target_role(elf, self.TAIL, ranges), efb.CONTINUATION)
 
+    def test_only_an_always_taken_branch_to_a_continuation_is_a_jump(self):
+        """#3585: such a branch never reaches its link; every other one may."""
+        here = self.CALLER
+        cases = (
+            ("bal to a continuation", regimm_link(0x11, 0, here, self.TAIL), True),
+            ("bgezall $zero to a continuation", regimm_link(0x13, 0, here, self.TAIL), True),
+            ("bgezal a0 to a continuation", regimm_link(0x11, A0, here, self.TAIL), False),
+            ("bltzal $zero to a continuation", regimm_link(0x10, 0, here, self.TAIL), False),
+            ("bltzall $zero to a continuation", regimm_link(0x12, 0, here, self.TAIL), False),
+            ("bal to a balanced leaf", regimm_link(0x11, 0, here, self.LEAF), False),
+            ("bal to a frame leak", regimm_link(0x11, 0, here, self.LEAKY), False),
+            ("bal outside the ranges", regimm_link(0x11, 0, here, 0x8000), False),
+            ("bal .+8 reads the PC", regimm_link(0x11, 0, here, here + 8), False),
+            ("bgez $zero is not linking", bgez(0, 0x3F), False),
+        )
+        elf = WordImage(self.words())
+        ranges = [(self.LEAF, self.LEAKY + 12)]
+        for label, word, expected in cases:
+            with self.subTest(label):
+                self.assertIs(efb.linked_branch_is_jump(elf, here, word, ranges), expected)
+        # A target whose role the walk cannot establish is called, so the branch keeps its link.
+        self.assertIs(efb.linked_branch_is_jump(
+            elf, here, regimm_link(0x11, 0, here, self.TAIL), [(self.TAIL, self.TAIL + 8)]), False)
+
     def test_the_caller_of_a_called_leaf_is_balanced(self):
         """The issue #968 caller. Before: the walk followed the leaf's ``jr $ra``
         inside the caller's frame and reported ``{-0x10, 0}``, i.e. indeterminate."""
@@ -2063,20 +2087,32 @@ class LinkedBranchCallTests(unittest.TestCase):
         profile = efb.profile_entry(elf, self.CALLER, ranges)
         self.assertEqual(profile.return_deltas, frozenset({0, -0x10}))
 
-    def test_a_continuation_target_keeps_the_two_way_walk(self):
-        # A jump with a link into the caller's own tail: the gated walk still forks
-        # into it, so the tail's release is the caller's return path.
-        words = emit(
+    def _continuation_caller(self, selector, rs):
+        return emit(
             self.CALLER,
             addiu(SP, SP, -0x10), sw(RA, SP, 0),
-            regimm_link(0x11, 0, self.CALLER + 8, self.CALLER + 0x18), NOP,
+            regimm_link(selector, rs, self.CALLER + 8, self.CALLER + 0x18), NOP,
             jr(RA), NOP,                                   # reached only by fall-through
             addu(A0, RA, 0), lw(RA, SP, 0), jr(RA), addiu(SP, SP, 0x10),
         )
-        elf, ranges = image(words)
+
+    def test_a_continuation_target_keeps_the_two_way_walk(self):
+        # A conditional jump with a link into the caller's own tail: the gated walk still
+        # forks into it, so the tail's release is the caller's return path.
+        elf, ranges = image(self._continuation_caller(0x10, A0))   # bltzal a0
         profile = efb.profile_entry(elf, self.CALLER, ranges)
         self.assertIn(self.CALLER + 0x18, profile.depths)
         self.assertEqual(profile.return_deltas, frozenset({0, -0x10}))
+
+    def test_an_always_taken_jump_with_a_link_has_no_fall_through(self):
+        # `bal` into the same tail is always taken (#3585): the return after its slot is
+        # never run, so the walk neither reaches it nor reports its unbalanced delta.
+        elf, ranges = image(self._continuation_caller(0x11, 0))    # bal
+        profile = efb.profile_entry(elf, self.CALLER, ranges)
+        self.assertIn(self.CALLER + 0x18, profile.depths)
+        self.assertNotIn(self.CALLER + 0x10, profile.depths)
+        self.assertEqual(profile.return_deltas, frozenset({0}))
+        self.assertEqual(efb.classify(profile), efb.CALLABLE)
 
     def test_the_role_is_memoized_per_image_and_range_set(self):
         elf = WordImage(self.words())

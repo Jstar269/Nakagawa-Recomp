@@ -101,6 +101,17 @@ static void iso_path_too_long(size_t bytes) {
             bytes, (unsigned)(ISO_PATH_CAP - 1u));
 }
 
+/* A PSP_ISO that names a Windows device (\\.\, \??\, a reserved name such as NUL or COM1) is
+ * never opened (#3337); nk_iso_reader_open refuses it too. Said once, by name. */
+static void iso_path_is_device(void) {
+    static int reported = 0;
+    if (reported) return;
+    reported = 1;
+    fprintf(stderr,
+            "DISC_PATH_IS_DEVICE: PSP_ISO names a Windows device, not a disc image file, "
+            "so no disc image is opened\n");
+}
+
 /* PSP_ISO as UTF-8, or NULL when it is unset, empty or longer than the reader takes. */
 static const char *get_iso_env(void) {
 #if defined(_WIN32) || defined(_WIN64)
@@ -144,6 +155,10 @@ static int iso_init_locked(void) {
         dir_cache_clear();
     }
     if (!iso_env) {
+        return -1;
+    }
+    if (nk_shared_path_is_device(iso_env)) {
+        iso_path_is_device();
         return -1;
     }
     s_reader = nk_iso_reader_open(iso_env);

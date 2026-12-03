@@ -175,6 +175,25 @@ def _revision_3_subcharmap(ranges: list) -> bytes:
     return bytes(image)
 
 
+def _revision_3_range_walk(range_count: int, glyph_count: int) -> bytes:
+    """A revision-3 Latin font of ``glyph_count`` glyphs sharing one record whose shadow names
+    code 0, behind ``range_count`` subcharmap ranges: empty ones, then (0x41, 0x21). No range
+    holds code 0, so a lookup of it passes every range."""
+    header = bytearray(412)
+    struct.pack_into("<HH4sii", header, 0, 0, 412, b"PGF0", 3, 0)
+    struct.pack_into("<IIII", header, 0x10, 0x21, glyph_count, 1, 1)
+    struct.pack_into("<HH", header, 0xB6, 0, 0x7F)
+    struct.pack_into("<II", header, 0x16C, 1, 16)
+    struct.pack_into("<H", header, 0x18C, range_count)
+    shadow_map = bytes(4)  # Shadow 1 names code 0.
+    ranges = bytes(4 * (range_count - 1)) + struct.pack("<HH", 0x41, 0x21)
+    char_map = bytes(8)  # 0x21 one-bit entries, each naming glyph 0.
+    pointers = bytes((glyph_count + 31) // 32 * 4)  # Every glyph at record offset 0.
+    # Width 1, height 1, row order 1, the four metric groups by table index 255, shadow 1.
+    record = bytes.fromhex("00 40 20 00 00 F4 80 00 FF FF FF FF")
+    return bytes(header) + shadow_map + ranges + char_map + pointers + record
+
+
 def _composite(codes: tuple) -> bytes:
     """Make uppercase A a three-part composite naming ``codes`` (0 names no part)."""
     image = bytearray(build_pgf([_glyph(0x41, 4, 4)] + [_glyph(code) for code in range(0x42, 0x46)],
@@ -286,6 +305,9 @@ def _corpus(rng: random.Random) -> dict:
         "revision_3_subcharmap_whole": _revision_3_subcharmap([(0x41, 26)]),
         "revision_3_subcharmap_reordered": _revision_3_subcharmap([(0x61, 1), (0x41, 25)]),
         "revision_3_subcharmap_misses": _revision_3_subcharmap([(0x3000, 26)]),
+        # The first range that holds a code decides its index; later ranges pass the map's end.
+        "revision_3_subcharmap_overlap": _revision_3_subcharmap([(0x41, 1), (0x41, 26)]),
+        "revision_3_subcharmap_range_walk": _revision_3_range_walk(1024, 64),
         # Bits 44-47 flag the dimension, X, Y and advance groups (PGF_SPEC.md 3.5).
         "dimension_inline_bit_44": _record_bit(dense, 0x41, 44, 0),
         "advance_inline_bit_47": _record_bit(dense, 0x41, 47, 0),
@@ -518,6 +540,64 @@ class PgfValidatorParityTests(unittest.TestCase):
 
 
 GOLDEN_HEADER = ROOT / "tests" / "native" / "pgf_golden_vectors.h"
+
+
+class SubcharmapLookupTests(unittest.TestCase):
+    def test_glyph_lookups_read_each_range_once(self) -> None:
+        """Each glyph's shadow names code 0, which no range holds: validation reads the ranges
+        once in all, not once per glyph (#3419)."""
+        image = _revision_3_range_walk(1024, 1024)
+        reads = 0
+        real_u16 = fonts._u16
+
+        def counting_u16(data: bytes, offset: int) -> int:
+            nonlocal reads
+            reads += 1
+            value: int = real_u16(data, offset)
+            return value
+
+        with mock.patch.object(fonts, "_u16", counting_u16):
+            verdict = fonts.pgf_verdict(image)
+        self.assertEqual(
+            (verdict["refusal"], verdict["glyph_count"], verdict["has_latin"], verdict["has_kana"]),
+            ("NONE", 1024, 1, 0),
+        )
+        self.assertLess(reads, 50_000)
+
+    def test_first_range_holding_a_code_decides_its_index(self) -> None:
+        parser = fonts._Image(_revision_3_subcharmap([(0x41, 1), (0x41, 26)]))
+        parser.parse_directory()
+        self.assertEqual([parser.map_index(code) for code in (0x41, 0x42, 0x59, 0x40)], [0, 2, 25, None])
+        self.assertIsNone(parser.map_entry(0x5A))
+
+    def test_ranges_index_the_map_in_file_order(self) -> None:
+        """The ranges are laid end to end in the order the file stores them, not sorted by
+        start: (0x61, 1) comes first, so lowercase a takes index 0 and uppercase A index 1."""
+        parser = fonts._Image(_revision_3_subcharmap([(0x61, 1), (0x41, 25)]))
+        parser.parse_directory()
+        self.assertEqual([parser.map_index(code) for code in (0x61, 0x41, 0x59, 0x5A)], [0, 1, 25, None])
+
+    def test_range_walk_stops_at_the_end_of_the_map(self) -> None:
+        """Once the ranges reach the character map's end, every later index is one map_entry
+        refuses, so the walk reads no further range: 64 full ranges cost one range read, not
+        64 walks of 65,535 codes, and the last range's code stays unindexed."""
+        parser = fonts._Image(_revision_3_subcharmap([(0, 0xFFFF)] * 64 + [(0xFFFF, 1)]))
+        parser.parse_directory()
+        self.assertLess(parser.char_map_count, 0xFFFF)
+        reads = 0
+        real_u16 = fonts._u16
+
+        def counting_u16(data: bytes, offset: int) -> int:
+            nonlocal reads
+            reads += 1
+            value: int = real_u16(data, offset)
+            return value
+
+        with mock.patch.object(fonts, "_u16", counting_u16):
+            parser._index_subcharmap()
+        self.assertEqual(reads, 2)
+        self.assertEqual(len(parser.subcharmap_index), 0xFFFF)
+        self.assertIsNone(parser.map_index(0xFFFF))
 
 
 def golden_vectors() -> dict:

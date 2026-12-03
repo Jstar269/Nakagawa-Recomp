@@ -16,6 +16,15 @@
 #include "cheats.h"            /* the user's cheats at each VBLANK (#2639) */
 #include <time.h>
 
+#if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
+#include "ge_renderer.h"
+#define DISPLAY_SYNC_GUEST_FB(desc) ge_renderer_get()->sync_guest_fb(desc)
+#define DISPLAY_NOTE_GUEST_FLIP() ge_renderer_get()->note_guest_flip()
+#else
+#define DISPLAY_SYNC_GUEST_FB(desc) gegpu_sync_guest_fb(desc)
+#define DISPLAY_NOTE_GUEST_FLIP() gegpu_note_guest_flip()
+#endif
+
 #ifdef _WIN32
 uint64_t sr_host_monotonic_ms(void) { return GetTickCount64(); }
 #else
@@ -145,7 +154,7 @@ static uint32_t display_setframebuf_reject(uint32_t err, uint32_t addr, int32_t 
  * current. NO_TARGET is a validated answer: it means guest memory is authoritative. */
 static int snapshot_sync_ok(uint32_t fbaddr, uint32_t fmt, uint32_t stride, const char *what) {
     GeGpuFbDescriptor d = { fbaddr, fmt, stride, 480u, 272u };
-    int rc = gegpu_sync_guest_fb(&d);
+    int rc = DISPLAY_SYNC_GUEST_FB(&d);
     if (rc == GEGPU_SYNC_OK || rc == GEGPU_SYNC_NO_TARGET) return 1;
     fprintf(stderr,
             "%s: snapshot synchronisation FAILED (rc=%d) for addr=0x%08x fmt=%u stride=%u "
@@ -368,7 +377,7 @@ static void display_present_active(int guest_flip) {
         /* The recording and host mip-chain windows count the guest's flips
          * before the presenter's slot rule can drop any. */
         sr_videorec_guest_flip();
-        gegpu_note_guest_flip();
+        DISPLAY_NOTE_GUEST_FLIP();
     }
     display_present_frame();
     sr_capture_cancel();
@@ -422,7 +431,7 @@ static void fb_decode_px(uint32_t fbaddr, int fmt, uint32_t stride, int x, int y
 static int route_sync_fb(void) {
     GeGpuFbDescriptor d = { s_display_active.addr, (uint32_t)s_display_active.fmt,
                             (uint32_t)s_display_active.stride, 480u, 272u };
-    int rc = gegpu_sync_guest_fb(&d);
+    int rc = DISPLAY_SYNC_GUEST_FB(&d);
     if (rc == GEGPU_SYNC_OK || rc == GEGPU_SYNC_NO_TARGET) return 1;
     static int warned = 0;
     if (warned < 3) {
