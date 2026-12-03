@@ -262,6 +262,23 @@ class ComparabilityContractTests(unittest.TestCase):
         divergence = flight_diff.diff_bundles(baseline2, candidate2, "sequence")
         self.assertEqual(divergence[0], "terminal arg0")
 
+    def test_different_terminal_sequences_diverge_with_identical_events(self):
+        baseline, candidate = self._comparable_pair()
+        candidate["terminal"]["sequence"] = 2
+        for align in ("sequence", "class"):
+            with self.subTest(align=align):
+                divergence = flight_diff.diff_bundles(baseline, candidate, align)
+                self.assertEqual(divergence, ("terminal sequence", baseline["terminal"], candidate["terminal"]))
+
+    def test_changed_hle_call_site_diverges(self):
+        baseline, candidate = self._comparable_pair()
+        baseline["events"][1]["arg2"] = 0x08800000
+        candidate["events"][1]["arg2"] = 0x08800004
+        for align, label in (("sequence", "sequence 2"), ("class", "class hle occurrence 0")):
+            with self.subTest(align=align):
+                self.assertEqual(flight_diff.diff_bundles(baseline, candidate, align),
+                                 (label, baseline["events"][1], candidate["events"][1]))
+
     def test_cli_names_a_terminal_divergence_without_a_traceback(self):
         # A terminal is a block, not an event: the report names the field and prints both
         # terminals, and never runs the event identity lines over them.
@@ -581,6 +598,22 @@ class GePresentFlightTests(unittest.TestCase):
 
 
 class FlightBundleTests(unittest.TestCase):
+    def test_equal_bundles_with_impossible_history_are_rejected(self):
+        for sequence, terminal, classes, reason, fired, diagnostic in (
+            (2, 2, ["sched"], "exit", 0, "retained sequences must be exactly"),
+            (1, 2, ["sched"], "exit", 0, "terminal sequence is not retained"),
+            (1, 1, ["hle"], "exit", 0, "event class is not enabled"),
+            (1, 1, ["sched"], "exit", 1, "triggered bundle cannot have an exit"),
+            (1, 1, ["sched"], "fatal", 0, "untriggered bundle must terminate at exit"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                bundle = make_bundle([event(sequence, "sched", kind=3)], terminal_reason=reason,
+                                     terminal_sequence=terminal)
+                bundle["recorder"]["enabled_classes"] = classes
+                bundle["recorder"]["triggers"]["fired"] = fired
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+
     def test_schema_accepts_source_safe_bundle(self):
         bundle = make_bundle(
             [
@@ -801,6 +834,19 @@ def v5_refused(sequence, nid=REFUSED_NID, pc=0x08900100):
 
 class RefusalTerminalSchemaTests(unittest.TestCase):
     """Schema 5: a named refusal is a counted event, and the terminal is what ended the run."""
+
+    def test_inconsistent_refusal_metadata_rejects_equal_bundles(self):
+        repeated_nid = {"nid": REFUSED_NID, "count": 1}
+        cases = (
+            (dict(v5_refusals([]), first_pc=0x08900100), "no refusals cannot name a first"),
+            (dict(v5_refusals([repeated_nid]), first_nid=SECOND_REFUSED_NID), "first listed NID"),
+            (v5_refusals([repeated_nid, dict(repeated_nid)]), "each refused NID is listed once"),
+        )
+        for refusals, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                bundle = v5_bundle([], reason="exit", refusals=refusals)
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
 
     def test_refusal_then_later_fatal_terminates_at_the_fatal(self):
         events = [
@@ -1392,6 +1438,31 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(flight_diff.FlightDiffError, "first event at the armed pc"):
             flight_diff.validate_bundle(late)
 
+    def test_pc_trigger_terminal_must_agree_with_the_matched_event(self):
+        for field, wrong, diagnostic in (
+            ("kind", 3, "terminal kind is the kind of the event it names"),
+            ("arg0", PC_TRIGGER + 4, "names an event at the armed pc"),
+        ):
+            with self.subTest(field=field):
+                bundle = self._pc_triggered()
+                bundle["terminal"][field] = wrong
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+
+    def test_trigger_policy_rejects_kinds_it_cannot_record(self):
+        for triggers, classes, diagnostic in (
+            (v7_triggers("watch"), ["sched"], "watch mode needs the watch class"),
+            (v7_triggers("ge-draw", ge_draw=1), ["sched"], "ge-draw mode needs the ge class"),
+            (v7_triggers("checkpoint", checkpoint={"kind": 11, "occurrence": 1, "after": 0}),
+             ["fatal"], "checkpoint names a non-fatal event kind"),
+            (v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}),
+             ["hle"], "checkpoint kind belongs to an enabled class"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                bundle = v7_bundle([], triggers=triggers, classes=classes)
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+
     def test_record_freezes_at_a_non_checkpoint_trigger(self):
         bundle = self._pc_triggered()
         bundle["terminal"]["sequence"] = 2
@@ -1438,6 +1509,8 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         self.assertEqual(divergence[0], "sequence 5")
         self.assertEqual(divergence[1]["sequence"], 5)
         self.assertIsNone(divergence[2])
+        self.assertEqual(flight_diff.diff_bundles(candidate, baseline, "sequence"),
+                         ("sequence 5", None, baseline["events"][4]))
         divergence = flight_diff.diff_bundles(baseline, candidate, "class")
         self.assertIsNotNone(divergence)
         self.assertEqual(divergence[0], "class sched occurrence 4")
@@ -1486,6 +1559,55 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         no_class["terminal"]["sequence"] = 0
         with self.assertRaisesRegex(flight_diff.FlightDiffError, "exactly when the watch class is on"):
             flight_diff.validate_bundle(no_class)
+
+    def test_watch_changes_require_nonempty_overlap(self):
+        address = 0x08A00000
+        for store, width, diagnostic in (
+            (address + 1, 0, "packs a nonzero width"),
+            (address - 4, 4, "does not touch the recorded watch range"),
+        ):
+            with self.subTest(store=store, width=width):
+                change = event(1, "watch", kind=31, arg1=store, arg2=width)
+                bundle = v7_bundle([change], classes=["watch"],
+                                   watch_range={"address": address, "length": 8})
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+
+    def test_watch_trigger_names_the_first_change_and_its_store_address(self):
+        address = 0x08A00000
+        for count, terminal_address, diagnostic in (
+            (1, address + 4, "names a watch change and its address"),
+            (2, address, "fires at the first watch change"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                events = [event(index, "watch", kind=31, arg1=address, arg2=4)
+                          for index in range(1, count + 1)]
+                bundle = v7_bundle(events, triggers=v7_triggers("watch", fired=1),
+                                   reason="trigger", sequence=count, kind=31, arg0=terminal_address,
+                                   classes=["watch"], watch_range={"address": address, "length": 8})
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+
+    def test_checkpoint_terminal_names_the_armed_occurrence(self):
+        checkpoint = {"kind": 3, "occurrence": 1, "after": 0}
+        bundle = v7_bundle([event(1, "sched", kind=3)],
+                           triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
+                           reason="trigger", kind=3, arg0=2, classes=["sched"])
+        with self.assertRaisesRegex(flight_diff.FlightDiffError, "names the armed kind and occurrence"):
+            flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+
+    def test_slid_trigger_windows_cannot_retain_more_than_the_armed_ordinal(self):
+        for kind, event_class, triggers, diagnostic in (
+            (25, "ge", v7_triggers("ge-draw", ge_draw=1, fired=1), "armed draw ordinal"),
+            (3, "sched", v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0},
+                                    fired=1), "fires at the armed occurrence"),
+        ):
+            with self.subTest(mode=triggers["mode"]):
+                events = [event(sequence, event_class, kind=kind) for sequence in (2, 3)]
+                bundle = v7_bundle(events, triggers=triggers, reason="trigger", kind=kind, arg0=1,
+                                   classes=[event_class], limit=2, dropped=1)
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                    flight_diff.validate_bundle(bundle)
 
     def test_differing_trigger_parameters_or_watch_ranges_are_incomparable(self):
         baseline = self._pc_triggered()

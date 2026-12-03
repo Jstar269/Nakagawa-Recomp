@@ -404,6 +404,50 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(self._diff("", ""), (3, "NOT_RUN no-checkpoints a=0 b=0"))
         self.assertEqual(self._diff("NKCKPT v=1 frame=0 n=1\n", "")[0], 3)
 
+    def test_same_digests_at_different_frames_do_not_match(self) -> None:
+        baseline = _line(42, [("sched", b"same")])
+        candidate = _line(43, [("sched", b"same")])
+        self.assertEqual(self._diff(baseline, candidate),
+                         (1, "MISMATCH frame=42 index=0 kind=frame digest=-"))
+
+    def test_extra_digest_after_the_shared_prefix_does_not_match(self) -> None:
+        short = _line(42, [("sched", b"same")])
+        long = _line(42, [("sched", b"same"), ("cpu.00000001", b"extra")])
+        for a, b in ((short, long), (long, short)):
+            with self.subTest(extra_on_baseline=a == long):
+                self.assertEqual(self._diff(a, b), (1, "MISMATCH frame=42 index=0 kind=names digest=cpu.00000001"))
+
+    def test_equal_checkpoints_above_the_digest_limit_are_malformed(self) -> None:
+        digests = [(f"cpu.{uid:08x}", b"same") for uid in range(nkstate.CKPT_MAX_DIGESTS)]
+        at_limit = _line(42, digests)
+        over_limit = _line(42, digests + [("sched", b"extra")])
+        self.assertEqual(self._diff(at_limit, at_limit), (0, "MATCH checkpoints=1"))
+        self.assertEqual(self._diff(over_limit, over_limit), (3, "NOT_RUN malformed too many digests"))
+
+    def test_malformed_checkpoint_after_matching_prefix_is_not_run(self) -> None:
+        good = _line(42, [("sched", b"same")])
+        bad = good + "NKCKPT v=1 frame=43 n=1\n"
+        for a, b in ((good, bad), (bad, good)):
+            with self.subTest(malformed_on_baseline=a == bad):
+                self.assertEqual(self._diff(a, b), (3, "NOT_RUN malformed digest list is short or malformed"))
+
+    def test_missing_settings_on_one_side_prevent_comparison(self) -> None:
+        bare = _line(42, [("sched", b"same")])
+        recorded = "NKCKPT_RUN v=1 every=60 clock=deterministic\n" + bare
+        for a, b in ((bare, recorded), (recorded, bare)):
+            with self.subTest(bare_baseline=a == bare):
+                rc, out = self._diff(a, b)
+                self.assertEqual(rc, 3)
+                self.assertTrue(out.startswith("NOT_RUN different-settings"), out)
+
+    def test_a_later_header_does_not_hide_a_settings_mismatch(self) -> None:
+        checkpoint = _line(42, [("sched", b"same")])
+        deterministic = "NKCKPT_RUN v=1 every=60 clock=deterministic\n"
+        paced = "NKCKPT_RUN v=1 every=60 clock=host\n"
+        rc, out = self._diff(deterministic + checkpoint, paced + checkpoint + deterministic)
+        self.assertEqual(rc, 3)
+        self.assertTrue(out.startswith("NOT_RUN different-settings"), out)
+
     def test_ckpt_diff_splits_unicode_line_separators_like_splitlines(self) -> None:
         base_lines = [_line(f, [("sched", b"%d" % f)]).rstrip("\n") for f in range(3)]
         clean = "\n".join(base_lines) + "\n"
