@@ -199,6 +199,12 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    def test_runtime_vfpu_tables_are_staged_at_the_app_working_directory(self) -> None:
+        gradle = (ANDROID / "app/build.gradle.kts").read_text(encoding="utf-8")
+        stage = gradle.split('val stageBundledAssets = tasks.register<Sync>("stageBundledAssets")', 1)[1]
+        self.assertIn('from(File(repoRoot, "assets/vfpu")) { into("app/assets/vfpu") }',
+                      stage.split("android {", 1)[0])
+
     def test_sdl_pins_match_hosted_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
