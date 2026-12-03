@@ -101,9 +101,9 @@ class ComparabilityContractTests(unittest.TestCase):
 
     def _comparable_pair(self):
         baseline = make_bundle(
-            [event(1, "sched", kind=3, arg1=1, version=3),
-             event(2, "hle", arg0=0x293B45B8, arg1=1, arg2=0x08800000, arg3=0x08800008,
-                   version=3, arguments=[7, 0, 0, 0], return_value=1),
+            [event(1, "sched", kind=3, arg1=0x110, version=3),
+             event(2, "hle", arg0=0x293B45B8, arg1=0x110, arg2=0x08800000, arg3=0x08800008,
+                   version=3, arguments=[7, 0, 0, 0], return_value=0x110),
              event(3, "prx", kind=6, arg0=0x08900000, arg2=0x08900100, version=3)],
             version=3,
         )
@@ -264,9 +264,9 @@ class ComparabilityContractTests(unittest.TestCase):
         self.assertEqual(divergence[0], "terminal arg0")
 
     def test_exit_after_one_more_event_diverges_at_the_terminal(self):
-        prefix = [event(1, "sched", kind=3, arg1=1, version=3)]
+        prefix = [event(1, "sched", kind=3, arg1=0x110, version=3)]
         baseline = make_bundle(prefix, version=3)
-        candidate = make_bundle(prefix + [event(2, "sched", kind=3, arg0=1, arg1=2, version=3)], version=3)
+        candidate = make_bundle(prefix + [event(2, "sched", kind=3, arg0=0x110, arg1=0x111, version=3)], version=3)
         for align in ("sequence", "class"):
             with self.subTest(align=align):
                 divergence = flight_diff.diff_bundles(baseline, candidate, align)
@@ -838,16 +838,18 @@ class RefusalTerminalSchemaTests(unittest.TestCase):
     """Schema 5: a named refusal is a counted event, and the terminal is what ended the run."""
 
     def test_inconsistent_refusal_metadata_rejects_equal_bundles(self):
-        refused = [v5_hle(1), v5_refused(2)]
+        first = dict(v5_refused(1), arg2=0x110)
+        second = dict(v5_refused(2), arg2=0x110)
         nid = {"nid": REFUSED_NID, "count": 1}
         cases = (
             ("first pc without a refusal", [], dict(v5_refusals([]), first_pc=0x08900100)),
-            ("wrong first NID", refused, dict(v5_refusals([nid]), first_nid=SECOND_REFUSED_NID)),
-            ("duplicate NID entries", refused + [v5_hle(3), v5_refused(4)], v5_refusals([nid, dict(nid)])),
+            ("wrong first NID", [first], dict(v5_refusals([nid], first_sequence=1), first_nid=SECOND_REFUSED_NID)),
+            ("duplicate NID entries", [first, second], v5_refusals([nid, dict(nid)], first_sequence=1)),
         )
         for case, events, refusals in cases:
             with self.subTest(case=case):
                 bundle = v5_bundle(events, reason="exit", refusals=refusals)
+                bundle["recorder"]["enabled_classes"] = ["unsupported"]
                 with self.assertRaises(flight_diff.FlightDiffError) as caught:
                     flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
                 self.assertNotIsInstance(caught.exception, flight_diff.BundleIncomparable)
@@ -1473,11 +1475,11 @@ class TriggerPolicySchemaTests(unittest.TestCase):
             flight_diff.validate_bundle(bundle)
 
     def test_checkpoint_window_is_bounded_by_after_and_the_limit(self):
-        events = [event(1, "sched", kind=3, arg1=1),
-                  event(2, "sched", kind=4, arg0=1, arg1=1),
-                  event(3, "sched", kind=3, arg0=1, arg1=2),
-                  event(4, "sched", kind=4, arg0=2, arg1=2),
-                  event(5, "sched", kind=3, arg0=2, arg1=3)]
+        events = [event(1, "sched", kind=3, arg1=0x110),
+                  event(2, "sched", kind=4, arg0=0x110, arg1=0x110),
+                  event(3, "sched", kind=3, arg0=0x110, arg1=0x111),
+                  event(4, "sched", kind=4, arg0=0x111, arg1=0x111),
+                  event(5, "sched", kind=3, arg0=0x111, arg1=0x112)]
         checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
         bundle = v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
                            reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
@@ -1593,7 +1595,7 @@ class TriggerPolicySchemaTests(unittest.TestCase):
 
     def test_checkpoint_terminal_names_the_armed_occurrence(self):
         checkpoint = {"kind": 3, "occurrence": 1, "after": 0}
-        bundle = v7_bundle([event(1, "sched", kind=3)],
+        bundle = v7_bundle([event(1, "sched", kind=3, arg1=0x110)],
                            triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
                            reason="trigger", kind=3, arg0=2, classes=["sched"])
         with self.assertRaises(flight_diff.FlightDiffError):
@@ -1604,7 +1606,7 @@ class TriggerPolicySchemaTests(unittest.TestCase):
             ([event(2, "ge", kind=25, arg0=0x08900000, arg1=0x08900004, arg2=3, arg3=3),
               event(3, "ge", kind=25, arg0=0x08900000, arg1=0x08900008, arg2=3, arg3=3)],
              v7_triggers("ge-draw", ge_draw=1, fired=1)),
-            ([event(2, "sched", kind=3, arg1=1), event(3, "sched", kind=3, arg0=1, arg1=2)],
+            ([event(2, "sched", kind=3, arg1=0x110), event(3, "sched", kind=3, arg0=0x110, arg1=0x111)],
              v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}, fired=1)),
         ):
             with self.subTest(mode=triggers["mode"]):
