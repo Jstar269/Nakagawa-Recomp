@@ -352,12 +352,20 @@ static void partition_arena_released(uint32_t base, uint32_t size);
  * stripped ELF has lost them. An explicit override may move the base higher, but may
  * never overlap the loaded module. */
 static int sr_user_partition_overlaps(uint32_t base, uint32_t end);
+/* Partition 2 begins 8 MiB into RAM, above kernel RAM and the volatile partition
+ * (hle_kernel_memory.c VOLATILE_PART_END, sched.c SR_STACK_ARENA_FLOOR). */
+#define USER_PARTITION_BASE (SR_RAM_BASE + 0x00800000u)
 void user_partition_init(void) {
     if (s_heap) return;
     const char *eb = getenv("SR_HEAP_BASE");
     const char *et = getenv("SR_PARTITION_TOP");
     uint32_t loaded_end = sr_loaded_end();
     uint32_t minimum_base = (loaded_end + 0xFFFu) & ~0xFFFu;
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* Partition 2 starts above kernel and volatile RAM. An image entirely
+     * in eDRAM or scratchpad still obtains its allocations from user RAM. */
+    if (minimum_base < USER_PARTITION_BASE) minimum_base = USER_PARTITION_BASE;
+#endif
     uint32_t base = eb ? (uint32_t)strtoul(eb, NULL, 16) : minimum_base;
     if (loaded_end == 0u || minimum_base < loaded_end) {
         fprintf(stderr, "user_partition_init: invalid loaded image end 0x%08x\n", loaded_end);
@@ -378,6 +386,15 @@ void user_partition_init(void) {
     sched_set_partition_hole_allocator(partition_hole_alloc_high, partition_hole_release);
     sched_set_arena_release_hook(partition_arena_released);
     s_part_top = et ? (uint32_t)strtoul(et, NULL, 16) : 0x0A000000u;
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (s_part_top > SR_GUEST_RAM_END) s_part_top = SR_GUEST_RAM_END;
+    /* Equality is a valid empty partition when the image fills user RAM. */
+    if (s_part_top < s_heap) {
+        fprintf(stderr, "LITE_PARTITION_UNAVAILABLE: partition top 0x%08x below heap base 0x%08x\n",
+                s_part_top, s_heap);
+        exit(2);
+    }
+#else
     if (s_part_top <= s_heap) {
         fprintf(stderr,
                 "user_partition_init: partition top 0x%08x is not above heap base 0x%08x\n",
@@ -385,6 +402,7 @@ void user_partition_init(void) {
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_HOST, 0u, (uint32_t)s_part_top, (uint32_t)s_heap);
         abort();
     }
+#endif
     fprintf(stderr,
             "user_partition_init: loaded_end=0x%08x heap_base=0x%08x top=0x%08x\n",
             loaded_end, s_heap, s_part_top);
@@ -886,6 +904,11 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
     if (end64 > (uint64_t)0xFFFFFFFFu) return 0xFFFFFFFFu;
     uint32_t end = (uint32_t)end64;
     if (addr < s_heap_base || end > s_part_top) return 0xFFFFFFFFu;
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* SR_PARTITION_TOP can narrow the partition, but a fixed-address request
+     * must never reserve RAM that the compact machine does not have. */
+    if (end > SR_RAM_BASE + SR_GUEST_RAM_SIZE) return 0xFFFFFFFFu;
+#endif
     /* The runtime's stacks are never partition memory (user_partition_top). */
     if (addr < SR_NESTED_FRAME_END && end64 > USER_PARTITION_RUNTIME_STACKS_BASE)
         return 0xFFFFFFFFu;

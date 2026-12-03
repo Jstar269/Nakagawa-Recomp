@@ -110,7 +110,9 @@ char *sr_utf8_join_alloc(const char *left, const char *right, char separator) {
 static char *host_dir_path_alloc(const char *guest) {
     if (!guest) return NULL;
     const char *root = sr_ms0_root();
+#ifndef SR_CD_BACKEND_3DS
     if (!sr_ensure_directory_utf8(root)) return NULL;
+#endif
     size_t root_len = strlen(root), guest_len = strlen(guest);
     if (root_len > SIZE_MAX - 2u || guest_len > SIZE_MAX - root_len - 2u) return NULL;
     size_t cap = root_len + guest_len + 2u;
@@ -963,7 +965,7 @@ static uint32_t vfs_overlay_initial_find_error(unsigned long error, int *found) 
     }
     return 0x80010005u; /* SCE_KERNEL_ERROR_ERRNO_IO */
 }
-#else
+#elif defined(SR_CD_BACKEND_POSIX_AT)
 /* The POSIX overlay listing. The directory is reached through the contained seam's
  * descriptor walk from the bound Memory Stick root, the walk every POSIX ms0: open
  * already takes: each component is opened with O_NOFOLLOW, so a link on the way is
@@ -1181,8 +1183,11 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                 free(configured_fs);
             }
         }
-#else
+#elif defined(SR_CD_BACKEND_POSIX_AT)
         rc = vfs_overlay_merge_dir_posix(guest_path, list, found);
+#else
+        fprintf(stderr, "sceIoDopen: %s\n", sr_cd_backend_name());
+        rc = sr_cd_psp_error(SR_CD_UNSUPPORTED_HOST);
 #endif
     }
     free(pattern);
@@ -2500,7 +2505,7 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     free(wh);
     free(hp);
     return found;
-#else
+#elif defined(SR_CD_BACKEND_POSIX_AT)
     /* Descriptor-relative, as sceIoDopen: every directory on the way is opened with
      * O_NOFOLLOW from the bound root, and the leaf is read with AT_SYMLINK_NOFOLLOW. */
     char trimmed[SR_CD_REL_MAX + 16u], rel[SR_CD_REL_MAX], parent[SR_CD_REL_MAX];
@@ -2543,6 +2548,13 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     *is_dir = S_ISDIR(info.st_mode);
     *size = S_ISREG(info.st_mode) ? (uint64_t)info.st_size : 0u;
     return 1;
+#else
+    (void)is_dir;
+    (void)size;
+    if (sr_ms0_classify(path, NULL) != SR_MS0_OWNED) return 0;
+    fprintf(stderr, "sceIoGetstat: %s\n", sr_cd_backend_name());
+    *error = sr_cd_psp_error(SR_CD_UNSUPPORTED_HOST);
+    return -1;
 #endif
 }
 

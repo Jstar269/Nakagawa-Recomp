@@ -100,6 +100,56 @@ class TestContainedDeleteSelftest(unittest.TestCase):
         self.assertIn("backend=unsupported", out)
         self.assertIn("contained=0", out)
 
+    def test_3ds_refuses_descriptor_relative_operations(self):
+        exe = _compile(self.tmp, "vfscd_3ds", list(POSIX_PROFILE) + ["-D__3DS__"])
+        self.assertIn("backend=3ds-contained-io-unavailable contained=0", self._run(exe))
+
+    @unittest.skipIf(os.name == "nt", "drive-colon fixture uses a POSIX host directory")
+    def test_3ds_platform_limits_sd_output_to_its_own_directory(self):
+        # The SDK builds the same source for ARM. Here two directory names stand
+        # in for the mounted devoptabs, so the file operations run on a real FS.
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+            root = Path(tmp)
+            (root / "sdmc:").mkdir()
+            (root / "romfs:").mkdir()
+            (root / "romfs:/sample").write_bytes(b"rom")
+            (root / "sdmc:/outside").write_bytes(b"keep")
+            source = root / "platform.c"
+            source.write_text(r'''
+#include "nk_platform.h"
+#include <errno.h>
+#include <string.h>
+
+int main(void) {
+    char logs[128];
+    if (!nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs)) ||
+        strcmp(logs, "sdmc:/3ds/nakagawa-lite/logs") != 0 ||
+        !nk_platform_dir_exists(logs)) return 1;
+    if (!nk_platform_file_exists("romfs:/sample") ||
+        nk_platform_get_file_size("romfs:/sample") != 3) return 2;
+    if (nk_remove_utf8("sdmc:/3ds/nakagawa-lite/../../outside") == 0 ||
+        nk_remove_utf8("sdmc:/outside") == 0 ||
+        nk_remove_utf8("romfs:/sample") == 0) return 3;
+    if (nk_platform_mkdir_p_private("sdmc:/private") || errno != ENOTSUP ||
+        nk_platform_fopen_private("sdmc:/private.txt", "wb") || errno != ENOTSUP) return 4;
+    const char *from = "sdmc:/3ds/nakagawa-lite/logs/one.txt";
+    const char *to = "sdmc:/3ds/nakagawa-lite/logs/two.txt";
+    FILE *f = fopen(from, "wb");
+    if (!f || fclose(f) != 0 || nk_rename_utf8(from, to) != 0 || nk_remove_utf8(to) != 0)
+        return 5;
+    return 0;
+}
+''', encoding="utf-8")
+            exe = root / "platform"
+            subprocess.run([CC, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                            "-I", str(ROOT / "src/core"), str(source),
+                            str(ROOT / "src/core/nk_platform_n3ds.c"), "-o", str(exe)],
+                           check=True)
+            subprocess.run([str(exe)], cwd=root, check=True)
+            self.assertEqual((root / "sdmc:/outside").read_bytes(), b"keep")
+            self.assertEqual((root / "romfs:/sample").read_bytes(), b"rom")
+
     def test_strict_iso_build_still_reaches_a_real_backend(self):
         """A feature-profile mistake must not silently demote containment.
 

@@ -32,6 +32,7 @@ PLATFORM_FILES = frozenset({
     "src/core/nk_shared_helpers.c",
     "src/core/nk_platform_win32.c",
     "src/core/nk_platform_posix.c",
+    "src/core/nk_platform_n3ds.c",
     "src/player/player_host.c",
 })
 
