@@ -777,6 +777,10 @@ texture cache, per-draw state template, filtering and blend cases against the so
 run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its log (audit
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
+Seven of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
+snapshot points leg, and the dst-read and logic-op cells on the snapshot path with the native twin) run under the
+validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
+this one fails without it.
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
@@ -2248,7 +2252,8 @@ so can a labeling run that a newer pending run replaced (the workflow's concurre
 keeps one pending run per head). Both fail closed: record the approval by dispatch after
 reviewing the head. An approval dispatch has its own concurrency group, so a later dispatch
 for the same pull request cannot replace it before the record is written. A merge of `main`
-that changes a protected file also changes the digest; re-review it.
+that changes a protected file also changes the digest. Whether it then needs a new review is in
+[After a merge of `main`](#after-a-merge-of-main).
 
 **Re-running.** Every run reads GitHub's state afresh. Only `CI` is a `workflow_run`
 trigger. The provenance workflow cannot be one, because its verifier refuses any other
@@ -2319,6 +2324,42 @@ While each pull request is a Draft the verdict also reports `DRAFT_LIGHT_CI` and
 Python test does not run; mark it Ready (it still cannot merge) to see the test fail.
 
 Record the run links in #373.
+
+### After a merge of `main`
+
+A CI-change approval is the maintainer's decision about the pull request's own CI change. A
+merge of `main` keeps that decision when the pull request's own change keeps the same bytes
+(owner decision, 2026-12-01). The digest covers every protected file of the head, so a merge
+that brings in `main`'s edit of any protected file changes it. The verdict then reports
+`CI_CHANGE_UNAPPROVED` until the approval is recorded for the new head.
+
+The integrator who merged `main` checks the new head, then records the approval:
+
+1. List the protected files the pull request changes at the new head. They are the subjects of
+   the verdict's `CI_CHANGE_UNAPPROVED` findings: the files whose copy differs from `main`'s for
+   a reason other than `main` moving on (`protected_changes`, kind `added`, `deleted` or
+   `modified`).
+2. Compare each with the approved head:
+   `git diff --quiet <approved head> <new head> -- <those files>`. Exit status 0 means every one
+   keeps its bytes and its mode.
+3. If they all do, remove the label, read the new head, apply the label again and dispatch
+   `approve_head_sha=<new head>` (see "Approving a CI change" above). Say in the pull request
+   which head was approved and which files were compared. Nobody asks the maintainer again.
+4. If one differs, because `main` changed the same file or the merge resolution changed it, the
+   approval is withdrawn. The new head gets a review, and the maintainer approves it again by
+   naming the pull request.
+
+A file the pull request changed at the approved head and no longer changes after the merge
+(its copy now equals `main`'s) needs nothing. A file that the merge resolution changed, and the
+pull request did not change at the approved head, differs from the approved head's copy, so
+step 4 applies.
+
+This is a rule for the people and agents who apply the label. The verdict still compares
+digests, so it never treats a merged head as approved before the record for that head exists.
+
+The maintainer may approve the CI changes of several pull requests in one sentence that names
+each of them, such as "approve the CI changes in #A and #B". Each named pull request still
+needs its own independent review at the head that is approved, and its own label and dispatch.
 
 ## Windows hosted runner policy
 

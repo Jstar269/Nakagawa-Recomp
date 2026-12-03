@@ -45,6 +45,9 @@ the real ``ge_set_gpu_hooks`` capture seam the Vulkan rasterizer uses (so the te
   still be drawn.
 * ``capturestop`` - a GE capture of a list whose run stops after every command and
   resumes (as a preemption stops it): its primitive must count toward the capture.
+* ``pixwhospr`` / ``pixwhoclr`` - a finite through-mode sprite from (-8,-8) to (8,8), drawn
+  normally and in clear mode. With ``SR_PIXWHO`` unset the probe pixel is (-1, -1), which
+  this rectangle covers, so the sprite probes printed PIXWHO lines unasked (#3567).
 
 ``gpuprim`` in the GESTAT+ line counts primitives a GPU backend took: without it a
 GPU-rasterized scene reports zero 3D primitives, because a taken primitive returns before
@@ -327,6 +330,19 @@ static void emit_through_list(uint32_t list, uint32_t prim_type, uint32_t count,
     }
 }
 
+/* The through-mode state above with one finite sprite from (-8,-8) to (8,8), which covers
+ * (-1, -1), the probe pixel who_init leaves when SR_PIXWHO is unset. clear=1 draws it in
+ * clear mode (colour and alpha) so it reaches the clear-mode sprite probe instead. */
+static void emit_pixwho_list(uint32_t list, int clear) {
+    emit_through_list(list, 6, 2, 8.0f);
+    s_pc -= 8;                        /* rewrite the trailing PRIM and END */
+    W(0xD3, clear ? 0x301u : 0u);     /* CLEARMODE */
+    W(0x04, (6u << 16) | 2u);         /* PRIM: SPRITES, 2 vertices */
+    W(0x0C, 0);                       /* END */
+    emit_through_vtx(VERTS + 0u * THROUGH_STRIDE, -8.0f, -8.0f, 0.0f);
+    emit_through_vtx(VERTS + 1u * THROUGH_STRIDE, 8.0f, 8.0f, 0.0f);
+}
+
 /* Bezier patch: a 4x4 control grid, PATCHDIVISION 1x1 and PATCHPRIMITIVE 2 (triangles),
  * so draw_patch submits two triangles through submit_model_triangle - the tessellation
  * submit path, which has no CVtx::nf verdict of its own to consult. */
@@ -448,6 +464,8 @@ int main(int argc, char **argv) {
         emit_through_list(LIST1, 6, 2, 1e10f);
     else if (strcmp(mode, "hugepoint") == 0)
         emit_through_list(LIST1, 0, 1, 1e10f);
+    else if (strcmp(mode, "pixwhospr") == 0 || strcmp(mode, "pixwhoclr") == 0)
+        emit_pixwho_list(LIST1, strcmp(mode, "pixwhoclr") == 0);
     else if (strcmp(mode, "patchnan") == 0)
         emit_patch_list(LIST1, bone);
     else
@@ -645,6 +663,24 @@ class TestNonFiniteVertex(unittest.TestCase):
         self.assertEqual(gpu.returncode, 0, gpu.stdout + gpu.stderr)
         self.assertEqual(_out(gpu, "HOOK"), 0,
                          "the Vulkan capture seam was handed a non-finite sprite")
+
+    def test_unarmed_pixwho_probe_stays_silent_for_a_sprite_over_minus_one(self):
+        # With SR_PIXWHO unset who_init leaves the probe pixel at (-1, -1). Both sprite
+        # probes tested only the rectangle, so a sprite covering (-1, -1) printed PIXWHO
+        # lines unasked (#3567). The armed run is the control: the same sprite does reach
+        # each probe, so the silent run is not silent for want of a draw.
+        for mode, tag in (("pixwhospr", "SPRITE"), ("pixwhoclr", "CLEARSPR")):
+            with self.subTest(mode=mode):
+                quiet = _run(self.exe, mode)
+                self.assertEqual(quiet.returncode, 0, quiet.stdout + quiet.stderr)
+                self.assertIn("DONE", quiet.stdout)
+                self.assertGreater(_out(quiet, "LIT"), 0, "the sprite must still draw")
+                self.assertNotIn("PIXWHO", quiet.stderr,
+                                 "an unarmed probe printed a PIXWHO line")
+                armed = _run(self.exe, mode, extra_env={"SR_PIXWHO": "2,2"})
+                self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+                self.assertIn(f"PIXWHO f=60 {tag} ", armed.stderr,
+                              "control: an armed probe inside the sprite must report it")
 
     def test_nan_patch_never_reaches_the_gpu_path(self):
         # Patch/spline tessellation submits through submit_model_triangle, a path with no

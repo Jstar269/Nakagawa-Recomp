@@ -15021,6 +15021,47 @@ static void test_enhanced_package_variants(void) {
         assert(nk_launch_runtime_package_cache_identity(root, &stock, stock_identity));
         assert(nk_launch_runtime_package_cache_identity(root, &enhanced, enhanced_identity));
         assert(strcmp(stock_identity, enhanced_identity) != 0);
+
+        /* With the package complete, an iso_path with no terminator in its field, or one
+           that names a Windows device, still has no cache identity: the path is not read
+           (#3337), and the package-status worker's validation refuses it by name. */
+        NkGameEntry refused = stock;
+        char identity[65];
+        memset(refused.iso_path, 'a', sizeof(refused.iso_path));
+        memset(identity, 'x', sizeof(identity) - 1u);
+        identity[sizeof(identity) - 1u] = '\0';
+        assert(!nk_launch_runtime_package_cache_identity(root, &refused, identity));
+        assert(identity[0] == '\0');
+#if defined(_WIN32) || defined(_WIN64)
+        static const char *const device_isos[] = {
+            "\\\\.\\C:\\games\\disc.iso", "\\??\\C:\\games\\disc.iso", "C:\\games\\NUL",
+            "\\\\?\\GLOBALROOT\\Device\\Null"
+        };
+        for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
+            refused = stock;
+            int written = snprintf(refused.iso_path, sizeof(refused.iso_path), "%s",
+                                   device_isos[i]);
+            assert(written > 0 && (size_t)written < sizeof(refused.iso_path));
+            memset(identity, 'x', sizeof(identity) - 1u);
+            assert(!nk_launch_runtime_package_cache_identity(root, &refused, identity));
+            assert(identity[0] == '\0');
+            reason[0] = '\0';
+            assert(nk_launch_validate_runtime_package(root, &refused, NULL, reason,
+                                                      sizeof(reason)) ==
+                   NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+            assert(strstr(reason, "names a Windows device") != NULL);
+        }
+        /* The same names are ordinary files elsewhere: a drive path keeps its identity. */
+        static const char ordinary_iso[] = "C:\\games\\disc.iso";
+#else
+        /* POSIX has no device names: a file named NUL keeps its identity. */
+        static const char ordinary_iso[] = "/games/NUL";
+#endif
+        _Static_assert(sizeof(ordinary_iso) <= sizeof(refused.iso_path),
+                       "the ordinary path fits the entry's field");
+        refused = stock;
+        memcpy(refused.iso_path, ordinary_iso, sizeof(ordinary_iso));
+        assert(nk_launch_runtime_package_cache_identity(root, &refused, identity));
     }
 
     /* The authentic package gone: the enhanced one still validates on its own,
@@ -16434,6 +16475,94 @@ static void test_add_to_steam_writes_grid_artwork(void) {
     free(app);
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* Writes `prefix` then `path` into out and asserts that the result fits. */
+static void device_spelling(char *out, size_t out_size, const char *prefix, const char *path) {
+    int written = snprintf(out, out_size, "%s%s", prefix, path);
+    assert(written > 0 && (size_t)written < out_size);
+}
+
+/* The library's disc readers refuse a disc image path that names a Windows device before
+ * they open it (#3337): the picture and clip readers by status, the inspector by name, and
+ * the package check by not looking. The device-namespace spellings name this test's own
+ * image, which Windows opens as that file, so a missing refusal reads the disc; the image's
+ * own path reads as before. */
+static void test_library_disc_readers_refuse_device_paths(void) {
+    char iso[NK_MAX_PATH], absolute_iso[NK_MAX_PATH];
+    uint8_t icon0[2048], pic1[2048];
+    size_t icon0_len = steam_art_test_make_png(16u, 9u, 0x10u, 0x60u, 0xb0u, 0xffu, icon0,
+                                               sizeof(icon0));
+    size_t pic1_len = steam_art_test_make_png(20u, 11u, 0xc0u, 0x40u, 0x20u, 0xffu, pic1,
+                                              sizeof(pic1));
+    device_spelling(iso, sizeof(iso), native_test_get_root(), "\\device_reader_disc.iso");
+    steam_art_test_write_iso(iso, icon0, icon0_len, pic1, pic1_len);
+    assert(nk_platform_absolute_path(iso, absolute_iso, sizeof(absolute_iso)));
+
+    char device_isos[3][NK_MAX_PATH + 32];
+    device_spelling(device_isos[0], sizeof(device_isos[0]), "\\\\.\\", absolute_iso);
+    device_spelling(device_isos[1], sizeof(device_isos[1]), "\\??\\", absolute_iso);
+    device_spelling(device_isos[2], sizeof(device_isos[2]), native_test_get_root(), "\\NUL");
+    for (size_t i = 0; i < 3u; i++) {
+        const char *device = device_isos[i];
+        uint8_t *data = NULL;
+        size_t size = 0u;
+        uint32_t w = 0u, h = 0u;
+        assert(nk_iso_read_image_entry(device, "PSP_GAME/ICON0.PNG", &data, &size, &w, &h) ==
+               NK_ICON_ERR_DEVICE_PATH);
+        assert(data == NULL && size == 0u);
+        assert(nk_iso_read_bounded_entry(device, "PSP_GAME/PIC1.PNG", 4096u, &data, &size,
+                                         NULL, NULL) == NK_ICON_ERR_DEVICE_PATH);
+        assert(data == NULL && size == 0u);
+        NkIsoImageData icon, picture;
+        nk_iso_read_game_art(device, NK_ISO_ART_ICON | NK_ISO_ART_PICTURE, &icon, &picture);
+        assert(icon.status == NK_ICON_ERR_DEVICE_PATH && icon.data == NULL);
+        assert(picture.status == NK_ICON_ERR_DEVICE_PATH && picture.data == NULL);
+
+        IsoInspectResult inspected;
+        assert(!iso_inspect_file(device, &inspected));
+        assert(strcmp(inspected.boundary_code, "DISC_PATH_IS_DEVICE") == 0);
+        assert(strstr(inspected.error_message, "names a Windows device") != NULL);
+        assert(strcmp(player_disc_refusal_title(inspected.boundary_code),
+                      "Not a disc image") == 0);
+    }
+
+    /* The image's own path: every reader reads it. */
+    uint8_t *data = NULL;
+    size_t size = 0u;
+    uint32_t w = 0u, h = 0u;
+    assert(nk_iso_read_image_entry(absolute_iso, "PSP_GAME/ICON0.PNG", &data, &size, &w,
+                                   &h) == NK_ICON_OK);
+    assert(size == icon0_len && w == 16u && h == 9u);
+    free(data);
+    data = NULL;
+    assert(nk_iso_read_bounded_entry(absolute_iso, "PSP_GAME/PIC1.PNG", 4096u, &data, &size,
+                                     NULL, NULL) == NK_ICON_OK);
+    assert(size == pic1_len);
+    free(data);
+    NkIsoImageData icon, picture;
+    nk_iso_read_game_art(absolute_iso, NK_ISO_ART_ICON | NK_ISO_ART_PICTURE, &icon, &picture);
+    assert(icon.status == NK_ICON_OK && picture.status == NK_ICON_OK);
+    free(icon.data);
+    free(picture.data);
+    IsoInspectResult inspected;
+    assert(iso_inspect_file(absolute_iso, &inspected));
+    assert(strcmp(inspected.disc_id, "ULUS10001") == 0);
+
+    /* A package file is recognised by its own path and not opened through a device one. */
+    char pbp[NK_MAX_PATH], absolute_pbp[NK_MAX_PATH], device_pbp[NK_MAX_PATH + 32];
+    static const unsigned char pbp_bytes[16] = { 0x00, 'P', 'B', 'P' };
+    device_spelling(pbp, sizeof(pbp), native_test_get_root(), "\\device_reader_EBOOT.PBP");
+    write_binary_file(pbp, pbp_bytes, sizeof(pbp_bytes));
+    assert(nk_platform_absolute_path(pbp, absolute_pbp, sizeof(absolute_pbp)));
+    device_spelling(device_pbp, sizeof(device_pbp), "\\\\.\\", absolute_pbp);
+    assert(player_path_is_pbp_package(absolute_pbp));
+    assert(!player_path_is_pbp_package(device_pbp));
+    assert(remove(pbp) == 0);
+    assert(remove(iso) == 0);
+    printf("[PLAYER_STATE_TEST] Library disc readers refuse Windows device paths PASSED\n");
+}
+#endif
+
 /* Every game's shortcut runs the same player and differs only in its launch options: each
  * game added in turn gets its own pictures under its own app ID, and an unusable picture never
  * stops the add (#2630 review, findings 1 and 3). */
@@ -16985,6 +17114,9 @@ int main(int argc, char **argv) {
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();
     test_add_to_steam_artwork_per_title();
+#if defined(_WIN32) || defined(_WIN64)
+    test_library_disc_readers_refuse_device_paths();
+#endif
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_change_nothing_without_a_whole_backup();
@@ -17881,6 +18013,37 @@ int main(int argc, char **argv) {
         check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
         assert(check != NULL && strstr(check->message, "0 of 1 ready") != NULL);
         assert(strstr(check->message, "module-000.prx") != NULL);
+#if defined(_WIN32) || defined(_WIN64)
+        /* The same disc through a Windows device spelling of its own path, which Windows
+           opens as the file, is never read (#3337): the disc step names the refusal, the
+           module scan does not run, and the encrypted EBOOT.BIN is not decrypted from it. */
+        {
+            char absolute_module_iso[NK_MAX_PATH];
+            assert(nk_platform_absolute_path(module_iso_path, absolute_module_iso,
+                                             sizeof(absolute_module_iso)));
+            static const char *const device_prefixes[] = { "\\\\.\\", "\\??\\" };
+            NkIsoExecutableReport encrypted_report;
+            memset(&encrypted_report, 0, sizeof(encrypted_report));
+            encrypted_report.eboot.kind = NK_ISO_EXEC_PSP_ENCRYPTED;
+            for (size_t i = 0; i < 2u; i++) {
+                int written = snprintf(wiz->inspecting_game.iso_path,
+                                       sizeof(wiz->inspecting_game.iso_path), "%s%s",
+                                       device_prefixes[i], absolute_module_iso);
+                assert(written > 0 &&
+                       (size_t)written < sizeof(wiz->inspecting_game.iso_path));
+                player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+                check = find_preflight_check(&wiz->wizard.preflight, "DISC_SFO");
+                assert(check != NULL && check->status == PREFLIGHT_UNSUPPORTED);
+                assert(strstr(check->message, "DISC_PATH_IS_DEVICE") != NULL);
+                assert(find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES") == NULL);
+
+                player_app_build_compatibility_preflight(wiz, true, true, &encrypted_report);
+                check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
+                assert(check != NULL && check->status == PREFLIGHT_UNSUPPORTED);
+                assert(strstr(check->message, "DISC_PATH_IS_DEVICE") != NULL);
+            }
+        }
+#endif
         assert(remove(module_iso_path) == 0);
 
         /* #3424: a 1-3 byte .PRX member ("~S") must not match "~SCE" via

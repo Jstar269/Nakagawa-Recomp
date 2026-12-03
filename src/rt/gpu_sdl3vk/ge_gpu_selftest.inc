@@ -17553,6 +17553,7 @@ static int coherence_run_rtt_vram_view(void) {
     uint32_t *gpu_m = (uint32_t *)malloc(bytes), *sw_m = (uint32_t *)malloc(bytes);
     if (!gpu_m || !sw_m) { free(gpu_m); free(sw_m); return 0; }
     uint64_t rtt = 0, direct = 0;
+    const unsigned long long relayout0 = s_selftest_src_transitions, unreadable0 = s_selftest_src_unreadable_draws;
     int ok = 1;
     for (int run = 0; ok && run < 2; run++) {            /* run 0: the GPU; run 1: the software renderer */
         if (run == 0) { coherence_reset_targets(); }
@@ -17637,13 +17638,26 @@ static int coherence_run_rtt_vram_view(void) {
         ok = 0;
     }
     ok = ok && counts_ok;
+    /* Pass 1's read of T through 0x04200000 reads T back while the two sprites that bind T's image
+     * are still queued on M: the readback leaves the image a transfer source, and the queued pass
+     * must take it back before it samples it (#3479). */
+    const unsigned long long relayout = s_selftest_src_transitions - relayout0;
+    const unsigned long long unreadable = s_selftest_src_unreadable_draws - unreadable0;
+    if (ok && (relayout == 0u || unreadable != 0u)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a readback of T with draws that bind its image still queued: "
+                "%llu transitions back to SHADER_READ_ONLY were recorded ahead of their pass (want at least 1), and "
+                "%llu draws were recorded while the image they sample was in another layout (want 0)\n", name, relayout,
+                unreadable);
+        ok = 0;
+    }
     free(gpu_m); free(sw_m);
     coherence_reset_targets();
     coherence_reset_depths();
     if (ok)
         printf("gpu coherence selftest: PASS %-22s scale=%d textures read through each view of VRAM, twice: 0x04000000 "
                "and 0x04400000 bind T's image, 0x04200000 and 0x04600000 bind none, a redrawn target and a "
-               "CPU-written texture read fresh, and guest VRAM equals the software renderer's exactly\n",
+               "CPU-written texture read fresh, guest VRAM equals the software renderer's exactly, and a target "
+               "read back while draws that bind it were queued was readable again when they were recorded\n",
                name, s_scale);
     return ok;
 }
@@ -20360,6 +20374,13 @@ int gegpu_snapshot_sync_selftest(void) {
  * end equals its image. */
 int gegpu_coherence_selftest(void) {
     int ok = coherence_selftest_cases();
+    /* In every case: no draw was recorded while a render target it samples was tracked in another
+     * layout than SHADER_READ_ONLY, which its descriptor set names (#3479). */
+    if (s_selftest_src_unreadable_draws) {
+        fprintf(stderr, "gpu coherence selftest: FAIL %llu draws were recorded while the render target image they "
+                "sample was not SHADER_READ_ONLY\n", s_selftest_src_unreadable_draws);
+        ok = 0;
+    }
     if (!s_twin) return ok;
     twin_identity_check("at the end");
     if (s_twin_identity_failures || s_cnt_twin_reseed) {
