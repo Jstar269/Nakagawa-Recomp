@@ -64,10 +64,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   a 768 MiB estimate per job, Balanced selects two jobs at 4.2 GiB available, four at 5 GiB and six at 7 GiB.
   Below 2.75 GiB available, even a 768 MiB job exceeds the budget beside the reserve, and the compiler may run
   out of memory. Playing a built game needs far less.
-- **Disk space.** The player reads an uncompressed ISO from the path you picked. It stores expanded
-  and converted disc images in its data folder (about 1.4 GB for Hot Shots Tennis), with the built game
-  (about 470 MB) and the build cache (about 400 MB). If the player downloads the build tools, they add a 102 MB download, and
-  more once unpacked.
+- **Disk space.** The player reads an uncompressed ISO from the path you picked. Expanded and converted
+  disc images, built games, build caches and downloaded tools use space in the player data folder.
 - **SSD.** Builds read and write thousands of small files, so a hard disk makes them much
   slower. Keep the player's data folder on an SSD if you can.
 - **Processor.** Settings > Build tools and cache > Build speed helps size the compile job count. With known
@@ -205,7 +203,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   recording keeps the game's copy. The sound plays 1.6 ms later, and the limiter runs on every sound the game
   plays. The rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1022-unclipped-sas-mixes-through-a-true-peak-limiter-peaklimit).
-- **Where your data lives.** By default, imported discs and built games are in the per-user data folder
+- **Where your data lives.** By default, expanded and converted discs and built games are in the per-user data folder
   (`%LOCALAPPDATA%\Nakagawa\data` on Windows), with saves and settings in sibling folders. An update unpacks into
   a new folder and leaves these folders alone. If you use [portable mode](#portable-mode-portabletxt), follow the
   copy and verification steps there before removing the old release. A fresh install keeps its settings, data and saves

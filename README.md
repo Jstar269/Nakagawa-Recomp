@@ -121,9 +121,8 @@ Smooth motion and Widescreen. **Ace** mode adds a package with a game logic targ
 Enhanced. It ships for Hot Shots Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only).
 Ace is off until you choose it. On tested development builds, *PAC-MAN Championship Edition* played a game in
 each of its six modes and *Super Stardust Portable* reached gameplay on its first planet.
-Fifteen more games have rows of their own in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). In an automated test
-of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay, some
-of those fifteen among them, though none of them is playable yet
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) lists other titles and their test results. In an automated test
+of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay
 ([how they were counted](docs/COMPATIBILITY.md#a-scripted-input-test-november-2026); the
 [showcase video](https://youtu.be/mddOVOH1U6g) shows 16). Other games are untested, or have had only a first
 launch with no input: in the maintainer's whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of
