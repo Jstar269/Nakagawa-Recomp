@@ -185,6 +185,12 @@ RT_SRCS    := src/rt/recomp.c \
               $(RT_NK_UI_SRCS) \
               $(PLAYER_PLATFORM_SRC)
 
+ifeq ($(GE_RENDERER_SEAM),1)
+override CFLAGS += -DSR_GE_RENDERER_SEAM
+GE_RENDERER_ADAPTER := src/rt/gpu_sdl3vk/ge_renderer_vk.c
+RT_SRCS += $(GE_RENDERER_ADAPTER)
+endif
+
 # Verify build (#1843): `make VERIFY=1 ...` compiles the sampled in-play checker (src/rt/verify.c)
 # and its hooks into the runtime and the generated code, and links the reference interpreter
 # (src/ref) beside it. It is off by default and the default objects do not change. Run the
@@ -222,7 +228,7 @@ HLE_INCLUDES := -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec -Isrc/rt/atrac3p/li
 # game text (glyph_recon.c, #2110). Every build that compiles ge_gpu.c takes all of them.
 # tex_scale.c names soft-shadow textures by an HMAC over the runtime's SHA-256 (vfpu_tables.c),
 # which the runtime's own RT_SRCS already carry.
-GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c src/rt/gpu_sdl3vk/ace_hud.c src/rt/gpu_sdl3vk/tex_scale.c \
+GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3vk/ace_hud.c src/rt/gpu_sdl3vk/tex_scale.c \
               src/rt/gpu_sdl3vk/glyph_recon.c third_party/xbrz/xbrz.c src/rt/texrepl.c \
               src/core/nk_zip.c src/core/nk_psp_inflate.c src/rt/vfpu_tables.c
 

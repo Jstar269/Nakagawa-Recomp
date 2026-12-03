@@ -162,6 +162,22 @@ static void test_list_overwrite_and_delete(void) {
           "a confirmed choice is not cancelled by a later Circle");
 }
 
+/* More rows than a saveNameList holds are cut at its limit, and any nonzero exists is one. */
+static void test_list_open_limits(void) {
+    static SaveListEntry many[SAVELIST_ROWS_MAX + 1];
+    static SaveListOverlay l;
+    memset(many, 0, sizeof many);
+    for (int i = 0; i < SAVELIST_ROWS_MAX + 1; i++)
+        snprintf(many[i].name, sizeof many[i].name, "ROW%d", i);
+    many[0].exists = 7;
+    savelist_overlay_reset(&l);
+    savelist_overlay_open(&l, SAVELIST_MODE_SAVE, many, SAVELIST_ROWS_MAX + 1, SAVELIST_ROWS_MAX);
+    CHECK(l.status == SAVELIST_OVERLAY_OPEN && l.count == SAVELIST_ROWS_MAX &&
+              l.cursor == SAVELIST_ROWS_MAX - 1,
+          "a list keeps at most SAVELIST_ROWS_MAX rows, and the focus stays inside them");
+    CHECK(l.rows[0].exists == 1 && l.rows[1].exists == 0, "a row's exists is 0 or 1");
+}
+
 static void test_list_pad(void) {
     SaveListOverlay l;
     int row = -1;
@@ -227,7 +243,9 @@ static void test_session(void) {
           "session: the list stays active while its question is up");
     sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
     sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
-    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 2, "session: Circle twice leaves the question, then the list");
+    name[0] = '\0';
+    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 2 && name[0] == '\0',
+          "session: Circle twice leaves the question, then the list, and names no row");
 
     CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 1,
           "session: a list opens after a cancel");
@@ -264,6 +282,7 @@ int main(void) {
     test_policy();
     test_list_moves_and_load();
     test_list_overwrite_and_delete();
+    test_list_open_limits();
     test_list_pad();
     test_session();
     printf("dialog-ui-selftest: %d checks, %d failures\n", s_checks, s_failures);

@@ -324,7 +324,10 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     size_t reason_size
 );
 
-/* Stable metadata key for the player's per-title package status cache. */
+/* Stable metadata key for the player's per-title package status cache. False, with
+   out_identity emptied, when the entry's iso_path has no terminator within its field or
+   names a Windows device: nothing reads that path (nk_launch_validate_runtime_package
+   then refuses it by name). */
 bool nk_launch_runtime_package_cache_identity(
     const char *user_data_root,
     const NkGameEntry *game,

@@ -169,6 +169,20 @@ def _sha(data: bytes) -> str:
 RUNNER_SHA = _sha(b"resident-oracle-runner v1 synthetic")
 SOURCE_COMMIT = "c75c303a1e6885eb6f8bb6875afde527d72ab688"
 EPOCH = "epoch-0001"
+# A synthetic PSPLink `exprint` frame in PSPLink's layout (every value invented): an
+# address-store exception in another module's thread, the shape #3343's teardown recorded.
+SYNTHETIC_EXCEPTION_FRAME = (
+    "Exception - Address store\n"
+    "Thread ID - 0x00ABCDEF\n"
+    "Th Name   - SCE_VSH_GRAPHICS\n"
+    "Module ID - 0x01234567\n"
+    "Mod Name  - scePaf_Module\n"
+    "EPC       - 0x08800000\n"
+    "Cause     - 0x10000014\n"
+    "BadVAddr  - 0x11111111\n"
+    "Status    - 0x60088613\n"
+    "zr:0x00000000 at:0x00000000 v0:0x00000000 v1:0x00000000\n"
+)
 
 CAMPAIGN_META = (
     "NAKAGAWA_PSP_META schema=1 source=psp model=unknown firmware=unknown "
@@ -375,7 +389,13 @@ class SimulatedPsplinkTransport:
         unfinished_cases: set[str] | None = None,
         host0_driver_thread: bool = False,
         fail_host0_warmup: bool = False,
+        exception_cases: set[str] | None = None,
     ):
+        # Synthetic model of PSPLink's exception slot: launching a case in
+        # `exception_cases` leaves an exception frame (as #3343's XMB thread did), and
+        # every later `exprint` repeats it until `reset`, as PSPLink keeps a boot's first one.
+        self.exception_cases = exception_cases or set()
+        self._exception_caught = False
         self.unfinished_cases = unfinished_cases or set()
         # Synthetic model of the PSPLink host0 driver thread: created by the first
         # host0 I/O after a shell start and kept until `reset`.
@@ -567,7 +587,9 @@ class SimulatedPsplinkTransport:
         if command == "pspver":
             return 0, "Version: 6.6.1 (0x06060110)\n", "", "PROCESS_EXITED"
         if command == "exprint":
-            return 0, "Synthetic exception query is unqualified\n", "", "PROCESS_EXITED"
+            if self._exception_caught:
+                return 0, SYNTHETIC_EXCEPTION_FRAME, "", "PROCESS_EXITED"
+            return 0, "No exception occurred\n", "", "PROCESS_EXITED"
         if command == "ls host0:/":
             if self.fail_host0_warmup:
                 return None, "", "", "TIMEOUT"
@@ -578,6 +600,8 @@ class SimulatedPsplinkTransport:
             self.current_case = case_id
             self.case_started = True
             self._probe_loaded = True
+            if case_id in self.exception_cases:
+                self._exception_caught = True
             self._touch_host0_driver()
             if (
                 self.host0_root is not None
@@ -674,6 +698,7 @@ class SimulatedPsplinkTransport:
         if command == "reset":
             self._probe_loaded = False
             self._host0_driver_alive = False
+            self._exception_caught = False
             return self.reset_returncode, "Reset\n", "", "PROCESS_EXITED"
         raise AssertionError(f"unexpected PSPLINK command: {command}")
 
@@ -2678,8 +2703,8 @@ class HardwareRunnerProtocolTests(unittest.TestCase):
         )
         self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
 
-    def test_exprint_observation_is_diagnostic_and_not_a_pass_gate(self):
-        with tempfile.TemporaryDirectory(prefix="runner-exprint-diagnostic-", dir=SCRATCH_ROOT) as scratch_name:
+    def test_clean_exprint_report_passes_the_teardown(self):
+        with tempfile.TemporaryDirectory(prefix="runner-exprint-clean-", dir=SCRATCH_ROOT) as scratch_name:
             scratch = Path(scratch_name)
             binary = scratch / "transport-write.prx"
             binary.write_bytes(b"synthetic PRX")
@@ -2694,11 +2719,64 @@ class HardwareRunnerProtocolTests(unittest.TestCase):
 
         teardown = report["envelopes"][0]["TEARDOWN_CHECK"]
         self.assertEqual(teardown["status"], "PASS")
-        self.assertEqual(teardown["exprint_status"], "PROCESS_EXITED")
+        self.assertEqual(teardown["exprint_status"], "PASS")
         self.assertEqual(teardown["exprint_command_status"], "PROCESS_EXITED")
-        self.assertEqual(
-            teardown["exprint_reply"], "Synthetic exception query is unqualified\n"
-        )
+        self.assertEqual(teardown["exprint_reply"], "No exception occurred\n")
+        self.assertIsNone(teardown["exprint_exception"])
+        self.assertIsNone(report["terminal_reason"])
+
+    def _run_with_exception_after(self, case_ids, exception_case, **run_options):
+        with tempfile.TemporaryDirectory(prefix="runner-exprint-exception-", dir=SCRATCH_ROOT) as scratch_name:
+            scratch = Path(scratch_name)
+            cases = []
+            for case_id in case_ids:
+                binary = scratch / f"{case_id}.prx"
+                binary.write_bytes(b"synthetic PRX")
+                cases.append(CampaignCase(case_id, binary, 0.02))
+            transport = SimulatedPsplinkTransport(exception_cases={exception_case})
+            transport.host0_root = scratch
+            report = PsplinkCampaignRunner(
+                transport,
+                console_model="PSP-3000-04g",
+                source_commit=SOURCE_COMMIT,
+                model_code=3,
+            ).run(cases, **run_options)
+        return transport, report
+
+    def test_exprint_exception_report_fails_the_teardown_and_stops_the_boot(self):
+        """#3343: a case whose teardown `exprint` names an exception, in any thread, fails its
+        teardown by name (thread and module), keeps the report, resets nothing and launches no
+        later case on that boot."""
+        for options in ({}, {"reset_between_cases": True, "stop_on_incomplete": True}):
+            with self.subTest(options=options):
+                transport, report = self._run_with_exception_after(
+                    ("transport-write", "a1", "a2"), "a1", **options
+                )
+                commands = [command for command, _timeout in transport.commands]
+                launched = [command for command in commands if command.startswith("ldstart ")]
+                self.assertEqual(launched[-1], "ldstart host0:/a1.prx")
+                self.assertEqual(len(launched), 2, launched)
+                # Nothing resets or relaunches after the exception report.
+                after = commands[commands.index("ldstart host0:/a1.prx"):]
+                self.assertEqual(after.count("exprint"), 1)
+                self.assertNotIn("reset", after[after.index("exprint"):])
+                self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
+                first, second = (envelope["TEARDOWN_CHECK"] for envelope in report["envelopes"])
+                self.assertEqual(first["exprint_status"], "PASS")
+                self.assertEqual(second["exprint_status"], "FAIL")
+                self.assertEqual(second["status"], "FAIL")
+                self.assertFalse(second["recovery_eligible"])
+                self.assertEqual(second["recovery_status"], "NOT_RUN")
+                self.assertEqual(second["exprint_reply"], SYNTHETIC_EXCEPTION_FRAME)
+                self.assertEqual(second["exprint_exception"]["Th Name"], "SCE_VSH_GRAPHICS")
+                issue = next(issue for issue in second["issues"] if "exprint" in issue)
+                for term in ("Address store", "SCE_VSH_GRAPHICS (0x00ABCDEF)",
+                             "scePaf_Module (0x01234567)", "power cycle"):
+                    self.assertIn(term, issue)
+                event = next(event for event in report["recovery_events"] if event.startswith("L4: "))
+                self.assertIn("after case a1", event)
+                self.assertIn("SCE_VSH_GRAPHICS", event)
+                self.assertIn("power cycle", event)
 
     def test_l1_requalification_failure_proceeds_to_bounded_l2(self):
         class FailPspverOnceAfterRestartTransport(SimulatedPsplinkTransport):

@@ -338,6 +338,20 @@ The artifact auditor binds all finished ZIP members to their paths, expected rol
 
 Repeating the same layout and ZIP proves reproducibility. The workflow attestation, frozen source export and pinned prerequisite reconstruction establish the origin of the inputs. A matching copy of the candidate supplies no such evidence.
 
+### Linux archive
+
+The optional `nakagawa-recomp-<version>-linux-x64.tar.gz` ([asset names](#release-asset-names)) is written the same way, on Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). Build the player there and stage it with `python3 tools/stage_install.py --dest <stage>`, add the release files the stage needs (`toolchain.json` naming the candidate commit, at least), then write the archive from that stage with the same reference inputs as the ZIP:
+
+```sh
+python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-linux-x64.tar.gz" \
+  --archive-stage "$STAGE" --revision "$CANDIDATE_SHA" --record "$OUT/portable-tar-record.json" \
+  --artifact-reference "$PINS"
+```
+
+`--archive-stage` and `--zip-stage` are the same option. The checks are the ZIP's: `SHA256SUMS.txt` is rewritten, the runtime manifest in `bin/` is verified, links, special files and `.git` are refused, and the closed archive is audited against the reference before it gets its final name. Every entry sits under one folder named after the archive (`nakagawa-recomp-<version>-linux-x64/`), so unpacking it never spreads files into the current folder; each folder has its own entry. Entries are PAX, in ordinal path order, owned by user and group 0 with no names, dated `SOURCE_DATE_EPOCH`, with mode 0755 for folders and for files that have an execute bit in the stage and 0644 for the rest; the gzip stream carries no file name and time 0. The audit holds the archive to that form: it reads the gzip stream through its CRC-32 and length trailer and refuses anything after it, and it refuses a folder that is not 0755, a file that is neither 0644 nor 0755, and a `bin/nakagawa_player` that is not 0755. An output name that is a link to another file name is refused (`PORTABLE_TAR_ALIAS`), because the top-level folder is named after the file the archive lands in. Write it on a Linux file system: on Windows the tool refuses (`PORTABLE_TAR_MODE_UNKNOWN`), because the stage's execute bits are not known there. `python tools/publish_audit.py --artifact <archive> --artifact-reference <pins>` repeats the audit on a downloaded copy.
+
+What is not there yet: the Linux install's `bin/` has no `runtime-manifest.json` so far (only the Windows install writes one), so `--portable-tar` refuses a Linux stage with `PORTABLE_RUNTIME_UNVERIFIED` until the Linux install writes and verifies its own. No job in `.github/workflows/provenance-attestation.yml` builds and attests a Linux bundle, so there is no attested layout to pass as `--approved-bundle`, and the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). Adding that job is a CI change for the owner. The binaries require the glibc of the machine that built them or a newer one: build on Ubuntu 24.04 so that 24.04 and newer distributions run them.
+
 ### Build the Windows installer
 
 The installer is a per-user `Setup.exe` that carries the ZIP's exact files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208)).

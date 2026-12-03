@@ -7,6 +7,7 @@
 
 #include "nk_platform.h"
 #include "nk_data_migrate.h"
+#include "nk_shared_helpers.h"
 #include "nk_types.h"
 #include <windows.h>
 #include <sddl.h>
@@ -2201,6 +2202,12 @@ bool nk_platform_path_is_absolute(const char *path) {
     return (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
             path[1] == ':' && nk_platform_is_path_separator(path[2])) ||
            (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1]));
+}
+
+/* The rule is nk_shared_path_is_device's, so the readers linked without this backend (the
+   disc reader in nk_iso.c) refuse the same paths (#3337). */
+bool nk_platform_path_is_device(const char *path) {
+    return nk_shared_path_is_device(path);
 }
 
 bool nk_platform_path_chars_equal(char a, char b) {

@@ -209,7 +209,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
 | Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the Markdown step, `npx --yes markdownlint-cli2@0.24.1 <file>` |
-| Python tooling gates (0–3) | The `tools/` unit tests, split into four shards | Run the failing test module with `python -m unittest tools.<module>` |
+| Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Windows runtime compile gate (smoke-ladder-fuzz, player, homebrew, routes, cosim, selftests) | The runtime builds with MSYS2 UCRT64 on Windows; each of the six jobs runs its parts one after another | Check Windows-only APIs and headers; the failing step names the part |
 | Trusted provenance attestation | Your change against the private trusted ledger | Provenance mismatches are handled by a maintainer |
@@ -489,8 +489,12 @@ tool checks the new files against the whitespace, end-of-file, line-ending and b
 refuses if a hook would change a byte. Run `python -m pre_commit run --files <new files>` and commit what it
 changes before asking for admission. The
 maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
-attestation** check stays red until the admission, which is expected: a pull request that is otherwise green with
-only this check red is ready for review. Edits to existing files need no admission.
+attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
+that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
+the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
+warning for each new file (the two publication hooks run verbose, so pre-commit shows their output on every run);
+every other finding still stops them. Hosted CI switches this off and still fails a new file until the admission
+([Pushing before admission](docs/PUBLICATION_READINESS.md#pushing-before-admission)).
 
 ## Governance and roles
 

@@ -1853,6 +1853,55 @@ static void back_key_as_escape(SDL_Event *ev) {
     }
 }
 
+/* Touch controls (#3444 stage 5, #360; nk_input_profile.h). Fingers press PSP buttons and move
+ * the stick on Android only. On a desktop a touchscreen or a pen does what it did before
+ * (nothing the game reads), since no overlay shows where the zones are; the selftests turn
+ * the routing on there to test it. Every finger is let go when the window stops getting the
+ * touches: a focus loss, the background, the overlay or the on-screen keyboard taking the
+ * input. */
+#if defined(__ANDROID__)
+#define SDL3VK_TOUCH_ROUTED_DEFAULT 1
+#else
+#define SDL3VK_TOUCH_ROUTED_DEFAULT 0
+#endif
+static int             s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
+static NkTouchControls s_touch;
+
+/* The window's width over its height, which the touch layout keeps its shape by; 0 (the PSP
+ * screen's shape) with no window. */
+static float touch_view_aspect(void) {
+    int w = 0, h = 0;
+    if (!s_win || !SDL_GetWindowSizeInPixels(s_win, &w, &h) || w <= 0 || h <= 0) return 0.0f;
+    return (float)w / (float)h;
+}
+
+/* One finger event for the touch controls. A touch SDL makes up from a mouse or a pen is not
+ * a finger. A finger going down under SR_PADSCRIPT or while the on-screen keyboard has the
+ * input is not tracked, so it is neither a press now nor held later; one that goes down for
+ * the game is a press too, so a tap shorter than one poll still reaches the game. */
+static void touch_route(const SDL_TouchFingerEvent *t) {
+    if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
+    switch (t->type) {
+    case SDL_EVENT_FINGER_DOWN: {
+        if (s_text_claim || padscript_active()) return;
+        uint32_t before = 0, after = 0;
+        nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
+        nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, t->x, t->y,
+                                      touch_view_aspect());
+        nk_touch_controls_sample(&s_touch, &after, NULL, NULL);
+        s_button_pulse |= after & ~before;
+        break;
+    }
+    case SDL_EVENT_FINGER_MOTION:
+        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, t->x, t->y,
+                                        touch_view_aspect());
+        break;
+    default:   /* SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED */
+        nk_touch_controls_finger_up(&s_touch, (int64_t)t->fingerID);
+        break;
+    }
+}
+
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
@@ -1866,6 +1915,7 @@ static void poll_input_on_this_stack(void *arg) {
          * once the app returns to the foreground. */
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
+            nk_touch_controls_init(&s_touch);
             if (!s_app_background) pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
             s_app_background = 1;
             s_surface_lost = 1;
@@ -1891,6 +1941,7 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             aim_reset();
+            nk_touch_controls_init(&s_touch);
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -1947,6 +1998,9 @@ static void poll_input_on_this_stack(void *arg) {
             if (s_text_claim) queue_text_utf8(ev.text.text);
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            /* Where fingers are touch controls, the mouse SDL also makes of a finger is not
+             * the aim: a stick finger would take the nub from the touch stick. */
+            if (s_touch_routed && ev.motion.which == SDL_TOUCH_MOUSEID) break;
             s_mouse_fx += ev.motion.xrel;
             s_mouse_fy += ev.motion.yrel;
             break;
@@ -1973,6 +2027,12 @@ static void poll_input_on_this_stack(void *arg) {
             s_pad_pulse |= bit;
             break;
         }
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED:
+            if (s_touch_routed) touch_route(&ev.tfinger);
+            break;
         default: break;
         }
     }
@@ -2036,6 +2096,19 @@ static void poll_input_on_this_stack(void *arg) {
             (void)aim_poll(&aim_prof->aim, &lx, &ly);
         } else {
             aim_reset();
+        }
+    }
+    /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick
+     * when the controller, the stick keys and the aim all leave the nub centred. Never under
+     * SR_PADSCRIPT. */
+    if (!padscript_active()) {
+        uint32_t touch_buttons = 0;
+        uint8_t touch_lx = 128, touch_ly = 128;
+        nk_touch_controls_sample(&s_touch, &touch_buttons, &touch_lx, &touch_ly);
+        b |= touch_buttons;
+        if (lx == 128 && ly == 128) {
+            lx = touch_lx;
+            ly = touch_ly;
         }
     }
     s_raw_buttons = b;
@@ -2114,6 +2187,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
         }
         s_claim_sink = sink;
         s_claim_user = user;
+        nk_touch_controls_init(&s_touch);
         s_buttons = 0;
         s_lx = 128; s_ly = 128;
         return;
@@ -2144,6 +2218,9 @@ void sdl3vk_set_text_claim(int on) {
     if (on) {
         s_key_head = 0;
         s_key_count = 0;
+        /* A finger holding a button lets go: the game keeps none of it while the keyboard is
+         * open, nor after, as with a key held then. */
+        nk_touch_controls_init(&s_touch);
         if (s_win) SDL_StartTextInput(s_win);
     } else if (s_win) {
         SDL_StopTextInput(s_win);

@@ -707,6 +707,11 @@ callable target) is a nested native call: the callee's frame lives on the guest 
 until its `jr $ra` returns, so host stack use follows guest call depth. A linking branch whose
 target is its own link (`bal .+8`, which reads the PC) or a frame-releasing continuation is a jump
 that also writes `$ra`, not a call; the analyzer, the frame walk and codegen share that one rule.
+Such a jump to a continuation that is always taken (`bal`, which is `bgezal $zero`, or `bgezall
+$zero`) has no fall-through either (#3585): the words after its delay slot are the data its target
+reads through `$ra`, not code. Only that proven role drops the fall-through; a target whose role
+the walk cannot establish is called, so the words after the slot stay code and one that does not
+decode is still refused by name (`entry_frame_balance.linked_branch_is_jump`).
 A pseudo-direct `jal .+8` also reads the PC (#2574). It writes `$ra = PC+8` before executing its
 delay slot, then continues at the link without starting a nested host call. The analyzer keeps
 the next word executable and keeps any independently established entry there. An independently
@@ -768,10 +773,10 @@ for the enclosing drain and for an interpreted caller's continuation.
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
 live transfer with a named `TAIL_TRANSFER_FAULT`.
 
-**What a body owns.** A body owns exactly the words its entry can run. `j`, `jr`, `jalr $zero` and
-the `b` idiom (`beq $zero, $zero`, which the analyzer's CFG also gives no fall-through) end a
-straight line after their delay slot, so the words after it belong to the body only when another
-edge reaches them (#1730). Walking on past `b` used to copy the next function into every body that
+**What a body owns.** A body owns exactly the words its entry can run. `j`, `jr`, `jalr $zero`,
+the `b` idiom (`beq $zero, $zero`, which the analyzer's CFG also gives no fall-through) and a `bal`
+that is a jump, not a call (#3585), end a straight line after their delay slot, so the words after
+it belong to the body only when another edge reaches them (#1730). Walking on past `b` used to copy the next function into every body that
 reached it: on one compilation disc a module of about 100,000 instructions became 2 GB of C. A
 branch may also land on the delay slot of such a transfer; on that path the slot is an ordinary
 instruction, so the body owns the word after it too, whichever the walk meets first. The emitter

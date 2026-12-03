@@ -150,6 +150,30 @@ def _cmake_sources_and_definitions() -> tuple[dict[str, set[str]], dict[str, set
 
 
 class PublicCiWiringTests(unittest.TestCase):
+    def test_every_classifier_output_a_job_reads_is_declared_and_emitted(self) -> None:
+        """#3458 review M3: a job reading a classifier output the classify job no longer
+        declares gets an empty string, so a step gated on ``== 'true'`` skips silently."""
+        blocks = _ci_job_blocks()
+        classify = blocks["classify"]
+        start = classify.index("    outputs:")
+        declared: dict[str, str] = {}
+        for line in classify[start + 1:]:
+            if not line.startswith("      "):
+                break
+            name, _, value = line.strip().partition(": ")
+            declared[name] = value
+        emitted = set(ci_paths.classify([], event_name="workflow_dispatch")) | {"linux_runner", "linux_runner_2604"}
+        for name, value in declared.items():
+            with self.subTest(declared=name):
+                self.assertEqual(value, f"${{{{ steps.paths.outputs.{name} }}}}")
+                self.assertIn(name, emitted)
+        text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        read = set(re.findall(r"needs\.classify\.outputs\.([A-Za-z0-9_]+)", text))
+        self.assertIn("run_release_prereqs", read)
+        for name in sorted(read):
+            with self.subTest(read=name):
+                self.assertIn(name, declared)
+
     def test_mypy_clean_scope_is_explicit_and_uses_the_shared_pin(self) -> None:
         expected = (
             "tools/verify_vfpu_provenance.py",
@@ -738,6 +762,28 @@ class PublicCiWiringTests(unittest.TestCase):
         harness = (ROOT / "tests" / "native" / "test_fuzz_parsers.c").read_text(encoding="utf-8")
         self.assertIn("static uint64_t s_rng_state = 0x5EEDF007CAFE1234ULL;", harness)
 
+    def test_parser_selftests_run_under_clang_ubsan_trap_mode(self) -> None:
+        """#3523: native_tools runs the parser selftests under clang UBSan in trap mode so
+        pointer-overflow on NULL + 0 (not trapped by gcc UBSan) is caught in CI."""
+        native_tools = _ci_job_blocks()["native_tools"]
+        deps = _ci_step(native_tools, "Install native test dependencies")
+        self.assertIsNotNone(deps)
+        assert deps is not None
+        self.assertRegex("\n".join(deps), r"\bclang\b")
+        step = _ci_step(native_tools, "Run the parser selftests under clang UBSan (trap mode)")
+        self.assertIsNotNone(step, "native_tools must run the parser selftests under clang UBSan")
+        assert step is not None
+        text = "\n".join(step)
+        self.assertIn("make CC=clang", text)
+        self.assertIn('BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-clang-ubsan-build"', text)
+        self.assertIn('FUZZ_SAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all"', text)
+        self.assertIn('DISC_EXPAND_UBSAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all"', text)
+        self.assertRegex(text, r"\bFUZZ_ITERS=[1-9][0-9]*\b")
+        self.assertRegex(text, r"\bfuzz-parsers\b")
+        self.assertNotIn("continue-on-error", text)
+        self.assertEqual([line.strip() for line in step if line.strip().startswith("if:")],
+                         ["if: matrix.part == 'core'"])
+
     def test_ffmpeg_h264_media_selftest_is_wired_in_linux_ci(self) -> None:
         """The vendored H.264 subset must build and execute its real media fixture in CI.
 
@@ -1091,6 +1137,10 @@ _WINDOWS_SERIAL_GATES = {
     "Fetch the homebrew fixtures built from source": "name: homebrew-fixtures",
     "Run the homebrew import routes on the fixtures built from source":
         "test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+    "Restore the pinned prerequisite archives":
+        "key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}",
+    "Build a title with only the release ZIP's prerequisites":
+        "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs",
     "Build and run display presentation smoke": "VULKAN_SDK=/ucrt64 display-smoke-run",
     "Build and run AOT/interpreter cosimulation gate": "VULKAN_SDK=/ucrt64 cosim-selftest",
     "Prove the cosimulation comparator is load-bearing": "VULKAN_SDK=/ucrt64 cosim-mutants",
@@ -1152,12 +1202,12 @@ _WINDOWS_GROUPS = {
 }
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
-#: limit of every step in its parts: the homebrew import routes' 15 (#2143) and the
-#: Windows-only Python tests' 20.
+#: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20.
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 25,
-    "homebrew": 40,
+    "homebrew": 75,
     "routes": 25,
     "cosim": 25,
     "selftests": 45,
@@ -1182,6 +1232,8 @@ _WINDOWS_PART_STEPS = {
     "homebrew": (
         "Fetch the homebrew fixtures built from source",
         "Run the homebrew import routes on the fixtures built from source",
+        "Restore the pinned prerequisite archives",
+        "Build a title with only the release ZIP's prerequisites",
     ),
     "ladder": ("Build and run the full platform ladder",),
     "routes": (
@@ -1265,8 +1317,11 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         if not conditions:
             return None
         self.assertEqual(len(conditions), 1, name)
+        # A part's step may also run only nightly, or on the classifier's release-prerequisites
+        # events (#3458).
         match = re.fullmatch(
-            r"if: contains\(matrix\.parts, '([A-Za-z0-9_-]+)'\)(?: && github\.event_name == 'schedule')?",
+            r"if: contains\(matrix\.parts, '([A-Za-z0-9_-]+)'\)(?: && (?:github\.event_name == 'schedule'"
+            r"|needs\.classify\.outputs\.run_release_prereqs == 'true'))?",
             conditions[0],
         )
         self.assertIsNotNone(match, f"{name}: a part condition must name exactly one part")
@@ -1294,7 +1349,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                 self.assertIsNotNone(part, f"{name}: a step with its own limit must be in a part")
                 required_part = _required(part, f"{name}: a step with its own limit must be in a part")
                 step_limits[required_part] = step_limits.get(required_part, 0) + int(limit.group(1))
-        self.assertEqual(step_limits, {"homebrew": 15, "selftests": 20})
+        self.assertEqual(step_limits, {"homebrew": 50, "selftests": 20})
         entries = _windows_matrix_entries(self.block)
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
@@ -1322,9 +1377,13 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", text)
         # The 8.3 short-name tests run, never skip: their volume creates short names, a probe
         # proves it before any test, and their temporary folders are made on that volume.
+        # The volume is the system one. RUNNER_TEMP's D: refused `fsutil 8dot3name set D: 0`
+        # with ERROR_NOT_SUPPORTED on part of the hosted pool (eleven selftests jobs from
+        # 2026-12-01, runs 46722378571 and 46741837696 among them), stopping the step (#3542).
+        self.assertNotIn("RUNNER_TEMP\")/windows-only-tmp", text)
         order = [
-            'tmp="$(cygpath -m "$RUNNER_TEMP")/windows-only-tmp"',
-            'volume="${tmp%%/*}"',
+            'volume="$SYSTEMDRIVE"',
+            'tmp="$volume/nk-windows-only-tmp"',
             'fsutil.exe 8dot3name set 2',
             'fsutil.exe 8dot3name set "$volume" 0',
             'mkdir -p "$tmp/Spaced short name probe"',
@@ -1556,6 +1615,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
             ("Build and run full production pipeline smoke",
              "Stage and run production smoke outside its build directory"),
             ("Fetch the profile-zero fixture built from source", "Build and run profile-zero production routes"),
+            ("Restore the pinned prerequisite archives", "Build a title with only the release ZIP's prerequisites"),
         ]
         for builder, reader in pairs:
             with self.subTest(builder=builder, reader=reader):
@@ -1601,6 +1661,10 @@ _NATIVE_SERIAL_GATES = {
         "run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests",
     "Run the parser mutation fuzzers under ASan and UBSan":
         'run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers',
+    "Run the parser selftests under clang UBSan (trap mode)":
+        'run: make CC=clang -j4 BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-clang-ubsan-build" '
+        'FUZZ_ITERS=5000 FUZZ_SAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" '
+        'DISC_EXPAND_UBSAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" fuzz-parsers',
     "Run title-configured HLE behaviour tests on Linux":
         'PYTHONPATH=tools python -m unittest -v test_hle_title_config_behavior 2>&1 | tee "$log"',
     "Compile GE frontend profiling mode":
@@ -2505,6 +2569,10 @@ class VfpuFuzzShardTests(unittest.TestCase):
         self.assertIn("needs: [classify, hygiene, public_export, guest_fixtures, python_tools, native_tools, android_build, windows_runtime, windows_installer]", required)
         self.assertIn("WINDOWS_RESULT: ${{ needs.windows_runtime.result }}", required)
         self.assertIn("RUN_WINDOWS: ${{ needs.classify.outputs.run_windows }}", required)
+        # #3458: the release prerequisites steps report through WINDOWS_RESULT, so their flag
+        # is checked to be an explicit boolean (tools/ci_required.py _FOLDED_STEP_FLAGS).
+        self.assertIn("RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}", required)
+        self.assertIn("RUN_RELEASE_PREREQS", ci_required._FOLDED_STEP_FLAGS)
 
     def _fuzz(self, binary: Path, shard: str | None) -> subprocess.CompletedProcess[str]:
         env = {key: value for key, value in os.environ.items() if key not in ("FUZZ_CASE_SHARD", "FUZZ_SEED")}
@@ -3187,6 +3255,8 @@ class CoverageWiringTests(unittest.TestCase):
         "Reproduce the GLSL shaders with the pinned glslc": "shader bytes, no C",
         "Run the parser mutation fuzzers under ASan and UBSan":
             "sanitizer builds; native-core-tests measures the same harness",
+        "Run the parser selftests under clang UBSan (trap mode)":
+            "clang sanitizer builds; native-core-tests measures the same harness",
         "Configure, build, and test CMake Linux player": "an end-to-end player route",
         "Build the CMake Linux Release configuration": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
@@ -5478,7 +5548,7 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertFalse(_actions_eval(_job_if(blocks["quick_checks"]), context))
         environment = self._environment(blocks["ci_required"], set(), {
             "run_markdown": "", "run_main_smoke": "", "run_python": "", "run_native": "", "run_windows": "",
-            "run_installer": "", "allow_substantive": "", "draft": "", "tier": "",
+            "run_installer": "", "run_release_prereqs": "", "allow_substantive": "", "draft": "", "tier": "",
         }, "pull_request")
         self.assertFalse(ci_required.evaluate_environment(dict(environment, CLASSIFY_RESULT="failure")))
         self.assertFalse(ci_required.evaluate_environment(environment))

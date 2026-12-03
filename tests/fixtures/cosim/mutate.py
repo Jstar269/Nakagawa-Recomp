@@ -434,8 +434,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "codegen-walk-every-beq-ends",
         "GENERATOR: the body walk gives every beq, not only `b`, no not-taken successor",
         [(
-            "    if not is_cond_branch(w) or branch_kind(w) != BRANCH_UNCOND:\n",
-            "    if not is_cond_branch(w) or (w >> 26) != 4:\n",
+            "            branch_kind(w) != BRANCH_UNCOND\n",
+            "            (w >> 26) != 4\n",
             1,
         )],
         target="generator",
