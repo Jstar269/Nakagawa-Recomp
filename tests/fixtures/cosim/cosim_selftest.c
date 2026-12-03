@@ -1237,6 +1237,8 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             {12u, 0x00000001u, "div -7 / 0 lo"}, {13u, 0xfffffff9u, "div -7 / 0 hi"},
             {14u, 0x7ffffffcu, "divu 0xfffffff9 / 2 lo"}, {15u, 0x0000ffffu, "divu 2 / 0 lo"},
             {5u, 0x80000000u, "div INT_MIN / -1 lo"}, {2u, 0x00000000u, "div INT_MIN / -1 hi"},
+            {16u, 0xfffffffeu, "MULT HI"}, {17u, 0xffff0000u, "MULT LO"},
+            {18u, 0x0000ffffu, "MULTU HI"}, {19u, 0xffff0000u, "MULTU LO"},
         };
         const CosimLane *lanes[2] = {&aot, &interp};
         for (unsigned li = 0u; li < 2u; li++) {
@@ -1256,6 +1258,8 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             {2u, 0x00001111u, "movn rd==rs"}, {3u, 0x00002222u, "movz rd==rs"},
             {26u, 0x00003333u, "movn rd==rt"}, {27u, 0x00004444u, "movz rd==rt"},
             {0u, 0u, "movn/movz rd==$zero"},
+            {14u, 0x6666u, "movn zero guard holds rd"},
+            {15u, 0x5555u, "movn nonzero guard copies to distinct rd"},
         };
         const CosimLane *lanes[2] = {&aot, &interp};
         for (unsigned li = 0u; li < 2u; li++) {
@@ -1275,6 +1279,28 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             expect_lane_word(test, lane, "unsigned 0xffffffff to float",
                              lane_window_word(lane, COSIM_SCRATCH + 0x38u), 0x4f800000u, &failed);
         }
+    } else if (strcmp(test->name, "zbranch") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned li = 0; li < sizeof lanes / sizeof lanes[0]; li++) {
+            const CosimLane *lane = lanes[li];
+            expect_lane_word(test, lane, "BLEZ zero slot and taken edge", lane->state.r[16], 0x40u, &failed);
+            expect_lane_word(test, lane, "BLTZ zero slot and fallthrough", lane->state.r[2], 0x82u, &failed);
+        }
+    } else if (strcmp(test->name, "imm") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned li = 0; li < sizeof lanes / sizeof lanes[0]; li++) {
+            const CosimLane *lane = lanes[li];
+            expect_lane_word(test, lane, "xori with r19=0x55", lane->state.r[20],
+                             0xffffffc8u, &failed);
+            expect_lane_word(test, lane, "xori with r19=0xaa", lane->state.r[21],
+                             0xffffffc8u, &failed);
+        }
+    } else if (strcmp(test->name, "alu") == 0) {
+        expect_lane_word(test, &aot, "SLT equality clears destination", aot.state.r[3], 0u, &failed);
+        expect_lane_word(test, &aot, "SLTU equality clears destination", aot.state.r[7], 0u, &failed);
+    } else if (strcmp(test->name, "alu_more") == 0) {
+        expect_lane_word(test, &aot, "CLO all ones", aot.state.r[18], 32u, &failed);
+        expect_lane_word(test, &aot, "CLO all but low bit", aot.state.r[19], 31u, &failed);
     } else if (strcmp(test->name, "fpu_moves") == 0) {
         static const uint32_t expected_bits[] = {
             0x7f800001u, 0xff812345u, 0x7fc12345u, 0xffc54321u,
@@ -1287,6 +1313,12 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             const CosimLane *lane = lanes[li];
             expect_lane_word(test, lane, "guest FCR31 FS", lane->state.fcr31,
                              0x01000000u, &failed);
+            expect_lane_word(test, lane, "CFC1 FIR", lane->state.r[8], 0x3351u, &failed);
+            expect_lane_word(test, lane, "CFC1 reserved", lane->state.r[6], 0u, &failed);
+            expect_lane_word(test, lane, "CFC1 FCR31 after reserved CTC1", lane->state.r[7],
+                             0x01000000u, &failed);
+            expect_lane_word(test, lane, "FCC0 after reserved CTC1", lane->state.fpcond, 0u,
+                             &failed);
             for (unsigned i = 0u; i < sizeof expected_bits / sizeof expected_bits[0]; i++) {
                 char field[48];
                 snprintf(field, sizeof field, "mfc1 after mov.s r%u", moved_regs[i]);
