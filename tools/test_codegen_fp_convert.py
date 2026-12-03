@@ -228,13 +228,6 @@ class FpuFieldMappingTests(unittest.TestCase):
         )
         self.assertNotIn("s->r[0]", effect)
 
-    def test_compare_updates_fcc0_and_preserves_other_fcr31_bits(self):
-        word = (0x11 << 26) | (0x10 << 21) | (5 << 16) | (3 << 11) | 0x32  # c.eq.s f3,f5
-        stmt, _, _ = codegen.effect(0x1000, word)
-        self.assertIn("sr_fpu_condition_s(0x02u, s->fi[3], s->fi[5])", stmt)
-        self.assertIn("s->fpcond = (uint32_t)_p;", stmt)
-        self.assertIn("s->fcr31 = (s->fcr31 & ~0x00800000u) | (s->fpcond << 23);", stmt)
-
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated-C conversion regression")
 class GeneratedFpConversionTests(unittest.TestCase):
@@ -761,6 +754,17 @@ def _cell5_words() -> list[int]:
         _ctc1(8),
         _ccond_cc(21, 20, 0x2, 5),      # c.eq.s with cc 5, unequal (measured FCR31 0)
         _cfc1(16),                      # r16 = FCR31
+        _ctc1(21),                      # FS=1, RM=3, FCC0 clear
+        _ccond_cc(20, 20, 0x2, 3),      # finite equal, set FCC0 with mode bits live
+        _cfc1(17),
+        _bc1_cc(1, 3, 2),
+        0x00000000,
+        _ori(19, 0xDEAD),               # skipped when taken after true compare
+        _ccond_cc(21, 20, 0x2, 5),      # finite unequal, clear FCC0 with mode bits live
+        _cfc1(18),
+        _bc1_cc(1, 5, 2),
+        0x00000000,
+        _ori(20, 0xBEEF),               # reached on fall-through after false compare
         0x03E00008, 0x00000000,
     ]
 
@@ -775,6 +779,7 @@ int main(void) {
     s.fi[21] = 0x40000000u;   /* 2.0 */
     s.r[11] = 0xFFFFFFFFu;
     s.r[16] = 0xFFFFFFFFu;
+    s.r[21] = 0x01000003u;   /* FS and RM */
     f_00001000(&s);
     /* fpu-cc-fcr31-bits: writing 0xFE800000 reads back 0x00800000. */
     if (s.r[9] != 0x00800000u) {
@@ -804,7 +809,17 @@ int main(void) {
         fprintf(stderr, "FAIL cell5 c.eq.s cc5 unequal: FCR31 %08x (PSP 00000000)\\n", s.r[16]);
         failures++;
     }
-    if (s.fcr31 != 0x00000000u || s.fpcond != 0u) {
+    if (s.r[17] != 0x01800003u || s.r[18] != 0x01000003u) {
+        fprintf(stderr, "FAIL cell5 FCR31 modes across C.EQ.S: equal %08x unequal %08x (want 01800003 01000003)\\n",
+                s.r[17], s.r[18]);
+        failures++;
+    }
+    if (s.r[19] != 0u || s.r[20] != 0xBEEFu) {
+        fprintf(stderr, "FAIL cell5 BC1T after mode-seeded C.EQ.S: equal %08x unequal %08x (want 0 beef)\\n",
+                s.r[19], s.r[20]);
+        failures++;
+    }
+    if (s.fcr31 != 0x01000003u || s.fpcond != 0u) {
         fprintf(stderr, "FAIL cell5 final FCR31 %08x fpcond %u\\n", s.fcr31, s.fpcond);
         failures++;
     }

@@ -10,11 +10,13 @@ code used to read the register after emitting the slot, which silently redirecte
 
 The defect was found by the AOT/interpreter cosimulation gate
 (``tests/fixtures/cosim``, cell ``jrslot``), which executed the same source-owned guest
-bytes both ways and reported the two lanes entering different callees.  These
-tests pin the emission order so it cannot regress without an executable gate run.
+bytes both ways and reported the two lanes entering different callees. These
+tests cover transfer ordering and execute generated code for BC2 and self-edges.
 """
 
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import unittest
 
@@ -22,6 +24,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import codegen
+import scratch_dir
+
+
+GCC = shutil.which("gcc")
 
 
 class FakeElf:
@@ -57,6 +63,84 @@ class TransferTargetTimingTests(unittest.TestCase):
         elf = FakeElf(words)
         known = known if known is not None else {start}
         return "\n".join(codegen.emit_function(elf, start, [(start, end)], known))
+
+    def _execute(self, words, main):
+        assert GCC is not None
+        hooks = """\
+#include <stdint.h>
+#include <stdio.h>
+typedef struct { uint32_t r[32], vfpuCtrl[16]; } CpuState;
+#define sr_begin(s, pc, op) printf("pc %04x\\n", (pc))
+#define sr_end(s, addr, size) ((void)0)
+#define SR_YIELD(s, pc) printf("yield %04x %u\\n", (pc), (s)->r[4])
+#define SR_AOT_RETURN_CAPTURE(s, target) ((void)(target))
+"""
+        body = self._emit(words, end=max(words) + 4)
+        with scratch_dir.TemporaryDirectory(prefix="codegen_transfer_") as tmp:
+            source = Path(tmp) / "body.c"
+            exe = Path(tmp) / "body.exe"
+            source.write_text(hooks + body + "\n" + main, encoding="ascii")
+            built = subprocess.run(
+                [GCC, "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            return ran.stdout.splitlines()
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: gcc is required to execute generated C")
+    def test_bc2_uses_the_full_condition_index_before_its_delay_slot(self):
+        words = {
+            0x1000: 0x49150004,  # bc2t 5, 0x1014
+            0x1004: 0x48E40083,  # mtvc a0, VFPU_CC
+            0x1008: 0x24020001,  # addiu v0, zero, 1 (fall-through)
+            0x100C: JR_RA, 0x1010: NOP,
+            0x1014: 0x24020002,  # addiu v0, zero, 2 (taken)
+            0x1018: JR_RA, 0x101C: NOP,
+        }
+        actual = self._execute(words, """\
+int main(void) {
+    CpuState taken = {0}, fall = {0};
+    taken.vfpuCtrl[3] = 0x20; taken.r[4] = 0x02;
+    fall.vfpuCtrl[3] = 0x02; fall.r[4] = 0x20;
+    f_00001000(&taken);
+    printf("marker %u cc %02x\\n", taken.r[2], taken.vfpuCtrl[3]);
+    f_00001000(&fall);
+    printf("marker %u cc %02x\\n", fall.r[2], fall.vfpuCtrl[3]);
+    return 0;
+}
+""")
+        self.assertEqual(actual, [
+            "yield 1000 2", "pc 1000", "pc 1004", "pc 1014", "pc 1018", "pc 101c",
+            "marker 2 cc 02",
+            "yield 1000 32", "pc 1000", "pc 1004", "pc 1008", "pc 100c", "pc 1010",
+            "marker 1 cc 20",
+        ])
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: gcc is required to execute generated C")
+    def test_taken_branch_to_its_own_pc_yields_after_its_delay_slot(self):
+        words = {
+            0x1000: 0x1485FFFF,  # bne a0, a1, 0x1000
+            0x1004: 0x24840001,  # addiu a0, a0, 1
+            0x1008: addu(2, 4, 0),
+            0x100C: JR_RA, 0x1010: NOP,
+        }
+        actual = self._execute(words, """\
+int main(void) {
+    CpuState s = {0};
+    s.r[5] = 1;
+    f_00001000(&s);
+    printf("counter %u at fall-through %u\\n", s.r[4], s.r[2]);
+    return 0;
+}
+""")
+        self.assertEqual(actual, [
+            "yield 1000 0",  # entry
+            "pc 1000", "pc 1004", "yield 1000 1",  # taken self-edge, after its slot
+            "pc 1000", "pc 1004", "pc 1008", "pc 100c", "pc 1010",
+            "counter 2 at fall-through 2",
+        ])
 
     def test_jalr_reads_target_before_its_delay_slot(self):
         # jalr t9, t0  /  addu t0, t1, zero   -- the slot aliases the target.
@@ -197,26 +281,6 @@ class TransferTargetTimingTests(unittest.TestCase):
         transfer_report = text.index("sr_begin(s, 0x00001000u")
         slot_report = text.index("sr_begin(s, 0x00001004u")
         self.assertLess(transfer_report, slot_report)
-
-    def test_bc2_uses_the_full_condition_index_before_its_delay_slot(self):
-        branch = (0x12 << 26) | (8 << 21) | (5 << 18) | (1 << 16) | 3  # bc2t 5
-        text = self._emit({
-            0x1000: branch, 0x1004: addu(8, 9, 0), 0x1008: JR_RA,
-            0x100C: NOP, 0x1010: JR_RA, 0x1014: NOP,
-        })
-        predicate = "uint32_t _c = (((s->vfpuCtrl[3] >> 5) & 1u) != 0u);"
-        self.assertIn(predicate, text)
-        self.assertIn("if (_c) { goto L_00001010; }", text)
-        self.assertLess(text.index(predicate), text.index("sr_begin(s, 0x00001004u"))
-
-    def test_taken_branch_to_its_own_pc_yields_after_its_delay_slot(self):
-        branch = (5 << 26) | (4 << 21) | (5 << 16) | 0xFFFF  # bne $a0, $a1, -1
-        text = self._emit({
-            0x1000: branch, 0x1004: addu(8, 9, 0), 0x1008: JR_RA, 0x100C: NOP,
-        })
-        taken = "if (_c) { SR_YIELD(s, 0x00001000u); goto L_00001000; }"
-        self.assertIn(taken, text)
-        self.assertLess(text.index("s->r[8] = (s->r[9] + 0u);"), text.index(taken))
 
 
 class TargetLowBitsTests(unittest.TestCase):

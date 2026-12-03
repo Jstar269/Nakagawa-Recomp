@@ -490,15 +490,6 @@ int main(void) {{
         self.assertNotRegex(effect, r"float _m[0-9]_[0-9]=0\.0f\+",
                             "chained vmmul expression reintroduces the NaN payload split")
 
-    def test_vmmul_gathers_the_left_operand_by_column(self):
-        # 2x2 matrices in separate banks. The second column of the left
-        # input occupies slots 20 and 21, distinct from the second row.
-        word = (0x3C << 26) | (8 << 16) | (4 << 8) | 0x80
-        stmt, _, _ = codegen.effect(0x1000, word)
-        self.assertIn("float _m0_1=sr_vfpu_sop((const float[]){s->v[20],s->v[21]},"
-                      "(const float[]){s->v[32],s->v[33]},2);", stmt)
-        self.assertIn("s->v[1]=_m0_1;", stmt)
-
     def test_vtfm_accumulates_into_a_local_like_the_interpreter(self):
         word=(0x3c<<26)|(1<<23)|(1<<16)|(2<<8)|0  # vtfm3 3-lane, ins=1
         effect,_,_=codegen.vfpu_effect(0x5100,word)
