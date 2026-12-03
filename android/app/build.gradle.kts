@@ -185,6 +185,16 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     }
 }
 
+dependencies {
+    constraints {
+        // AGP resolves lint's Maven tools separately from its buildscript classpath.
+        rootProject.buildscript.configurations.getByName("classpath")
+            .dependencyConstraints.forEach { constraint ->
+                add("androidLintTool", "${constraint.group}:${constraint.name}:${constraint.version}")
+            }
+    }
+}
+
 android {
     namespace = "io.github.jstar269.nakagawa"
     compileSdk {
