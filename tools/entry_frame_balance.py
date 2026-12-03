@@ -47,6 +47,7 @@ from analyze import (
     direct_j_edges,
     in_ranges,
     is_hard_terminator,
+    jump_target,
     linked_branch_target,
     span_index,
     span_key,
@@ -131,6 +132,8 @@ def sp_effect(word):
         return 0, True
     if (0x08 <= op <= 0x0F or 0x20 <= op <= 0x26 or op in (0x30, 0x38)) and rt == SP:
         return 0, True  # ALU immediates, loads, lwl/lwr, ll/sc writing $sp
+    if op == 0x10 and rs == 0x00 and rt == SP:
+        return 0, True  # mfc0 writes rt; mtc0 only reads it
     if op == 0x11 and rs in (0x00, 0x02) and rt == SP:
         return 0, True  # mfc1, cfc1 writing $sp
     if op == 0x12 and rs == 0x03 and rt == SP:
@@ -467,7 +470,7 @@ def _walk_frame(elf, addr, ranges, limit, gated, exact_paths=False):
             if op == 2:  # j
                 unknown = unknown or slot_unknown
                 delta += slot_step
-                target = (pc & 0xF0000000) | ((word & 0x3FFFFFF) << 2)
+                target = jump_target(pc, word)
                 if in_ranges(target, ranges):
                     stack.append((target, delta))
                 break
