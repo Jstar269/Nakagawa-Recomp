@@ -1058,12 +1058,7 @@ static void check_fixed_function_plan(void) {
         for (int v = 0; v < 256; v++) {
             GeFfInputs in = { { (uint8_t)v, 7u, 9u, (uint8_t)(255 - v) }, { 0u, 0u, 0u, 0u }, 0u };
             int g[4] = { v, 7, 9, 255 - v };
-            for (int r = 0; r < GE_FF_ROUNDINGS; r++) {
-                uint8_t m[4];
-                if (ge_ff_model_eval(&p, &in, (GeFfRounding)r, m) != 1) measured[r] = 256;
-                int d = ff_diff4(g, m);
-                if (d > measured[r]) measured[r] = d;
-            }
+            ff_measure(&p, &in, g, measured);
         }
         ff_row_done("clear", &p, measured);
     }
