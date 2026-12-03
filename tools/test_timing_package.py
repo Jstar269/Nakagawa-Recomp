@@ -361,6 +361,111 @@ class TestRefusalsByName(unittest.TestCase):
                                       imports={0x3000: "sceKernelDelayThread"})["kind"], "gate")
 
 
+class TestEdgesOfTheRules(unittest.TestCase):
+    """The edge of each rule the cases above leave open: the carry of a rounding, the normal-float
+    domain, the instruction forms a rule names and their neighbours, and the ranges of the
+    immediates, masks and shifts a rewrite produces."""
+
+    def _refused(self, name: str, fn: Any) -> None:
+        with self.assertRaises(tp.TimingRefusal) as ctx:
+            fn()
+        self.assertEqual(ctx.exception.refusal, name, str(ctx.exception))
+
+    def test_rounding_carries_into_the_exponent(self) -> None:
+        # 2 - 2^-25 lies above the midpoint between the largest float below 2 and 2.
+        self.assertEqual(tp.f32_nearest(2 - Fraction(1, 2 ** 25)), 0x40000000)
+        self.assertEqual(tp.f32_nearest(1 - Fraction(1, 2 ** 26)), 0x3F800000)
+
+    def test_root_images_keep_to_normal_floats(self) -> None:
+        for kind in ("decay", "retention"):
+            # A subnormal constant is outside the domain, whatever the rate.
+            self._refused("float_domain", lambda kind=kind: tp.root_image(kind, 0x00000001, 2))
+            self._refused("float_domain", lambda kind=kind: tp.root_image(kind, 0x007FFFFF, 1))
+            # R = 1 is the identity, down to the smallest normal float.
+            self.assertEqual(tp.root_image(kind, 0x00800000, 1), 0x00800000)
+        # The decay of 2^-125 at R = 2 rounds to the smallest normal float, whose lower midpoint
+        # is in the subnormal range: refused rather than decided against a subnormal neighbour.
+        self._refused("image_not_normal", lambda: tp.root_image("decay", 0x01000000, 2))
+
+    def test_float_count_after_and_the_lui_low_half(self) -> None:
+        for rate in RATES:
+            image = tp.float_image("count", f32(1.5), rate, "t", bound="after")
+            self.assertEqual(exact(image), Fraction(3, 2) * rate + rate - 1)
+        # 0x3C010000 * 3 is 0x3CC18000: a low half with a zero low byte still needs the register.
+        self.assertEqual(plan("count", LUI_AT | 0x3C01, 3, bound="first_at"),
+                         {"kind": "set_gpr", "reg": 1, "value": 0x3CC18000})
+        self._refused("instruction_class", lambda: plan("step", 0x3C003F80, 2))  # lui $zero
+
+    def test_gate_rule_and_counter_ranges(self) -> None:
+        for rate in RATES:
+            with self.assertRaises(ValueError):
+                tp.gate_runs(0, rate, rate)
+            with self.assertRaises(ValueError):
+                tp.gate_runs(0, rate, -1)
+        for rate in (0, tp.STOCK_INTERVAL_MAX + 1):
+            with self.assertRaises(ValueError):
+                tp.PhaseCounter(rate)
+        self._refused("phase_range", lambda: plan("gate", JAL_3000, 2, phase=True))
+
+    def test_accumulating_forms(self) -> None:
+        addu_v0_v1_v0 = 0x00621021   # addu v0, v1, v0: the destination is the second source
+        add_v0_v0_v1 = 0x00431020    # add v0, v0, v1: the trapping form
+        for rate in RATES:
+            self.assertEqual(plan("step", addu_v0_v1_v0, rate)["kind"], "gate")
+            self._refused("instruction_class", lambda rate=rate: plan("step", add_v0_v0_v1, rate))
+            # addiu $zero, $zero, -1 accumulates nothing.
+            self._refused("instruction_class",
+                          lambda rate=rate: plan("count", 0x2400FFFF, rate, bound="first_at"))
+            # A countdown by more than one is not a gate.
+            self._refused("count_accumulator", lambda rate=rate: plan("count", ADDIU_ACC | 0xFFFE, rate))
+            # A step of 0 adds nothing and stays as it is, under the gate.
+            self.assertEqual(plan("step", ADDIU_ACC, rate), {"kind": "gate", "period": rate, "phase": 0})
+            # add.s f1, f1, f1 has no separate addend to divide.
+            add_s_same = 0x46000000 | (1 << 16) | (1 << 11) | (1 << 6)
+            self._refused("instruction_class", lambda rate=rate, w=add_s_same: plan("step", w, rate))
+
+    def test_float_moves_and_arithmetic(self) -> None:
+        mov_s_self = 0x46000006 | (2 << 11) | (2 << 6)   # mov.s f2, f2
+        for rate in RATES:
+            self._refused("instruction_class", lambda rate=rate: plan("retention", mov_s_self, rate))
+            self.assertEqual(plan("retention", ADD_S_ACC, rate)["kind"], "map_f_reg")
+            self._refused("instruction_class", lambda rate=rate: plan("decay", ADD_S_ACC, rate))
+
+    def test_immediates_masks_and_shifts_at_their_ranges(self) -> None:
+        self._refused("instruction_class", lambda: plan("count", ANDI, 2))          # andi 0
+        self.assertEqual(plan("count", ANDI | 0x7FFF, 2)["word"] & 0xFFFF, 0xFFFF)  # andi zero-extends
+        self._refused("instruction_class", lambda: plan("count", 0x28620000, 2, bound="first_at"))
+        sll_30 = (SLL & ~(0x1F << 6)) | (30 << 6)
+        self._refused("immediate_range", lambda: plan("count", sll_30, 4, bound="first_at"))
+        self.assertEqual((plan("count", sll_30, 2, bound="first_at")["word"] >> 6) & 0x1F, 31)
+        self._refused("instruction_class", lambda: plan("count", 0x8C800010, 2, bound="first_at"))  # lw $zero
+        self._refused("step_not_divisible", lambda: plan("step", 0x2862FFFC, 2))  # slti v0, v1, -4
+        self._refused("mask_rate", lambda: plan("step", ANDI | 1, 4))
+        sll_1 = (SLL & ~(0x1F << 6)) | (1 << 6)
+        self._refused("shift_rate", lambda: plan("step", sll_1, 4))
+
+    def test_float_pairs_and_data_elements(self) -> None:
+        value = 0x3F8CCCCD
+        w0 = LUI_AT | (value >> 16)
+        ori_other = 0x34410000 | (value & 0xFFFF)   # ori at, v0, lo: another source register
+        self._refused("instruction_class", lambda: tp.plan_float_pair(site("F", "step"), w0, ori_other, 2))
+        ori_at = ORI_AT | (value & 0xFFFF)
+        for tf in ("wait_interval", "gate"):
+            self._refused("instruction_class",
+                          lambda tf=tf: tp.plan_float_pair(site("F", tf), w0, ori_at, 2))
+        self._refused("field_overflow", lambda: tp.plan_data_value(
+            site("D", "count", type="s8", bound="first_at"), struct.pack("<b", -100), 2))
+        self.assertEqual(tp.plan_data_value(site("D", "count", type="s8", bound="first_at"),
+                                            struct.pack("<b", -64), 2), struct.pack("<b", -128))
+        self._refused("data_type", lambda: tp.plan_data_value(
+            site("D", "probability", type="u16", model="one_shot"), b"\x04\x00", 2))
+
+    def test_a_note_is_a_string(self) -> None:
+        pkg = _package(3, [site("C", "count", function="f", insn_offset=0, stock_digest="0" * 64,
+                                bound="first_at", note=5)])
+        self._refused("note_length", lambda: tp.check_core_package(pkg))
+
+
 # --- the resolver and the delegation ---------------------------------------------------------
 
 BOUNDARY_WORD = JR_RA

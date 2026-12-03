@@ -4949,9 +4949,11 @@ typedef struct SubmitBatchRun {
     unsigned long long ops, submits, waits, open, snapshots, uploads, wraps, fallbacks;
     unsigned long long snapshot_px;        /* device pixels the snapshot copies moved */
     unsigned long long snapshot_barriers;  /* barrier commands the snapshot copies recorded */
-    /* s_snapbar_probe over the run: image barriers, those weaker than to_layout's, copy ops, and
-     * copy ops that left the target or the snapshot in another layout than its next user's */
+    /* s_snapbar_probe over the run: image barriers, those weaker than to_layout's, copy ops,
+     * copy ops that left the target or the snapshot in another layout than its next user's, and
+     * copies of a region narrower than the image */
     unsigned long long image_barriers, weak_barriers, op_copies, op_target_bad, op_snapshot_bad;
+    unsigned long long part_row_copies;
     double submit_ms, wait_ms, wall_ms;
 } SubmitBatchRun;
 
@@ -4979,6 +4981,7 @@ static int submit_batch_run(const SubmitBatchShape *sh, uint32_t tex, uint32_t c
     out->op_copies = s_snapbar_probe.op_copies - probe0.op_copies;
     out->op_target_bad = s_snapbar_probe.op_target_not_attachment - probe0.op_target_not_attachment;
     out->op_snapshot_bad = s_snapbar_probe.op_snapshot_not_sampled - probe0.op_snapshot_not_sampled;
+    out->part_row_copies = s_snapbar_probe.part_row_copies - probe0.part_row_copies;
     renders = s_cnt_submit - renders;        /* render ops recorded by the list itself */
     out->open = s_cmd_slot ? s_cmd_slot->recorded_ops : 0u;
     GeGpuFbDescriptor da = { 0x04000000u | SB_FBA_A, 3u, 512u, (uint32_t)DRAW_W, FB_H };
@@ -5085,6 +5088,16 @@ static int coherence_run_submit_batch_snapshot(void) {
             fprintf(stderr, "gpu coherence selftest [submit-batch]: cap=%u snapshot copies moved "
                             "%llu px for %llu copies of %llu px: no dirty-box copy\n",
                     cap, run.snapshot_px, run.snapshots, full_px);
+            ok = 0;
+            break;
+        }
+        /* Each copy takes the box's rows whole (#3552): the validation layer's synchronization
+         * validation tracks a narrower region as one range per row, and every later render pass
+         * of the command buffer carries those ranges, which grew the 4x points case past 10 GB. */
+        if (run.part_row_copies != 0u) {
+            fprintf(stderr, "gpu coherence selftest [submit-batch]: cap=%u %llu snapshot copies (the "
+                            "twin's included) took a region narrower than the image, want whole rows "
+                            "(%llu copies)\n", cap, run.part_row_copies, run.snapshots);
             ok = 0;
             break;
         }
@@ -17540,6 +17553,7 @@ static int coherence_run_rtt_vram_view(void) {
     uint32_t *gpu_m = (uint32_t *)malloc(bytes), *sw_m = (uint32_t *)malloc(bytes);
     if (!gpu_m || !sw_m) { free(gpu_m); free(sw_m); return 0; }
     uint64_t rtt = 0, direct = 0;
+    const unsigned long long relayout0 = s_selftest_src_transitions, unreadable0 = s_selftest_src_unreadable_draws;
     int ok = 1;
     for (int run = 0; ok && run < 2; run++) {            /* run 0: the GPU; run 1: the software renderer */
         if (run == 0) { coherence_reset_targets(); }
@@ -17624,13 +17638,26 @@ static int coherence_run_rtt_vram_view(void) {
         ok = 0;
     }
     ok = ok && counts_ok;
+    /* Pass 1's read of T through 0x04200000 reads T back while the two sprites that bind T's image
+     * are still queued on M: the readback leaves the image a transfer source, and the queued pass
+     * must take it back before it samples it (#3479). */
+    const unsigned long long relayout = s_selftest_src_transitions - relayout0;
+    const unsigned long long unreadable = s_selftest_src_unreadable_draws - unreadable0;
+    if (ok && (relayout == 0u || unreadable != 0u)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a readback of T with draws that bind its image still queued: "
+                "%llu transitions back to SHADER_READ_ONLY were recorded ahead of their pass (want at least 1), and "
+                "%llu draws were recorded while the image they sample was in another layout (want 0)\n", name, relayout,
+                unreadable);
+        ok = 0;
+    }
     free(gpu_m); free(sw_m);
     coherence_reset_targets();
     coherence_reset_depths();
     if (ok)
         printf("gpu coherence selftest: PASS %-22s scale=%d textures read through each view of VRAM, twice: 0x04000000 "
                "and 0x04400000 bind T's image, 0x04200000 and 0x04600000 bind none, a redrawn target and a "
-               "CPU-written texture read fresh, and guest VRAM equals the software renderer's exactly\n",
+               "CPU-written texture read fresh, guest VRAM equals the software renderer's exactly, and a target "
+               "read back while draws that bind it were queued was readable again when they were recorded\n",
                name, s_scale);
     return ok;
 }
@@ -20347,6 +20374,13 @@ int gegpu_snapshot_sync_selftest(void) {
  * end equals its image. */
 int gegpu_coherence_selftest(void) {
     int ok = coherence_selftest_cases();
+    /* In every case: no draw was recorded while a render target it samples was tracked in another
+     * layout than SHADER_READ_ONLY, which its descriptor set names (#3479). */
+    if (s_selftest_src_unreadable_draws) {
+        fprintf(stderr, "gpu coherence selftest: FAIL %llu draws were recorded while the render target image they "
+                "sample was not SHADER_READ_ONLY\n", s_selftest_src_unreadable_draws);
+        ok = 0;
+    }
     if (!s_twin) return ok;
     twin_identity_check("at the end");
     if (s_twin_identity_failures || s_cnt_twin_reseed) {

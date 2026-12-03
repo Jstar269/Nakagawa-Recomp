@@ -879,6 +879,160 @@ int main(void) {{
             )
 
 
+class BalOverInlineDataTests(unittest.TestCase):
+    """#3585: `bal` (bgezal $zero) is always taken. One that is no call, because its target
+    releases a frame it never allocated, jumps over inline data its target reads through $ra:
+    no walker may continue at the link, or the data becomes body code. A data word that does
+    not decode then turned the whole body into an sr_unimplemented stub, and in an image
+    without relocation evidence the analyzer withdrew the function as non-code."""
+
+    ENTRY, F = 0x00001000, 0x00001010
+    TARGET = F + 0x18
+    DATA = (F + 0x10, F + 0x14)
+
+    def _words(self) -> dict[int, int]:
+        return {
+            self.ENTRY: 0x0C000000 | (self.F >> 2),  # jal F
+            self.ENTRY + 0x04: 0x00000000,
+            self.ENTRY + 0x08: 0x03E00008,           # jr ra
+            self.ENTRY + 0x0C: 0x00000000,
+            self.F + 0x00: 0x27BDFFF0,               # addiu sp,sp,-16
+            self.F + 0x04: 0xAFBF000C,               # sw    ra,12(sp)
+            self.F + 0x08: 0x04110003,               # bal   TARGET: $ra -> the inline data
+            self.F + 0x0C: 0x00000000,               # nop (delay slot)
+            self.F + 0x10: 0x00000001,               # .word 1: reserved SPECIAL function 0x01
+            self.F + 0x14: 0x00000002,               # .word 2
+            self.TARGET + 0x00: 0x8FE20000,          # lw    v0,0(ra)
+            self.TARGET + 0x04: 0x8FBF000C,          # lw    ra,12(sp)
+            self.TARGET + 0x08: 0x03E00008,          # jr    ra
+            self.TARGET + 0x0C: 0x27BD0010,          # addiu sp,sp,16 (delay slot)
+        }
+
+    def test_no_walker_owns_the_data_after_a_bal_that_is_a_jump(self):
+        f, target, data = self.F, self.TARGET, set(self.DATA)
+        code = {f, f + 4, f + 8, f + 12, target, target + 4, target + 8, target + 12}
+        with scratch_dir.TemporaryDirectory(prefix="bal_over_data_") as tmp:
+            path = Path(tmp) / "bal_over_data.elf"
+            path.write_bytes(_synthetic_elf(self._words(), self.ENTRY))
+            elf = analyze.Elf(os.fspath(path))
+            starts, ranges = analyze.analyze(elf)
+            bal = self._words()[f + 8]
+            self.assertFalse(codegen.is_linked_call(elf, f + 8, bal, ranges))
+            # The analyzer's body walk (_BodyWalk) judged the data word reserved and withdrew F.
+            self.assertIn(f, starts, "a body whose data is not walked as code holds no reserved word")
+            covered: set[int] = set()
+            analyze.trace_function(elf, f, ranges, covered, set(), set())
+            self.assertEqual(covered, code, "analyze.trace_function")
+            profile = entry_frame_balance.profile_entry(elf, f, ranges)
+            # The profile steps a delay slot with its transfer, so a slot has no depth of its own.
+            self.assertEqual(set(profile.depths), code - {f + 12, target + 12},
+                             "entry_frame_balance profile walk")
+            self.assertEqual(profile.return_deltas, frozenset({0}))
+            insns, labels, _ = codegen.function_flow(elf, f, ranges, starts)
+            self.assertEqual(insns, code, "codegen.function_flow")
+            self.assertEqual(labels, {target})
+            body = "\n".join(codegen.emit_function(elf, f, ranges, starts))
+            self.assertIn(f"if (_c) {{ goto L_{target:08x}; }} }}", body)
+            for word in sorted(data):
+                self.assertNotIn(f"sr_begin(s, 0x{word:08x}u", body)
+            self.assertTrue(entry_frame_balance.linked_branch_is_jump(elf, f + 8, bal, ranges))
+
+    def test_a_target_of_unknown_role_keeps_the_fall_through_and_its_named_stop(self):
+        # Fail closed: the target writes $sp in a way the frame walk does not model, so its
+        # role is indeterminate and the `bal` stays a call (the o32 default). Its link stays
+        # code, and the data word there is refused by name instead of dropped unseen.
+        owner = 0x00001000
+        words = {
+            owner + 0x00: 0x27BDFFF0,  # addiu sp,sp,-16
+            owner + 0x04: 0xAFBF000C,  # sw    ra,12(sp)
+            owner + 0x08: 0x04110003,  # bal   +0x18
+            owner + 0x0C: 0x00000000,
+            owner + 0x10: 0x00000001,  # reserved SPECIAL function 0x01
+            owner + 0x14: 0x00000002,
+            owner + 0x18: 0x8FE20000,  # lw    v0,0(ra)
+            owner + 0x1C: 0x8FBF000C,  # lw    ra,12(sp)
+            owner + 0x20: 0x03E00008,  # jr    ra
+            owner + 0x24: 0x03A3E821,  # addu  sp,sp,v1: an $sp write no walk models
+        }
+        with scratch_dir.TemporaryDirectory(prefix="bal_unknown_role_") as tmp:
+            path = Path(tmp) / "bal_unknown_role.elf"
+            path.write_bytes(_synthetic_elf(words, owner))
+            elf = analyze.Elf(os.fspath(path))
+            starts, ranges = analyze.analyze(elf)
+            self.assertEqual(entry_frame_balance.linked_target_role(elf, owner + 0x18, ranges),
+                             entry_frame_balance.INDETERMINATE)
+            self.assertTrue(codegen.is_linked_call(elf, owner + 8, words[owner + 8], ranges))
+            covered: set[int] = set()
+            analyze.trace_function(elf, owner, ranges, covered, set(), set())
+            self.assertIn(owner + 0x10, covered)
+            insns, _, _ = codegen.function_flow(elf, owner, ranges, starts)
+            self.assertIn(owner + 0x10, insns)
+            with self.assertRaisesRegex(codegen.Unsupported, "SPECIAL funct 0x01 at 0x00001010"):
+                codegen.emit_function(elf, owner, ranges, starts)
+            self.assertFalse(entry_frame_balance.linked_branch_is_jump(
+                elf, owner + 8, words[owner + 8], ranges))
+
+    def test_the_frame_walk_follows_a_jump_with_a_link_after_its_link_write(self):
+        """codegen's frame walk (_sp_exit_walk) treated every linking branch as a call: it
+        never reached the target of one that is a jump, and it stepped the delay slot with the
+        $ra the branch had just replaced, so a copy of the link looked like a copy of $sp."""
+        h = 0x00001000
+        target = h + 0x20
+        conditional = {
+            h + 0x00: 0x27BDFFF0,  # addiu  sp,sp,-16
+            h + 0x04: 0xAFBD0008,  # sw     sp,8(sp): the frame saves its $sp
+            h + 0x08: 0x03A0F821,  # addu   ra,sp,zero: $ra holds a copy of $sp
+            h + 0x0C: 0x04900004,  # bltzal a0,target: no call (the target releases the frame)
+            h + 0x10: 0x03E0F021,  # addu   fp,ra,zero (slot): $fp is the link, not $sp
+            h + 0x14: 0x8FDD0008,  # lw     sp,8(fp): a load from no known frame slot
+            h + 0x18: 0x03E00008,  # jr     ra
+            h + 0x1C: 0x00000000,
+            target + 0x0: 0x03E00008,  # jr  ra
+            target + 0x4: 0x27BD0010,  # addiu sp,sp,16
+        }
+        always = {
+            h + 0x00: 0x27BDFFF0,  # addiu sp,sp,-16
+            h + 0x04: 0x10800008,  # beqz  a0,load
+            h + 0x08: 0x00000000,
+            h + 0x0C: 0x04110003,  # bal   jump (h + 0x1c): always taken, no call
+            h + 0x10: 0x00000000,
+            h + 0x14: 0x24424000,  # inline data
+            h + 0x18: 0x24424000,  # inline data
+            h + 0x1C: 0x03E00008,  # jump: jr ra
+            h + 0x20: 0x27BD0010,  # addiu sp,sp,16
+            h + 0x24: 0x00000000,
+            h + 0x28: 0x8CBD0000,  # load: lw sp,0(a1)
+            h + 0x2C: 0x03E00008,  # jr    ra
+            h + 0x30: 0x00000000,
+        }
+        cases = (
+            ("bltzal", conditional, (h + 0x18,), (h + 0x18, target), (h + 0x14,)),
+            ("bal", always, (h + 0x2C,), (h + 0x1C, h + 0x2C), (h + 0x28,)),
+        )
+        for name, words, guest, exits, foreign in cases:
+            with self.subTest(name):
+                elf = _MapElf(words)
+                ranges = [(h, max(words) + 4)]
+                body = "\n".join(codegen.emit_function(elf, h, ranges, {h}))
+                self.assertIn("_sp_kept = SR_TAIL_RELEASES;", body, "the load is checked")
+                insns, labels, _ = codegen.function_flow(elf, h, ranges, {h})
+                self.assertEqual(
+                    codegen._sp_exit_walk(elf, h, insns, labels, ranges=ranges),
+                    (frozenset(guest), frozenset(exits), frozenset(foreign)))
+
+
+class _MapElf:
+    """Words by address, read as the walks read an image."""
+
+    def __init__(self, words: dict[int, int]) -> None:
+        self.words = words
+
+    def read_at_vaddr(self, addr: int, size: int) -> bytes | None:
+        if size != 4 or addr not in self.words:
+            return None
+        return self.words[addr].to_bytes(4, "little")
+
+
 _WALK_BASE = 0x08900000
 
 
@@ -979,9 +1133,14 @@ _WALK_FILLER = (
 )
 
 
+def _walk_span(elf: _WalkElf) -> list[tuple[int, int]]:
+    """The one span of a _WalkElf body, as function_flow and the frame walk read it."""
+    return [(_WALK_BASE, _WALK_BASE + 4 * len(elf.words))]
+
+
 def _walk_flow(words: list[int]):
     elf = _WalkElf(words)
-    span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
+    span = _walk_span(elf)
     with codegen.options_scope(region_split_threshold=None) as options:
         insns, labels, _ = codegen.function_flow(elf, _WALK_BASE, span, {_WALK_BASE},
                                                  options=options)
@@ -1125,7 +1284,8 @@ class SpExitWalkFanOutTests(unittest.TestCase):
         jumps = sum(1 for a in insns if codegen.read32(elf, a) == 0x01000008)
         self.assertEqual((len(insns), len(labels), jumps), (20922, 1276, 146))
         work: dict[str, int] = {}
-        result = codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels, work)
+        result = codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels, work,
+                                       ranges=_walk_span(elf))
         # Without the skip all 146 computed jumps fan out, 186,296 reach calls.
         self.assertLessEqual(work["fanouts"], 2, work)
         self.assertLessEqual(work["reach"], 3 * len(insns), work)
@@ -1169,7 +1329,8 @@ class SpExitWalkFanOutTests(unittest.TestCase):
             stock = _stock_sp_exit_walk(elf, start, insns, labels)
             walked += bool(stock[1])
             with self.subTest(words=[f"{w:08x}" for w in words]):
-                self.assertEqual(codegen._sp_exit_walk(elf, start, insns, labels), stock)
+                self.assertEqual(codegen._sp_exit_walk(elf, start, insns, labels,
+                                                       ranges=_walk_span(elf)), stock)
         self.assertGreater(walked, 1000, "most random bodies must reach the walk itself")
 
     def test_a_fact_lost_between_fan_outs_is_fanned_out_again(self):
@@ -1197,7 +1358,8 @@ class SpExitWalkFanOutTests(unittest.TestCase):
             insns = {_WALK_BASE + 4 * i for i in range(len(words))}
             labels = {_WALK_BASE + 20, _WALK_BASE + 32}
             with self.subTest(name):
-                result = codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels)
+                result = codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels,
+                                               ranges=_walk_span(elf))
                 self.assertEqual(result, _stock_sp_exit_walk(elf, _WALK_BASE, insns, labels))
                 self.assertEqual(tuple([(a - _WALK_BASE) // 4 for a in sorted(part)]
                                        for part in result), ([9], [3, 6, 9], [8]))
@@ -1206,7 +1368,7 @@ class SpExitWalkFanOutTests(unittest.TestCase):
         """A store through a register a join forgot misses the frame, so the verdict depends
         on the order the walk serves its worklist in; the skip keeps that order."""
         elf, insns, labels = _walk_flow(_ORDER_EXAMPLE)
-        result = codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels)
+        result = codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels, ranges=_walk_span(elf))
         self.assertEqual(result, _stock_sp_exit_walk(elf, _WALK_BASE, insns, labels))
         guest, exits, foreign = ([(a - _WALK_BASE) // 4 for a in sorted(part)]
                                  for part in result)
@@ -1278,10 +1440,10 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         return (result, start in codegen.GUEST_SP_ENTRIES,
                 tuple(tuple(sorted(table.items())) for table in cls._STATS))
 
-    def _module_entries(self):
+    def _module_entries(self, slot_word=True):
         """Six entries that each branch into one shared region (ten-word blocks with labels,
         computed jumps and a `lw sp`) and then to a shared `jr ra` holding a `j` in its delay
-        slot."""
+        slot, or, without slot_word, ending the image so that its delay slot cannot be read."""
         region = SpExitWalkFanOutTests._blocks_body(300, 3462)
         tail = 48 + len(region)
         entries, words = [], []
@@ -1291,8 +1453,10 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
             words += [0x27BDFFF0, _beq_words(at + 1, 48), 0,  # addiu sp,-16; beq -> region; nop
                       0x27BD0010, _beq_words(at + 4, tail, 0, 0), 0,  # addiu sp,16; b tail; nop
                       0, 0]
-        words += region + [0x03E00008, _j_word(0)]           # tail: jr ra; j (in the slot)
-        slot = _WALK_BASE + 4 * (len(words) - 1)
+        words += region + [0x03E00008]                       # tail: jr ra
+        if slot_word:
+            words.append(_j_word(0))                         # j (in the slot)
+        slot = _WALK_BASE + 4 * (len(words) - 1 if slot_word else len(words))
         span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
         return _WalkElf(words), entries, span, slot
 
@@ -1315,6 +1479,32 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
             # Before #3462 each entry walked its body: 6 walks, every answer thrown away.
             self.assertEqual(walked, [])
             # With the walk, emission refuses the same way, at the same word.
+            with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
+                                            lambda *_args: False):
+                walked_outcomes = [self._emission(elf, e, span, set(entries), options)
+                                   for e in entries]
+            self.assertEqual(walked_outcomes, outcomes)
+            self.assertEqual(walked, entries)
+
+    def test_entries_refused_at_an_unreadable_delay_slot_are_never_walked(self):
+        """The other refusal _frame_walk_discarded foresees: the shared `jr ra` is the image's
+        last word, so its delay slot cannot be read and emission refuses every body there."""
+        elf, entries, span, slot = self._module_entries(slot_word=False)
+        codegen.ADDRESS_SPACE = codegen.AddressSpace("sr_test_module_base", "m0")
+        walked = []
+        stock_walk = codegen._sp_exit_walk
+
+        def counting_walk(*args, **kwargs):
+            walked.append(args[1])
+            return stock_walk(*args, **kwargs)
+
+        options = codegen.CodegenOptions()
+        refusal = ("Unsupported", f"unreadable delay slot at 0x{slot:08x}")
+        with unittest.mock.patch.object(codegen, "_sp_exit_walk", counting_walk):
+            outcomes = [self._emission(elf, e, span, set(entries), options) for e in entries]
+            self.assertEqual([outcome[:2] for outcome in outcomes],
+                             [(refusal, False)] * len(entries))
+            self.assertEqual(walked, [])
             with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
                                             lambda *_args: False):
                 walked_outcomes = [self._emission(elf, e, span, set(entries), options)

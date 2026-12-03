@@ -251,6 +251,20 @@ class RuntimeModuleTranslation(unittest.TestCase):
         self.assertIn('#define SR_NULL_PAGE_GUARD 1\n#include "recomp.h"', source)
         self.assertNotEqual(guarded[0].name, plain[0].name)
 
+    def test_an_unchanged_shared_unit_keeps_its_time(self):
+        # A shared module's unit is written like a chunk: unchanged bytes keep the file (#3399).
+        module = codegen.translate_runtime_module(0, str(self.overlays[0][1]), shared=True)
+        out_dir = Path(self.tmp.name) / "shared_again"
+        out_dir.mkdir()
+        codegen.write_shared_library_sources(out_dir, [module], options=codegen.CodegenOptions())
+        (unit,) = out_dir.glob("nk_lib_*.c")
+        before = unit.read_bytes()
+        os.utime(unit, ns=(1_000_000_000, 1_000_000_000))
+        codegen.write_shared_library_sources(out_dir, [module], options=codegen.CodegenOptions())
+        self.assertEqual(unit.read_bytes(), before)
+        self.assertEqual(unit.stat().st_mtime_ns, 1_000_000_000)
+        self.assertEqual([path.name for path in out_dir.iterdir() if ".tmp." in path.name], [])
+
     def test_fixed_extra_lib_stub_without_nid_is_a_named_stop(self):
         extra_path = self.overlays[0][1].resolve()
         extra_base = 0x09000000
@@ -1678,6 +1692,17 @@ class UnchangedOutputsKeepTheirTimesTest(unittest.TestCase):
         self.assertIn("void f_00001200(CpuState *s)", (out_dir / changed[0]).read_text(encoding="ascii"))
         self.assertEqual(rewritten, changed)
         self.assertEqual([path.name for path in out_dir.iterdir() if ".tmp." in path.name], [])
+
+    def test_a_failed_write_keeps_the_file_and_leaves_no_staged_copy(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        unit = out_dir / "g_recomp_0.c"
+        unit.write_bytes(b"/* previous */\n")
+        # Generated text is ASCII; text that is not fails while the staged copy is written.
+        with self.assertRaises(UnicodeEncodeError):
+            codegen._write_generated(str(unit), "/* \u00e9 */\n")
+        self.assertEqual(unit.read_bytes(), b"/* previous */\n")
+        self.assertEqual(sorted(path.name for path in out_dir.iterdir()), ["g_recomp_0.c"])
 
 
 if __name__ == "__main__":

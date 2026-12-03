@@ -29,11 +29,12 @@ _GATES = (
 # result reached it only through the gates that needed it.
 _FIXTURE_GATE = ("guest-fixtures", "GUEST_FIXTURES_RESULT", ("RUN_PYTHON", "RUN_WINDOWS", "RUN_INSTALLER"))
 
-# The run flags of the steps folded into hygiene. Their results arrive through
-# HYGIENE_RESULT, but each flag must still be an explicit boolean: a missing or
-# misnamed classifier output would otherwise skip the Markdown lint or the main
-# smoke step silently while hygiene stays green.
-_FOLDED_STEP_FLAGS = ("RUN_MARKDOWN", "RUN_MAIN_SMOKE")
+# The run flags of steps inside other jobs. Their results arrive through that job's
+# result (HYGIENE_RESULT for the Markdown lint and the main smoke, WINDOWS_RESULT for the
+# release prerequisites route of #3458), but each flag must still be an explicit boolean:
+# a missing or misnamed classifier output would otherwise skip the step silently while
+# its job stays green.
+_FOLDED_STEP_FLAGS = ("RUN_MARKDOWN", "RUN_MAIN_SMOKE", "RUN_RELEASE_PREREQS")
 
 _SUBSTANTIVE_GATES = frozenset(
     {"python-tools", "native-tools", "android-build", "windows-runtime", "windows-installer", "guest-fixtures"}

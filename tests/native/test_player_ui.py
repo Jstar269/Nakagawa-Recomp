@@ -10189,6 +10189,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     SOURCES = ("src/player/ui", "src/ui")
     # The in-game overlay's pages (#2953) resolve the same catalog through the shared UI core.
     OVERLAY_SOURCES = ("src/rt/overlay",)
+    # The update check's and installer's errors (#2953) reach the launcher's error page.
+    UPDATE_CHECK_SOURCE = "src/player/update_check.c"
     # These files provide data or backend diagnostics rather than composing screen text.
     # Still check their text-sink calls. New files get the full check by default.
     SINK_ONLY = frozenset({
@@ -10252,6 +10254,13 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     OVERLAY_GE_FORMATS = frozenset({
         '"CLUT4"', '"CLUT8"', '"CLUT16"', '"CLUT32"', '"DXT1"', '"DXT3"', '"DXT5"', '"DEPTH16"',
+    })
+    # File names and download fields the update check formats, never shown as words.
+    UPDATE_CHECK_FILE_NAMES = frozenset({
+        '"nakagawa-recomp-%s-windows-x64.zip"', '"%s.sha256"', '"%s.minisig"', '"%s.partial"',
+        '"%.*s%cSTART HERE.txt"', '"%.*s%cunins000.exe"', '"%s\\\\SHA256SUMS.txt"', '"SHA256SUMS.txt"',
+        '"%s\\\\tar.exe"', '"%s\\\\bin\\\\nakagawa_player.exe"', '"bin\\\\nakagawa_player.exe"',
+        '"nakagawa-update"', '"github.com"',
     })
     # These strings are protocol names, paths, units or proper names. Keep the
     # source/call context with each exception to catch the same word in copy.
@@ -10325,6 +10334,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     @classmethod
     def keep_data_literal(
         cls, path: str, token: str, before: str, after: str, in_compatibility_lookup: bool,
+        call: str = "",
     ) -> bool:
         """Data displayed verbatim or consumed by a specific non-text declaration."""
         context = cls.DATA_CONTEXTS.get(path, {}).get(token)
@@ -10361,6 +10371,18 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             # Input-profile key names looked up by nk_host_key_from_name, never shown.
             return (token in cls.OVERLAY_KEY_NAMES
                     and re.search(r"\bk_(?:arrows|shift|ctrl|alt)\[\]\s*=\s*\{", before) is not None)
+        if path == cls.UPDATE_CHECK_SOURCE:
+            # Error codes, GitHub release JSON keys, file names, tar's arguments and the
+            # marker file's line are data. The titles and bodies beside them are copy.
+            if re.fullmatch(r'"[A-Z][A-Z0-9_]*"', token):
+                return call in {"set_error", "download_error"}
+            if call in {"json_string", "nk_json_obj_get"}:
+                return re.fullmatch(r'"[a-z_]+"', token) is not None
+            if call == "snprintf":
+                return token in cls.UPDATE_CHECK_FILE_NAMES
+            if call == "fputs":
+                return token == '"Nakagawa is unpacking an update here.\\n"'
+            return token in {'"https://"', '"-xf"', '"-C"'} and call == ""
         if path == "src/rt/overlay/overlay_dev.c":
             # The GE's texture format mnemonics and a hexadecimal guest address, shown verbatim.
             return ((token in cls.OVERLAY_GE_FORMATS and re.fullmatch(r'\s*(?:"\w+",\s*)*', before) is not None)
@@ -10409,7 +10431,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     and not (call == "player_app_set_error"
                              and re.fullmatch(r'"(?:SAVES_\w+|REMOVE_PLAN)_FAILED"', token))
                     and not (not in_sink and line in test_lines)
-                    and not cls.keep_data_literal(path, token, before, after, in_compatibility_lookup)):
+                    and not cls.keep_data_literal(path, token, before, after, in_compatibility_lookup,
+                                                  call)):
                     problems.append(f"{path}:{line}: use NK_UI_STR for {token}")
             previous = token
         return problems
@@ -10437,6 +10460,30 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                                               path.read_text(encoding="utf-8")))
         self.assertGreater(scanned, 0, "no overlay sources found")
         self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_update_check_strings_come_from_the_catalog(self) -> None:
+        """#2953: the update check's titles and bodies come from the catalog."""
+        path = ROOT / self.UPDATE_CHECK_SOURCE
+        problems = self.problems(self.UPDATE_CHECK_SOURCE, path.read_text(encoding="utf-8"))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_guard_finds_update_check_copy_and_keeps_its_data(self) -> None:
+        source = (
+            'set_error(error, "UPDATE_OFFLINE", NK_UI_STR(UPDATE_TITLE_OFFLINE), "Try again later.");\n'
+            'const char *tag = json_string(release, "tag_name");\n'
+            'snprintf(sums, sizeof(sums), "SHA256SUMS.txt");\n'
+            'snprintf(text, sizeof(text), "Unpacking left out %.200s.", missing);\n'
+            'set_error(error, "Update failed", NK_UI_STR(UPDATE_TITLE_OFFLINE), text);\n'
+            'const char *code = "UPDATE_OFFLINE";\n'
+            'const char *label = json_string(release, "Release notes");\n'
+            'fputs("Nakagawa is unpacking an update here.\\n", file);\n'
+            'fputs("Unpacking an update", file);\n'
+            'const char *argv[] = { tar_exe, "-xf", zip_path, "-C", staging, NULL };\n'
+        )
+        problems = self.problems(self.UPDATE_CHECK_SOURCE, source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1", "4", "5", "6", "7", "9"])
+        # Another file gets no update-check exemptions.
+        self.assertEqual(len(self.problems("src/player/ui/scr_future.c", source)), 12)
 
     def test_guard_finds_overlay_copy_and_keeps_its_data(self) -> None:
         source = (

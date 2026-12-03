@@ -2532,6 +2532,80 @@ STALE_CONTROL_FIX = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Admission pending (rules relief, owner decision 2026-12-01)
+# ---------------------------------------------------------------------------
+#
+# A new file is a new public path, and only the maintainer's admission makes it
+# one. Until then the local hooks used to refuse the commit and the push, so a
+# maintainer's agent could not open even a Draft before the admission, while a
+# contributor pushing from a fork got admitted later. With
+# ``--admission-pending-base`` the local audit reports the findings that only
+# say "not admitted yet" as a warning for a path the branch adds, and the push
+# goes ahead. Nothing else changes: every other finding stays fatal, a path
+# with any other finding keeps all of its findings fatal, a name that
+# ``policy_sync.py --apply`` never adds on its own stays fatal, a hosted run
+# (``GITHUB_ACTIONS=true``, as in the hygiene job that runs these hooks) ignores
+# the option, and the hosted **Trusted provenance attestation** runs this audit
+# with ``--committed-tree``, which refuses the option, so an unadmitted path
+# still cannot land.
+
+#: The findings an unadmitted new path produces: not classified by the profile (and so not
+#: public scope), or, once the profile lists it, no entry in the provenance ledger.
+ADMISSION_PENDING_CODES = frozenset({"POLICY_UNCLASSIFIED", "UNRESOLVED_PUBLIC", "PROVENANCE_MISSING"})
+ADMISSION_PENDING_NOTE = (
+    "the branch adds this path and the maintainer has not admitted it yet; the push may go ahead, and the "
+    "pull request's Trusted provenance attestation stays red until the admission "
+    "(docs/PUBLICATION_READINESS.md, \"Pushing before admission\")"
+)
+
+
+def admission_base_paths(ref: str, repo_root: Path) -> frozenset[str]:
+    """Every path of the merge base of ``HEAD`` and ``ref``: the paths the branch did not add.
+
+    Raises ``RuntimeError`` when the base cannot be read (no such ref, no common history, no commit yet); the
+    caller then treats no path as pending.
+    """
+    if not ref.strip() or ref.startswith("-"):
+        raise RuntimeError(f"--admission-pending-base names no ref: {ref!r}")
+    base = _git_output(["merge-base", "HEAD", ref], repo_root).strip()
+    listing = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", "--full-tree", "--name-only", f"{base}^{{tree}}"], cwd=repo_root,
+        env=isolated_git_env(root=repo_root), capture_output=True, check=False,
+    )
+    if listing.returncode != 0:
+        raise RuntimeError(f"git ls-tree of the merge base {base} failed")
+    return frozenset(item.decode("utf-8", errors="surrogateescape") for item in listing.stdout.split(b"\0") if item)
+
+
+def split_admission_pending(
+    findings: list[Finding], base_paths: frozenset[str],
+) -> tuple[list[Finding], list[Finding]]:
+    """``(fatal, pending)``: the findings of a path the branch adds that only say it is not admitted yet.
+
+    A path's findings are pending only when all of these hold: the base does not carry the path; its name is
+    not one ``policy_sync.py --apply`` never adds on its own (fonts, binary formats, PGF/PGD, keys and secrets,
+    oracle and private-input names); every finding it has is in ``ADMISSION_PENDING_CODES``; and an
+    ``UNRESOLVED_PUBLIC`` comes with the ``POLICY_UNCLASSIFIED`` that causes it. Anything else keeps every
+    finding of that path fatal.
+    """
+    from policy_sync import is_high_risk  # noqa: PLC0415  (only this option needs it)
+
+    codes: dict[str, set[str]] = {}
+    for finding in findings:
+        codes.setdefault(finding.path, set()).add(finding.code)
+    pending_paths = {
+        path for path, found in codes.items()
+        if path not in base_paths
+        and not is_high_risk(path)
+        and found <= ADMISSION_PENDING_CODES
+        and ("UNRESOLVED_PUBLIC" not in found or "POLICY_UNCLASSIFIED" in found)
+    }
+    fatal = [finding for finding in findings if finding.path not in pending_paths]
+    pending = [finding for finding in findings if finding.path in pending_paths]
+    return fatal, pending
+
+
 #: Text bytes the repository governs as UTF-8 without BOM, LF, final newline.
 #: `.gitattributes` normalises on commit, so the index is clean by construction
 #: and these findings fire almost entirely in worktree audits -- which is the
@@ -2619,6 +2693,16 @@ PUBLISHED_PACKAGE_DIR = "assets/enhancements/"
 # Root keys that make a JSON document an enhancement package (or its private symbol map).
 _PACKAGE_MARKERS = (b'"sites"', b'"data_sites"', b'"site_map"', b'"executable_sha256"')
 _PUBLISHED_PACKAGE_NAME = re.compile(r"^[a-z]{4}[0-9]{5}-[a-z0-9][a-z0-9-]{0,31}\.json$")
+# The private files an author keeps beside a version 2 package (ENHANCEMENT_CONTRACT.md 9.11): the
+# candidate sites a tool proposed, and the evidence for each site. They hold values and
+# measurements read from the game, so a file with either name is refused wherever it is. The name
+# is the package's own, <disc id>-<kind>, before `.candidates.json` or `.evidence.json`
+# (enhancement_package.private_sidecar_kind): another file that only ends in those words is not a
+# package's file and is not judged here.
+_PACKAGE_PRIVATE_FILES = {
+    "candidates": ("ENHANCEMENT_CANDIDATES_FILE", "candidates file"),
+    "evidence": ("ENHANCEMENT_EVIDENCE_SIDECAR", "evidence sidecar"),
+}
 
 
 def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | None]]) -> list[Finding]:
@@ -2627,9 +2711,10 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
     A package is public only as a published package under assets/enhancements/: its disc,
     a site map of names to addresses, declared transforms and executable-keyed stock
     digests, every property allowlisted by tools/enhancement_package.py. A private
-    declaration, a `.symbols.json` symbol map, a package elsewhere in the tree, or a
-    published package with values read from the game or bytes written into its text is a
-    finding.
+    declaration, a `.symbols.json` symbol map, a package's `<disc id>-<kind>.candidates.json`
+    candidates file or `<disc id>-<kind>.evidence.json` evidence sidecar, a package elsewhere
+    in the tree, or a published package with values read from the game or bytes written into
+    its text is a finding.
     """
     import enhancement_package  # noqa: PLC0415 - only this check needs the package validator
 
@@ -2643,6 +2728,12 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
             findings.append(Finding(
                 "ENHANCEMENT_SYMBOL_MAP", path,
                 "a package's private symbol map is never published; a published package carries its own site_map"))
+            continue
+        private_kind = enhancement_package.private_sidecar_kind(name)
+        if private_kind is not None:
+            code, what = _PACKAGE_PRIVATE_FILES[private_kind]
+            findings.append(Finding(
+                code, path, f"a package's {what} is the author's private file and is never published"))
             continue
         # The folder holds published packages and nothing else, whatever a file's extension.
         if in_dir and ("/" in path[len(PUBLISHED_PACKAGE_DIR):] or not _PUBLISHED_PACKAGE_NAME.match(name)):
@@ -4360,6 +4451,18 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         help="Audit candidate public tree scope (fails if unresolved assets marked non-public are present)",
     )
     parser.add_argument(
+        "--admission-pending-base",
+        metavar="REF",
+        default=None,
+        help=(
+            "Local hooks only: for a path absent from merge-base(HEAD, REF) whose only findings say the "
+            "maintainer has not admitted it yet (" + ", ".join(sorted(ADMISSION_PENDING_CODES)) + "), report "
+            "them as an ADMISSION_PENDING warning instead of failing. A high-risk name, and every other "
+            "finding, stays fatal. Ignored on a hosted runner (GITHUB_ACTIONS=true). Refused with "
+            "--committed-tree and --candidate-root, the trusted and release audits"
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print JSON report to stdout instead of text summary",
@@ -4405,6 +4508,15 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
     if args.committed_tree and (args.candidate_root or args.worktree):
         print(
             "publication audit failed: --committed-tree cannot be combined with --candidate-root or --worktree",
+            file=sys.stderr,
+        )
+        return 2
+    if args.admission_pending_base is not None and (args.committed_tree or args.candidate_root):
+        # The trusted attestation audits --committed-tree and a release audits --candidate-root: an unadmitted
+        # path stays a failure there whatever a caller passes.
+        print(
+            "publication audit failed: --admission-pending-base is for the local hooks only and cannot be "
+            "combined with --committed-tree or --candidate-root",
             file=sys.stderr,
         )
         return 2
@@ -4494,6 +4606,26 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         extra_private_roots=args.private_root,
         trusted_waiver_base=trusted_waiver_base,
     )
+    pending: list[Finding] = []
+    if args.admission_pending_base is not None:
+        from policy_sync import hosted_runner  # noqa: PLC0415  (only this option needs it)
+
+        if hosted_runner():
+            # The hosted hygiene job runs the same hook entry as a local commit: fail closed there.
+            print("publication audit: --admission-pending-base is ignored on a hosted runner "
+                  "(GITHUB_ACTIONS=true); every finding stays fatal", file=sys.stderr)
+        else:
+            try:
+                base_paths = admission_base_paths(args.admission_pending_base, audit_root)
+            except (OSError, RuntimeError) as error:
+                # Fail closed: without a base nothing can be shown to be new, so every finding stays fatal.
+                print(f"publication audit: no admission-pending base ({error}); every finding stays fatal",
+                      file=sys.stderr)
+            else:
+                findings, pending = split_admission_pending(findings, base_paths)
+    for path in sorted({finding.path for finding in pending}):
+        codes = ", ".join(sorted({finding.code for finding in pending if finding.path == path}))
+        print(f"ADMISSION_PENDING (warning): {path}: {codes}: {ADMISSION_PENDING_NOTE}", file=sys.stderr)
     report = generate_manifest_report(
         entries,
         findings,
@@ -4540,6 +4672,7 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
             },
             "summary": report["summary"],
             "findings": [{"code": finding.code, "path": finding.path} for finding in findings],
+            "admission_pending": [{"code": finding.code, "path": finding.path} for finding in pending],
         }
         print(json.dumps(safe_report, indent=2))
         return 1 if findings else 0
@@ -4561,7 +4694,9 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
             print(STALE_CONTROL_FIX, file=sys.stderr)
         return 1
 
-    print(f"publication audit: OK ({len(entries)} {scope} files, {content_source} content)")
+    waiting = len({finding.path for finding in pending})
+    note = f"; {waiting} new path(s) awaiting admission, see the warnings above" if waiting else ""
+    print(f"publication audit: OK ({len(entries)} {scope} files, {content_source} content{note})")
     return 0
 
 

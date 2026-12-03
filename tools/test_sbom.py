@@ -68,7 +68,7 @@ class TestSBOMTooling(unittest.TestCase):
         by_name = {package["name"]: package for package in packages}
         # The coverage measurement pins its own closure the same way the other tools
         # do: every published wheel and the sdist, for the exact release.
-        self.assertEqual(by_name["coverage"]["version"], "7.17.2")
+        self.assertEqual(by_name["coverage"]["version"], "7.17.5")
         self.assertEqual(len(by_name["coverage"]["declared_sha256"]), 119)
         # License resolution reads installed dist metadata for the exact pins
         # (generate_sbom._resolve_python_package_license).  CI installs
@@ -281,11 +281,23 @@ class TestSBOMTooling(unittest.TestCase):
             encoding="utf-8")
         pre_commit_match = re.search(
             r"(?m)^  - repo: https://github[.]com/astral-sh/ruff-pre-commit\n"
-            r"    rev: [^ ]+ # v([0-9]+[.][0-9]+[.][0-9]+)$",
+            r"    rev: [0-9a-f]{40} # v([0-9]+[.][0-9]+[.][0-9]+)$",
             pre_commit_text,
         )
         self.assertIsNotNone(pre_commit_match)
         self.assertEqual(lock_match.group(1), pre_commit_match.group(1))
+
+    def test_every_remote_pre_commit_repository_is_pinned_to_a_commit_sha(self):
+        # A tag can be moved to other code after review; a 40-hex commit cannot. The comment
+        # names the release the SHA was taken from, which Dependabot reads and updates.
+        pre_commit_text = (generate_sbom.ROOT / ".pre-commit-config.yaml").read_text(
+            encoding="utf-8")
+        repos = re.findall(r"(?m)^  - repo: (\S+)\n(?:    rev: (.*)\n)?", pre_commit_text)
+        remote = [(repo, rev) for repo, rev in repos if repo not in {"local", "meta"}]
+        self.assertTrue(remote)
+        for repo, rev in remote:
+            with self.subTest(repo=repo):
+                self.assertRegex(rev, r"\A[0-9a-f]{40} # v[0-9]+(?:[.][0-9]+)*\Z")
 
     def test_generate_spdx23_and_cyclonedx(self):
         manifest_data = {
@@ -424,18 +436,18 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
         metadata = self._metadata()
         self.assertEqual(metadata["retrieved_utc"], "2026-09-25")
         ruff_source = next(s for s in metadata["sources"] if s["name"] == "ruff")
-        self.assertEqual(ruff_source["retrieved_utc"], "2026-11-14")
+        self.assertEqual(ruff_source["retrieved_utc"], "2026-12-02")
         # A source added after the document snapshot records its own retrieval date.
         coverage_source = next(s for s in metadata["sources"] if s["name"] == "coverage")
-        self.assertEqual(coverage_source["retrieved_utc"], "2026-11-05")
+        self.assertEqual(coverage_source["retrieved_utc"], "2026-12-02")
         self.assertEqual(
             [source["url"] for source in metadata["sources"]],
             [
                 "https://pypi.org/pypi/bashlex/0.18/json",
-                "https://pypi.org/pypi/click/8.5.0/json",
+                "https://pypi.org/pypi/click/8.5.1/json",
                 "https://pypi.org/pypi/compiledb/0.10.7/json",
-                "https://pypi.org/pypi/coverage/7.17.2/json",
-                "https://pypi.org/pypi/ruff/0.17.5/json",
+                "https://pypi.org/pypi/coverage/7.17.5/json",
+                "https://pypi.org/pypi/ruff/0.17.6/json",
             ],
         )
         # PyPI's canonical names differ in case from the lock's (Jinja2, MarkupSafe,
@@ -485,7 +497,7 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
         self.assertIn("malformed SHA-256 hash", str(ctx.exception))
 
     def test_old_sequential_ruff_hash_fails_as_unmatched(self):
-        text = f"ruff==0.17.5 --hash=sha256:{self.OLD_RUFF_HASH}\n"
+        text = f"ruff==0.17.6 --hash=sha256:{self.OLD_RUFF_HASH}\n"
         with self.assertRaises(generate_sbom.LockfileParseError) as ctx:
             self._parse(text)
         self.assertIn("matches no trusted artifact", str(ctx.exception))
