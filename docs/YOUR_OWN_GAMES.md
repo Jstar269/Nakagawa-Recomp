@@ -222,9 +222,8 @@ game is a disc image inside the package) can be added like a disc: pick the
 `EBOOT.PBP`. The player turns it back into its disc image once, on this PC, in
 `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`, checks that the result is a valid
 disc image whose disc ID matches the package, and then adds that image exactly as
-if you had picked it. The conversion shows progress and can be cancelled. A
-cancelled conversion removes its partial image. If the image is complete but
-its source record cannot be saved, the next add converts it again. Your `EBOOT.PBP` is only read,
+if you had picked it. The conversion shows progress and can be cancelled. Reusing
+a converted image requires a matching source record. Your `EBOOT.PBP` is only read,
 never changed. **Remove from library** keeps the converted image in
 `<user data>/discs/<DISC_ID>/`, and the decrypted files in
 `<user data>/titles/<DISC_ID>/decrypted/`, so adding the game again is quick.
@@ -277,8 +276,8 @@ If your game needs a title manifest of its own (a file that describes the game t
 ```
 
 At startup, the player loads up to eight valid overlays from this folder in filename order.
-`python tools/nk_cli.py build-package` searches sorted `*.json` candidates in the repository first
-and then in this folder, stopping at the first matching title ID. The build lookup has no eight-overlay cap.
+For non-experimental library entries, `python tools/nk_cli.py build-package` looks in `assets/titles` before
+this folder, with no eight-overlay cap. Experimental entries require the manifest from their saved profile.
 
 ## Graphics presets
 
@@ -421,9 +420,9 @@ a black screen.
   [What an encrypted file reports](#what-an-encrypted-file-reports)) and imports supported unencrypted
   homebrew. A PSOne Classic is refused as `PSONE_CLASSIC_UNSUPPORTED` and a system software update as
   `FIRMWARE_OUT_OF_SCOPE`. Unsupported programs can also get a more specific reason, such as
-  `PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED` or `HOMEBREW_KERNEL_MODE_UNSUPPORTED`. The command-line inspection
-  refuses a structurally valid package with `PBP_PACKAGE_UNSUPPORTED` after reading its `PARAM.SFO` for the
-  title and disc ID, or reports a structural error such as `PBP_HEADER_TRUNCATED` for a malformed package.
+  `PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED` or `HOMEBREW_KERNEL_MODE_UNSUPPORTED`. Command-line inspection
+  refuses PBP inputs. It reports `PBP_PACKAGE_UNSUPPORTED` if the package header and metadata pass its
+  checks, or a specific error such as `PBP_HEADER_TRUNCATED` if the header is incomplete.
 - **Encrypted program:** the player decrypts it from your own disc
   ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist
   reports `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with the reason and names
@@ -469,7 +468,7 @@ every part of the PSP, with the issues that track them.
 | Area | Today | Tracking |
 | --- | --- | --- |
 | Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. Other PSN packages and PGD data aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
-| Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). Composite glyphs and revision-3 glyph lookup through the first compressed character-map subtable are supported ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty one accepts a declared width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
+| Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
 | Games other than the maintainer-tested ones | Other games import with the **EXPERIMENTAL** badge and stay Untested unless someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 
 See [`SETUP.md`](SETUP.md) for developer setup and the command-line tools.
@@ -489,12 +488,10 @@ any command with `--help` for its exact options. The runtime's environment switc
 - **Machine-readable output.** Commands that accept `--json` can print their results as JSON. `build-package`
   can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`.
 - **Exit status.** Command-line argument parsing errors return `2`.
-  - `inspect` returns `0` for a completed inspection with a supported disc, `1` when inspection raises an error,
-    and `2` for a completed inspection with `supported: false` in JSON. That includes a disc with no matching
-    profile and a disc whose matching profile fails qualification.
-  - `build-package` returns `0` when the package is ready and `1` for a build failure. It returns `2` if the disc
-    ID is invalid, another build holds the title lock (`BUILD_ALREADY_RUNNING`), or the build lock cannot be opened
-    or set up.
+  - `inspect` returns `0` for a supported disc, `1` on an inspection error, and `2` if inspection completes
+    but the disc is unsupported. An unsupported result shows `supported: false` with `--json`.
+  - `build-package` returns `0` when the package is ready. An invalid disc ID or a refused title lock
+    returns `2`. The CLI forwards the planner's exit status when AOT staging or compilation fails.
 - **Fail closed.** A step that can't be done correctly stops with a named reason; nothing reports a success it
   didn't achieve.
 
@@ -504,12 +501,12 @@ any command with `--help` for its exact options. The runtime's environment switc
 | --- | --- | --- |
 | `inspect <iso> [--json] [--user-data-root DIR]` | A PSP `.iso` and its `PSP_GAME/PARAM.SFO` | Title, disc ID, executable kind and whether packages, fonts and decrypted inputs are present |
 | `prepare <iso> [--dest DIR] [--user-data-root DIR] [--player EXE]` | A PSP `.iso` | Adds the disc to the library (raw discs may go to `--dest`); archive discs are set up through the player executable |
-| `build-package <disc_id> [--module-dir DIR] [--psp-header HDR] [--progress-json [FILE]] [--log-file FILE]` | The library entry for `disc_id`, your decrypted executable and modules | Recompiles the title into `<player data>/packages/<DISC_ID>/`; progress as one JSON object per line with `--progress-json` |
+| `build-package <disc_id> [--module-dir DIR] [--psp-header HDR] [--progress-json [FILE]] [--log-file FILE]` | The selected library entry and its build inputs | Builds or reuses a package. `--progress-json` emits one JSON object per progress event. |
 | `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints the launch plan. `--profile` is `Standard`, `Performance`, `Benchmark` or `Diagnostics`. `--software` selects the software GE rasterizer in the plan. |
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs a time-limited bring-up in a private work folder and writes a local JSON report. When the run stops at code the game installed at run time, builds again with it, up to `N` rounds ([code capture](DEBUGGING.md)) |
+| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary

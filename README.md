@@ -74,8 +74,8 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
 - **A native Windows program per game.** The game's code is translated once, before you play, so a package can
   change the game's own code when it is built.
 - **60 FPS game logic.** Ace, an opt-in mode, adds a package that targets 60 updates per second for the game's own
-  logic and rescales its 30 Hz timings to keep the same game speed. It ships for Hot Shots Tennis, short of a steady
-  60, and as Experimental for LittleBigPlanet. The other modes are unchanged
+  logic and adjusts selected timing values for that target. It ships for Hot Shots Tennis, short of a steady
+  60, and as Experimental for LittleBigPlanet
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
 - **Ultrawide for 3D scenes.** On a screen wider than 16:9, the Widescreen option shows more of a game's 3D scene;
   objects a game skips off screen can pop in at the edges, and it can't be combined with Smooth motion.
@@ -119,9 +119,9 @@ v0.0.3 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playabl
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
 Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of 60 updates per second to
 Enhanced. It ships for Hot Shots Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only).
-Ace is off until you choose it. Authentic and Enhanced are unchanged by it. In the development version (`main`),
-*PAC-MAN Championship Edition* plays a game in each of its six modes and *Super Stardust Portable* reaches gameplay on its first planet;
-fifteen more games have rows of their own in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). In an automated test
+Ace is off until you choose it. On tested development builds, *PAC-MAN Championship Edition* played a game in
+each of its six modes and *Super Stardust Portable* reached gameplay on its first planet.
+Fifteen more games have rows of their own in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). In an automated test
 of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay, some
 of those fifteen among them, though none of them is playable yet
 ([how they were counted](docs/COMPATIBILITY.md#a-scripted-input-test-november-2026); the
@@ -189,9 +189,9 @@ The ZIP isn't code-signed, so Windows may warn you the first time. The
 [release notes](docs/RELEASE_NOTES_v0.0.3.md) say what works, what doesn't, and
 [how to check the download](docs/RELEASE_NOTES_v0.0.3.md#checking-your-download).
 
-**Updating from v0.0.2 or v0.0.1:** extract v0.0.3 into a new folder. It finds your per-user library, saves and
-settings. In [portable mode](docs/SETUP.md#portable-mode-portabletxt), copy `portable.txt` and `data` beside the new
-executable as a backup. Copied entries can still point into the old install. Re-add any affected disc images from
+**Updating from v0.0.2 or v0.0.1:** extract v0.0.3 into a new folder. It uses the per-user folders by
+default. In [portable mode](docs/SETUP.md#portable-mode-portabletxt), copy `portable.txt` and `data` beside the new
+executable. Copied entries can still point into the old install. Re-add any affected disc images from
 paths you plan to keep, then verify that the new library works without the old install before deleting the old folder.
 **Rebuild all** in the library rebuilds the games an older version built. **CHECK FOR UPDATES** (Settings > Updates)
 asks GitHub for a newer version when you select it and links to its release page.
@@ -227,8 +227,8 @@ which has the full detail for every game and every part of the PSP. To report ho
 Nakagawa translates the game's machine code into C ahead of time and compiles it together with a runtime that stands
 in for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
-- **Authentic** plays the game as released and is the default. **Enhanced** adds options
-  any game can turn on, such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
+- **Authentic** is the default play mode. **Enhanced** offers options
+  such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
   scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
 - When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
   always: some games end without naming a cause, and some keep running on a black screen.
@@ -238,7 +238,7 @@ in for the PSP's system software, graphics and sound. The player is written in C
   ([how to copy them](docs/SETUP.md#copying-the-fonts-from-your-psp)).
 - The player works offline, and every connection it can make is opt-in and off by default. In v0.0.3 those are
   fetching build tools when they aren't already present and checking for a newer version. You can check manually or
-  enable **Check at start**. v0.0.3 links to the release page. The development version adds more opt-in
+  enable **Check at start**. The Updates page links to a newer release when it finds one. The development version adds more opt-in
   features, such as achievements, cover art, online play and a cheat database download; [network use](docs/SETUP.md#network-use) lists each one, the host it reaches and when.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#pipeline) describes the pipeline, and

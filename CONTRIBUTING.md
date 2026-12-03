@@ -100,17 +100,13 @@ make contrib-refresh          # Linux
 mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py` against `origin/main` (override with
-`CONTRIB_BASE`, as with `contrib-check`). It keeps the claim already recorded for each changed path,
-prints `claim kept <path>` for each, regenerates the ledger and export, and stages the three controls.
-For an ordinary change their bytes stay the same. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
+`contrib-refresh` runs `tools/contrib_refresh.py` with `CONTRIB_BASE` as its base ref, which defaults to
+`origin/main`. The base must be an ancestor of HEAD. The script's own default, when run without
+`--base`, is the merge base of HEAD and `origin/main`. On a successful refresh it reports retained claims,
+regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
-This is a convenience, not an authority. It cannot see the private trusted ledger, so it cannot see
-historical frozen debt or a changed executable path with no public entry, and it never invents a
-claim. The maintainer's **Trusted provenance attestation** uses the private authority to verify the public
-provenance controls for the exact candidate at landing. If **Trusted provenance attestation** or the
-publication-safety step in **Hygiene and security** reports a provenance mismatch the refresh did not resolve,
-a maintainer refreshes those files on your branch.
+The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
+authority records to verify the public provenance controls for the exact candidate.
 
 ### New test files
 
@@ -319,8 +315,8 @@ make contrib-check          # Linux
 mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-check` looks at the files your branch changed against `origin/main` and runs the
-gates that apply to them — Ruff, Python test modules selected for the changed paths, a
+`contrib-check` uses changes since the merge base with `origin/main` and local edits to select
+gates. These include Ruff, Python test modules selected for the changed paths, a
 strict `-Werror` C compile of the changed C, markdownlint and the documentation-freshness lint for
 changed Markdown, and the publication-safety audit. A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg

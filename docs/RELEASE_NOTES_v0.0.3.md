@@ -27,9 +27,9 @@ without naming a cause, and some keep running on a black screen.
 ### Ace mode: 60 FPS game logic
 
 - **Hot Shots Tennis with a 60 FPS game logic target.** Hot Shots Tennis (UCUS98701, disc version 1.01) now has an
-  enhancement package, so its page offers **Ace**. Ace adds a game logic target of 60 updates per second to Enhanced
-  and rescales the game's 30 Hz timing values to keep the same game speed. Authentic and Enhanced are unchanged, and
-  the switch is off until you choose it. The package ships with Nakagawa ([#2326](https://github.com/Jstar269/Nakagawa-Recomp/pull/2326), [#2357](https://github.com/Jstar269/Nakagawa-Recomp/pull/2357)), is at version 15.0.0-pre1 ([#2362](https://github.com/Jstar269/Nakagawa-Recomp/pull/2362), [#2547](https://github.com/Jstar269/Nakagawa-Recomp/pull/2547)), and the maintainer released
+  enhancement package, so its page offers **Ace**. Ace targets 60 game logic updates per second and adjusts
+  selected timing values for that target. The switch is off until you choose it. The package ships with
+  Nakagawa ([#2326](https://github.com/Jstar269/Nakagawa-Recomp/pull/2326), [#2357](https://github.com/Jstar269/Nakagawa-Recomp/pull/2357)), is at version 15.0.0-pre1 ([#2362](https://github.com/Jstar269/Nakagawa-Recomp/pull/2362), [#2547](https://github.com/Jstar269/Nakagawa-Recomp/pull/2547)), and the maintainer released
   it from Experimental on 2026-11-12 ([#2521](https://github.com/Jstar269/Nakagawa-Recomp/pull/2521), [#2539](https://github.com/Jstar269/Nakagawa-Recomp/pull/2539)). It is short of a steady 60: on a private full-match route
   with an earlier version of the package (14.0.0-pre1), on a PC that was busy with other work, the game ran at 57.2
   updates a second in the menus, 59.9 on the title screen and 57.1 in a match, with short dips, and no compared
@@ -297,10 +297,9 @@ They create their synthetic inputs under the ignored `build/` folder.
   also ships, in `src/core/nk_psp_builtin_keys.c`. Nakagawa never downloads games or game data. You supply your own
   disc image of a game you own, or the `EBOOT.PBP` of a PSN release of a UMD game you own. An enhancement package
   holds addresses and replacement values for your copy of a game, not the game.
-- **Few network connections, all yours to choose.** The player connects only when you choose to: the build-tool
-  download, which the ZIP doesn't need because the tools are in it, and update checks, run manually or by enabling
-  **Check at start**. In builds that offer Discord status, it talks only to the local Discord app after you enable
-  it. Enhanced and Ace run on your PC and make no connection
+- **Optional network use.** You can choose to download missing build tools, check for updates manually, or
+  enable **Check at start**. In builds that offer Discord status, enabling it lets the player talk to the local
+  Discord app. Enhanced and Ace processing runs on your PC
   ([`SETUP.md`](SETUP.md#network-use)).
 - **Not a finished emulator.** Hot Shots Tennis is the one retail game rated **Playable**;
   [`COMPATIBILITY.md`](COMPATIBILITY.md) lists how far each tested game gets. A valid PSP disc with no title file
@@ -332,9 +331,8 @@ choose **More info** and then **Run anyway**, check that the download is the one
 
 2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
    `SHA256SUMS.txt` there lists the SHA-256 of every other file in the package.
-3. With the [GitHub CLI](https://cli.github.com/), check that each executable and DLL under `bin\` was
-   built by this repository's release workflow. The workflow records the staged files as attestation subjects
-   (SLSA Build Level 2). The GitHub CLI needs you to sign in once first (`gh auth login`). Set `$Commit` to the
+3. With the [GitHub CLI](https://cli.github.com/), verify a file against the artifacts staged by the
+   repository's workflow (SLSA Build Level 2). Sign in with `gh auth login` if needed. Set `$Commit` to the
    full commit the release page names (the commit the `v0.0.3` tag points at), then check one file:
 
    ```powershell
@@ -401,8 +399,8 @@ rehearsal build on 2026-11-14, with the same pinned tools; the release page has 
 
 ## Updating from v0.0.2
 
-- Unpack v0.0.3 into a new folder. It finds your library, built games, saves and settings in the per-user folders by
-  default. In portable mode, copy `portable.txt` and `data` beside the new executable as a backup. Copied library
+- Unpack v0.0.3 into a new folder. It uses the per-user folders by
+  default. In portable mode, copy `portable.txt` and `data` beside the new executable. Copied library
   entries can still point into the old install. Re-add affected disc images from paths you plan to keep, then verify
   that the new library works without the old install before deleting the old folder ([`SETUP.md`](SETUP.md#portable-mode-portabletxt)).
 - Settings > **CHECK FOR UPDATES** in v0.0.2 shows v0.0.3 and links to its release page. v0.0.2 does not download
