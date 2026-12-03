@@ -137,6 +137,10 @@
  * evidence rather than a claim; production builds never define it. */
 #if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND)
 #define SR_CD_BACKEND_NONE 1
+#elif defined(__3DS__)
+/* devkitARM newlib declares the *at flags, but libctru's archive services
+ * do not implement descriptor-relative walks or directory locks. */
+#define SR_CD_BACKEND_3DS 1
 #elif defined(_WIN32)
 #define SR_CD_BACKEND_WINDOWS 1
 #include <dirent.h>
@@ -161,7 +165,7 @@
 #endif
 
 #if !defined(SR_CD_BACKEND_WINDOWS) && !defined(SR_CD_BACKEND_POSIX_AT) && \
-    !defined(SR_CD_BACKEND_NONE)
+    !defined(SR_CD_BACKEND_NONE) && !defined(SR_CD_BACKEND_3DS)
 #define SR_CD_BACKEND_NONE 1
 #endif
 
@@ -270,6 +274,8 @@ static inline const char *sr_cd_backend_name(void) {
     return "windows-verified-handle";
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     return "posix-descriptor-relative";
+#elif defined(SR_CD_BACKEND_3DS)
+    return "3ds-contained-io-unavailable";
 #else
     return "unsupported";
 #endif
@@ -493,7 +499,11 @@ static inline sr_cd_status sr_cd_ms0_guest_relpath(const char *guest,
         rel[i] = tail[i] == '\\' ? '/' : tail[i];
     rel[len] = '\0';
     if (sr_cd_ms0_guest_has_dos_device(guest)) return SR_CD_INVALID_PATH;
+#if defined(SR_CD_BACKEND_3DS)
+    return sr_cd_rel_is_canonical(rel) ? SR_CD_UNSUPPORTED_HOST : SR_CD_INVALID_PATH;
+#else
     return sr_cd_rel_is_acceptable(rel) ? SR_CD_OK : SR_CD_INVALID_PATH;
+#endif
 }
 
 /* An ENUMERATED directory entry. These names came FROM the host, so the rule is

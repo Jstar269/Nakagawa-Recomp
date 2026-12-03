@@ -252,7 +252,7 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "ge_list_word": ("addr >= w->lo && addr <= w->hi - 4u",),
                 "ge_zbuf_materialize_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_zbuf_prepare_current": ("sr_inrange_n(addr, 2u)",),
-                "ge_ram_span": ("phys < SR_RAM_BASE", "bytes > 0x0c000000u - phys"),
+                "ge_ram_span": ("phys < SR_RAM_BASE", "phys >= SR_GUEST_RAM_END", "bytes > SR_GUEST_RAM_END - phys"),
                 # The vertex readers load host bytes only from the span vtx_linear_begin
                 # proved whole through ge_ram_span or ge_vram_quiet_span.
                 "vtx_linear_begin": ("ge_ram_span(addr, (uint32_t)v->stride)",

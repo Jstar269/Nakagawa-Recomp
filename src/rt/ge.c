@@ -1682,7 +1682,7 @@ static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
     return NULL;
 #else
     const uint32_t phys = SR_PHYS(addr);
-    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= 0x0c000000u || bytes > 0x0c000000u - phys)
+    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= SR_GUEST_RAM_END || bytes > SR_GUEST_RAM_END - phys)
         return NULL;
     return SR_HOST_LINEAR(addr);
 #endif
@@ -8463,9 +8463,18 @@ static void ge_snapshot_plain(const char *path) {
 }
 
 /* Snapshot the current GE target framebuffer to a PPM. */
-static void ge_snapshot(const char *path) {
+#ifdef SR_LITE_COMPACT_MEMORY
+typedef unsigned char GeSnapshotRow[480][3];
+static void ge_snapshot_write(const char *path, GeSnapshotRow *img)
+#else
+static void ge_snapshot(const char *path)
+#endif
+{
     uint32_t fb=ge_fb_addr(), stride=ge.fbw?ge.fbw:512;
-    unsigned char img[272][480][3]; long nb=0;
+#ifndef SR_LITE_COMPACT_MEMORY
+    unsigned char img[272][480][3];
+#endif
+    long nb=0;
     for (int y=0; y<272; y++) for (int x=0; x<480; x++) {
         int r,g,b,a;
         if ((ge.fbfmt&3)==3) unpack_color(MEM_R32(fb+(uint32_t)(y*(int)stride+x)*4),3,&r,&g,&b,&a);
@@ -8475,8 +8484,22 @@ static void ge_snapshot(const char *path) {
     }
     static long best=-1; if (nb<=best) return; best=nb;
     FILE *f=fopen(path,"wb"); if(!f) return;
-    fprintf(f,"P6\n480 272\n255\n"); fwrite(img,1,sizeof(img),f); fclose(f);
+    fprintf(f,"P6\n480 272\n255\n"); fwrite(img,1,272u*sizeof img[0],f); fclose(f);
 }
+
+#ifdef SR_LITE_COMPACT_MEMORY
+static void ge_snapshot(const char *path) {
+    /* This optional capture can run on a guest coroutine. Its RGB image is
+     * larger than the complete stack guard; keep it off the native stack. */
+    GeSnapshotRow *img = malloc(272u * sizeof *img);
+    if (!img) {
+        fprintf(stderr, "LITE_GE_SNAPSHOT_ALLOCATION_FAILED: %s\n", path);
+        return;
+    }
+    ge_snapshot_write(path, img);
+    free(img);
+}
+#endif
 
 static const char *ge_cmd_name(uint32_t cmd) {
     switch (cmd) {
