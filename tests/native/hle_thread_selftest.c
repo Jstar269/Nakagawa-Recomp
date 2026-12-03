@@ -19447,7 +19447,7 @@ static void test_savedata_listing_time_extremes(void) {
         for (size_t i = 0; i < sizeof(list_cases) / sizeof(list_cases[0]); i++) {
             sr_savedata_test_mtime("PARAM.SFO", list_cases[i].when);
             sdt_param(11u /* LIST */, "NKEDGE", "", "");
-            memset(g_mem_base + SDT_IDENT, 0xa5, 72u);
+            memset(SR_HOST_LINEAR(SDT_IDENT), 0xa5, 72u);
             MEM_W32(SDT_IDLIST + 0u, 1u);
             MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
             MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
@@ -19467,8 +19467,8 @@ static void test_savedata_listing_time_extremes(void) {
         for (size_t i = 0; i < sizeof(file_times) / sizeof(file_times[0]); i++) {
             sr_savedata_test_mtime("DATA.BIN", file_times[i]);
             sdt_param(12u /* FILES */, "NKEDGE", "SLOT", "");
-            memset(g_mem_base + SDT_FILES, 0xa5, 80u);
-            memset(g_mem_base + SDT_FILELIST, 0, 36u);
+            memset(SR_HOST_LINEAR(SDT_FILES), 0xa5, 80u);
+            memset(SR_HOST_LINEAR(SDT_FILELIST), 0, 36u);
             MEM_W32(SDT_FILELIST + 4u, 1u);              /* maxNormal */
             MEM_W32(SDT_FILELIST + 28u, SDT_FILES);      /* normal entries */
             MEM_W32(SDT_PARAM + 0x5f8u, SDT_FILELIST);
