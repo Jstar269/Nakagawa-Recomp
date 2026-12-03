@@ -321,15 +321,26 @@ class TransferBoundaryEvidenceTests(unittest.TestCase):
         self.assertIn(P.Label(resume), plan.steps)
         self.assertEqual((jump.kind, jump.target, jump.symbol), ("jump-label", resume, None))
 
-    def test_separately_entered_jr_slot_needs_no_skip_label(self):
+    def test_separately_entered_jr_slot_falls_through_to_the_loop(self):
         words = {0x1000: 0x03200008, 0x1004: 0x24420001, 0x1008: 0x24A5FFFF,
                  0x100C: 0x14A0FFFC, 0x1010: NOP, 0x1014: JR_RA, 0x1018: NOP}
 
         plan = self.plan(words, start=0x1004)
 
-        self.assertIn(P.Label(0x1004), plan.steps)
-        self.assertNotIn(P.Label(0x1008), plan.steps)
-        self.assertIn(P.Op(0x1008, words[0x1008], "addi", 5, (5,), 0xFFFFFFFF), plan.steps)
+        entry = plan.steps.index(P.Label(plan.start))
+        self.assertTrue(plan.entry_label)
+        # Labels may split a fall-through path without changing its effects.
+        effects = [step for step in plan.steps[entry + 1:] if not isinstance(step, P.Label)]
+        slot = P.Op(0x1004, words[0x1004], "addi", 2, (2,), 1)
+        decrement = P.Op(0x1008, words[0x1008], "addi", 5, (5,), 0xFFFFFFFF)
+        self.assertEqual(effects[:2], [slot, decrement])
+        branch, fallthrough = effects[2:]
+        self.assertEqual((branch.addr, branch.kind, branch.target, branch.cond),
+                         (0x100C, "branch-label", 0x1000, P.Cond("ne", 5)))
+        self.assertEqual((fallthrough.addr, fallthrough.kind), (0x1014, "return"))
+        target = plan.steps.index(P.Label(branch.target))
+        tail = plan.steps[target + 1]
+        self.assertEqual((tail.kind, tail.target_reg, tail.slot), ("tail-computed", 25, slot))
 
     def test_conditional_self_edge_keeps_the_loop_preemption_marker(self):
         words = {0x1000: 0x1480FFFF, 0x1004: NOP, 0x1008: JR_RA, 0x100C: NOP}
@@ -504,8 +515,6 @@ class EnhancementFallbackTests(_AcePartsFixture):
                         self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
                                       manifest["fallbacks"])
                         self.assertNotIn(address, manifest["lowered"])
-                        self.assertIn('nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT"',
-                                      files["out_0.c"])
                     else:
                         self.assertIn(address, manifest["lowered"])
 

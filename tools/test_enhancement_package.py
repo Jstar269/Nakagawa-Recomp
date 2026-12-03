@@ -8763,11 +8763,10 @@ class TestAcePartsLoad(_AcePartsFixture):
             tmp = Path(tmp_dir)
             rc, output, files = self._codegen(tmp, "ace", self.package(), self.symbols())
             self.assertEqual(rc, 0, output)
-            lines = "\n".join(files.values()).split("\n")
-            at = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{self.loader + 8:08x}u" in line)
-            gate = lines.index(f'    if (!nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT", 0x{self.loader + 8:08x}u)) {{')
-            self.assertEqual(lines[gate + 2], "    }")
-            statement = "\n".join(lines[at:gate + 3])
+            lines = files["out_0.c"].splitlines()
+            at = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{self.loader + 8:08x}u," in line)
+            after = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{self.loader + 16:08x}u," in line)
+            statement = "\n".join(lines[at:after])
             stub = f"f_{self.stub_wait:08x}"
             harness = tmp / "gate.c"
             harness.write_text(

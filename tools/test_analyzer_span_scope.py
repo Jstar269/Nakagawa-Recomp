@@ -2484,12 +2484,14 @@ class DataSectionsInAnExecutableSegment(unittest.TestCase):
     def test_export_table_seeds_only_aligned_functions_in_code(self):
         base = 0x08804000
         target = base + 12
-        text = _words(0x03E00008, 0, 0, 0x24020007, 0x03E00008, 0)
+        # The exported variable is data inside .text, immediately after the return slot.
+        variable = target + 12
+        text = _words(0x03E00008, 0, 0, 0x24020007, 0x03E00008, 0, 0)
         rodata = _words(0x24020009, 0x03E00008, 0)
         mapped_data = base + len(text)
         table = mapped_data + len(rodata) + 16
-        record = struct.pack("<IHHBBHI", 0, 0, 0, 4, 0, 3, table)
-        exports = _words(1, 2, 3, target, target + 1, mapped_data)
+        record = struct.pack("<IHHBBHI", 0, 0, 0x8000, 4, 1, 3, table)
+        exports = _words(1, 2, 3, 4, target, target + 1, mapped_data, variable)
         blob, _ = _sectioned_exec(
             [(".text", 0x6, text), (".rodata", 0x2, rodata), (".lib.ent", 0x2, record)],
             base=base, trailing=exports)
@@ -2497,11 +2499,11 @@ class DataSectionsInAnExecutableSegment(unittest.TestCase):
         self.assertEqual(elf.read_at_vaddr(mapped_data, len(rodata)), rodata)
         report = {}
 
-        entries, _ = analyze.analyze(elf, report=report)
+        entries, _ = analyze.analyze(elf, mixed_code_data=True, report=report)
 
         self.assertIn(target, entries)
         self.assertIn(target, report["hc"])
-        for rejected in (target + 1, mapped_data):
+        for rejected in (target + 1, mapped_data, variable):
             with self.subTest(address=hex(rejected)):
                 self.assertEqual((rejected in entries, rejected in report["hc"]), (False, False))
 
@@ -2667,6 +2669,13 @@ class IndirectEvidenceTests(unittest.TestCase):
 
 
 class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
+    def test_pointer_census_retains_a_high_half_across_nop(self):
+        words = (_lui(4, 0), 0, _addiu(4, 4, 0x1018), 0x04110004, 0,
+                 0, 0x03E00008, 0, 0x03E00008, 0)
+        elf, ranges = _evidence_image(words)
+
+        self.assertEqual(analyze.code_pointer_evidence(elf, ranges)["immediate"], {0x1018})
+
     def test_allocated_pointer_census_checks_word_alignment_and_section_type(self):
         base = 0x1000
         blob, _ = _sectioned_exec(
@@ -2702,6 +2711,25 @@ class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
         analyze._seed_import_stubs(discovery)
 
         self.assertEqual(discovery.hc, set())
+
+    def test_fallback_stub_census_requires_executable_ownership(self):
+        base = 0x1000
+        note = _words(4, 4, 1) + b"NK\0\0" + _words(0)
+        blob, addresses = _sectioned_exec(
+            [(".text", 0x6, _words(0x03E00008, 0)), (".sceStub.text", 0x2, note)], base=base)
+        blob = bytearray(blob)
+        shoff = struct.unpack_from("<I", blob, 32)[0]
+        struct.pack_into("<I", blob, shoff + 2 * 40 + 4, 7)  # SHT_NOTE
+        elf = analyze.Elf(bytes(blob), base=base)
+        report = {}
+
+        entries, owned = analyze.analyze(elf, report=report)
+
+        self.assertIn(base, entries)
+        stub = addresses[".sceStub.text"]
+        self.assertFalse(analyze.in_ranges(stub, owned))
+        self.assertNotIn(stub, report["hc"])
+        self.assertNotIn(stub, entries)
 
     def test_jump_census_keeps_only_in_range_jump_targets(self):
         words = (0x08000406, 0, 0x14800003, 0, 0x08000800, 0, 0x03E00008, 0)
