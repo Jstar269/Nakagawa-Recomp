@@ -3,8 +3,8 @@
 
 """Keep the retired HST custom bodies out of generated code.
 
-The last of them, the native copy and fill
-bodies, have an executing fixture here: project-written copy and fill routines at the four
+The last of them, the native copy and fill bodies, have an executing fixture here:
+project-written copy and fill routines at the four
 addresses, generated under both profiles, compiled and run.  It is not the title's code and
 proves nothing about the title's own routines; it proves that the generator emits the guest's
 instructions at those addresses and that they then behave as the instructions say, where the
@@ -34,7 +34,7 @@ STUBS = codegen_hst_stubs.HST_CUSTOM_STUBS
 class StubDataShape(unittest.TestCase):
     def test_hst_custom_stub_table_stays_empty(self):
         # The last custom bodies were retired under #363. Their guest code owns these entries.
-        self.assertEqual(STUBS, {})
+        self.assertFalse(STUBS)
 
 
 #: Where --profile=hst emitted a native copy (sr_native_memmove) in place of the title's own.

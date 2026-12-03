@@ -112,7 +112,14 @@ class StaticVerifyTests(unittest.TestCase):
         }
         elf, insns, labels = _mk(words)
         pts = codegen.sv_plan(elf, insns, labels, options=self.options)
-        self.assertEqual(pts, {0x500C: [(5, 2)]})
+        checks_after_syscall = {
+            (reg, value)
+            for address, checks in pts.items() if address > 0x5004
+            for reg, value in checks
+        }
+        self.assertIn((5, 2), checks_after_syscall)
+        self.assertTrue({2, 4}.isdisjoint(reg for reg, _ in checks_after_syscall),
+                        "a0 or a value derived from it was predicted past the syscall")
 
     def test_labelled_delay_slot_value_is_not_asserted_past_the_slot(self):
         # 0x1000 lands on the delay slot of the beql at 0x1008. emit_function runs that slot

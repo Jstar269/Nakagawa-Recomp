@@ -670,12 +670,19 @@ class FlightBundleTests(unittest.TestCase):
         bundle = make_bundle([event(1, "sched", version=3)], version=3)
         candidate = make_bundle([event(1, "sched", arg0=1, version=3)], version=3)
         with mock.patch.object(flight_diff, "_SCHEMA_CACHE", None), \
-             mock.patch.object(flight_diff, "SCHEMA_PATH", wraps=flight_diff.SCHEMA_PATH) as schema_path:
+             mock.patch.object(io, "open", wraps=io.open) as io_open, \
+             mock.patch("builtins.open", wraps=open) as builtin_open:
             flight_diff.validate_bundle(bundle)
             self.assertIsNone(flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence"))
             self.assertEqual(flight_diff.diff_bundles(bundle, candidate, "sequence"),
                              ("sequence 1", bundle["events"][0], candidate["events"][0]))
-            schema_path.read_text.assert_called_once_with(encoding="utf-8")
+        schema_reads = [
+            call for call in [*io_open.call_args_list, *builtin_open.call_args_list]
+            if (call.args[0] if call.args else call.kwargs["file"]) in (
+                flight_diff.SCHEMA_PATH, str(flight_diff.SCHEMA_PATH)
+            )
+        ]
+        self.assertEqual(len(schema_reads), 1, "the flight schema must be read once")
 
     def test_schema_v3_rejects_compiled_clock_fields(self):
         bundle = make_bundle([event(1, "sched", version=3)], version=3)

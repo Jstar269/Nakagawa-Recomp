@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -117,28 +118,39 @@ class CallSiteTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "shortcut helpers are Windows only")
     def test_stage_install(self) -> None:
-        calls: list[list[str]] = []
-        outputs = iter((b"  Desktop\r\n", b"  Example.App\r\n", b"  player.exe\r\n", b""))
-
-        def run(command, *, capture_output, env, check):
-            calls.append(list(command))
-            if ".Save()" in command[-1]:
-                Path(env["NK_LNK"]).write_bytes(b"synthetic shortcut")
-            return subprocess.CompletedProcess(command, 0, stdout=next(outputs), stderr=b"")
-
         with tempfile.TemporaryDirectory() as tmp, \
-             mock.patch.object(nk_powershell.shutil, "which", _which({"powershell": "P5"})), \
-             mock.patch.object(stage_install.subprocess, "run", run):
+             mock.patch.object(nk_powershell.shutil, "which", _which({"powershell": "P5"})):
             root = Path(tmp)
-            link = root / "example.lnk"
-            self.assertEqual(stage_install.desktop_folder(), Path("Desktop"))
-            self.assertEqual(stage_install.read_shortcut_app_id(link), "Example.App")
-            self.assertEqual(stage_install.read_shortcut_target(link), "player.exe")
-            stage_install.write_shortcut(link, root)
-            self.assertTrue(link.is_file())
-        self.assertEqual(len(calls), 4)
-        for command in calls:
-            self.assertEqual(command[0], "P5")
+            existing = root / "existing.lnk"
+            link = root / "new.lnk"
+
+            def run(command, *, env, **_options):
+                self.assertEqual(command[0], "P5")
+                script = command[-1]
+                if re.search(r"""\bGetFolderPath\s*\(\s*['"]Desktop['"]\s*\)""", script, re.I):
+                    stdout = b"  Desktop\r\n"
+                elif re.search(r"\.Save\s*\(", script, re.I):
+                    requested_link = Path(env["NK_LNK"])
+                    self.assertEqual(requested_link, link)
+                    self.assertEqual(Path(env["NK_TARGET"]), root.resolve() / "bin" / "nakagawa_player.exe")
+                    self.assertEqual(env["NK_APP_ID"], "Nakagawa.Recomp")
+                    requested_link.write_bytes(b"synthetic shortcut")
+                    stdout = b""
+                else:
+                    self.assertEqual(Path(env["NK_LNK"]), existing)
+                    if re.search(r"\[NkShortcutAppId\]\s*::\s*Get\s*\(", script, re.I):
+                        stdout = b"  Example.App\r\n"
+                    else:
+                        self.assertRegex(script, r"(?i)\.\s*TargetPath\b")
+                        stdout = b"  player.exe\r\n"
+                return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=b"")
+
+            with mock.patch.object(stage_install.subprocess, "run", run):
+                self.assertEqual(stage_install.desktop_folder(), Path("Desktop"))
+                self.assertEqual(stage_install.read_shortcut_app_id(existing), "Example.App")
+                self.assertEqual(stage_install.read_shortcut_target(existing), "player.exe")
+                stage_install.write_shortcut(link, root)
+                self.assertTrue(link.is_file())
 
     def test_report_bundle_gpu_lines(self) -> None:
         calls: list[list[str]] = []

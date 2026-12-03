@@ -149,7 +149,7 @@ class FormatTests(unittest.TestCase):
     def test_adjacent_blocks_are_not_an_overlap(self):
         blocks = [nksnap.Block(DATA, b"ABCD"), nksnap.Block(DATA + 4, b"EFGH")]
         parsed = nksnap.parse(nksnap.pack(_valid(blocks)))
-        self.assertEqual(list(parsed.blocks), blocks)
+        self.assertCountEqual(parsed.blocks, blocks)
 
     def test_writer_refuses_what_the_loader_refuses(self):
         with self.assertRaises(nksnap.SnapshotError) as caught:

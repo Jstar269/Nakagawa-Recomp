@@ -175,7 +175,7 @@ class FixtureDeterminismTests(unittest.TestCase):
 
     def test_manifest_header_is_pure_ascii(self):
         header = cosim.manifest_header().decode("ascii")
-        self.assertIn("#define COSIM_ENTRY", header)
+        self.assertRegex(header, r"(?m)^[ \t]*#[ \t]*define[ \t]+COSIM_ENTRY\b")
 
 
 class FpuOracleStructureTests(unittest.TestCase):

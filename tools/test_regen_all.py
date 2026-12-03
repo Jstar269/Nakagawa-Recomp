@@ -74,21 +74,12 @@ class StepInventoryTests(unittest.TestCase):
 
 class RenderTests(unittest.TestCase):
     def test_each_public_generator_reproduces_its_committed_output(self) -> None:
-        steps = [step for step in regen_all.STEPS
-                 if not step.skip and step.render is not regen_all._render_verification_ledger]
-        self._check_rendered_steps(steps)
-
-    def test_verification_ledger_reproduces_its_committed_output(self) -> None:
-        # This renderer runs the production VFPU check, which needs a host C compiler.
-        steps = [step for step in regen_all.STEPS
-                 if not step.skip and step.render is regen_all._render_verification_ledger]
-        self._check_rendered_steps(steps)
-
-    def _check_rendered_steps(self, steps: list[regen_all.Step]) -> None:
+        steps = [step for step in regen_all.STEPS if not step.skip]
         self.assertTrue(steps, "no runnable generators were selected")
         with tempfile.TemporaryDirectory() as tmp:
             for step in steps:
                 with self.subTest(step=step.name):
+                    self.assertTrue(step.outputs, "runnable generator declares no committed outputs")
                     scratch = Path(tmp) / step.name.replace(" ", "_")
                     scratch.mkdir()
                     rendered = step.render(scratch)

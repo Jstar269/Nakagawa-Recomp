@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 from typing import Any
@@ -110,8 +111,7 @@ class RenderTest(unittest.TestCase):
             {"class": "hash-verified", "name": n}
             for n in names
         ]))
-        nids = [int(line.split("{0x")[1][:8], 16) for line in text.splitlines()
-                if line.strip().startswith("{0x")]
+        nids = [int(value, 16) for value in re.findall(r'\{\s*(0[xX][a-fA-F0-9]+)[uUlL]*\s*,\s*"', text)]
         self.assertEqual(nids, sorted(gen.nid_of(name) for name in names))
 
     def test_render_is_deterministic(self) -> None:

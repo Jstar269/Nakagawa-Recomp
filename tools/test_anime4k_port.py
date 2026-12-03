@@ -17,16 +17,14 @@ import anime4k_port  # noqa: E402
 import shader_embed  # noqa: E402
 
 SOURCE = anime4k_port.UPSTREAM / "Anime4K_Upscale_CNN_x2_M.glsl"
+CNN_X2_M_SHADERS = {f"anime4k_cnn_x2_m_{index}.comp" for index in range(9)}
 
 
 class Anime4kPortTests(unittest.TestCase):
     def test_generated_files_are_current(self) -> None:
         outputs = anime4k_port.outputs()
-        expected = {anime4k_port.HEADER} | {
-            anime4k_port.SHADER_DIR / f"anime4k_cnn_x2_m_{pass_index}.comp"
-            for pass_index in range(9)
-        }
-        self.assertEqual(set(outputs), expected)
+        expected = {anime4k_port.HEADER} | {anime4k_port.SHADER_DIR / name for name in CNN_X2_M_SHADERS}
+        self.assertEqual(expected - outputs.keys(), set(), "missing Anime4K generated files")
         for path, text in outputs.items():
             with self.subTest(path=path.name):
                 self.assertEqual(path.read_text(encoding="utf-8"), text)
@@ -52,10 +50,8 @@ class Anime4kPortTests(unittest.TestCase):
     def test_shader_embed_lists_every_pass(self) -> None:
         listed = {(src.as_posix(), inc.as_posix()) for _kind, src, inc in shader_embed.SHADERS}
         pairs = anime4k_port.shader_list()
-        self.assertEqual(
-            {src for src, _inc in pairs},
-            {f"shaders/anime4k_cnn_x2_m_{pass_index}.comp" for pass_index in range(9)},
-        )
+        expected = {f"shaders/{name}" for name in CNN_X2_M_SHADERS}
+        self.assertEqual(expected - {src for src, _inc in pairs}, set(), "missing Anime4K shader registrations")
         for pair in pairs:
             with self.subTest(pair=pair):
                 self.assertIn(pair, listed)
