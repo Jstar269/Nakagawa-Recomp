@@ -122,6 +122,7 @@ class CallSiteTests(unittest.TestCase):
              mock.patch.object(nk_powershell.shutil, "which", _which({"powershell": "P5"})):
             root = Path(tmp)
             existing = root / "existing.lnk"
+            existing.write_bytes(b"synthetic shortcut")
             link = root / "new.lnk"
 
             def run(command, *, env, **_options):
