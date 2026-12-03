@@ -1511,28 +1511,20 @@ class TriggerPolicySchemaTests(unittest.TestCase):
     def test_a_shorter_checkpoint_window_is_a_divergence_not_a_match(self):
         # A run that ends inside the post-trigger window keeps the trigger terminal, so the
         # terminals agree; the event missing from the shorter window is the divergence.
-        baseline = self._checkpoint_triggered()
-        candidate = copy.deepcopy(baseline)
-        candidate["events"].pop()
-        candidate["recorder"]["recorded"] = 4
-        flight_diff.validate_bundle(candidate)
-        divergence = flight_diff.diff_bundles(baseline, candidate, "sequence")
-        self.assertIsNotNone(divergence)
-        self.assertEqual(divergence[0], "sequence 5")
-        self.assertEqual(divergence[1]["sequence"], 5)
-        self.assertIsNone(divergence[2])
-        reverse = flight_diff.diff_bundles(candidate, baseline, "sequence")
-        self.assertIsNotNone(reverse)
-        self.assertEqual(reverse[1:], (None, baseline["events"][4]))
-        divergence = flight_diff.diff_bundles(baseline, candidate, "class")
-        self.assertIsNotNone(divergence)
-        self.assertEqual(divergence[0], "class sched occurrence 4")
-        self.assertIsNone(divergence[2])
+        longer = self._checkpoint_triggered()
+        shorter = copy.deepcopy(longer)
+        extra = shorter["events"].pop()
+        shorter["recorder"]["recorded"] = len(shorter["events"])
+        for align, label in (("sequence", "sequence 5"), ("class", "class sched occurrence 4")):
+            with self.subTest(align=align, extra_on="baseline"):
+                self.assertEqual(flight_diff.diff_bundles(longer, shorter, align), (label, extra, None))
+            with self.subTest(align=align, extra_on="candidate"):
+                self.assertEqual(flight_diff.diff_bundles(shorter, longer, align), (label, None, extra))
         with tempfile.TemporaryDirectory() as directory:
             left = Path(directory) / "baseline.json"
             right = Path(directory) / "candidate.json"
-            left.write_text(json.dumps(baseline), encoding="utf-8")
-            right.write_text(json.dumps(candidate), encoding="utf-8")
+            left.write_text(json.dumps(longer), encoding="utf-8")
+            right.write_text(json.dumps(shorter), encoding="utf-8")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 status = flight_diff.main([str(left), str(right)])
