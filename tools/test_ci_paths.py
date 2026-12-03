@@ -741,6 +741,15 @@ class CiPathAdversarialTests(unittest.TestCase):
     def test_pull_request_does_not_request_main_smoke(self) -> None:
         self.assertEqual(classify(["src/rt/hle.c"], event_name="pull_request")["run_main_smoke"], "false")
 
+    def test_only_the_nightly_and_a_manual_run_build_with_the_release_prerequisites(self) -> None:
+        # #3458: the route stages about 290 MB of archives and builds a package, so no pull
+        # request, push or merge group runs it, whatever its paths.
+        for event_name, expected in (("schedule", "true"), ("workflow_dispatch", "true"),
+                                     ("pull_request", "false"), ("push", "false"), ("merge_group", "false")):
+            with self.subTest(event=event_name):
+                result = classify(["assets/prereq_manifest.json"], event_name=event_name)
+                self.assertEqual(result["run_release_prereqs"], expected)
+
     def test_only_a_run_on_main_saves_the_compiler_cache(self) -> None:
         # #735: the persisted Windows compiler cache is written only by main's own
         # code on main; pull requests, merge groups and other refs only read it.
@@ -1131,10 +1140,11 @@ class MergeGroupRoutingTests(unittest.TestCase):
                 self.assertEqual(result["draft"], "false")
 
     def test_merge_group_is_classified_exactly_like_a_manual_dispatch(self) -> None:
-        # Every gate decision matches a manual dispatch. The one intended difference is the
+        # Every gate decision matches a manual dispatch. The intended differences are the
         # compiler-cache save (#735): a dispatch of main may write the cache, a merge-group run
-        # never does. Pin GITHUB_REF to main, where the two differ, so the result does not
-        # depend on which ref the test itself runs under (it passed on pull requests and
+        # never does; and the release prerequisites route (#3458), which stays off a group's
+        # path to main. Pin GITHUB_REF to main, where the cache save differs, so the result does
+        # not depend on which ref the test itself runs under (it passed on pull requests and
         # failed on main before this).
         for paths in (["docs/CI.md"], ["src/rt/hle.c"], ["new-tool-input.dat"]):
             with self.subTest(paths=paths):
@@ -1143,6 +1153,8 @@ class MergeGroupRoutingTests(unittest.TestCase):
                     dispatch = classify(paths, event_name="workflow_dispatch")
                 self.assertEqual(merge_group.pop("save_compiler_cache"), "false")
                 self.assertEqual(dispatch.pop("save_compiler_cache"), "true")
+                self.assertEqual(merge_group.pop("run_release_prereqs"), "false")
+                self.assertEqual(dispatch.pop("run_release_prereqs"), "true")
                 self.assertEqual(merge_group, dispatch)
 
     def test_merge_group_diff_endpoints_come_from_the_payload(self) -> None:

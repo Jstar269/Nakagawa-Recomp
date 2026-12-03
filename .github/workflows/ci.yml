@@ -192,6 +192,7 @@ jobs:
       run_native: ${{ steps.paths.outputs.run_native }}
       run_windows: ${{ steps.paths.outputs.run_windows }}
       run_installer: ${{ steps.paths.outputs.run_installer }}
+      run_release_prereqs: ${{ steps.paths.outputs.run_release_prereqs }}
       run_main_smoke: ${{ steps.paths.outputs.run_main_smoke }}
       save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}
       allow_substantive: ${{ steps.paths.outputs.allow_substantive }}
@@ -2694,9 +2695,10 @@ jobs:
     # needs.windows_runtime.result aggregates all groups, and a failing step fails
     # its group's job.
     # A group's timeout is 25 minutes for each of its parts, plus the own limit of any
-    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), so 40,
-    # as the smoke group had while they ran there (in smoke, measured at 8.1 minutes,
-    # rather than routes, at 13.9, so that no group became the run's longest job);
+    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), as the
+    # smoke group had while they ran there (in smoke, measured at 8.1 minutes, rather
+    # than routes, at 13.9, so that no group became the run's longest job), and the
+    # release prerequisites route's 35 (#3458), so 75;
     # selftests has the Windows-only Python tests' 20 minutes, so 45; smoke-ladder-fuzz
     # has three parts, so 75.
     strategy:
@@ -2711,7 +2713,7 @@ jobs:
             timeout: 25
           - group: homebrew
             parts: [homebrew]
-            timeout: 40
+            timeout: 75
           - group: routes
             parts: [routes]
             timeout: 25
@@ -3127,6 +3129,44 @@ jobs:
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_eboot_imports_and_builds_as_experimental \
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder \
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_second_folder_stop_keeps_folders_out_of_the_report \
+            2>&1 | tee "$log"
+          tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
+
+      # #3458: every other Windows route builds with setup-msys2's full MSYS2 and its pacman
+      # database, never with the build tools the release ZIP carries in prereqs/, which is how
+      # #3450 reached a release candidate green. On the nightly schedule and a manual run only
+      # (the archives are about 290 MB on a cache miss), these two steps stage prereqs/ with
+      # the release's own command and build a title with nothing but its tools on PATH
+      # (tools/test_player_package_route.py). The cache holds only the downloaded archives,
+      # keyed by the manifest; staging checks each one's pinned size and SHA-256 before use.
+      - name: Restore the pinned prerequisite archives
+        if: contains(matrix.parts, 'homebrew') && needs.classify.outputs.run_release_prereqs == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\prereq-archives
+          key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}
+
+      - name: Build a title with only the release ZIP's prerequisites
+        if: contains(matrix.parts, 'homebrew') && needs.classify.outputs.run_release_prereqs == 'true'
+        shell: msys2 {0}
+        timeout-minutes: 35
+        env:
+          MSYS2_PATH_TYPE: inherit
+          VULKAN_SDK: /ucrt64
+          MAKEFLAGS: -j4
+          NK_RELEASE_PREREQS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          command -v git >/dev/null || export PATH="$PATH:/c/Program Files/Git/cmd"
+          command -v pwsh
+          command -v git
+          py="$(cygpath -u "$PYTHON")"
+          temp="$(cygpath -m "$RUNNER_TEMP")"
+          "$py" -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json \
+            --bundle-dest "$temp/release-prereqs/prereqs" --download-cache "$temp/prereq-archives"
+          log="$(cygpath -u "$RUNNER_TEMP")/release-prereqs-route.log"
+          NK_RELEASE_PREREQS_DIR="$temp/release-prereqs/prereqs" PYTHONPATH=tools "$py" -m unittest -v \
+            test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs \
             2>&1 | tee "$log"
           tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
 
@@ -3551,10 +3591,12 @@ jobs:
       ANDROID_RESULT: ${{ needs.android_build.result }}
       WINDOWS_RESULT: ${{ needs.windows_runtime.result }}
       INSTALLER_RESULT: ${{ needs.windows_installer.result }}
-      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT; their
-      # run flags are still checked to be explicit booleans (tools/ci_required.py).
+      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT, and the
+      # release prerequisites route (#3458) through WINDOWS_RESULT; their run flags are
+      # still checked to be explicit booleans (tools/ci_required.py).
       RUN_MARKDOWN: ${{ needs.classify.outputs.run_markdown }}
       RUN_MAIN_SMOKE: ${{ needs.classify.outputs.run_main_smoke }}
+      RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}
       RUN_PYTHON: ${{ needs.classify.outputs.run_python }}
       RUN_NATIVE: ${{ needs.classify.outputs.run_native }}
       RUN_WINDOWS: ${{ needs.classify.outputs.run_windows }}

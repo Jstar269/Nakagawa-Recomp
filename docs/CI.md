@@ -33,9 +33,9 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above plus the main smoke steps | none of the substantive public gates |
-| Manual `workflow_dispatch` | the full matrix, Windows installer, full Python tier and C coverage, regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier and C coverage | none |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, regardless of paths; every required check reports on the group commit | none |
+| Manual `workflow_dispatch` | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route, regardless of paths | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route | none |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
 
 ### What else starts on a pull request push
 
@@ -186,6 +186,34 @@ The jobs:
   Each install runs with Setup's `/LOG=`, and a failed one reports Setup's PrepareToInstall message
   (or the log's last lines) beside its exit code. The job requires
   `allow_substantive == true`, so quick runs skip this heavy gate.
+- **Release prerequisites route (#3458).** On the nightly schedule and a manual run (the classifier's
+  `run_release_prereqs`, `RELEASE_PREREQS_EVENTS` in `tools/ci_paths.py`), the `homebrew` part also builds a title the way a user of the Windows ZIP does. Every other Windows
+  route builds with `setup-msys2`'s full MSYS2 and its pacman database, which is how the notices
+  step of #3450 reached a release candidate green. The step stages `prereqs/` with the release's
+  own command (`python -m tools.nk_core.prereq_fetcher --bundle-dest`, as in
+  [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md)), from an Actions cache of the downloaded archives
+  keyed by `assets/prereq_manifest.json`; staging checks each archive's pinned size and SHA-256
+  before use. A cache miss downloads about 290 MB: the binaries from `repo.msys2.org` and
+  `www.python.org`, and the sources whose licence files the bundle copies from `repo.msys2.org`,
+  `github.com` (whose downloads redirect to `release-assets.githubusercontent.com` or
+  `codeload.github.com`), `sourceware.org` and `www.bytereef.org`. It then runs
+  `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
+  (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
+  that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
+  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which takes a valid
+  `prereqs/` beside its install root as the player does) with only the bundle's UCRT64 bin and Python
+  and the Windows system folders on `PATH`. Every DLL in the package that the bundle's UCRT64 bin
+  also carries, `SDL3.dll` and `libiconv-2.dll` always among them, must be the bundle's bytes
+  (`bundle_dll_mismatches`), and libiconv's notice must carry the bundle record's version.
+  In every Python run, `TestReleaseLayoutRules` checks each layout rule on a synthetic bundle, and
+  `TestBundleRuntimeDlls` runs the package build's runtime staging step against a synthetic bundle
+  and a synthetic system MSYS2. `CI required` reads `run_release_prereqs` as a folded step flag, so a
+  missing classifier output fails it rather than skipping the step.
+  A pull request's run never takes this route, the `ci-full-matrix` label's included. A pull request
+  that changes it is checked by running the step's two commands locally on Windows (the nightly
+  covers it after landing). Do not dispatch `CI` on its branch for it: like any run that is not a
+  pull-request run, that dispatch's `CI required` check is a `FOREIGN_PRODUCER` finding at the head
+  until the next push ("Asking for the full checks on one pull request").
 
 `CI required` needs `classify`, `hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`,
 `windows_runtime`, `windows_installer` and `android_build`. The installer result is required
@@ -197,8 +225,8 @@ it through `public_export` while it was a step there; the separate `profile_zero
 before that reached it only through the gates that needed it. Each merged job's `timeout-minutes`
 covers its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
 fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 per part plus the own
-limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 40 with the homebrew import
-routes' 15, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
+limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 75 with the homebrew import
+routes' 15 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
@@ -1629,8 +1657,10 @@ workflow therefore starts the Windows runner only after the cheaper Linux classi
 and guest fixture jobs (the second builds the fixtures it downloads), cancels superseded PR runs (runs on
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
-ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs),
-the only cache is the Windows compiler cache below. Build trees and generated
+ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, and the
+release prerequisites route's pinned archives, keyed by `assets/prereq_manifest.json` and each
+checked against its pinned size and SHA-256 before use), the only cache is the Windows compiler
+cache below. Build trees and generated
 shader/code output are not cached across jobs or runs, so the repository's
 content-addressed invalidation and freshness checks remain the source of truth.
 No volatile dollar figure is part of the repository contract.
@@ -1965,7 +1995,7 @@ and each token's remaining budget.
 
 | Code | Fails when |
 | --- | --- |
-| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow runs, without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
+| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
 | `CI_DEFINITION_BEHIND` | `main` changed one of those files after the branch point; the integrator merges `main` when it lands the pull request; the author merges it only for a real conflict in content that is not generated, or when asked (`AGENTS.md` section 10). No label waives it |
 | `CI_CONTEXT_COLLISION` | another workflow names `Trusted CI verdict`, or a check run uses that name |
 | `FOREIGN_PRODUCER` | a check run or status under an intended context is not from the intended workflow path and event at this head |
@@ -2026,8 +2056,30 @@ read back: GitHub starts its run with the others', so the candidate deleted the 
 its triggers, and the head is judged (`CI_CHANGE_UNAPPROVED` for an unapproved change, otherwise
 `pending` for that producer). Label events are read
 only when the `ci-change-approved` label is on the pull request. The protected `tools/`
-list is derived on each run from the default branch's workflows (a path named outside a
-comment line), so it follows the workflows as they change.
+list is derived on each run from the default branch's workflows, so it follows the workflows
+as they change.
+
+**Which `tools/` files are protected.** The rule is mechanical, and `protected_paths` in
+`tools/ci_trust_verdict.py` is its only statement:
+
+- a `tools/` file is protected when it is in `PROTECTED_EXTRA` (the CI tools, the verdict and
+  the attestation's producer choice, and the publication gate with every module it loads or
+  runs), when it is named like a standard-library module, or when a default-branch workflow
+  names it on a line that is not a comment;
+- a test module, a `test_*.py` file under `tools/`, is not protected because a workflow names
+  it. A test is candidate code that review judges, like every other test, and a workflow that
+  names one (a path filter, a `unittest` run) does not make it a gate's decision. The owner
+  made this choice on 2026-12-01. Before it, `pages.yml`'s path filter made every edit of
+  `tools/test_site_mobile.py` need the CI-change approval;
+- `GateCodeTests` in `tools/test_ci_trust_verdict.py` still walks every module the verdict,
+  the attestation and the publication audit load, and fails when one of them is not
+  protected, a test module included;
+- the approval digest uses the same rule for the tools a head's own workflows name, so editing
+  a test module withdraws no approval.
+
+No data file is exempted by its suffix. A table a gate reads (a baseline, a weight list) can
+decide what the gate passes, so it stays protected whenever a workflow names it or
+`PROTECTED_EXTRA` lists it.
 
 **The attestation's two routes.** The provenance attestation is accepted from either of:
 
@@ -2184,10 +2236,10 @@ uses for `CI_CHANGE_UNAPPROVED`: the protected paths above, listed by `protected
 
 - *The digest.* `approval_digest` is a SHA-256 over the mode and SHA-256 of the bytes of every
   protected path present in the head's tree, in path order, under a version tag. The path set is
-  the verdict's own, plus every `tools/` file that a workflow or action of the head itself names
-  outside a comment, so a gate tool that only the candidate's workflow runs (a new tool, or an
-  existing one newly run) is hashed, and a later push that turns it into `exit 0` withdraws the
-  label. A protected path added to or removed from the head changes it, so an added workflow or action file, a
+  the verdict's own, plus every `tools/` file other than a test module that a workflow or action
+  of the head itself names outside a comment. So a gate tool that only the candidate's workflow
+  runs (a new tool, or an existing one newly run) is hashed, and a later push that turns it into
+  `exit 0` withdraws the label; editing a test module does not. A protected path added to or removed from the head changes it, so an added workflow or action file, a
   deleted gate tool and a rename (a removal plus an addition) all change it. A mode change
   changes it. The candidate's copy of `tools/ci_trust_verdict.py`, `tools/ci_paths.py`, the
   verdict workflow and the other gate files are protected paths, so changing the
@@ -2623,7 +2675,8 @@ developer runs locally, without private inputs:
   ran in `smoke`, measured at 8.1 minutes, rather than in `routes`, measured at 13.9, so that
   the longest Windows group stayed below a Python shard, and the `smoke` group's limit was 40,
   its former 25 plus those 15. Since #3166 they are the `homebrew` part and group, with the
-  same limit of 40. Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
+  same limit of 40, and since #3458 its limit is 75, adding the release prerequisites route's 35.
+  Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
   group after its player build, the step took a median of 510 seconds and at most 554. The first
   full run of the `homebrew` group, which starts without a restored compiler cache, records
   the figure for the new layout here.
