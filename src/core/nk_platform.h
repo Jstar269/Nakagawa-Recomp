@@ -150,7 +150,10 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
 bool nk_platform_mkdir_p(const char *dir_path);
 /* Create a directory tree and private files for user-owned source material.
  * POSIX uses owner-only permissions and refuses a final symlink; Win32 uses
- * the user's application-data ACLs through the wide-character backend. */
+ * the user's application-data ACLs through the wide-character backend. A mode
+ * with 'x' ("wbx") creates the file only when nothing is at `path` yet, under
+ * any name the host gives it (on Win32 an 8.3 short name or a case-folded
+ * spelling among them): NULL with errno EEXIST otherwise, never a truncation. */
 bool nk_platform_mkdir_p_private(const char *dir_path);
 FILE *nk_platform_fopen_private(const char *path, const char *mode);
 
