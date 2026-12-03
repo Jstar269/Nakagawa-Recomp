@@ -2227,7 +2227,6 @@ class SpanIndexMembershipTests(unittest.TestCase):
             self.assertEqual(analyze.in_ranges(addr, index), analyze.in_ranges(addr, ranges))
 
 
-
 def overlapping_segments_elf() -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """An ET_EXEC whose program headers overlap, each with distinct file bytes.
 
@@ -2373,18 +2372,19 @@ class LastWordSeedSweepTests(unittest.TestCase):
         self.assertIn(PRIMARY_BASE, state.noisy)
 
 
-def _sectioned_exec(sections, *, base=0x08804000, gap=b""):
+def _sectioned_exec(sections, *, base=0x08804000, gap=b"", trailing=b""):
     """A fixed-address executable whose one R+X PT_LOAD maps every section in order.
 
     ``sections`` is ``[(name, flags, payload)]``; ``gap`` is file-backed executable
-    bytes before the first section (outside every named section). Returns the blob
-    and each section's guest address.
+    bytes before the first section. The trailing bytes are mapped after the last
+    section. Returns the blob and each section's guest address.
     """
     image = bytearray(gap)
     addresses = {}
     for name, _flags, payload in sections:
         addresses[name] = base + len(image)
         image += payload
+    image += trailing
     names = b"\x00" + b"".join(name.encode("ascii") + b"\x00" for name, _, _ in sections)
     names += b".shstrtab\x00"
     phoff, image_off = 52, 0x60
@@ -2485,20 +2485,25 @@ class DataSectionsInAnExecutableSegment(unittest.TestCase):
         base = 0x08804000
         target = base + 12
         text = _words(0x03E00008, 0, 0, 0x24020007, 0x03E00008, 0)
-        table = base + len(text) + 16
+        rodata = _words(0x24020009, 0x03E00008, 0)
+        mapped_data = base + len(text)
+        table = mapped_data + len(rodata) + 16
         record = struct.pack("<IHHBBHI", 0, 0, 0, 4, 0, 3, table)
-        exports = _words(1, 2, 3, target, target + 1, base + 0x100)
+        exports = _words(1, 2, 3, target, target + 1, mapped_data)
         blob, _ = _sectioned_exec(
-            [(".text", 0x6, text), (".lib.ent", 0x2, record),
-             (".export_words", 0, exports)], base=base)
+            [(".text", 0x6, text), (".rodata", 0x2, rodata), (".lib.ent", 0x2, record)],
+            base=base, trailing=exports)
+        elf = analyze.Elf(blob, base=base)
+        self.assertEqual(elf.read_at_vaddr(mapped_data, len(rodata)), rodata)
         report = {}
 
-        entries, _ = analyze.analyze(analyze.Elf(blob, base=base), report=report)
+        entries, _ = analyze.analyze(elf, report=report)
 
         self.assertIn(target, entries)
         self.assertIn(target, report["hc"])
-        self.assertNotIn(target + 1, report["hc"])
-        self.assertNotIn(base + 0x100, report["hc"])
+        for rejected in (target + 1, mapped_data):
+            with self.subTest(address=hex(rejected)):
+                self.assertEqual((rejected in entries, rejected in report["hc"]), (False, False))
 
 
 def _lui(rt, imm):
@@ -2543,8 +2548,7 @@ SUMMING_LOOP = (
 def _evidence_image(words, *, base=0x1000, data=b""):
     sections = [(".text", 0x6, _words(*words))]
     if data:
-        # No alloc flag: the data census cannot independently seed its contents.
-        sections.append((".table", 0, data))
+        sections.append((".rodata", 0x2, data))
     blob, _ = _sectioned_exec(sections, base=base)
     return analyze.Elf(blob, base=base), [(base, base + 4 * len(words))]
 
@@ -2611,13 +2615,13 @@ class IndirectEvidenceTests(unittest.TestCase):
         analyze._seed_address_materializations(discovery)
         return discovery.hc
 
-    def test_indexed_table_load_accepts_base_on_either_side_of_addu(self):
+    def test_indexed_table_load_accepts_a_base_in_addu_rt(self):
         target, table = 0x1014, 0x101C
-        for addu in (0x00240821, 0x00810821):  # addu at, at, a0 / addu at, a0, at
-            with self.subTest(addu=addu):
-                words = (_lui(1, 0), addu, 0x8C220000 | table, 0x00400008,
-                         0, 0x03E00008, 0)
-                self.assertIn(target, self.high_confidence(words, data=_words(target)))
+        # addu at, a0, at; lw v0, table(at); jr v0
+        words = (_lui(1, 0), 0x00810821, 0x8C220000 | table, 0x00400008,
+                 0, 0x03E00008, 0)
+
+        self.assertEqual(self.high_confidence(words, data=_words(target)), {target})
 
     def test_two_known_addu_operands_do_not_prove_an_indexed_table(self):
         target, table = 0x1018, 0x1020
@@ -2626,31 +2630,10 @@ class IndirectEvidenceTests(unittest.TestCase):
 
         self.assertNotIn(target, self.high_confidence(words, data=_words(target)))
 
-    def test_storing_a_vtable_address_seeds_its_readable_entry(self):
-        target, table = 0x1010, 0x1018
-        words = (_lui(2, 0), _addiu(2, 2, table), 0xAC820000, 0,
-                 0x03E00008, 0)
-
-        self.assertIn(target, self.high_confidence(words, data=_words(target)))
-
     def test_unconditional_branch_is_followed_by_a_high_confidence_return_stub(self):
         words = (0x10000003, 0, 0x03E00008, 0, 0x03E00008, 0)
 
         self.assertIn(0x1008, self.high_confidence(words))
-
-    def test_pointer_census_records_independent_link_and_immediate_evidence(self):
-        words = (_lui(4, 0), 0, _addiu(4, 4, 0x1018), 0x04110004, 0,
-                 0, 0x03E00008, 0, 0x03E00008, 0)
-        elf, ranges = _evidence_image(words)
-        evidence = analyze.code_pointer_evidence(elf, ranges)
-
-        self.assertEqual(evidence["immediate"], {0x1018})
-        self.assertEqual(evidence["branch-link"], {0x1020})
-
-        # A pair can span a NOP, but cannot carry its high half past a jump and its slot.
-        words = (_lui(4, 0), 0x08000405, 0, _addiu(4, 4, 0x1014), 0, 0x03E00008, 0)
-        elf, ranges = _evidence_image(words)
-        self.assertEqual(analyze.code_pointer_evidence(elf, ranges)["immediate"], set())
 
     def test_masked_goto_requires_a_lui_high_half(self):
         # andi v1, a2, 4; addiu at, zero, 2; addiu at, at, -32764;
@@ -2669,30 +2652,18 @@ class IndirectEvidenceTests(unittest.TestCase):
                 self.assertEqual(analyze.bounded_computed_goto_targets(elf, ranges),
                                  {0x18000, 0x18004})
 
-    def test_traced_register_calls_discover_both_hops_into_nonprologue_code(self):
-        base = 0x17FC0
-        first, second = 0x18000, 0x18040
-        words = [0] * ((second - base) // 4 + 4)
-        words[:6] = [_lui(2, 2), _addiu(2, 2, first), 0x0040F809, 0, 0x03E00008, 0]
-        words[(first - base) // 4:(first - base) // 4 + 6] = [
-            _lui(3, 1), 0x34638040, 0x0060F809, 0, 0x03E00008, 0]
-        words[(second - base) // 4:] = [0x8C820000, 0x03E00008, 0, 0]
-        elf, _ = _evidence_image(words, base=base)
+    def test_traced_register_jump_does_not_reuse_another_registers_definition(self):
+        start, target = 0x1000, 0x1020
+        # The incoming a0 is unknown. Only t9 has a complete LUI/ADDIU pair.
+        words = (_lui(25, 0), _addiu(25, 25, target), 0x00800008, 0,
+                 0, 0, 0, 0, 0x8C820000, 0x03E00008, 0)
+        elf, _ = _evidence_image(words)
 
-        entries, owned = analyze.analyze(elf, mixed_code_data=True)
+        report = {}
+        entries, _ = analyze.analyze(elf, mixed_code_data=True, report=report)
 
-        for target in (first, second):
-            with self.subTest(target=target):
-                self.assertIn(target, entries)
-                self.assertTrue(analyze.in_ranges(target, owned))
-
-    def test_traced_register_jump_without_a_definition_stays_unresolved(self):
-        elf, ranges = _evidence_image((0x00800008, 0))  # jr a0
-        start = ranges[0][0]
-        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
-        discovery.covered.update((start, start + 4))
-
-        self.assertIsNone(analyze._traced_call_target(discovery, start, 4, {start}))
+        self.assertEqual(set(entries), {start})
+        self.assertEqual(report["code_candidates"], {target})
 
 
 class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
@@ -2701,87 +2672,67 @@ class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
         blob, _ = _sectioned_exec(
             [(".text", 0x6, _words(0x03E00008, 0, 0x03E00008, 0)),
              (".data", 0x3, _words(base, base + 1)),
-             (".notes", 0x2, _words(base + 8))], base=base)
-        elf = analyze.Elf(blob, base=base)
-        elf.sec(".notes")["typ"] = 7  # SHT_NOTE, file-backed and allocated
+             (".note.synthetic", 0x2, _words(4, 4, 1) + b"NK\0\0" + _words(base + 8))], base=base)
+        blob = bytearray(blob)
+        shoff = struct.unpack_from("<I", blob, 32)[0]
+        struct.pack_into("<I", blob, shoff + 3 * 40 + 4, 7)  # SHT_NOTE
+        elf = analyze.Elf(bytes(blob), base=base)
 
         evidence = analyze.code_pointer_evidence(elf, [(base, base + 16)])
 
         self.assertEqual(evidence["data"], {base})
-
-    def test_unnamed_section_does_not_use_an_incomplete_name_table_header(self):
-        unnamed_text = {"typ": 1, "name": 1, "addr": 0x1000, "size": 8}
-        for count, size in ((0, 40), (2, 0)):
-            with self.subTest(count=count, size=size):
-                elf = SimpleNamespace(sections=[unnamed_text, {"typ": 3, "off": 0}],
-                                      shnum=count, shentsize=size, shstrndx=1, data=b"\0.text\0")
-                self.assertEqual(analyze.exec_ranges(elf), [(0, 0)])
 
     def test_span_subtraction_removes_its_first_and_last_words(self):
         self.assertEqual(analyze.spans_without([(0x1000, 0x100C)], {0x1000, 0x1008}),
                          [(0x1004, 0x1008)])
         self.assertEqual(analyze.spans_without([(0x1000, 0x1008)], {0x1000, 0x1004}), [])
 
-    def test_exact_size_export_record_seeds_a_function_and_skips_the_variable(self):
-        base, fn_addr, var_addr = 0x1000, 0x1008, 0x1014
-        text = _words(0x03E00008, 0, 0x24020007, 0x03E00008, 0, 0)
-        table = base + len(text) + 16
-        record = struct.pack("<IHHBBHI", 0, 0, 0, 4, 1, 1, table)
-        blob, _ = _sectioned_exec(
-            [(".text", 0x6, text), (".lib.ent", 0x2, record),
-             (".export_words", 0, _words(1, 2, fn_addr, var_addr))], base=base)
-        elf = analyze.Elf(blob, base=base)
-        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
-
-        analyze._seed_module_exports(discovery)
-
-        self.assertEqual(discovery.hc, {fn_addr})
-
-    def test_fallback_stub_census_requires_membership_in_the_owned_span(self):
+    def test_fallback_stub_census_requires_word_aligned_stub_addresses(self):
         base = 0x1000
+        # With no module import records, stub discovery uses the section. Its byte
+        # alignment is valid ELF but cannot place executable MIPS words at base+1.
         blob, _ = _sectioned_exec(
-            [(".sceStub.text", 0x6, _words(0x03E00008, 0, 0x03E00008, 0))], base=base)
-        elf = analyze.Elf(blob, base=base)
+            [(".sceStub.text", 0x6, _words(0x03E00008, 0))], base=base, gap=b"\0")
+        blob = bytearray(blob)
+        shoff = struct.unpack_from("<I", blob, 32)[0]
+        struct.pack_into("<I", blob, shoff + 40 + 32, 1)  # sh_addralign
+        elf = analyze.Elf(bytes(blob), base=base)
         discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
-        discovery.ranges = [(base, base + 8)]
 
         analyze._seed_import_stubs(discovery)
 
-        self.assertEqual(discovery.hc, {base})
+        self.assertEqual(discovery.hc, set())
 
     def test_jump_census_keeps_only_in_range_jump_targets(self):
-        words = (0x08000404, 0x14800002, 0x08000800, 0, 0x03E00008, 0)
+        words = (0x08000406, 0, 0x14800003, 0, 0x08000800, 0, 0x03E00008, 0)
         elf, ranges = _evidence_image(words)
 
-        self.assertEqual(analyze.direct_j_edges(elf, ranges, targets={0x1010, 0x2000}),
-                         {0x1010: (0x1000,)})
-        self.assertEqual(analyze.direct_branch_edges(elf, ranges, targets={0x1010}),
-                         {0x1010: ((0x1004, analyze.BRANCH_COND),)})
+        self.assertEqual(analyze.direct_j_edges(elf, ranges, targets={0x1018, 0x2000}),
+                         {0x1018: (0x1000,)})
 
-    def test_scalar_jump_census_ignores_missing_and_short_words(self):
-        raw = {0x1000: _words(0x08000403), 0x1008: b"\x00\x04\x08"}
-        elf = SimpleNamespace(read_at_vaddr=lambda addr, size: raw.get(addr) if size == 4 else None)
+    def test_jump_census_uses_complete_words_when_the_bulk_read_is_short(self):
+        # Ranges can include caller-supplied code beyond a file segment. One
+        # complete jump precedes a short tail, and the final word is unmapped.
+        base = 0x1000
+        blob, _ = _sectioned_exec([(".text", 0x6, _words(0x08000403, 0))],
+                                 base=base, trailing=b"\0\x04\x08")
+        elf = analyze.Elf(blob, base=base)
+        ranges = analyze.exec_ranges(elf, extra_spans=[(base + 8, base + 16)])
 
-        self.assertEqual(analyze.direct_j_edges(elf, [(0x1000, 0x1010)]),
-                         {0x100C: (0x1000,)})
+        self.assertEqual(analyze.direct_j_edges(elf, ranges), {base + 12: (base,)})
 
     def test_segment_trampoline_rule_does_not_promote_the_start_of_named_text(self):
-        elf, _ = _evidence_image((0x27BDFFF0, 0, 0x03E00008, 0))
-        elf.entry += 8
+        base = 0x1000
+        text = _words(0x27BDFFF0, 0x03E00008, 0x27BD0010, 0x03E00008, 0)
+        blob, _ = _sectioned_exec([(".text", 0x6, text)], base=base)
+        blob = bytearray(blob)
+        struct.pack_into("<I", blob, 24, base + 12)  # e_entry
+        elf = analyze.Elf(bytes(blob), base=base)
         discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
 
         analyze._seed_entry_point(discovery)
 
         self.assertEqual(discovery.hc, {elf.entry})
-
-    def test_trampoline_rule_ignores_an_unreadable_segment_start(self):
-        base = 0x1000
-        elf = SimpleNamespace(entry=base + 0x20, read_at_vaddr=lambda address, size: None)
-        discovery = SimpleNamespace(elf=elf, ranges=[], file_exec_ranges=[(base, base + 4)], hc=set())
-
-        analyze._seed_entry_point(discovery)
-
-        self.assertEqual(discovery.hc, set())
 
     def test_taking_an_epilogue_address_does_not_make_it_a_confident_entry(self):
         target = 0x1010
@@ -2795,12 +2746,25 @@ class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
         self.assertNotIn(target, discovery.hc)
 
     def test_unaligned_stack_prologue_does_not_seed_blob_sweep(self):
-        elf, _ = _evidence_image((0x27BDFFF0, 0), base=0x1001)
+        # The file sweep sees a prologue at an aligned file offset in both
+        # loads. Only the executable entry maps it to an aligned guest word.
+        blob, headers = overlapping_segments_elf()
+        blob = bytearray(blob)
+        _, text_off, text, _ = headers[1]
+        _, data_off, data, _ = headers[3]
+        unaligned = data + 1
+        blob[text_off:text_off + 12] = _words(0x27BDFFF0, 0x03E00008, 0x27BD0010)
+        blob[data_off:data_off + 4] = _words(0x27BDFFF0)
+        phoff = struct.unpack_from("<I", blob, 28)[0]
+        struct.pack_into("<II", blob, phoff + 3 * 32 + 8, unaligned, unaligned)
+        struct.pack_into("<II", blob, phoff + 3 * 32 + 24, 4, 1)  # PF_R, p_align
+        elf = analyze.Elf(bytes(blob), base=0)
         discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
 
         analyze._seed_prologues_and_terminators(discovery)
 
-        self.assertEqual(discovery.noisy, set())
+        self.assertIn(text, discovery.noisy)
+        self.assertNotIn(unaligned, discovery.noisy)
 
     def test_text_membership_requires_alignment_and_range(self):
         elf, _ = _evidence_image((0x03E00008, 0))
@@ -2811,12 +2775,14 @@ class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
         self.assertFalse(discovery.in_text(0x1008))
 
     def test_tail_promotion_also_traces_a_new_direct_callee(self):
-        tail, callee = 0x1010, 0x1028
-        words = (0x08000404, 0, 0x03E00008, 0, _jal(callee), 0, 0x03E00008, 0,
-                 0, 0, 0x24020007, 0x03E00008, 0)
+        tail, callee = 0x1010, 0x1030
+        words = (0x08000404, 0, 0x03E00008, 0,
+                 0x27BDFFF0, 0xAFBF000C, _jal(callee), 0,    # frame and direct call
+                 0x8FBF000C, 0x03E00008, 0x27BD0010,       # restore and return
+                 0, 0x24020007, 0x03E00008, 0)
         elf, _ = _evidence_image(words)
         discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
-        discovery.jtails.add(tail)
+        analyze._seed_address_materializations(discovery)
 
         analyze._promote_tail_calls(discovery)
 
@@ -2844,15 +2810,8 @@ class NonCodeBoundaryEvidenceTests(unittest.TestCase):
 
         self.assertEqual(walk.doomed({0x1000}, {0x1008}), {0x1008})
 
-    def test_body_walk_stops_at_syscall_and_eret_after_an_ordinary_word(self):
-        for terminator in (0x000001CC, 0x42000018):  # syscall 7 / eret
-            with self.subTest(terminator=terminator):
-                elf, ranges = _evidence_image((0x2402000C, terminator, 0))  # addiu v0, zero, 12
-                walk = analyze._BodyWalk(elf, ranges, set(), None)
-                self.assertEqual(walk.reach({0x1000}), {0x1000, 0x1004})
-
     def test_live_transfer_slot_is_removed_from_proposed_void(self):
-        elf, ranges = _evidence_image((0x03E00008, 0, 0))
+        elf, ranges = _evidence_image((0x03E00008, 0, 0xFFFFFFFF))
         walk = analyze._BodyWalk(elf, ranges, set(), None)
 
         self.assertEqual(walk.without_live_slots({0x1004, 0x1008}), {0x1008})

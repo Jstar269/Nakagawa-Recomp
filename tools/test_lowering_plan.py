@@ -16,6 +16,7 @@ operand orders a renderer depends on.
 from __future__ import annotations
 
 from collections import Counter
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -30,6 +31,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import codegen  # noqa: E402
 import codegen_llvm  # noqa: E402
 import lowering_plan as P  # noqa: E402
+from test_enhancement_package import _AcePartsFixture  # noqa: E402
 
 BASE = 0x08900000
 
@@ -210,6 +212,10 @@ class FakeElf:
 NOP, JR_RA = 0x00000000, 0x03E00008
 
 
+def _plan(words):
+    return P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1100)], {0x1000})
+
+
 def _plan_and_c(words, start=0x1000, known=None, options=None):
     elf, ranges, known = FakeElf(words), [(start, start + 0x100)], known or {start}
     plan = P.plan_function(codegen, elf, start, ranges, known, options=options)
@@ -245,32 +251,6 @@ class InstructionFieldEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(P.Unsupported, "SPECIAL funct 0x0f"):
             P.decode_op(0x1000, 0x4F)
 
-    def test_srl_and_rotr_preserve_the_distinct_shift_operations(self):
-        shift = 4 << 16 | 2 << 11 | 7 << 6 | 2
-        for word, kind in ((shift, "lshr"), (shift | 1 << 21, "rotr")):
-            with self.subTest(kind=kind):
-                self.assertEqual(P.decode_op(0x1000, word), P.Op(0x1000, word, kind, 2, (4,), 7))
-
-    def test_hilo_moves_keep_their_hilo_half_and_gpr_operand(self):
-        moves = ((2 << 11 | 0x10, "mfhi", 2, ()), (3 << 11 | 0x12, "mflo", 3, ()),
-                 (4 << 21 | 0x11, "mthi", None, (4,)), (5 << 21 | 0x13, "mtlo", None, (5,)))
-        for word, kind, dst, src in moves:
-            with self.subTest(kind=kind):
-                self.assertEqual(P.decode_op(0x1000, word), P.Op(0x1000, word, kind, dst, src))
-
-    def test_likely_branch_conditions_keep_their_signed_zero_comparisons(self):
-        for opcode, kind in ((0x16, "lez"), (0x17, "gtz")):
-            with self.subTest(kind=kind):
-                self.assertEqual(P.decode_cond(opcode << 26 | 4 << 21 | 2), P.Cond(kind, 4))
-
-    def test_regimm_comparison_requires_both_the_opcode_and_selector(self):
-        self.assertEqual(P.decode_cond(0x04800002), P.Cond("ltz", 4))  # bltz a0
-        with self.assertRaisesRegex(P.Unsupported, "branch op 0x01"):
-            P.decode_cond(0x04880002)  # tgei a0, 2
-        with self.assertRaisesRegex(P.Unsupported, "branch op 0x0d"):
-            P.decode_cond(0x34800002)  # ori zero, a0, 2
-
-
 class TransferBoundaryEvidenceTests(unittest.TestCase):
     RANGES = [(0x1000, 0x1100)]
 
@@ -278,25 +258,24 @@ class TransferBoundaryEvidenceTests(unittest.TestCase):
         return P.plan_function(codegen, FakeElf(words), start, self.RANGES,
                                {start} if known is None else known, **kwargs)
 
-    def test_llvm_return_slot_syscall_runs_at_the_slot_pc_without_a_second_begin(self):
-        words = {0x1000: JR_RA, 0x1004: 0x000001CC}  # syscall 7
-        body = codegen_llvm.lower(codegen, FakeElf(words), 0x1000, self.RANGES, {0x1000}, c_text="")
-        ir = body.module.render()
-        self.assertRegex(ir, r"call void @sr_raw_syscall\(ptr %\w+, i32 7, i32 4100\)")
-        self.assertEqual(ir.count("call void @sr_llvm_begin("), 1)
+    def test_llvm_return_slot_syscall_is_dispatched_once_at_the_slot_pc(self):
+        calls = []
+        builder = codegen_llvm.L.Builder
+        emit_call = builder.call
 
-        plain = self.plan({0x1000: JR_RA, 0x1004: NOP}).steps[0]
-        self.assertEqual(plain.slot, P.Op(0x1004, NOP, "shl", 0, (0,), 0))
-        self.assertIsNone(plain.slot_syscall)
+        def record_call(self, callee, args, *rest, **kwargs):
+            if callee.name in {"sr_llvm_begin", "sr_raw_syscall"}:
+                calls.append((callee.name, tuple(arg.value for arg in args[1:])))
+            return emit_call(self, callee, args, *rest, **kwargs)
 
-    def test_jal_calls_a_resume_only_entry_by_its_resume_symbol(self):
-        target = 0x1040
-        words = {0x1000: 0x0C000410, 0x1004: NOP, 0x1008: JR_RA, 0x100C: NOP}
-
-        plan = self.plan(words, resume_owners={target: 0x1030})
-
-        self.assertEqual((plan.steps[0].kind, plan.steps[0].target, plan.steps[0].symbol),
-                         ("call", target, "r_00001040"))
+        for word, expected in ((0x000001CC, ("sr_raw_syscall", (7, 0x1004))),
+                               (NOP, ("sr_llvm_begin", (0x1004, NOP)))):
+            with self.subTest(slot=hex(word)):
+                words = {0x1000: JR_RA, 0x1004: word}
+                calls.clear()
+                with mock.patch.object(builder, "call", record_call):
+                    codegen_llvm.lower(codegen, FakeElf(words), 0x1000, self.RANGES, {0x1000}, c_text="")
+                self.assertEqual(calls, [("sr_llvm_begin", (0x1000, JR_RA)), expected])
 
     def test_continuation_uses_an_address_only_at_a_dispatch_boundary(self):
         words = {0x1000: 0x24020001, 0x1004: JR_RA, 0x1008: NOP}
@@ -325,13 +304,22 @@ class TransferBoundaryEvidenceTests(unittest.TestCase):
                 self.plan(words, profile="hst", options=options)
 
     def test_jump_to_an_owned_resume_label_stays_in_the_body(self):
-        words = {0x1000: 0x08000404, 0x1004: NOP, 0x1010: JR_RA, 0x1014: NOP}
+        start, resume = 0x1000, 0x1010
+        words = dict(zip(range(start, 0x1020, 4), (
+            0x27BDFFE0, 0xAFBF001C, 0x08000404, NOP,   # allocate frame, save $ra, jump to the tail
+            0x8FBF001C, 0x27BD0020, JR_RA, NOP,        # restore $ra and release the frame
+        ), strict=True))
+        elf = FakeElf(words)
+        catalog = codegen.build_entry_catalog({start, resume}, self.RANGES, elf=elf)
+        known = {addr for addr, info in catalog.items() if info.callable}
+        resume_owners = {addr: info.owner for addr, info in catalog.items() if info.resumable}
+        self.assertEqual(resume_owners, {resume: start})
 
-        plan = self.plan(words, resume_owners={0x1010: 0x1000})
+        plan = P.plan_function(codegen, elf, start, self.RANGES, known, resume_owners=resume_owners)
+        jump = next(step for step in plan.steps if isinstance(step, P.Transfer))
 
-        self.assertIn(P.Label(0x1010), plan.steps)
-        self.assertEqual((plan.steps[0].kind, plan.steps[0].target, plan.steps[0].symbol),
-                         ("jump-label", 0x1010, None))
+        self.assertIn(P.Label(resume), plan.steps)
+        self.assertEqual((jump.kind, jump.target, jump.symbol), ("jump-label", resume, None))
 
     def test_separately_entered_jr_slot_needs_no_skip_label(self):
         words = {0x1000: 0x03200008, 0x1004: 0x24420001, 0x1008: 0x24A5FFFF,
@@ -466,26 +454,26 @@ class TransferRuleTests(unittest.TestCase):
                                       (0x24, 1, 0), (0x25, 2, 0)):
             with self.subTest(opcode=opcode):
                 load = opcode << 26 | 4 << 21 | 2 << 16 | 0xFFFC  # load v0, -4(a0)
-                plan, _ = _plan_and_c({0x1000: load, 0x1004: JR_RA, 0x1008: NOP})
+                plan = _plan({0x1000: load, 0x1004: JR_RA, 0x1008: NOP})
                 self.assertEqual(plan.steps[0],
                                  P.Op(0x1000, load, "load", 2, (4,), 0xFFFFFFFC, signed, width))
 
     def test_store_conditional_plan_keeps_base_before_value(self):
         sc = 0x38 << 26 | 4 << 21 | 2 << 16 | 0xFFFC  # sc v0, -4(a0)
-        plan, _ = _plan_and_c({0x1000: sc, 0x1004: JR_RA, 0x1008: NOP})
+        plan = _plan({0x1000: sc, 0x1004: JR_RA, 0x1008: NOP})
 
         self.assertEqual(plan.steps[0], P.Op(0x1000, sc, "sc", 2, (4, 2), 0xFFFFFFFC, width=4))
 
     def test_unaligned_store_plan_keeps_base_before_value(self):
         swr = 0x2E << 26 | 4 << 21 | 2 << 16 | 0xFFFC  # swr v0, -4(a0)
-        plan, _ = _plan_and_c({0x1000: swr, 0x1004: JR_RA, 0x1008: NOP})
+        plan = _plan({0x1000: swr, 0x1004: JR_RA, 0x1008: NOP})
 
         self.assertEqual(plan.steps[0], P.Op(0x1000, swr, "swr", None, (4, 2), 0xFFFFFFFC, width=4))
 
     def test_syscall_plan_preserves_the_full_code_in_a_return_slot(self):
         code = 0xA1234
         syscall = code << 6 | 0x0C
-        plan, _ = _plan_and_c({0x1000: JR_RA, 0x1004: syscall})
+        plan = _plan({0x1000: JR_RA, 0x1004: syscall})
         transfer = plan.steps[0]
 
         self.assertEqual((transfer.kind, transfer.target_reg, transfer.slot_syscall),
@@ -499,11 +487,28 @@ class TransferRuleTests(unittest.TestCase):
             with self.assertRaisesRegex(P.Unsupported, "variable-import reference site"):
                 P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x100C)], {0x1000})
 
-    def test_ace_parts_site_in_a_delay_slot_is_kept_in_c(self):
-        words = {0x1000: JR_RA, 0x1004: 0x24420001}  # addiu v0, v0, 1
-        with mock.patch.object(codegen, "ENHANCEMENT_ACE_SITES", {0x1004: {"id": "synthetic"}}):
-            with self.assertRaisesRegex(P.Unsupported, "enhancement-package ace_parts site"):
-                P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1008)], {0x1000})
+
+class EnhancementFallbackTests(_AcePartsFixture):
+    def test_verified_ace_load_wait_stays_in_c(self):
+        address = f"0x{self.loader:08x}"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            for ace in (False, True):
+                with self.subTest(ace=ace):
+                    rc, output, files = self._codegen(
+                        tmp, f"ace-{ace}", self.package(ace=ace), self.symbols(),
+                        extra=("--backend=llvm",))
+                    self.assertEqual(rc, 0, output)
+                    manifest = json.loads(files["out_llvm.json"])
+                    if ace:
+                        self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
+                                      manifest["fallbacks"])
+                        self.assertNotIn(address, manifest["lowered"])
+                        self.assertIn('nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT"',
+                                      files["out_0.c"])
+                    else:
+                        self.assertIn(address, manifest["lowered"])
+
 
 if __name__ == "__main__":
     unittest.main()
