@@ -11,8 +11,9 @@ use the two bundled homebrew demos. The [setup guide](SETUP.md) has the requirem
 your own disc image.
 
 v0.0.4 is an interim Experimental release of the fixes landed since [v0.0.3](RELEASE_NOTES_v0.0.3.md).
-Qualification of the Windows portable ZIP and the Linux build is pending, along with the gameplay and upgrade
-checks for the frozen candidate.
+The release download is planned as a Windows portable ZIP. On Linux, follow the
+[build-from-source guide](LINUX_DEVELOPMENT.md). Qualification of the ZIP, Linux builds, gameplay and
+upgrades is pending.
 
 ## What's new
 
@@ -109,9 +110,10 @@ checks for the frozen candidate.
   still needs its clean-machine offline check.
   [#3457](https://github.com/Jstar269/Nakagawa-Recomp/pull/3457),
   [#3591](https://github.com/Jstar269/Nakagawa-Recomp/pull/3591)
-- **Linux (Experimental).** Source builds gained relocatable player and demo paths, and the packaging tools
-  can write and audit a Linux tar archive. Qualification of the staged Linux runtime and the extracted
-  archive is pending.
+- **Linux (Experimental).** Source builds gained relocatable player and demo paths. Build from source using
+  the [Linux guide](LINUX_DEVELOPMENT.md). The desktop build and demo launch still need to be qualified on
+  this candidate. The archive writer is available, and a release tarball still needs a complete staged
+  runtime and an audited, tested archive.
   [#3141](https://github.com/Jstar269/Nakagawa-Recomp/pull/3141),
   [#3447](https://github.com/Jstar269/Nakagawa-Recomp/pull/3447)
 
