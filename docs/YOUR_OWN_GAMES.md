@@ -276,10 +276,9 @@ If your game needs a title manifest of its own (a file that describes the game t
 └── <manifest_name>.json
 ```
 
-The player loads every `.json` manifest in this folder when it starts (in
-alphabetical order, up to 8 manifests). The command-line tool `tools/nk_cli.py
-build-package` also looks in this folder, after the titles in the repository.
-It tries all `.json` files there. Keep at most 8 overlays when using both tools.
+At startup, the player loads up to eight valid overlays from this folder in filename order.
+`python tools/nk_cli.py build-package` searches sorted `*.json` candidates in the repository first
+and then in this folder, stopping at the first matching title ID. The build lookup has no eight-overlay cap.
 
 ## Graphics presets
 
@@ -423,9 +422,8 @@ a black screen.
   homebrew. A PSOne Classic is refused as `PSONE_CLASSIC_UNSUPPORTED` and a system software update as
   `FIRMWARE_OUT_OF_SCOPE`. Unsupported programs can also get a more specific reason, such as
   `PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED` or `HOMEBREW_KERNEL_MODE_UNSUPPORTED`. The command-line inspection
-  (`tools/nk_core/iso_inspect.py`) still refuses every package with
-  `PBP_PACKAGE_UNSUPPORTED`; only the package's own `PARAM.SFO` is read to write
-  that sentence.
+  refuses a structurally valid package with `PBP_PACKAGE_UNSUPPORTED` after reading its `PARAM.SFO` for the
+  title and disc ID, or reports a structural error such as `PBP_HEADER_TRUNCATED` for a malformed package.
 - **Encrypted program:** the player decrypts it from your own disc
   ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist
   reports `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with the reason and names
@@ -484,15 +482,19 @@ any command with `--help` for its exact options. The runtime's environment switc
 ### Common conventions
 
 - **Player data folder.** Commands that touch the library, packages or fonts use the player's per-user data
-  folder. Choose another with `--user-data-root <dir>` (`inspect` also accepts `--root`). Open the player on the
-  same folder with `nakagawa_player.exe --user-data-root=<dir>`: its library, packages, settings, logs and
-  saves then all stay in that folder (settings in `config`, saves in `saves`), and the normal profile is left
-  alone. This keeps a second library, for example every disc of a collection under test, apart from the one
-  you play.
+  folder. Choose another with `--user-data-root <dir>` (`inspect` also accepts `--root`). To share that root
+  with the player, choose a directory outside the repository. The CLI refuses a root inside the checkout.
+  Open the player there with `nakagawa_player.exe --user-data-root=<dir>`. Its library, packages, settings,
+  logs and saves then stay in that folder (settings in `config`, saves in `saves`).
 - **Machine-readable output.** Commands that accept `--json` can print their results as JSON. `build-package`
   can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`.
-- **Exit status.** `0` means success. `1` means the command refused or failed. `2` can mean invalid arguments
-  or, for `inspect`, that inspection completed but the disc didn't match a supported profile.
+- **Exit status.** Command-line argument parsing errors return `2`.
+  - `inspect` returns `0` for a completed inspection with a supported disc, `1` when inspection raises an error,
+    and `2` for a completed inspection with `supported: false` in JSON. That includes a disc with no matching
+    profile and a disc whose matching profile fails qualification.
+  - `build-package` returns `0` when the package is ready and `1` for a build failure. It returns `2` if the disc
+    ID is invalid, another build holds the title lock (`BUILD_ALREADY_RUNNING`), or the build lock cannot be opened
+    or set up.
 - **Fail closed.** A step that can't be done correctly stops with a named reason; nothing reports a success it
   didn't achieve.
 
@@ -507,11 +509,11 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs a time-limited bring-up in a private work folder and writes a JSON report that is safe to share; when the run stops at code the game installed at run time, builds again with it, up to `N` rounds ([code capture](DEBUGGING.md)) |
+| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs a time-limited bring-up in a private work folder and writes a local JSON report. When the run stops at code the game installed at run time, builds again with it, up to `N` rounds ([code capture](DEBUGGING.md)) |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary
 
-Game files, keys, decrypted modules and work folders stay on your machine. The only outputs meant for sharing are
-the `bringup` report, which is safe to share, and VRAM PNGs you choose to export; the private inputs behind them are
-never copied into the repository.
+Game files, keys, decrypted modules and work folders stay on your machine. For diagnostics, keep bring-up reports
+and VRAM exports private. The [presentation-media rules](../AGENTS.md#5-private-and-public-boundaries) describe the
+maintainer's exception for curated screenshots and clips.

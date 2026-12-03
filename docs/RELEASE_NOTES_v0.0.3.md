@@ -26,18 +26,17 @@ without naming a cause, and some keep running on a black screen.
 
 ### Ace mode: 60 FPS game logic
 
-- **Hot Shots Tennis at 60 updates a second.** Hot Shots Tennis (UCUS98701, disc version 1.01) now has an
-  enhancement package, so its page offers **Ace**. Ace is Enhanced plus that game's **60 FPS game logic**: the game
-  itself updates 60 times a second instead of 30, with its own timing values rescaled so that it plays at the same
-  speed. Authentic and Enhanced are unchanged, and the switch is off until you choose it. The package
-  ships with Nakagawa ([#2326](https://github.com/Jstar269/Nakagawa-Recomp/pull/2326), [#2357](https://github.com/Jstar269/Nakagawa-Recomp/pull/2357)), is at version 15.0.0-pre1 ([#2362](https://github.com/Jstar269/Nakagawa-Recomp/pull/2362), [#2547](https://github.com/Jstar269/Nakagawa-Recomp/pull/2547)), and the maintainer released
+- **Hot Shots Tennis with a 60 FPS game logic target.** Hot Shots Tennis (UCUS98701, disc version 1.01) now has an
+  enhancement package, so its page offers **Ace**. Ace adds a game logic target of 60 updates per second to Enhanced
+  and rescales the game's 30 Hz timing values to keep the same game speed. Authentic and Enhanced are unchanged, and
+  the switch is off until you choose it. The package ships with Nakagawa ([#2326](https://github.com/Jstar269/Nakagawa-Recomp/pull/2326), [#2357](https://github.com/Jstar269/Nakagawa-Recomp/pull/2357)), is at version 15.0.0-pre1 ([#2362](https://github.com/Jstar269/Nakagawa-Recomp/pull/2362), [#2547](https://github.com/Jstar269/Nakagawa-Recomp/pull/2547)), and the maintainer released
   it from Experimental on 2026-11-12 ([#2521](https://github.com/Jstar269/Nakagawa-Recomp/pull/2521), [#2539](https://github.com/Jstar269/Nakagawa-Recomp/pull/2539)). It is short of a steady 60: on a private full-match route
   with an earlier version of the package (14.0.0-pre1), on a PC that was busy with other work, the game ran at 57.2
   updates a second in the menus, 59.9 on the title screen and 57.1 in a match, with short dips, and no compared
   game event (point winner, the ball's side, the ball's owner) differed from the authentic game. Version 15.0.0-pre1
   adds four sites to it and has not had that full comparison itself
   ([what was measured](ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz), [#1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732)).
-- **LittleBigPlanet at 60 updates a second (Experimental).** LittleBigPlanet (UCUS98744, disc version 2.00 only)
+- **LittleBigPlanet with a 60 FPS game logic target (Experimental).** LittleBigPlanet (UCUS98744, disc version 2.00 only)
   ships with a 60 FPS game logic package, tagged EXPERIMENTAL on the game's page ([#2611](https://github.com/Jstar269/Nakagawa-Recomp/pull/2611), [#1931](https://github.com/Jstar269/Nakagawa-Recomp/issues/1931)). On a private
   route to the start of the first story level, the previous version of the package ran at a median of 60 updates a
   second on a PC that was 16 to 18 % busy with other work, with 1.2 to 1.8 % of level updates running long, in the
@@ -334,10 +333,9 @@ choose **More info** and then **Run anyway**, check that the download is the one
 2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
    `SHA256SUMS.txt` there lists the SHA-256 of every other file in the package.
 3. With the [GitHub CLI](https://cli.github.com/), check that each executable and DLL under `bin\` was
-   built by this repository's release workflow. Each file carries a signed build attestation (SLSA Build
-   Level 2). The GitHub CLI needs you to sign in once first (`gh auth login`). Set `$Commit` to the full commit
-   the release page names (the commit the `v0.0.3` tag points at),
-   then check one file:
+   built by this repository's release workflow. The workflow records the staged files as attestation subjects
+   (SLSA Build Level 2). The GitHub CLI needs you to sign in once first (`gh auth login`). Set `$Commit` to the
+   full commit the release page names (the commit the `v0.0.3` tag points at), then check one file:
 
    ```powershell
    $Commit = '<the 40-character commit from the release page>'
@@ -404,8 +402,9 @@ rehearsal build on 2026-11-14, with the same pinned tools; the release page has 
 ## Updating from v0.0.2
 
 - Unpack v0.0.3 into a new folder. It finds your library, built games, saves and settings in the per-user folders by
-  default. If you use portable mode, copy `portable.txt` and the `data` folder beside the new executable before
-  deleting the old folder ([`SETUP.md`](SETUP.md#portable-mode-portabletxt)).
+  default. In portable mode, copy `portable.txt` and `data` beside the new executable as a backup. Copied library
+  entries can still point into the old install. Re-add affected disc images from paths you plan to keep, then verify
+  that the new library works without the old install before deleting the old folder ([`SETUP.md`](SETUP.md#portable-mode-portabletxt)).
 - Settings > **CHECK FOR UPDATES** in v0.0.2 shows v0.0.3 and links to its release page. v0.0.2 does not download
   it: neither build carries an update-signing key.
 - Games built by v0.0.2 or v0.0.1 are marked as built by an older version of Nakagawa. They still start; building

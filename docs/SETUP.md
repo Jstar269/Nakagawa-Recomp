@@ -59,15 +59,12 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   parts of about 4 MB of C each, and one compiler process peaked at about 530 MB on such a
   part. BUILD PACKAGE budgets 200 bytes of memory per byte of the target chunk size, with
   a minimum of 768 MiB and a maximum of 3 GiB for ordinary chunks. It reserves 2 GiB of
-  available memory for everything else. With 768 MiB jobs and 4.2 GB available it runs
-  two jobs, with 5 GB four and with 7 GB six, so an 8 GB PC compiles several parts at once
-  depending on what else is running. A part larger than the usual size is budgeted at 256
-  bytes per byte once it exceeds 125% of the chunk target, so a build that contains one can run fewer jobs.
-  If less than 2.75 GB is available, even a 768 MiB job exceeds the budget. The build still runs one job
-  and the compiler may fail when memory runs out. If Windows gives
-  no memory reading, the build runs two jobs (one on a PC with a single processor). The
-  figures are in GB as Windows reports them (1024 x 1024 x 1024 bytes). The compiler is the
-  measured limit; the other build steps and the final link are not measured separately.
+  available memory for everything else. With at least six logical CPUs and a 768 MiB budget per job,
+  Balanced selects two jobs at 4.2 GiB available, four at 5 GiB and six at 7 GiB. If the largest generated
+  unit exceeds 125% of the chunk target, the build also estimates 256 bytes of memory per byte of that unit,
+  uncapped, and uses the larger of the two estimates. Below 2.75 GiB available, even a 768 MiB job exceeds
+  the budget beside the reserve, and the compiler may run out of memory. The compiler is the measured limit.
+  The other build steps and the final link are not measured separately.
   Playing a built game needs far less.
 - **Disk space.** The player reads an uncompressed ISO from the path you picked. It stores expanded
   and converted disc images in its data folder (about 1.4 GB for Hot Shots Tennis), with the built game
@@ -79,18 +76,16 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   build takes. Balanced, the default, runs up to eight compile jobs at a time, one per logical
   processor, as far as memory allows. Background runs at most two, with the whole build at low
   priority, so a game you play meanwhile stays smooth and the build takes longer. Fastest runs
-  one per logical processor, as far as memory allows. No speed runs more jobs than the free
-  memory allows. The build screen names the speed, the job count and what limited it, and counts
-  the parts as they finish; the build log names them too. When free memory, a single processor
+  one per logical processor, as far as memory allows. Without an override, every speed still selects one job
+  if no job fits beside the memory reserve. The build screen names the speed, the job count and what limited it,
+  and counts the parts as they finish. The build log names them too. When free memory, a single processor
   or `NK_PACKAGE_JOBS` limits it to one job, the build screen says so and warns that the build will
-  take longer. If Windows gives no memory reading, every speed runs two jobs (one on a PC with a
-  single processor). If the PC does not report its processor count, every speed runs one job
-  and the build screen says nothing about processors. A first build takes several minutes. To
-  choose the job count yourself, set the `NK_PACKAGE_JOBS` environment variable to a number from
-  1 to 8 before starting the player. It overrides the CPU, memory and speed limits on job count,
-  so choose a count your PC has memory for. A Background build stays at low priority, and the
-  build log and screen name the override. `nk_cli.py build-package` takes the
-  same speeds as `--build-speed`.
+  take longer. Without a memory reading, each speed selects two jobs, or one if the logical CPU count is one or unknown.
+  An unknown CPU count also gives one job when memory is known. A first build takes several minutes.
+  To choose the job count yourself, set the `NK_PACKAGE_JOBS` environment variable before starting the player.
+  The planner clamps integer overrides to 1–8 and uses that count in place of the CPU, memory and speed limits,
+  so choose a count your PC has memory for. A Background build stays at low priority, and the build log and
+  screen name the override. `nk_cli.py build-package` takes the same speeds as `--build-speed`.
 - **Enhanced options page.** The shared Graphics preset and Play mode stay above six tabs: Picture, Motion, Sound,
   Controls, On-screen and Advanced. The same tabs appear on the library and each game's Enhanced options page. Each
   option is one row with all of its values. Up and Down move from row to row, Left and Right change the focused
@@ -221,8 +216,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1022-unclipped-sas-mixes-through-a-true-peak-limiter-peaklimit).
 - **Where your data lives.** By default, imported discs and built games are in the per-user data folder
   (`%LOCALAPPDATA%\Nakagawa\data` on Windows), with saves and settings in sibling folders. An update unpacks into
-  a new folder and leaves these folders alone. If you use [portable mode](#portable-mode-portabletxt), copy your
-  data to the new version before deleting the old release folder. A fresh install keeps its settings, data and saves
+  a new folder and leaves these folders alone. If you use [portable mode](#portable-mode-portabletxt), follow the
+  copy and verification steps there before removing the old release. A fresh install keeps its settings, data and saves
   in one `Nakagawa` folder: `%LOCALAPPDATA%\Nakagawa` on Windows, `$XDG_DATA_HOME/Nakagawa` (else
   `~/.local/share/Nakagawa`) on Linux, and `~/Library/Application Support/Nakagawa` on macOS. Linux keeps
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
@@ -372,8 +367,8 @@ picture cannot be written after the list changed, the list is put back and the f
 put back, its saved copy is kept and named. Nakagawa never removes a shortcut or the pictures it copied.
 
 **Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy of the development version (`main`), **CHECK FOR UPDATES** only looks for a newer release; downloading its ZIP and installing it are two more clicks. Installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
-one. Your data is in the per-user folders below, so the new version finds it. Delete the old folder when you
-are done with it.
+one. The new version finds the default per-user folders. In portable mode, follow the
+[copy and verification steps](#portable-mode-portabletxt) before deleting the old folder.
 
 **Uninstall the program.**
 
@@ -381,19 +376,22 @@ are done with it.
   copy the data folder out first if you want to keep it. Per-user data and shortcuts outside the ZIP's folder stay in place.
 - A folder made by `tools/stage_install.py --dest`: run
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
-  `bin\`, `source\`, the icon, the install marker and the shortcuts and desktop entries it recorded, and it
-  skips any recorded path it would not have written itself. It never reads or deletes the per-user folders,
-  and keeps files outside the managed entries. Move any files you added inside managed directories such as
+  managed entries such as `bin\`, `source\`, the icon and the shortcuts and desktop entries it recorded, and it
+  skips any recorded path it would not have written itself. It keeps the install marker whenever it preserves
+  portable data or a portable marker (including from `bin.old`). Otherwise it removes the install marker. It never
+  reads or deletes the per-user folders, and keeps files outside the managed entries. Move any files you added inside managed directories such as
   `bin\` or `source\` before uninstalling.
 - In [portable mode](#portable-mode-portabletxt), the staged install's uninstall command keeps `bin\data` and
   `bin\portable.txt`. Delete the data folder separately when you want it gone.
 
-**What stays after an uninstall, and how to remove it.** Game and player data are under
-`%LOCALAPPDATA%\Nakagawa` (or the `data` folder in portable mode, or the folder given with `--user-data-root`):
+**What stays after an uninstall, and how to remove it.** The table shows the default Windows layout under
+`%LOCALAPPDATA%\Nakagawa`. In portable mode or with `--user-data-root`, the chosen folder is the data root
+itself, with `cache`, `saves`, `config` and `logs` inside it. In every layout, **Settings > Build tools and cache**
+can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 
 | Folder | Holds | To remove it |
 | --- | --- | --- |
-| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. **Settings > Build tools and cache** can clear the shared library cache under `data/cache/shared-libraries/`. |
+| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
 | `saves/` | each game's Memory Stick folder | **Remove from library** keeps it unless you tick the saves (it backs them up first); otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
@@ -850,11 +848,12 @@ For titles requiring a title manifest overlay, place the manifest JSON files in:
 └── <manifest_name>.json
 ```
 
-On start-up, `nakagawa_player.exe` automatically scans `<user data>/manifests` and loads every `*.json` file as an overlay in alphabetical filename order (via `nk_title_manifest_load_overlay_dir`, capped at `NK_MANIFEST_MAX_OVERLAYS` = 8). Any malformed or skipped files are reported to stderr.
+At startup, `nakagawa_player.exe` scans `<user data>/manifests` in filename order and loads up to eight valid overlays.
+It reports malformed and skipped files to stderr.
 
-`python tools/nk_cli.py build-package` searches `assets/titles` first and then `<user data>/manifests` without
-command-line overlay arguments. Keep the folder within the player's eight-overlay limit if you use both the player
-and the CLI. The Python loader walks all `.json` files in that folder.
+`python tools/nk_cli.py build-package` searches `assets/titles` first and then `<user data>/manifests`, looking at
+sorted `*.json` candidates in each folder until it finds the first matching title ID. The build lookup has no
+eight-overlay cap.
 
 ### Windows installer (`Setup.exe`)
 
@@ -886,8 +885,8 @@ an entry under Apps & features. It makes no network call.
 
 ### Portable mode (`portable.txt`)
 
-By default every per-user folder lives under the per-user data root (on Windows,
-`%LOCALAPPDATA%\Nakagawa\data`). To keep the library, saves, settings, logs, cache and downloads
+By default on Windows, `config`, `saves`, `cache` and `logs` are siblings of `data` under
+`%LOCALAPPDATA%\Nakagawa`. To keep the library, saves, settings, logs, cache and downloads
 beside the program instead, for a USB stick, a handheld PC or two versions that must not share
 settings, create an empty file named `portable.txt` in the same folder as `nakagawa_player.exe`.
 
@@ -904,8 +903,10 @@ settings, create an empty file named `portable.txt` in the same folder as `nakag
   `portable.txt` to go back to the per-user root; the two data folders are separate and neither is
   moved or deleted.
 - **About** shows the data folder in use and says when it is the portable one.
-- Updating: unpack the new version, then copy `portable.txt` and the `data` folder beside the new
-  program. Nakagawa does not move or delete the old folder.
+- When updating, unpack the new version and copy `portable.txt` and `data` beside the new program as a backup.
+  The copied library can still point into the old install. Re-add affected images from the paths you plan to
+  keep. Re-adding can preserve the old staging path, so verify that both disc images and staged inputs resolve
+  outside the old install before deleting the old folder.
 
 ### Start a game from another launcher
 
@@ -917,12 +918,14 @@ for supported contracts and how changes are announced.
 - **Program:** `bin\nakagawa_player.exe` inside the unpacked release ZIP
   (`nakagawa-recomp-<version>-windows-x64.zip`).
 - **A game already in your library:** `nakagawa_player.exe --launch-title=<disc ID>`, for example
-  `--launch-title=ULUS10041` (or `<disc ID>:<SHA-1>` to name one disc image). No launcher window opens; the player
-  waits for the game and passes its exit code on. **Add to Steam** writes this form for you.
+  `--launch-title=ULUS10041`. If several images share the disc ID, the player refuses a bare ID. Use
+  `<disc ID>:<SHA-1>` to select the image, or choose **Add to Steam** on that game's page to create an
+  image-specific shortcut. No launcher window opens. The player waits for the game and passes its exit code on.
 - **A disc image the front-end hands over:** `nakagawa_player.exe --iso=<path> --launch-now`. For a supported title
-  with a usable runtime, the player adds the image to your library if needed and starts the game. For an
-  experimental title, add and build it in the library first, then start it with `--launch-title`.
-  Without `--launch-now` the launcher window opens (`--stage` adds the image first; `--stage-only` adds it and exits).
+  with a usable runtime, the player adds the image to your library if needed and starts the game.
+  Experimental discs are refused by `--launch-now`. Add and build them through the library before starting them
+  with `--launch-title`. For supported discs, `--stage` opens the staging wizard and `--stage-only` stages the
+  image and exits.
 - **Spaces in a path:** quote the whole path in the front-end's template, as in `--iso "<path>"` or
   `"--iso=<path>"`. Every option that takes a value accepts `--name=value` or `--name value`, so either
   spelling works; a value cannot itself start with `--`.
@@ -1799,9 +1802,10 @@ page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
-copy `portable.txt` and `data` beside the new executable. The player checks when asked or once at startup if
-**Check at start** is on. A manual check failure shows one "Couldn't Reach GitHub" card, and a failed startup
-check stays in the developer log. The release ZIP has no build-provenance attestation of its own yet.
+follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
+The player checks when asked or once at startup if **Check at start** is on. A failed manual check shows
+the reason on the Updates page. A failed startup check is recorded in the developer log. The release ZIP
+has no build-provenance attestation of its own yet.
 The signed checksum is what ties the download to the project.
 
 There is no telemetry or crash upload. The `network_mode` entry in

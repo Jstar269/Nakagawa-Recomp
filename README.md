@@ -73,9 +73,9 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
 
 - **A native Windows program per game.** The game's code is translated once, before you play, so a package can
   change the game's own code when it is built.
-- **60 FPS game logic.** Ace, an opt-in mode, adds one such package: the game's own logic updates 60 times a second
-  instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It ships for Hot Shots
-  Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes are unchanged
+- **60 FPS game logic.** Ace, an opt-in mode, adds a package that targets 60 updates per second for the game's own
+  logic and rescales its 30 Hz timings to keep the same game speed. It ships for Hot Shots Tennis, short of a steady
+  60, and as Experimental for LittleBigPlanet. The other modes are unchanged
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
 - **Ultrawide for 3D scenes.** On a screen wider than 16:9, the Widescreen option shows more of a game's 3D scene;
   objects a game skips off screen can pop in at the edges, and it can't be combined with Smooth motion.
@@ -117,10 +117,10 @@ has screenshots of Enhanced mode.
 
 v0.0.3 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
-Smooth motion and Widescreen. **Ace** mode is Enhanced plus a game's own 60 FPS game logic: it ships for Hot Shots
-Tennis, and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose
-it, and Authentic and Enhanced are unchanged by it. In the development version (`main`), *PAC-MAN Championship
-Edition* plays a game in each of its six modes and *Super Stardust Portable* reaches gameplay on its first planet;
+Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of 60 updates per second to
+Enhanced. It ships for Hot Shots Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only).
+Ace is off until you choose it. Authentic and Enhanced are unchanged by it. In the development version (`main`),
+*PAC-MAN Championship Edition* plays a game in each of its six modes and *Super Stardust Portable* reaches gameplay on its first planet;
 fifteen more games have rows of their own in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). In an automated test
 of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay, some
 of those fifteen among them, though none of them is playable yet
@@ -190,8 +190,9 @@ The ZIP isn't code-signed, so Windows may warn you the first time. The
 [how to check the download](docs/RELEASE_NOTES_v0.0.3.md#checking-your-download).
 
 **Updating from v0.0.2 or v0.0.1:** extract v0.0.3 into a new folder. It finds your per-user library, saves and
-settings. If you use [portable mode](docs/SETUP.md#portable-mode-portabletxt), copy `portable.txt` and `data` beside
-the new executable.
+settings. In [portable mode](docs/SETUP.md#portable-mode-portabletxt), copy `portable.txt` and `data` beside the new
+executable as a backup. Copied entries can still point into the old install. Re-add any affected disc images from
+paths you plan to keep, then verify that the new library works without the old install before deleting the old folder.
 **Rebuild all** in the library rebuilds the games an older version built. **CHECK FOR UPDATES** (Settings > Updates)
 asks GitHub for a newer version when you select it and links to its release page.
 

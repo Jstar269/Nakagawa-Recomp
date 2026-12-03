@@ -107,11 +107,10 @@ For an ordinary change their bytes stay the same. Add `CONTRIB_REFRESH_CHECK=--c
 
 This is a convenience, not an authority. It cannot see the private trusted ledger, so it cannot see
 historical frozen debt or a changed executable path with no public entry, and it never invents a
-claim. The maintainer's **Trusted provenance attestation** re-derives both files from the private
-authority at landing, and that re-derivation — not this target — is what admits your change. If
-**Trusted provenance attestation** or the publication-safety step in **Hygiene and security**
-reports a provenance mismatch the refresh did not resolve, a maintainer refreshes those files on
-your branch.
+claim. The maintainer's **Trusted provenance attestation** uses the private authority to verify the public
+provenance controls for the exact candidate at landing. If **Trusted provenance attestation** or the
+publication-safety step in **Hygiene and security** reports a provenance mismatch the refresh did not resolve,
+a maintainer refreshes those files on your branch.
 
 ### New test files
 
