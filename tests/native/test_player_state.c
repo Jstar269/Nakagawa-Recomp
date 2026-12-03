@@ -2045,7 +2045,12 @@ static int repeat_launch_child_mode(void) {
             fclose(existing);
         }
     }
-    FILE *report = fopen(report_path, "wb");
+    /* The parent polls for the report while this child is running. Publish it
+       after the stream closes so the reader sees every field. */
+    char pending_report[NK_MAX_PATH * 2 + sizeof(".tmp")];
+    int pending_size = snprintf(pending_report, sizeof(pending_report), "%s.tmp", report_path);
+    if (pending_size < 0 || (size_t)pending_size >= sizeof(pending_report)) return 3;
+    FILE *report = nk_fopen_utf8(pending_report, "wb");
     if (!report) return 3;
     int ok = fprintf(report, "SR_MEMSTICK=%s\nMARKER_PRESENT=%d\n",
                      (memstick && *memstick) ? memstick : "<unset>",
@@ -2071,7 +2076,10 @@ static int repeat_launch_child_mode(void) {
                            claims && *claims ? claims : "<unset>") >= 0;
     }
     if (fclose(report) != 0) ok = 0;
-    if (!ok) return 4;
+    if (!ok || nk_rename_utf8(pending_report, report_path) != 0) {
+        (void)nk_remove_utf8(pending_report);
+        return 4;
+    }
     /* Runtime output: the launch sends stdout and stderr to the boot-event
        file, which the player keeps as logs/game-<disc>-last.txt (#1303). */
     printf("synthetic runtime stdout marker_present=%d\n", marker_present ? 1 : 0);
@@ -17764,8 +17772,13 @@ static void test_memstick_stock_entry(const char *self) {
     }
     memstick_old_files_unchanged(old, 4u);
     assert(run_log_contains(left, "not a folder, and changed"));
-    for (int i = 0; i < 200 && nk_platform_path_missing(report); ++i) memstick_pause();
     RepeatLaunchReport observed = read_repeat_launch_report(report);
+    /* Wait for a readable report before checking its contents. The file name
+       can appear before the reader can open it on Windows. */
+    for (int i = 0; i < 200 && !observed.valid; ++i) {
+        memstick_pause();
+        observed = read_repeat_launch_report(report);
+    }
     char claims[NK_MAX_PATH];
     assert(nk_memstick_claims_file(saves, game.disc_id, claims));
     assert(observed.valid && strcmp(observed.memstick, paths.stick) == 0);
