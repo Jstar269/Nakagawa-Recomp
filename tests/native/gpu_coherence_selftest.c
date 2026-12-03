@@ -118,6 +118,39 @@ static int set_env(const char *name, const char *value) {
 #endif
 }
 
+/* Is the Khronos validation layer installed? `--validation` asks before it turns the layer on,
+ * because sdl3vk_init refuses to start when the layer was asked for and is missing. */
+static int validation_layer_installed(void) {
+    uint32_t n = 0;
+    if (vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS || n == 0u) return 0;
+    VkLayerProperties *lp = (VkLayerProperties *)calloc(n, sizeof *lp);
+    if (!lp) return 0;
+    int have = 0;
+    const VkResult vr = vkEnumerateInstanceLayerProperties(&n, lp);
+    for (uint32_t i = 0; (vr == VK_SUCCESS || vr == VK_INCOMPLETE) && i < n && !have; i++)
+        have = strcmp(lp[i].layerName, "VK_LAYER_KHRONOS_validation") == 0;
+    free(lp);
+    return have;
+}
+
+/* A run under the validation layer (SR_VULKAN_VALIDATION, which `--validation` sets) fails when the
+ * layer reported an error: a message that only prints leaves a run "green" with undefined behaviour
+ * in it, and standing messages hide new ones (#3479). The count is the process's, so it is read
+ * after the renderer and the instance are gone and includes what their teardown reported. With the
+ * layer off the count is 0 and nothing is printed. */
+static int validation_clean(void) {
+    const char *on = getenv("SR_VULKAN_VALIDATION");
+    if (!on || !on[0] || atoi(on) == 0) return 1;
+    const int errors = sdl3vk_validation_error_count();
+    if (errors != 0) {
+        fprintf(stderr, "gpu coherence selftest: FAIL the Vulkan validation layer reported %d error(s) "
+                "(the [VulkanValidation] lines above)\n", errors);
+        return 0;
+    }
+    puts("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error");
+    return 1;
+}
+
 /* `--scale N`, `--case NAME`, `--readback-full 1` and `--gpu-timestamps VALUE|unset` set SR_GPU_SCALE,
  * SR_GPU_COHERENCE_CASE, SR_GPU_READBACK_FULL and SR_GPU_TIMESTAMPS before the backend starts;
  * `--twin 1|native` and `--twin-ref PATH` set SR_GPU_TWIN_COLOR (the host twin, #2050) and
@@ -154,10 +187,16 @@ static int set_env(const char *name, const char *value) {
  * launch line's key, and no variable turns it on. In the texture scaling build the line always
  * carries texscale (2 unless `--tex-scale` names another) and smart2d=on; in the coherence build
  * the soft-shadow, twin, depth and supersampling lines carry texscale=N when it is given.
+ * `--validation` runs the leg under the Khronos validation layer with synchronization validation on
+ * (SR_VULKAN_VALIDATION=1 and the layer's own VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true), where a
+ * reported error fails the run (validation_clean); a machine without the layer prints a SKIP line
+ * and runs nothing; it also turns on the layer's shader-access heuristic unless the shell set
+ * VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC. SR_VULKAN_VALIDATION from the shell is
+ * held to the same rule, with the layer settings the shell chose.
  * Recipes pass arguments, not a `VAR=value` prefix, which cmd.exe does not accept. */
 int main(int argc, char **argv) {
     int twin_arg = 0, twin_key = 0, twin_key_on = 0, authentic = 0, repl_only = 0, pcache_arg = 0, depth_arg = 0;
-    int ssaa_arg = 0, ssaa_expect = 0, scene_hash = 0, tex_scale_arg = 0, init_fail = 0;
+    int ssaa_arg = 0, ssaa_expect = 0, scene_hash = 0, tex_scale_arg = 0, init_fail = 0, validation_arg = 0;
     char tex_scale_key[24] = "";   /* ";texscale=N" for the Ace line, or "" */
     unsigned long long ssaa_budget_mb = 0;
     unsigned ssaa_dim = 0;
@@ -176,6 +215,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(argv[i], "--authentic") == 0) { authentic = 1; continue; }
+        if (strcmp(argv[i], "--validation") == 0) { validation_arg = 1; continue; }
         if (strcmp(argv[i], "--init-fail") == 0) { init_fail = 1; continue; }
         if (strcmp(argv[i], "--scene-hash") == 0) { scene_hash = 1; continue; }
         if (strcmp(argv[i], "--glyphs") == 0) {
@@ -263,6 +303,25 @@ int main(int argc, char **argv) {
         }
     }
     if (!set_env("SR_GPU_PIPELINE_CACHE", pcache_arg ? "on" : "off")) return 2;
+    if (validation_arg) {
+        if (!validation_layer_installed()) {
+            puts("gpu coherence selftest: SKIP --validation: VK_LAYER_KHRONOS_validation is not installed, so "
+                 "this leg checked nothing");
+            return 0;
+        }
+        if (!set_env("SR_VULKAN_VALIDATION", "1") || !set_env("VK_KHRONOS_VALIDATION_VALIDATE_SYNC", "true")) return 2;
+        /* The layer's newer releases (SDK 1.4.363) check what a draw reads through its descriptors,
+         * the sampled render targets of #3479 among them, only with the shader-access heuristic,
+         * which the FSR 3 selftests turn on too (fsr3_pass_selftest.c); 1.3.275 checks those reads
+         * by default and has no such setting. So a `--validation` leg turns it on, unless the shell
+         * set it (false compares with the layer's default). A run under SR_VULKAN_VALIDATION from
+         * the shell keeps what the shell chose: on the SDK layer the heuristic also reports the
+         * interlock path's draws writing the target's storage image, which the fragment shader
+         * interlock orders (docs/DEBUGGING.md). */
+        static const char heuristic[] = "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC";
+        const char *set = getenv(heuristic);
+        if ((!set || !set[0]) && !set_env(heuristic, "true")) return 2;
+    }
     (void)repl_only;   /* read only in the texture scaling build */
     (void)scene_hash;  /* read only in the sharp game text build */
     (void)glyphs_key;
@@ -391,7 +450,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         puts("gpu coherence selftest: PASS init-fail a failed init confirmed no Ace part and released every object");
-        return 0;
+        return validation_clean() ? 0 : 1;
     }
     if (!sdl3vk_init("Nakagawa GPU coherence selftest")) {
         fprintf(stderr, "gpu coherence selftest: SKIP (Vulkan initialization unavailable)\n");
@@ -453,6 +512,7 @@ int main(int argc, char **argv) {
     gegpu_shutdown();
     sdl3vk_shutdown();
     free(arena);
+    if (!validation_clean()) ok = 0;
     if (!ok) return 1;
 #if defined(SR_GPU_MIPS_SELFTEST)
     puts("gpu mips selftest: OK");
