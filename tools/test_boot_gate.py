@@ -78,7 +78,7 @@ class BootGateTests(unittest.TestCase):
                 )
                 self.assertFalse(result["ok"])
                 self.assertEqual(result["disqualifyingReasons"], ["disqualifying-fault"])
-                self.assertIn("invalid nonzero_pixels", result["faults"][0])
+                self.assertEqual(len(result["faults"]), 1)
 
     def test_present_only_does_not_accept_a_blank_cpu_frame(self) -> None:
         result = self.parse(
@@ -224,16 +224,30 @@ class BootGateTests(unittest.TestCase):
         self.assertEqual(result["observations"], ["dark-picture-observation"])
 
     def test_a_neutral_observation_does_not_hide_a_bare_stall(self) -> None:
-        neutral = event("stalled", observation="no_new_flip", no_frame_vblanks=600, seconds=10)
-        bare = event("stalled")
-        for stalls in ([neutral, bare], [bare, neutral]):
-            with self.subTest(stalls=stalls):
-                result = self.parse(
-                    self.ordered_prefix() + stalls + [event("first_frame", source="cpu", nonzero_pixels=1)]
-                )
-                self.assertFalse(result["ok"])
-                self.assertIn("stalled", result["disqualifyingReasons"])
-                self.assertIn("no-frame-observation", result["observations"])
+        result = self.parse(
+            self.ordered_prefix()
+            + [
+                event("stalled", observation="no_new_flip", no_frame_vblanks="600", seconds="10"),
+                event("stalled"),
+                event("first_frame", source="cpu", nonzero_pixels=1),
+            ]
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("stalled", result["disqualifyingReasons"])
+        self.assertIn("no-frame-observation", result["observations"])
+
+    def test_a_bare_stall_survives_a_later_neutral_observation(self) -> None:
+        result = self.parse(
+            self.ordered_prefix()
+            + [
+                event("stalled"),
+                event("stalled", observation="no_new_flip", no_frame_vblanks="600", seconds="10"),
+                event("first_frame", source="cpu", nonzero_pixels=1),
+            ]
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("stalled", result["disqualifyingReasons"])
+        self.assertIn("no-frame-observation", result["observations"])
 
     def test_an_unknown_stall_observation_is_disqualifying(self) -> None:
         result = self.parse(

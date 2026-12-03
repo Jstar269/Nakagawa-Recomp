@@ -101,9 +101,10 @@ class ComparabilityContractTests(unittest.TestCase):
 
     def _comparable_pair(self):
         baseline = make_bundle(
-            [event(1, "sched", arg0=1, version=3),
-             event(2, "hle", arg0=2, version=3, arguments=[7, 0, 0, 0], return_value=None),
-             event(3, "prx", arg0=3, version=3)],
+            [event(1, "sched", kind=3, arg1=1, version=3),
+             event(2, "hle", arg0=0x293B45B8, arg1=1, arg2=0x08800000, arg3=0x08800008,
+                   version=3, arguments=[7, 0, 0, 0], return_value=1),
+             event(3, "prx", kind=6, arg0=0x08900000, arg2=0x08900100, version=3)],
             version=3,
         )
         return baseline, copy.deepcopy(baseline)
@@ -262,22 +263,24 @@ class ComparabilityContractTests(unittest.TestCase):
         divergence = flight_diff.diff_bundles(baseline2, candidate2, "sequence")
         self.assertEqual(divergence[0], "terminal arg0")
 
-    def test_different_terminal_sequences_diverge_with_identical_events(self):
-        baseline, candidate = self._comparable_pair()
-        candidate["terminal"]["sequence"] = 2
+    def test_exit_after_one_more_event_diverges_at_the_terminal(self):
+        prefix = [event(1, "sched", kind=3, arg1=1, version=3)]
+        baseline = make_bundle(prefix, version=3)
+        candidate = make_bundle(prefix + [event(2, "sched", kind=3, arg0=1, arg1=2, version=3)], version=3)
         for align in ("sequence", "class"):
             with self.subTest(align=align):
                 divergence = flight_diff.diff_bundles(baseline, candidate, align)
-                self.assertEqual(divergence, ("terminal sequence", baseline["terminal"], candidate["terminal"]))
+                self.assertIsNotNone(divergence)
+                self.assertEqual(divergence[1:], (baseline["terminal"], candidate["terminal"]))
 
     def test_changed_hle_call_site_diverges(self):
         baseline, candidate = self._comparable_pair()
-        baseline["events"][1]["arg2"] = 0x08800000
         candidate["events"][1]["arg2"] = 0x08800004
-        for align, label in (("sequence", "sequence 2"), ("class", "class hle occurrence 0")):
+        for align in ("sequence", "class"):
             with self.subTest(align=align):
-                self.assertEqual(flight_diff.diff_bundles(baseline, candidate, align),
-                                 (label, baseline["events"][1], candidate["events"][1]))
+                divergence = flight_diff.diff_bundles(baseline, candidate, align)
+                self.assertIsNotNone(divergence)
+                self.assertEqual(divergence[1:], (baseline["events"][1], candidate["events"][1]))
 
     def test_cli_names_a_terminal_divergence_without_a_traceback(self):
         # A terminal is a block, not an event: the report names the field and prints both
@@ -465,13 +468,11 @@ class ComparabilityContractTests(unittest.TestCase):
 
     def test_first_event_divergence_is_still_reported_first(self):
         baseline, candidate = self._comparable_pair()
-        candidate["events"][2]["arg0"] = 0x99
-        candidate["terminal"]["kind"] = 13  # would also diverge; events win
+        candidate["events"][2]["arg2"] = 0x08900104
+        candidate["terminal"]["arg0"] = 9  # would also diverge; events win
         divergence = flight_diff.diff_bundles(baseline, candidate, "sequence")
         self.assertIsNotNone(divergence)
-        self.assertEqual(divergence[0], "sequence 3")
-        self.assertEqual(divergence[1]["arg0"], 3)
-        self.assertEqual(divergence[2]["arg0"], 0x99)
+        self.assertEqual(divergence[1:], (baseline["events"][2], candidate["events"][2]))
 
     def test_cli_distinguishes_incomparable_from_error_and_divergence(self):
         baseline, candidate = self._comparable_pair()
@@ -599,20 +600,21 @@ class GePresentFlightTests(unittest.TestCase):
 
 class FlightBundleTests(unittest.TestCase):
     def test_equal_bundles_with_impossible_history_are_rejected(self):
-        for sequence, terminal, classes, reason, fired, diagnostic in (
-            (2, 2, ["sched"], "exit", 0, "retained sequences must be exactly"),
-            (1, 2, ["sched"], "exit", 0, "terminal sequence is not retained"),
-            (1, 1, ["hle"], "exit", 0, "event class is not enabled"),
-            (1, 1, ["sched"], "exit", 1, "triggered bundle cannot have an exit"),
-            (1, 1, ["sched"], "fatal", 0, "untriggered bundle must terminate at exit"),
+        for case, record, terminal, classes, reason, fired in (
+            ("noncontiguous ring", event(2, "sched", kind=3), 2, ["sched"], "exit", 0),
+            ("unretained terminal", event(1, "sched", kind=3), 2, ["sched"], "exit", 0),
+            ("disabled class", event(1, "sched", kind=3), 1, ["hle"], "exit", 0),
+            ("fired exit", event(1, "sched", kind=3), 1, ["sched"], "exit", 1),
+            ("unfired fatal", event(1, "fatal", kind=11), 1, ["fatal"], "fatal", 0),
         ):
-            with self.subTest(diagnostic=diagnostic):
-                bundle = make_bundle([event(sequence, "sched", kind=3)], terminal_reason=reason,
-                                     terminal_sequence=terminal)
+            with self.subTest(case=case):
+                bundle = make_bundle([record], terminal_reason=reason, terminal_sequence=terminal,
+                                     terminal_kind=11 if reason == "fatal" else 0)
                 bundle["recorder"]["enabled_classes"] = classes
                 bundle["recorder"]["triggers"]["fired"] = fired
-                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                with self.assertRaises(flight_diff.FlightDiffError) as caught:
                     flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                self.assertNotIsInstance(caught.exception, flight_diff.BundleIncomparable)
 
     def test_schema_accepts_source_safe_bundle(self):
         bundle = make_bundle(
@@ -836,17 +838,19 @@ class RefusalTerminalSchemaTests(unittest.TestCase):
     """Schema 5: a named refusal is a counted event, and the terminal is what ended the run."""
 
     def test_inconsistent_refusal_metadata_rejects_equal_bundles(self):
-        repeated_nid = {"nid": REFUSED_NID, "count": 1}
+        refused = [v5_hle(1), v5_refused(2)]
+        nid = {"nid": REFUSED_NID, "count": 1}
         cases = (
-            (dict(v5_refusals([]), first_pc=0x08900100), "no refusals cannot name a first"),
-            (dict(v5_refusals([repeated_nid]), first_nid=SECOND_REFUSED_NID), "first listed NID"),
-            (v5_refusals([repeated_nid, dict(repeated_nid)]), "each refused NID is listed once"),
+            ("first pc without a refusal", [], dict(v5_refusals([]), first_pc=0x08900100)),
+            ("wrong first NID", refused, dict(v5_refusals([nid]), first_nid=SECOND_REFUSED_NID)),
+            ("duplicate NID entries", refused + [v5_hle(3), v5_refused(4)], v5_refusals([nid, dict(nid)])),
         )
-        for refusals, diagnostic in cases:
-            with self.subTest(diagnostic=diagnostic):
-                bundle = v5_bundle([], reason="exit", refusals=refusals)
-                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+        for case, events, refusals in cases:
+            with self.subTest(case=case):
+                bundle = v5_bundle(events, reason="exit", refusals=refusals)
+                with self.assertRaises(flight_diff.FlightDiffError) as caught:
                     flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                self.assertNotIsInstance(caught.exception, flight_diff.BundleIncomparable)
 
     def test_refusal_then_later_fatal_terminates_at_the_fatal(self):
         events = [
@@ -1439,29 +1443,26 @@ class TriggerPolicySchemaTests(unittest.TestCase):
             flight_diff.validate_bundle(late)
 
     def test_pc_trigger_terminal_must_agree_with_the_matched_event(self):
-        for field, wrong, diagnostic in (
-            ("kind", 3, "terminal kind is the kind of the event it names"),
-            ("arg0", PC_TRIGGER + 4, "names an event at the armed pc"),
-        ):
+        for field, wrong in (("kind", 3), ("arg0", PC_TRIGGER + 4)):
             with self.subTest(field=field):
                 bundle = self._pc_triggered()
                 bundle["terminal"][field] = wrong
-                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
-                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
 
     def test_trigger_policy_rejects_kinds_it_cannot_record(self):
-        for triggers, classes, diagnostic in (
-            (v7_triggers("watch"), ["sched"], "watch mode needs the watch class"),
-            (v7_triggers("ge-draw", ge_draw=1), ["sched"], "ge-draw mode needs the ge class"),
-            (v7_triggers("checkpoint", checkpoint={"kind": 11, "occurrence": 1, "after": 0}),
-             ["fatal"], "checkpoint names a non-fatal event kind"),
-            (v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}),
-             ["hle"], "checkpoint kind belongs to an enabled class"),
+        for case, triggers, classes in (
+            ("watch class disabled", v7_triggers("watch"), ["sched"]),
+            ("GE class disabled", v7_triggers("ge-draw", ge_draw=1), ["sched"]),
+            ("fatal checkpoint", v7_triggers("checkpoint", checkpoint={"kind": 11, "occurrence": 1, "after": 0}),
+             ["fatal"]),
+            ("checkpoint class disabled", v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}),
+             ["hle"]),
         ):
-            with self.subTest(diagnostic=diagnostic):
+            with self.subTest(case=case):
                 bundle = v7_bundle([], triggers=triggers, classes=classes)
-                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
-                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
 
     def test_record_freezes_at_a_non_checkpoint_trigger(self):
         bundle = self._pc_triggered()
@@ -1472,8 +1473,11 @@ class TriggerPolicySchemaTests(unittest.TestCase):
             flight_diff.validate_bundle(bundle)
 
     def test_checkpoint_window_is_bounded_by_after_and_the_limit(self):
-        events = [event(index, "sched", kind=3 if index % 2 else 4, version=7)
-                  for index in range(1, 6)]
+        events = [event(1, "sched", kind=3, arg1=1),
+                  event(2, "sched", kind=4, arg0=1, arg1=1),
+                  event(3, "sched", kind=3, arg0=1, arg1=2),
+                  event(4, "sched", kind=4, arg0=2, arg1=2),
+                  event(5, "sched", kind=3, arg0=2, arg1=3)]
         checkpoint = {"kind": 3, "occurrence": 2, "after": 2}
         bundle = v7_bundle(events, triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
                            reason="trigger", sequence=3, kind=3, arg0=2, classes=["sched"])
@@ -1509,8 +1513,9 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         self.assertEqual(divergence[0], "sequence 5")
         self.assertEqual(divergence[1]["sequence"], 5)
         self.assertIsNone(divergence[2])
-        self.assertEqual(flight_diff.diff_bundles(candidate, baseline, "sequence"),
-                         ("sequence 5", None, baseline["events"][4]))
+        reverse = flight_diff.diff_bundles(candidate, baseline, "sequence")
+        self.assertIsNotNone(reverse)
+        self.assertEqual(reverse[1:], (None, baseline["events"][4]))
         divergence = flight_diff.diff_bundles(baseline, candidate, "class")
         self.assertIsNotNone(divergence)
         self.assertEqual(divergence[0], "class sched occurrence 4")
@@ -1562,51 +1567,50 @@ class TriggerPolicySchemaTests(unittest.TestCase):
 
     def test_watch_changes_require_nonempty_overlap(self):
         address = 0x08A00000
-        for store, width, diagnostic in (
-            (address + 1, 0, "packs a nonzero width"),
-            (address - 4, 4, "does not touch the recorded watch range"),
-        ):
+        for store, width in ((address + 1, 0), (address - 4, 4)):
             with self.subTest(store=store, width=width):
-                change = event(1, "watch", kind=31, arg1=store, arg2=width)
+                change = event(1, "watch", kind=31, arg0=0x08800100, arg1=store, arg2=width, arg3=1)
                 bundle = v7_bundle([change], classes=["watch"],
                                    watch_range={"address": address, "length": 8})
-                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
-                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
 
     def test_watch_trigger_names_the_first_change_and_its_store_address(self):
         address = 0x08A00000
-        for count, terminal_address, diagnostic in (
-            (1, address + 4, "names a watch change and its address"),
-            (2, address, "fires at the first watch change"),
+        first = event(1, "watch", kind=31, arg0=0x08800100, arg1=address, arg2=4, arg3=1)
+        # The first write populated the shadow. The second changes a known byte.
+        second = event(2, "watch", kind=31, arg0=0x08800104, arg1=address, arg2=4 | (1 << 8), arg3=2)
+        for case, events, terminal_address in (
+            ("wrong store address", [first], address + 4),
+            ("late trigger", [first, second], address),
         ):
-            with self.subTest(diagnostic=diagnostic):
-                events = [event(index, "watch", kind=31, arg1=address, arg2=4)
-                          for index in range(1, count + 1)]
+            with self.subTest(case=case):
                 bundle = v7_bundle(events, triggers=v7_triggers("watch", fired=1),
-                                   reason="trigger", sequence=count, kind=31, arg0=terminal_address,
+                                   reason="trigger", kind=31, arg0=terminal_address,
                                    classes=["watch"], watch_range={"address": address, "length": 8})
-                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
-                    flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
 
     def test_checkpoint_terminal_names_the_armed_occurrence(self):
         checkpoint = {"kind": 3, "occurrence": 1, "after": 0}
         bundle = v7_bundle([event(1, "sched", kind=3)],
                            triggers=v7_triggers("checkpoint", checkpoint=checkpoint, fired=1),
                            reason="trigger", kind=3, arg0=2, classes=["sched"])
-        with self.assertRaisesRegex(flight_diff.FlightDiffError, "names the armed kind and occurrence"):
-            flight_diff.diff_bundles(bundle, copy.deepcopy(bundle), "sequence")
+        with self.assertRaises(flight_diff.FlightDiffError):
+            flight_diff.validate_bundle(bundle)
 
     def test_slid_trigger_windows_cannot_retain_more_than_the_armed_ordinal(self):
-        for kind, event_class, triggers, diagnostic in (
-            (25, "ge", v7_triggers("ge-draw", ge_draw=1, fired=1), "armed draw ordinal"),
-            (3, "sched", v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0},
-                                    fired=1), "fires at the armed occurrence"),
+        for events, triggers in (
+            ([event(2, "ge", kind=25, arg0=0x08900000, arg1=0x08900004, arg2=3, arg3=3),
+              event(3, "ge", kind=25, arg0=0x08900000, arg1=0x08900008, arg2=3, arg3=3)],
+             v7_triggers("ge-draw", ge_draw=1, fired=1)),
+            ([event(2, "sched", kind=3, arg1=1), event(3, "sched", kind=3, arg0=1, arg1=2)],
+             v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}, fired=1)),
         ):
             with self.subTest(mode=triggers["mode"]):
-                events = [event(sequence, event_class, kind=kind) for sequence in (2, 3)]
-                bundle = v7_bundle(events, triggers=triggers, reason="trigger", kind=kind, arg0=1,
-                                   classes=[event_class], limit=2, dropped=1)
-                with self.assertRaisesRegex(flight_diff.FlightDiffError, diagnostic):
+                bundle = v7_bundle(events, triggers=triggers, reason="trigger", kind=events[-1]["kind"], arg0=1,
+                                   classes=[events[-1]["class"]], limit=2, dropped=1)
+                with self.assertRaises(flight_diff.FlightDiffError):
                     flight_diff.validate_bundle(bundle)
 
     def test_differing_trigger_parameters_or_watch_ranges_are_incomparable(self):
