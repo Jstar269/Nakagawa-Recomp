@@ -63,10 +63,10 @@ void nk_ui_sdlr_reset(NkUiSdlr *renderer);
    and cached by NkUiImage.serial (least recently drawn goes first); an image
    whose texture cannot be made is left out and counted, not an error. Other
    custom commands are skipped and counted in NkUiSdlrStats.custom_skipped.
-   An image or waves box with a side longer than the renderer's viewport is cut
-   to the viewport on that side, with its source cut in proportion
-   (nk_ui_sdlr_fit_span), so SDL is never handed a destination bigger than its
-   target; one with nothing on the viewport is not drawn. */
+   On SDL's software renderer, a box that exceeds the scaler's dimension or
+   temporary surface budget is sampled at the visible pixel centers and
+   copied one-to-one. Other boxes use SDL's original draw and filtering.
+   A box entirely outside the viewport is skipped. */
 bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
 
 typedef struct {
@@ -98,15 +98,6 @@ void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out);
    empty box or an image side of 0 or past INT_MAX. */
 bool nk_ui_sdlr_image_upload_size(uint32_t image_w, uint32_t image_h, const int bounds[4],
                                   int *out_w, int *out_h);
-
-/* One side of a textured draw fitted to the target: the span [b0, b1) against a
-   target side [0, extent). A span no longer than the target, or any span when
-   `extent` is 0 or less (no known target), is kept whole: *c0 = b0, *c1 = b1,
-   *from = 0 and *to = 1. A longer span is cut to the part inside the target, and
-   *from and *to say where that part starts and ends as fractions of the span, so
-   the source is cut in the same proportion. False for an empty span, or for a
-   longer span with nothing inside the target. */
-bool nk_ui_sdlr_fit_span(int b0, int b1, int extent, int *c0, int *c1, double *from, double *to);
 
 /* ---- SDL3_ttf text backend (src/ui/nk_ui_ttf.c) ---- */
 
