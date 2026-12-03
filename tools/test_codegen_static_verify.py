@@ -102,18 +102,17 @@ class StaticVerifyTests(unittest.TestCase):
                     self.assertEqual(checks[8], expected)
 
     def test_syscall_resets_lattice(self):
-        # ori $a0,$zero,1 ; syscall ; ori $a1,$zero,2 : only a1 asserted... and the
-        # run after syscall has length 1, so nothing is asserted at all.
+        # The syscall makes a0 unknown, so addiu cannot predict v0. The fresh
+        # a1 constant still gives the planner a check after the syscall.
         words = {
             0x5000: (0x0D << 26) | (4 << 16) | 1,
             0x5004: 0x0000000C,
             0x5008: (0x0D << 26) | (5 << 16) | 2,
+            0x500C: (0x09 << 26) | (4 << 21) | (2 << 16) | 1,
         }
         elf, insns, labels = _mk(words)
         pts = codegen.sv_plan(elf, insns, labels, options=self.options)
-        for addr, checks in pts.items():
-            for reg, _ in checks:
-                self.assertNotEqual(reg, 4, f"r4 asserted after syscall at 0x{addr:x}")
+        self.assertEqual(pts, {0x500C: [(5, 2)]})
 
     def test_labelled_delay_slot_value_is_not_asserted_past_the_slot(self):
         # 0x1000 lands on the delay slot of the beql at 0x1008. emit_function runs that slot

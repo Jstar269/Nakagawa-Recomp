@@ -435,19 +435,23 @@ class TestRuntimeLinkedComponents(unittest.TestCase):
         self.assertIn("src/rt/minimp3", names)
 
     def test_every_vendored_runtime_directory_has_a_linked_component(self) -> None:
+        self.assertTrue(self.reached, "no vendored runtime directories were discovered")
         for directory, sources in sorted(self.reached.items()):
             with self.subTest(directory=directory.relative_to(ROOT).as_posix(), reached_from=sources[0]):
                 self.assertTrue(self._records_for(directory), f"no linked component names {directory}")
 
     def test_runtime_component_notes_say_they_reach_the_runtime(self) -> None:
+        checked_notes = 0
         for directory, sources in sorted(self.reached.items()):
             for record in self._records_for(directory):
                 note = record.get("note")
                 if not note:
                     continue
+                checked_notes += 1
                 with self.subTest(component=record["id"], reached_from=sources[0]):
                     self.assertNotIn("Not linked into the runtime", note)
                     self.assertIn("runtime", note)
+        self.assertGreater(checked_notes, 0, "no reached runtime components had a note to check")
 
 
 _SOURCE_SUFFIXES = frozenset({
@@ -604,8 +608,10 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
 
     def test_every_source_has_a_record_for_its_licence_and_its_upstream(self) -> None:
         """No file carries a licence other than the project's, or a derivation, that no record names."""
+        sources = _tracked_source_files()
+        self.assertTrue(sources, "no tracked source files were discovered")
         findings: list[str] = []
-        for path in _tracked_source_files():
+        for path in sources:
             relative = path.relative_to(ROOT).as_posix()
             lines = _header(path)
             findings += self.spdx_findings(self.records, relative, lines)

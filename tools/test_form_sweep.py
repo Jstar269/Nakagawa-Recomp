@@ -203,8 +203,10 @@ class Instances(unittest.TestCase):
         self.assertIn((False, False, False, False, True, False), seen)    # rs is $zero
 
     def test_register_numbers_are_valid_and_never_ra(self):
+        self.assertTrue(self.census.forms, "codegen census contains no forms to exercise")
         for form in self.census.forms:
             instances, _ = fs.form_instances(form, seed=3, cap=12)
+            self.assertTrue(instances, f"no instances generated for {form.name}")
             for inst in instances:
                 self.assertEqual(inst.word >> 26, form.op)
                 for reg in inst.regs.values():

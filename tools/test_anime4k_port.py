@@ -21,7 +21,13 @@ SOURCE = anime4k_port.UPSTREAM / "Anime4K_Upscale_CNN_x2_M.glsl"
 
 class Anime4kPortTests(unittest.TestCase):
     def test_generated_files_are_current(self) -> None:
-        for path, text in anime4k_port.outputs().items():
+        outputs = anime4k_port.outputs()
+        expected = {anime4k_port.HEADER} | {
+            anime4k_port.SHADER_DIR / f"anime4k_cnn_x2_m_{pass_index}.comp"
+            for pass_index in range(9)
+        }
+        self.assertEqual(set(outputs), expected)
+        for path, text in outputs.items():
             with self.subTest(path=path.name):
                 self.assertEqual(path.read_text(encoding="utf-8"), text)
 
@@ -45,7 +51,12 @@ class Anime4kPortTests(unittest.TestCase):
 
     def test_shader_embed_lists_every_pass(self) -> None:
         listed = {(src.as_posix(), inc.as_posix()) for _kind, src, inc in shader_embed.SHADERS}
-        for pair in anime4k_port.shader_list():
+        pairs = anime4k_port.shader_list()
+        self.assertEqual(
+            {src for src, _inc in pairs},
+            {f"shaders/anime4k_cnn_x2_m_{pass_index}.comp" for pass_index in range(9)},
+        )
+        for pair in pairs:
             with self.subTest(pair=pair):
                 self.assertIn(pair, listed)
 

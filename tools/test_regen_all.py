@@ -25,6 +25,8 @@ ROOT = regen_all.ROOT
 
 class StepInventoryTests(unittest.TestCase):
     def test_outputs_are_tracked_files_owned_by_one_step(self) -> None:
+        self.assertTrue(any(step.outputs for step in regen_all.STEPS),
+                        "no generator steps declare outputs apart from the provenance refresh")
         seen: dict[str, str] = {}
         for step in (*regen_all.STEPS, regen_all.PROVENANCE):
             for output in step.outputs:
@@ -72,10 +74,20 @@ class StepInventoryTests(unittest.TestCase):
 
 class RenderTests(unittest.TestCase):
     def test_each_public_generator_reproduces_its_committed_output(self) -> None:
+        steps = [step for step in regen_all.STEPS
+                 if not step.skip and step.render is not regen_all._render_verification_ledger]
+        self._check_rendered_steps(steps)
+
+    def test_verification_ledger_reproduces_its_committed_output(self) -> None:
+        # This renderer runs the production VFPU check, which needs a host C compiler.
+        steps = [step for step in regen_all.STEPS
+                 if not step.skip and step.render is regen_all._render_verification_ledger]
+        self._check_rendered_steps(steps)
+
+    def _check_rendered_steps(self, steps: list[regen_all.Step]) -> None:
+        self.assertTrue(steps, "no runnable generators were selected")
         with tempfile.TemporaryDirectory() as tmp:
-            for step in regen_all.STEPS:
-                if step.skip:
-                    continue
+            for step in steps:
                 with self.subTest(step=step.name):
                     scratch = Path(tmp) / step.name.replace(" ", "_")
                     scratch.mkdir()

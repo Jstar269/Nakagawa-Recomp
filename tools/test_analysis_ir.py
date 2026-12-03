@@ -375,6 +375,8 @@ class AnalysisIrModuleGateTests(unittest.TestCase):
     def _showcase(cls) -> tuple[Module, ...]:
         """The showcase titles' PSPDEV PRXs, built once; NOT_RUN without PSPDEV."""
         if cls._showcase_modules is None and cls._showcase_missing is None:
+            if not showcase.DEMOS:
+                raise AssertionError("the showcase registry contains no demos to build")
             try:
                 showcase._check_pspdev()
             except (showcase.ShowcaseError, OSError) as missing:

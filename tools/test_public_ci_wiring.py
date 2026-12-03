@@ -311,7 +311,9 @@ class PublicCiWiringTests(unittest.TestCase):
     def test_no_job_level_env_reads_the_runner_context(self) -> None:
         # GitHub allows the runner context only in step-level keys; a job-level env that reads it
         # makes the whole workflow file invalid, so no job in ci.yml runs at all.
-        for name, block in _ci_job_blocks().items():
+        jobs = _ci_job_blocks()
+        self.assertIn("ci_required", jobs, "the required CI job was not parsed from ci.yml")
+        for name, block in jobs.items():
             in_job_env = False
             for line in block[1:]:
                 if re.match(r"^ {4}steps:\s*$", line):
@@ -6193,10 +6195,15 @@ class WorkflowJobLimitsTests(unittest.TestCase):
         # Failing-before (audit 2026-11-17 F-63908bf6): the OSV-Scanner and Scorecard jobs had none, so a hung
         # scan held a runner for GitHub's six-hour default. A job that calls a reusable workflow takes the
         # limits of that workflow's own jobs.
-        for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
-            for job, block in _workflow_job_blocks(path.name).items():
-                with self.subTest(workflow=path.name, job=job):
-                    self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
+        workflows = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+        self.assertTrue(workflows, "no workflow files were discovered")
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                jobs = _workflow_job_blocks(path.name)
+                self.assertTrue(jobs, "no jobs were parsed from the workflow")
+                for job, block in jobs.items():
+                    with self.subTest(job=job):
+                        self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
 
     def test_a_newer_pull_request_push_cancels_its_older_osv_scan(self) -> None:
         # Failing-before: no concurrency group, so every push started another scan while the older ones ran on.
