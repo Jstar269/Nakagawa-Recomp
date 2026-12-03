@@ -594,6 +594,7 @@ def _is_native_tool(path: str) -> bool:
         "boot_gate",
         "codegen",
         "gen_microtest",
+        "gl_",
         "hle_",
         "host_stubs",
         "import_audit",
@@ -877,9 +878,9 @@ def _is_native_test_read_doc(path: str) -> bool:
 
 
 #: Files whose text decides which Python test modules the native and Windows gates run.
-#: Those gates run make targets and fixed ``unittest`` module names, never a discovery
-#: sweep (that is the Python shards' job), so a test module none of these files names is
-#: executed by the Python shards alone.
+#: Those gates normally run make targets and fixed ``unittest`` module names. The
+#: OpenGL tests use discovery with a dedicated pattern. The classifier recognises
+#: that pattern even when the pull request deletes a matching file.
 #: ``tests/`` (the fixture tree included) is listed because a native-side Python driver can import a
 #: tools test module (``tests/native/test_player_ui.py`` imports ``test_player_package_route``).
 _NATIVE_GATE_SOURCE_GLOBS = (
@@ -932,7 +933,7 @@ def _is_unexecuted_test(path: str) -> bool:
     pure = PurePosixPath(normalised)
     if pure.parent != PurePosixPath("tools") or not pure.name.startswith("test_") or pure.suffix != ".py":
         return False
-    if _is_workflow_ci(normalised):
+    if _is_workflow_ci(normalised) or pure.match("test_gl_*.py"):
         return False
     sources = _native_gate_sources()
     if sources is None:

@@ -908,6 +908,12 @@ class CiPathAdversarialTests(unittest.TestCase):
                 self.assertEqual(result["run_native"], expected)
                 self.assertEqual(result["run_windows"], expected)
 
+    def test_gl_presenter_harness_alone_routes_the_native_gpu_job(self) -> None:
+        result = classify(["tools/test_gl_present.py"], event_name="pull_request", tier="full")
+        self.assertEqual(result["allow_substantive"], "true")
+        self.assertEqual(result["run_python"], "true")
+        self.assertEqual(result["run_native"], "true")
+
     def test_tests_only_change_skips_native_and_windows(self) -> None:
         """A change made only of tests no native or Windows gate runs skips both jobs."""
 

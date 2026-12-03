@@ -34,6 +34,7 @@ import ci_paths  # noqa: E402
 import ci_test_shards  # noqa: E402
 import ci_trust_verdict  # noqa: E402
 import mypy_baseline  # noqa: E402
+import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 from test_ci_test_shards import _bash_path, _step_bash  # noqa: E402
@@ -1655,7 +1656,7 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux native player UI tests headlessly":
         "run: SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests",
     "Verify lavapipe and run GPU capture selftest": "make CC=gcc gpu-capture-selftest",
-    _GL_PRESENT_STEP: "python3 -m unittest -v tools/test_gl_present.py",
+    _GL_PRESENT_STEP: "python3 -m unittest discover -s tools -p 'test_gl_*.py' -v",
     "Run GPU coherence selftest on lavapipe": "make CC=gcc gpu-coherence-selftest vram-view-identity-selftest",
     "Run GPU texture scaling selftest on lavapipe": "make CC=gcc gpu-texscale-selftest gpu-texscale-mutant",
     _GPU_ACE_MIPS_STEP: "make CC=gcc gpu-ace-selftest gpu-mips-selftest gpu-mips-mutant tex-scale-gate-mutant "
@@ -1860,8 +1861,6 @@ class NativeToolsPartitionTests(unittest.TestCase):
                         'export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"'):
             self.assertIn(setting, step)
         self.assertNotIn("continue-on-error", step)
-        # Naming the file (unittest also accepts a path) binds the harness to CI approval.
-        self.assertIn("tools/test_gl_present.py", ci_trust_verdict.referenced_tools(step))
         apt = _uncommented("\n".join(_required(self.steps["Install native test dependencies"], "missing apt step")))
         for package in ("libegl-dev", "libegl-mesa0", "libgl-dev", "libgl1-mesa-dri", "libgles-dev", "libgles2"):
             self.assertIn(package, apt.split())
@@ -1869,6 +1868,12 @@ class NativeToolsPartitionTests(unittest.TestCase):
                                               "missing SDL3 build")))
         for option in ("SDL_OFFSCREEN", "SDL_OPENGL", "SDL_OPENGLES"):
             self.assertIn(f"-D{option}=ON", sdl)
+
+    def test_gl_present_workflow_keeps_the_test_file_class(self) -> None:
+        workflow = ".github/workflows/ci.yml"
+        harness = "tools/test_gl_present.py"
+        blobs = {path: (ROOT / path).read_bytes() for path in (workflow, harness)}
+        self.assertIsNone(provenance_ledger.rule_refusal_for_test_file(harness, blobs))
 
     def test_gl_present_step_requires_unskipped_llvmpipe_results_for_both_apis(self) -> None:
         step = _required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")

@@ -1387,7 +1387,7 @@ jobs:
           set -euo pipefail
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           log="$RUNNER_TEMP/gl-present.log"
-          python3 -m unittest -v tools/test_gl_present.py 2>&1 | tee "$log"
+          python3 -m unittest discover -s tools -p 'test_gl_*.py' -v 2>&1 | tee "$log"
           # Bare OK rules out skipped tests. A host with only one usable API can still report OK.
           if ! tail -n 1 "$log" | grep -qx 'OK'; then
             echo "OpenGL presenter tests must all run without skips" >&2

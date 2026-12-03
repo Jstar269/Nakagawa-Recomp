@@ -511,10 +511,11 @@ gate runs in exactly one part with the command it had in the serial job:
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
   and mip chain selftests and their mutants, the FSR 3 pass selftest and frame generation's
   refusal. The OpenGL presenter test (#3612) uses the pinned SDL3 offscreen driver and Mesa llvmpipe.
-  It runs `python3 -m unittest -v tools/test_gl_present.py` and prints the harness output. The
-  step requires both the `API desktop-gl-3.3-core` and `API gles-3.0` lines to report llvmpipe
-  and the suite to finish with a bare `OK`. A missing context, a different renderer or
-  any unittest skip fails this part and therefore `CI required`.
+  It runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
+  Changes to those test modules route the native matrix on a full pull request run. The step
+  requires both the `API desktop-gl-3.3-core` and `API gles-3.0` lines to report llvmpipe,
+  six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
+  renderer or any unittest skip fails this part and therefore `CI required`.
   It reproduces the embedded
   SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
   GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc

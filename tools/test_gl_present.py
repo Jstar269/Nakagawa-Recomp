@@ -48,6 +48,7 @@ PRESENT_C = ROOT / "src" / "rt" / "gpu_gl" / "gl_present.c"
 CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
 PKG_CONFIG = shutil.which("pkg-config")
 SKIP_STATUS = 77
+GL_APIS = frozenset({"desktop-gl-3.3-core", "gles-3.0"})
 
 HARNESS = r'''
 #include "gpu_gl/gl_present.h"
@@ -387,12 +388,16 @@ class GlPresentTests(unittest.TestCase):
     def test_every_presented_pixel_is_the_frame_pixel_it_covers(self) -> None:
         self.assertEqual(self.returncode, 0, self.output)
         cases = re.findall(r"^CASE (\S+) (\S+) pixels=(\d+) mismatches=(\d+)$", self.output, re.MULTILINE)
-        apis = {api for api, _label, _pixels, _bad in cases}
-        self.assertTrue(apis, self.output)
-        labels = {"nearest-2x", "linear-1x-odd-offset", "padded-rows", "second-frame", "empty-rect", "foreign-state"}
-        for api in apis:
+        # Outside CI a host may lack one context. A missing CASE line cannot
+        # excuse an API: only the harness's explicit context refusal can.
+        missing = re.findall(r"^NOCONTEXT (\S+):", self.output, re.MULTILINE)
+        expected_apis = GL_APIS.difference(missing)
+        self.assertEqual({api for api, _label, _pixels, _bad in cases}, expected_apis,
+                         f"pixel cases must cover each available OpenGL API\n{self.output}")
+        labels = ("nearest-2x", "linear-1x-odd-offset", "padded-rows", "second-frame", "empty-rect", "foreign-state")
+        for api in sorted(expected_apis):
             with self.subTest(api=api):
-                self.assertEqual({label for a, label, _p, _b in cases if a == api}, labels)
+                self.assertCountEqual((label for a, label, _p, _b in cases if a == api), labels, self.output)
         for api, label, pixels, bad in cases:
             with self.subTest(api=api, case=label):
                 self.assertGreater(int(pixels), 0)
@@ -401,7 +406,8 @@ class GlPresentTests(unittest.TestCase):
     def test_both_apis_ran_when_the_host_offers_them(self) -> None:
         ran = set(re.findall(r"^API (\S+) ", self.output, re.MULTILINE))
         missing = set(re.findall(r"^NOCONTEXT (\S+):", self.output, re.MULTILINE))
-        self.assertEqual(ran | missing, {"desktop-gl-3.3-core", "gles-3.0"}, self.output)
+        self.assertEqual(ran | missing, GL_APIS, self.output)
+        self.assertFalse(ran & missing, self.output)
         self.assertTrue(ran, self.output)
 
     def test_init_is_refused_with_its_reason_and_holds_nothing(self) -> None:
@@ -422,6 +428,22 @@ class GlPresentTests(unittest.TestCase):
             with self.subTest(api=api):
                 self.assertIn(f"REFUSED {api} 4", self.output)
         self.assertNotIn("FAIL ", self.output)
+
+
+class GlPresentOutputTests(unittest.TestCase):
+    def test_api_without_any_pixel_cases_fails(self) -> None:
+        harness = GlPresentTests("test_every_presented_pixel_is_the_frame_pixel_it_covers")
+        harness.returncode = 0
+        labels = ("nearest-2x", "linear-1x-odd-offset", "padded-rows", "second-frame", "empty-rect", "foreign-state")
+        for missing, covered in (("desktop-gl-3.3-core", "gles-3.0"), ("gles-3.0", "desktop-gl-3.3-core")):
+            with self.subTest(missing=missing):
+                harness.output = "\n".join([
+                    f"API {missing} version=[3.3] renderer=[synthetic]",
+                    f"API {covered} version=[3.3] renderer=[synthetic]",
+                    *(f"CASE {covered} {label} pixels=1 mismatches=0" for label in labels),
+                ])
+                with self.assertRaisesRegex(AssertionError, "pixel cases must cover each available OpenGL API"):
+                    harness.test_every_presented_pixel_is_the_frame_pixel_it_covers()
 
 
 if __name__ == "__main__":
