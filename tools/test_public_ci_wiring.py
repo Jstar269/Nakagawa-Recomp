@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fnmatch
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -982,11 +983,17 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn('test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"', ci)
 
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        url = re.search(
-            r"releases/download/release-(\d+\.\d+\.\d+)/SDL3-(\d+\.\d+\.\d+)\.tar\.gz", cmake)
-        self.assertIsNotNone(url, "CMakeLists.txt must bootstrap an official SDL3 release")
-        self.assertEqual({_matched(url).group(1), _matched(url).group(2)}, {pinned})
-        self.assertRegex(cmake, r"URL_HASH SHA256=[0-9a-f]{64}\b")
+        archive = _matched(re.search(
+            r'URL "https://github\.com/libsdl-org/SDL/releases/download/release-'
+            r'(\d+\.\d+\.\d+)/SDL3-(\d+\.\d+\.\d+)\.tar\.gz"\s+URL_HASH SHA256=([0-9a-f]{64})\b',
+            cmake,
+        ))
+        self.assertEqual({archive.group(1), archive.group(2)}, {pinned})
+        # Digest published by libsdl-org for the release-3.4.22 SDL3 source tarball.
+        self.assertEqual(
+            archive.group(3), "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427",
+            "CMake SDL3 bootstrap must use the official release archive digest",
+        )
         self.assertIn(f"pinned official release SDL3 {pinned}", cmake)
 
         for doc in ("CI.md", "SETUP.md", "LINUX_DEVELOPMENT.md"):
@@ -996,6 +1003,19 @@ class PublicCiWiringTests(unittest.TestCase):
                 versions = {v for pair in named for v in pair if v}
                 self.assertTrue(versions, f"docs/{doc} names no SDL3 version")
                 self.assertEqual(versions, {pinned})
+
+    def test_devcontainer_sdl3_pin_matches_native_ci(self) -> None:
+        native_tools = "\n".join(_ci_job_blocks()["native_tools"])
+        commit = _matched(re.search(r"^\s*SDL3_COMMIT=([0-9a-f]{40})$", native_tools, re.MULTILINE)).group(1)
+        version = _matched(re.search(r"^\s*SDL3_VERSION=(\d+\.\d+\.\d+)$", native_tools, re.MULTILINE)).group(1)
+        dockerfile = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
+        pins = (
+            ("commit", r"^\s*&& git -C /opt/SDL fetch --depth 1 origin ([0-9a-f]{40})\s*\\$", commit),
+            ("version", r'^\s*&& test "\$\(pkg-config --modversion sdl3\)" = (\d+\.\d+\.\d+)\s*\\$', version),
+        )
+        for name, pattern, expected in pins:
+            with self.subTest(pin=name):
+                self.assertEqual(_matched(re.search(pattern, dockerfile, re.MULTILINE)).group(1), expected)
 
     def test_windows_vfpu_ci_uses_pregenerated_public_mode(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -4285,6 +4305,75 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                 self.assertFalse(_actions_eval(guard, attest))
                 self.assertFalse(_actions_eval(guard, self._dispatch("refs/heads/topic", candidate_sha="c" * 40)))
                 self.assertFalse(_actions_eval(guard, self._ci()))
+
+    def test_windows_candidate_installs_the_verified_sdl3_prerequisite(self) -> None:
+        job = self.blocks["candidate_binary_l2"]
+        name = "Install SDL3 from the Windows prerequisite lock"
+        install_index = _ci_step_index(job, name)
+        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.2)"), install_index)
+        self.assertLess(install_index, _ci_step_index(job, "Build the candidate player and synthetic smoke binaries"))
+        package = "mingw-w64-ucrt-x86_64-sdl3"
+        setup = _ci_step(job, "Set up MSYS2 UCRT64") or []
+        self.assertNotIn(package, [line.strip() for line in setup])
+        step = _named_step("\n".join(job), name)
+        self.assertIn("        shell: msys2 {0}\n", step)
+        self.assertIn("download_verified_item(item, Path(archive))", _step_script(step))
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+
+        contents = b"synthetic SDL3 archive"
+        with tempfile.TemporaryDirectory(prefix="candidate SDL3 ") as tmp:
+            root = Path(tmp)
+            (root / "assets").mkdir()
+            (root / "assets" / "prereq_manifest.json").write_text(json.dumps({"artifacts": [{
+                "id": package, "version": "9.8.7-1", "status": "ready",
+                "url": "https://example.invalid/sdl3.pkg.tar.zst",
+                "allowed_hosts": ["example.invalid"], "size_bytes": len(contents),
+                "sha256": hashlib.sha256(contents).hexdigest(),
+            }]}), encoding="utf-8")
+            (root / "nk-sdl3.pkg.tar.zst").write_bytes(contents)
+
+            pacman = textwrap.dedent("""\
+                pacman() {
+                  case "$*" in
+                    "-U --noconfirm "*)
+                      [[ $# -eq 3 && "$(cat "$3")" == "synthetic SDL3 archive" ]] || return 1
+                      echo "verified archive sent to pacman"
+                      ;;
+                    "-Q mingw-w64-ucrt-x86_64-sdl3")
+                      printf 'mingw-w64-ucrt-x86_64-sdl3 %s\\n' "$TEST_INSTALLED_VERSION"
+                      ;;
+                    *) return 1 ;;
+                  esac
+                }
+            """)
+            if os.name != "nt":
+                pacman += 'cygpath() { printf "%s\\n" "$2"; }\n'
+            script = pacman + _step_script(step)
+            for version in ("9.8.7-1", "9.8.7-2"):
+                with self.subTest(installed=version):
+                    result = subprocess.run(
+                        [bash, "-c", script], cwd=root, capture_output=True, text=True, timeout=30, check=False,
+                        env=dict(os.environ, PYTHON=_bash_path(sys.executable), PYTHONPATH=str(ROOT),
+                                 RUNNER_TEMP=str(root), TEST_INSTALLED_VERSION=version),
+                    )
+                    self.assertIn("verified archive sent to pacman", result.stdout, result.stderr)
+                    if version == "9.8.7-1":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("SDL3_PACKAGE_VERSION_MISMATCH", result.stderr)
+                        self.assertIn("9.8.7-1", result.stderr)
+                        self.assertIn("9.8.7-2", result.stderr)
+
+    def test_windows_candidate_checks_the_staged_sdl3_dll(self) -> None:
+        job = "\n".join(self.blocks["candidate_binary_l2"])
+        stage = _named_step(job, "Stage the binary and runtime closure")
+        compare = 'cmp -s "$MINGW_PREFIX/bin/SDL3.dll" dist/bin/SDL3.dll'
+        self.assertIn(compare, stage, "candidate staging must check the installed SDL3 DLL's bytes")
+        self.assertLess(stage.index("--verify-runtime-manifest"), stage.index(compare))
+        self.assertLess(job.index(compare), job.index("Attest the complete staged binary bundle"))
 
     def test_the_run_is_titled_for_the_head_it_attests_on_every_route(self) -> None:
         for name, context in (("pull_request_target", self._target()), ("workflow_run", self._ci()),

@@ -955,7 +955,6 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-make
             mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-sdl3-ttf
             mingw-w64-ucrt-x86_64-vulkan-headers
             mingw-w64-ucrt-x86_64-vulkan-loader
@@ -976,6 +975,39 @@ jobs:
           $pythonPath = $env:PYTHON_EXE.Replace('\', '/')
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "PYTHON=$pythonPath`n", $utf8NoBom)
+
+      # SDL3_ttf may pull SDL3 from the rolling repository. Install the same
+      # verified SDL3 package as the offline prerequisites before any build.
+      - name: Install SDL3 from the Windows prerequisite lock
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+        run: |
+          set -euo pipefail
+          package=mingw-w64-ucrt-x86_64-sdl3
+          archive="$(cygpath -u "$RUNNER_TEMP")/nk-sdl3.pkg.tar.zst"
+          version="$("$PYTHON" -B - "$package" "$(cygpath -m "$archive")" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          from tools.nk_core.prereq_fetcher import download_verified_item
+
+          package, archive = sys.argv[1:]
+          manifest = json.loads(Path("assets/prereq_manifest.json").read_text(encoding="utf-8"))
+          matches = [item for item in manifest["artifacts"] if item["id"] == package and item["status"] == "ready"]
+          if len(matches) != 1:
+              raise SystemExit(f"SDL3_PACKAGE_LOCK_INVALID: expected one ready entry for {package}")
+          item = matches[0]
+          download_verified_item(item, Path(archive))
+          print(item["version"])
+          PY
+          )"
+          pacman -U --noconfirm "$archive"
+          if ! installed="$(pacman -Q "$package")" || [[ "$installed" != "$package $version" ]]; then
+            echo "SDL3_PACKAGE_VERSION_MISMATCH: expected $package $version, got ${installed:-missing}" >&2
+            exit 1
+          fi
 
       # The runner image puts other MinGW toolchains on PATH (its mingw64\bin,
       # Strawberry Perl's c\bin). tools/record_toolchain.py refuses a compiler or
@@ -1063,6 +1095,10 @@ jobs:
           # of every .exe and .dll in dist/bin and fails when an import is not beside them (#324).
           "$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest
           "$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest
+          if ! cmp -s "$MINGW_PREFIX/bin/SDL3.dll" dist/bin/SDL3.dll; then
+            echo "SDL3_STAGED_DLL_MISMATCH: dist/bin/SDL3.dll must match the locked UCRT64 install" >&2
+            exit 1
+          fi
           test -s dist/bin/assets/fonts/ui/manifest.json
           cp "$NAKAGAWA_TOOLCHAIN_JSON" dist/toolchain.json
           test -s dist/bin/nakagawa_player.exe
