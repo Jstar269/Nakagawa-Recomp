@@ -316,9 +316,11 @@ mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
 `contrib-check` uses changes since the merge base with `origin/main` and local edits to select
-gates. These include Ruff, Python test modules selected for the changed paths, a
-strict `-Werror` C compile of the changed C, markdownlint and the documentation-freshness lint for
-changed Markdown, and the publication-safety audit. A changed C file that a vendored folder's
+gates. It skips staged and unstaged deletions when reading local status. A deletion in the
+committed diff can select gates that check the remaining files. The available gates include Ruff,
+Python test modules selected for the changed paths, a strict `-Werror` C compile of the changed C,
+markdownlint and the documentation-freshness lint for changed Markdown, and the publication-safety audit.
+A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg
 subsets under `src/rt/` or in libchdr) is compiled with the flags the build uses for that folder
 instead, so upstream's own warnings do not fail it; project files in those folders keep the strict

@@ -276,8 +276,10 @@ If your game needs a title manifest of its own (a file that describes the game t
 ```
 
 At startup, the player loads up to eight valid overlays from this folder in filename order.
-For non-experimental library entries, `python tools/nk_cli.py build-package` looks in `assets/titles` before
-this folder, with no eight-overlay cap. Experimental entries require the manifest from their saved profile.
+It matches the `.json` extension case-insensitively. For non-experimental library entries,
+`python tools/nk_cli.py build-package` searches for `*.json` in `assets/titles` before this folder, with no
+eight-overlay cap. Use lowercase `.json` so both tools can find the file on case-sensitive systems.
+Experimental entries require the manifest from their saved profile.
 
 ## Graphics presets
 
@@ -491,7 +493,9 @@ any command with `--help` for its exact options. The runtime's environment switc
   - `inspect` returns `0` for a supported disc, `1` on an inspection error, and `2` if inspection completes
     but the disc is unsupported. An unsupported result shows `supported: false` with `--json`.
   - `build-package` returns `0` when the package is ready. An invalid disc ID or a refused title lock
-    returns `2`. The CLI forwards the planner's exit status when AOT staging or compilation fails.
+    returns `2`. AOT staging or compile failures can also return `2`. The CLI reports some planner failures,
+    including unsupported build paths and missing private backends, as compile failures with exit status `1`.
+    Use the diagnostic or the `--progress-json` failure event to distinguish causes.
 - **Fail closed.** A step that can't be done correctly stops with a named reason; nothing reports a success it
   didn't achieve.
 
@@ -502,7 +506,7 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `inspect <iso> [--json] [--user-data-root DIR]` | A PSP `.iso` and its `PSP_GAME/PARAM.SFO` | Title, disc ID, executable kind and whether packages, fonts and decrypted inputs are present |
 | `prepare <iso> [--dest DIR] [--user-data-root DIR] [--player EXE]` | A PSP `.iso` | Adds the disc to the library (raw discs may go to `--dest`); archive discs are set up through the player executable |
 | `build-package <disc_id> [--module-dir DIR] [--psp-header HDR] [--progress-json [FILE]] [--log-file FILE]` | The selected library entry and its build inputs | Builds or reuses a package. `--progress-json` emits one JSON object per progress event. |
-| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints the launch plan. `--profile` is `Standard`, `Performance`, `Benchmark` or `Diagnostics`. `--software` selects the software GE rasterizer in the plan. |
+| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints a summary with the executable, ISO, content data root, loose-content roots, planned FPS cap, user data root and font directory. `--profile` accepts `Standard`, `Performance`, `Benchmark` or `Diagnostics`, and `--software` selects the software GE rasterizer in the plan. The summary omits the profile's debug setting and the renderer setting. |
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |

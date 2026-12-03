@@ -367,8 +367,10 @@ one. The new version finds the default per-user folders. In portable mode, follo
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
   managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
   record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
-  with a `portable.txt` marker, it keeps `data` and the marker if present. It also preserves those entries
-  in a regular `bin.old` directory. The install marker stays when any of those entries are kept.
+  with a portable marker, the keep list matches the names `data` and `portable.txt` exactly. It uses the same
+  exact names in a regular `bin.old` directory. The player can use other capitalizations on case-insensitive
+  Windows filesystems. If `--dry-run` lists portable data for removal, move it out of the install folder or back
+  it up before uninstalling. The install marker stays when any of those entries are kept.
 
 **What stays after an uninstall, and how to remove it.** The table shows the default Windows layout under
 `%LOCALAPPDATA%\Nakagawa`. In portable mode or with `--user-data-root`, the chosen folder is the data root
@@ -835,11 +837,12 @@ For titles requiring a title manifest overlay, place the manifest JSON files in:
 ```
 
 At startup, `nakagawa_player.exe` scans `<user data>/manifests` in filename order and loads up to eight valid overlays.
+The player matches the `.json` extension case-insensitively.
 The stderr report can truncate or omit diagnostics when its buffer fills.
 
-For non-experimental library entries, `python tools/nk_cli.py build-package` looks for the title manifest in
-`assets/titles` before `<user data>/manifests`, with no eight-overlay cap. Experimental entries require the
-manifest from their saved profile.
+For non-experimental library entries, `python tools/nk_cli.py build-package` searches for `*.json` in
+`assets/titles` before `<user data>/manifests`, with no eight-overlay cap. Use lowercase `.json` so both tools
+can find the file on case-sensitive systems. Experimental entries require the manifest from their saved profile.
 
 ### Windows installer (`Setup.exe`)
 
@@ -891,8 +894,10 @@ settings, create an empty file named `portable.txt` in the same folder as `nakag
 - **About** shows the data folder in use and says when it is the portable one.
 - When updating, unpack the new version and copy `portable.txt` and `data` beside the new program.
   The copied library can still point into the old install. Re-add affected images from the paths you plan to
-  keep. Re-adding can preserve the old staging path, so verify that both disc images and staged inputs resolve
-  outside the old install before deleting the old folder.
+  keep. If re-adding a supported disc preserves its old staging path, run
+  `nakagawa_player.exe --stage-only --iso="<retained image>" --user-data-root="<new data root>"` from the new
+  install and check that the printed `STAGED_ROOT` is under the new data folder. Keep the old install until you
+  verify that both disc images and staged inputs resolve outside it.
 
 ### Start a game from another launcher
 
@@ -1226,8 +1231,8 @@ When `SR_FPS_CAP` is unset or `native`, the runtime caps host presentation to th
 60000/1001 Hz display scanout, so repeated guest framebuffer submissions within one
 scanout do no extra GPU/WSI work. The scheduler and PSP vblank continue at that rate,
 and scenes below the cap are not delayed. `python tools/nk_cli.py launch` prints its planned cap and defaults
-to `native`. Set `SR_FPS_CAP=0` for uncapped diagnostics or A/B measurement. A positive value selects that explicit host
-presentation cap.
+to `native`. Set `SR_FPS_CAP=0` for uncapped diagnostics or A/B measurement. A positive integer selects a host
+presentation cap in frames per second. The runtime caps values above 240 at 240.
 
 Output slots sit one cap period apart on the host clock, and a submission takes the slot
 nearest to it: one that arrives up to half a period early is still presented. A guest that
@@ -1823,18 +1828,19 @@ the allowlist test. Anything outside this checklist needs a maintainer decision.
 
 The build system provides scoped and explicit cleanup targets:
 
-- `mingw32-make clean`: removes all build outputs for the current target (`build/$(GAME_NAME)`).
+- `mingw32-make clean`: deletes `BUILD_DIR` (`build/$(GAME_NAME)` by default).
 - `mingw32-make clean-fixtures`: removes temporary smoke test, cosimulation, and oracle build artifacts (`build/production-smoke`, `build/cosim`, etc.).
 - `mingw32-make tidy` (or `distclean`): removes intermediate object files (`.o`, `.d`, profile manifests) and ephemeral build logs while preserving linked binaries (`.exe`, `.pdb`) for debugging.
-- `mingw32-make clean-all`: empties the configured build root (`build/` by default) and removes the named
-  ephemeral build logs from the configured log directory (`logs/` by default).
+- `mingw32-make clean-all`: runs `clean` and `clean-fixtures`, empties `BUILD_ROOT` (`build/` by default),
+  and removes the named ephemeral build logs from `LOG_DIR` (`logs/` by default).
 
-These targets strictly operate within `build/` and transient log paths, never deleting protected directories (`place_game_here/`, `memstick/`, `keys/`, `oracle/`, `assets/`, `tests/fixtures/`, `docs/`, `src/`, `tools/`).
+With the defaults, these targets remove build outputs under `build/` and named transient logs under `logs/`.
+Before running cleanup with overrides, check that `BUILD_DIR` and `BUILD_ROOT` point to disposable build outputs
+and `LOG_DIR` points to the intended log directory.
 
-Two variables relocate everything these targets touch. `BUILD_ROOT` (default `build`) holds the
-default per-title `BUILD_DIR` (`$(BUILD_ROOT)/$(GAME_NAME)`), the shared fixture trees
-`clean-fixtures` removes, and the SDL3 discovery cache; `clean-all` empties it. `LOG_DIR` (default
-`logs`) holds the ephemeral logs `distclean` and `clean-all` remove; every other log there is kept.
+`BUILD_ROOT` (default `build`) holds the default per-title `BUILD_DIR` (`$(BUILD_ROOT)/$(GAME_NAME)`),
+the shared fixture trees `clean-fixtures` removes, and the SDL3 discovery cache. `clean-all` empties it.
+`LOG_DIR` (default `logs`) holds the ephemeral logs `distclean` and `clean-all` remove; every other log there is kept.
 For example, `mingw32-make clean-all BUILD_ROOT=../scratch/build LOG_DIR=../scratch/logs` cleans
 only that scratch tree beside the checkout, which is how the Python suite exercises these targets
 without touching your real `build/` and `logs/`. An overridden `BUILD_ROOT` must be the checkout's
