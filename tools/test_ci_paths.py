@@ -2063,6 +2063,25 @@ class PublicationCoverageInvariantTests(unittest.TestCase):
             return None
         return [stage.strip() for stage in stages.group(1).split(",") if stage.strip()]
 
+    def test_the_admission_pending_hooks_show_their_warning(self) -> None:
+        """pre-commit prints a passing hook's output only with ``verbose: true``.
+
+        The two hooks that take ``--admission-pending-base`` pass on a new unadmitted path and report it in
+        an ``ADMISSION_PENDING`` warning, which is their output; without ``verbose`` a commit or a push shows
+        only ``Passed``. The unit tests call ``main()`` directly and cannot see this.
+        """
+        config = (Path(__file__).resolve().parents[1] / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        for hook_id, tool in (("publication-policy-sync", "tools/policy_sync.py"),
+                              ("publication-audit", "tools/publish_audit.py")):
+            with self.subTest(hook=hook_id):
+                match = re.search(
+                    rf"(?ms)^[ \t]*- id: {re.escape(hook_id)}[ \t]*\n(.*?)(?=^[ \t]*- (?:id|repo): |\Z)", config)
+                assert match is not None, f"hook {hook_id} is missing from .pre-commit-config.yaml"
+                block = match.group(1)
+                self.assertRegex(
+                    block, rf"(?m)^[ \t]*entry: python {re.escape(tool)} .*--admission-pending-base origin/main$")
+                self.assertRegex(block, r"(?m)^[ \t]*verbose:[ \t]*true[ \t]*$")
+
     def test_publication_hooks_run_in_the_hosted_run_and_at_commit_time(self) -> None:
         """Moving a publication hook off the commit stage must not silently drop it.
 

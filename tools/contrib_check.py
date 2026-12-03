@@ -1037,7 +1037,15 @@ def _unit_jobs() -> int:
 
 
 def _module_weight(module: str, data: ci_test_shards.WeightData) -> float:
-    return data.weights.get(module.rsplit(".", 1)[-1], data.default_seconds)
+    """A module's measured seconds.  A module the data lists under ``split`` has no module-level
+    weight, only ``MODULE.CLASS`` weights, and a local run runs it whole in one process, so it
+    weighs the sum of its class weights (#3374)."""
+    name = module.rsplit(".", 1)[-1]
+    if name in data.split:
+        classes = [seconds for unit, seconds in data.weights.items()
+                   if unit != name and ci_test_shards.unit_module(unit) == name]
+        return sum(classes) if classes else data.default_seconds
+    return data.weights.get(name, data.default_seconds)
 
 
 def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs: int) -> tuple[
@@ -1065,7 +1073,9 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
             parallel.append(batch(shared))
         else:
             by_name = {module.rsplit(".", 1)[-1]: module for module in shared}
-            unseparated = ci_test_shards.WeightData(data.default_seconds, data.weights, ())
+            # Whole modules, each at its own weight (a split module's is the sum of its classes).
+            whole = {name: _module_weight(module, data) for name, module in by_name.items()}
+            unseparated = ci_test_shards.WeightData(data.default_seconds, whole, ())
             plan = ci_test_shards.plan_shards(list(by_name), unseparated, count)
             parallel.extend(batch([by_name[name] for name in shard]) for shard in plan.shards if shard)
     alone = (batch(exclusive),) if exclusive else ()

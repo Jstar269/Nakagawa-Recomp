@@ -434,6 +434,7 @@ class _Image:
         self.shadow_map_offset = 0
         self.subcharmap_offset = 0
         self.subcharmap_count = 0
+        self.subcharmap_index: Dict[int, int] = {}
         self.char_map_offset = 0
         self.char_pointer_offset = 0
         self.glyph_data_offset = 0
@@ -528,20 +529,39 @@ class _Image:
         self.char_map_offset = add_section(_packed_size(self.char_map_count, char_map_bits))
         self.char_pointer_offset = add_section(_packed_size(pointer_count, pointer_bits))
         self.glyph_data_offset = cursor
+        self._index_subcharmap()
+
+    def _index_subcharmap(self) -> None:
+        """Record each code's character-map index under the revision-3 ranges, walking them once.
+
+        The ranges laid end to end in file order index the map, and the first range that holds a
+        code decides its index (PGF_SPEC.md 3.2). A lookup is then one read instead of a walk of
+        up to 65,535 ranges for every glyph (#3419). The walk stops once the ranges reach the
+        map's end, because every later index is one map_entry refuses, so it visits fewer than
+        65,536 codes past the map's count.
+        """
+        index: Dict[int, int] = {}
+        base = 0
+        for i in range(self.subcharmap_count):
+            if base >= self.char_map_count:
+                break
+            start = _u16(self.data, self.subcharmap_offset + i * 4)
+            length = _u16(self.data, self.subcharmap_offset + i * 4 + 2)
+            for code in range(start, start + length):
+                index.setdefault(code, base + code - start)
+            base += length
+        self.subcharmap_index = index
 
     # Map, pointers, metrics -----------------------------------------------------------
     def map_index(self, code: int) -> Optional[int]:
-        """The character-map index of a code, as pgf_map_index computes it (PGF_SPEC.md 3.2)."""
+        """The character-map index of a code, as pgf_map_index computes it (PGF_SPEC.md 3.2).
+
+        With subcharmap ranges, a code whose index would lie past the map reads as None, which
+        map_entry refuses either way.
+        """
         if self.subcharmap_count == 0:
             return code - self.first_glyph if code >= self.first_glyph else None
-        base = 0
-        for i in range(self.subcharmap_count):
-            start = _u16(self.data, self.subcharmap_offset + i * 4)
-            length = _u16(self.data, self.subcharmap_offset + i * 4 + 2)
-            if start <= code < start + length:
-                return base + code - start
-            base += length
-        return None
+        return self.subcharmap_index.get(code)
 
     def map_entry(self, code: int) -> Optional[int]:
         index = self.map_index(code)

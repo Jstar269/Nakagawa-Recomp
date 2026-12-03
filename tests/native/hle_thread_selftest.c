@@ -58,6 +58,9 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "ge_shared.h"
 #include "ge_capture.h"      /* the capture a texture decode must tell */
 #include "gpu_sdl3vk/ge_gpu.h"   /* GeGpuFbDescriptor: header-only, no Vulkan */
+#if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
+#include "ge_renderer.h"
+#endif
 #include "sce_kernel_errors.h"
 #include "sched.c" /* white-box fixture setup and observable TCB state */
 #include "flight_recorder.h"
@@ -824,6 +827,19 @@ int gegpu_sync_guest_fb(const GeGpuFbDescriptor *desc) {
     return 2; /* GEGPU_SYNC_NO_TARGET */
 }
 void gegpu_note_guest_flip(void) { s_test_gpu_guest_flips++; }
+#if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
+/* The display HLE's renderer table for this fixture. It fills only the members hle_display.c
+ * calls through ge_renderer_get(); the others stay NULL. A later stage that routes another
+ * display operation through the table must add that member here too, or the opt-in selftest
+ * calls a NULL pointer. The Python renderer-table test fails first, naming the member. */
+const GeRendererOps *ge_renderer_get(void) {
+    static const GeRendererOps renderer = {
+        .sync_guest_fb = gegpu_sync_guest_fb,
+        .note_guest_flip = gegpu_note_guest_flip,
+    };
+    return &renderer;
+}
+#endif
 void sr_profile_dump(void) {}
 void sr_profile_dump_final(void) {}
 uint64_t SDL_GetTicksNS(void) { return 0; }
@@ -18537,6 +18553,7 @@ static void test_savedata_getsize_free_space(void) {
  * PSPSaveDialog::Init (revision c9e2afb6) as the behaviour reference. */
 extern void sr_savedata_test_fault(int mode, int at);
 extern int sr_savedata_test_fault_ops(void);
+extern void sr_savedata_test_mtime(const char *name, int64_t when);
 extern uint64_t sr_savedata_guest_rtc_tick(void);
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
 enum { SDT_FAULT_OFF = 0, SDT_FAULT_ONCE = 1, SDT_FAULT_FROM = 2, SDT_FAULT_EFFECT = 3 };
@@ -19353,6 +19370,128 @@ static void test_savedata_listing_times(void) {
         s_vtime_us = saved_vtime;
         sr_hle_test_reset_rtc_epoch();
     }
+    sysreg_scratch_clean();
+    sysreg_restart();
+    sdt_root_end(root, old);
+}
+
+/* #3426: a file system that stores 64-bit seconds (tmpfs, btrfs) can report a modification
+ * time near INT64_MIN or INT64_MAX. With a console zone set, the offset addition and the
+ * negation in the civil-date arithmetic overflow int64_t for such a time, which is undefined
+ * behaviour (a build with -fsanitize=signed-integer-overflow stops there). The listing gives the
+ * zero date instead. Each case runs in the two zone extremes, -12:00 and +14:00, and in +9:00:
+ * the last local second of year 65535 and the first local second of year 0 still convert, and the
+ * seconds just outside them give the zero date, so the range check sits after the zone in effect,
+ * not at a UTC edge. LIST, FILES and the in-window row all take their dates from this
+ * conversion. The times come from the test-build seam, so the case is the same on every host file
+ * system. */
+static void test_savedata_listing_time_extremes(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_time_extremes";
+    static const struct {
+        uint32_t zone;              /* minutes, as the registry stores it */
+        int64_t last65535;          /* the last local second of year 65535 */
+        int64_t first0;             /* the first local second of year 0 */
+        const char *billion;        /* 1000000000 in that zone, as the in-window row shows it */
+    } zones[] = {
+        { (uint32_t)-720, 2005949188799ll, -62167176000ll, "2001-09-08 13:46" },
+        { 540u, 2005949113199ll, -62167251600ll, "2001-09-09 10:46" },
+        { 840u, 2005949095199ll, -62167269600ll, "2001-09-09 15:46" },
+    };
+    char *old = sdt_root_begin(root);
+    char what[200];
+    uint32_t rc;
+    CpuState cpu;
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    reset_fixture(); sr_hle_init(); sysreg_scratch_clean(); sysreg_restart();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    expect(sdt_plant(root, "NKEDGESLOT", "PARAM.SFO", "SFO") && sdt_plant(root, "NKEDGESLOT", "DATA.BIN", "DATA") &&
+               sdt_plant(root, "NKLISTEDGE", "PARAM.SFO", "SFO") && sdt_plant(root, "NKLISTEDGE", "DATA.BIN", "DATA"),
+           "the saves for the extreme-time case can be planted");
+    for (size_t z = 0; z < sizeof(zones) / sizeof(zones[0]); z++) {
+        const int zone = (int)(int32_t)zones[z].zone;
+        uint32_t reg = sysreg_open_registry(2u, &rc);
+        uint32_t cat = sysreg_open_category(reg, "/CONFIG/DATE", 2u, &rc);
+        snprintf(what, sizeof(what), "the console time zone is set to %d minutes for the extreme-time case", zone);
+        expect(sysreg_set_int(cat, "time_zone_offset", zones[z].zone) == 0u &&
+                   sysreg_set_int(cat, "summer_time", 0u) == 0u,
+               what);
+
+        const struct {
+            int64_t when;
+            unsigned y, mo, d, h, mi, s;
+            const char *what;
+        } list_cases[] = {
+            { INT64_MIN, 0, 0, 0, 0, 0, 0, "LIST gives the zero date for a PARAM.SFO time of INT64_MIN" },
+            { INT64_MAX, 0, 0, 0, 0, 0, 0, "LIST gives the zero date for a PARAM.SFO time of INT64_MAX" },
+            { zones[z].last65535, 65535, 12, 31, 23, 59, 59,
+              "LIST still converts the last second of year 65535 in the console's zone" },
+            { zones[z].last65535 + 1, 0, 0, 0, 0, 0, 0,
+              "LIST gives the zero date for the first second of year 65536" },
+            { zones[z].first0, 0, 1, 1, 0, 0, 0, "LIST still converts the first second of year 0 in the console's zone" },
+            { zones[z].first0 - 1, 0, 0, 0, 0, 0, 0, "LIST gives the zero date for the last second of year -1" },
+        };
+        for (size_t i = 0; i < sizeof(list_cases) / sizeof(list_cases[0]); i++) {
+            sr_savedata_test_mtime("PARAM.SFO", list_cases[i].when);
+            sdt_param(11u /* LIST */, "NKEDGE", "", "");
+            memset(g_mem_base + SDT_IDENT, 0xa5, 72u);
+            MEM_W32(SDT_IDLIST + 0u, 1u);
+            MEM_W32(SDT_IDLIST + 4u, 0xdeadbeefu);
+            MEM_W32(SDT_IDLIST + 8u, SDT_IDENT);
+            MEM_W32(SDT_PARAM + 0x5f4u, SDT_IDLIST);
+            const unsigned y = list_cases[i].y, mo = list_cases[i].mo, d = list_cases[i].d;
+            const unsigned h = list_cases[i].h, mi = list_cases[i].mi, s = list_cases[i].s;
+            snprintf(what, sizeof(what), "zone %d: %s", zone, list_cases[i].what);
+            expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_IDLIST + 4u) == 1u &&
+                       sdt_date_is(SDT_IDENT + 4u, y, mo, d, h, mi, s) &&
+                       sdt_date_is(SDT_IDENT + 20u, y, mo, d, h, mi, s) &&
+                       sdt_date_is(SDT_IDENT + 36u, y, mo, d, h, mi, s),
+                   what);
+        }
+        sr_savedata_test_mtime("", 0);
+
+        static const int64_t file_times[] = { INT64_MAX, INT64_MIN };
+        for (size_t i = 0; i < sizeof(file_times) / sizeof(file_times[0]); i++) {
+            sr_savedata_test_mtime("DATA.BIN", file_times[i]);
+            sdt_param(12u /* FILES */, "NKEDGE", "SLOT", "");
+            memset(g_mem_base + SDT_FILES, 0xa5, 80u);
+            memset(g_mem_base + SDT_FILELIST, 0, 36u);
+            MEM_W32(SDT_FILELIST + 4u, 1u);              /* maxNormal */
+            MEM_W32(SDT_FILELIST + 28u, SDT_FILES);      /* normal entries */
+            MEM_W32(SDT_PARAM + 0x5f8u, SDT_FILELIST);
+            snprintf(what, sizeof(what), "zone %d: FILES gives the zero date for a file time of %s", zone,
+                     i == 0 ? "INT64_MAX" : "INT64_MIN");
+            expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_FILELIST + 16u) == 1u &&
+                       sdt_date_is(SDT_FILES + 16u, 0, 0, 0, 0, 0, 0) &&
+                       sdt_date_is(SDT_FILES + 32u, 0, 0, 0, 0, 0, 0) &&
+                       sdt_date_is(SDT_FILES + 48u, 0, 0, 0, 0, 0, 0),
+                   what);
+        }
+        sr_savedata_test_mtime("", 0);
+
+        /* The in-window row: no date for an extreme time, the console-zone date otherwise. */
+        static const int64_t row_times[] = { INT64_MIN, INT64_MAX, 1000000000ll };
+        for (size_t i = 0; i < sizeof(row_times) / sizeof(row_times[0]); i++) {
+            sr_savedata_test_mtime("PARAM.SFO", row_times[i]);
+            s_test_dialog_host = 1;
+            sdt_list(4u /* LISTLOAD */, 0u, "EDGE", NULL);
+            const char *want = i < 2 ? "" : zones[z].billion;
+            snprintf(what, sizeof(what), "zone %d: the in-window row for a PARAM.SFO time of %s shows \"%s\"", zone,
+                     i == 0 ? "INT64_MIN" : i == 1 ? "INT64_MAX" : "1000000000", want);
+            expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active() && view->count == 1 &&
+                       !strcmp(view->rows[0].name, "EDGE") && view->rows[0].exists &&
+                       !strcmp(view->rows[0].when, want),
+                   what);
+            (void)sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT);
+            snprintf(what, sizeof(what), "zone %d: Circle closes the in-window list", zone);
+            expect(sd_ui_finished_cancelled(&cpu), what);
+            s_test_dialog_host = 0;
+            sr_hle_test_osk_slot_reset();
+        }
+        sr_savedata_test_mtime("", 0);
+    }
+    sr_savedata_test_mtime("", 0);
     sysreg_scratch_clean();
     sysreg_restart();
     sdt_root_end(root, old);
@@ -77060,6 +77199,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_in_window();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();
+    test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_commit_faults();
