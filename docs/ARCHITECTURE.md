@@ -124,9 +124,9 @@ ordinary unexplained stack delta reports `FAILED`. An unobserved workload report
 `NOT_OBSERVED`; a balanced workload that misses generated callable entries reports
 `PARTIAL` with `unobserved=N`, so `COMPLETE` requires observing every expected entry.
 A callable body that loads `$sp`, or writes it from two registers (#3576, as in
-`addu sp, sp, v1`), owns its exit `$sp`, so the census leaves it unwrapped: it is not an
-expected entry, and the report counts it as `unwrapped=N`, which also keeps the result
-`PARTIAL`.
+`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write), owns its exit `$sp`,
+so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
+`unwrapped=N`, which also keeps the result `PARTIAL`.
 These diagnostics are source-owned runtime evidence and make no physical PSP
 correctness claim. The cosimulation harness classifies its source-owned
 `spleak` cell as a positive control and passes only when that cell is the sole observed
@@ -767,9 +767,9 @@ moved the guest out of frames entered before it: its record releases them (`SR_T
 bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
 above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
 alloca free in a piece keeps the restore of the body that handed it the frame. A write of `$sp`
-from two registers, such as GCC's `eh_return` epilogue `addu sp, sp, v1` (#3576), releases the
-same way when it lands at or above the body's entry `$sp`; one that lowers `$sp` is an alloca
-(`subu sp, sp, v0`), stays in the frame and releases nothing. Once a restore is
+from two registers, such as GCC's `eh_return` epilogue `addu sp, sp, v1` (#3576), gets the same
+verdict as a load. An alloca's `subu sp, sp, v0` is no such write: it is an ordinary frame
+adjustment and keeps the restore. Once a restore is
 void, the first restore recorded after the release is the chain's. A body that leaves that way by
 returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
 for the enclosing drain and for an interpreted caller's continuation.

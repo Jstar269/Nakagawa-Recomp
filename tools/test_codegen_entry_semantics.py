@@ -502,7 +502,8 @@ int main(void) {{
     def test_untranslated_regimm_words_in_a_body_that_loads_sp_are_walked(self):
         """REGIMM words codegen does not translate, in a body that loads $sp (#2373).
 
-        The frame walk (_sp_exit_walk) runs only for a body that loads $sp. It steps every
+        The frame walk (_sp_exit_walk) runs only for a body that loads $sp, or writes it from
+        registers (#3576). It steps every
         word is_control() does not call a transfer, and every delay slot, through _frame_step,
         which asks _gpr_writes what the word writes. _gpr_writes called every REGIMM word a
         transfer (None), and bltzall/bgezall are transfers is_control() leaves out, so a trap
@@ -1405,11 +1406,14 @@ class RegisterSpWriteExitTests(unittest.TestCase):
     sum or difference of two registers written to $sp makes the exits it reaches the guest's,
     as a $sp load does (#1935), until the body writes $sp a known value or `move sp, reg`
     again, as an alloca's epilogue does, so such a body keeps its restore. Each such write is
-    checked when it runs, as such a load is (_sp_load_check): the third set of the walk.
+    checked when it runs, as such a load is (_sp_load_check): the third set of the walk. An
+    alloca's `subu sp, sp, reg` is no such write: it only lowers $sp inside the frame, so it
+    is an ordinary adjustment, and a census build keeps wrapping its body (review of #3589).
     """
 
     _ADDU_SP_SP_V1 = 0x03A3E821  # addu sp, sp, v1
-    _SUBU_SP_SP_V1 = 0x03A3E823  # subu sp, sp, v1
+    _ADD_SP_SP_V1 = 0x03A3E820   # add  sp, sp, v1
+    _SUBU_SP_SP_V1 = 0x03A3E823  # subu sp, sp, v1, an alloca's shape
 
     @staticmethod
     def _walk(words: list[int]) -> list[list[int]]:
@@ -1421,7 +1425,7 @@ class RegisterSpWriteExitTests(unittest.TestCase):
     def test_an_exit_after_a_register_sp_write_keeps_the_guest_sp(self):
         """The issue's body: the exit returns with no restore, and the entry is the guest's."""
         owner = 0x00001000
-        for name, write in (("addu", self._ADDU_SP_SP_V1), ("subu", self._SUBU_SP_SP_V1)):
+        for name, write in (("addu", self._ADDU_SP_SP_V1), ("add", self._ADD_SP_SP_V1)):
             words = {
                 owner: 0x27BDFFF0,       # addiu sp, sp, -16
                 owner + 4: 0x27BD0010,   # addiu sp, sp, 16
@@ -1441,9 +1445,8 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                     slot = body.index(f"sr_begin(s, 0x{owner + 12:08x}u, 0x{write:08x}u);")
                     after = [line.strip() for line in body[slot:].split("\n")[1:4]]
                     # The write is checked when it runs (_sp_load_check), then the exit
-                    # returns with the verdict and no restore. Unlike a load, a write leaves
-                    # the frame only at or above the entry $sp: one below it is an alloca.
-                    self.assertEqual(after[0], "if (s->r[29] >= _sp_entry) "
+                    # returns with the verdict and no restore.
+                    self.assertEqual(after[0], "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) "
                                                "{ _sp_kept = SR_TAIL_RELEASES;", body)
                     self.assertEqual(after[2], "sr_tail_note_exit(_sp_kept, _sp_named); return; }",
                                      body)
@@ -1470,12 +1473,12 @@ class RegisterSpWriteExitTests(unittest.TestCase):
     def test_a_sum_into_another_register_keeps_the_restore(self):
         """Only a write to $sp hands $sp to the guest: `addu v0, a0, a1` and `subu v0, a0, a1`
         are ordinary words, so the exit keeps its restore and neither is checked (review of
-        #3589, mutants MC and MC2). The alloca makes the walk run, and the sums sit after the
-        frame is freed, where nothing but them could drop the held restore."""
+        #3589, mutants MC and MC2). The register write of $sp makes the walk run, and the sums
+        sit after `move sp, fp`, where nothing but them could drop the held restore."""
         words = [
             0x27BDFFE0,                 # 0 addiu sp, sp, -32
             0x03A0F021,                 # 1 addu  fp, sp, zero
-            0x03A2E823,                 # 2 subu  sp, sp, v0
+            0x03A2E821,                 # 2 addu  sp, sp, v0
             0x03C0E821,                 # 3 addu  sp, fp, zero
             0x27BD0020,                 # 4 addiu sp, sp, 32
             0x00851023,                 # 5 subu  v0, a0, a1
@@ -1485,10 +1488,11 @@ class RegisterSpWriteExitTests(unittest.TestCase):
         self.assertEqual(self._walk(words), [[], [6], [2]])
 
     def test_move_sp_from_an_unknown_fp_gives_the_contract_back(self):
-        """A piece of a function frees an alloca through the $fp its head bound: $sp is not a
-        known offset after `move sp, fp`, but the move keeps the contract, as it did before."""
+        """A piece of a function moves $sp by a register sum, then frees through the $fp its
+        head bound: $sp is not a known offset after `move sp, fp`, but the move keeps the
+        contract, as it did before."""
         words = [
-            0x03A2E823,                 # 0 subu  sp, sp, v0
+            0x03A2E821,                 # 0 addu  sp, sp, v0
             0x03C0E821,                 # 1 addu  sp, fp, zero
             0x8FBF001C,                 # 2 lw    ra, 28(sp)
             0x03E00008,                 # 3 jr    ra
@@ -1497,8 +1501,9 @@ class RegisterSpWriteExitTests(unittest.TestCase):
         self.assertEqual(self._walk(words), [[], [3], [0]])
 
     def test_an_alloca_freed_through_fp_keeps_the_restore(self):
-        """`subu sp, sp, v0` allocates; `move sp, fp` frees it, and a call on either side of
-        the free keeps the verdict. The body is an ordinary one: no exit is the guest's."""
+        """`subu sp, sp, v0` allocates; `move sp, fp` frees it. The alloca is an ordinary
+        adjustment, not a register write of $sp, so the walk does not run and the body is an
+        ordinary one: no exit is the guest's, and nothing is checked (review of #3589)."""
         words = [
             0x27BDFFE0,                 # 0  addiu sp, sp, -32
             0x03A0F021,                 # 1  addu  fp, sp, zero
@@ -1511,7 +1516,7 @@ class RegisterSpWriteExitTests(unittest.TestCase):
             0x03E00008,                 # 8  jr    ra
             0x27BD0020,                 # 9  addiu sp, sp, 32
         ]
-        self.assertEqual(self._walk(words), [[], [8], [2]])
+        self.assertEqual(self._walk(words), [[], [], []])
         start = _WALK_BASE
         elf = _WalkElf(words)
         previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)
@@ -1522,9 +1527,73 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                 options=codegen.CodegenOptions(region_split_threshold=None)))
             self.assertIn("s->r[29] = _sp_entry; return;", body)
             self.assertNotIn("_sp_kept", body)
+            self.assertNotIn("_sp_load", body)
             self.assertEqual(codegen.GUEST_SP_ENTRIES, set())
         finally:
             _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
+
+    def _emit(self, words: list[int]) -> tuple[str, set[int]]:
+        start = _WALK_BASE
+        elf = _WalkElf(words)
+        previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)
+        try:
+            codegen.GUEST_SP_ENTRIES.clear()
+            body = "\n".join(codegen.emit_function(
+                elf, start, [(start, start + 4 * len(words))], {start},
+                options=codegen.CodegenOptions(region_split_threshold=None)))
+            return body, set(codegen.GUEST_SP_ENTRIES)
+        finally:
+            _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
+
+    def test_the_issues_body_with_an_alloca_subu_keeps_the_restore(self):
+        """`subu sp, sp, v1` (or `sub`) where the issue has `addu`: an alloca's shape, so the
+        exit restores the entry $sp as before #3576, and nothing is checked."""
+        for name, write in (("subu", self._SUBU_SP_SP_V1), ("sub", 0x03A3E822)):
+            with self.subTest(name):
+                words = [
+                    0x27BDFFF0,         # 0 addiu sp, sp, -16
+                    0x27BD0010,         # 1 addiu sp, sp, 16
+                    0x03E00008,         # 2 jr    ra
+                    write,              # 3 subu  sp, sp, v1 or sub sp, sp, v1
+                ]
+                self.assertEqual(self._walk(words), [[], [], []])
+                body, guest = self._emit(words)
+                self.assertIn("s->r[29] = _sp_entry; return;", body)
+                self.assertNotIn("_sp_load", body)
+                self.assertEqual(guest, set())
+
+    def test_a_known_value_after_a_register_write_gives_the_contract_back(self):
+        """After a register write of $sp, a write of a known offset from the entry $sp gives
+        the contract back, as `move sp, reg` does: a reload of the saved $sp from the frame's
+        own slot (the #1935 free), or `addiu sp, fp, imm` with $fp known. The exit keeps its
+        restore (review of #3589 at 6cbb327, mutant R9)."""
+        reload = [
+            0x27BDFFE0,                 # 0 addiu sp, sp, -32
+            0x03A0F021,                 # 1 addu  fp, sp, zero
+            0xAFDD0008,                 # 2 sw    sp, 8(fp)
+            0x03A2E821,                 # 3 addu  sp, sp, v0
+            0x0320F809,                 # 4 jalr  t9
+            0x00000000,                 # 5 nop
+            0x8FDD0008,                 # 6 lw    sp, 8(fp)
+            0x03E00008,                 # 7 jr    ra
+            0x27BD0020,                 # 8 addiu sp, sp, 32
+        ]
+        through_fp = [
+            0x27BDFFE0,                 # 0 addiu sp, sp, -32
+            0x03A0F021,                 # 1 addu  fp, sp, zero
+            0x03A2E821,                 # 2 addu  sp, sp, v0
+            0x27DD0000,                 # 3 addiu sp, fp, 0
+            0x03E00008,                 # 4 jr    ra
+            0x27BD0020,                 # 5 addiu sp, sp, 32
+        ]
+        for name, words, walk in (("reload", reload, [[], [7], [3]]),
+                                  ("through-fp", through_fp, [[], [4], [2]])):
+            with self.subTest(name):
+                self.assertEqual(self._walk(words), walk)
+                body, guest = self._emit(words)
+                self.assertIn("s->r[29] = _sp_entry; return;", body)
+                self.assertNotIn("sr_tail_note_exit", body)
+                self.assertEqual(guest, set())
 
 
 class _StraddlingRelocations:

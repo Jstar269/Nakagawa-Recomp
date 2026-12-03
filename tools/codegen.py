@@ -1560,9 +1560,16 @@ _HELD_SP = -2
 
 
 def _writes_sp_from_registers(w):
-    """True when ``w`` is add, addu, sub or subu into $sp from two registers, neither $zero."""
+    """True when ``w`` is add, addu, sub or subu into $sp from two registers, neither $zero,
+    other than an alloca's ``subu sp, sp, reg`` (or ``sub``).
+
+    An alloca or a VLA only lowers $sp inside the body's frame, and its epilogue frees it
+    (`move sp, fp`, or a reload of the saved $sp), so it is an ordinary frame adjustment: it
+    keeps the restore, and a census build still wraps the body (review of #3589 at 6cbb327).
+    """
     return (w is not None and w >> 26 == 0 and w & 0x3F in (0x20, 0x21, 0x22, 0x23)
-            and rd(w) == 29 and 0 not in (rs(w), rt(w)))
+            and rd(w) == 29 and 0 not in (rs(w), rt(w))
+            and not (rs(w) == 29 and w & 0x3F in (0x22, 0x23)))
 
 
 def _frame_step(w, regs, slots):
@@ -1802,7 +1809,8 @@ def guest_owns_entry_sp(elf, start, insns, labels, ranges):
 def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False):
     """The single host-exit policy for callable and live-frame resume entries.
 
-    ``sp_kept`` is a guest-owned exit of a body that checks its $sp loads (_sp_load_check):
+    ``sp_kept`` is a guest-owned exit of a body that checks its $sp loads and register writes
+    of $sp (_sp_load_check):
     the drain that ran it learns whether one of them left the frame, and the release's bound
     (sr_tail_note_exit).
     """
@@ -1828,7 +1836,8 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
     the transfer and the drain applies it once the chain completes, exactly where the
     nested native return used to apply it. A resume body owes none, and under the stack
     census the wrapper restores after its own drain. ``sp_kept`` is an exit of a body that
-    loads $sp: it owes the restore only while every $sp load it ran stayed in its frame
+    loads $sp or writes it from registers: it owes the restore only while every such load or
+    write it ran stayed in its frame
     (``_sp_kept``, _sp_load_check), and ``_sp_named`` is its entry $sp or else the release's
     bound. ``fn_symbol`` keeps a known target's
     direct call (no dispatcher entry); ``None`` keeps a computed or unknown target's
@@ -1843,13 +1852,12 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
     return f"sr_tail_record(s, {target_expr}, {fn}, _sp_entry, 1u); return;{suffix}"
 
 
-def _sp_load_check(line, indent="    ", *, write=False):
+def _sp_load_check(line, indent="    "):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
 
-    A write of $sp from registers (_writes_sp_from_registers, #3576), with ``write`` set, gets
-    only the verdict's upper arm, so the C names keep "load": a write that lowers $sp is an
-    alloca (``subu sp, sp, reg``), still inside the body's frame, and keeps its restore; one
-    that leaves $sp at or above the body's entry $sp (eh_return's ``addu sp, sp, v1``) left it.
+    A write of $sp from registers (_writes_sp_from_registers, #3576), such as eh_return's
+    ``addu sp, sp, v1``, gets the same verdict, so the C names keep "load". An alloca's
+    ``subu sp, sp, reg`` is no such write and is not checked.
 
     As the interpreter decides it (sp_load_leaves_frame): a load that leaves $sp between
     where it was and the body's entry $sp frees only the body's own space, an alloca free.
@@ -1860,9 +1868,8 @@ def _sp_load_check(line, indent="    ", *, write=False):
     whose restore is at or below it, so a piece's load into a frame that an earlier body of
     the chain handed on keeps that body's restore.
     """
-    leaves = "s->r[29] >= _sp_entry" if write else "s->r[29] < _sp_load || s->r[29] >= _sp_entry"
     return (f"{indent}{{ uint32_t _sp_load = s->r[29];\n{line}\n"
-            f"{indent}  if ({leaves}) {{ _sp_kept = SR_TAIL_RELEASES;\n"
+            f"{indent}  if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;\n"
             f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, _sp_load, s->r[29]); }} }}")
 
 
@@ -4559,8 +4566,7 @@ def delay_slot_lines(ds, dsw, branch_pc, lle_cpu=None,
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
-    return [_sp_load_check(line, indent, write=_writes_sp_from_registers(dsw))
-            if ds in _BODY_SP_CHECKS else line]
+    return [_sp_load_check(line, indent) if ds in _BODY_SP_CHECKS else line]
 
 # ---------------------------------------------------------------------------
 # Offline static verification trace simulation (--static-verify).
@@ -4910,8 +4916,7 @@ def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
     line = normal_line(addr, w, options=ctx.options)
-    out.append(_sp_load_check(line, write=_writes_sp_from_registers(w))
-               if addr in ctx.sp_checks else line)
+    out.append(_sp_load_check(line) if addr in ctx.sp_checks else line)
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
         # the resulting flow before any native continuation (spec 3.4).

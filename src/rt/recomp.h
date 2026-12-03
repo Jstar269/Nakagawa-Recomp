@@ -2131,8 +2131,8 @@ static inline void sr_resume_unpark(CpuState *s) {
  * (SR_TAIL_RELEASES) with a bound, `release_sp`: a load below where $sp was (a switch) leaves
  * every frame, and one at or above the body's entry $sp leaves those whose restore is at or
  * below the $sp it loaded. A write of $sp from two registers (#3576, eh_return's
- * `addu sp, sp, v1`) releases the same way when it lands at or above the body's entry $sp;
- * one that lowers $sp is an alloca, stays in the frame and releases nothing. A load that
+ * `addu sp, sp, v1`) gets the same verdict as a load; an alloca's `subu sp, sp, reg` is an
+ * ordinary frame adjustment and keeps the restore. A load that
  * stays inside an earlier body's frame, such as an alloca free in a piece of it, keeps that
  * body's restore. At the load, a switch to a stack
  * that itself lies inside that frame (a coroutine stack in a caller's locals) looks the same,
