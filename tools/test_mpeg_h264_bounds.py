@@ -139,7 +139,12 @@ class TestMpegYcbcrContracts(unittest.TestCase):
         init = block[block.index("uint32_t mpeg_avc_init_ycbcr") : block.index("uint32_t mpeg_avc_decode_mode")]
         self.assertNotIn("memset(SR_HOST", init)
         decode = block[block.index("uint32_t mpeg_avc_decode_ycbcr") : block.index("uint32_t mpeg_avc_decode_stop_ycbcr")]
-        self.assertIn("SR_H264_TARGET_HOST_YUV", decode)
+        # The decoder writes the 4:2:0 planes into the scratch planes, the target one helper sets up.
+        scratch = block[block.index("static void ycbcr_scratch_target") : block.index("static int ycbcr_carry_held(Mpeg *ctx) {")]
+        self.assertIn("target->kind = SR_H264_TARGET_HOST_YUV;", scratch)
+        self.assertIn("ycbcr_scratch_target(&target);", decode)
+        # A picture a reopen carried out of the decoder is handed over first (#3588).
+        self.assertIn("ycbcr_carry_restore(ctx, &info);", decode)
         self.assertIn("ycbcr_store_picture(mpegAddr, buf, &layout, info.width, info.height, &bytes)", decode)
         # A picture carries the time of the access unit it was decoded from, one call earlier
         # (MPEG_YCBCR_DECODE_LAG, measured in PSP-MPEG-001).

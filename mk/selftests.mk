@@ -1256,6 +1256,17 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # eviction drain, and submit-fail injects a failed queue submit, after which the backend records
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
+# Selected legs run under the Khronos validation layer with synchronization validation on
+# (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
+# read back while draws that bind its image are queued), and the dst-read and logic-op cells on
+# the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
+# finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
+# final layout transition), and the 4x snapshot points leg, whose destination snapshot copies the
+# layer tracks (#3552). Those legs also turn on the layer's shader-access heuristic, without which
+# newer layers do not check a draw's reads through its descriptors (the sampled targets here);
+# layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
+# without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
+# the same way, when SR_VULKAN_VALIDATION=1 is set for it (docs/DEBUGGING.md).
 GPU_COHERENCE_BIN := $(BUILD_DIR)/gpu_coherence_selftest.exe
 # One leg of gpu-coherence-selftest: the binary's output as it printed it, and every SKIP line it printed (a device
 # that refuses the interlock, supersampling or the twin returns exit 0 with that line) added to GPU_COHERENCE_SKIPS
@@ -1374,11 +1385,16 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --scale 4 --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 2 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --twin native --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
@@ -1489,8 +1505,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case logic-op
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case dst-read
