@@ -765,6 +765,12 @@ void ace_ui_viewport(const AceUiFrame *f, NkUiViewport *vp) {
     vp->min_logical_h = ACE_UI_MIN_LOGICAL_H;
 }
 
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* Omit only the confirmation panel, while the real renderer still draws the scrim. */
+static int s_test_scrim_only;
+void ace_ui_test_scrim_only(int enabled) { s_test_scrim_only = enabled; }
+#endif
+
 void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
     if (!ui || !f) return;
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -879,6 +885,9 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
             dialog_layout(ui, theme, f->dialog, NULL, scale.logical_w, f->high_contrast);
         } else if (f->save_list->status == SAVELIST_OVERLAY_CONFIRM) {
             const SaveListOverlay *l = f->save_list;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+            if (!s_test_scrim_only)
+#endif
             dialog_layout(ui, theme, &l->confirm, save_list_title(&l->rows[l->cursor]),
                           scale.logical_w, f->high_contrast);
         } else {
@@ -1112,7 +1121,8 @@ void ace_ui_destroy(AceUi *ui) {
     free(ui);
 }
 
-int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
+int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dialog_drawn) {
+    if (dialog_drawn) *dialog_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
     if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
     if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
@@ -1134,19 +1144,24 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
     const NkUiDrawList *list = nk_ui_end(ui->ui);
     if (!list) return 0;
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
-    if (!nk_ui_vk_prepare(ui->vk, list, cmd, t->frame_slot)) return 0;
+    /* The confirmation is visible only when the question itself draws. The scrim,
+     * panel decoration and any other overlays cannot answer for it. */
+    NkUiId dialog_element = 0;
+    if (dialog_open(f)) dialog_element = ACE_UI_ID_DIALOG;
+    else if (save_list_open(f))
+        dialog_element = f->save_list->status == SAVELIST_OVERLAY_CONFIRM
+                             ? ACE_UI_ID_DIALOG_TEXT : ACE_UI_ID_SAVE_LIST;
+    if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, dialog_element)) return 0;
     VkRenderPassBeginInfo rbi;
     memset(&rbi, 0, sizeof(rbi));
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = ui->pass;
     rbi.framebuffer = ui->fbs[t->image_index];
     rbi.renderArea.extent = t->extent;
-    NkUiVkStats before_stats, after_stats;
-    nk_ui_vk_get_stats(ui->vk, &before_stats);
+    NkUiVkDrawResult result;
     ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    int drew = nk_ui_vk_render(ui->vk, list, cmd, t->extent.width, t->extent.height) ? 1 : 0;
+    nk_ui_vk_render_tracked(ui->vk, list, cmd, t->extent.width, t->extent.height, &result);
     ui->CmdEndRenderPass(t->cmd);
-    nk_ui_vk_get_stats(ui->vk, &after_stats);
-    if (drew && after_stats.draws_recorded == before_stats.draws_recorded) drew = 0;
-    return drew;
+    if (dialog_drawn) *dialog_drawn = result.tracked;
+    return result.any;
 }

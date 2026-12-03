@@ -883,13 +883,35 @@ audio-resampler-bench:
 	$(BUILD_DIR)/audio_resampler_bench$(EXE_EXT)
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 75 warnings without it (#735 item 9).
+HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_thread_selftest.exe
+
+# Exercise real SDL events, the GUI's dialog pass and present completion, and guest
+# savedata Updates in one process. Only this variant links the window and Ace UI.
+HLE_DIALOG_RENDER_SOURCES = $(filter-out src/rt/fbcap_policy.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c src/core/nk_shared_helpers.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC),$(SDL3VK_SRCS)) \
+	src/rt/gpu_sdl3vk/ace_ui.c $(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c \
+	src/rt/overlay/overlay_host.c
+
+$(BUILD_DIR)/gui_dialog_render_selftest.o: src/rt/gui.c src/rt/gpu_sdl3vk/ace_ui.h src/rt/gpu_sdl3vk/sdl3vk.h src/rt/dialog_ui.h
+	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_GUI_DIALOG_RENDER_SELFTEST \
+		-ffunction-sections -fdata-sections -Wno-unused-function -Wno-unused-variable -c $< -o $@
+
+.PHONY: hle-dialog-render-selftest
+hle-dialog-render-selftest: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
+hle-dialog-render-selftest: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
+hle-dialog-render-selftest: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
+hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread-selftest-build
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for case in scrim-only no-glyphs recover success terminal-present terminal-submit; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
+	done
+
 hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) \
+	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
 		$(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
-		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(BUILD_DIR)/hle_thread_selftest.exe \
-		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) \
+		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)

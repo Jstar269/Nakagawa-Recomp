@@ -111,6 +111,19 @@ void nk_ui_vk_set_scale(NkUiVk *vk, float density);
    reference at a third of their size. An image whose texture cannot be made is
    left out and counted, not an error; other custom commands are skipped and
    counted. */
+/* Track a single draw-list element through batching and framebuffer clipping. ID 0
+   disables tracking. The result is written only for draws actually recorded. */
+typedef struct {
+    bool any;
+    bool tracked;
+} NkUiVkDrawResult;
+bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
+                              struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot,
+                              uint32_t element_id);
+bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
+                             struct VkCommandBuffer_T *command_buffer, uint32_t width,
+                             uint32_t height, NkUiVkDrawResult *result);
+
 bool nk_ui_vk_prepare(NkUiVk *vk, const NkUiDrawList *list,
                       struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot);
 bool nk_ui_vk_render(NkUiVk *vk, const NkUiDrawList *list,

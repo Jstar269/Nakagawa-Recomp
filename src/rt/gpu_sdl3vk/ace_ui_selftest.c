@@ -1183,7 +1183,7 @@ static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) 
     t.image_count = 1;
     t.image_index = 0;
     t.swapchain_gen = 1;
-    int drew = ace_ui_record(ui, &t, f);
+    int drew = ace_ui_record(ui, &t, f, NULL);
     barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);

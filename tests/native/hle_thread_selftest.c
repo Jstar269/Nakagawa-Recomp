@@ -69,6 +69,13 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "osk_text_entry.h"     /* the keyboard's text-entry seam, stubbed below */
 #include "osk_overlay.h"        /* the in-window keyboard the integration test drives */
 #include "dialog_ui.h"          /* the in-window message dialog and save list (#3389) */
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_keyboard.h>
+#include "gpu_sdl3vk/sdl3vk.h"
+#include "nk_ui_text.h"
+#include <vulkan/vulkan.h>
+#endif
 #include "flash0_font.h"        /* flash0: font device: slot binding seam */
 #include "../core/nk_font.h"    /* owner font import/cache path */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
@@ -826,6 +833,7 @@ int gegpu_sync_guest_fb(const GeGpuFbDescriptor *desc) {
 void gegpu_note_guest_flip(void) { s_test_gpu_guest_flips++; }
 void sr_profile_dump(void) {}
 void sr_profile_dump_final(void) {}
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 uint64_t SDL_GetTicksNS(void) { return 0; }
 int sr_capture_arm(const char *path) {
     s_cap_arm_calls++;
@@ -871,6 +879,7 @@ int sr_picture_watch_collect(SrPictureWatch *w, int block, uint32_t *brightest) 
 int sdl3vk_renderer_terminal(void) { return 0; }
 const char *sr_capture_source_label(void) { return ""; }
 int sdl3vk_validation_error_count(void) { return 0; }
+#endif
 unsigned long g_mpeg_put;
 unsigned long g_mpeg_getavc;
 unsigned long g_mpeg_avcdec;
@@ -983,6 +992,39 @@ void sr_perf_vulkan_wait(uint64_t started_ns, int readback) { (void)started_ns; 
 void sr_perf_vulkan_pipeline(uint64_t started_ns) { (void)started_ns; }
 void sr_perf_vulkan_readback(uint32_t bytes) { (void)bytes; }
 void sr_perf_texture_cache(int hit) { (void)hit; }
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* The renderer fixture exercises dialog draws with the optional performance HUD off. */
+void sr_perf_enable_counters(void) {}
+int sr_perf_gpu_timestamps_requested(void) { return 0; }
+void sr_perf_gpu_present_time(uint64_t ns) { (void)ns; }
+const SrPerfHistory *sr_perf_history(void) { return NULL; }
+const SrPerfLiveInterval *sr_perf_history_at(const SrPerfHistory *history, unsigned age) {
+    (void)history;
+    (void)age;
+    return NULL;
+}
+unsigned sr_perf_live_rows(const SrPerfLiveInterval *interval, SrPerfLiveRow *rows, unsigned cap) {
+    (void)interval;
+    (void)rows;
+    (void)cap;
+    return 0;
+}
+unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned max) {
+    (void)direction;
+    (void)out;
+    (void)max;
+    return 0;
+}
+void sr_perf_get_hud_metrics(double *fps, double *frame_ms, double *vblank_hz) {
+    *fps = *frame_ms = *vblank_hz = 0.0;
+}
+void sr_perf_get_hud_frames(double *game_fps, double *vblanks_per_frame) {
+    *game_fps = *vblanks_per_frame = 0.0;
+}
+void sr_perf_present_wait(uint64_t started_ns) { (void)started_ns; }
+void sr_perf_present_submit(void) {}
+void sr_perf_present_done(uint64_t started_ns, int result) { (void)started_ns; (void)result; }
+#endif
 void sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount) { (void)buffer; (void)bytes; (void)vcount; }
 void sr_perf_note_render(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; }
 void sr_perf_texture_decode(uint64_t started_ns, uint32_t bytes) { (void)started_ns; (void)bytes; }
@@ -19175,6 +19217,144 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     sr_hle_test_osk_slot_reset();
     sdt_root_end(root, old);
 }
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+int gui_dialog_render_test_start(const NkUiTextBackend *text);
+void gui_dialog_render_test_keys(void);
+void gui_dialog_render_test_stop(void);
+void ace_ui_test_scrim_only(int enabled);
+void sdl3vk_dialog_test_fail_submit(void);
+
+static void dialog_render_key(SDL_Keycode key) {
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.key = key;
+    ev.key.scancode = SDL_GetScancodeFromKey(key, NULL);
+    expect(SDL_PushEvent(&ev), "renderer dialog: key queued");
+}
+
+static void dialog_render_drain_keys(void) {
+    expect(sdl3vk_poll(), "renderer dialog: poll the live window");
+    gui_dialog_render_test_keys();
+}
+
+/* Fixed metrics keep the test independent of font files. Supply a real coverage
+ * bitmap so the Vulkan backend has glyph quads to record. */
+static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
+                                 NkUiGlyphBitmap *out) {
+    static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
+    (void)user;
+    (void)font;
+    (void)px;
+    if (glyph == ' ') return false;
+    *out = (NkUiGlyphBitmap){
+        .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
+    };
+    return true;
+}
+
+/* Real SDL queue -> GUI -> Ace UI/Vulkan -> present_common -> utility Update.
+ * All cases begin with the destructive answer queued before its confirmation. */
+static int test_dialog_renderer(const char *which) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_renderer";
+    static const char *const listed[] = { "SLOT1", NULL };
+    static uint32_t pixels[480u * 272u];
+    const int scrim_only = strcmp(which, "scrim-only") == 0;
+    const int no_glyphs = strcmp(which, "no-glyphs") == 0;
+    const int terminal_present = strcmp(which, "terminal-present") == 0;
+    const int terminal_submit = strcmp(which, "terminal-submit") == 0;
+    const int terminal = terminal_present || terminal_submit;
+    const int recover = strcmp(which, "recover") == 0;
+    const int deletes = recover || strcmp(which, "success") == 0;
+    if (!scrim_only && !no_glyphs && !terminal && !deletes) return 2;
+    if (!sdl3vk_init("Synthetic utility dialog")) {
+        fprintf(stderr, "SKIP dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    if (!no_glyphs) text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    char *old = sdt_root_begin(root);
+    char slot[600], data[5];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000),
+           "renderer dialog: synthetic save planted");
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(),
+           "renderer dialog: LISTDELETE opens");
+    /* Poll once to claim keyboard text before sending events. */
+    gui_dialog_render_test_keys();
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_key(SDLK_LEFT);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    const SaveListOverlay *list = sr_savelist_overlay_view();
+    expect(list->status == SAVELIST_OVERLAY_CONFIRM && list->confirm.cursor == 1 &&
+               nk_platform_file_exists(slot),
+           "renderer dialog: queued burst leaves the unseen question on No");
+    expect(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG,
+           "renderer dialog: open confirmation owns pause");
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u, "renderer dialog: open confirmation owns the pad");
+
+    ace_ui_test_scrim_only(scrim_only);
+    if (recover) sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_DATE_KHR);
+    if (terminal_present) sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+    if (terminal_submit) sdl3vk_dialog_test_fail_submit();
+    expect(sdl3vk_present_rgba(pixels) == (terminal || recover ? -1 : 1),
+           "renderer dialog: real presenter reports the requested case");
+    expect(sdl3vk_renderer_terminal() == terminal, "renderer dialog: renderer terminal verdict");
+
+    /* The events are dispatched after present as in the game window. */
+    dialog_render_key(SDLK_LEFT);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    if (recover) {
+        const int retrying = list->status == SAVELIST_OVERLAY_CONFIRM &&
+                             list->confirm.cursor == 1 && !sr_dialog_ui_draw_failed();
+        const uint32_t status = sd_ui_frame(&cpu, 0u);
+        expect(retrying && status == 2u && nk_platform_file_exists(slot),
+               "renderer dialog: failed present cannot acknowledge or commit and stays retryable");
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer dialog: retry presents the question");
+        dialog_render_key(SDLK_LEFT);
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+    }
+    if (!deletes) {
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer dialog: losing the confirmation abandons the dialog");
+        expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
+               "renderer dialog: pause reports the renderer stop after terminal loss");
+        sr_ctrl_sample();
+        expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+               "renderer dialog: abandoned confirmation gives the pad back");
+    }
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u,
+           "renderer dialog: following Updates finish");
+    expect(MEM_R32(SDT_PARAM + 0x1cu) == (deletes ? 0u : 1u) &&
+               (deletes ? !nk_platform_file_exists(slot)
+                        : sdt_read(slot, data, sizeof(data)) && !strcmp(data, "ONE")),
+           deletes ? "renderer dialog: presented confirmation permits deletion"
+                   : "renderer dialog: cancelled confirmation preserves the save on disk");
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+#endif
 
 /* ---- the list acts on what it showed (#3389): the block the game rewrites, and the cancels ------
  * The list stays open while the game runs, so a choice is carried out from the list as it was
@@ -75511,7 +75691,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && (strcmp(argv[1], "--psp-oracle") == 0 ||
                      strcmp(argv[1], "--exit-game-poisoned") == 0))
         return hle_selftest_main(argc, argv);
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    static const char scratch_rel[] = HLE_BUILD_ROOT "/hle_dialog_render_cwd";
+#else
     static const char scratch_rel[] = HLE_BUILD_ROOT "/hle_selftest_cwd";
+#endif
     char original[MAX_PATH];
     if (!getcwd(original, sizeof(original))) {
         fprintf(stderr, "hle_thread_selftest: cannot read the working directory\n");
@@ -76349,6 +76533,14 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
+        const int result = test_dialog_renderer(argv[2]);
+        free(g_mem_base);
+        return result;
+    }
+#endif
 
     if (argc > 1 && strcmp(argv[1], "--utility-usb") == 0) {
         test_utility_usb_module_state();

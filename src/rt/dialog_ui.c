@@ -248,6 +248,10 @@ void sr_dialog_ui_drawn(int drawn) {
         if (s_list.status == SAVELIST_OVERLAY_CONFIRM) s_confirm_shown = 1;
         return;
     }
+    sr_dialog_ui_abandon("the in-game UI pass drew no dialog");
+}
+
+void sr_dialog_ui_abandon(const char *why) {
     const int had_msg = sr_msgdialog_overlay_active();
     const int had_list = sr_savelist_overlay_active();
     if (had_msg) {
@@ -257,13 +261,12 @@ void sr_dialog_ui_drawn(int drawn) {
     if (had_list) sr_savelist_overlay_abandon();
     if (!s_draw_failed) {
         s_draw_failed = 1;
-        fprintf(stderr, "DIALOG_UI: the %s could not be drawn in the window: the in-game UI pass "
-                        "drew nothing; abandoning the open dialog and answering later dialogs at "
+        fprintf(stderr, "DIALOG_UI: %s; abandoning the open %s and answering later dialogs at "
                         "once, as in a headless run\n",
-                had_msg && had_list ? "message dialog and save list"
-                : had_list          ? "save list"
-                : had_msg           ? "message dialog"
-                                    : "system dialog");
+                why, had_msg && had_list ? "message dialog and save list"
+                : had_list              ? "save list"
+                : had_msg               ? "message dialog"
+                                        : "system dialog");
     }
 }
 

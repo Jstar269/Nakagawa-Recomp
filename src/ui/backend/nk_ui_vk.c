@@ -60,18 +60,21 @@ void nk_ui_vk_set_scale(NkUiVk *vk, float density) {
     (void)density;
 }
 
-bool nk_ui_vk_prepare(NkUiVk *vk, const NkUiDrawList *list,
-                      struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot) {
+bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
+                              struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot,
+                              uint32_t element_id) {
     (void)vk;
     (void)list;
     (void)command_buffer;
     (void)frame_slot;
+    (void)element_id;
     return false;
 }
 
-bool nk_ui_vk_render(NkUiVk *vk, const NkUiDrawList *list,
-                     struct VkCommandBuffer_T *command_buffer,
-                     uint32_t width, uint32_t height) {
+bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
+                             struct VkCommandBuffer_T *command_buffer, uint32_t width,
+                             uint32_t height, NkUiVkDrawResult *result) {
+    if (result) *result = (NkUiVkDrawResult){0};
     (void)vk;
     (void)list;
     (void)command_buffer;
@@ -255,6 +258,7 @@ typedef struct {
     uint32_t count;
     VkDescriptorSet set;
     int clip[4];
+    bool tracked;
 } NkUiVkDraw;
 
 struct NkUiVk {
@@ -301,6 +305,7 @@ struct NkUiVk {
 
     /* The frame being prepared. */
     const NkUiDrawList *list;
+    bool command_tracked;
     NkUiVkVertex *extra_vertices;   /* glyph, image and waves quads */
     uint32_t extra_vertex_count;
     size_t extra_vertex_capacity;
@@ -1003,6 +1008,7 @@ static bool nk_ui_vk_add_draw(NkUiVk *vk, uint32_t first, uint32_t count, VkDesc
         if (draw->set == set && memcmp(draw->clip, clip, sizeof(draw->clip)) == 0 &&
             draw->first + draw->count == first && count <= UINT32_MAX - draw->count) {
             draw->count += count;
+            draw->tracked |= vk->command_tracked;
             return true;
         }
     }
@@ -1014,6 +1020,7 @@ static bool nk_ui_vk_add_draw(NkUiVk *vk, uint32_t first, uint32_t count, VkDesc
     draw->first = first;
     draw->count = count;
     draw->set = set;
+    draw->tracked = vk->command_tracked;
     memcpy(draw->clip, clip, sizeof(draw->clip));
     return true;
 }
@@ -1455,7 +1462,7 @@ static bool nk_ui_vk_write_buffers(NkUiVk *vk, NkUiVkFrame *frame) {
     return true;
 }
 
-static bool nk_ui_vk_prepare_commands(NkUiVk *vk) {
+static bool nk_ui_vk_prepare_commands(NkUiVk *vk, uint32_t element_id) {
     const NkUiDrawList *list = vk->list;
     uint32_t i;
     if (!vk->white->initialized) {
@@ -1476,6 +1483,7 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk) {
             ++vk->delta.commands_clipped;
             continue;
         }
+        vk->command_tracked = element_id != 0 && cmd->element_id == element_id;
         switch (cmd->kind) {
         case NK_UI_DRAW_RECTANGLE:
         case NK_UI_DRAW_BORDER:
@@ -1521,8 +1529,9 @@ static void nk_ui_vk_add_stats(NkUiVkStats *total, const NkUiVkStats *delta) {
     total->commands_clipped += delta->commands_clipped;
 }
 
-bool nk_ui_vk_prepare(NkUiVk *vk, const NkUiDrawList *list,
-                      struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot) {
+bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
+                              struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot,
+                              uint32_t element_id) {
     NkUiVkFrame *frame;
     size_t i;
     if (vk == NULL) {
@@ -1553,7 +1562,7 @@ bool nk_ui_vk_prepare(NkUiVk *vk, const NkUiDrawList *list,
     vk->atlas_pending = false;
     vk->waves_used = 0;
     memset(&vk->delta, 0, sizeof(vk->delta));
-    if (!nk_ui_vk_prepare_commands(vk) || !nk_ui_vk_write_buffers(vk, frame)) {
+    if (!nk_ui_vk_prepare_commands(vk, element_id) || !nk_ui_vk_write_buffers(vk, frame)) {
         nk_ui_vk_rollback(vk);
         vk->draw_count = 0;
         ++vk->stats.frames_failed;
@@ -1583,9 +1592,10 @@ bool nk_ui_vk_prepare(NkUiVk *vk, const NkUiDrawList *list,
     return true;
 }
 
-bool nk_ui_vk_render(NkUiVk *vk, const NkUiDrawList *list,
-                     struct VkCommandBuffer_T *command_buffer,
-                     uint32_t width, uint32_t height) {
+bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
+                             struct VkCommandBuffer_T *command_buffer, uint32_t width,
+                             uint32_t height, NkUiVkDrawResult *result) {
+    if (result) *result = (NkUiVkDrawResult){0};
     const NkUiVkFrame *frame;
     VkViewport viewport;
     VkDescriptorSet bound = VK_NULL_HANDLE;
@@ -1649,8 +1659,10 @@ bool nk_ui_vk_render(NkUiVk *vk, const NkUiDrawList *list,
             bound = draw->set;
         }
         vk->fn.CmdDrawIndexed(command_buffer, draw->count, 1, draw->first, 0, 0);
+        if (result) result->tracked |= draw->tracked;
         ++draws;
     }
+    if (result) result->any = draws != 0;
     vk->stats.draws_recorded += draws;
     return true;
 }
@@ -2016,3 +2028,14 @@ void nk_ui_vk_get_stats(const NkUiVk *vk, NkUiVkStats *out) {
 }
 
 #endif /* NK_UI_WITH_VULKAN */
+
+bool nk_ui_vk_prepare(NkUiVk *vk, const NkUiDrawList *list,
+                      struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot) {
+    return nk_ui_vk_prepare_tracked(vk, list, command_buffer, frame_slot, 0);
+}
+
+bool nk_ui_vk_render(NkUiVk *vk, const NkUiDrawList *list,
+                     struct VkCommandBuffer_T *command_buffer,
+                     uint32_t width, uint32_t height) {
+    return nk_ui_vk_render_tracked(vk, list, command_buffer, width, height, NULL);
+}

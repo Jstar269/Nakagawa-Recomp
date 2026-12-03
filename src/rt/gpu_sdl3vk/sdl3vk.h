@@ -177,10 +177,9 @@ typedef struct {
     unsigned logic_rate;          /* its rate in updates/s */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
-/* Whether the present that s_ui_pass recorded into reached the presentation engine (1) or failed
- * before/at vkQueuePresentKHR (0). Called once per present in which s_ui_pass ran, before the
- * present returns. NULL removes it. */
-void sdl3vk_set_ui_done(void (*done)(int presented));
+/* Whether the frame reached the presentation engine, and whether the renderer stopped.
+ * Called after a present with a UI pass, or when a present encounters a terminal renderer. */
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal));
 
 /* Ace Mode's smooth motion (src/rt/gpu_sdl3vk/ace_smooth.h). Called on every present, before the
  * frame blit, with `src` in TRANSFER_SRC_OPTIMAL, or VK_NULL_HANDLE when the present is

@@ -380,6 +380,7 @@ static int gui_present_busy(int gpu_action, int cpu_result) {
     return gpu_action == GUI_GPU_NOT_SHOWN || cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY;
 }
 
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* ---- Ace Mode's smooth motion: the show pass and what became of its present (ace.h,
  * gpu_sdl3vk/ace_smooth.h) ------------------------------------------------------------------------
  * gui-present-selftest compiles these with the renderer's calls stubbed, so its runs drive this
@@ -590,6 +591,7 @@ static void gui_render_fallback_presented(int accepted) {
         if (nk_render_fallback_event_format(&e, line, sizeof(line)) > 0) sr_gui_boot_event("%s", line);
     }
 }
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
 #endif
 
 #if defined(SR_SDL3VK) || defined(_WIN32) || defined(SR_GUI_PRESENT_SELFTEST)
@@ -691,7 +693,7 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
 
 static int s_dialog_ui_unavailable;
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
-/* A present's UI pass asked to draw an open message dialog or save list (`asked`) and did or did
+/* A presented frame's UI pass asked to draw a message dialog or save list (`asked`) and did or did
  * not record draws for it (`drawn`, ace_ui_record; #3507). On a failed draw, mark the dialog UI
  * unavailable so gui_dialog_host answers 0 for later dialogs, and abandon the open dialog at once
  * so the pad returns to the title and the pause is no longer refused. A successful record is
@@ -1513,6 +1515,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         if (!f.reduce_motion && s_host_toast_until_ns - now < 300000000ull)
             f.host_toast_alpha = (float)(s_host_toast_until_ns - now) / 300000000.0f;
     }
+    s_ui_dialog_asked = f.dialog != NULL || f.save_list != NULL;
     if (!ace_ui_frame_wants(&f)) return 0;
     AceUiTarget t;
     memset(&t, 0, sizeof(t));
@@ -1526,18 +1529,14 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.image_index = p->image_index;
     t.swapchain_gen = p->swapchain_gen;
     {
-        const int drawn = ace_ui_record(s_ace_ui, &t, &f);
-        const int dialog_asked = f.dialog != NULL || f.save_list != NULL;
+        int dialog_drawn;
+        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn);
         char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
-        /* The same for an open message dialog or save list (#3507): an undrawable dialog must
-         * not hold the pad or refuse the pause, and later dialogs answer at once. A drawn dialog
-         * is acknowledged only after vkQueuePresentKHR succeeds (gui_ace_ui_done). */
-        s_ui_dialog_asked = dialog_asked;
-        s_ui_dialog_drawn = dialog_asked && drawn;
-        gui_dialog_draw_result(dialog_asked, drawn);
+        /* Keep this frame's dialog result until the presenter reports its disposition. */
+        s_ui_dialog_drawn = dialog_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
         if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
@@ -1547,11 +1546,18 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
 }
 
-static void gui_ace_ui_done(int presented) {
-    const int drawn = s_ui_dialog_asked && s_ui_dialog_drawn;
+static void gui_ace_ui_done(int presented, int terminal) {
+    const int asked = s_ui_dialog_asked;
+    const int drawn = s_ui_dialog_drawn;
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
-    if (drawn && presented) sr_dialog_ui_drawn(1);
+    if (terminal && sr_dialog_ui_active()) {
+        s_dialog_ui_unavailable = 1;
+        sr_dialog_ui_abandon("the renderer is terminal");
+    } else if (asked && presented) {
+        gui_dialog_draw_result(asked, drawn);
+        if (drawn) sr_dialog_ui_drawn(1);
+    }
 }
 #endif /* SR_SDL3VK */
 
@@ -2291,7 +2297,7 @@ int gui_interactive(void) {
     return 1;
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
-#ifdef SR_GUI_INPUT_PATH
+#if defined(SR_GUI_INPUT_PATH) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 uint32_t gui_buttons(void) { return s_buttons; }
 uint64_t gui_input_poll_ns(void) { return s_input_poll_ns; }
 void gui_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
@@ -2539,7 +2545,7 @@ static int display_cpu_source_current(uint32_t fbaddr, int fmt, uint32_t stride)
     return sr_guest_span_readable_current(fbaddr, total_bytes);
 }
 
-#ifdef SR_GUI_INPUT_PATH
+#if defined(SR_GUI_INPUT_PATH) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* The VBLANK after an in-between: its held frame goes to the screen. Nothing of the guest runs
  * and no capture can be armed here, and the VBLANK's timing is the host's present cost, like any
  * other. The present reads the window's events, so, as after every present, they go to the
@@ -3471,6 +3477,7 @@ static int gui_dialog_automation(void) {
     return 0;
 }
 
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* What gui_dialog_host asks of the presenter: whether the SDL3/Vulkan window is up, and the
  * in-game UI the dialogs are drawn by (made on the first dialog unless the run made it at
  * start). The present selftest supplies its own, so the decision below is the code it runs. */
@@ -3485,7 +3492,7 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
     return s_stub_dialog_ui_ok;
 }
 #elif defined(SR_SDL3VK)
-static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on; }
+static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on && !sdl3vk_renderer_terminal(); }
 static int gui_dialog_ui_make(char *error, size_t error_size) {
     return s_ui_ready || gui_ui_create(error, error_size);
 }
@@ -3518,7 +3525,45 @@ int gui_dialog_host(void) {
     return 1;
 }
 
-#ifdef SR_GUI_PRESENT_SELFTEST
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* Synthetic window fixture for the HLE test. Use the same pass, completion and key
+ * routing as the game window, with a fixed font and an already-created presenter. */
+int gui_dialog_render_test_start(const NkUiTextBackend *text) {
+    Sdl3VkInfo vk;
+    char error[128];
+    if (!sdl3vk_get_vk(&vk)) return 0;
+    AceUiInit init = {
+        .get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)vk.get_instance_proc_addr,
+        .instance = (VkInstance)vk.instance, .physical_device = (VkPhysicalDevice)vk.physical,
+        .device = (VkDevice)vk.device, .queue = (VkQueue)vk.queue, .queue_family = vk.queue_family,
+        .frames_in_flight = SDL3VK_PRESENT_FRAMES, .text = text,
+    };
+    s_ace_ui = ace_ui_create(&init, error, sizeof(error));
+    if (!s_ace_ui) {
+        fprintf(stderr, "dialog renderer selftest: %s\n", error);
+        return 0;
+    }
+    s_sdl3 = 1;
+    s_dialog_ui_unavailable = 0;
+    sdl3vk_set_ui_pass(gui_ace_ui_pass);
+    sdl3vk_set_ui_done(gui_ace_ui_done);
+    return 1;
+}
+
+void gui_dialog_render_test_keys(void) {
+    sr_gui_feed_keyboard();
+}
+
+void gui_dialog_render_test_stop(void) {
+    sdl3vk_set_ui_pass(NULL);
+    sdl3vk_set_ui_done(NULL);
+    ace_ui_destroy(s_ace_ui);
+    s_ace_ui = NULL;
+    s_sdl3 = 0;
+}
+#elif defined(SR_GUI_PRESENT_SELFTEST)
 /* A gate, not a debug aid: keep the assertions under release CFLAGS. */
 #undef NDEBUG
 #include <assert.h>
@@ -5343,14 +5388,18 @@ static unsigned s_stub_dialog_draw_fails;
 static unsigned s_stub_dialog_draw_oks;
 int sr_osk_overlay_active(void) { return 0; }
 int sr_dialog_ui_active(void) { return s_stub_msg_active || s_stub_list_active; }
+void sr_dialog_ui_abandon(const char *why) {
+    (void)why;
+    s_stub_dialog_draw_fails++;
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+}
 void sr_dialog_ui_drawn(int drawn) {
     if (drawn) {
         s_stub_dialog_draw_oks++;
         return;
     }
-    s_stub_dialog_draw_fails++;
-    s_stub_msg_active = 0;
-    s_stub_list_active = 0;
+    sr_dialog_ui_abandon(NULL);
 }
 
 #ifdef SR_SDL3VK
@@ -5385,12 +5434,13 @@ int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
                      frame->host_notice != NULL || frame->cheats_marker != NULL);
 }
-int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame) {
+int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame, int *dialog_drawn) {
     (void)ui;
     (void)target;
     s_stub_ace_ui_record_calls++;
     s_stub_ace_ui_last_had_dialog = frame && frame->dialog != NULL;
     s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
+    *dialog_drawn = s_stub_ace_ui_record_result;
     return s_stub_ace_ui_record_result;
 }
 #endif
@@ -5488,39 +5538,38 @@ static void selftest_dialog_host_wiring(void) {
         s_stub_dialog_draw_oks = 0u;
         s_stub_ace_ui_record_calls = 0u;
 
-        /* Recorded draw is not acknowledged until vkQueuePresentKHR succeeds (gui_ace_ui_done(1));
-         * a failed present (gui_ace_ui_done(0)) neither acknowledges nor latches unavailability. */
+        /* Recorded draw is not acknowledged until vkQueuePresentKHR succeeds (gui_ace_ui_done(1, 0));
+         * a failed present (gui_ace_ui_done(0, 0)) neither acknowledges nor latches unavailability. */
         s_stub_msg_active = 1;
         s_stub_ace_ui_record_result = 1;
         assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
         assert(gui_ace_ui_pass(&pass) == 1 && s_stub_ace_ui_record_calls == 1u &&
                s_stub_ace_ui_last_had_dialog && !s_stub_ace_ui_last_had_list);
         assert(s_stub_dialog_draw_oks == 0u && s_stub_dialog_draw_fails == 0u);
-        gui_ace_ui_done(0);
+        gui_ace_ui_done(0, 0);
         assert(s_stub_dialog_draw_oks == 0u && s_stub_dialog_draw_fails == 0u &&
                gui_dialog_host() == 1 && gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
 
         assert(gui_ace_ui_pass(&pass) == 1 && s_stub_dialog_draw_oks == 0u);
-        gui_ace_ui_done(1);
+        gui_ace_ui_done(1, 0);
         assert(s_stub_dialog_draw_oks == 1u && s_stub_dialog_draw_fails == 0u &&
                gui_dialog_host() == 1);
 
-        /* Failed UI record for an open message dialog abandons it and releases pause at once. */
+        /* A presented frame that missed the message dialog releases the pad and pause. */
         s_stub_ace_ui_record_result = 0;
         assert(gui_ace_ui_pass(&pass) == 0);
+        gui_ace_ui_done(1, 0);
         assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
-               gui_pause_busy_reason() == 0);
-        gui_ace_ui_done(1);
-        assert(s_stub_dialog_draw_oks == 1u);
+               gui_pause_busy_reason() == 0 && s_stub_dialog_draw_oks == 1u);
 
         /* Same for an open save list. */
         s_dialog_ui_unavailable = 0;
         s_stub_list_active = 1;
         assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
         assert(gui_ace_ui_pass(&pass) == 0 && s_stub_ace_ui_last_had_list);
+        gui_ace_ui_done(1, 0);
         assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 2u &&
                gui_pause_busy_reason() == 0);
-        gui_ace_ui_done(0);
         s_dialog_ui_unavailable = 0;
         s_stub_ace_ui_record_result = 1;
     }

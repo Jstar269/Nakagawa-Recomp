@@ -238,6 +238,13 @@ void sdl3vk_present_fault_inject(int vk_result) {
     s_present_fault_result = (VkResult)vk_result;
 }
 
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+void sdl3vk_dialog_test_fail_submit(void) {
+    s_pstep_fault = PSTEP_SUBMIT;
+    s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+}
+#endif
+
 void sdl3vk_present_fault_clear(void) {
     s_present_fault_armed = 0;
     s_present_fault_result = VK_SUCCESS;
@@ -322,7 +329,7 @@ const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
 }
 
 static int (*s_ui_pass)(const Sdl3VkUiPass *frame);
-static void (*s_ui_done)(int presented);
+static void (*s_ui_done)(int presented, int terminal);
 static Sdl3VkShowPass s_show_pass;
 static Sdl3VkShowDone s_show_done;
 static uint64_t s_present_submitted;  /* present submissions made, the newest one's serial */
@@ -380,7 +387,7 @@ void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame)) {
     s_ui_pass = pass;
 }
 
-void sdl3vk_set_ui_done(void (*done)(int presented)) {
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal)) {
     s_ui_done = done;
 }
 
@@ -2947,7 +2954,11 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload) {
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
-    if (s_renderer_terminal) { sr_capture_fail("renderer is terminal"); return -1; }
+    if (s_renderer_terminal) {
+        if (s_ui_done) s_ui_done(0, 1);
+        sr_capture_fail("renderer is terminal");
+        return -1;
+    }
     const char *why = NULL;
     int quit = 0;
     int presented = 0;
@@ -3413,7 +3424,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             sr_capture_publish_recorded(s_cap.map, s_cap_w * 4u, s_cap_order);
     }
     if (pass_ran && s_show_done) s_show_done(1, pass_submission);
-    if (ui_ran && s_ui_done) s_ui_done(1);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(1, s_renderer_terminal);
     return 1;
 
 display_busy:
@@ -3437,7 +3448,7 @@ fail:
         terminal_line("sdl3vk: %s; the renderer is terminal\n", why ? why : "present failed");
     sr_capture_fail(why);
     if (pass_ran && s_show_done) s_show_done(-1, pass_submission);
-    if (ui_ran && s_ui_done) s_ui_done(0);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(0, s_renderer_terminal);
     return -1;
 fail_quit:
     sr_capture_fail(why);
