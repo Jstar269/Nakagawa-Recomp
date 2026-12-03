@@ -146,6 +146,16 @@ void player_stage_import_test_fail_sync(unsigned nth);
  * are outside the removal scope. */
 bool player_stage_path_is_imported_disc(const char *path);
 bool player_stage_remove_imported_disc(const char *path);
+bool player_stage_same_import_path(const char *left, const char *right);
+
+typedef struct PlayerStageImportLease PlayerStageImportLease;
+/* The copy owns its receipt and file until the library commits. The lease
+ * excludes recovery by another launcher until it is released. */
+bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
+bool player_stage_recover_imports(const char *library_path);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+void player_stage_test_crash_import(PlayerStageImportLease *lease);
+#endif
 
 /* A positive read returns that many bytes, zero is EOF, and a negative value
  * is a provider read error. Expected bytes are -1 for an unknown stream size. */
@@ -154,6 +164,8 @@ typedef struct {
     uint64_t max_bytes;
     int64_t expected_bytes;
     bool keep_digest;
+    PlayerStageImportLease **lease;
+    const char *library_path;
     bool (*cancelled)(void *ctx);
     void (*progress)(void *ctx, uint64_t copied, int64_t expected);
     /* For the dedicated font inbox: process exactly this file under the
@@ -161,6 +173,12 @@ typedef struct {
     bool (*consume)(void *ctx, const char *path, const char *name, char *error, size_t error_size);
     void *callback_ctx;
 } PlayerStageImportOptions;
+
+/* Apply metadata before opening the stream. A raw display name is distinct
+ * from a percent-encoded document ID. Size -1 means the provider omitted it. */
+bool player_stage_prepare_document(const char *uri, const char *display_name, int64_t provider_size,
+                                   bool font, PlayerStageImportOptions *options,
+                                   char *name, size_t name_size, char *error, size_t error_size);
 
 /* Write, sync and hash a private temporary copy, compare its read-back to
  * the streamed bytes, and promote the checked copy without replacing a file.

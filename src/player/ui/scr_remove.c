@@ -121,6 +121,12 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     nk_ui_text_role(ui, FLOW_ID_DETAILS,
                     FLOW_MARK_CHECK NK_UI_STR(REMOVE_DISC_UNTOUCHED),
                     NK_UI_TYPE_BODY_S, theme->ready);
+    for (size_t i = 0; i < sizeof(model->imported_discs) / sizeof(model->imported_discs[0]); i++) {
+        if (!model->imported_discs[i] || !*model->imported_discs[i]) continue;
+        snprintf(text, sizeof(text), NK_UI_STR(REMOVE_IMPORTED_DISC_FORMAT), model->imported_discs[i]);
+        nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x40u + i),
+                        nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S, theme->warning);
+    }
     if (model->has_saves) {
         scr_flow_bytes(size, sizeof(size), model->saves_bytes);
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_INCLUDE_SAVES_FORMAT),

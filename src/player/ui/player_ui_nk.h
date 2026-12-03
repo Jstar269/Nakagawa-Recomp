@@ -1595,6 +1595,7 @@ typedef struct {
     /* Another image in the library has this disc ID and uses its folders and
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
+    const char *imported_discs[2];
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;

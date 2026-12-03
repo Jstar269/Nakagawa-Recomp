@@ -311,7 +311,7 @@ struct PlayerUiNk {
     char rebuild_text[256];
     char rebuild_notice[96];
     /* the data folder notice, the library file's notice and the drop summary together */
-    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 4u];
+    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 100u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -4878,9 +4878,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         /* The data folder notice (#324), the library file's notice and the one summary of files
            dropped together (#2007), in that order. */
-        const char *notices[3] = {app->data_folder_notice, app->library_notice, app->drop_notice};
+        const char *notices[] = {
+            app->content_import_notice, app->data_folder_notice, app->library_notice, app->drop_notice
+        };
         player->library_notice[0] = '\0';
-        for (size_t i = 0u; i < 3u; ++i) {
+        for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
             if (notices[i][0] == '\0') continue;
             size_t used = strlen(player->library_notice);
             snprintf(player->library_notice + used, sizeof(player->library_notice) - used, "%s%s",
@@ -5250,6 +5252,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.disc_copy_bytes = player->remove_plan.disc_copy_bytes;
             model.delete_disc_copy = player->remove_delete_disc_copy;
             model.files_shared = player->remove_plan.files_shared;
+            for (size_t i = 0; i < sizeof(model.imported_discs) / sizeof(model.imported_discs[0]); i++) {
+                const char *path = player->remove_plan.imported_discs[i];
+                const char *name = path + strlen(path);
+                while (name > path && name[-1] != '/' && name[-1] != '\\') name--;
+                model.imported_discs[i] = name;
+            }
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
             action = player_ui_screen_remove(player->ui, &model);

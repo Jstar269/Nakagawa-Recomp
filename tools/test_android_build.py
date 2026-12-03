@@ -302,12 +302,27 @@ class AndroidAppContractTests(unittest.TestCase):
         disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
         font_route = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
         self.assertIn("content_import_start(app, selected_path, false);", disc_route)
-        self.assertIn("content_import_start(app, s_font_pick, true);", font_route)
+        self.assertIn("content_import_start(app, path, true);", font_route)
         starter = source.split("static void content_import_start(", 1)[1].split("\n}", 1)[0]
         worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
         self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
         self.assertIn("player_host_import_content_uri(", worker)
         self.assertEqual(source.count("player_host_import_content_uri("), 1)
+
+    def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
+        java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
+                "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn("OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE", java)
+        self.assertIn("getContentResolver().query(Uri.parse(uri), columns", java)
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn("player_stage_prepare_document(uri, name, size, font, &options,", host)
+        self.assertIn("if (options.expected_bytes < 0) options.expected_bytes = SDL_GetIOSize(io);", host)
+        main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        shutdown = main.split("static void content_import_shutdown(void) {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
+        self.assertIn("Closing without waiting for the document", shutdown)
+        self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
+        self.assertIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
 
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'

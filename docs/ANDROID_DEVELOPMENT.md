@@ -1,8 +1,8 @@
 # Android development
 
 Status: the launcher and the source-owned showcase demos build into one APK for arm64-v8a and
-x86_64 and run in the Android emulator. Retail games, importing a disc on the device and a
-supported-device list are not available ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+x86_64 and run in the Android emulator. Retail games and the on-device document picker round
+trip are unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
 
 This page covers building and running the Android app from source. The plan it belongs to is in
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md#3-android).
@@ -429,12 +429,33 @@ carries none, so an update to the launcher-only APK leaves no old demo listed. T
 the first start's main thread before the launcher shows: about 7.5 s in the emulator under ARM
 translation, with no "isn't responding" dialog; on a device it is not yet measured.
 
+### Picked discs and fonts
+
+The system document picker can supply a display name independently of its document ID. The
+launcher uses that name and checks the provider's declared length when one is available,
+including for a non-seekable stream. The disc wizard and the library's **Add Disc** action show
+the same copy and local write-check progress. A picked PGF is passed to the font cache as one
+file. If another font change holds the cache, the operation reports that it is busy and can be
+retried.
+
+A picked disc stays pending until the library saves the title. Refusing the disc or leaving
+the setup disc flow clears the pending copy. Startup and the next disc import recover an
+interrupted copy. A disc already saved in the library keeps its copy. Title removal lists any
+imported copy it will reclaim and verifies the copy against its write record. Files without a
+matching record stay in place.
+
+SDL can stop the copy between stream reads. It offers no way to interrupt a provider call
+already in progress, so closing the launcher detaches a worker still in such a call and records
+`DISC_IMPORT_FAILED` in the player log. If the provider returns, the worker rolls back its
+pending disc copy. If the process exits first, the next startup recovers it. A provider still
+holding the import lock can refuse another disc import until its call returns or the process exits.
+
 ## Limits
 
 | Area | Status |
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
-| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. Removing the title deletes its app-owned copy. The Android picker round trip has not been run on a device. |
+| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
 | Packages from a PC | A package can be built for Android on a PC (`NK_TARGET=android`), and `TitleActivity` loads a built library from the files folder. Only the showcase demos reach the phone, inside the APK (`nk.demos`); copying another package to it is not wired. |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |

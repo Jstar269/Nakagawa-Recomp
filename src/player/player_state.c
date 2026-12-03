@@ -210,6 +210,11 @@ void player_app_init(PlayerApp *app) {
         player_app_sync_library(app);
     }
     player_app_note_library_load(app, lib_res);
+    if (lib_res == NK_OK && !player_stage_recover_imports(app->library.library_path)) {
+        snprintf(app->library_notice, sizeof(app->library_notice),
+                 "An interrupted disc import could not be recovered.");
+        fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
+    }
 
     /* Initialize controller input settings (#357) */
     input_settings_init(&app->input_settings);
@@ -1018,6 +1023,10 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        not hashed yet (one added before this check existed), so the two cards
        get their tiers and a copy of the same image is found to be one. */
     if (save_res == NK_OK) {
+        if (player_app_content_import_matches(app, game->iso_path) ||
+            player_app_content_import_matches(app, game->source_image_path)) {
+            player_app_finish_content_import(app, true);
+        }
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
             const GameRecord *other = &app->library.entries[i];
@@ -5170,13 +5179,20 @@ void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta) {
     maybe_persist_settings(app);
 }
 
-static void player_remove_unused_import(PlayerApp *app, const char *path) {
-    if (!player_stage_path_is_imported_disc(path)) return;
+static bool player_library_uses_import(const PlayerApp *app, const char *path,
+                                       const GameRecord *except) {
     for (int i = 0; i < app->library.count; ++i) {
         const NkGameEntry *entry = &app->library.entries[i];
-        if (nk_platform_compare_file_names(path, entry->iso_path) == 0 ||
-            nk_platform_compare_file_names(path, entry->source_image_path) == 0) return;
+        if (except && strcmp(except->disc_id, entry->disc_id) == 0 &&
+            strcmp(except->iso_path, entry->iso_path) == 0) continue;
+        if (player_stage_same_import_path(path, entry->iso_path) ||
+            player_stage_same_import_path(path, entry->source_image_path)) return true;
     }
+    return false;
+}
+
+static void player_remove_unused_import(PlayerApp *app, const char *path) {
+    if (!player_stage_path_is_imported_disc(path) || player_library_uses_import(app, path, NULL)) return;
     if (!player_stage_remove_imported_disc(path)) {
         player_dev_log_add(app, "import", "The imported disc copy could not be deleted.");
     }
@@ -5222,7 +5238,7 @@ bool player_app_remove_game(PlayerApp *app, int game_index) {
     }
     free(before);
     player_remove_unused_import(app, iso);
-    player_remove_unused_import(app, source);
+    if (!player_stage_same_import_path(iso, source)) player_remove_unused_import(app, source);
     player_app_sync_library(app);
     if (app->game_count <= 0) {
         app->selected_game_index = -1;
@@ -5345,6 +5361,15 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
     if (player_app_removal_blocker(app, game_index) != NULL) return false;
     const char *disc = app->games[game_index].disc_id;
     snprintf(plan->disc_id, sizeof(plan->disc_id), "%s", disc);
+    const GameRecord *game = &app->games[game_index];
+    const char *imports[] = { game->iso_path, game->source_image_path };
+    for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); i++) {
+        if (i > 0 && player_stage_same_import_path(imports[0], imports[i])) continue;
+        if (player_stage_path_is_imported_disc(imports[i]) &&
+            !player_library_uses_import(app, imports[i], game)) {
+            snprintf(plan->imported_discs[i], sizeof(plan->imported_discs[i]), "%s", imports[i]);
+        }
+    }
     /* Every folder below is the disc ID's. Another image with it (a retail
        disc beside its fan translation) uses them and the saves, so they stay. */
     for (int i = 0; i < app->game_count; i++) {
@@ -5598,6 +5623,7 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    if (app->active_view != view) app->content_flow_serial++;
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
@@ -9893,6 +9919,7 @@ bool player_app_adopt_profile_executable(PlayerApp *app, int game_index) {
 
 void player_app_start_setup_wizard(PlayerApp *app) {
     if (!app) return;
+    app->content_flow_serial++;
     memset(&app->wizard, 0, sizeof(app->wizard));
     app->wizard.step = WIZARD_STEP_WELCOME;
     app->wizard.extraction_result = NK_OK;
@@ -9978,8 +10005,65 @@ void player_app_wizard_begin_extraction(PlayerApp *app) {
              "Copying the game's files into Nakagawa's data folder…");
 }
 
+bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
+                                     WizardStep step, unsigned serial) {
+    return app->content_flow_serial == serial && app->active_view == view &&
+           (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
+}
+
+void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {
+    char *status = app->content_import_notice;
+    size_t size = sizeof(app->content_import_notice);
+    if (font) {
+        status = app->wizard.font_message;
+        size = sizeof(app->wizard.font_message);
+        app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
+        status = app->wizard.status_message;
+        size = sizeof(app->wizard.status_message);
+    }
+    if (percent == 100) snprintf(status, size, "Checking the copied file...");
+    else if (percent >= 0) snprintf(status, size, "Copying the picked file (%d%%)...", percent);
+    else snprintf(status, size, "Copying the picked file...");
+}
+
+bool player_app_content_import_matches(const PlayerApp *app, const char *path) {
+    return app->pending_content_import &&
+           player_stage_same_import_path(app->pending_content_path, path);
+}
+
+void player_app_finish_content_import(PlayerApp *app, bool committed) {
+    if (!app->pending_content_import) return;
+    if (!committed &&
+        (player_app_content_import_matches(app, app->inspecting_game.iso_path) ||
+         player_app_content_import_matches(app, app->inspecting_game.source_image_path))) {
+        memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+        player_app_wizard_reset_extraction(app);
+        app->wizard.iso_selected = false;
+    }
+    if (!player_stage_finish_import(app->pending_content_import, committed)) {
+        snprintf(app->library_notice, sizeof(app->library_notice),
+                 "The imported disc's write record could not be finalized. Restart to recover it.");
+        fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
+    }
+    app->pending_content_import = NULL;
+    app->pending_content_path[0] = '\0';
+}
+
+void player_app_content_import_inspected(PlayerApp *app) {
+    if (!app->pending_content_import || app->psn_conversion_active) return;
+    if (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+        app->active_view == VIEW_UNSUPPORTED_TITLE ||
+        (app->active_view == VIEW_SETUP_WIZARD && app->wizard.iso_selected)) {
+        if (player_app_content_import_matches(app, app->inspecting_game.iso_path) ||
+            player_app_content_import_matches(app, app->inspecting_game.source_image_path)) return;
+    }
+    player_app_finish_content_import(app, false);
+}
+
 void player_app_wizard_back(PlayerApp *app) {
     if (!app) return;
+    app->content_flow_serial++;
     switch (app->wizard.step) {
         case WIZARD_STEP_WELCOME:
             player_app_wizard_cancel(app);
@@ -9999,6 +10083,7 @@ void player_app_wizard_back(PlayerApp *app) {
                                    : "Cancelling the copy…");
                 break;
             }
+            player_app_finish_content_import(app, false);
             app->wizard.step = WIZARD_STEP_SELECT_GAME;
             break;
         case WIZARD_STEP_SYSTEM_FONTS:
@@ -10022,6 +10107,7 @@ void player_app_wizard_skip_options(PlayerApp *app) {
 
 void player_app_wizard_cancel(PlayerApp *app) {
     if (!app) return;
+    app->content_flow_serial++;
     if (app->wizard.is_extracting) {
         app->wizard.extraction_cancel_requested = true;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
@@ -10029,7 +10115,8 @@ void player_app_wizard_cancel(PlayerApp *app) {
                                                   : "Cancelling the copy…");
         return;
     }
-    app->active_view = VIEW_LIBRARY;
+    player_app_finish_content_import(app, false);
+    player_app_set_view(app, VIEW_LIBRARY);
 }
 
 void player_app_wizard_reset_extraction(PlayerApp *app) {

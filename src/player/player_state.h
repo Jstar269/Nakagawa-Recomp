@@ -1225,6 +1225,10 @@ struct PlayerApp {
        renderer has no SDL_Window and must stay free of platform dialog calls,
        so it raises this and the event loop in main.c consumes it. */
     bool request_file_picker;
+    unsigned content_flow_serial;
+    PlayerStageImportLease *pending_content_import;
+    char pending_content_path[NK_MAX_PATH];
+    char content_import_notice[96];
     /* The Fonts & System step requests the host folder dialog for PSP font import through
        this flag; the event loop in main.c opens it. */
     bool request_font_folder_picker;
@@ -1514,6 +1518,7 @@ typedef struct {
     uint64_t saves_bytes;
     bool has_disc_copy;
     uint64_t disc_copy_bytes;
+    char imported_discs[2][NK_MAX_PATH];
     /* Another image in the library has this disc ID (a retail disc beside its
        fan translation) and uses the same folders and saves, so only the
        record goes and paths stays empty. */
@@ -2622,6 +2627,13 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 /* Setup Wizard API */
 void player_app_start_setup_wizard(PlayerApp *app);
 void player_app_wizard_next(PlayerApp *app);
+/* An async pick can complete only in the same flow that started it. */
+bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
+                                     WizardStep step, unsigned serial);
+bool player_app_content_import_matches(const PlayerApp *app, const char *path);
+void player_app_finish_content_import(PlayerApp *app, bool committed);
+void player_app_content_import_inspected(PlayerApp *app);
+void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);

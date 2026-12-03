@@ -251,6 +251,10 @@ bool nk_font_import_named_file(const char *user_data_root, const char *folder, c
  * named file could not be deleted or the manifest could not be rewritten or removed; out_error
  * then names each file that stayed and the manifest problem, and gives the count of files that
  * were removed when there were any. */
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* Observe the import with its manifest snapshot and transaction lock held. */
+void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx);
+#endif
 int nk_font_remove_imports(const char *user_data_root,
                            const bool remove[NK_FONT_SLOT_COUNT],
                            char *out_error, size_t error_len);
