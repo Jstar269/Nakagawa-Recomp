@@ -461,7 +461,8 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
 
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
-    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+    bool exclusive = strchr(mode, 'x') != NULL;
+    int flags = O_WRONLY | O_CREAT | (exclusive ? O_EXCL : O_TRUNC);
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
@@ -470,7 +471,8 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode) {
 #endif
     int fd = open(path, flags, 0600);
     if (fd < 0) return NULL;
-    FILE *file = fdopen(fd, mode);
+    /* The descriptor already carries O_EXCL, so fdopen gets the mode without its 'x'. */
+    FILE *file = fdopen(fd, "wb");
     if (!file) close(fd);
     return file;
 }
