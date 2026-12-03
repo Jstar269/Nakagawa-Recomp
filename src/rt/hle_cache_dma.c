@@ -59,7 +59,6 @@ static uint32_t h_cache_invalidate_all_common(CpuState *s) {
  * reference only). A VRAM range is left alone: its stores were already reported one by
  * one, and a second post-write notice would merge stale CPU bytes over newer GPU pixels
  * of a render target. Return values are unchanged (unmeasured on PSP). */
-#define SR_DCACHE_RAM_BYTES 0x04000000u   /* main RAM, 0x08000000-0x0bffffff */
 
 static void dcache_range_notify_gpu(uint32_t addr, uint32_t size) {
     if (addr == 0u || size == 0u || size > 0x7fffffffu || size - 1u > 0xffffffffu - addr)
@@ -69,7 +68,7 @@ static void dcache_range_notify_gpu(uint32_t addr, uint32_t size) {
 }
 
 static void dcache_all_notify_gpu(void) {
-    sr_gpu_vram_dirty(SR_RAM_BASE, SR_DCACHE_RAM_BYTES);
+    sr_gpu_vram_dirty(SR_RAM_BASE, SR_GUEST_RAM_SIZE);
 }
 
 /* Keep the HLE ownership boundary aligned with the hardware cells. These

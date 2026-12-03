@@ -1155,6 +1155,30 @@ static int sdl3vk_mouse_aim_selftest(void) {
         AIM_CHECK(lx == 128 + 127, "aim did not come back after SR_PADSCRIPT ended (%u)", lx);
     }
 
+    /* Where fingers are touch controls (Android, #3444 stage 5), the mouse SDL also makes of a
+     * finger is not the aim; on a desktop build a touchscreen still aims as it did. */
+    {
+        SDL_Event finger_mouse;
+        SDL_zero(finger_mouse);
+        finger_mouse.type = SDL_EVENT_MOUSE_MOTION;
+        finger_mouse.motion.which = SDL_TOUCH_MOUSEID;
+        finger_mouse.motion.xrel = 16.0f;
+        s_touch_routed = 1;
+        aim_reset();
+        aim_test_stick(&lx, &ly);
+        SDL_PushEvent(&finger_mouse);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(lx == 128 && ly == 128, "touch controls on: a finger's mouse motion moved the nub "
+                  "to %u,%u", lx, ly);
+        s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
+#if !defined(__ANDROID__)
+        SDL_PushEvent(&finger_mouse);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(lx == 128 + 127, "a desktop build: a touchscreen's mouse motion gave %u, expected "
+                  "%d", lx, 128 + 127);
+#endif
+    }
+
     /* One count is about 7 nub units at 100%, and no deadzone hides it. */
     aim_reset();
     aim_test_motion(1.0f, 0.0f);
@@ -1543,6 +1567,235 @@ static int sdl3vk_text_keys_selftest(void) {
     return ok;
 }
 #undef TKEY_CHECK
+
+/* ---- touch controls selftest (#3444 stage 5, #360); no Vulkan needed --------------------
+ * Drives the real event path (poll_input) with pushed finger events. A desktop build routes no
+ * finger to the touch controls, so a tap on the Cross zone presses nothing. With the routing
+ * on, as on Android: a touch SDL makes up from a mouse or a pen presses nothing; a tap shorter
+ * than one poll is a press; a finger that stays down holds its button until its UP; a stick
+ * finger moves the stick and a cancel centres it; a focus loss, the background, the overlay
+ * and the on-screen keyboard each let go of every finger; and under SR_PADSCRIPT no finger
+ * reaches the game. No window is open, so the mapping takes the PSP screen's shape. */
+#define TOUCH_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "touch_controls_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+/* A point `h` window heights from the left or the right edge, on the PSP screen's shape. */
+#define TOUCH_TEST_FROM_LEFT(h)  ((h) / NK_TOUCH_DEFAULT_ASPECT)
+#define TOUCH_TEST_FROM_RIGHT(h) (1.0f - (h) / NK_TOUCH_DEFAULT_ASPECT)
+
+static void touch_test_finger(SDL_EventType type, SDL_TouchID touch, SDL_FingerID finger,
+                              float x, float y) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    ev.tfinger.touchID = touch;
+    ev.tfinger.fingerID = finger;
+    ev.tfinger.x = x;
+    ev.tfinger.y = y;
+    SDL_PushEvent(&ev);
+}
+
+static void touch_test_app_event(SDL_EventType type) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    SDL_PushEvent(&ev);
+}
+
+static int sdl3vk_touch_controls_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
+        fprintf(stderr, "touch_controls_selftest: SDL events unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    sdl3vk_reset_input_profile();
+    sdl3vk_init_input_profile();
+    nk_touch_controls_init(&s_touch);
+    const SDL_TouchID screen = 1;
+    const float cross_x = TOUCH_TEST_FROM_RIGHT(0.26f), cross_y = 0.71f;
+    const float circle_x = TOUCH_TEST_FROM_RIGHT(0.11f), circle_y = 0.56f;
+    const uint32_t cross = NK_PSP_BTN_CROSS_BIT, circle = NK_PSP_BTN_CIRCLE_BIT;
+    PauseTestSink sink = {0};
+    uint8_t lx, ly;
+    uint32_t seen;
+    TOUCH_CHECK(s_win == NULL, "a window is open, so the taps below miss their zones");
+    (void)mbtn_test_sample(&lx, &ly);
+
+#if !defined(__ANDROID__)
+    /* A desktop build: a tap on the Cross zone is neither a press nor held. */
+    TOUCH_CHECK(!s_touch_routed, "a desktop build routes fingers to the touch controls");
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 1, cross_x, cross_y);
+    seen = mbtn_test_sample(&lx, &ly);
+    seen |= mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & cross) == 0, "a desktop build: a tap on the Cross zone pressed Cross (0x%x)",
+                seen);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 1, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+#endif
+    s_touch_routed = 1;
+
+    /* A touch SDL makes up from a mouse click or a pen is not a finger. */
+    {
+        const SDL_TouchID made_up[2] = { SDL_MOUSE_TOUCHID, SDL_PEN_TOUCHID };
+        for (int i = 0; i < 2; i++) {
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, made_up[i], 2, cross_x, cross_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            seen |= mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & cross) == 0, "a touch with SDL's %s touch id pressed Cross (0x%x)",
+                        i ? "pen" : "mouse", seen);
+            touch_test_finger(SDL_EVENT_FINGER_UP, made_up[i], 2, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+        }
+    }
+
+    /* A tap shorter than one poll is a press, seen once. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 3, cross_x, cross_y);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 3, cross_x, cross_y);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK(seen & cross, "a tap shorter than one poll did not press Cross (0x%x)", seen);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & cross) == 0, "a tap that lifted is still held (0x%x)", seen);
+
+    /* A finger that stays down holds Cross, poll after poll, until its UP. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 4, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+    for (int i = 0; i < 2; i++) {
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a finger down on Cross is not held (sample %d: 0x%x)", i, seen);
+    }
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 4, cross_x, cross_y);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & cross) == 0, "the finger's UP did not let go of Cross (0x%x)", seen);
+
+    /* A stick finger moves the stick, and a cancel centres it. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 5, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
+    touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 5, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK(seen == 0 && lx == 255 && ly == 128,
+                "a stick finger dragged right gave 0x%x %u,%u, expected 0 255,128", seen, lx, ly);
+    touch_test_finger(SDL_EVENT_FINGER_CANCELED, screen, 5, 0.0f, 0.0f);
+    (void)mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK(lx == 128 && ly == 128, "a cancel left the stick at %u,%u", lx, ly);
+
+    /* The touch stick has the nub only while the controller, the stick keys and the aim
+     * leave it centred: i held (the stick key for up) wins over a stick finger. */
+    memset(s_tkey_state, 0, sizeof s_tkey_state);
+    s_key_state_fn = tkey_state;
+    tkey_set(SDL_SCANCODE_I, true);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 14, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
+    touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 14, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
+    (void)mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK(lx == 128 && ly != 128, "a stick finger took the nub from a held stick key (%u,%u)",
+                lx, ly);
+    tkey_set(SDL_SCANCODE_I, false);
+    (void)mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK(lx == 255 && ly == 128, "the stick finger did not take the nub once the key was let "
+                "go (%u,%u)", lx, ly);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 14, 0.0f, 0.0f);
+    (void)mbtn_test_sample(&lx, &ly);
+    s_key_state_fn = NULL;
+
+    /* A focus loss lets go of every finger. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 6, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & cross) == 0, "a focus loss left Cross held (0x%x)", seen);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 6, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+
+    /* So does the app going to the background. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 7, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+    touch_test_app_event(SDL_EVENT_WILL_ENTER_BACKGROUND);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & cross) == 0, "going to the background left Cross held (0x%x)", seen);
+    (void)sdl3vk_take_pause_request();
+    touch_test_app_event(SDL_EVENT_DID_ENTER_FOREGROUND);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 7, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+
+    /* So does the overlay taking the input: a finger that lifts while the overlay has it holds
+     * nothing once the game has the input back. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 8, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 8, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+    sdl3vk_set_input_claim(NULL, NULL);
+    (void)mbtn_test_sample(&lx, &ly);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 9, cross_x, cross_y);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK(seen & cross, "a tap on Cross after the overlay closed was not seen (0x%x)", seen);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 9, cross_x, cross_y);
+    for (int i = 0; i < 2; i++) {
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & cross) == 0, "a finger that lifted while the overlay had the input still "
+                    "holds Cross (sample %d: 0x%x)", i, seen);
+    }
+
+    /* So does the on-screen keyboard taking the input, and a finger that goes down for the
+     * keyboard is neither a press nor held, then or after the keyboard closes. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 10, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+    sdl3vk_set_text_claim(1);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & cross) == 0, "the on-screen keyboard opening left Cross held (0x%x)", seen);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 11, circle_x, circle_y);
+    seen = mbtn_test_sample(&lx, &ly);
+    seen |= mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & circle) == 0, "a finger down for the on-screen keyboard pressed Circle (0x%x)",
+                seen);
+    sdl3vk_set_text_claim(0);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & (cross | circle)) == 0, "a finger down as the on-screen keyboard closed "
+                "holds a button (0x%x)", seen);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 10, cross_x, cross_y);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 11, circle_x, circle_y);
+    (void)mbtn_test_sample(&lx, &ly);
+
+    /* Under SR_PADSCRIPT no finger reaches the game: one already down holds nothing, and one
+     * going down is neither a press nor held. */
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 12, cross_x, cross_y);
+    (void)mbtn_test_sample(&lx, &ly);
+    profile_test_setenv("SR_PADSCRIPT", "synthetic_script_active");
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & cross) == 0, "SR_PADSCRIPT: a finger already down holds Cross (0x%x)", seen);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 13, circle_x, circle_y);
+    for (int i = 0; i < 2; i++) {
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & circle) == 0, "SR_PADSCRIPT: a tap pressed Circle (sample %d: 0x%x)", i,
+                    seen);
+    }
+    profile_test_setenv("SR_PADSCRIPT", NULL);
+    seen = mbtn_test_sample(&lx, &ly);
+    TOUCH_CHECK((seen & circle) == 0, "a finger that went down under SR_PADSCRIPT holds Circle after "
+                "it (0x%x)", seen);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 12, cross_x, cross_y);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 13, circle_x, circle_y);
+    (void)mbtn_test_sample(&lx, &ly);
+
+    s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
+    nk_touch_controls_init(&s_touch);
+    sdl3vk_reset_input_profile();
+    aim_reset();
+    s_mouse_held = 0;
+    nk_input_gate_init(&s_gate);
+    s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+    s_app_background = 0;
+    s_surface_lost = 0;
+    s_surface_proven = 0;
+    s_key_head = 0;
+    s_key_count = 0;
+    s_button_pulse = s_pad_pulse = 0;
+    s_buttons = 0;
+    s_lx = s_ly = 128;
+    SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    if (ok) printf("touch_controls_selftest: OK\n");
+    return ok;
+}
+#undef TOUCH_TEST_FROM_RIGHT
+#undef TOUCH_TEST_FROM_LEFT
+#undef TOUCH_CHECK
 
 /* Set while the lifecycle selftest holds its own SDL video reference: SDL_WasInit cannot tell
  * that reference from one sdl3vk leaked, so the per-step count then checks the gamepad
@@ -3224,6 +3477,12 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */
+    if (!sdl3vk_touch_controls_selftest()) {
+        fprintf(stderr, "gpu capture selftest: touch controls selftest failed\n");
+        return 1;
+    }
+
     /* ---- validation-layer requirement ---------------------------------------------- */
     {
         /* Every installed layer is read, however many there are; a layer installed between the
@@ -3265,6 +3524,17 @@ static int sdl3vk_capture_selftest_body(void) {
                         "the validation layer is off\n");
         sdl3vk_shutdown();
         return 1;
+    }
+
+    /* ---- touch controls (#3444 stage 5): the layout takes the window's shape ----------- */
+    {
+        int w = 0, h = 0;
+        const int sized = SDL_GetWindowSizeInPixels(s_win, &w, &h) && w > 0 && h > 0;
+        if (!sized || touch_view_aspect() != (float)w / (float)h) {
+            fprintf(stderr, "touch: the layout's aspect %f is not the %dx%d window's\n",
+                    (double)touch_view_aspect(), w, h);
+            ok = 0;
+        }
     }
 
     /* ---- filter selection policy (issue #68) --------------------------------------- */

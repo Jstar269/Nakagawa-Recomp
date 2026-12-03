@@ -252,12 +252,17 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "ge_list_word": ("addr >= w->lo && addr <= w->hi - 4u",),
                 "ge_zbuf_materialize_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_zbuf_prepare_current": ("sr_inrange_n(addr, 2u)",),
-                "ge_ram_span": ("phys < SR_RAM_BASE", "bytes > 0x0c000000u - phys"),
+                "ge_ram_span": ("phys < SR_RAM_BASE", "phys >= SR_GUEST_RAM_END", "bytes > SR_GUEST_RAM_END - phys"),
                 # The vertex readers load host bytes only from the span vtx_linear_begin
                 # proved whole through ge_ram_span or ge_vram_quiet_span.
                 "vtx_linear_begin": ("ge_ram_span(addr, (uint32_t)v->stride)",
                                      "ge_vram_quiet_span(addr, (uint32_t)v->stride)"),
-                "ge_fb_host": ("phys < SR_VRAM_CPU_BASE", "phys > 0x04200000u - width"),
+                "ge_fb_direct_span": ("phys >= SR_VRAM_CPU_BASE", "phys <= vram_end",
+                                      "width <= vram_end - phys"),
+                "ge_fb_host": ("ge_fb_direct_span(phys, width)",),
+                # The RGB-only clear writes rows in place only after one ge_fb_direct_span
+                # check of the whole span from its first pixel to its last.
+                "fill_rect_clear_rgb8888": ("ge_fb_direct_span(first, end - first)",),
             },
             ROOT / "src" / "rt" / "ge_capture.c": {
                 "ge_capture_begin": ("sr_guest_span_readable",),

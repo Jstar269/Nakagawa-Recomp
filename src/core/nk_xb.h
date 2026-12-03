@@ -6,10 +6,12 @@
 
 #include "nk_types.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -114,10 +116,34 @@ typedef bool (*NkXbProgressCallback)(const NkXbEntry *entry,
                                      size_t total_entries,
                                      void *userdata);
 
+/* Whether the stager unpacks the staged file at `path` (a name or a '/'-separated path) as an
+ * XB archive: its last ".xb" or ".xb<N>" suffix, in any letter case, with any decimal variant
+ * up to INT_MAX. These are the names the runtime asset index reads back as <archive>.d
+ * (sr_asset_index_key_from_rel); the archive unpacks into that folder beside it. Inline, so
+ * the ISO stager (nk_iso.c) checks the same names without linking the XB parser. */
+static inline bool nk_xb_is_archive_name(const char *path) {
+    if (!path) return false;
+    const char *suffix = strrchr(path, '.');
+    if (!suffix || (suffix[1] != 'x' && suffix[1] != 'X') ||
+        (suffix[2] != 'b' && suffix[2] != 'B')) {
+        return false;
+    }
+    uint64_t variant = 0;
+    for (const char *digit = suffix + 3; *digit != '\0'; digit++) {
+        if (*digit < '0' || *digit > '9') return false;
+        variant = variant * 10u + (uint64_t)(*digit - '0');
+        if (variant > (uint64_t)INT_MAX) return false;
+    }
+    return true;
+}
+
 /* Decode every member in one archive into destination_root. Member paths are
  * normalized by the parser and are never re-derived by the writer. The caller
  * owns transaction-level staging; this function never follows archive paths
- * outside destination_root. Before writing anything it refuses, on every host, a
+ * outside destination_root. destination_root must not exist yet: an archive never
+ * unpacks into a folder something else already filled, so an existing one is
+ * refused by name (NK_ERROR_ALREADY_EXISTS) and nothing is written. Before writing
+ * anything it refuses, on every host, a
  * member name Windows would alias (a component ending in a dot or a space, or a
  * device name such as NUL or COM1) and two names that differ only in ASCII case. */
 NkResult nk_xb_unpack(const char *archive_path, const char *destination_root,

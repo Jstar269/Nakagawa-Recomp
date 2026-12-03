@@ -201,7 +201,6 @@ NkCkptDiff nk_ckpt_compare(const NkCheckpoint *expected, const NkCheckpoint *act
 #define CKPT_CHUNK ((size_t)1u << 20)
 #define CKPT_VRAM_BASE 0x04000000u
 #define CKPT_VRAM_SIZE 0x00200000u
-#define CKPT_RAM_SIZE 0x04000000u
 
 static NkCheckpoint s_ckpt;
 static int s_ckpt_taken;          /* s_ckpt holds this VBLANK's checkpoint */
@@ -259,7 +258,7 @@ static int ckpt_take(uint32_t vcount) {
     if (g_sr_vram_read_pending)
         sr_ge_vram_read_prepare(sr_vram_cpu_address(CKPT_VRAM_BASE), CKPT_VRAM_SIZE);
     nk_ckpt_add_chunks(&s_ckpt, "vram", CKPT_VRAM_BASE, SR_HOST_LINEAR(CKPT_VRAM_BASE), CKPT_VRAM_SIZE, CKPT_CHUNK);
-    nk_ckpt_add_chunks(&s_ckpt, "ram", SR_RAM_BASE, g_mem, CKPT_RAM_SIZE, CKPT_CHUNK);
+    nk_ckpt_add_chunks(&s_ckpt, "ram", SR_RAM_BASE, g_mem, SR_GUEST_RAM_SIZE, CKPT_CHUNK);
     s_ckpt_taken = 1;
     s_ckpt_taken_vcount = vcount;
     return !s_ckpt.overflow;
@@ -793,7 +792,13 @@ static void replay_setup(const char *path) {
         exit(1);
     }
     RecBuf text = {0};
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* The complete record grows in text. This buffer only stages one read
+     * and must fit inside the Lite coroutine's stack preflight margin. */
+    uint8_t chunk[4096];
+#else
     uint8_t chunk[65536];
+#endif
     size_t got;
     while ((got = fread(chunk, 1, sizeof chunk, fp)) > 0)
         if (!rec_buf_put(&text, chunk, got)) refuse("out-of-memory", 0);
