@@ -912,6 +912,10 @@ class JumpRegionBoundaryTests(unittest.TestCase):
         source, target = 0x0FFFFFFC, 0x10000004
         jump_elf, jump_ranges = image(emit(source, j(target), NOP, jr(RA), NOP))
 
+        profile = efb.profile_entry(jump_elf, source, jump_ranges)
+        self.assertEqual(profile.depth_at(target), 0)
+        self.assertEqual(profile.return_deltas, {0})
+
         covered = set()
         analyze.trace_function(jump_elf, source, jump_ranges, covered, set(), set())
         self.assertIn(target, covered)
