@@ -788,7 +788,7 @@ fixture title configurations.
 Most Linux jobs run on Ubuntu 26.04. The `native_tools` job stays on Ubuntu 24.04 because its
 translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
 archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
-SDL3 from its pinned 3.4.20 release commit with X11 and Vulkan enabled, and SDL3_ttf 3.2.2 from upstream commit
+SDL3 from its pinned 3.4.22 release commit with X11 and Vulkan enabled, and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
 and commits, the SDL3 pin where applicable, the gcc and cmake versions, and the workflow file
@@ -957,7 +957,7 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
     `libubsan` runtimes, and the build and test tools.
   - Their dependencies come from the same frozen repository, and the image digest fixes what
     is preinstalled.
-  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.20
+  - Fedora's SDL3 package (`SDL3-devel-3.4.18-1.fc45`) is deliberately not the pinned 3.4.22
     that `native_tools` builds from source. This job tests the compiler, and `native_tools`
     keeps the SDL pin.
   - The container runs with `--init`. Without it, PID 1 in a container job is
