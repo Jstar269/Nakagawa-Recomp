@@ -14,7 +14,7 @@ dependencies. The JSON schema in assets/enhancement_package.schema.json serves a
 an editor and review aid.
 
 Contract rules enforced:
-- Schema version must be 1.
+- Schema version must be 1, or 2 (the rescale format for any stock rate, section 9.11).
 - All required fields (schema_version, id, display_name, version, category,
   target_title_id, capabilities) must be present and well-formed.
 - Category must be an explicitly recognized capability category.
@@ -439,6 +439,11 @@ def _unique_package_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> dict[str, Any]:
     """Load an enhancement package JSON file."""
     package_path = Path(path)
+    sidecar = private_sidecar_kind(package_path.name)
+    if sidecar is not None:
+        raise EnhancementPackageError(
+            f"{package_path.name} is {PRIVATE_SIDECAR_KINDS[sidecar]}, not a package: it is the author's "
+            "private file, never built and never published")
     if not package_path.is_file():
         raise EnhancementPackageError(f"Package file not found: {package_path}")
     try:
@@ -446,6 +451,8 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
             data = json.load(f, object_pairs_hook=(
                 _unique_package_members if reject_duplicate_keys else None
             ))
+    except UnicodeDecodeError as exc:
+        raise EnhancementPackageError(f"Package JSON is not valid UTF-8 in {package_path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise EnhancementPackageError(f"Failed to parse JSON in {package_path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -567,6 +574,16 @@ def validate_package(data: Any) -> dict[str, Any]:
         if "status" in data:
             fail("published_package", "Experimental status is unavailable in the published format")
         return _validate_published_package(data)
+    schema_ver = data.get("schema_version")
+    if "schema_version" in data and (not _is_int(schema_ver) or schema_ver not in SUPPORTED_SCHEMA_VERSIONS):
+        fail(
+            "schema_version",
+            f"schema_version {schema_ver!r} is not known to this build (it reads "
+            f"{' and '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)}): update Nakagawa Recomp, or ask the "
+            f"package's author for a version {SUPPORTED_SCHEMA_VERSIONS[-1]} file",
+        )
+    if schema_ver == SCHEMA_VERSION_2:
+        return _validate_package_v2(data)
 
     # Check unknown root properties (fail-closed)
     unknown = sorted(set(data.keys()) - ROOT_KEYS)
@@ -576,12 +593,6 @@ def validate_package(data: Any) -> dict[str, Any]:
     # Check schema_version first
     if "schema_version" not in data:
         fail("$", "Missing required property 'schema_version'")
-    schema_ver = data["schema_version"]
-    if not isinstance(schema_ver, int) or isinstance(schema_ver, bool) or schema_ver != SUPPORTED_SCHEMA_VERSION:
-        fail(
-            "schema_version",
-            f"Incompatible schema version: expected {SUPPORTED_SCHEMA_VERSION}, got {schema_ver!r}",
-        )
 
     # Check all remaining required root properties
     for req_field in ("id", "display_name", "version", "category", "target_title_id", "capabilities"):
@@ -1340,7 +1351,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                     "data file")
         _check_id(entry["id"], f"{path}.id", seen_ids, "data file")
         file_path = entry["path"]
-        if not isinstance(file_path, str) or len(file_path) > 255 or not DATA_FILE_PATH_RE.match(file_path):
+        if not isinstance(file_path, str) or len(file_path) > DATA_FILE_PATH_MAX or not DATA_FILE_PATH_RE.match(file_path):
             fail(f"{path}.path", f"path {file_path!r} must be a relative disc path of plain names separated by '/'")
         digest = entry["sha256"]
         if not isinstance(digest, str) or not SHA256_HEX_RE.match(digest):
@@ -1351,8 +1362,8 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
         seen_files.add(key)
         if entry["format"] not in DATA_FILE_FORMATS:
             fail(f"{path}.format", f"Unknown data file format {entry['format']!r}; must be one of {sorted(DATA_FILE_FORMATS)}")
-        header_row = _check_int(entry["header_row"], f"{path}.header_row", 0, 255)
-        first_data_row = _check_int(entry["first_data_row"], f"{path}.first_data_row", 1, 256)
+        header_row = _check_int(entry["header_row"], f"{path}.header_row", 0, CSV_HEADER_ROW_MAX)
+        first_data_row = _check_int(entry["first_data_row"], f"{path}.first_data_row", 1, CSV_FIRST_DATA_ROW_MAX)
         if first_data_row <= header_row:
             fail(f"{path}.first_data_row", "first_data_row must come after header_row")
         cells = entry["cells"]
@@ -1371,7 +1382,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                     fail(f"{cpath}.column",
                          f"column {column!r} must be an ASCII header name matching {CSV_COLUMN_RE.pattern}")
             else:
-                column = _check_int(cell["column_index"], f"{cpath}.column_index", 0, 255)
+                column = _check_int(cell["column_index"], f"{cpath}.column_index", 0, CSV_COLUMN_INDEX_MAX)
             transform = cell["transform"]
             if not isinstance(transform, str) or transform not in DATA_TRANSFORMS:
                 fail(f"{cpath}.transform",
@@ -1385,7 +1396,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                 if not isinstance(rows, list) or not rows:
                     fail(f"{cpath}.rows", "rows must be a non-empty array of data-row indexes")
                 for ridx, row in enumerate(rows):
-                    _check_int(row, f"{cpath}.rows[{ridx}]", 0, 65535)
+                    _check_int(row, f"{cpath}.rows[{ridx}]", 0, CSV_ROW_INDEX_MAX)
                 if len(set(rows)) != len(rows):
                     fail(f"{cpath}.rows", "rows must not repeat")
             wanted = set(cell["rows"]) if "rows" in cell else None
@@ -1396,6 +1407,695 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                 claimed[column] = taken | wanted
             else:
                 claimed[column] = wanted
+
+
+# --- Format version 2: rescale packages for any stock rate (issue #3291) ---------------------
+#
+# A version 2 package declares its title's stock interval k (VBLANKs per logic update in the
+# unmodified game) under ``logic``; with the package on, every update takes one VBLANK. Version 1
+# is the case k = 2 and is read exactly as before: nothing below runs for a version 1 package.
+# This section is the format only (contract section 9.11): what a version 2 declaration may
+# say, and its published form. A site's instruction is not read here, so every rule that
+# depends on the instruction (which count needs a bound, whether an image fits) belongs to the
+# planner, a later change; until then a build refuses a version 2 package by name
+# (refuse_version_2_build).
+
+SCHEMA_VERSION_2 = 2
+SUPPORTED_SCHEMA_VERSIONS = (SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION_2)
+V2_TARGET_INTERVAL = 1
+DATA_FILE_PATH_MAX = 255
+CSV_HEADER_ROW_MAX = 255
+CSV_FIRST_DATA_ROW_MAX = 256
+CSV_COLUMN_INDEX_MAX = 255
+CSV_ROW_INDEX_MAX = 65535
+V2_BINARY_COUNT_MAX = 256
+V2_SELECTOR_OFFSET_MAX = 1048576
+V2_STOCK_INTERVAL_MAX = 8
+V2_INTERVALS_MAX = 8
+V2_NOTE_MAX = 160
+V2_DESCRIPTION_MAX = 1024
+
+# Each version 2 transform that renames a version 1 transform. The names are rate-neutral:
+# "count_x2" at a stock interval of 3 would be false. A version 1 name is refused in a version 2
+# package and a version 2 name in a version 1 package, so a file is never ambiguous.
+V2_RENAMED_TRANSFORMS = {
+    "wait_interval": "vblank_wait_2_to_1",
+    "count": "count_x2",
+    "count_sparse": "count_x2_even",
+    "offset": "offset_x2",
+    "window_start": "window_start_x2",
+    "count_arguments": "argument_x2",
+    "step": "step_x0.5",
+    "probability": "probability_per_update_x0.5",
+    "decay": "decay_k_to_1-sqrt(1-k)",
+    "retention": "retention_m_to_sqrt(m)",
+    "euler_accel": "accel_x0.25",
+    "euler_launch": "launch_velocity_x0.5",
+    "damped_source": "velocity_source_x_kappa",
+    "damped_launch": "launch_from_rest_60hz",
+    "gate": "gate_30hz",
+    "gate_hold": "gate_30hz_hold",
+    "gate_alt": "gate_30hz_alt",
+    "gate_store": "gate_30hz_store",
+    "gate_state_phase": "gate_30hz_phase",
+}
+# Every version 2 site transform, with the version 1 transform whose declaration fields it keeps
+# (operand, arguments, the pinned low word, stock values, requires, alternates, references): those
+# fields are checked by the version 1 rules themselves, so the two versions cannot disagree.
+V2_SITE_TRANSFORMS = {
+    **V2_RENAMED_TRANSFORMS,
+    "value_reference": "value_reference",
+    "probability_once": "probability_per_update_x0.5",
+    "rate_setting": "count_x2",
+    "interval_select": "count_x2",
+}
+V2_DATA_SITE_TRANSFORMS = {
+    name: V2_SITE_TRANSFORMS[name]
+    for name in ("count", "step", "probability", "probability_once", "decay", "retention", "euler_accel",
+                 "rate_setting")
+}
+# A data-file cell is scaled; a rate is declared on a site or a data site, where its role is.
+V2_CELL_TRANSFORMS = {name: v1 for name, v1 in V2_DATA_SITE_TRANSFORMS.items() if name != "rate_setting"}
+_V1_NAME_IN_V2 = {v1: v2 for v2, v1 in V2_RENAMED_TRANSFORMS.items()}
+_V1_NAME_IN_V2["f32_x3"] = "count (with the stock interval declared) or rate_setting"
+
+V2_GATE_TRANSFORMS = frozenset({"gate", "gate_hold", "gate_alt", "gate_store"})
+V2_GATE_PHASE_TRANSFORMS = V2_GATE_TRANSFORMS | {"count", "step"}
+V2_COUNT_BOUNDS = ("first_at", "after")
+V2_FIELD_TYPES = ("u8", "s8", "u16", "s16", "u32", "s32")
+V2_EULER_ORDERS = ("semi_implicit", "explicit")
+# A rate_setting role, and whether its value is a time (and so carries a unit).
+V2_RATE_ROLES = {
+    "vblanks_per_update": False,
+    "updates_per_second": False,
+    "seconds_per_update": True,
+    "step_clamp_min": True,
+}
+V2_RATE_UNITS = ("s", "ms", "us")
+V2_RATE_ROUNDINGS = ("nearest",)
+V2_WRITE_CAPABILITIES = {"damped_launch": "launch_velocity_write"}
+V2_CAPABILITY = "logic_rescale"
+V2_RNG_POLICY_MODES = frozenset({"rescale_probability", "subtick", "unmodified"})
+V2_TIMING_MODELS = frozenset({"frame_counted", "measured_delta"})
+V2_TIERS = frozenset({"scaffold"})
+V2_SELECTOR_WAIT_ARGUMENT = "wait_argument"
+V2_SELECTOR_TYPES = ("u8", "u16", "u32", "s32")
+
+V2_ROOT_KEYS = frozenset({
+    "schema_version", "id", "display_name", "experimental", "version", "category", "target_title_id",
+    "min_runtime_version", "capabilities", "game_version", "executable_sha256", "logic", "timing_model",
+    "rng_policy", "sites", "data_sites", "data_files", "ace_parts", "tier", "site_map", "description",
+})
+# Checked by the version 1 path itself (the same rules and the same messages).
+_V2_IDENTITY_KEYS = ("id", "display_name", "experimental", "version", "category", "target_title_id",
+                     "min_runtime_version", "capabilities")
+_V2_REQUIRED_ROOT_KEYS = ("id", "display_name", "version", "category", "target_title_id", "capabilities",
+                          "game_version", "executable_sha256", "logic", "rng_policy", "sites")
+V2_LOGIC_KEYS = frozenset({"target_interval", "intervals", "boundary", "selector"})
+V2_INTERVAL_KEYS = frozenset({"id", "stock_interval", "boundary", "rescale", "note"})
+V2_SELECTOR_KEYS = frozenset({"variable", "offset", "type"})
+_V2_SITE_ONLY_KEYS = frozenset({
+    "intervals", "stock_intervals", "gate_phase", "split", "bound", "field_type", "order", "role", "unit",
+    "rounding", "note",
+})
+V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition"})
+                | _V2_SITE_ONLY_KEYS | {"off_phase_condition"})
+_V2_DATA_SITE_ONLY_KEYS = frozenset({"intervals", "bound", "role", "unit", "rounding", "note"})
+V2_DATA_SITE_KEYS = DATA_SITE_KEYS | _V2_DATA_SITE_ONLY_KEYS
+V2_DATA_FILE_FORMATS = ("binary", "csv")
+V2_BINARY_FILE_KEYS = frozenset({"id", "path", "sha256", "format", "cells"})
+V2_BINARY_CELL_KEYS = frozenset({"offset", "type", "count", "transform", "bound"})
+V2_BINARY_OFFSET_MAX = (1 << 31) - 1
+# The author's private files beside a package (contract section 9.11): never a package, never public.
+# Each is named after its package's own file, <disc id>-<kind>.json, so it is known by that whole
+# name: a file that only ends in the same words belongs to something else and is not one.
+PACKAGE_FILE_STEM = r"[a-z]{4}[0-9]{5}-[a-z0-9][a-z0-9-]{0,31}"
+PRIVATE_SIDECAR_KINDS = {
+    "candidates": "a candidates file",
+    "evidence": "an evidence sidecar",
+}
+_PRIVATE_SIDECAR_NAME = re.compile(rf"^{PACKAGE_FILE_STEM}\.({'|'.join(PRIVATE_SIDECAR_KINDS)})\.json\Z")
+
+
+def private_sidecar_kind(name: str) -> str | None:
+    """The kind (a key of PRIVATE_SIDECAR_KINDS) of a package's private file, from its file name
+    alone, or ``None`` for any other name. Letter case is ignored, as a file system may ignore it."""
+    match = _PRIVATE_SIDECAR_NAME.match(name.lower())
+    return match.group(1) if match else None
+
+
+# Version 1 words in a refusal the version 1 rules raise for a version 2 declaration.
+_V2_WORDS = {**{v1: v2 for v2, v1 in V2_RENAMED_TRANSFORMS.items()},
+             "odd_phase_condition": "off_phase_condition", "update_boundary": "boundary"}
+
+
+def _in_version_2_words(text: str, own: Mapping[str, str]) -> str:
+    """A version 1 refusal with each version 1 name replaced by its version 2 name, longest name
+    first; ``own`` (the site's own transform, an entry's own path) takes precedence."""
+    words = {**_V2_WORDS, **own}
+    pattern = "|".join(re.escape(word) for word in sorted(words, key=len, reverse=True))
+    return re.sub(pattern, lambda match: words[match.group(0)], text)
+
+
+def _checked_as_version_1(check: Callable[[], Any], own: Mapping[str, str] | None = None) -> None:
+    """Run a version 1 rule on the version 1 view of a version 2 object; its refusal is raised in
+    version 2 words."""
+    try:
+        check()
+    except EnhancementPackageError as exc:
+        raise EnhancementPackageError(_in_version_2_words(str(exc), own or {})) from None
+
+
+def _check_transform_v2(value: Any, path: str, allowed: Mapping[str, str], role: str) -> str:
+    if isinstance(value, str) and value in _V1_NAME_IN_V2 and value not in allowed:
+        fail(path, f"{value!r} is a version 1 transform name; a version 2 package says {_V1_NAME_IN_V2[value]}")
+    if not isinstance(value, str) or value not in allowed:
+        fail(path, f"Unknown {role} transform: {value!r}; a version 2 package takes one of {sorted(allowed)}")
+    return value
+
+
+def _check_text_v2(obj: Mapping[str, Any], key: str, path: str, limit: int) -> None:
+    """An optional note or description: plain text of 1 to ``limit`` characters."""
+    if key not in obj:
+        return
+    text = obj[key]
+    if (not isinstance(text, str) or not 1 <= len(text) <= limit or text != text.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)):
+        fail(f"{path}.{key}", f"{key} must be plain text of 1 to {limit} characters, with no leading or "
+                              "trailing space and no control character")
+
+
+def _check_boundary_v2(boundary: Any, path: str) -> tuple[str, int]:
+    _check_keys(boundary, path, UPDATE_BOUNDARY_KEYS, tuple(sorted(UPDATE_BOUNDARY_KEYS)), "boundary")
+    _check_instruction_location(boundary, path, "boundary")
+    return boundary["function"], boundary["insn_offset"]
+
+
+def logic_boundaries(data: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    """Every update boundary of a validated version 2 declaration, with its path: the one a
+    selector's intervals share, then each interval's own. Empty for a version 1 declaration."""
+    logic = data.get("logic")
+    if not isinstance(logic, Mapping):
+        return []
+    out: list[tuple[str, Mapping[str, Any]]] = []
+    if "boundary" in logic:
+        out.append(("logic.boundary", logic["boundary"]))
+    for idx, interval in enumerate(logic["intervals"]):
+        if "boundary" in interval:
+            out.append((f"logic.intervals[{idx}]({interval['id']}).boundary", interval["boundary"]))
+    return out
+
+
+def interval_ratios(data: Mapping[str, Any]) -> dict[str, int]:
+    """``interval id -> R`` of a validated version 2 declaration, in declared order: the
+    interval's stock_interval, or 1 for an interval the package leaves at its stock pace."""
+    return {interval["id"]: int(interval["stock_interval"]) if interval.get("rescale", True) else 1
+            for interval in data["logic"]["intervals"]}
+
+
+def _boundary_view(data: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A declaration as the version 1 ace_parts rules read it: a version 2 declaration with its
+    one boundary as ``update_boundary``; a version 1 declaration itself."""
+    boundaries = logic_boundaries(data)
+    return {**data, "update_boundary": boundaries[0][1]} if len(boundaries) == 1 else data
+
+
+def _validate_logic_v2(logic: Any) -> tuple[dict[str, int], Any, set[tuple[str, int]]]:
+    """``logic``: the target, the intervals and how the live one is chosen. Returns
+    ``interval id -> R``, the selector (or None) and every boundary word."""
+    _check_keys(logic, "logic", V2_LOGIC_KEYS, ("target_interval", "intervals"), "logic")
+    target = logic["target_interval"]
+    if not _is_int(target) or target != V2_TARGET_INTERVAL:
+        fail("logic.target_interval", f"target_interval must be {V2_TARGET_INTERVAL}: one logic update per "
+                                      f"VBLANK is the only target a version 2 package takes, got {target!r}")
+    intervals = logic["intervals"]
+    if not isinstance(intervals, list) or not 1 <= len(intervals) <= V2_INTERVALS_MAX:
+        fail("logic.intervals", f"intervals must be an array of 1 to {V2_INTERVALS_MAX} intervals")
+    several = len(intervals) > 1
+    selector = logic.get("selector")
+    if selector is not None:
+        if not several:
+            fail("logic.selector", "a selector chooses between intervals: it belongs only to a package with "
+                                   "more than one interval")
+        if selector != V2_SELECTOR_WAIT_ARGUMENT:
+            _check_keys(selector, "logic.selector", V2_SELECTOR_KEYS, ("variable", "offset", "type"), "selector")
+            variable = check_not_address_literal(selector["variable"], "logic.selector.variable", "selector variable")
+            if not SYMBOL_RE.match(variable):
+                fail("logic.selector.variable",
+                     f"selector variable {variable!r} does not match required pattern {SYMBOL_RE.pattern}")
+            if selector["type"] not in V2_SELECTOR_TYPES:
+                fail("logic.selector.type", f"selector type must be one of {list(V2_SELECTOR_TYPES)}, "
+                                            f"got {selector['type']!r}")
+            size = DATA_TYPES[selector["type"]][0]
+            if _check_int(selector["offset"], "logic.selector.offset", 0, V2_SELECTOR_OFFSET_MAX) % size:
+                fail("logic.selector.offset", f"offset {selector['offset']} is not aligned to its {size}-byte type")
+    words: set[tuple[str, int]] = set()
+    if "boundary" in logic:
+        if selector is None:
+            fail("logic.boundary", "logic.boundary is the one boundary a selector's intervals share; without a "
+                                   "selector each interval declares its own boundary")
+        words.add(_check_boundary_v2(logic["boundary"], "logic.boundary"))
+    elif selector is not None:
+        fail("logic.boundary", "a package with a selector declares logic.boundary, the one boundary its "
+                               "intervals share")
+    ratios: dict[str, int] = {}
+    seen_ids: set[str] = set()
+    seen_stock: set[int] = set()
+    for idx, interval in enumerate(intervals):
+        path = f"logic.intervals[{idx}]"
+        _check_keys(interval, path, V2_INTERVAL_KEYS, ("id", "stock_interval"), "interval")
+        _check_id(interval["id"], f"{path}.id", seen_ids, "interval")
+        stock = interval["stock_interval"]
+        if not _is_int(stock) or not 1 <= stock <= V2_STOCK_INTERVAL_MAX:
+            fail(f"{path}.stock_interval",
+                 f"stock_interval must be an integer from 1 to {V2_STOCK_INTERVAL_MAX} (VBLANKs per logic update "
+                 f"in the unmodified game), got {stock!r}")
+        if "rescale" in interval and not isinstance(interval["rescale"], bool):
+            fail(f"{path}.rescale", "rescale must be true or false")
+        _check_text_v2(interval, "note", path, V2_NOTE_MAX)
+        if "boundary" in interval:
+            if selector is not None:
+                fail(f"{path}.boundary", "an interval of a selector package has no boundary of its own: its "
+                                         "intervals share logic.boundary")
+            word = _check_boundary_v2(interval["boundary"], f"{path}.boundary")
+            if word in words:
+                fail(f"{path}.boundary", "two intervals may not share a boundary word: each interval's boundary "
+                                         "is what makes it the live one")
+            words.add(word)
+        elif several and selector is None:
+            fail(f"{path}.boundary", "without a selector each interval declares its own boundary")
+        if selector is not None and stock in seen_stock:
+            fail(f"{path}.stock_interval", f"a selector's intervals have distinct stock_interval values; "
+                                           f"{stock} is declared twice")
+        seen_stock.add(stock)
+        ratios[interval["id"]] = stock if interval.get("rescale", True) else 1
+    if not several and intervals[0]["stock_interval"] == 1:
+        fail("logic.intervals[0].stock_interval",
+             "stock_interval 1 is allowed only beside another interval: a title that already runs one logic "
+             "update per VBLANK needs no package")
+    if not any(ratio > 1 for ratio in ratios.values()):
+        fail("logic.intervals", "no interval is rescaled: at least one interval has a stock_interval above 1 "
+                                "and is not declared rescale: false")
+    return ratios, selector, words
+
+
+def _site_ratios_v2(site: Mapping[str, Any], path: str, ratios: Mapping[str, int], *,
+                    data_site: bool = False) -> list[int]:
+    """The ratios a site is planned under. With one interval every site belongs to it; with
+    several a site lists its intervals, and a data site, applied once at load, exactly one."""
+    if len(ratios) == 1:
+        for key in ("intervals", "stock_intervals"):
+            if key in site:
+                fail(f"{path}.{key}", f"{key} belongs only to a package with several intervals")
+        return list(ratios.values())
+    if site["transform"] == "interval_select":
+        for key in ("intervals", "stock_intervals"):
+            if key in site:
+                fail(f"{path}.{key}", f"{key} does not belong to an interval_select site: the store it names "
+                                      "is what chooses the interval")
+        return [1]
+    listed = site.get("intervals")
+    if (not isinstance(listed, list) or not listed or not all(isinstance(name, str) for name in listed)
+            or len(set(listed)) != len(listed)):
+        fail(f"{path}.intervals", "a package with several intervals lists, for each site, the distinct ids of "
+                                  "the intervals the site runs under")
+    for name in listed:
+        if name not in ratios:
+            fail(f"{path}.intervals", f"intervals names {name!r}, which is not an interval of this package")
+    if data_site and len(listed) != 1:
+        fail(f"{path}.intervals", "a data site is applied once, at load, so it names exactly one interval")
+    if "stock_intervals" in site:
+        stock = site["stock_intervals"]
+        if (not isinstance(stock, list) or not stock or not all(isinstance(name, str) for name in stock)
+                or len(set(stock)) != len(stock)):
+            fail(f"{path}.stock_intervals", "stock_intervals must be a non-empty list of distinct interval ids")
+        for name in stock:
+            if name not in ratios:
+                fail(f"{path}.stock_intervals",
+                     f"stock_intervals names {name!r}, which is not an interval of this package")
+            if name in listed:
+                fail(f"{path}.stock_intervals", f"interval {name!r} is in intervals and in stock_intervals")
+            if ratios[name] == 1:
+                fail(f"{path}.stock_intervals",
+                     f"interval {name!r} is not rescaled, so every site already runs its stock statement there")
+    return [ratios[name] for name in listed]
+
+
+def _validate_rate_fields_v2(site: Mapping[str, Any], path: str, *, split_allowed: bool) -> None:
+    """``role``, ``unit``, ``rounding`` (and ``split``) of a ``rate_setting`` site or data site."""
+    if site["transform"] != "rate_setting":
+        for key in ("role", "unit", "rounding"):
+            if key in site:
+                fail(f"{path}.{key}", f"{key} belongs only to rate_setting")
+        return
+    role = site.get("role")
+    if not isinstance(role, str) or role not in V2_RATE_ROLES:
+        fail(f"{path}.role", f"rate_setting needs role, one of {sorted(V2_RATE_ROLES)}: what the stock value means")
+    unit = site.get("unit")
+    if V2_RATE_ROLES[role]:
+        if unit not in V2_RATE_UNITS:
+            fail(f"{path}.unit", f"rate_setting role {role} needs unit, one of {list(V2_RATE_UNITS)}")
+    elif "unit" in site:
+        fail(f"{path}.unit", f"rate_setting role {role} has no unit")
+    integer_time = unit in ("ms", "us")
+    if "rounding" in site:
+        if site["rounding"] not in V2_RATE_ROUNDINGS:
+            fail(f"{path}.rounding", f"rounding must be one of {list(V2_RATE_ROUNDINGS)}")
+        if not integer_time:
+            fail(f"{path}.rounding", "rounding belongs only to a rate_setting time in ms or us")
+    if "split" in site:
+        if not split_allowed or not integer_time:
+            fail(f"{path}.split", "split on a rate_setting belongs only to a site whose time is in ms or us")
+        if "rounding" in site:
+            fail(f"{path}.split", "a rate_setting declares split or rounding, not both")
+
+
+def _validate_site_fields_v2(site: Mapping[str, Any], path: str, ratios: Mapping[str, int],
+                             selector: Any) -> None:
+    """The fields version 2 adds to a site (contract section 9.11)."""
+    transform = site["transform"]
+    _check_text_v2(site, "note", path, V2_NOTE_MAX)
+    site_ratios = _site_ratios_v2(site, path, ratios)
+    if "gate_phase" in site:
+        if transform not in V2_GATE_PHASE_TRANSFORMS:
+            fail(f"{path}.gate_phase", f"gate_phase belongs only to {', '.join(sorted(V2_GATE_PHASE_TRANSFORMS))}")
+        limit = min((ratio for ratio in site_ratios if ratio > 1), default=1)
+        phase = site["gate_phase"]
+        if not _is_int(phase) or not 0 <= phase < limit:
+            fail(f"{path}.gate_phase", f"gate_phase must be an integer from 0 to R - 1 ({limit - 1} for this "
+                                       f"site's intervals), got {phase!r}")
+        if phase and "note" not in site:
+            fail(f"{path}.gate_phase", "a gate_phase other than 0 needs a note that says why")
+    if "split" in site:
+        if not isinstance(site["split"], bool):
+            fail(f"{path}.split", "split must be true or false")
+        if transform not in ("step", "rate_setting"):
+            fail(f"{path}.split", "split belongs only to step and rate_setting")
+    if "bound" in site:
+        if transform not in ("count", "count_arguments"):
+            fail(f"{path}.bound", "bound belongs only to count and count_arguments")
+        if site["bound"] not in V2_COUNT_BOUNDS:
+            fail(f"{path}.bound", f"bound must be one of {list(V2_COUNT_BOUNDS)}")
+    elif transform == "count_arguments" or (
+            transform == "count" and ("stock_values" in site or "stock_value_digests" in site)):
+        # An slti/sltiu immediate and an andi mask decide the bound themselves; the planner reads
+        # the instruction and refuses any other count form without one.
+        fail(f"{path}.bound", f"this {transform} site needs bound, one of {list(V2_COUNT_BOUNDS)}: whether the "
+                              "event first holds at the count or after it")
+    if "field_type" in site:
+        if transform not in ("count", "rate_setting"):
+            fail(f"{path}.field_type", "field_type belongs only to count and rate_setting")
+        if site["field_type"] not in V2_FIELD_TYPES:
+            fail(f"{path}.field_type", f"field_type must be one of {list(V2_FIELD_TYPES)}")
+    if transform == "euler_launch":
+        if site.get("order") not in V2_EULER_ORDERS:
+            fail(f"{path}.order", f"euler_launch needs order, one of {list(V2_EULER_ORDERS)}")
+    elif "order" in site:
+        fail(f"{path}.order", "order belongs only to euler_launch")
+    _validate_rate_fields_v2(site, path, split_allowed=True)
+    if transform == "interval_select":
+        if not isinstance(selector, Mapping):
+            fail(f"{path}.transform", "an interval_select site is a store to the selector variable: the package "
+                                      "must declare logic.selector with a variable")
+        if "stock_values" not in site and "stock_value_digests" not in site:
+            fail(path, "an interval_select site declares stock_values (stock_value_digests when published): the "
+                       "interval values its store may write")
+        if site["word_count"] != 1:
+            fail(f"{path}.word_count", "interval_select names one store (word_count 1)")
+        for value in site.get("stock_values", ()):
+            if not _is_int(value) or not 1 <= value <= V2_STOCK_INTERVAL_MAX:
+                fail(f"{path}.stock_values", f"an interval_select store writes stock intervals (1 to "
+                                             f"{V2_STOCK_INTERVAL_MAX}), got {value!r}")
+
+
+def _validate_sites_v2(data: dict[str, Any], ratios: Mapping[str, int], selector: Any,
+                       boundary_words: set[tuple[str, int]], capabilities: set[str]) -> set[str]:
+    sites = data["sites"]
+    if not isinstance(sites, list):
+        fail("sites", f"sites must be an array, got {type(sites).__name__}")
+    if not sites and "data_sites" not in data:
+        fail("sites", "sites array must contain at least 1 site")
+    seen_ids: set[str] = set()
+    seen_positions: set[tuple[str, int]] = set()
+    views: list[dict[str, Any]] = []
+    stock_intervals = {int(interval["stock_interval"]) for interval in data["logic"]["intervals"]}
+    for idx, site in enumerate(sites):
+        path = f"sites[{idx}]"
+        _check_keys(site, path, V2_SITE_KEYS, ("id", "function", "insn_offset", "stock_digest", "transform"), "site")
+        _check_id(site["id"], f"{path}.id", seen_ids, "site")
+        _check_instruction_location(site, path, "site")
+        position = (site["function"], site["insn_offset"])
+        if position in seen_positions:
+            fail(path, f"duplicate site target ({position[0]!r}, insn_offset={position[1]})")
+        if position in boundary_words:
+            fail(path, "a boundary must not be a rewritten site")
+        seen_positions.add(position)
+        _check_int(site.setdefault("word_count", 1), f"{path}.word_count", 1, 16)
+        transform = _check_transform_v2(site["transform"], f"{path}.transform", V2_SITE_TRANSFORMS, "site")
+        v1_name = V2_SITE_TRANSFORMS[transform]
+        view = {key: value for key, value in site.items() if key not in _V2_SITE_ONLY_KEYS}
+        view["transform"] = v1_name
+        if "off_phase_condition" in view:
+            view["odd_phase_condition"] = view.pop("off_phase_condition")
+        _checked_as_version_1(functools.partial(_validate_site_extras, view, path), {v1_name: transform})
+        _validate_site_fields_v2(site, path, ratios, selector)
+        if transform == "interval_select":
+            for value in site.get("stock_values", ()):
+                if value not in stock_intervals:
+                    fail(f"{path}.stock_values", f"stock value {value} is not the stock_interval of any interval "
+                                                 "of this package")
+        views.append(view)
+    by_id = {site["id"]: site for site in sites}
+    for idx, site in enumerate(sites):
+        accel = site.get("acceleration_site")
+        if accel is not None and (accel == site["id"] or by_id.get(accel, {}).get("transform") != "euler_accel"):
+            fail(f"sites[{idx}].acceleration_site",
+                 f"acceleration_site {accel!r} must name another site of this package, a euler_accel site")
+        for key in SITE_REFERENCES.get(views[idx]["transform"], ()):
+            if site[key] not in by_id or site[key] == site["id"]:
+                fail(f"sites[{idx}].{key}", f"{key} {site[key]!r} must name another site of this package")
+        capability = V2_WRITE_CAPABILITIES.get(site["transform"])
+        if capability is not None and capability not in capabilities:
+            fail(f"sites[{idx}].transform", f"{site['transform']} writes guest memory: the package must name the "
+                                            f"capability {capability!r} in capabilities")
+    _checked_as_version_1(functools.partial(_validate_reference_roles, views))
+    _checked_as_version_1(functools.partial(_validate_requires, views, _ace_part_ids(data)))
+    return seen_ids
+
+
+def _validate_data_sites_v2(data_sites: Any, ratios: Mapping[str, int], *, rng_unmodified: bool) -> None:
+    if not isinstance(data_sites, list) or not data_sites:
+        fail("data_sites", "data_sites must be a non-empty array")
+    views: list[dict[str, Any]] = []
+    for idx, site in enumerate(data_sites):
+        path = f"data_sites[{idx}]"
+        _check_keys(site, path, V2_DATA_SITE_KEYS,
+                    ("id", "symbol", "offset", "type", "stock_digest", "transform"), "data site")
+        transform = _check_transform_v2(site["transform"], f"{path}.transform", V2_DATA_SITE_TRANSFORMS, "data site")
+        _check_text_v2(site, "note", path, V2_NOTE_MAX)
+        _site_ratios_v2(site, path, ratios, data_site=True)
+        if (transform == "count") != ("bound" in site):
+            fail(f"{path}.bound", f"a count data site needs bound, one of {list(V2_COUNT_BOUNDS)}; no other "
+                                  "data transform takes it")
+        if "bound" in site and site["bound"] not in V2_COUNT_BOUNDS:
+            fail(f"{path}.bound", f"bound must be one of {list(V2_COUNT_BOUNDS)}")
+        _validate_rate_fields_v2(site, path, split_allowed=False)
+        view = {key: value for key, value in site.items() if key not in _V2_DATA_SITE_ONLY_KEYS}
+        view["transform"] = V2_DATA_SITE_TRANSFORMS[transform]
+        views.append(view)
+    _checked_as_version_1(functools.partial(_validate_data_sites, views, rng_unmodified=rng_unmodified))
+    for site, view in zip(data_sites, views, strict=True):
+        site.setdefault("count", view["count"])
+
+
+def _cell_transform_v2(cell: Mapping[str, Any], path: str, *, rng_unmodified: bool) -> str:
+    """A data-file cell's version 2 transform and its ``bound``; returns the version 1 name."""
+    transform = _check_transform_v2(cell.get("transform"), f"{path}.transform", V2_CELL_TRANSFORMS, "data cell")
+    if rng_unmodified and transform in ("probability", "probability_once"):
+        fail(f"{path}.transform", "probability rescaling requires an RNG policy other than 'unmodified'")
+    if (transform == "count") != ("bound" in cell):
+        fail(f"{path}.bound", f"a count cell needs bound, one of {list(V2_COUNT_BOUNDS)}; no other cell "
+                              "transform takes it")
+    if "bound" in cell and cell["bound"] not in V2_COUNT_BOUNDS:
+        fail(f"{path}.bound", f"bound must be one of {list(V2_COUNT_BOUNDS)}")
+    return V2_CELL_TRANSFORMS[transform]
+
+
+def _validate_binary_data_file_v2(entry: dict[str, Any], path: str, *, rng_unmodified: bool) -> None:
+    """A ``binary`` data file: typed little-endian cells at byte offsets, each element aligned to its
+    type, scaled by the rules of a data site."""
+    _check_keys(entry, path, V2_BINARY_FILE_KEYS, ("id", "path", "sha256", "format", "cells"), "binary data file")
+    _check_id(entry["id"], f"{path}.id", set(), "data file")
+    file_path = entry["path"]
+    if not isinstance(file_path, str) or len(file_path) > DATA_FILE_PATH_MAX or not DATA_FILE_PATH_RE.match(file_path):
+        fail(f"{path}.path", f"path {file_path!r} must be a relative disc path of plain names separated by '/'")
+    if not isinstance(entry["sha256"], str) or not SHA256_HEX_RE.match(entry["sha256"]):
+        fail(f"{path}.sha256", "sha256 must be a 64-character lowercase hex SHA-256 digest")
+    cells = entry["cells"]
+    if not isinstance(cells, list) or not cells:
+        fail(f"{path}.cells", "cells must be a non-empty array")
+    spans: list[tuple[int, int]] = []
+    for cidx, cell in enumerate(cells):
+        cpath = f"{path}.cells[{cidx}]"
+        _check_keys(cell, cpath, V2_BINARY_CELL_KEYS, ("offset", "type", "transform"), "binary cell")
+        dtype = cell["type"]
+        if not isinstance(dtype, str) or dtype not in DATA_TYPES:
+            fail(f"{cpath}.type", f"Unknown data type {dtype!r}; must be one of {sorted(DATA_TYPES)}")
+        size = DATA_TYPES[dtype][0]
+        offset = _check_int(cell["offset"], f"{cpath}.offset", 0, V2_BINARY_OFFSET_MAX)
+        if offset % size:
+            fail(f"{cpath}.offset", f"offset {offset} is not aligned to its {size}-byte type")
+        count = _check_int(cell.setdefault("count", 1), f"{cpath}.count", 1, V2_BINARY_COUNT_MAX)
+        _cell_transform_v2(cell, cpath, rng_unmodified=rng_unmodified)
+        lo, hi = offset, offset + size * count
+        if any(lo < other_hi and other_lo < hi for other_lo, other_hi in spans):
+            fail(cpath, "binary cell overlaps another cell of this file")
+        spans.append((lo, hi))
+
+
+def _validate_data_files_v2(data_files: Any, *, rng_unmodified: bool) -> None:
+    if not isinstance(data_files, list) or not data_files:
+        fail("data_files", "data_files must be a non-empty array")
+    seen_ids: set[str] = set()
+    seen_files: set[tuple[str, str]] = set()
+    for idx, entry in enumerate(data_files):
+        path = f"data_files[{idx}]"
+        if not isinstance(entry, dict):
+            fail(path, f"data file entry must be an object, got {type(entry).__name__}")
+        file_format = entry.get("format")
+        if file_format not in V2_DATA_FILE_FORMATS:
+            fail(f"{path}.format",
+                 f"Unknown data file format {file_format!r}; must be one of {list(V2_DATA_FILE_FORMATS)}")
+        if file_format == "binary":
+            _validate_binary_data_file_v2(entry, path, rng_unmodified=rng_unmodified)
+        else:
+            # A csv file keeps its version 1 form; its cells take version 2 names and a count's bound.
+            view = dict(entry)
+            if isinstance(entry.get("cells"), list):
+                view["cells"] = []
+                for cidx, cell in enumerate(entry["cells"]):
+                    if isinstance(cell, dict) and "transform" in cell and not set(cell) - CSV_CELL_KEYS - {"bound"}:
+                        v1_name = _cell_transform_v2(cell, f"{path}.cells[{cidx}]", rng_unmodified=rng_unmodified)
+                        cell = {key: value for key, value in cell.items() if key != "bound"}
+                        cell["transform"] = v1_name
+                    view["cells"].append(cell)
+            _checked_as_version_1(functools.partial(_validate_data_files, [view], rng_unmodified=rng_unmodified),
+                                  {"data_files[0]": path})
+        if entry["id"] in seen_ids:
+            fail(f"{path}.id", f"duplicate data file id {entry['id']!r}")
+        seen_ids.add(entry["id"])
+        key = (entry["path"].lower(), entry["sha256"])
+        if key in seen_files:
+            fail(path, f"duplicate data file {entry['path']!r} with the same sha256")
+        seen_files.add(key)
+
+
+def _validate_package_v2(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate a version 2 declaration (contract section 9.11), fail-closed.
+
+    Version 2 is the frame-rate rescale format for any stock rate. The identity fields are checked
+    by the version 1 path, and every field version 2 keeps from version 1 by the version 1 rule for
+    it, so the versions agree by construction; the rest is new here.
+    """
+    unknown = sorted(set(data) - V2_ROOT_KEYS)
+    if unknown:
+        hint = (" (a version 2 package declares each interval's boundary under logic)"
+                if "update_boundary" in unknown else "")
+        fail("$", f"Unknown properties forbidden in a version 2 package: {unknown}{hint}")
+    for key in _V2_REQUIRED_ROOT_KEYS:
+        if key not in data:
+            fail("$", f"Missing required property {key!r}")
+    validate_package({"schema_version": SUPPORTED_SCHEMA_VERSION,
+                      **{key: data[key] for key in _V2_IDENTITY_KEYS if key in data}})
+    if data["category"] != "timing_frame_presentation":
+        fail("category", "schema_version 2 is the frame-rate rescale format: category must be "
+                         f"'timing_frame_presentation', got {data['category']!r} (other categories are "
+                         "version 1 packages)")
+    if data["target_title_id"] == "*":
+        fail("target_title_id", "Timing rescale package must target a specific title id, not '*'")
+    capabilities = set(data["capabilities"])
+    if V2_CAPABILITY not in capabilities:
+        fail("capabilities", f"a version 2 package names the capability {V2_CAPABILITY!r}")
+    unknown_caps = sorted(capabilities - {V2_CAPABILITY} - set(V2_WRITE_CAPABILITIES.values()))
+    if unknown_caps:
+        fail("capabilities", f"Unknown capability {unknown_caps} in a version 2 package: it names "
+                             f"{V2_CAPABILITY!r} and each guest-write capability a transform needs "
+                             f"({sorted(set(V2_WRITE_CAPABILITIES.values()))}), not its transforms")
+    game_version = data["game_version"]
+    if (not isinstance(game_version, str) or game_version != game_version.strip()
+            or not GAME_VERSION_RE.match(game_version)):
+        fail("game_version", f"game_version {game_version!r} does not match required pattern")
+    if not isinstance(data["executable_sha256"], str) or not SHA256_HEX_RE.match(data["executable_sha256"]):
+        fail("executable_sha256",
+             f"executable_sha256 {data['executable_sha256']!r} must be a 64-character lowercase hex SHA-256 digest")
+    for key, allowed in (("timing_model", V2_TIMING_MODELS), ("tier", V2_TIERS)):
+        # A value of another JSON type is refused by name too: a list is not a member of anything.
+        if key in data and (not isinstance(data[key], str) or data[key] not in allowed):
+            fail(key, f"{key} must be one of {sorted(allowed)} when present, got {data[key]!r}")
+    _check_text_v2(data, "description", "$", V2_DESCRIPTION_MAX)
+    if "site_map" in data:
+        site_map = data["site_map"]
+        if not isinstance(site_map, dict) or not site_map:
+            fail("site_map", "site_map must be a non-empty object of symbolic name -> address")
+        for name, address in site_map.items():
+            check_not_address_literal(name, f"site_map.{name}", "site map name")
+            if not SYMBOL_RE.match(name):
+                fail(f"site_map.{name}", f"site map name {name!r} does not match required pattern {SYMBOL_RE.pattern}")
+            if not isinstance(address, str) or not SITE_MAP_ADDRESS_RE.match(address):
+                fail(f"site_map.{name}", f"address {address!r} must be a 0x%08x hex string: the guest address as "
+                                         "the loader places the module")
+
+    ratios, selector, boundary_words = _validate_logic_v2(data["logic"])
+    several = len(ratios) > 1
+
+    rng = data["rng_policy"]
+    _check_keys(rng, "rng_policy", RNG_POLICY_KEYS, ("mode", "reason"), "rng_policy")
+    if not isinstance(rng["mode"], str) or rng["mode"] not in V2_RNG_POLICY_MODES:
+        hint = "; version 1's 'subtick_30hz' is 'subtick'" if rng["mode"] == "subtick_30hz" else ""
+        fail("rng_policy.mode",
+             f"Unknown rng_policy mode: {rng['mode']!r}; must be one of {sorted(V2_RNG_POLICY_MODES)}{hint}")
+    reason = rng["reason"]
+    if not isinstance(reason, str) or not reason.strip() or reason != reason.strip():
+        fail("rng_policy.reason", "rng_policy.reason must be a non-empty string with no leading or trailing "
+                                  "whitespace")
+    rng_unmodified = rng["mode"] == "unmodified"
+
+    site_ids = _validate_sites_v2(data, ratios, selector, boundary_words, capabilities)
+    sites = data["sites"]
+    if rng_unmodified:
+        for idx, site in enumerate(sites):
+            if site["transform"] in V2_GATE_TRANSFORMS or site["transform"] in ("probability", "probability_once"):
+                fail(f"sites[{idx}].transform",
+                     f"rng_policy 'unmodified' says the package changes no roll: a {site['transform']} site "
+                     "needs 'rescale_probability' or 'subtick'")
+    if not boundary_words:
+        # One interval without a boundary: nothing may read the phase a boundary counts.
+        for site in sites:
+            if site["transform"] in V2_GATE_TRANSFORMS or "gate_phase" in site or site.get("split"):
+                fail("logic.intervals[0].boundary",
+                     f"site {site['id']!r} runs on one update in R: the interval must declare its boundary, "
+                     "where each logic update begins")
+    if "data_sites" in data:
+        _validate_data_sites_v2(data["data_sites"], ratios, rng_unmodified=rng_unmodified)
+    if "data_files" in data:
+        if several:
+            fail("data_files", "data_files are not defined for a package with several intervals yet: a data "
+                               "file is rewritten once, and which interval scales its cells is not declared")
+        _validate_data_files_v2(data["data_files"], rng_unmodified=rng_unmodified)
+    if "ace_parts" in data:
+        if several:
+            fail("ace_parts", "ace_parts are not defined for a package with several intervals yet")
+        _checked_as_version_1(functools.partial(_validate_ace_parts, _boundary_view(data), site_ids))
+    return data
+
+
+def refuse_version_2_build(pkg_data: Any) -> None:
+    """Refuse to build a version 2 package, by name. This build validates and publishes the
+    format; the planner for a stock interval other than version 1's is a later change (#3291),
+    and no version 1 rewrite is ever applied to a version 2 site."""
+    if isinstance(pkg_data, Mapping) and pkg_data.get("schema_version") == SCHEMA_VERSION_2:
+        fail("schema_version", "version_2_not_built: this build validates and publishes a schema_version 2 "
+                               "package but cannot build one yet; no site was rewritten (fail-closed refusal)")
 
 
 def compute_stock_words_digest(words: Sequence[int]) -> str:
@@ -1573,6 +2273,14 @@ _PUBLISHED_TEXT_REFUSED = (
      "an 8-hex-digit token (an instruction word, or an address outside the site map)"),
     (re.compile(r"[\x00-\x1f\x7f]"), "a control character"),
 )
+# A version 2 note or description (section 9.11) is a label: checked as every string above, and
+# for values and places written out in decimal or as a path.
+_PUBLISHED_NOTE_REFUSED = (
+    (re.compile(r"[0-9]{4,}"), "a number of four or more digits"),
+    (re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]"), "a drive path"),
+    (re.compile(r"(?:^|[\s\"'(=,;])/[A-Za-z0-9_.~-]"), "a rooted path"),
+    (re.compile(r"://"), "a URL"),
+)
 
 
 class PublishedPackageRefusal(EnhancementPackageError):
@@ -1640,6 +2348,13 @@ def _published_alignments(data: Mapping[str, Any]) -> dict[str, int]:
         code.add(site["function"])
     if "update_boundary" in data:
         code.add(data["update_boundary"]["function"])
+    for _path, boundary in logic_boundaries(data):
+        code.add(boundary["function"])
+    selector = data.get("logic", {}).get("selector")
+    if isinstance(selector, Mapping):
+        # A version 2 selector variable is read as data: aligned to its type, like a data site's symbol.
+        name = selector["variable"]
+        align[name] = max(align.get(name, 1), DATA_TYPES[selector["type"]][0])
     for hook in data.get("hooks", ()):
         code.add(hook["symbol"])
     align.update(dict.fromkeys(code, 4))
@@ -1679,6 +2394,8 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         if "stock_values" in site:
             fail(f"sites[{idx}].stock_values",
                  "A published package carries no values read from the game (section 5.1)")
+    if "tier" in declaration:
+        fail("tier", f"a {declaration['tier']} package is an authoring start and is never published")
 
     site_map = data["site_map"]
     if not isinstance(site_map, dict) or not site_map:
@@ -1708,7 +2425,8 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         fail("site_map", f"site_map names {unused}, which no site uses: publish no other addresses")
     if "ace_parts" in declaration:
         # Two names may share an address, so the namespace is checked again by address.
-        _check_ace_part_namespace(declaration, lambda fn: int(site_map[fn], 16), "by site-map address")
+        _check_ace_part_namespace(_boundary_view(declaration), lambda fn: int(site_map[fn], 16),
+                                  "by site-map address")
     return data
 
 
@@ -1737,6 +2455,10 @@ def published_package_findings(data: Any) -> list[str]:
         for pattern, what in _PUBLISHED_TEXT_REFUSED:
             if pattern.search(value):
                 findings.append(f"{where} contains {what}")
+        if where.endswith((".note", ".description")):
+            for pattern, what in _PUBLISHED_NOTE_REFUSED:
+                if pattern.search(value):
+                    findings.append(f"{where} contains {what}: a note is a label, never a value or a place")
     return findings
 
 
@@ -1903,6 +2625,9 @@ def _stock_locations(declaration: Mapping[str, Any],
         boundary = declaration["update_boundary"]
         out.append(("update_boundary", boundary, "stock_digest",
                     int(symbols[boundary["function"]]) + int(boundary["insn_offset"]), 1))
+    for path, boundary in logic_boundaries(declaration):
+        out.append((path, boundary, "stock_digest",
+                    int(symbols[boundary["function"]]) + int(boundary["insn_offset"]), 1))
     for path, site in ace_part_sites(declaration):
         out.append((path, site, "stock_digest",
                     int(symbols[site["function"]]) + int(site["insn_offset"]), 1))
@@ -1979,6 +2704,99 @@ def resolve_published_package(
     return validate_package(declaration), symbols
 
 
+def _stock_value_bits_v2(site: Mapping[str, Any], word: int) -> list[int]:
+    """The 32 stock bits of each value a version 2 store site declares, as the run-time check
+    digests them: an f32 for an swc1, an integer for an sb, sh or sw. No planner is called: whether
+    each scaled value fits is the build's check, where the planner for the site's ratio runs."""
+    sid = site["id"]
+    op = (int(word) >> 26) & 0x3F
+    if op not in _GATE_STORE_OPS:
+        raise EnhancementPackageError(
+            f"site {sid}: stock_values belong to a store (sb, sh, sw or swc1); the word at the site is "
+            "not one (fail-closed refusal)")
+    out: list[int] = []
+    for value in site["stock_values"]:
+        if op == 0x39:
+            try:
+                bits = _f32_bits(float(value))
+            except OverflowError:
+                bits = 0x7F800000
+            if not math.isfinite(_f32(bits)):
+                raise EnhancementPackageError(
+                    f"site {sid}: stock value {value!r} is not finite as an f32 (fail-closed refusal)")
+        else:
+            if not isinstance(value, int) or not -0x80000000 <= value <= 0x7FFFFFFF:
+                raise EnhancementPackageError(
+                    f"site {sid}: stock value {value!r} of an integer store must be an integer in the s32 "
+                    "range (fail-closed refusal)")
+            bits = value & 0xFFFFFFFF
+        if bits in out:
+            raise EnhancementPackageError(f"site {sid}: duplicate stock value {value!r} (fail-closed refusal)")
+        out.append(bits)
+    return out
+
+
+def _value_tokens(values: Sequence[int | float], ratios: Sequence[int]) -> set[str]:
+    """How a note could write one of ``values``, or its image under one of ``ratios``, in decimal."""
+    tokens: set[str] = set()
+    for value in values:
+        images: list[int | float] = [value]
+        for ratio in ratios:
+            if isinstance(value, int):
+                images += [value * ratio, value * ratio + ratio - 1]
+                if value % ratio == 0:
+                    images.append(value // ratio)
+            else:
+                images += [value * ratio, value / ratio, value / (ratio * ratio)]
+        for image in images:
+            if isinstance(image, int):
+                tokens.add(str(image))
+            elif math.isfinite(image):
+                tokens.update((repr(image), f"{image:g}"))
+                if image == int(image):
+                    tokens.add(str(int(image)))
+    return tokens
+
+
+def _word_value_tokens(words: Sequence[int], ratios: Sequence[int]) -> set[str]:
+    """The values a site's stock words carry as operands: the immediate of an addi, addiu, slti,
+    sltiu, andi, ori, xori or lui, and the float a lui (with the ori after it) builds."""
+    values: list[int | float] = []
+    for word in words:
+        if 0x08 <= (int(word) >> 26) & 0x3F <= 0x0F:
+            imm = int(word) & 0xFFFF
+            values.append(imm)
+            if imm & 0x8000:
+                values.append(imm - 0x10000)
+    if words and (int(words[0]) >> 26) & 0x3F == 0x0F:
+        low = int(words[1]) & 0xFFFF if len(words) > 1 and (int(words[1]) >> 26) & 0x3F == 0x0D else 0
+        values.append(_f32(((int(words[0]) & 0xFFFF) << 16) | low))
+    return _value_tokens(values, ratios)
+
+
+def _refuse_note_with_stock_value(path: str, note: str, tokens: set[str]) -> None:
+    """A published note is a label: it never states its own site's stock value or image (9.11)."""
+    for token in tokens:
+        if re.search(rf"(?<![0-9A-Za-z_.]){re.escape(token)}(?![0-9]|\.[0-9])", note):
+            fail(f"{path}.note", "the note states its own site's stock value or the value the package makes of "
+                                 "it: a note is a label, and values stay in the private evidence sidecar")
+
+
+def published_review_text(published: Mapping[str, Any]) -> list[str]:
+    """Every description and note of a package, with its path, for the publisher to read."""
+    out: list[str] = []
+    if "description" in published:
+        out.append(f"description: {published['description']}")
+    for idx, interval in enumerate(published.get("logic", {}).get("intervals", ())):
+        if "note" in interval:
+            out.append(f"logic.intervals[{idx}]({interval['id']}).note: {interval['note']}")
+    for key in ("sites", "data_sites"):
+        for idx, site in enumerate(published.get(key, ())):
+            if "note" in site:
+                out.append(f"{key}[{idx}]({site['id']}).note: {site['note']}")
+    return out
+
+
 def publish_package(
     pkg_data: Mapping[str, Any],
     symbols: Mapping[str, int],
@@ -2011,6 +2829,17 @@ def publish_package(
     actual = hashlib.sha256(bytes(executable)).hexdigest()
     if actual != declaration["executable_sha256"]:
         fail("executable_sha256", f"the package is for {declaration['executable_sha256']}, the executable is {actual}")
+    version_2 = declaration.get("schema_version") == SCHEMA_VERSION_2
+    # The ratios a version 2 note's stock-value check images a value under; none in version 1.
+    ratios = sorted(set(interval_ratios(declaration).values()) - {1}) if version_2 else []
+    if "site_map" in declaration:
+        # A version 2 private package may name its sites inline; the symbol map adds to them.
+        inline = {name: int(address, 16) for name, address in declaration.pop("site_map").items()}
+        differing = sorted(name for name, address in inline.items()
+                           if name in symbols and int(symbols[name]) & 0xFFFFFFFF != address)
+        if differing:
+            fail("site_map", f"the package's site_map and the symbol map give {differing} different addresses")
+        symbols = {**inline, **symbols}
     used = sorted(_published_names(declaration))
     missing = [name for name in used if name not in symbols]
     if missing:
@@ -2023,6 +2852,8 @@ def publish_package(
         words = read_words_fn(vaddr, count)
         if words is None or len(words) != count or compute_stock_words_digest(words) != owner[field]:
             fail(path, f"the {field} does not match the executable's words at its site")
+        if field == "stock_digest" and "note" in owner:
+            _refuse_note_with_stock_value(path, owner["note"], _word_value_tokens(words, ratios))
         owner[field] = keyed_stock_digest(key, _words_bytes(words))  # type: ignore[index]
     inputs: dict[str, dict[str, float]] = {}
     if any("stock_values" in site and site["transform"] in SITE_REFERENCES
@@ -2048,6 +2879,15 @@ def publish_package(
         # The values the loader stores are read from the game: only their keyed digests are
         # published. The run-time check digests the value being stored (section 5.1).
         word = read_words_fn(int(resolved[site["function"]]) + int(site["insn_offset"]), 1)
+        if version_2:
+            # Version 2 digests the stock bits without a planner (_stock_value_bits_v2).
+            site["stock_value_digests"] = [keyed_stock_value_digest(key, site["id"], bits)
+                                           for bits in _stock_value_bits_v2(site, int(word[0]))]
+            if "note" in site:
+                _refuse_note_with_stock_value(f"sites({site['id']})", site["note"],
+                                              _value_tokens(site["stock_values"], ratios))
+            del site["stock_values"]
+            continue
         rewrite = plan_site_rewrite(site, int(word[0]), inputs.get(site["id"]))
         if notes is not None:
             notes.extend(store_value_overlaps(site["id"], rewrite))
@@ -2062,6 +2902,9 @@ def publish_package(
         stock = read_data_fn(vaddr, length)
         if stock is None or len(stock) != length or hashlib.sha256(bytes(stock)).hexdigest() != site["stock_digest"]:
             fail(path, "the stock_digest does not match the executable's data at its site")
+        if "note" in site:
+            elements = [value for (value,) in struct.iter_unpack(DATA_TYPES[site["type"]][1], bytes(stock))]
+            _refuse_note_with_stock_value(path, site["note"], _value_tokens(elements, ratios))
         site["stock_digest"] = keyed_stock_digest(key, bytes(stock))
     data_index = (
         _index_data_root(data_root)
@@ -3362,6 +4205,7 @@ def verify_and_resolve_sites(
         EnhancementPackageError: If the executable digest, any symbol resolution, or
             any site stock-word digest does not match (fail-closed refusal).
     """
+    refuse_version_2_build(pkg_data)
     validated = validate_package(dict(pkg_data))
     if "sites" not in validated and validated.get("status") != "experimental":
         return {}
@@ -3498,6 +4342,7 @@ def verify_and_resolve_update_boundary(
     ``site_addr`` and ``stock_word``. The executable digest is checked by
     :func:`verify_and_resolve_sites`, which callers run first.
     """
+    refuse_version_2_build(pkg_data)
     validated = validate_package(dict(pkg_data))
     boundary = validated.get("update_boundary")
     if boundary is None:
@@ -3528,6 +4373,7 @@ def verify_and_resolve_ace_parts(
     owns the import table. The executable digest is checked by :func:`verify_and_resolve_sites`,
     which callers run first.
     """
+    refuse_version_2_build(pkg_data)
     validated = validate_package(dict(pkg_data))
     known_set = set(int(a) for a in known_functions)
     cache: dict[str, int] = {}
@@ -3701,6 +4547,7 @@ def verify_and_resolve_data_sites(
     (never code or zero-fill), or ``None``. Returns one entry per site with its
     ``addr``, ``stock`` bytes and rescaled ``data`` bytes.
     """
+    refuse_version_2_build(pkg_data)
     validated = validate_package(dict(pkg_data))
     resolved: list[dict[str, Any]] = []
     for idx, site in enumerate(validated.get("data_sites", ())):
@@ -3779,7 +4626,8 @@ def _rescale_csv_number(transform: str, text: bytes, ctype: str | None = None) -
         scaled = struct.unpack("<f", struct.pack("<f", _scale_value(transform, value)))[0]
     except OverflowError:
         raise ValueError(f"cell {text.decode('ascii')} or its rescale is outside the float32 range") from None
-    for digits in range(1, 18):
+    # A decimal grid of 10**-45 is finer than the smallest float32 spacing (2**-149).
+    for digits in range(1, 46):
         rendered = f"{scaled:.{digits}f}"
         if struct.unpack("<f", struct.pack("<f", float(rendered)))[0] == scaled:
             return rendered.encode("ascii")
@@ -5190,6 +6038,7 @@ def _publish_main(args: argparse.Namespace) -> int:
         published, executable=data, read_words_fn=read_words, read_data_fn=read_data, data_root=args.data_root)
     # The same declaration, except that each store site's stock_values are now their keyed digests.
     expected = validate_package(copy.deepcopy(package))
+    expected.pop("site_map", None)  # a version 2 package's inline names become the published site_map
     for idx, site in enumerate(expected.get("sites", ())):
         if "stock_values" in site:
             del site["stock_values"]
@@ -5198,6 +6047,8 @@ def _publish_main(args: argparse.Namespace) -> int:
         print("publish: FAIL: the published package does not resolve back to the same declaration",
               file=sys.stderr)
         return 1
+    for line in published_review_text(published):
+        print(f"publish: review before sharing: {line}")
     args.out.write_text(json.dumps(published, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"{args.out}: published {len(published.get('sites', ()))} site(s), "
           f"{len(published['site_map'])} name(s); declaration digest {compute_package_digest(resolved)}")

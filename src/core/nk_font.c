@@ -81,7 +81,7 @@ static const char *font_refusal_text(PgfRefusal refusal) {
     case PGF_REFUSE_COUNTS: return "count or bit width out of range";
     case PGF_REFUSE_NO_GLYPHS: return "no glyph records";
     case PGF_REFUSE_GLYPH: return "a glyph record fails the reader's checks";
-    case PGF_REFUSE_NONE: return "";
+    case PGF_REFUSE_NONE: return "not checked: out of memory";
     }
     return "refused by the reader";
 }

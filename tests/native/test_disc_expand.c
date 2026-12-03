@@ -64,8 +64,11 @@
 #include <sys/stat.h>
 #include <windows.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -1420,6 +1423,30 @@ static void test_import_expecting_a_disc(void) {
         write_bytes(src, image.data, image.len);
         expect_refusal_leaves_nothing(src, root, NULL, "DISC_IMAGE_EXPANDED_INVALID");
         expect_refusal_leaves_nothing(src, root, "UCUS98701", "DISC_IMAGE_EXPANDED_INVALID");
+    }
+    /* ... and one with a PSP_GAME folder but no PARAM.SFO: a readable PSP disc image that
+       names no disc ID at all, so the import stops at its own ID check
+       (DISC_IMAGE_ID_MISSING, #3299) and leaves nothing behind. The SFO's record is
+       renamed (same length) and its sector cleared, so no ID is left in the image. */
+    {
+        static uint8_t no_sfo[ISO_BYTES];
+        uint8_t *game = no_sfo + 19u * SECTOR;
+        uint8_t *name = NULL;
+        memcpy(no_sfo, g_iso, ISO_BYTES);
+        for (size_t i = 0; i + 11u <= SECTOR; i++) {
+            if (memcmp(game + i, "PARAM.SFO;1", 11) == 0) {
+                name = game + i;
+                break;
+            }
+        }
+        CHECK(name != NULL);
+        if (name) memcpy(name, "README.TXT;", 11);
+        memset(no_sfo + 20u * SECTOR, 0, SECTOR);
+        path_in(src, sizeof(src), "expect-no-sfo.cso");
+        build_ciso(&image, "CISO", 1, 0, no_sfo, ISO_BYTES, cso_v1_kind);
+        write_bytes(src, image.data, image.len);
+        expect_refusal_leaves_nothing(src, root, NULL, NK_DISC_ID_MISSING);
+        expect_refusal_leaves_nothing(src, root, "UCUS98701", NK_DISC_ID_MISSING);
     }
     path_in(src, sizeof(src), "expect.cso");
     build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
@@ -2983,6 +3010,91 @@ static void test_lock_file_deleted_while_held(void) {
            gone_at_once ? "the name went at once" : "the name went at the release");
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #3299: a waiter blocked on a lock file that its holder unlinks, or replaces with another
+   file of the same name, must not take the lock on the old file when the holder releases it.
+   nk_platform_file_lock_acquire's re-check drops that lock and opens the name again, so the
+   waiter ends up holding the file the name opens and a later caller is refused. The waiter is
+   a child process (flock locks belong to the open file, not the process), so no thread
+   library is needed. It waits up to 10 s; the holder waits 300 ms before it changes the name,
+   long enough for the waiter to have opened the old file. A slower waiter opens the new file
+   at once and the test still passes, only without exercising the re-check. */
+static bool sleep_ms(long ms) {
+    struct timespec pause = {ms / 1000L, (ms % 1000L) * 1000000L};
+    while (nanosleep(&pause, &pause) != 0) {
+        if (errno != EINTR) return false;
+    }
+    return true;
+}
+
+static void lock_waiter_sees_replaced_name(bool keep_old_file) {
+    char path[NATIVE_TEST_PATH_MAX];
+    char kept[NATIVE_TEST_PATH_MAX];
+    char fresh[NATIVE_TEST_PATH_MAX];
+    int report[2];
+    int finish[2];
+    char got = 0;
+    char done = 'q';
+    int child_status = 0;
+    NkFileLock holder;
+    NkFileLock later;
+    pid_t child;
+    path_in(path, sizeof(path), keep_old_file ? "replaced-under-waiter.lock"
+                                              : "unlinked-under-waiter.lock");
+    path_in(kept, sizeof(kept), "replaced-under-waiter.kept");
+    path_in(fresh, sizeof(fresh), "replaced-under-waiter.new");
+    CHECK(nk_platform_file_lock_acquire(&holder, path, 0u));
+    CHECK(pipe(report) == 0);
+    CHECK(pipe(finish) == 0);
+    fflush(NULL);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        NkFileLock waiter;
+        char answer;
+        close(report[0]);
+        close(finish[1]);
+        answer = nk_platform_file_lock_acquire(&waiter, path, 10000u) ? 'y' : 'n';
+        if (write(report[1], &answer, 1) != 1) _exit(2);
+        /* Held until the parent has tried the name itself. */
+        if (read(finish[0], &answer, 1) != 1) _exit(3);
+        nk_platform_file_lock_release(&waiter);
+        _exit(0);
+    }
+    close(report[1]);
+    close(finish[0]);
+    CHECK(sleep_ms(300));
+    if (keep_old_file) {
+        /* The old file keeps a link, so only the identity comparison sees the change. */
+        CHECK(link(path, kept) == 0);
+        write_bytes(fresh, (const uint8_t *)"", 0);
+        CHECK(rename(fresh, path) == 0);
+    } else {
+        CHECK(nk_remove_utf8(path) == 0);
+    }
+    nk_platform_file_lock_release(&holder);
+    CHECK(read(report[0], &got, 1) == 1);
+    CHECK(got == 'y');
+    /* The waiter holds the file the name opens now, so the name stays locked. */
+    CHECK(!nk_platform_file_lock_acquire(&later, path, 0u));
+    CHECK(write(finish[1], &done, 1) == 1);
+    CHECK(waitpid(child, &child_status, 0) == child);
+    CHECK(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+    close(report[0]);
+    close(finish[1]);
+    CHECK(nk_platform_file_lock_acquire(&later, path, 0u));
+    nk_platform_file_lock_release(&later);
+    CHECK(nk_remove_utf8(path) == 0);
+    if (keep_old_file) CHECK(nk_remove_utf8(kept) == 0);
+}
+
+static void test_lock_waiter_after_name_changes(void) {
+    lock_waiter_sees_replaced_name(false);
+    lock_waiter_sees_replaced_name(true);
+    printf("PASS a waiter never locks a file its name no longer opens (deleted, replaced)\n");
+}
+#endif
+
 /* Review S2 of PR #2855: the folder a moved expansion leaves is removed by one
    call that refuses a folder holding anything, so a file another import places
    there at that moment is never removed with it. */
@@ -3101,6 +3213,9 @@ int main(void) {
     test_import_name_collision();
     test_import_busy();
     test_lock_file_deleted_while_held();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_lock_waiter_after_name_changes();
+#endif
     test_remove_empty_dir();
     test_remove_empty_dir_refuses_a_link();
     if (g_link_legs_not_run > 0) {

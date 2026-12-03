@@ -1607,9 +1607,9 @@ def _frame_step(w, regs, slots):
     return regs, slots
 
 
-def guest_sp_exits(elf, start, insns, labels):
+def guest_sp_exits(elf, start, insns, labels, ranges):
     """The exits of a body that leave $sp as the guest set it (#1892, #1935)."""
-    return _sp_exit_walk(elf, start, insns, labels)[0]
+    return _sp_exit_walk(elf, start, insns, labels, ranges=ranges)[0]
 
 
 def _loads_foreign_sp(w, regs, slots):
@@ -1618,7 +1618,7 @@ def _loads_foreign_sp(w, regs, slots):
             and _OWN_SP not in _frame_step(w, {**regs, _OWN_SP: 0}, slots)[0])
 
 
-def _sp_exit_walk(elf, start, insns, labels, work=None):
+def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     """(the exits of a body that leave $sp as the guest set it, all of its exits, the
     addresses of the $sp loads and register writes of $sp that made them the guest's).
 
@@ -1650,9 +1650,12 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     The walk follows every path from the entry and keeps what is known as an offset from the
     entry $sp: registers, including copies of $sp, and memory in the frame. A call keeps the
     call-saved registers and the frame; a store through a register not known here is taken
-    to miss the frame. An exit is the address of a transfer that leaves the body, or the
-    address outside the body it falls into. Whether such a load or write really left the
-    frame is known only when it runs: emit_function checks each one there (_sp_load_check).
+    to miss the frame. A linking branch that is no call (is_linked_call, over ``ranges``, the
+    spans function_flow walked) is a branch that writes $ra before its slot: it keeps every
+    other register, and one that is a jump (ends_straight_line, #3585) has no not-taken
+    path. An exit is the address of a transfer that leaves the body, or the address outside
+    the body it falls into. Whether such a load or write really left the frame is known only
+    when it runs: emit_function checks each one there (_sp_load_check).
 
     A computed jump may land on any label, so its state goes to every label. A fan-out that
     cannot change a label is skipped (`hub`, below), which keeps the walk linear in the body
@@ -1706,7 +1709,8 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
             reach(addr + 4, *_frame_step(w, regs, slots))
             continue
         pc_read = is_jal_pc_read(addr, w) and not ADDRESS_SPACE.unrelocated_jump(addr)
-        if pc_read and 31 in regs:
+        linked_branch = is_link(w) and not is_linked_call(elf, addr, w, ranges)
+        if (pc_read or linked_branch) and 31 in regs:
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg != 31}
         slot = read32(elf, addr + 4)
@@ -1732,13 +1736,15 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
                         {k: v for k, v in hub[1].items() if after[1].get(k) == v})
         elif pc_read:
             reach(addr + 8, *after)
-        elif op == 3 or (op == 0 and fn == 0x09) or is_link(w):
+        elif op == 3 or (op == 0 and fn == 0x09) or (is_link(w) and not linked_branch):
             kept = {k: v for k, v in after[0].items()
                     if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP)}
             reach(addr + 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
-            reach(addr + 8, *((regs, slots) if is_likely(w) else after))
+            # The `b` idiom still reaches the word after its slot here, as before #3585.
+            if not (linked_branch and ends_straight_line(elf, addr, w, ranges)):
+                reach(addr + 8, *((regs, slots) if is_likely(w) else after))
     if work is not None:
         work.update(counts)
     return frozenset(guest), frozenset(exits), frozenset(foreign)
@@ -1788,9 +1794,9 @@ def _frame_walk_discarded(elf, insns, options):
     return refused
 
 
-def guest_owns_entry_sp(elf, start, insns, labels):
+def guest_owns_entry_sp(elf, start, insns, labels, ranges):
     """True when some exit of a body leaves $sp as the guest set it (guest_sp_exits)."""
-    return bool(guest_sp_exits(elf, start, insns, labels))
+    return bool(guest_sp_exits(elf, start, insns, labels, ranges))
 
 
 def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False):
@@ -4058,17 +4064,21 @@ def is_control(w):
         return True
     return op in (2, 3) or (op == 0 and fn in (0x08, 0x09)) or is_cond_branch(w)
 
-def ends_straight_line(pc, w):
+def ends_straight_line(elf, pc, w, ranges):
     """Whether control never continues past the delay slot of the transfer at ``pc``.
 
-    True for `j`, `jr`, `jalr $zero` and the `b` idiom (beq $zero, $zero; the analyzer's
-    BRANCH_UNCOND), unless a guest patch or an enhancement rewrite replaces that `b`: the
-    replacement may fall through, so its not-taken path stays in the body.
+    True for `j`, `jr`, `jalr $zero`, the `b` idiom (beq $zero, $zero; the analyzer's
+    BRANCH_UNCOND) and a `bal` that is a jump, not a call (#3585;
+    entry_frame_balance.linked_branch_is_jump), unless a guest patch or an enhancement
+    rewrite replaces that branch: the replacement may fall through, so its not-taken path
+    stays in the body.
     """
     op, fn = w >> 26, w & 0x3F
     if op == 2 or (op == 0 and (fn == 0x08 or (fn == 0x09 and rd(w) == 0))):
         return True
-    if not is_cond_branch(w) or branch_kind(w) != BRANCH_UNCOND:
+    if not is_cond_branch(w) or (
+            branch_kind(w) != BRANCH_UNCOND
+            and not entry_frame_balance.linked_branch_is_jump(elf, pc, w, ranges)):
         return False
     return pc not in GUEST_PATCHES and (pc not in ENHANCEMENT_SITES
                                         or ADDRESS_SPACE.runtime_module)
@@ -4133,6 +4143,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
     # successor, as the analyzer's CFG says (analyze.branch_kind). The words after its
     # delay slot join the body only when another edge reaches them; walking on into them
     # copied the next function's code, never run from this entry, into every body (#1730).
+    # A `bal` that is a jump, not a call, is always taken too: the words after its slot are
+    # the data its target reads through $ra, translated as code before #3585.
     continuations = {}
     # Delay slots of transfers that never fall through (j, jr, jalr $zero, `b`). A
     # branch may also land on such a slot: on that path the slot is an ordinary
@@ -4238,7 +4250,9 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 # bal/bgezal/bltzal to a callable is a CALL shaped exactly like `jal`
                 # (#968): its target is an entry, never a label of this body, and both
                 # paths continue at the link. `bal .+8` and a frame-releasing
-                # continuation target are jumps with a link and stay two-way branches.
+                # continuation target are jumps with a link and stay branches; an
+                # always-taken one of the latter (`bal` over inline data) has no
+                # not-taken successor, like the `b` idiom (ends_straight_line, #3585).
                 insns.add(pc + 4)
                 seen.add(pc + 4)
                 next_pc = pc + 8
@@ -4260,7 +4274,7 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                     stack.append(t)
                 insns.add(pc + 4)
                 seen.add(pc + 4)
-                if ends_straight_line(pc, w):
+                if ends_straight_line(elf, pc, w, ranges):
                     terminator_slots.add(pc + 4)
                     break
                 # Both successors of any other conditional branch belong to one native
@@ -4845,7 +4859,7 @@ def _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges):
         # whatever block the address order puts next.
         owner_word = read32(elf, label - 4) if label - 4 in insns else None
         slot_word = read32(elf, label)
-        if (owner_word is not None and ends_straight_line(label - 4, owner_word)
+        if (owner_word is not None and ends_straight_line(elf, label - 4, owner_word, ranges)
                 and slot_word is not None and continues_to_next_word(slot_word)
                 and label + 4 not in insns and label not in continuations
                 and in_ranges(label + 4, ranges)):
@@ -5381,7 +5395,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     guest_exits, exits, foreign_loads = (
         (frozenset(), frozenset(), frozenset())
         if resumable or _frame_walk_discarded(elf, insns, options)
-        else _sp_exit_walk(elf, start, insns, labels))
+        else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
     # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
     # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
     # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
