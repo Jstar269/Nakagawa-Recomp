@@ -217,6 +217,142 @@ def _plan_and_c(words, start=0x1000, known=None, options=None):
     return plan, c_text
 
 
+class InstructionFieldEvidenceTests(unittest.TestCase):
+    def test_insert_mask_is_shifted_into_the_destination_and_zero_width_is_rejected(self):
+        fields = 0x1F << 26 | 4 << 21 | 2 << 16 | 8 << 6 | 0x04
+        insert = fields | 11 << 11  # ins v0, a0, 8, 4
+        self.assertEqual(P.decode_op(0x1000, insert),
+                         P.Op(0x1000, insert, "ins", 2, (2, 4), 8, 0xF00))
+        with self.assertRaisesRegex(P.Unsupported, "INS with msb below lsb"):
+            P.decode_op(0x1000, fields | 7 << 11)
+
+    def test_standalone_syscall_and_break_keep_distinct_full_payloads(self):
+        for funct, kind, code in ((0x0C, "syscall", 0xA1234), (0x0D, "break", 0xBCDEF)):
+            with self.subTest(kind=kind):
+                word = code << 6 | funct
+                self.assertEqual(P.decode_op(0x1000, word),
+                                 P.Op(0x1000, word, kind, imm=code))
+
+    def test_shuffle_decoder_refuses_a_reserved_selector(self):
+        fields = 0x1F << 26 | 4 << 16 | 2 << 11 | 0x20
+        wsbh = fields | 2 << 6
+        self.assertEqual(P.decode_op(0x1000, wsbh), P.Op(0x1000, wsbh, "wsbh", 2, (4,)))
+        with self.assertRaisesRegex(P.Unsupported, "SPECIAL3 funct 0x20"):
+            P.decode_op(0x1000, fields | 1 << 6)
+
+    def test_sync_with_nonzero_stype_is_outside_the_plan(self):
+        self.assertEqual(P.decode_op(0x1000, 0x0F), P.Op(0x1000, 0x0F, "nop"))
+        with self.assertRaisesRegex(P.Unsupported, "SPECIAL funct 0x0f"):
+            P.decode_op(0x1000, 0x4F)
+
+    def test_srl_and_rotr_preserve_the_distinct_shift_operations(self):
+        shift = 4 << 16 | 2 << 11 | 7 << 6 | 2
+        for word, kind in ((shift, "lshr"), (shift | 1 << 21, "rotr")):
+            with self.subTest(kind=kind):
+                self.assertEqual(P.decode_op(0x1000, word), P.Op(0x1000, word, kind, 2, (4,), 7))
+
+    def test_hilo_moves_keep_their_hilo_half_and_gpr_operand(self):
+        moves = ((2 << 11 | 0x10, "mfhi", 2, ()), (3 << 11 | 0x12, "mflo", 3, ()),
+                 (4 << 21 | 0x11, "mthi", None, (4,)), (5 << 21 | 0x13, "mtlo", None, (5,)))
+        for word, kind, dst, src in moves:
+            with self.subTest(kind=kind):
+                self.assertEqual(P.decode_op(0x1000, word), P.Op(0x1000, word, kind, dst, src))
+
+    def test_likely_branch_conditions_keep_their_signed_zero_comparisons(self):
+        for opcode, kind in ((0x16, "lez"), (0x17, "gtz")):
+            with self.subTest(kind=kind):
+                self.assertEqual(P.decode_cond(opcode << 26 | 4 << 21 | 2), P.Cond(kind, 4))
+
+    def test_regimm_comparison_requires_both_the_opcode_and_selector(self):
+        self.assertEqual(P.decode_cond(0x04800002), P.Cond("ltz", 4))  # bltz a0
+        with self.assertRaisesRegex(P.Unsupported, "branch op 0x01"):
+            P.decode_cond(0x04880002)  # tgei a0, 2
+        with self.assertRaisesRegex(P.Unsupported, "branch op 0x0d"):
+            P.decode_cond(0x34800002)  # ori zero, a0, 2
+
+
+class TransferBoundaryEvidenceTests(unittest.TestCase):
+    RANGES = [(0x1000, 0x1100)]
+
+    def plan(self, words, *, start=0x1000, known=None, **kwargs):
+        return P.plan_function(codegen, FakeElf(words), start, self.RANGES,
+                               {start} if known is None else known, **kwargs)
+
+    def test_llvm_return_slot_syscall_runs_at_the_slot_pc_without_a_second_begin(self):
+        words = {0x1000: JR_RA, 0x1004: 0x000001CC}  # syscall 7
+        body = codegen_llvm.lower(codegen, FakeElf(words), 0x1000, self.RANGES, {0x1000}, c_text="")
+        ir = body.module.render()
+        self.assertRegex(ir, r"call void @sr_raw_syscall\(ptr %\w+, i32 7, i32 4100\)")
+        self.assertEqual(ir.count("call void @sr_llvm_begin("), 1)
+
+        plain = self.plan({0x1000: JR_RA, 0x1004: NOP}).steps[0]
+        self.assertEqual(plain.slot, P.Op(0x1004, NOP, "shl", 0, (0,), 0))
+        self.assertIsNone(plain.slot_syscall)
+
+    def test_jal_calls_a_resume_only_entry_by_its_resume_symbol(self):
+        target = 0x1040
+        words = {0x1000: 0x0C000410, 0x1004: NOP, 0x1008: JR_RA, 0x100C: NOP}
+
+        plan = self.plan(words, resume_owners={target: 0x1030})
+
+        self.assertEqual((plan.steps[0].kind, plan.steps[0].target, plan.steps[0].symbol),
+                         ("call", target, "r_00001040"))
+
+    def test_continuation_uses_an_address_only_at_a_dispatch_boundary(self):
+        words = {0x1000: 0x24020001, 0x1004: JR_RA, 0x1008: NOP}
+        target = 0x1004
+        self.assertEqual(self.plan(words, dispatch_boundaries={target}).exits,
+                         [P.ContinuationExit(target, None)])
+        self.assertEqual(self.plan(words, known={0x1000, target}, dispatch_boundaries={0x1040}).exits,
+                         [P.ContinuationExit(target, "f_00001004")])
+
+    def test_branch_displacement_with_jr_function_bits_stays_a_branch(self):
+        words = {0x1000: 0x14850008, 0x1004: NOP, 0x1008: JR_RA, 0x100C: NOP,
+                 0x1024: JR_RA, 0x1028: NOP}  # bne a0, a1, 0x1024
+
+        transfer = self.plan(words).steps[0]
+
+        self.assertEqual((transfer.kind, transfer.target, transfer.cond),
+                         ("branch-label", 0x1024, P.Cond("ne", 4, 5)))
+
+    def test_static_verification_keeps_checks_at_generic_profile_sites(self):
+        words = {0x1000: 0x24020001, 0x1004: 0x24420002, 0x1008: JR_RA, 0x100C: NOP}
+        options = codegen.CodegenOptions(static_verify=True)
+        # A synthetic address shared with the HST special-site map still runs normal code here.
+        with mock.patch.object(codegen, "_SV_SPECIAL", {0x1000}):
+            self.assertEqual(self.plan(words, options=options).sv_checks, {0x1004: ((2, 3),)})
+            with self.assertRaisesRegex(P.Unsupported, "title-profile special site"):
+                self.plan(words, profile="hst", options=options)
+
+    def test_jump_to_an_owned_resume_label_stays_in_the_body(self):
+        words = {0x1000: 0x08000404, 0x1004: NOP, 0x1010: JR_RA, 0x1014: NOP}
+
+        plan = self.plan(words, resume_owners={0x1010: 0x1000})
+
+        self.assertIn(P.Label(0x1010), plan.steps)
+        self.assertEqual((plan.steps[0].kind, plan.steps[0].target, plan.steps[0].symbol),
+                         ("jump-label", 0x1010, None))
+
+    def test_separately_entered_jr_slot_needs_no_skip_label(self):
+        words = {0x1000: 0x03200008, 0x1004: 0x24420001, 0x1008: 0x24A5FFFF,
+                 0x100C: 0x14A0FFFC, 0x1010: NOP, 0x1014: JR_RA, 0x1018: NOP}
+
+        plan = self.plan(words, start=0x1004)
+
+        self.assertIn(P.Label(0x1004), plan.steps)
+        self.assertNotIn(P.Label(0x1008), plan.steps)
+        self.assertIn(P.Op(0x1008, words[0x1008], "addi", 5, (5,), 0xFFFFFFFF), plan.steps)
+
+    def test_conditional_self_edge_keeps_the_loop_preemption_marker(self):
+        words = {0x1000: 0x1480FFFF, 0x1004: NOP, 0x1008: JR_RA, 0x100C: NOP}
+
+        plan = self.plan(words)
+        transfer = next(step for step in plan.steps if isinstance(step, P.Transfer))
+
+        self.assertEqual((transfer.kind, transfer.target, transfer.backward),
+                         ("branch-label", 0x1000, True))
+
+
 class EntrySpTests(unittest.TestCase):
     BIND_FP = 29 << 21 | 30 << 11 | 0x21
     LOWER_SP = 0x09 << 26 | 29 << 21 | 29 << 16 | 0xFFE0

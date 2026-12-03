@@ -2540,6 +2540,324 @@ SUMMING_LOOP = (
 )
 
 
+def _evidence_image(words, *, base=0x1000, data=b""):
+    sections = [(".text", 0x6, _words(*words))]
+    if data:
+        # No alloc flag: the data census cannot independently seed its contents.
+        sections.append((".table", 0, data))
+    blob, _ = _sectioned_exec(sections, base=base)
+    return analyze.Elf(blob, base=base), [(base, base + 4 * len(words))]
+
+
+class PointerArrayEvidenceTests(unittest.TestCase):
+    def test_walker_back_edge_must_repeat_the_indirect_call(self):
+        walker = list(OPTIMISED_WALKER)
+        walker[13] = 0x5440FFFD  # bnel v0, zero, cursor_increment
+        fixture = CalledPointerArrays()
+        elf, layout = fixture.build(walker)
+
+        entries, owned = fixture.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def test_one_unaligned_array_pointer_rejects_the_whole_array(self):
+        fixture = CalledPointerArrays()
+        _, layout = fixture.build(OPTIMISED_WALKER)
+        elf, layout = fixture.build(OPTIMISED_WALKER, table_extra=(layout["ctor"] + 1,))
+
+        entries, owned = fixture.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def constant_calls(self, words, relocated=None):
+        elf, ranges = _evidence_image(words)
+        return list(analyze._constant_arguments_at_calls(elf, range(*ranges[0], 4), relocated))
+
+    def test_constant_call_arguments_do_not_cross_a_branch_join(self):
+        callee = 0x2000
+        prefix = (_lui(4, 1), _lui(5, 1), _addiu(4, 4, 0x20), _addiu(5, 5, 0x24))
+        call = (_jal(callee), 0)
+        self.assertEqual(self.constant_calls((*prefix, *call)), [(callee, 0x10020, 0x10024)])
+
+        # The backward branch can re-enter directly at the call with clobbered arguments.
+        self.assertEqual(self.constant_calls((*prefix, *call, 0x1440FFFD, 0)), [])
+
+    def test_constant_call_arguments_ignore_lui_writes_to_zero(self):
+        words = (_lui(0, 1), _addiu(4, 0, 0x20), _lui(5, 1), _addiu(5, 5, 0x24),
+                 _jal(0x2000), 0)
+
+        self.assertEqual(self.constant_calls(words), [])
+
+    def test_constant_call_arguments_distinguish_signed_and_unsigned_low_halves(self):
+        words = (_lui(4, 2), _addiu(4, 4, 0x8000), _lui(5, 1), 0x34A58004,
+                 _jal(0x2000), 0)  # ori a1, a1, 0x8004
+
+        self.assertEqual(self.constant_calls(words), [(0x2000, 0x18000, 0x18004)])
+
+    def test_constant_call_arguments_require_both_low_half_relocations(self):
+        words = (_lui(4, 1), _addiu(4, 4, 0x20), _lui(5, 1), _addiu(5, 5, 0x24),
+                 _jal(0x2000), 0)
+        self.assertEqual(self.constant_calls(words, {0x1004: "lo16", 0x100C: "lo16"}),
+                         [(0x2000, 0x10020, 0x10024)])
+        self.assertEqual(self.constant_calls(words, {0x1004: "lo16"}), [])
+
+
+class IndirectEvidenceTests(unittest.TestCase):
+    def high_confidence(self, words, *, data=b""):
+        elf, _ = _evidence_image(words, data=data)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+        analyze._seed_address_materializations(discovery)
+        return discovery.hc
+
+    def test_indexed_table_load_accepts_base_on_either_side_of_addu(self):
+        target, table = 0x1014, 0x101C
+        for addu in (0x00240821, 0x00810821):  # addu at, at, a0 / addu at, a0, at
+            with self.subTest(addu=addu):
+                words = (_lui(1, 0), addu, 0x8C220000 | table, 0x00400008,
+                         0, 0x03E00008, 0)
+                self.assertIn(target, self.high_confidence(words, data=_words(target)))
+
+    def test_two_known_addu_operands_do_not_prove_an_indexed_table(self):
+        target, table = 0x1018, 0x1020
+        words = (_lui(4, 1), _lui(1, 0), 0x00810821, 0x8C220000 | table,
+                 0x00400008, 0, 0x03E00008, 0)
+
+        self.assertNotIn(target, self.high_confidence(words, data=_words(target)))
+
+    def test_storing_a_vtable_address_seeds_its_readable_entry(self):
+        target, table = 0x1010, 0x1018
+        words = (_lui(2, 0), _addiu(2, 2, table), 0xAC820000, 0,
+                 0x03E00008, 0)
+
+        self.assertIn(target, self.high_confidence(words, data=_words(target)))
+
+    def test_unconditional_branch_is_followed_by_a_high_confidence_return_stub(self):
+        words = (0x10000003, 0, 0x03E00008, 0, 0x03E00008, 0)
+
+        self.assertIn(0x1008, self.high_confidence(words))
+
+    def test_pointer_census_records_independent_link_and_immediate_evidence(self):
+        words = (_lui(4, 0), 0, _addiu(4, 4, 0x1018), 0x04110004, 0,
+                 0, 0x03E00008, 0, 0x03E00008, 0)
+        elf, ranges = _evidence_image(words)
+        evidence = analyze.code_pointer_evidence(elf, ranges)
+
+        self.assertEqual(evidence["immediate"], {0x1018})
+        self.assertEqual(evidence["branch-link"], {0x1020})
+
+        # A pair can span a NOP, but cannot carry its high half past a jump and its slot.
+        words = (_lui(4, 0), 0x08000405, 0, _addiu(4, 4, 0x1014), 0, 0x03E00008, 0)
+        elf, ranges = _evidence_image(words)
+        self.assertEqual(analyze.code_pointer_evidence(elf, ranges)["immediate"], set())
+
+    def test_masked_goto_requires_a_lui_high_half(self):
+        # andi v1, a2, 4; addiu at, zero, 2; addiu at, at, -32764;
+        # subu at, at, v1; jr at. The first ADDIU is not a high-half producer.
+        words = (0x30C30004, _addiu(1, 0, 2), _addiu(1, 1, 0x8004),
+                 0x00230823, 0x00200008, 0, 0, 0, 0, 0)
+        elf, ranges = _evidence_image(words, base=0x17FE0)
+
+        self.assertEqual(analyze.bounded_computed_goto_targets(elf, ranges), set())
+
+    def test_masked_goto_resolves_a_base_with_low_bit_fifteen_set(self):
+        for high, low in ((_lui(1, 2), _addiu(1, 1, 0x8004)), (_lui(1, 1), 0x34218004)):
+            with self.subTest(low=low):
+                words = (0x30C30004, high, low, 0x00230823, 0x00200008, 0, 0, 0, 0, 0)
+                elf, ranges = _evidence_image(words, base=0x17FE0)
+                self.assertEqual(analyze.bounded_computed_goto_targets(elf, ranges),
+                                 {0x18000, 0x18004})
+
+    def test_traced_register_calls_discover_both_hops_into_nonprologue_code(self):
+        base = 0x17FC0
+        first, second = 0x18000, 0x18040
+        words = [0] * ((second - base) // 4 + 4)
+        words[:6] = [_lui(2, 2), _addiu(2, 2, first), 0x0040F809, 0, 0x03E00008, 0]
+        words[(first - base) // 4:(first - base) // 4 + 6] = [
+            _lui(3, 1), 0x34638040, 0x0060F809, 0, 0x03E00008, 0]
+        words[(second - base) // 4:] = [0x8C820000, 0x03E00008, 0, 0]
+        elf, _ = _evidence_image(words, base=base)
+
+        entries, owned = analyze.analyze(elf, mixed_code_data=True)
+
+        for target in (first, second):
+            with self.subTest(target=target):
+                self.assertIn(target, entries)
+                self.assertTrue(analyze.in_ranges(target, owned))
+
+    def test_traced_register_jump_without_a_definition_stays_unresolved(self):
+        elf, ranges = _evidence_image((0x00800008, 0))  # jr a0
+        start = ranges[0][0]
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+        discovery.covered.update((start, start + 4))
+
+        self.assertIsNone(analyze._traced_call_target(discovery, start, 4, {start}))
+
+
+class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
+    def test_allocated_pointer_census_checks_word_alignment_and_section_type(self):
+        base = 0x1000
+        blob, _ = _sectioned_exec(
+            [(".text", 0x6, _words(0x03E00008, 0, 0x03E00008, 0)),
+             (".data", 0x3, _words(base, base + 1)),
+             (".notes", 0x2, _words(base + 8))], base=base)
+        elf = analyze.Elf(blob, base=base)
+        elf.sec(".notes")["typ"] = 7  # SHT_NOTE, file-backed and allocated
+
+        evidence = analyze.code_pointer_evidence(elf, [(base, base + 16)])
+
+        self.assertEqual(evidence["data"], {base})
+
+    def test_unnamed_section_does_not_use_an_incomplete_name_table_header(self):
+        unnamed_text = {"typ": 1, "name": 1, "addr": 0x1000, "size": 8}
+        for count, size in ((0, 40), (2, 0)):
+            with self.subTest(count=count, size=size):
+                elf = SimpleNamespace(sections=[unnamed_text, {"typ": 3, "off": 0}],
+                                      shnum=count, shentsize=size, shstrndx=1, data=b"\0.text\0")
+                self.assertEqual(analyze.exec_ranges(elf), [(0, 0)])
+
+    def test_span_subtraction_removes_its_first_and_last_words(self):
+        self.assertEqual(analyze.spans_without([(0x1000, 0x100C)], {0x1000, 0x1008}),
+                         [(0x1004, 0x1008)])
+        self.assertEqual(analyze.spans_without([(0x1000, 0x1008)], {0x1000, 0x1004}), [])
+
+    def test_exact_size_export_record_seeds_a_function_and_skips_the_variable(self):
+        base, fn_addr, var_addr = 0x1000, 0x1008, 0x1014
+        text = _words(0x03E00008, 0, 0x24020007, 0x03E00008, 0, 0)
+        table = base + len(text) + 16
+        record = struct.pack("<IHHBBHI", 0, 0, 0, 4, 1, 1, table)
+        blob, _ = _sectioned_exec(
+            [(".text", 0x6, text), (".lib.ent", 0x2, record),
+             (".export_words", 0, _words(1, 2, fn_addr, var_addr))], base=base)
+        elf = analyze.Elf(blob, base=base)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_module_exports(discovery)
+
+        self.assertEqual(discovery.hc, {fn_addr})
+
+    def test_fallback_stub_census_requires_membership_in_the_owned_span(self):
+        base = 0x1000
+        blob, _ = _sectioned_exec(
+            [(".sceStub.text", 0x6, _words(0x03E00008, 0, 0x03E00008, 0))], base=base)
+        elf = analyze.Elf(blob, base=base)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+        discovery.ranges = [(base, base + 8)]
+
+        analyze._seed_import_stubs(discovery)
+
+        self.assertEqual(discovery.hc, {base})
+
+    def test_jump_census_keeps_only_in_range_jump_targets(self):
+        words = (0x08000404, 0x14800002, 0x08000800, 0, 0x03E00008, 0)
+        elf, ranges = _evidence_image(words)
+
+        self.assertEqual(analyze.direct_j_edges(elf, ranges, targets={0x1010, 0x2000}),
+                         {0x1010: (0x1000,)})
+        self.assertEqual(analyze.direct_branch_edges(elf, ranges, targets={0x1010}),
+                         {0x1010: ((0x1004, analyze.BRANCH_COND),)})
+
+    def test_scalar_jump_census_ignores_missing_and_short_words(self):
+        raw = {0x1000: _words(0x08000403), 0x1008: b"\x00\x04\x08"}
+        elf = SimpleNamespace(read_at_vaddr=lambda addr, size: raw.get(addr) if size == 4 else None)
+
+        self.assertEqual(analyze.direct_j_edges(elf, [(0x1000, 0x1010)]),
+                         {0x100C: (0x1000,)})
+
+    def test_segment_trampoline_rule_does_not_promote_the_start_of_named_text(self):
+        elf, _ = _evidence_image((0x27BDFFF0, 0, 0x03E00008, 0))
+        elf.entry += 8
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_entry_point(discovery)
+
+        self.assertEqual(discovery.hc, {elf.entry})
+
+    def test_trampoline_rule_ignores_an_unreadable_segment_start(self):
+        base = 0x1000
+        elf = SimpleNamespace(entry=base + 0x20, read_at_vaddr=lambda address, size: None)
+        discovery = SimpleNamespace(elf=elf, ranges=[], file_exec_ranges=[(base, base + 4)], hc=set())
+
+        analyze._seed_entry_point(discovery)
+
+        self.assertEqual(discovery.hc, set())
+
+    def test_taking_an_epilogue_address_does_not_make_it_a_confident_entry(self):
+        target = 0x1010
+        elf, _ = _evidence_image((_lui(2, 0), _addiu(2, 2, target), 0x03E00008, 0,
+                                 0x27BD0010, 0x03E00008, 0))
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_address_materializations(discovery)
+
+        self.assertIn(target, discovery.noisy)
+        self.assertNotIn(target, discovery.hc)
+
+    def test_unaligned_stack_prologue_does_not_seed_blob_sweep(self):
+        elf, _ = _evidence_image((0x27BDFFF0, 0), base=0x1001)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_prologues_and_terminators(discovery)
+
+        self.assertEqual(discovery.noisy, set())
+
+    def test_text_membership_requires_alignment_and_range(self):
+        elf, _ = _evidence_image((0x03E00008, 0))
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        self.assertTrue(discovery.in_text(0x1000))
+        self.assertFalse(discovery.in_text(0x1001))
+        self.assertFalse(discovery.in_text(0x1008))
+
+    def test_tail_promotion_also_traces_a_new_direct_callee(self):
+        tail, callee = 0x1010, 0x1028
+        words = (0x08000404, 0, 0x03E00008, 0, _jal(callee), 0, 0x03E00008, 0,
+                 0, 0, 0x24020007, 0x03E00008, 0)
+        elf, _ = _evidence_image(words)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+        discovery.jtails.add(tail)
+
+        analyze._promote_tail_calls(discovery)
+
+        self.assertEqual(discovery.functions, {tail, callee})
+        self.assertIn(callee, discovery.covered)
+
+    def test_jump_to_the_first_stub_word_is_an_entry_edge(self):
+        base, stub = 0x1000, 0x1008
+        blob, _ = _sectioned_exec(
+            [(".text", 0x6, _words(0x08000402, 0)), (".sceStub.text", 0x6, _words(0x03E00008, 0))],
+            base=base)
+        elf = analyze.Elf(blob, base=base)
+        covered = set()
+
+        calls = analyze.trace_function(elf, base, [(base, stub + 8)], covered, set(), set())
+
+        self.assertEqual(calls, [stub])
+        self.assertEqual(covered, {base, base + 4})
+
+
+class NonCodeBoundaryEvidenceTests(unittest.TestCase):
+    def test_linked_register_call_can_escape_a_doomed_fallthrough(self):
+        elf, ranges = _evidence_image((0x0080F809, 0, 0xFFFFFFFF))  # jalr ra, a0
+        walk = analyze._BodyWalk(elf, ranges, set(), None)
+
+        self.assertEqual(walk.doomed({0x1000}, {0x1008}), {0x1008})
+
+    def test_body_walk_stops_at_syscall_and_eret_after_an_ordinary_word(self):
+        for terminator in (0x000001CC, 0x42000018):  # syscall 7 / eret
+            with self.subTest(terminator=terminator):
+                elf, ranges = _evidence_image((0x2402000C, terminator, 0))  # addiu v0, zero, 12
+                walk = analyze._BodyWalk(elf, ranges, set(), None)
+                self.assertEqual(walk.reach({0x1000}), {0x1000, 0x1004})
+
+    def test_live_transfer_slot_is_removed_from_proposed_void(self):
+        elf, ranges = _evidence_image((0x03E00008, 0, 0))
+        walk = analyze._BodyWalk(elf, ranges, set(), None)
+
+        self.assertEqual(walk.without_live_slots({0x1004, 0x1008}), {0x1008})
+
+
 class CalledPointerArrays(unittest.TestCase):
     """Start-up code calls every word of a function-pointer array: those words are entries.
 
