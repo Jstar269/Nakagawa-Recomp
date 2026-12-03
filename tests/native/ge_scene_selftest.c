@@ -41,7 +41,12 @@
 //    must differ by at most its bound, and the bound must equal the largest difference measured,
 //    so neither a worse plan nor a loose bound passes. Since the sweeps give every channel one
 //    value, each texture-function and fog row adds 4096 fixed points with each channel its own.
-//    These cases set the plan's inputs directly; they run no display list.
+//    The alpha-test rows sweep function, reference and alpha on a fragment whose alpha the plan
+//    passes exactly (untextured, or a GU_TCC_RGBA replace); a test that would read an
+//    approximate alpha must be refused, since a one-code difference can drop a fragment. Two
+//    two-stage rows check the composed bound (texture function, then fog), the RGBA add one for
+//    equality. A malformed plan must be refused by the evaluator. These cases set the plan's
+//    inputs directly; they run no display list.
 //
 // No game input. Runtime entry points a GE list must not reach abort.
 
@@ -764,6 +769,13 @@ static const FfExpect k_ff_map[] = {
     { "doubling_without_scale", GE_FF_SOFTWARE, 0u, "color_doubling" },
     { "fog_without_second_unit", GE_FF_SOFTWARE, 0u, "fog" },
     { "fog_without_second_stage", GE_FF_SOFTWARE, 0u, "combiner_stages" },
+    /* A textured fragment whose alpha the plan passes exactly (GU_TCC_RGBA replace), tested. */
+    { "alpha_test_replace_rgba", GE_FF_EXACT, 0u, NULL },
+    /* A GPU whose alpha test takes a mask, as the GE's does: a partial mask, every function. */
+    { "alpha_test_mask_capable", GE_FF_EXACT, 0u, NULL },
+    /* A test that reads the texel-times-vertex alpha would see its one-code difference. */
+    { "alpha_test_approx_alpha", GE_FF_SOFTWARE, 0u, "alpha_test_approx_alpha" },
+    { "texture_without_unit", GE_FF_SOFTWARE, 0u, "texture_units" },
 };
 #define FF_ROWS (sizeof k_ff_map / sizeof k_ff_map[0])
 static unsigned s_ff_ran[FF_ROWS];
@@ -820,10 +832,11 @@ static uint32_t ff_bgr(void) {
 }
 #define FF_DISTINCT_POINTS 4096
 
+/* A model result that is not a drawn fragment (-1: no plan; 0: rejected) counts as 256. */
 static void ff_measure(const GeFfPlan *p, const GeFfInputs *in, const int g[4], int measured[GE_FF_ROUNDINGS]) {
     for (int r = 0; r < GE_FF_ROUNDINGS; r++) {
         uint8_t m[4];
-        ge_ff_model_eval(p, in, (GeFfRounding)r, m);
+        if (ge_ff_model_eval(p, in, (GeFfRounding)r, m) != 1) { measured[r] = 256; continue; }
         int d = ff_diff4(g, m);
         if (d > measured[r]) measured[r] = d;
     }
@@ -912,22 +925,25 @@ static void ff_fog_row(void) {
     ff_row_done("fog", &p, measured);
 }
 
-/* The alpha test on an untextured fragment: every function, reference and alpha. A pass that
- * differs from the GE's counts as a difference of 256. */
-static void ff_alpha_row(const char *row, uint32_t mask, uint32_t only_func) {
+/* The alpha test: every function, reference and alpha, on an untextured fragment, or with
+ * `textured` on a GU_TCC_RGBA replace, whose alpha is the texel's. A pass that differs from the
+ * GE's counts as a difference of 256. */
+static void ff_alpha_row(const char *row, uint32_t mask, uint32_t only_func, int textured, const GeFfCaps *caps) {
     GeFfFragment fr;
     memset(&fr, 0, sizeof fr);
     fr.alpha_test = 1;
+    fr.textured = (uint8_t)textured;
+    fr.tex_func = textured ? 3u | 0x100u : 0u;
     int measured[GE_FF_ROUNDINGS] = { 0, 0, 0 };
     GeFfPlan p;
     for (uint32_t func = 0; func < 8u; func++) {
         if (only_func < 8u && func != only_func) continue;
         for (uint32_t ref = 0; ref < 256u; ref++) {
             fr.atest = func | (ref << 8) | (mask << 16);
-            ge_ff_plan_fragment(&fr, &GE_FF_CAPS_PICA200, &p);
+            ge_ff_plan_fragment(&fr, caps, &p);
             if (p.verdict == GE_FF_SOFTWARE) { ff_row_done(row, &p, measured); return; }
             for (int a = 0; a < 256; a++) {
-                GeFfInputs in = { { 9u, 9u, 9u, (uint8_t)a }, { 0u, 0u, 0u, 0u }, 255u };
+                GeFfInputs in = { { 9u, 9u, 9u, (uint8_t)(textured ? 77 : a) }, { 0u, 0u, 0u, (uint8_t)a }, 255u };
                 for (int r = 0; r < GE_FF_ROUNDINGS; r++) {
                     uint8_t m[4];
                     if (ge_ff_model_eval(&p, &in, (GeFfRounding)r, m) != ge_alpha_test_compare(fr.atest, a))
@@ -946,31 +962,55 @@ static void ff_plan_row(const char *row, const GeFfFragment *fr, const GeFfCaps 
     ff_row_done(row, &p, none);
 }
 
-/* Several stages: a modulated, fogged fragment, on a coarser grid. The plan's bound is the sum
- * of its stages' bounds; this checks the sum holds. */
-static void ff_combined_row(void) {
+/* Two stages: a texture function then fog, the fog colour channels (r, g, b) and the grid step
+ * as given. The colour and alpha bounds are each a sum over the stages that touch that channel,
+ * and the plan's bound is the larger; `tight` also requires the bound to equal the measurement. */
+static void ff_combined_row(const char *row, uint32_t tex_func, uint32_t fog_color, int step,
+                            uint32_t approx, int tight) {
     GeFfFragment fr;
     memset(&fr, 0, sizeof fr);
     fr.textured = 1;
     fr.fog = 1;
+    fr.tex_func = tex_func;
+    fr.fog_color = fog_color;
     int measured[GE_FF_ROUNDINGS] = { 0, 0, 0 };
     GeFfPlan p;
-    for (int fc = 0; fc < 256; fc += 51) {
-        fr.fog_color = (uint32_t)fc * 0x010101u;
-        ge_ff_plan_fragment(&fr, &GE_FF_CAPS_PICA200, &p);
-        for (int v = 0; v < 256; v += 3) for (int t = 0; t < 256; t += 3) for (int f = 0; f < 256; f += 5) {
-            int vc[4] = { v, v, v, v }, tc[4] = { t, t, t, t }, g[4];
-            ge_tex_func_apply(0u, 0u, vc, tc, g);
-            for (int c = 0; c < 3; c++) g[c] = ge_fog_mix(g[c], fc, f);
-            GeFfInputs in = { { (uint8_t)v, (uint8_t)v, (uint8_t)v, (uint8_t)v },
-                              { (uint8_t)t, (uint8_t)t, (uint8_t)t, (uint8_t)t }, (uint8_t)f };
-            ff_measure(&p, &in, g, measured);
-        }
+    ge_ff_plan_fragment(&fr, &GE_FF_CAPS_PICA200, &p);
+    for (int v = 0; v < 256; v += step) for (int t = 0; t < 256; t += step) for (int f = 0; f < 256; f += 5) {
+        int vc[4] = { v, v, v, v }, tc[4] = { t, t, t, t }, g[4];
+        ge_tex_func_apply(tex_func, 0u, vc, tc, g);
+        for (int c = 0; c < 3; c++) g[c] = ge_fog_mix(g[c], (int)((fog_color >> (8 * c)) & 0xFFu), f);
+        GeFfInputs in = { { (uint8_t)v, (uint8_t)v, (uint8_t)v, (uint8_t)v },
+                          { (uint8_t)t, (uint8_t)t, (uint8_t)t, (uint8_t)t }, (uint8_t)f };
+        ff_measure(&p, &in, g, measured);
     }
     int worst = 0;
     for (int r = 0; r < GE_FF_ROUNDINGS; r++) if (measured[r] > worst) worst = measured[r];
-    if (p.verdict != GE_FF_APPROX || p.n_stages != 2u || p.approx != (FF_MOD | GE_FF_APPROX_FOG) || worst > p.bound)
-        ff_fail("modulate_fog", "a two-stage plan is not modulate then fog within the sum of its bounds", &p, measured);
+    if (p.verdict != GE_FF_APPROX || p.n_stages != 2u || p.approx != approx || worst > p.bound)
+        ff_fail(row, "a two-stage plan is not its texture function then fog within its bound", &p, measured);
+    else if (tight && worst != p.bound)
+        ff_fail(row, "a two-stage plan's bound is looser than the measurement", &p, measured);
+}
+
+/* The evaluator refuses a plan whose combiner names a source outside GeFfSource, and one with
+ * more stages than it holds, and writes nothing. */
+static void ff_check_malformed_plans(void) {
+    GeFfFragment fr;
+    memset(&fr, 0, sizeof fr);
+    GeFfPlan p;
+    ge_ff_plan_fragment(&fr, &GE_FF_CAPS_PICA200, &p);
+    const GeFfInputs in = { { 1u, 2u, 3u, 4u }, { 5u, 6u, 7u, 8u }, 255u };
+    uint8_t out[4] = { 0xA5u, 0xA5u, 0xA5u, 0xA5u };
+    GeFfPlan bad = p;
+    bad.stage[0].rgb.src[1] = 5u; /* an operand REPLACE does not use */
+    expect(ge_ff_model_eval(&bad, &in, GE_FF_ROUND_NEAREST_255, out) == -1, "a plan with a source past GeFfSource is refused");
+    bad = p;
+    bad.stage[0].alpha.src[0] = 0xFFu;
+    expect(ge_ff_model_eval(&bad, &in, GE_FF_ROUND_NEAREST_255, out) == -1, "an alpha combiner with a source past GeFfSource is refused");
+    bad = p;
+    bad.n_stages = GE_FF_MAX_STAGES + 1u;
+    expect(ge_ff_model_eval(&bad, &in, GE_FF_ROUND_NEAREST_255, out) == -1, "a plan with too many stages is refused");
+    expect(out[0] == 0xA5u && out[1] == 0xA5u && out[2] == 0xA5u && out[3] == 0xA5u, "a refused plan writes no output");
 }
 
 static void check_fixed_function_plan(void) {
@@ -1028,10 +1068,33 @@ static void check_fixed_function_plan(void) {
         ff_row_done("clear", &p, measured);
     }
     ff_fog_row();
-    ff_combined_row();
-    ff_alpha_row("alpha_test", 0xFFu, 8u);
-    ff_alpha_row("alpha_test_always_masked", 0x0Fu, 1u);
-    ff_alpha_row("alpha_test_mask", 0x0Fu, 2u);
+    ff_combined_row("modulate_fog", 0u, 0xA04010u, 3, FF_MOD | GE_FF_APPROX_FOG, 0);
+    /* Add over the texel-times-vertex alpha, then fog: the alpha's one code and fog's one code are
+     * in different channels, so the bound is 1, not their sum. */
+    ff_combined_row("add_rgba_fog", 4u | 0x100u, 0xA04010u, 1, FF_AMD | GE_FF_APPROX_FOG, 1);
+    ff_alpha_row("alpha_test", 0xFFu, 8u, 0, &GE_FF_CAPS_PICA200);
+    ff_alpha_row("alpha_test_always_masked", 0x0Fu, 1u, 0, &GE_FF_CAPS_PICA200);
+    ff_alpha_row("alpha_test_mask", 0x0Fu, 2u, 0, &GE_FF_CAPS_PICA200);
+    ff_alpha_row("alpha_test_replace_rgba", 0xFFu, 8u, 1, &GE_FF_CAPS_PICA200);
+    {
+        GeFfCaps caps = GE_FF_CAPS_PICA200;
+        caps.alpha_test_mask = 1u;
+        ff_alpha_row("alpha_test_mask_capable", 0x0Fu, 8u, 0, &caps);
+    }
+    {
+        GeFfFragment c = fr;
+        c.textured = 1; c.tex_func = 4u | 0x100u; c.alpha_test = 1;
+        c.atest = 2u | (255u << 8) | (0xFFu << 16); /* EQUAL 255 */
+        ff_plan_row("alpha_test_approx_alpha", &c, &GE_FF_CAPS_PICA200);
+    }
+    {
+        GeFfFragment c = fr;
+        c.textured = 1; c.tex_func = 3u;
+        GeFfCaps caps = GE_FF_CAPS_PICA200;
+        caps.texture_units = 0u;
+        ff_plan_row("texture_without_unit", &c, &caps);
+    }
+    ff_check_malformed_plans();
     {
         GeFfFragment c = fr;
         c.color_test = 1;

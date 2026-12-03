@@ -25,7 +25,10 @@
  * GeFfRounding, and a plan's verdict must hold for every one of them until a console
  * measurement names the right one. ge-scene-selftest's check 5 (tests/native/ge_scene_selftest.c)
  * compares the model with ge.c's arithmetic (ge_shared.h ge_tex_func_apply, ge_fog_mix,
- * ge_alpha_test_compare) over every input of each plan.
+ * ge_alpha_test_compare) over every input of each row of its feature map. A row fixes the
+ * features it names and sweeps the inputs they read: the texture-function and fog rows sweep the
+ * colours, and the alpha-test rows sweep function, reference and alpha on a fragment whose alpha
+ * the plan passes exactly. A test that reads an approximate alpha is not planned at all.
  *
  * What this file does not cover yet: blending, the logic operation, depth, stencil, the colour
  * mask, dither and texture formats. Each later stage adds its part of the GE feature map here
@@ -133,6 +136,7 @@ typedef struct GeFfPlan {
     uint8_t alpha_test;       /* the GPU's alpha test is on */
     uint8_t alpha_func;       /* the GE's test numbering: 0 never .. 7 greater-or-equal */
     uint8_t alpha_ref;
+    uint8_t alpha_mask;       /* the GE's alpha-test mask, applied to alpha and reference */
     uint32_t approx;          /* GE_FF_APPROX: GE_FF_APPROX_* bits */
     const char *reason;       /* GE_FF_SOFTWARE: the feature, e.g. "alpha_test_mask" */
     GeFfStage stage[GE_FF_MAX_STAGES];
@@ -159,7 +163,8 @@ typedef struct GeFfInputs {
 } GeFfInputs;
 
 /* Run `plan`'s stages on `in` with `rounding`; out is r, g, b, a. Returns 0 when the alpha test
- * rejects the fragment, else 1. A GE_FF_SOFTWARE plan returns -1 and leaves out unchanged. */
+ * rejects the fragment, else 1. A GE_FF_SOFTWARE plan, or one with more than GE_FF_MAX_STAGES
+ * stages or a source outside GeFfSource, returns -1 and leaves out unchanged. */
 int ge_ff_model_eval(const GeFfPlan *plan, const GeFfInputs *in, GeFfRounding rounding,
                      uint8_t out[4]);
 

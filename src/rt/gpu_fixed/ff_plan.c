@@ -54,18 +54,14 @@ const char *ge_ff_approx_name(uint32_t bit) {
     }
 }
 
-/* Record an approximation of the current stage. Within a stage the channels are separate, so
- * its bound is the largest of its approximations'; ff_stage_done adds it to the plan's, since a
- * later stage carries an earlier difference forward at most unchanged. */
-static void ff_approx(GeFfPlan *plan, uint32_t bit, int bound, int *stage_bound) {
+/* Record an approximation, in the colour or the alpha channel's bound. The channels are
+ * separate: a later stage carries an earlier difference of its own channel forward at most
+ * unchanged and adds its own, so the colour and alpha bounds are each a sum over the stages that
+ * touch that channel, and the plan's bound is the larger of the two. */
+static void ff_approx(GeFfPlan *plan, uint32_t bit, int bound, int *channel_bound) {
     plan->verdict = GE_FF_APPROX;
     plan->approx |= bit;
-    if (bound > *stage_bound) *stage_bound = bound;
-}
-
-static void ff_stage_done(GeFfPlan *plan, int *stage_bound) {
-    plan->bound = (uint8_t)(plan->bound + *stage_bound);
-    *stage_bound = 0;
+    if (bound > *channel_bound) *channel_bound = bound;
 }
 
 int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan *plan) {
@@ -75,7 +71,7 @@ int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan
         return ff_software(plan, "combiner_stages");
 
     GeFfStage *s0 = &plan->stage[0];
-    int bound = 0;
+    int rgb_bound = 0, alpha_bound = 0;
     plan->n_stages = 1u;
     if (frag->clear || !frag->textured) {
         /* ge.c shade: no texture in clear mode or without one; the vertex colour passes. */
@@ -85,6 +81,7 @@ int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan
         const int rgba = (frag->tex_func & 0x100u) != 0u;
         const int dbl = (frag->tex_func & 0x10000u) != 0u;
         const uint8_t scale = dbl ? 2u : 1u;
+        if (caps->texture_units < 1u) return ff_software(plan, "texture_units");
         if (scale > caps->max_scale) return ff_software(plan, "color_doubling");
         /* Alpha: the vertex alpha, or with GU_TCC_RGBA the texel's (replace) or the product. */
         GeFfCombiner alpha_mod = ff_comb(GE_FF_MODULATE, GE_FF_SRC_PRIMARY, GE_FF_OP_ALPHA,
@@ -98,7 +95,7 @@ int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan
                                       GE_FF_SRC_PRIMARY, GE_FF_OP_COLOR,
                                       GE_FF_SRC_TEXTURE0, GE_FF_OP_ALPHA, scale);
                     ff_approx(plan, GE_FF_APPROX_DECAL_RGBA,
-                              dbl ? FF_BOUND_DECAL_RGBA_DOUBLED : FF_BOUND_DECAL_RGBA, &bound);
+                              dbl ? FF_BOUND_DECAL_RGBA_DOUBLED : FF_BOUND_DECAL_RGBA, &rgb_bound);
                 } else {
                     s0->rgb = ff_comb(GE_FF_REPLACE, GE_FF_SRC_TEXTURE0, GE_FF_OP_COLOR,
                                       GE_FF_SRC_PRIMARY, GE_FF_OP_COLOR,
@@ -115,7 +112,7 @@ int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan
                 s0->constant[2] = (uint8_t)((frag->tex_env >> 16) & 0xFFu);
                 s0->constant[3] = 255u;
                 ff_approx(plan, GE_FF_APPROX_BLEND, dbl ? FF_BOUND_BLEND_DOUBLED : FF_BOUND_BLEND,
-                          &bound);
+                          &rgb_bound);
                 s0->alpha = rgba ? alpha_mod : alpha_vertex;
                 break;
             case 3: /* replace: the texel */
@@ -135,16 +132,16 @@ int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan
                                   GE_FF_SRC_TEXTURE0, GE_FF_OP_COLOR,
                                   GE_FF_SRC_PRIMARY, GE_FF_OP_COLOR, scale);
                 ff_approx(plan, GE_FF_APPROX_MODULATE,
-                          dbl ? FF_BOUND_MODULATE_DOUBLED : FF_BOUND_MODULATE, &bound);
+                          dbl ? FF_BOUND_MODULATE_DOUBLED : FF_BOUND_MODULATE, &rgb_bound);
                 s0->alpha = rgba ? alpha_mod : alpha_vertex;
                 break;
         }
         if (s0->alpha.func == GE_FF_MODULATE)
-            ff_approx(plan, GE_FF_APPROX_ALPHA_MODULATE, FF_BOUND_ALPHA_MODULATE, &bound);
+            ff_approx(plan, GE_FF_APPROX_ALPHA_MODULATE, FF_BOUND_ALPHA_MODULATE, &alpha_bound);
         if (dbl && (plan->approx & (GE_FF_APPROX_MODULATE | GE_FF_APPROX_DECAL_RGBA | GE_FF_APPROX_BLEND)))
             plan->approx |= GE_FF_APPROX_DOUBLED;
     }
-    ff_stage_done(plan, &bound);
+    plan->bound = (uint8_t)(rgb_bound > alpha_bound ? rgb_bound : alpha_bound);
 
     if (frag->clear) return plan->verdict;
 
@@ -155,9 +152,14 @@ int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan
         /* never and always do not read alpha, so their mask is moot. */
         if (mask != 0xFFu && func > 1u && !caps->alpha_test_mask)
             return ff_software(plan, "alpha_test_mask");
+        /* A test that reads alpha would see the approximate alpha, and a one-code difference
+         * can turn a pass into a rejection: a missing fragment, which no bound describes. */
+        if (func > 1u && alpha_bound > 0)
+            return ff_software(plan, "alpha_test_approx_alpha");
         plan->alpha_test = 1u;
         plan->alpha_func = (uint8_t)func;
         plan->alpha_ref = (uint8_t)((frag->atest >> 8) & 0xFFu);
+        plan->alpha_mask = (uint8_t)mask;
     }
     if (frag->fog) {
         if (caps->texture_units < 2u) return ff_software(plan, "fog");
@@ -172,8 +174,11 @@ int ge_ff_plan_fragment(const GeFfFragment *frag, const GeFfCaps *caps, GeFfPlan
         sf->constant[2] = (uint8_t)((frag->fog_color >> 16) & 0xFFu);
         sf->constant[3] = 255u;
         plan->uses_fog_ramp = 1u;
-        ff_approx(plan, GE_FF_APPROX_FOG, FF_BOUND_FOG, &bound);
-        ff_stage_done(plan, &bound);
+        /* Fog changes the colour only: its difference adds to the colour's, not the alpha's. */
+        int fog_bound = 0;
+        ff_approx(plan, GE_FF_APPROX_FOG, FF_BOUND_FOG, &fog_bound);
+        rgb_bound += fog_bound;
+        plan->bound = (uint8_t)(rgb_bound > alpha_bound ? rgb_bound : alpha_bound);
     }
     return plan->verdict;
 }
@@ -238,9 +243,18 @@ static int ff_alpha_pass(uint8_t func, int a, int ref) {
     }
 }
 
+/* A combiner the evaluator can run: each source names one of its five tables. */
+static int ff_combiner_valid(const GeFfCombiner *c) {
+    for (int k = 0; k < 3; k++)
+        if (c->src[k] > GE_FF_SRC_PREVIOUS) return 0;
+    return 1;
+}
+
 int ge_ff_model_eval(const GeFfPlan *plan, const GeFfInputs *in, GeFfRounding rounding,
                      uint8_t out[4]) {
-    if (plan->verdict == GE_FF_SOFTWARE) return -1;
+    if (plan->verdict == GE_FF_SOFTWARE || plan->n_stages > GE_FF_MAX_STAGES) return -1;
+    for (uint8_t i = 0; i < plan->n_stages; i++)
+        if (!ff_combiner_valid(&plan->stage[i].rgb) || !ff_combiner_valid(&plan->stage[i].alpha)) return -1;
     const uint8_t texture1[4] = { 0u, 0u, 0u, in->fog_factor };
     uint8_t previous[4];
     memcpy(previous, in->primary, sizeof previous);
@@ -253,6 +267,9 @@ int ge_ff_model_eval(const GeFfPlan *plan, const GeFfInputs *in, GeFfRounding ro
         memcpy(previous, next, sizeof previous);
     }
     memcpy(out, previous, 4u);
-    if (plan->alpha_test && !ff_alpha_pass(plan->alpha_func, previous[3], plan->alpha_ref)) return 0;
+    /* The GE masks both the alpha and the reference before it compares them. */
+    if (plan->alpha_test &&
+        !ff_alpha_pass(plan->alpha_func, previous[3] & plan->alpha_mask, plan->alpha_ref & plan->alpha_mask))
+        return 0;
     return 1;
 }
