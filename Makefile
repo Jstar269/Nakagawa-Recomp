@@ -368,8 +368,8 @@ unexport NK_APP_NAME NK_APP_ID
 endif
 endif
 endif
-# NK_APP_IDENTITY_KEY ("" for a default build) names the identity stamp in mk/pipeline.mk,
-# which takes the player and the version resources back from another identity.
+# NK_APP_IDENTITY_KEY ("" for a default build) is what the identity stamps in mk/pipeline.mk
+# hold, so a changed identity rebuilds the player and the version resources.
 # The extracted HST archive tree has a title-specific extracted-data census
 # (HST: 56,672 files). The generic build has no census (0 = disabled); a
 # title-configured build carries the expectation via runtime_bindings

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 TOOLS = Path(__file__).resolve().parent
@@ -565,8 +566,8 @@ class MakefileTests(unittest.TestCase):
         self.assertRegex(values["PLAYER_IDENTITY_STAMP"], r"\.player-identity-[^-]+-[^-]+\Z")
         for name in ("NK_APP_IDENTITY_FLAGS", "NK_APP_IDENTITY_ANSWER", "NK_APP_NAME", "NK_APP_ID"):
             self.assertNotIn(name, values, "a default build never asks, exports or defines")
-        self.assertEqual(values.get("NK_APP_IDENTITY_STAMPS", ""), "",
-                         "a folder no renamed build used gets no identity stamp")
+        for stamp in ("NK_APP_PLAYER_IDENTITY_STAMP", "NK_APP_TITLE_IDENTITY_STAMP"):
+            self.assertEqual(values.get(stamp, ""), "", "a folder no renamed build used gets no identity stamp")
 
     def test_the_upstreams_own_values_on_the_command_line_are_the_default_build(self):
         code, values, output = self._database("APP_NAME=Nakagawa Recomp", "APP_ID=Nakagawa.Recomp")
@@ -586,9 +587,12 @@ class MakefileTests(unittest.TestCase):
                 self.assertIn("$(NK_APP_IDENTITY_FLAGS)", values["CFLAGS"])
                 self.assertIn("$(NK_APP_IDENTITY_FLAGS)", values["PLAYER_NK_UI_DEFS"])
                 key = build_profile.app_identity_key(build_profile.app_identity(FORK_NAME, FORK_ID))
-                stamps = values["NK_APP_IDENTITY_STAMPS"].split()
-                self.assertEqual(len(stamps), 2, stamps)  # the build root's and the title folder's
-                self.assertTrue(all(stamp.endswith(f"/.app-identity-{key}") for stamp in stamps), stamps)
+                self.assertEqual(values["NK_APP_IDENTITY_KEY"], key)
+                # One stamp the build owns in the build root (the player's) and one in the
+                # title's build folder (its version resource's), named for nothing else.
+                root = re.escape(self.build_root.as_posix())
+                self.assertRegex(values["NK_APP_PLAYER_IDENTITY_STAMP"], rf"\A{root}/\.app-identity-player\Z")
+                self.assertRegex(values["NK_APP_TITLE_IDENTITY_STAMP"], rf"\A{root}/[^/]+/\.app-identity-title\Z")
                 # The player's commit stamp keeps its name, the one staging reads (stage_install
                 # player_build_identity), so a renamed player's build commit is still checked.
                 import stage_install  # reads this process's identity: none is set here
@@ -605,19 +609,79 @@ class MakefileTests(unittest.TestCase):
         self.assertNotIn("NK_APP_IDENTITY_FLAGS", values)
         self.assertNotIn("NK_APP_IDENTITY", values["CFLAGS"])
 
-    def test_each_display_name_has_its_own_identity_stamp(self):
-        """Names that differ only by a space and an underscore, or by case, must not share the
-        stamp the player and the Windows version resource are rebuilt from (#3498 review)."""
-        stamps = {}
+    def test_each_display_name_gives_the_identity_stamp_its_own_value(self):
+        """Names that differ only by a space and an underscore, or by case, must not leave the
+        stamp the player and the Windows version resource are rebuilt from unchanged (#3498
+        review). The stamp holds the key, so a file system that ignores case changes nothing."""
+        keys = {}
         for name in ("Example Fold", "Example_Fold", "Example fold"):
             code, values, output = self._database(f"APP_NAME={name}", "APP_ID=Example.Fold")
             self.assertEqual(code, 0, output[-2000:])
-            stamps[name] = values["NK_APP_IDENTITY_STAMPS"]
-        self.assertEqual(len(set(stamps.values())), 3, stamps)
-        self.assertEqual(len({stamp.lower() for stamp in stamps.values()}), 3,
-                         "a file system that ignores case would merge two stamps")
+            keys[name] = values["NK_APP_IDENTITY_KEY"]
+            self.assertEqual(keys[name], build_profile.app_identity_key(build_profile.app_identity(name, "Example.Fold")))
+        self.assertEqual(len(set(keys.values())), 3, keys)
 
-    def _build_version_resources(self, *settings: str, env: dict[str, str] | None = None) -> dict[str, str]:
+    def test_the_player_and_each_title_are_rebuilt_from_their_own_identity_stamp(self):
+        """The player, its UI test and the player's version resource are shared by every title in
+        the build root and depend on the root's stamp alone; a title's version resource depends on
+        its own folder's alone. So a second title's first stamp never makes the player stale
+        (#3498 review, finding 1: the title stamp deleted the shared player)."""
+        code, _values, output = self._database("GAME_NAME=ci", "OS=Windows_NT", "APP_NAME=Example_Fold",
+                                               "APP_ID=Example.Fold")
+        self.assertEqual(code, 0, output[-2000:])
+        root = self.build_root.as_posix()
+        player, title = [f"{root}/.app-identity-player"], [f"{root}/ci/.app-identity-title"]
+        for target, expected in ((f"{root}/nakagawa_player.exe", player),
+                                 (f"{root}/nakagawa_player_ui_test.exe", player),
+                                 (f"{root}/nakagawa_icon.rc", player),
+                                 (f"{root}/ci/nakagawa_icon.rc", title)):
+            with self.subTest(target=Path(target).relative_to(self.build_root).as_posix()):
+                rule = re.search(rf"(?m)^{re.escape(target)}: (.*)$", output)
+                self.assertIsNotNone(rule, f"the database has no rule for {target}")
+                stamps = [prerequisite for prerequisite in rule.group(1).split()
+                          if Path(prerequisite).name.startswith(".app-identity-")]
+                self.assertEqual(stamps, expected)
+
+    #: Stand-ins for the player and its UI test, which the identity stamp in the build root keeps
+    #: up to date (linking the real ones is not needed to see what Make would do with them).
+    PLAYERS = ("nakagawa_player.exe", "nakagawa_player_ui_test.exe")
+    #: What a Windows resource build in the build root and in the "ci" title folder leaves.
+    RESOURCES = ("nakagawa_icon.rc", "nakagawa_icon.o", "ci/nakagawa_icon.rc", "ci/nakagawa_icon.o")
+    STAMPS = (".app-identity-player", "ci/.app-identity-title")
+
+    def _files(self, *relative: str) -> dict[str, tuple[bytes, int] | None]:
+        """The bytes and modification time of each file (None for one that is not there)."""
+        files = {}
+        for name in relative:
+            path = self.build_root / name
+            files[name] = (path.read_bytes(), path.stat().st_mtime_ns) if path.is_file() else None
+        return files
+
+    def _link_players(self) -> int:
+        """Stand-ins for a player and UI test linked just now, after the build root's identity
+        stamp; return their modification time."""
+        stamp = self.build_root / ".app-identity-player"
+        now = time.time_ns()
+        if stamp.is_file():  # made a little before the link, as in a real build
+            os.utime(stamp, ns=(now - 20_000_000_000, now - 20_000_000_000))
+        linked = now - 10_000_000_000
+        for name in self.PLAYERS:
+            (self.build_root / name).write_bytes(b"linked under the build root's identity")
+            os.utime(self.build_root / name, ns=(linked, linked))
+        return linked
+
+    def _make(self, *arguments: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            [self.make, "--no-print-directory", f"BUILD_ROOT={self.build_root.as_posix()}", "OS=Windows_NT",
+             "SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567", "SR_SOURCE_DATE_EPOCH=1764000000",
+             *arguments],
+            cwd=ROOT, env=env if env is not None else _identity_env(None, None),
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-3000:])
+        return result
+
+    def _build_version_resources(self, *settings: str, env: dict[str, str] | None = None,
+                                 game: str = "ci") -> dict[str, str]:
         """Make the player's and a title's version-resource objects (the ones the player and the
         title link) in this build root, and return the ProductName each holds.
 
@@ -632,39 +696,95 @@ class MakefileTests(unittest.TestCase):
                                 "open(a[a.index('-o') + 1], 'wb').write(open(a[a.index('-i') + 1], 'rb').read())\n",
                                 encoding="utf-8")
             windres = f'"{Path(sys.executable).as_posix()}" "{stand_in.as_posix()}"'
-        objects = {"player": self.build_root / "nakagawa_icon.o", "title": self.build_root / "ci" / "nakagawa_icon.o"}
-        result = subprocess.run(
-            [self.make, "--no-print-directory", f"BUILD_ROOT={self.build_root.as_posix()}", "GAME_NAME=ci",
-             "OS=Windows_NT", f"WINDRES={windres}", "SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567",
-             "SR_SOURCE_DATE_EPOCH=1764000000", *settings, *(path.as_posix() for path in objects.values())],
-            cwd=ROOT, env=env if env is not None else _identity_env(None, None),
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
-        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-3000:])
+        objects = {"player": self.build_root / "nakagawa_icon.o", "title": self.build_root / game / "nakagawa_icon.o"}
+        self._make(f"GAME_NAME={game}", f"WINDRES={windres}", *settings,
+                   *(path.as_posix() for path in objects.values()), env=env)
         return {kind: _product_name(path.read_bytes()) for kind, path in objects.items()}
 
     def test_each_identity_change_rebuilds_the_version_resources_in_one_build_root(self):
-        """Successive builds in one build folder: each identity's resources say its own name, the
-        player and its UI test built under another identity are removed (so they are linked
-        again), and a default build takes the folder back (#3498 review: .SECONDARY let Make
-        skip the missing stamp and keep the first name's ProductName)."""
+        """Successive builds in one build folder: each identity's resources say its own name, and
+        the build root's stamp, which the player and its UI test are linked from, is then newer
+        than a player linked under the previous identity, so Make links them again. A default
+        build takes the folder back (#3498 review: .SECONDARY let Make skip a missing stamp and
+        keep the first name's ProductName)."""
         upstream = build_profile.default_app_identity().name
-        players = [self.build_root / "nakagawa_player.exe", self.build_root / "nakagawa_player_ui_test.exe"]
+        stamp = self.build_root / ".app-identity-player"
         for settings, expected in ((("APP_NAME=Example Fold", "APP_ID=Example.Fold"), "Example Fold"),
                                    (("APP_NAME=Example_Fold", "APP_ID=Example.Fold"), "Example_Fold"),
                                    ((), upstream),
                                    (("APP_NAME=Example_Fold", "APP_ID=Example.Fold"), "Example_Fold")):
             with self.subTest(settings=settings):
-                for player in players:
-                    player.write_bytes(b"linked under the previous identity")
+                linked = self._link_players()
                 names = self._build_version_resources(*settings)
                 self.assertEqual(names, {"player": expected, "title": expected})
-                self.assertEqual([player.exists() for player in players], [False, False])
-        # The same identity again is a no-op: nothing it built is removed.
-        for player in players:
-            player.write_bytes(b"linked under this identity")
+                self.assertGreater(stamp.stat().st_mtime_ns, linked,
+                                   "a player linked under the previous identity would be kept")
+        # The same identity again changes nothing: no stamp, script, object or player is touched.
+        self._link_players()
+        kept = self._files(*self.PLAYERS, *self.RESOURCES, *self.STAMPS)
         self.assertEqual(self._build_version_resources("APP_NAME=Example_Fold", "APP_ID=Example.Fold"),
                          {"player": "Example_Fold", "title": "Example_Fold"})
-        self.assertEqual([player.exists() for player in players], [True, True])
+        self.assertEqual(self._files(*kept), kept)
+
+    def test_a_second_title_keeps_the_shared_player(self):
+        """Building a second title's resources with the same identity touches nothing of the
+        player's: the player, its UI test, the root's stamp and the player's version resource
+        keep their bytes and modification times, and the first title's are kept too (#3498
+        review, finding 1: the second title's new stamp deleted the shared player)."""
+        fold = ("APP_NAME=Example_Fold", "APP_ID=Example.Fold")
+        self.assertEqual(self._build_version_resources(*fold), {"player": "Example_Fold", "title": "Example_Fold"})
+        linked = self._link_players()
+        kept = self._files(*self.PLAYERS, *self.RESOURCES, *self.STAMPS)
+        self.assertEqual(self._build_version_resources(*fold, game="second"),
+                         {"player": "Example_Fold", "title": "Example_Fold"})
+        self.assertEqual(self._files(*kept), kept)
+        self.assertLess(kept[".app-identity-player"][1], linked, "the player is still up to date")
+        self.assertTrue((self.build_root / "second" / ".app-identity-title").is_file())
+
+    def test_a_read_only_goal_or_a_dry_run_changes_nothing(self):
+        """In a folder a renamed build used, `make -n help`, `make help` and a dry run of the
+        resources with neither setting given keep the player, its UI test, both stamps and the
+        resources, and add no stamp: only a build that needs an output rewrites its stamp (#3498
+        review, finding 2: Make remade the included stamp during -n help, which deleted both
+        executables)."""
+        self._build_version_resources("APP_NAME=Example_Fold", "APP_ID=Example.Fold")
+        self._link_players()
+        stamps = sorted(path.relative_to(self.build_root).as_posix()
+                        for path in self.build_root.rglob(".app-identity-*"))
+        self.assertTrue(stamps, "the renamed build stamped the folder")
+        kept = self._files(*self.PLAYERS, *self.RESOURCES, *stamps)
+        self.assertNotIn(None, kept.values())
+        for goal in (("-n", "help"), ("help",),
+                     ("-n", (self.build_root / "nakagawa_icon.o").as_posix(),
+                      (self.build_root / "ci" / "nakagawa_icon.o").as_posix())):
+            with self.subTest(goal=goal):
+                self._make("GAME_NAME=ci", *goal)
+                self.assertEqual(self._files(*kept), kept)
+                self.assertEqual(sorted(path.relative_to(self.build_root).as_posix()
+                                        for path in self.build_root.rglob(".app-identity-*")), stamps)
+
+    def test_a_file_that_shares_the_stamp_prefix_is_never_taken_for_one(self):
+        """A file of the user's whose name starts like a stamp is neither read as a previous
+        renamed build nor deleted, by a default build or a renamed one (#3498 review, finding 3:
+        a default build deleted .app-identity-notes.txt and stamped the fresh folder)."""
+        notes = {name: f"the user's own notes in {name}\n".encode() for name in
+                 (".app-identity-notes.txt", "ci/.app-identity-notes.txt", ".app-identity-player.bak",
+                  "ci/.app-identity-title~")}
+        for name, data in notes.items():
+            (self.build_root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.build_root / name).write_bytes(data)
+        kept = self._files(*notes)
+        upstream = build_profile.default_app_identity().name
+        self.assertEqual(self._build_version_resources(), {"player": upstream, "title": upstream})
+        self.assertEqual(self._files(*notes), kept)
+        self.assertEqual(sorted(path.relative_to(self.build_root).as_posix()
+                                for path in self.build_root.rglob(".app-identity-*")), sorted(notes),
+                         "a default build in a folder no renamed build used adds no stamp")
+        for settings, expected in ((("APP_NAME=Example_Fold", "APP_ID=Example.Fold"), "Example_Fold"),
+                                   ((), upstream)):
+            with self.subTest(settings=settings):
+                self.assertEqual(self._build_version_resources(*settings), {"player": expected, "title": expected})
+                self.assertEqual(self._files(*notes), kept)
 
     def test_an_explicit_default_pair_replaces_an_inherited_identity(self):
         """APP_NAME and APP_ID naming Nakagawa Recomp itself select the default build even when
@@ -673,7 +793,7 @@ class MakefileTests(unittest.TestCase):
         names = self._build_version_resources(f"APP_NAME={upstream.name}", f"APP_ID={upstream.user_model_id}",
                                               env=_identity_env("Ambient Port", "Ambient.Port"))
         self.assertEqual(names, {"player": upstream.name, "title": upstream.name})
-        self.assertEqual(list(self.build_root.glob(".app-identity-*")), [],
+        self.assertEqual(list(self.build_root.rglob(".app-identity-*")), [],
                          "a default build in a fresh folder gets no identity stamp")
 
     def test_a_dollar_sign_or_a_blank_setting_is_refused_by_name(self):
