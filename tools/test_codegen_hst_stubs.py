@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Nakagawa Recomp authors
 
-"""The hand-written HST stub bodies in ``codegen_hst_stubs`` reach the generated C unchanged.
+"""Keep the retired HST custom bodies out of generated code.
 
-``tools/codegen.py`` used to hold these bodies inline; they are data now.  These tests pin the
-shape of that data and prove, through the production ``codegen.main`` path over the shared
-profile-isolation specimen, that ``--profile=hst`` emits each body verbatim and that
-``--profile=none`` emits none of them.
-
-The module also keeps the retired bodies retired.  The last of them, the native copy and fill
+The last of them, the native copy and fill
 bodies, have an executing fixture here: project-written copy and fill routines at the four
 addresses, generated under both profiles, compiled and run.  It is not the title's code and
 proves nothing about the title's own routines; it proves that the generator emits the guest's
@@ -37,35 +32,9 @@ STUBS = codegen_hst_stubs.HST_CUSTOM_STUBS
 
 
 class StubDataShape(unittest.TestCase):
-    def test_each_body_defines_the_function_for_its_own_address(self):
-        for addr, text in STUBS.items():
-            with self.subTest(addr=f"0x{addr:08x}"):
-                self.assertTrue(text.startswith(f"void f_{addr:08x}(CpuState *s) {{"), text[:80])
-                self.assertTrue(text.endswith("}"))
-                self.assertNotIn("@ADDR@", text)
-
-    def test_no_address_has_two_bodies(self):
-        self.assertEqual(set(STUBS) & set(HST_SIMPLE_STUBS), set())
-
-
-class StubsReachTheGeneratedC(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        extra = {addr: isolation._body_leaf() for addr in STUBS}
-        words = isolation._build_specimen_words(extra)
-        cls.hst = isolation._codegen_functions(words, "hst")
-        cls.none = isolation._codegen_functions(words, "none")
-
-    def test_hst_emits_each_body_verbatim(self):
-        for addr, text in STUBS.items():
-            with self.subTest(addr=f"0x{addr:08x}"):
-                self.assertEqual(self.hst[f"f_{addr:08x}"], text)
-
-    def test_profile_none_emits_none_of_them(self):
-        for addr in STUBS:
-            with self.subTest(addr=f"0x{addr:08x}"):
-                self.assertNotIn("custom stub", self.none[f"f_{addr:08x}"])
-                self.assertNotIn(f"f_{addr:08x}_real", self.none)
+    def test_hst_custom_stub_table_stays_empty(self):
+        # The last custom bodies were retired under #363. Their guest code owns these entries.
+        self.assertEqual(STUBS, {})
 
 
 #: Where --profile=hst emitted a native copy (sr_native_memmove) in place of the title's own.
