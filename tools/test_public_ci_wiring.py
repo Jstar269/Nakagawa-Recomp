@@ -2049,6 +2049,46 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn("## Test on a phone", docs)
         self.assertIn("`nakagawa-android-arm64-debug`", docs)
 
+    def test_job_builds_and_checks_the_showcase_for_arm64(self) -> None:
+        """#3444 stage 1: the job compiles the showcase packages' generated C for
+        aarch64-linux-android with the NDK Clang at the app's minimum API, against the SDL3 the
+        APK just built, and requires tools/test_android_build.py's library checks to run."""
+        block = _ci_job_blocks()["android_build"]
+        names = ["Build the Android launcher APK for arm64-v8a",
+                 "Keep the debug APK for installing on a phone", "Set up Python",
+                 "Install PSPDEV from the checked-in lock",
+                 "Build the showcase packages for arm64 Android",
+                 "Check the showcase title libraries"]
+        positions = [_ci_step_index(block, name) for name in names]
+        self.assertEqual(positions, sorted(positions), "the showcase steps follow the APK and its upload")
+        # PSPDEV comes from the same checked-in lock, by the same step, as in native_tools. A
+        # step's lines run to the next step, so the next step's leading comments are left out.
+        def pspdev(job: str) -> list[str]:
+            step = _required(_ci_step(_ci_job_blocks()[job], "Install PSPDEV from the checked-in lock"), job)
+            return [line for line in step if line.strip() and not line.lstrip().startswith("#")]
+
+        self.assertEqual(pspdev("android_build"), pspdev("native_tools"))
+        python = "\n".join(_required(_ci_step(block, "Set up Python"), "Set up Python"))
+        self.assertRegex(python, r"uses: actions/setup-python@[0-9a-f]{40} # v\d")
+        min_sdk = _matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1)
+        build = "\n".join(_required(_ci_step(block, "Build the showcase packages for arm64 Android"),
+                                    "showcase build step"))
+        self.assertIn("tests/fixtures/showcase/showcase.py build-prx --out-dir", build)
+        self.assertIn("tests/fixtures/showcase/showcase.py build --target android --prebuilt-prx-dir", build)
+        self.assertIn(f"bin/aarch64-linux-android{min_sdk}-clang", build)
+        self.assertIn('"$ANDROID_HOME/ndk/$ndk_version/', build)
+        self.assertIn(f'ndk_version={self._pinned()["ndk"]}', build)
+        # The SDL3 the packages link against is the APK's own, with the headers Gradle fetched.
+        self.assertIn("lib/arm64-v8a/libSDL3.so", build)
+        self.assertIn('ANDROID_SDL3_INCLUDE="$RUNNER_TEMP/android-deps/SDL/include"', build)
+        self.assertIn('"-Pnk.depsDir=$RUNNER_TEMP/android-deps"', self.job)
+        check = "\n".join(_required(_ci_step(block, "Check the showcase title libraries"), "check step"))
+        self.assertIn('NK_ANDROID_SHOWCASE_REQUIRED: "1"', check)
+        for variable in ("NK_ANDROID_SHOWCASE_DEMO_ROOT", "ANDROID_SDL3_LIBDIR", "NK_ANDROID_NDK_STUB_DIR"):
+            self.assertIn(f"{variable}=", check)
+        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{min_sdk}", check)
+        self.assertIn("-m unittest -v tools.test_android_build.AndroidShowcaseBuildTests", check)
+
     def test_ci_required_reads_the_android_build(self) -> None:
         required_job = "\n".join(_ci_job_blocks()["ci_required"])
         self.assertRegex(required_job, r"needs: \[[^\]]*\bandroid_build\b[^\]]*\]")
