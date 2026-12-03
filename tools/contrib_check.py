@@ -384,6 +384,10 @@ _SDK_HEADER_PREFIXES = {
 #: root with no directory.  A letter or digit must follow `psp`, so the
 #: project's own `psp_*` headers are never mistaken for the SDK.
 _PSPSDK_HEADER = re.compile(r"psp[a-z0-9]+(?:_[a-z0-9]+)*\.h")
+#: libctru's `3ds.h` and the headers under its `3ds/` folder.  Only the New 3DS
+#: units (`src/platform/n3ds/`) include them, and only devkitARM builds those
+#: (`make -f mk/lite_3ds.mk lite-3ds`), so the host compile never finds them.
+_LIBCTRU_HEADER = re.compile(r"3ds(?:/[a-z0-9_]+)*\.h")
 
 #: A shared tool is exercised by more than the module named after it.  These
 #: extra modules are the ones whose failures the hosted Python gate attributes
@@ -1510,6 +1514,8 @@ def _missing_sdk(output: str) -> str | None:
             return f"{sdk} ({header}) is not installed"
     if _PSPSDK_HEADER.fullmatch(header):
         return f"the PSPSDK ({header}) is not installed"
+    if _LIBCTRU_HEADER.fullmatch(header):
+        return f"libctru ({header}) is not installed"
     return None
 
 

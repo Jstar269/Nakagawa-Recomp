@@ -897,15 +897,31 @@ hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HE
 hle-thread-selftest: hle-thread-selftest-build
 	$(BUILD_DIR)/hle_thread_selftest.exe
 
+# hle-thread-compact-selftest -- the same fixture in Lite's compact 32 MiB layout (#3492). It
+# builds under a build root of its own, because LITE_COMPACT_MEMORY changes every runtime object,
+# runs the whole fixture, then the two modes only that layout compiles: where the user partition
+# starts and ends (--compact-partition-bounds) and the exit dumps of the scratchpad and swizzled
+# VRAM windows (--compact-exit-dump). hle-title-selftest runs it, so hosted Linux does too.
+HLE_COMPACT_BUILD_ROOT = $(BUILD_ROOT)/lite-compact
+HLE_COMPACT_BUILD_DIR = $(HLE_COMPACT_BUILD_ROOT)/$(GAME_NAME)
+hle-thread-compact-selftest:
+	$(MAKE) --no-print-directory LITE_COMPACT_MEMORY=1 BUILD_ROOT=$(HLE_COMPACT_BUILD_ROOT) \
+		BUILD_DIR=$(HLE_COMPACT_BUILD_DIR) hle-thread-selftest-build
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-partition-bounds
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-exit-dump
+
 aot-return-boundary-thread-selftest:
 	$(MAKE) --no-print-directory hle-thread-selftest-build HLE_AOT_BOUNDARY_SELFTEST=1
 	$(BUILD_DIR)/hle_thread_selftest.exe --aot-return-boundary
 	$(BUILD_DIR)/hle_thread_selftest.exe --resume-describe
 
 # hle-title-selftest — run the same production-HLE executable against the generic
-# profile and both public fixture profiles. The optional configured profile is
-# invoked by tools/test_hle_title_config_behavior.py with a temporary synthetic
-# manifest; no title-specific fixture is committed merely to make this gate pass.
+# profile and both public fixture profiles, then the fixture in Lite's compact layout,
+# its other build-time configuration (hle-thread-compact-selftest). The optional
+# configured profile is invoked by tools/test_hle_title_config_behavior.py with a
+# temporary synthetic manifest; no title-specific fixture is committed merely to make
+# this gate pass.
 HLE_TITLE_SELFTEST_CONFIGS := generic fixture-a fixture-b
 HLE_TITLE_SELFTEST_MANIFEST_generic :=
 HLE_TITLE_SELFTEST_MANIFEST_fixture-a := assets/titles/pspdev-phase5.json
@@ -921,6 +937,7 @@ hle-title-selftest:
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
+	$(MAKE) --no-print-directory hle-thread-compact-selftest
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
 hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
