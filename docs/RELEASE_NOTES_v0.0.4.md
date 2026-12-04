@@ -215,6 +215,10 @@ code as this release apart from the version number and the documents:
   byte-identical, and the package passed its scans, the publication audit and the asset-name check.
 - The unpacked ZIP matched every line of its `SHA256SUMS.txt` and the bundled build tools passed their check. The
   packaged player started with no development tools on `PATH` and an empty data folder, and showed both demos.
+- New for this release: the bundled Python ignores Python files and settings planted in the folder it starts from
+  or named in the environment, and every file in the ZIP is listed in `SHA256SUMS.txt`, with no retail game
+  data, no PSP program files besides the two project-made demo images, and no batch, script-host or installer
+  files.
 - **Hot Shots Tennis: Get a Grip**, compared with v0.0.3 on the same day and the same PC, which was also running
   other work, answering No at the game's install prompt (see [Known issues](#known-issues)). Frames a second,
   v0.0.4 against v0.0.3: Authentic 29.12 against 28.99 over the whole route and 29.95 against 29.93 in the match;
