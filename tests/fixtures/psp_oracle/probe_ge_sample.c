@@ -75,8 +75,15 @@
 // 0x110000 (ge-raster; under PSP-VRAM-MIRROR-001's 0x2040 XOR its depth words land at 0x112000
 // and above, within 0x110000..0x113fff) and host0 logs. ge-raster-bounds and ge-depth-round
 // decide a draw's end from their own list's state instead (see their sections), and
-// ge-raster-bounds and ge-depth-bounds use the larger VRAM block their sections name, after
-// checking the display buffer is not in it, save it first and restore it at the end.
+// ge-raster-bounds and ge-depth-bounds use the larger VRAM block their sections name, save it
+// first and restore it at the end.
+//
+// XMB context (#3343): the XMB keeps live data in VRAM 0x110000..0x13ffff, so every case that
+// writes there (ge-raster, ge-through-z, ge-rtt, ge-raster-bounds, ge-depth-round and
+// ge-depth-bounds) draws only when sceDisplayGetFrameBuf reports no framebuffer scanned out,
+// this project's game context, and otherwise records every cell SKIP without touching VRAM or
+// the GE. The other cases write VRAM only at 0x100000..0x101fff (their depth pointer at 0x110000
+// is set with the depth test and depth writes off, so the GE neither reads nor writes there).
 
 #include <pspkernel.h>
 #include <pspthreadman.h>
@@ -198,6 +205,39 @@ int module_stop(SceSize args, void *argp)
     s_hle_main_thread = -1;
     return 0;
 }
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \
+    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND
+
+#include <pspdisplay.h>
+
+/* #3343: the XMB keeps live data in VRAM 0x110000..0x13ffff (a 2026-11-30 launch in the XMB
+ * context faulted the XMB's graphics thread on a probe's fill there, and the console froze
+ * later), and these cases write into that block: ge-raster's and ge-depth-round's depth words
+ * (0x112000..0x113fff), ge-through-z's depth and colour blocks (0x110000..0x120fff) and
+ * ge-rtt's render target (0x120000..0x120fff). Each therefore draws only when
+ * sceDisplayGetFrameBuf reports no framebuffer scanned out (result >= 0 and a null address:
+ * standalone PSPLink after a soft reset, this project's game context, as PSP-CPU-TIMING-001
+ * recorded). Any scanout, the XMB's included, or an unreadable display refuses the launch
+ * before it touches VRAM or the GE: every record is then SKIP with its usual word count (all
+ * 0) and the refusal value as its result. No record is added, so a launch that draws writes
+ * the stream it always wrote. The refusal value is the scanned-out address, or the call's
+ * result when it failed; 0 means draw. */
+static uint32_t gs_scanout_refusal(void)
+{
+    hle_step("display-check");
+    void *top = NULL;
+    int width = 0;
+    int format = -1;
+    const int fb_rc = sceDisplayGetFrameBuf(&top, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE);
+    if (fb_rc < 0) {
+        return (uint32_t)fb_rc;
+    }
+    return (uint32_t)(uintptr_t)top;
+}
+
+#endif /* the cases that refuse a scanout before writing VRAM 0x110000..0x13ffff */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
@@ -1101,8 +1141,29 @@ static void gr_draw(const struct gr_cell *c, const uint32_t *tex, uint32_t clut)
     }
 }
 
+/* A refused launch (gs_scanout_refusal): every cell's records as SKIP, with their usual word
+   counts (all 0) and `refusal` as the result. */
+static void gr_refuse(uint32_t refusal)
+{
+    static char row[64];
+    static const uint32_t zero[GR_WW];
+    for (uint32_t i = 0; i < GR_CELL_COUNT; i++) {
+        snprintf(row, sizeof(row), "%s-draw", gr_cells[i].name);
+        hle_record(row, "SKIP", refusal, zero, 9);
+        for (uint32_t y = 0; y < GR_WH; y++) {
+            snprintf(row, sizeof(row), "%s-r%u", gr_cells[i].name, (unsigned int)y);
+            hle_record(row, "SKIP", refusal, zero, GR_WW);
+        }
+    }
+}
+
 static int hle_run(void)
 {
+    const uint32_t refusal = gs_scanout_refusal();
+    if (refusal != 0u) {
+        gr_refuse(refusal);
+        return 1;
+    }
     uint32_t tex[GR_T_COUNT];
     for (uint32_t t = 0; t < GR_T_COUNT; t++) {
         (void)gr_texture(t, s_gr_tex[t]);
@@ -1140,7 +1201,11 @@ static int hle_run(void)
  * after the last, then counts the words that differ (`vram-restore`). Every list is queued with a
  * GE context (PspGeListArgs), so the GE driver restores the GE state after a list that ends, as
  * in those cases. Until the 2026-11-20 change the colour buffer was at 0x100000 (inside an XMB
- * frame buffer), the lists were queued without a context and nothing was restored.
+ * frame buffer), the lists were queued without a context and nothing was restored. The restore
+ * does not make the XMB context safe: the XMB keeps live data in 0x110000..0x13ffff and may read
+ * it while the case has it filled (#3343), so the case draws only when no framebuffer is scanned
+ * out (gs_scanout_refusal: the game context; its measured runs were in the XMB context, before
+ * that rule), and a refused launch records every record SKIP with the refusal value as its result.
  *
  * Where the depth words are: the GE keeps the depth of pixel index k at the 16-bit word index
  * k ^ 0x1020 of the buffer (byte offset XOR 0x2040: PSP-VRAM-MIRROR-001, and PSP-GE-RASTER-004's
@@ -1380,8 +1445,28 @@ static void gtz_draw(const struct gtz_cell *c)
     hle_record(row, "PASS", 0, s_gtz_row, GTZ_SIDE);
 }
 
+/* A refused launch (gs_scanout_refusal): every cell's records and `vram-restore` as SKIP, with
+   their usual word counts (all 0) and `refusal` as the result. */
+static void gtz_refuse(uint32_t refusal)
+{
+    static char row[64];
+    static const uint32_t zero[16];
+    for (uint32_t i = 0; i < GTZ_CELL_COUNT; i++) {
+        snprintf(row, sizeof(row), "%s-draw", gtz_cells[i].name);
+        hle_record(row, "SKIP", refusal, zero, 16);
+        snprintf(row, sizeof(row), "%s-z", gtz_cells[i].name);
+        hle_record(row, "SKIP", refusal, zero, GTZ_SIDE);
+    }
+    hle_record("vram-restore", "SKIP", refusal, zero, 2);
+}
+
 static int hle_run(void)
 {
+    const uint32_t refusal = gs_scanout_refusal();
+    if (refusal != 0u) {
+        gtz_refuse(refusal);
+        return 1;
+    }
     volatile uint32_t *vram = (volatile uint32_t *)gtz_mirror(GTZ_SAVE_OFFSET);
     hle_step("vram-save");
     for (uint32_t i = 0; i < GTZ_SAVE_WORDS; i++) {
@@ -3518,8 +3603,31 @@ static void grt_draw(const struct grt_cell *c)
     }
 }
 
+/* A refused launch (gs_scanout_refusal): every cell's records as SKIP, with their usual word
+   counts (all 0) and `refusal` as the result. */
+static void grt_refuse(uint32_t refusal)
+{
+    static char row[64];
+    static const uint32_t zero[GRT_WW];
+    for (uint32_t i = 0; i < GRT_CELL_COUNT; i++) {
+        snprintf(row, sizeof(row), "%s-draw", grt_cells[i].name);
+        hle_record(row, "SKIP", refusal, zero, 10);
+        snprintf(row, sizeof(row), "%s-t0", grt_cells[i].name);
+        hle_record(row, "SKIP", refusal, zero, GRT_WW);
+        for (uint32_t y = 0; y < GRT_WH; y++) {
+            snprintf(row, sizeof(row), "%s-r%u", grt_cells[i].name, (unsigned int)y);
+            hle_record(row, "SKIP", refusal, zero, GRT_WW);
+        }
+    }
+}
+
 static int hle_run(void)
 {
+    const uint32_t refusal = gs_scanout_refusal();
+    if (refusal != 0u) {
+        grt_refuse(refusal);
+        return 1;
+    }
     for (uint32_t i = 0; i < GRT_CELL_COUNT; i++) {
         grt_draw(&grt_cells[i]);
     }
@@ -3567,22 +3675,27 @@ static int hle_run(void)
  * (PspGeListArgs), so the GE driver restores the GE state after a list that ends (after a
  * sceGeBreak(1) reset that is not established).
  *
- * The block's ownership is an assumption, not a measured precondition: the check below sees only
- * the buffer on screen at one moment, not other VRAM the XMB may use (a libGu-style layout after
- * two 512x272 8888 buffers puts a depth buffer at 0x110000). A VSH write into the block would show
- * in a read's "other" count and could be taken for a GE overrun, and the probe's fill may show on
- * screen until the restore. No cell is known to be riskier than another, so their order is free.
+ * The block is not free in the XMB context: the XMB keeps live data in 0x110000..0x13ffff, and
+ * saving and restoring the block does not help, because the XMB reads it while the probe has it
+ * filled (#3343: a 2026-11-30 launch of ge-aa-line in the XMB context faulted the XMB's graphics
+ * thread on a word of its fill there, and the console froze later). The case therefore draws only
+ * when no framebuffer is scanned out (standalone PSPLink after a soft reset, this project's game
+ * context, as PSP-CPU-TIMING-001 recorded); before that rule it refused that context and drew
+ * only in the XMB, where its measured run took place. A VSH write into the block would show in a
+ * read's "other" count and could be taken for a GE overrun. No cell is known to be riskier than
+ * another, so their order is free.
  *
  * Before touching VRAM the probe reads the display buffer (sceDisplayGetFrameBuf) and records
  * `display-check` (9 words: the call's result, the display address, buffer width and pixel
  * format, the address's VRAM offset (bits 21 and above, the cached/uncached and mirror bits,
- * masked off), the display span in bytes (width x 272 x 2, or x 4 for 8888), whether that span
- * overlaps 0x110000..0x197fff or the display could not be read, whether the GE went idle, and the
- * idle polls used). It then waits, bounded, for the whole GE to read idle (sceGeDrawSync(1)) with
- * nothing of its own queued, and only then saves the block. If the display overlaps or could not
- * be read, or the GE never idles, `display-check` is SKIP and every later record is SKIP with its
- * usual word count (all 0) and the display address as its result: the probe touches no VRAM and
- * queues nothing.
+ * masked off), the display span in bytes (width x 272 x 2, or x 4 for 8888), refuse | overlap << 1
+ * (refuse: a framebuffer is scanned out or the display could not be read; overlap, a diagnostic:
+ * that span overlaps 0x110000..0x197fff; before #3343 this word was the overlap-or-unreadable flag
+ * alone), whether the GE went idle, and the idle polls used). It then waits, bounded, for the
+ * whole GE to read idle (sceGeDrawSync(1)) with nothing of its own queued, and only then saves the
+ * block. If it refuses, or the GE never idles, `display-check` is SKIP and every later record is
+ * SKIP with its usual word count (all 0) and the display address as its result: the probe touches
+ * no VRAM and queues nothing.
  *
  * Records per cell: `<cell>-draw` (9 words: qid, the probe's own list's last peek
  * (sceGeListSync(qid, 1)), the whole GE's sceGeDrawSync(1) after the wait, elapsed us, how the
@@ -4024,11 +4137,15 @@ static int hle_run(void)
     const uint32_t span = known ? (uint32_t)width * GRB_ROWS * (format == 3 ? 4u : 2u) : 0u;
     const int in_vram = (address & 0x0f800000u) == 0x04000000u;
     const uint32_t offset = address & 0x001fffffu;
-    const int overlap = !known || (in_vram && offset < GRB_FB_OFFSET + 2u * GRB_BLOCK_BYTES &&
-                                   offset + span > GRB_FB_OFFSET);
+    /* Diagnostic only: whether a scanned-out display would overlap the block. */
+    const int overlap = known && in_vram && offset < GRB_FB_OFFSET + 2u * GRB_BLOCK_BYTES &&
+                        offset + span > GRB_FB_OFFSET;
+    /* #3343: draw only when no framebuffer is scanned out (result >= 0, null address); any
+       scanout (the XMB keeps live data in 0x110000..0x13ffff) or an unreadable display refuses. */
+    const int refuse = !(fb_rc >= 0 && top == NULL);
     int ge_idle = 0;
     uint32_t idle_polls = 0u;
-    for (unsigned i = 0; !overlap && i < GRB_WAIT_POLLS; i++) {
+    for (unsigned i = 0; !refuse && i < GRB_WAIT_POLLS; i++) {
         if (sceGeDrawSync(1) == PSP_GE_LIST_DONE) {
             ge_idle = 1;
             break;
@@ -4037,9 +4154,10 @@ static int hle_run(void)
         sceKernelDelayThread(GRB_WAIT_POLL_US);
     }
     const uint32_t check[9] = {(uint32_t)fb_rc, address, (uint32_t)width, (uint32_t)format,
-                               offset, span, (uint32_t)overlap, (uint32_t)ge_idle, idle_polls};
-    hle_record("display-check", overlap || !ge_idle ? "SKIP" : "PASS", address, check, 9);
-    if (overlap || !ge_idle) {
+                               offset, span, (uint32_t)(refuse | (overlap << 1)), (uint32_t)ge_idle,
+                               idle_polls};
+    hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", address, check, 9);
+    if (refuse || !ge_idle) {
         grb_skip_all(address);
         return 1;
     }
@@ -4652,11 +4770,15 @@ static int hle_run(void)
     const uint32_t span = known ? (uint32_t)width * GDB_ROWS * (format == 3 ? 4u : 2u) : 0u;
     const int in_vram = (address & 0x0f800000u) == 0x04000000u;
     const uint32_t offset = address & 0x001fffffu;
-    const int overlap = !known || (in_vram && offset < GDB_FB_OFFSET + 2u * GDB_BLOCK_BYTES &&
-                                   offset + span > GDB_FB_OFFSET);
+    /* Diagnostic only: whether a scanned-out display would overlap the block. */
+    const int overlap = known && in_vram && offset < GDB_FB_OFFSET + 2u * GDB_BLOCK_BYTES &&
+                        offset + span > GDB_FB_OFFSET;
+    /* #3343: draw only when no framebuffer is scanned out (result >= 0, null address); any
+       scanout (the XMB keeps live data in 0x110000..0x13ffff) or an unreadable display refuses. */
+    const int refuse = !(fb_rc >= 0 && top == NULL);
     int ge_idle = 0;
     uint32_t idle_polls = 0u;
-    for (unsigned i = 0; !overlap && i < GDB_WAIT_POLLS; i++) {
+    for (unsigned i = 0; !refuse && i < GDB_WAIT_POLLS; i++) {
         if (sceGeDrawSync(1) == PSP_GE_LIST_DONE) {
             ge_idle = 1;
             break;
@@ -4665,14 +4787,15 @@ static int hle_run(void)
         sceKernelDelayThread(GDB_WAIT_POLL_US);
     }
     const uint32_t check[9] = {(uint32_t)fb_rc, address, (uint32_t)width, (uint32_t)format,
-                               offset, span, (uint32_t)overlap, (uint32_t)ge_idle, idle_polls};
-    hle_record("display-check", overlap || !ge_idle ? "SKIP" : "PASS", address, check, 9);
+                               offset, span, (uint32_t)(refuse | (overlap << 1)), (uint32_t)ge_idle,
+                               idle_polls};
+    hle_record("display-check", refuse || !ge_idle ? "SKIP" : "PASS", address, check, 9);
     const uint32_t vram = (uint32_t)(uintptr_t)sceGeEdramGetAddr();
     const uint32_t edram[2] = {sceGeEdramGetSize(), vram};
     /* The block is addressed from 0x04000000: a different eDRAM address skips every cell. */
     const int vram_known = (vram & 0x3fffffffu) == 0x04000000u;
     hle_record("edram", vram_known ? "PASS" : "SKIP", edram[0], edram, 2);
-    if (overlap || !ge_idle || !vram_known) {
+    if (refuse || !ge_idle || !vram_known) {
         gdb_skip_from(0u, address);
         memset(s_gdb_out, 0, sizeof(s_gdb_out));
         hle_record("vram-restore", "SKIP", address, s_gdb_out, 2);
@@ -4760,11 +4883,13 @@ static int hle_run(void)
  * (PspGeListArgs), so the GE driver restores the GE state after a list that ends (after a
  * sceGeBreak(1) reset that is not established).
  *
- * The colour buffer at 0x100000 is not checked against the display and not restored. It lies inside
- * the XMB display buffer a development run saw (boot 194: 0x88000..0x10ffff), so a strip at the
- * bottom of the screen may show the probe's pixels until the XMB redraws, and a VSH write into the
- * window between the clear and the read shows as `-pass` word 3 (neither colour). Main's ge-raster
- * (boot 71) and ge-through-z (boot 180, XMB context) used the same blocks with complete streams.
+ * The colour buffer at 0x100000 is not restored. It lies inside the XMB display buffer a
+ * development run saw (boot 194: 0x88000..0x10ffff), and the depth words lie in the block the XMB
+ * keeps live data in (0x110000..0x13ffff, #3343), so the case draws only when no framebuffer is
+ * scanned out (gs_scanout_refusal: the game context; its measured run, boot 215, was in the XMB
+ * context, before that rule). A refused launch records every cell SKIP with the refusal value as
+ * its result. A write by another owner into the window between the clear and the read shows as
+ * `-pass` word 3 (neither colour).
  *
  * After a sceGeBreak(1) reset, `-draw` word 2 is the whole GE's sceGeDrawSync(1) after the reset's
  * bounded idle wait; when the GE is still busy no later list is queued and every later record is
@@ -5132,8 +5257,9 @@ static int gdr_draw(const struct gdr_cell *c, uint32_t tex)
     return wedged;
 }
 
-/* Cells first.. as SKIP records with their usual word counts (all 0), after a reset left the GE busy. */
-static void gdr_skip_from(uint32_t first)
+/* Cells first.. as SKIP records with their usual word counts (all 0) and `result`: GDR_SKIP_WEDGED
+   after a reset left the GE busy, or a refused launch's refusal value (gs_scanout_refusal). */
+static void gdr_skip_from(uint32_t first, uint32_t result)
 {
     static char row[64];
     static const uint32_t zero[GDR_WW];
@@ -5142,18 +5268,23 @@ static void gdr_skip_from(uint32_t first)
             continue;
         }
         snprintf(row, sizeof(row), "%s-draw", gdr_cells[c].name);
-        hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, 9);
+        hle_record(row, "SKIP", result, zero, 9);
         for (uint32_t y = 0; y < GDR_WH; y++) {
             snprintf(row, sizeof(row), "%s-r%u", gdr_cells[c].name, (unsigned int)y);
-            hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, GDR_WW);
+            hle_record(row, "SKIP", result, zero, GDR_WW);
         }
         snprintf(row, sizeof(row), "%s-pass", gdr_cells[c].name);
-        hle_record(row, "SKIP", GDR_SKIP_WEDGED, zero, 4);
+        hle_record(row, "SKIP", result, zero, 4);
     }
 }
 
 static int hle_run(void)
 {
+    const uint32_t refusal = gs_scanout_refusal();
+    if (refusal != 0u) {
+        gdr_skip_from(0u, refusal);
+        return 1;
+    }
     for (uint32_t i = 0; i < GDR_N; i++) {
         const uint32_t v = gdr_rgba(1u, i);
         for (uint32_t b = 0; b < 4u; b++) {
@@ -5162,7 +5293,7 @@ static int hle_run(void)
     }
     for (uint32_t i = 0; i < GDR_CELL_COUNT; i++) {
         if (gdr_draw(&gdr_cells[i], gdr_phys(s_gdr_tex))) {
-            gdr_skip_from(i + 1u); /* the GE stayed busy after the reset: queue nothing more */
+            gdr_skip_from(i + 1u, GDR_SKIP_WEDGED); /* the GE stayed busy after the reset: queue nothing more */
             break;
         }
     }

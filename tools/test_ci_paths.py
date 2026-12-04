@@ -741,6 +741,15 @@ class CiPathAdversarialTests(unittest.TestCase):
     def test_pull_request_does_not_request_main_smoke(self) -> None:
         self.assertEqual(classify(["src/rt/hle.c"], event_name="pull_request")["run_main_smoke"], "false")
 
+    def test_only_the_nightly_and_a_manual_run_build_with_the_release_prerequisites(self) -> None:
+        # #3458: the route stages about 290 MB of archives and builds a package, so no pull
+        # request, push or merge group runs it, whatever its paths.
+        for event_name, expected in (("schedule", "true"), ("workflow_dispatch", "true"),
+                                     ("pull_request", "false"), ("push", "false"), ("merge_group", "false")):
+            with self.subTest(event=event_name):
+                result = classify(["assets/prereq_manifest.json"], event_name=event_name)
+                self.assertEqual(result["run_release_prereqs"], expected)
+
     def test_only_a_run_on_main_saves_the_compiler_cache(self) -> None:
         # #735: the persisted Windows compiler cache is written only by main's own
         # code on main; pull requests, merge groups and other refs only read it.
@@ -907,6 +916,12 @@ class CiPathAdversarialTests(unittest.TestCase):
                 self.assertEqual(result["native_runtime"], "false")
                 self.assertEqual(result["run_native"], expected)
                 self.assertEqual(result["run_windows"], expected)
+
+    def test_gl_presenter_harness_alone_routes_the_native_gpu_job(self) -> None:
+        result = classify(["tools/test_gl_present.py"], event_name="pull_request", tier="full")
+        self.assertEqual(result["allow_substantive"], "true")
+        self.assertEqual(result["run_python"], "true")
+        self.assertEqual(result["run_native"], "true")
 
     def test_tests_only_change_skips_native_and_windows(self) -> None:
         """A change made only of tests no native or Windows gate runs skips both jobs."""
@@ -1131,10 +1146,11 @@ class MergeGroupRoutingTests(unittest.TestCase):
                 self.assertEqual(result["draft"], "false")
 
     def test_merge_group_is_classified_exactly_like_a_manual_dispatch(self) -> None:
-        # Every gate decision matches a manual dispatch. The one intended difference is the
+        # Every gate decision matches a manual dispatch. The intended differences are the
         # compiler-cache save (#735): a dispatch of main may write the cache, a merge-group run
-        # never does. Pin GITHUB_REF to main, where the two differ, so the result does not
-        # depend on which ref the test itself runs under (it passed on pull requests and
+        # never does; and the release prerequisites route (#3458), which stays off a group's
+        # path to main. Pin GITHUB_REF to main, where the cache save differs, so the result does
+        # not depend on which ref the test itself runs under (it passed on pull requests and
         # failed on main before this).
         for paths in (["docs/CI.md"], ["src/rt/hle.c"], ["new-tool-input.dat"]):
             with self.subTest(paths=paths):
@@ -1143,6 +1159,8 @@ class MergeGroupRoutingTests(unittest.TestCase):
                     dispatch = classify(paths, event_name="workflow_dispatch")
                 self.assertEqual(merge_group.pop("save_compiler_cache"), "false")
                 self.assertEqual(dispatch.pop("save_compiler_cache"), "true")
+                self.assertEqual(merge_group.pop("run_release_prereqs"), "false")
+                self.assertEqual(dispatch.pop("run_release_prereqs"), "true")
                 self.assertEqual(merge_group, dispatch)
 
     def test_merge_group_diff_endpoints_come_from_the_payload(self) -> None:
@@ -2050,6 +2068,25 @@ class PublicationCoverageInvariantTests(unittest.TestCase):
         if stages is None:
             return None
         return [stage.strip() for stage in stages.group(1).split(",") if stage.strip()]
+
+    def test_the_admission_pending_hooks_show_their_warning(self) -> None:
+        """pre-commit prints a passing hook's output only with ``verbose: true``.
+
+        The two hooks that take ``--admission-pending-base`` pass on a new unadmitted path and report it in
+        an ``ADMISSION_PENDING`` warning, which is their output; without ``verbose`` a commit or a push shows
+        only ``Passed``. The unit tests call ``main()`` directly and cannot see this.
+        """
+        config = (Path(__file__).resolve().parents[1] / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        for hook_id, tool in (("publication-policy-sync", "tools/policy_sync.py"),
+                              ("publication-audit", "tools/publish_audit.py")):
+            with self.subTest(hook=hook_id):
+                match = re.search(
+                    rf"(?ms)^[ \t]*- id: {re.escape(hook_id)}[ \t]*\n(.*?)(?=^[ \t]*- (?:id|repo): |\Z)", config)
+                assert match is not None, f"hook {hook_id} is missing from .pre-commit-config.yaml"
+                block = match.group(1)
+                self.assertRegex(
+                    block, rf"(?m)^[ \t]*entry: python {re.escape(tool)} .*--admission-pending-base origin/main$")
+                self.assertRegex(block, r"(?m)^[ \t]*verbose:[ \t]*true[ \t]*$")
 
     def test_publication_hooks_run_in_the_hosted_run_and_at_commit_time(self) -> None:
         """Moving a publication hook off the commit stage must not silently drop it.

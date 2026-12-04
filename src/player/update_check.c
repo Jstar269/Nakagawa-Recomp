@@ -8,6 +8,7 @@
 #endif
 
 #include "update_check.h"
+#include "../ui/nk_ui_text.h"
 #include "nk_json.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
@@ -370,9 +371,8 @@ static bool asset_size(const NkJsonNode *asset, uint64_t *out) {
 }
 
 static bool unexpected_release(NkUpdateError *error) {
-    set_error(error, "UPDATE_ANSWER_UNEXPECTED", "Unexpected answer from GitHub",
-              "GitHub's list of releases named a page or file outside the Nakagawa repository, "
-              "so Nakagawa ignored it. Try again later.");
+    set_error(error, "UPDATE_ANSWER_UNEXPECTED", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
+              NK_UI_STR(UPDATE_ANSWER_UNEXPECTED_BODY));
     return false;
 }
 
@@ -437,8 +437,8 @@ bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *
     memset(newest, 0, sizeof(*newest));
     NkJsonNode *root = json ? nk_json_parse(json, length, parse_error, sizeof(parse_error)) : NULL;
     if (!nk_json_is_array(root)) {
-        set_error(error, "UPDATE_ANSWER_UNREADABLE", "Unexpected answer from GitHub",
-                  "GitHub's answer was not a list of releases. Try again later.");
+        set_error(error, "UPDATE_ANSWER_UNREADABLE", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
+                  NK_UI_STR(UPDATE_ANSWER_UNREADABLE_BODY));
         nk_json_free(root);
         return false;
     }
@@ -463,8 +463,8 @@ bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *
         }
     }
     if (!best) {
-        set_error(error, "UPDATE_NO_RELEASES", "No releases yet",
-                  "GitHub lists no Nakagawa release yet.");
+        set_error(error, "UPDATE_NO_RELEASES", NK_UI_STR(UPDATE_NO_RELEASES_TITLE),
+                  NK_UI_STR(UPDATE_NO_RELEASES_BODY));
         nk_json_free(root);
         return false;
     }
@@ -521,18 +521,15 @@ bool nk_update_parse_checksum(const char *text, size_t length, const char *file_
     if (name_end - name_start != strlen(file_name) ||
         strncmp(text + name_start, file_name, name_end - name_start) != 0) {
         out_sha256[0] = '\0';
-        set_error(error, "UPDATE_CHECKSUM_WRONG_FILE", "Checksum for another file",
-                  "The release's checksum file is for a different file than this release's "
-                  "Windows ZIP, so Nakagawa did not download it. You can download it from the "
-                  "release page instead.");
+        set_error(error, "UPDATE_CHECKSUM_WRONG_FILE", NK_UI_STR(UPDATE_CHECKSUM_WRONG_FILE_TITLE),
+                  NK_UI_STR(UPDATE_CHECKSUM_WRONG_FILE_BODY));
         return false;
     }
     return true;
 invalid:
     if (out_sha256) out_sha256[0] = '\0';
-    set_error(error, "UPDATE_CHECKSUM_INVALID", "Checksum file not readable",
-              "The release's checksum file is not in the expected form, so Nakagawa did not "
-              "download the update. You can download it from the release page instead.");
+    set_error(error, "UPDATE_CHECKSUM_INVALID", NK_UI_STR(UPDATE_CHECKSUM_INVALID_TITLE),
+              NK_UI_STR(UPDATE_CHECKSUM_INVALID_BODY));
     return false;
 }
 
@@ -554,24 +551,18 @@ bool nk_update_builtin_signing_key(NkMinisignKey *out) {
 }
 
 static void no_signing_key_error(NkUpdateError *error) {
-    set_error(error, "UPDATE_NO_SIGNING_KEY", "Can't check downloads",
-              "This build of Nakagawa has no update signing key, so it can't check that a "
-              "download really comes from the Nakagawa project, and it won't fetch one. You "
-              "can download the new version from the release page instead.");
+    set_error(error, "UPDATE_NO_SIGNING_KEY", NK_UI_STR(UPDATE_NO_SIGNING_KEY_TITLE),
+              NK_UI_STR(UPDATE_NO_SIGNING_KEY_BODY));
 }
 
 static void checksum_missing_error(NkUpdateError *error) {
-    set_error(error, "UPDATE_CHECKSUM_MISSING", "No checksum published",
-              "This release has no checksum file for its Windows ZIP, so Nakagawa can't "
-              "check the download and won't fetch it. You can download it from the "
-              "release page instead.");
+    set_error(error, "UPDATE_CHECKSUM_MISSING", NK_UI_STR(UPDATE_CHECKSUM_MISSING_TITLE),
+              NK_UI_STR(UPDATE_CHECKSUM_MISSING_BODY));
 }
 
 static void signature_missing_error(NkUpdateError *error) {
-    set_error(error, "UPDATE_SIGNATURE_MISSING", "Release not signed",
-              "This release has no signature for its checksum file, so Nakagawa can't check "
-              "that the download comes from the Nakagawa project and won't fetch it. You can "
-              "download it from the release page instead.");
+    set_error(error, "UPDATE_SIGNATURE_MISSING", NK_UI_STR(UPDATE_SIGNATURE_MISSING_TITLE),
+              NK_UI_STR(UPDATE_SIGNATURE_MISSING_BODY));
 }
 
 /* The checksum file's bytes are trusted only when the signature verifies. */
@@ -583,24 +574,18 @@ static bool verify_checksum_signature(const NkMinisignKey *key, const char *chec
         case NK_MINISIGN_VALID:
             return true;
         case NK_MINISIGN_UNKNOWN_KEY:
-            set_error(error, "UPDATE_SIGNATURE_UNKNOWN_KEY", "Signed with another key",
-                      "The release is signed with a key this version of Nakagawa doesn't know, "
-                      "so it did not download the update. You can download it from the release "
-                      "page instead.");
+            set_error(error, "UPDATE_SIGNATURE_UNKNOWN_KEY", NK_UI_STR(UPDATE_SIGNATURE_UNKNOWN_KEY_TITLE),
+                      NK_UI_STR(UPDATE_SIGNATURE_UNKNOWN_KEY_BODY));
             return false;
         case NK_MINISIGN_BAD_SIGNATURE:
         case NK_MINISIGN_BAD_COMMENT:
-            set_error(error, "UPDATE_SIGNATURE_INVALID", "Signature didn't match",
-                      "The release's signature doesn't match its checksum file, so Nakagawa did "
-                      "not download the update. Nothing was installed. Try again later, or "
-                      "download it from the release page.");
+            set_error(error, "UPDATE_SIGNATURE_INVALID", NK_UI_STR(UPDATE_SIGNATURE_INVALID_TITLE),
+                      NK_UI_STR(UPDATE_SIGNATURE_INVALID_BODY));
             return false;
         case NK_MINISIGN_MALFORMED:
         default:
-            set_error(error, "UPDATE_SIGNATURE_UNREADABLE", "Signature not readable",
-                      "The release's signature file is not in the expected form, so Nakagawa "
-                      "did not download the update. You can download it from the release page "
-                      "instead.");
+            set_error(error, "UPDATE_SIGNATURE_UNREADABLE", NK_UI_STR(UPDATE_SIGNATURE_UNREADABLE_TITLE),
+                      NK_UI_STR(UPDATE_SIGNATURE_UNREADABLE_BODY));
             return false;
     }
 }
@@ -643,9 +628,8 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkMinisignK
     }
     if (release->zip_digest[0] && strcmp(release->zip_digest, out_sha256) != 0) {
         out_sha256[0] = '\0';
-        set_error(error, "UPDATE_CHECKSUM_CONFLICT", "Checksums disagree",
-                  "The release's checksum file and GitHub's own checksum for the ZIP don't "
-                  "match, so Nakagawa did not download it. Try again later.");
+        set_error(error, "UPDATE_CHECKSUM_CONFLICT", NK_UI_STR(UPDATE_CHECKSUM_CONFLICT_TITLE),
+                  NK_UI_STR(UPDATE_CHECKSUM_CONFLICT_BODY));
         return false;
     }
     return true;
@@ -681,9 +665,8 @@ static bool url_host_allowed(const char *url, const char *allowed_hosts) {
 }
 
 static void offline_error(NkUpdateError *error) {
-    set_error(error, "UPDATE_OFFLINE", "Couldn't reach GitHub",
-              "Nakagawa couldn't reach GitHub. Check your internet connection and try again "
-              "later. Nothing was changed.");
+    set_error(error, "UPDATE_OFFLINE", NK_UI_STR(UPDATE_OFFLINE_TITLE),
+              NK_UI_STR(UPDATE_OFFLINE_BODY));
 }
 
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
@@ -694,9 +677,8 @@ static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **conte
 }
 
 static bool unsupported(NkUpdateError *error) {
-    set_error(error, "UPDATE_PLATFORM_UNSUPPORTED", "Not available here",
-              "Checking for updates from Nakagawa works on Windows only for now. The release "
-              "page on GitHub lists every version.");
+    set_error(error, "UPDATE_PLATFORM_UNSUPPORTED", NK_UI_STR(UPDATE_TITLE_NOT_AVAILABLE),
+              NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY));
     return false;
 }
 
@@ -719,9 +701,8 @@ static bool fetch_text(PackageHttpOpen transport, void *context, const char *url
     }
     if (!response.final_url || !url_host_allowed(response.final_url, allowed_hosts) ||
         !response.read) {
-        set_error(error, "UPDATE_REDIRECT_REJECTED", "Unexpected answer from GitHub",
-                  "GitHub sent Nakagawa to a host it doesn't use for updates, so it stopped. "
-                  "Nothing was downloaded.");
+        set_error(error, "UPDATE_REDIRECT_REJECTED", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
+                  NK_UI_STR(UPDATE_REDIRECT_REJECTED_BODY));
         goto done;
     }
     if (response.has_content_length && response.content_length > cap) goto too_large;
@@ -777,9 +758,8 @@ static bool fetch_text(PackageHttpOpen transport, void *context, const char *url
     ok = true;
     goto done;
 too_large:
-    set_error(error, "UPDATE_ANSWER_TOO_LARGE", "Unexpected answer from GitHub",
-              "GitHub's answer was much larger than expected, so Nakagawa stopped reading it. "
-              "Try again later.");
+    set_error(error, "UPDATE_ANSWER_TOO_LARGE", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
+              NK_UI_STR(UPDATE_ANSWER_TOO_LARGE_BODY));
 done:
     free(buffer);
     if (response.close) response.close(response.context);
@@ -796,8 +776,8 @@ bool nk_update_check(PackageHttpOpen transport, void *transport_context,
     if (!result) return false;
     memset(result, 0, sizeof(*result));
     if (!nk_semver_parse(current_version, &result->current)) {
-        set_error(error, "UPDATE_VERSION_UNKNOWN", "Version unknown",
-                  "This build doesn't carry a version Nakagawa can compare.");
+        set_error(error, "UPDATE_VERSION_UNKNOWN", NK_UI_STR(UPDATE_VERSION_UNKNOWN_TITLE),
+                  NK_UI_STR(UPDATE_VERSION_UNKNOWN_BODY));
         return false;
     }
     transport = resolve_transport(transport, &transport_context);
@@ -819,33 +799,28 @@ static void download_error(const char *code, const char *message, const char *fo
     if (strcmp(code, "OFFLINE_OR_NETWORK_ERROR") == 0) {
         offline_error(error);
     } else if (strcmp(code, "HASH_MISMATCH") == 0) {
-        set_error(error, "UPDATE_HASH_MISMATCH", "Download didn't match",
-                  "The download didn't match the release's published SHA-256, so Nakagawa "
-                  "deleted it. Nothing was installed. Try again later, or download it from the "
-                  "release page.");
+        set_error(error, "UPDATE_HASH_MISMATCH", NK_UI_STR(UPDATE_HASH_MISMATCH_TITLE),
+                  NK_UI_STR(UPDATE_HASH_MISMATCH_BODY));
     } else if (strcmp(code, "SIZE_MISMATCH") == 0 || strcmp(code, "TRUNCATED_BODY") == 0) {
-        set_error(error, "UPDATE_INCOMPLETE_DOWNLOAD", "Download incomplete",
-                  "The download was not the size the release lists, so Nakagawa deleted it. "
-                  "Try again later.");
+        set_error(error, "UPDATE_INCOMPLETE_DOWNLOAD", NK_UI_STR(UPDATE_INCOMPLETE_DOWNLOAD_TITLE),
+                  NK_UI_STR(UPDATE_INCOMPLETE_DOWNLOAD_BODY));
     } else if (strcmp(code, "INSTALL_CANCELLED") == 0) {
-        set_error(error, "UPDATE_DOWNLOAD_CANCELLED", "Download cancelled",
-                  "You cancelled the download. The partial file was deleted.");
+        set_error(error, "UPDATE_DOWNLOAD_CANCELLED", NK_UI_STR(UPDATE_DOWNLOAD_CANCELLED_TITLE),
+                  NK_UI_STR(UPDATE_DOWNLOAD_CANCELLED_BODY));
     } else if (strcmp(code, "REDIRECT_REJECTED") == 0) {
-        set_error(error, "UPDATE_REDIRECT_REJECTED", "Unexpected answer from GitHub",
-                  "GitHub sent the download to a host Nakagawa doesn't use for updates, so it "
-                  "stopped. Nothing was downloaded.");
+        set_error(error, "UPDATE_REDIRECT_REJECTED", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
+                  NK_UI_STR(UPDATE_DOWNLOAD_REDIRECT_REJECTED_BODY));
     } else if (strcmp(code, "PLATFORM_UNSUPPORTED") == 0) {
         (void)unsupported(error);
     } else if (strcmp(code, "DISK_FULL") == 0 || strcmp(code, "DESTINATION_WRITE_FAILED") == 0 ||
                strcmp(code, "PATH_TOO_LONG") == 0) {
         snprintf(text, sizeof(text),
-                 "Nakagawa couldn't save the download in %.300s. Free some disk space and try "
-                 "again.", folder);
-        set_error(error, "UPDATE_SAVE_FAILED", "Couldn't save the download", text);
+                 NK_UI_STR(UPDATE_SAVE_FAILED_BODY), folder);
+        set_error(error, "UPDATE_SAVE_FAILED", NK_UI_STR(UPDATE_SAVE_FAILED_TITLE), text);
     } else {
         snprintf(text, sizeof(text), "%.480s", message && message[0] ? message
-                 : "The download could not be checked. Nothing was installed.");
-        set_error(error, code, "Download failed", text);
+                 : NK_UI_STR(UPDATE_DOWNLOAD_FAILED_BODY));
+        set_error(error, code, NK_UI_STR(UPDATE_DOWNLOAD_FAILED_TITLE), text);
     }
 }
 
@@ -867,8 +842,8 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     clear_error(error);
     if (out_zip_path && out_zip_path_size) out_zip_path[0] = '\0';
     if (!release || !downloads_dir || !out_zip_path || !release->has_zip) {
-        set_error(error, "UPDATE_NO_WINDOWS_ZIP", "No Windows download",
-                  "This release has no Windows ZIP to download.");
+        set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_TITLE),
+                  NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_BODY));
         return false;
     }
     /* Nothing is fetched that could not be checked: no key, no checksum file or
@@ -924,10 +899,8 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     }
     /* Antivirus software may remove a file as soon as it is written. */
     if (!nk_platform_file_exists(destination)) {
-        set_error(error, "UPDATE_DOWNLOAD_REMOVED", "Download removed",
-                  "The checked download is no longer in its folder. Windows Security may have "
-                  "removed it; Protection history in Windows Security names the detection. "
-                  "Don't turn Windows Security off.");
+        set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
+                  NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY));
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
@@ -1085,10 +1058,8 @@ bool nk_update_installed_by_setup(const char *exe_dir) {
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error) {
     clear_error(error);
     if (!nk_update_installed_by_setup(exe_dir)) return false;
-    set_error(error, "UPDATE_INSTALLED_BY_SETUP", "Update with Setup",
-              "This copy was installed with Setup, so it updates by running the new release's Setup, "
-              "not by unpacking a ZIP beside it. Download the new Setup from the release page and "
-              "run it; it keeps your games, saves and settings.");
+    set_error(error, "UPDATE_INSTALLED_BY_SETUP", NK_UI_STR(UPDATE_INSTALLED_BY_SETUP_TITLE),
+              NK_UI_STR(UPDATE_INSTALLED_BY_SETUP_BODY));
     return true;
 }
 
@@ -1128,42 +1099,38 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
     char text[512];
     clear_error(error);
     if (!staging || !staging[0] || !staging_mark_path(staging, mark, sizeof(mark))) {
-        set_error(error, "UPDATE_INSTALL_PATH", "Couldn't install",
-                  "The folder for the new version has too long a path. Move Nakagawa to a "
-                  "shorter folder, or unpack the ZIP yourself.");
+        set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  NK_UI_STR(UPDATE_INSTALL_PATH_TOO_LONG_BODY));
         return false;
     }
     if (!nk_platform_path_missing(staging)) {
         if (!nk_platform_file_exists(mark)) {
             snprintf(text, sizeof(text),
-                     "%.300s is in the way and Nakagawa did not make it. Delete it, then try again.",
+                     NK_UI_STR(UPDATE_INSTALL_LEFTOVER_BODY),
                      staging);
-            set_error(error, "UPDATE_INSTALL_LEFTOVER", "Couldn't install", text);
+            set_error(error, "UPDATE_INSTALL_LEFTOVER", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
             return false;
         }
         /* Nakagawa's own unpack from an earlier try that never finished: nothing in it
            was ever in use, and the running version's folder is elsewhere. */
         if (!remove_staging(staging)) {
             snprintf(text, sizeof(text),
-                     "%.300s is left from an earlier try and could not be removed. Close any "
-                     "window showing that folder, then try again.", staging);
-            set_error(error, "UPDATE_INSTALL_LEFTOVER_IN_USE", "Couldn't install", text);
+                     NK_UI_STR(UPDATE_INSTALL_LEFTOVER_IN_USE_BODY), staging);
+            set_error(error, "UPDATE_INSTALL_LEFTOVER_IN_USE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
             return false;
         }
     }
     if (!nk_platform_mkdir_p(staging)) {
         snprintf(text, sizeof(text),
-                 "Nakagawa couldn't create a folder for the new version (%.300s). Unpack the "
-                 "ZIP yourself, or move Nakagawa to a folder you can write to.", staging);
-        set_error(error, "UPDATE_INSTALL_NOT_WRITABLE", "Couldn't install", text);
+                 NK_UI_STR(UPDATE_INSTALL_CREATE_FAILED_BODY), staging);
+        set_error(error, "UPDATE_INSTALL_NOT_WRITABLE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     if (!write_staging_mark(mark)) {
         (void)nk_platform_remove_tree(staging, NULL);
         snprintf(text, sizeof(text),
-                 "Nakagawa couldn't write in the folder for the new version (%.300s). Unpack "
-                 "the ZIP yourself, or move Nakagawa to a folder you can write to.", staging);
-        set_error(error, "UPDATE_INSTALL_NOT_WRITABLE", "Couldn't install", text);
+                 NK_UI_STR(UPDATE_INSTALL_MARK_FAILED_BODY), staging);
+        set_error(error, "UPDATE_INSTALL_NOT_WRITABLE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     return true;
@@ -1198,16 +1165,14 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     if (!zip_path || !target_dir || !target_dir[0] ||
         snprintf(staging, sizeof(staging), "%s.partial", target_dir) >= (int)sizeof(staging) ||
         !staging_mark_path(staging, staging_mark, sizeof(staging_mark))) {
-        set_error(error, "UPDATE_INSTALL_PATH", "Couldn't install",
-                  "The folder for the new version has too long a path. Move Nakagawa to a "
-                  "shorter folder, or unpack the ZIP yourself.");
+        set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  NK_UI_STR(UPDATE_INSTALL_PATH_TOO_LONG_BODY));
         return false;
     }
     if (!nk_platform_path_missing(target_dir)) {
         snprintf(text, sizeof(text),
-                 "%.300s already exists, so Nakagawa left it alone. If it holds this version, "
-                 "start it from there.", target_dir);
-        set_error(error, "UPDATE_INSTALL_EXISTS", "Already unpacked", text);
+                 NK_UI_STR(UPDATE_INSTALL_EXISTS_BODY), target_dir);
+        set_error(error, "UPDATE_INSTALL_EXISTS", NK_UI_STR(UPDATE_INSTALL_EXISTS_TITLE), text);
         return false;
     }
     if (!nk_update_claim_staging(staging, error)) return false;
@@ -1219,8 +1184,8 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         snprintf(tar_exe, sizeof(tar_exe), "%s\\tar.exe", system_directory) >=
             (int)sizeof(tar_exe)) {
         (void)remove_staging(staging);
-        set_error(error, "UPDATE_UNPACK_UNAVAILABLE", "Couldn't install",
-                  "Windows' own archive tool (tar.exe) was not found. Unpack the ZIP yourself.");
+        set_error(error, "UPDATE_UNPACK_UNAVAILABLE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  NK_UI_STR(UPDATE_UNPACK_UNAVAILABLE_BODY));
         return false;
     }
     {
@@ -1230,13 +1195,12 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
             NkSpawnBlockReport block;
             (void)remove_staging(staging);
             if (nk_launch_describe_spawn_block(process.spawn_error,
-                                               "Windows' archive tool (tar.exe)",
-                                               "archive tool", tar_exe, &block)) {
+                                               NK_UI_STR(UPDATE_ARCHIVE_TOOL_NAME),
+                                               NK_UI_STR(UPDATE_ARCHIVE_TOOL_SHORT_NAME), tar_exe, &block)) {
                 set_error(error, block.code, block.title, block.message);
             } else {
-                set_error(error, "UPDATE_UNPACK_FAILED", "Couldn't install",
-                          "Windows' archive tool (tar.exe) did not start. Unpack the ZIP "
-                          "yourself.");
+                set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                          NK_UI_STR(UPDATE_UNPACK_NOT_STARTED_BODY));
             }
             return false;
         }
@@ -1246,19 +1210,17 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     if (exit_code != 0) {
         (void)remove_staging(staging);
         snprintf(text, sizeof(text),
-                 "Windows' archive tool stopped with code %d while unpacking. Its output is in "
-                 "%.300s.", exit_code, log_path ? log_path : "the logs folder");
-        set_error(error, "UPDATE_UNPACK_FAILED", "Couldn't install", text);
+                 NK_UI_STR(UPDATE_UNPACK_FAILED_BODY), exit_code, log_path ? log_path : NK_UI_STR(UPDATE_LOGS_FOLDER));
+        set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     listed = listed_files_present(staging, missing, sizeof(missing), &sums_found, &too_long);
     if (too_long) {
         (void)remove_staging(staging);
         snprintf(text, sizeof(text),
-                 "The release lists %.200s, whose path is too long for the folder of the new "
-                 "version. Move Nakagawa to a shorter folder, or unpack the ZIP yourself.",
+                 NK_UI_STR(UPDATE_INSTALL_LISTED_PATH_TOO_LONG_BODY),
                  missing);
-        set_error(error, "UPDATE_INSTALL_PATH", "Couldn't install", text);
+        set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     if (!listed ||
@@ -1266,13 +1228,13 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
             (int)sizeof(player) ||
         !nk_platform_file_exists(player)) {
         (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 "%s%.200s%s Windows Security may have removed a file; Protection history in "
-                 "Windows Security names the detection. Don't turn Windows Security off.",
-                 sums_found ? "Unpacking left out " : "The ZIP has no file list",
-                 sums_found ? (missing[0] ? missing : "bin\\nakagawa_player.exe") : "",
-                 sums_found ? "." : " (SHA256SUMS.txt).");
-        set_error(error, "UPDATE_INSTALL_INCOMPLETE", "Install incomplete", text);
+        if (sums_found) {
+            snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_LEFT_OUT_BODY),
+                     missing[0] ? missing : "bin\\nakagawa_player.exe");
+        } else {
+            snprintf(text, sizeof(text), "%s", NK_UI_STR(UPDATE_INSTALL_NO_FILE_LIST_BODY));
+        }
+        set_error(error, "UPDATE_INSTALL_INCOMPLETE", NK_UI_STR(UPDATE_INSTALL_INCOMPLETE_TITLE), text);
         return false;
     }
     /* The mark goes before the folder takes the new version's name: the installed
@@ -1280,9 +1242,8 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     if (nk_remove_utf8(staging_mark) != 0) {
         (void)remove_staging(staging);
         snprintf(text, sizeof(text),
-                 "Nakagawa couldn't finish the folder for the new version (%.300s). Close any "
-                 "window showing it and try again.", staging);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", "Couldn't install", text);
+                 NK_UI_STR(UPDATE_INSTALL_FINISH_FAILED_BODY), staging);
+        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     if (nk_rename_utf8(staging, target_dir) != 0) {
@@ -1291,9 +1252,8 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         (void)write_staging_mark(staging_mark);
         (void)remove_staging(staging);
         snprintf(text, sizeof(text),
-                 "Nakagawa couldn't move the unpacked files into %.300s. Close any window "
-                 "showing that folder and try again.", target_dir);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", "Couldn't install", text);
+                 NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
+        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     return true;
@@ -1301,8 +1261,8 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     (void)zip_path;
     (void)target_dir;
     (void)log_path;
-    set_error(error, "UPDATE_PLATFORM_UNSUPPORTED", "Not available here",
-              "Installing updates from Nakagawa works on Windows only for now.");
+    set_error(error, "UPDATE_PLATFORM_UNSUPPORTED", NK_UI_STR(UPDATE_TITLE_NOT_AVAILABLE),
+              NK_UI_STR(UPDATE_INSTALL_UNSUPPORTED_BODY));
     return false;
 #endif
 }

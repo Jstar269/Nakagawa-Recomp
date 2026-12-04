@@ -125,6 +125,7 @@ PUBLIC_TARGETS := \
 	hle-thread-selftest \
 	aot-return-boundary-thread-selftest \
 	hle-thread-selftest-build \
+	hle-thread-compact-selftest \
 	hle-title-selftest \
 	hle-title-selftest-one \
 	dispatch-selftest \
@@ -362,6 +363,7 @@ HELP_DESCRIPTION_hle-dialog-render-selftest := check utility dialog acknowledgem
 HELP_DESCRIPTION_hle-thread-selftest := build and run the HLE thread selftest
 HELP_DESCRIPTION_aot-return-boundary-thread-selftest := run the real recomp/scheduler thread-boundary regression
 HELP_DESCRIPTION_hle-thread-selftest-build := build the HLE thread selftest only
+HELP_DESCRIPTION_hle-thread-compact-selftest := build and run the HLE thread selftest in Lite's compact layout
 HELP_DESCRIPTION_hle-title-selftest := run title-configured HLE selftests
 HELP_DESCRIPTION_hle-title-selftest-one := run one title-configured HLE selftest
 HELP_DESCRIPTION_dispatch-selftest := run the production dispatch selftest

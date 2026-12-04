@@ -1330,8 +1330,8 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
     # or a linking branch to a callable, #968) to `calls`. Returns newly found targets so
     # callers can extend their worklists without rescanning all prior calls. Calls return,
     # so execution continues after the delay slot; jr and j and an unconditional b end a
-    # path (no fall-through). Conditional branches fork: follow the target and continue
-    # past the delay slot.
+    # path (no fall-through), and so does a `bal` that is a jump, not a call (#3585).
+    # Conditional branches fork: follow the target and continue past the delay slot.
     # The range membership tests below run once per traced instruction, so they use an
     # index built once per trace (same answers as in_ranges over the plain list).
     # `walked` is the set of instruction addresses that earlier traces over these same
@@ -1436,7 +1436,8 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
                 # a branch encoding (#968). Its target is a function entry like a jal
                 # target, never this function's interior, and both paths continue past
                 # the delay slot. `bal .+8` and a frame-releasing continuation target
-                # are not calls and fork below, exactly as before.
+                # are not calls and branch below; an always-taken one of the latter
+                # (`bal` over inline data) has no fall-through there (#3585).
                 target = branch_target(pc, word)
                 if target not in calls and (
                     in_ranges(target, ranges) or in_ranges(target, file_exec_ranges)
@@ -1488,10 +1489,11 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
                 if in_ranges(target, ranges):
                     stack.append(target)
                 covered.add(pc + 4)
-                # Unconditional b (beq/beql $zero,$zero or bgez/bgezl $zero): no fall-through after the delay slot.
+                # Unconditional b (beq/beql $zero,$zero or bgez/bgezl $zero), and a `bal` that
+                # is a jump, not a call (#3585): no fall-through after the delay slot.
                 if (op in (4, 20) and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) == 0) or (
                     op == 1 and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) in (1, 3)
-                ):
+                ) or (op == 1 and _linked_branch_is_jump(elf, pc, word, ranges)):
                     break
                 pc += 8
                 continue
@@ -1656,6 +1658,13 @@ def _linked_branch_is_call(elf, source, word, ranges):
     # entry_frame_balance imports this module, so it is imported where it is used.
     import entry_frame_balance
     return entry_frame_balance.linked_branch_is_call(elf, source, word, ranges)
+
+
+def _linked_branch_is_jump(elf, source, word, ranges):
+    # A `bal` that is no call has no fall-through (#3585); see
+    # entry_frame_balance.linked_branch_is_jump, which every walker uses.
+    import entry_frame_balance
+    return entry_frame_balance.linked_branch_is_jump(elf, source, word, ranges)
 
 
 #: Branch edge kinds reported by :func:`direct_branch_edges`.
@@ -3259,8 +3268,8 @@ def _non_code_evidence(elf, ranges, cache):
 
 # The edges of a generated body walk: a fall-through, a call's return or a `j` (no body runs
 # on into another entry along one); a conditional branch's taken or not-taken edge (the unsplit
-# walk follows one into another entry); the word after the `b` idiom's delay slot (only a guest
-# patch makes a body run on there).
+# walk follows one into another entry); the word after the delay slot of the `b` idiom or of a
+# `bal` that is a jump, not a call (#3585) (only a guest patch makes a body run on there).
 _BODY_SEQ, _BODY_BRANCH, _BODY_AFTER_B = 0, 1, 2
 
 
@@ -3335,7 +3344,9 @@ class _BodyWalk:
         if is_cond_branch(word):
             target = branch_target(pc, word)
             edges = [(target, _BODY_BRANCH)] if in_ranges(target, self.ranges) else []
-            after = _BODY_AFTER_B if branch_kind(word) == BRANCH_UNCOND else _BODY_BRANCH
+            after = (_BODY_AFTER_B if branch_kind(word) == BRANCH_UNCOND
+                     or (op == 1 and _linked_branch_is_jump(self.elf, pc, word, self.ranges))
+                     else _BODY_BRANCH)
             edges.append((pc + 8, after))
             return pc + 4, tuple(edges)
         return None, ((pc + 4, _BODY_SEQ),)

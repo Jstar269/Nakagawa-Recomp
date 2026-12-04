@@ -2883,7 +2883,9 @@ _register_campaign_probe(
 )
 
 # ge-raster-bounds (187, probe_ge_sample.c): #2193's raster bounds cells. First `display-check`
-# (9 words: the display buffer, whether it overlaps the probe's VRAM block, whether the GE idled);
+# (9 words: the display buffer, word 6 refuse | overlap << 1 where refuse means a framebuffer is
+# scanned out or the display could not be read (#3343) and overlap, a diagnostic, means the
+# displayed span overlaps the probe's VRAM block, then whether the GE idled);
 # when it is SKIP every later record is SKIP with the same word count. Then per cell of the
 # grb_cells table, in order: one `-draw` record (9 words: the probe's own list's wait outcome,
 # the list length, fbw and zbw), then the cell's reads of the grb_reads table in order, each a summary (8 words:
@@ -3397,20 +3399,85 @@ def ge_aa_line_display_problems(report: SequenceReport) -> tuple[str, ...]:
     only for a null scanout (sceDisplayGetFrameBuf result >= 0, null address) with the GE idle,
     and every draw, window and `vram-restore` record SKIP when it or `edram` is SKIP."""
 
+    return ge_display_rule_problems(report, GE_AA_LINE_CASE)
+
+
+# The cases that record `display-check` (and, where they read it, `edram`) before they touch VRAM,
+# with their registered rows. Since #3343 each draws only for a null scanout; the rule binds the
+# streams of this revision (ge-raster-bounds' and ge-depth-bounds' measured XMB runs predate it,
+# when word 6 was the overlap-or-unreadable flag and a null scanout refused).
+GE_DISPLAY_RULE_CASES: dict[str, tuple[tuple[str, int], ...]] = {
+    "ge-raster-bounds": GE_RASTER_BOUNDS_ROWS,
+    "ge-depth-bounds": GE_DEPTH_BOUNDS_ROWS,
+    GE_AA_LINE_CASE: GE_AA_LINE_ROWS,
+}
+
+
+def ge_display_rule_problems(report: SequenceReport, campaign_case: str) -> tuple[str, ...]:
+    """Whether a display-checked case's records follow the #3343 display rule: `display-check`
+    PASS only for a null scanout (sceDisplayGetFrameBuf result >= 0, null address) with the GE
+    idle, its word 6 bit 0 the refusal the rule gives, and every later record SKIP when it, or
+    `edram` where the case records one, is SKIP."""
+
+    rows = GE_DISPLAY_RULE_CASES[campaign_case]
+    gates = tuple(case for case, _count in rows[:2] if case in ("display-check", "edram"))
+    record = report.results.get("display-check")
+    if record is None:
+        raise ProtocolError(f"{campaign_case}: no display-check record")
+    values = dict(record.values)
+    rc, address, _w, _f, _off, _span, flags, idle, _polls = (
+        int(values[f"out{i}"], 16) for i in range(9))
     problems: list[str] = []
-    rc, address, _w, _f, _off, _span, flags, idle, _polls = _gal_values(report, "display-check", 9)
     rc_signed = rc - (1 << 32) if rc & 0x80000000 else rc
     refuse = not (rc_signed >= 0 and address == 0)
     if (flags & 1) != refuse:
         problems.append(f"display-check records refuse={flags & 1}, the rule gives {int(refuse)}")
     expected = "SKIP" if refuse or not idle else "PASS"
-    status = report.results["display-check"].status
-    if status != expected:
-        problems.append(f"display-check is {status}, the rule gives {expected}")
-    if expected == "SKIP" or report.results["edram"].status == "SKIP":
+    if record.status != expected:
+        problems.append(f"display-check is {record.status}, the rule gives {expected}")
+    if expected == "SKIP" or any(report.results[gate].status == "SKIP" for gate in gates):
         problems += [f"{case} is not SKIP after a refused display or eDRAM check"
-                     for case, _count in GE_AA_LINE_ROWS[2:] if report.results[case].status != "SKIP"]
+                     for case, _count in rows[len(gates):] if report.results[case].status != "SKIP"]
     return tuple(problems)
+
+
+# The cases that write VRAM 0x110000..0x13ffff, where the XMB keeps live data (#3343), without a
+# `display-check` record: each reads sceDisplayGetFrameBuf first and, unless no framebuffer is
+# scanned out, records every registered record SKIP with its usual word count (all 0) and, as its
+# result, the scanned-out address or the call's failed result. No record was added, so their
+# measured streams (and the ge-raster and ge-rtt corpus runs) keep their registered shape.
+SCANOUT_REFUSAL_CASES = ("dma-timing", "ge-raster", "ge-through-z", "ge-rtt", "ge-depth-round")
+
+
+def scanout_refusal(report: SequenceReport, campaign_case: str) -> tuple[int | None, tuple[str, ...]]:
+    """A refusing case's refusal value (None when the launch ran) and the stream's problems.
+
+    The launch refused when its first record is SKIP: then every record must be SKIP with that
+    record's nonzero result and all-zero words. A launch that ran has no SKIP record but a wedge
+    SKIP (result 0xffffffff, ge-depth-round only, after a GE reset that left the GE busy)."""
+
+    if campaign_case not in SCANOUT_REFUSAL_CASES:
+        raise ProtocolError(f"{campaign_case!r} does not refuse a scanout without a display-check")
+    spec, _counts = CAMPAIGN_PROBE_CASES[campaign_case]
+    records = [report.results[case] for case in spec.semantic_cases]
+    first = dict(records[0].values)
+    problems: list[str] = []
+    if records[0].status == "SKIP":
+        refusal = int(first["result"], 16)
+        if refusal == 0:
+            problems.append(f"{records[0].case_id} refuses with result 0, which the rule draws for")
+        for record in records:
+            values = dict(record.values)
+            if record.status != "SKIP" or int(values["result"], 16) != refusal:
+                problems.append(f"{record.case_id} is not SKIP with the refusal 0x{refusal:08x}")
+            elif any(int(value, 16) for key, value in values.items() if key.startswith("out")):
+                problems.append(f"{record.case_id} carries words in a refused launch")
+        return refusal, tuple(problems)
+    wedge = campaign_case == "ge-depth-round"
+    for record in records:
+        if record.status == "SKIP" and not (wedge and int(dict(record.values)["result"], 16) == 0xFFFFFFFF):
+            problems.append(f"{record.case_id} is SKIP in a launch that did not refuse")
+    return None, tuple(problems)
 
 
 def ge_aa_line_self_texels(report: SequenceReport, draw: str) -> tuple[tuple[int, int, int, int], ...]:

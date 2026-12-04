@@ -282,7 +282,17 @@ static int pause_fullscreen_row(int window_fullscreen) {
     return window_fullscreen < 0 ? 0 : window_fullscreen ? 2 : 1;
 }
 
+/* A one-game Lite build (#3492, SR_LITE_PROFILE) fixes its settings at build time, the output
+ * cap among them (SR_FPS_CAP=native). Its menu offers no Frame pacing row, and a pacing choice
+ * that reaches pause_display_act anyway changes nothing and says so. */
+#ifdef SR_LITE_PROFILE
+#define PAUSE_PACING_FIXED 1
+#else
+#define PAUSE_PACING_FIXED 0
+#endif
+
 static int pause_pacing_row(int cap) {
+    if (PAUSE_PACING_FIXED) return 0;
     return cap == PRESENT_CAP_SCANOUT ? 1 + NK_OVERLAY_PACING_PSP
          : cap == 0                   ? 1 + NK_OVERLAY_PACING_UNCAPPED
                                       : 0;
@@ -302,6 +312,10 @@ static int pause_display_act(NkOverlayAction action, int (*set_fullscreen)(int o
         (void)set_fullscreen(action.value != 0);
         return 1;
     case NK_OVERLAY_ACT_SET_PACING:
+        if (PAUSE_PACING_FIXED) {
+            fprintf(stderr, "SR_PAUSE: frame pacing is fixed in this build; the choice changes nothing\n");
+            return 1;
+        }
         present_set_cap(pause_pacing_cap(action.value));
         fprintf(stderr, "SR_PAUSE: frame pacing %s\n",
                 present_cap() == 0 ? "no extra cap" : "PSP timing");
@@ -3621,8 +3635,14 @@ static void selftest_pause_display_rows(void) {
     assert(pause_fullscreen_row(-1) == 0);
     assert(pause_fullscreen_row(0) == 1);
     assert(pause_fullscreen_row(1) == 2);
+#ifdef SR_LITE_PROFILE
+    /* A Lite build: no Frame pacing row at any cap. */
+    assert(pause_pacing_row(PRESENT_CAP_SCANOUT) == 0);
+    assert(pause_pacing_row(0) == 0);
+#else
     assert(pause_pacing_row(PRESENT_CAP_SCANOUT) == 1 + NK_OVERLAY_PACING_PSP);
     assert(pause_pacing_row(0) == 1 + NK_OVERLAY_PACING_UNCAPPED);
+#endif
     assert(pause_pacing_row(30) == 0);
     assert(pause_pacing_row(60) == 0);
 
@@ -3636,6 +3656,15 @@ static void selftest_pause_display_rows(void) {
     assert(s_selftest_fullscreen_calls == 2 && s_selftest_fullscreen_on == 0);
 
     selftest_reset_slots(NULL);
+#ifdef SR_LITE_PROFILE
+    /* ... and a pacing choice, any value the row could send or not, leaves the cap as it was. */
+    for (pacing = -1; pacing <= NK_OVERLAY_PACING_COUNT; pacing++) {
+        act.kind = NK_OVERLAY_ACT_SET_PACING;
+        act.value = pacing;
+        assert(pause_display_act(act, selftest_set_fullscreen));
+        assert(present_cap() == PRESENT_CAP_SCANOUT);
+    }
+#else
     for (pacing = 0; pacing < NK_OVERLAY_PACING_COUNT; pacing++) {
         act.kind = NK_OVERLAY_ACT_SET_PACING;
         act.value = pacing;
@@ -3651,6 +3680,7 @@ static void selftest_pause_display_rows(void) {
     act.value = -1;
     assert(pause_display_act(act, selftest_set_fullscreen));
     assert(present_cap() == PRESENT_CAP_SCANOUT);
+#endif
     assert(s_selftest_fullscreen_calls == 2);
 
     act.kind = NK_OVERLAY_ACT_SET_HUD;

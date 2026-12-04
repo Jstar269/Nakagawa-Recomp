@@ -1762,6 +1762,182 @@ static void test_binding_glyphs(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 13 PASSED!\n");
 }
 
+/* A point of the touch layout (nk_input_profile.h) in a window's normalised coordinates, for a
+ * window `aspect` heights wide: `h` window heights from its left edge, its right edge or its
+ * middle. */
+static float touch_from_left(float aspect, float h) { return h / aspect; }
+static float touch_from_right(float aspect, float h) { return 1.0f - h / aspect; }
+static float touch_from_middle(float aspect, float h) { return 0.5f + h / aspect; }
+
+static void touch_expect(const NkTouchControls *tc, uint32_t buttons, uint8_t lx, uint8_t ly,
+                         const char *what) {
+    uint32_t b = 0xFFFFFFFFu;
+    uint8_t x = 0, y = 0;
+    nk_touch_controls_sample(tc, &b, &x, &y);
+    if (b != buttons || x != lx || y != ly) {
+        printf("[INPUT_SETTINGS_TEST] touch: %s: got 0x%x %u,%u, expected 0x%x %u,%u\n", what,
+               (unsigned)b, (unsigned)x, (unsigned)y, (unsigned)buttons, (unsigned)lx, (unsigned)ly);
+    }
+    assert(b == buttons && x == lx && y == ly);
+}
+
+static void test_touch_controls(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 14: touch-to-PSP controls mapping (#3444 stage 5)\n");
+    NkTouchControls tc;
+    /* A 16:9 window, the PSP screen's shape, and a 2400 x 1080 phone in landscape. */
+    const float wide = 1920.0f / 1080.0f, psp = 480.0f / 272.0f, phone = 2400.0f / 1080.0f;
+    const uint32_t cross = NK_PSP_BTN_CROSS_BIT, circle = NK_PSP_BTN_CIRCLE_BIT;
+    const uint32_t triangle = NK_PSP_BTN_TRIANGLE_BIT;
+
+    nk_touch_controls_init(&tc);
+    touch_expect(&tc, 0u, 128, 128, "no finger");
+    /* No controls at all: nothing is written, and the sample is the idle one. */
+    nk_touch_controls_init(NULL);
+    nk_touch_controls_finger_down(NULL, 1, 0.5f, 0.5f, wide);
+    nk_touch_controls_finger_motion(NULL, 1, 0.5f, 0.5f, wide);
+    nk_touch_controls_finger_up(NULL, 1);
+    touch_expect(NULL, 0u, 128, 128, "no controls");
+
+    /* Each zone at its middle, and the D-pad's eight sectors, on a 16:9 window. */
+    struct { float x; float y; uint32_t bit; const char *name; } cases[] = {
+        { touch_from_left(wide, 0.15f), 0.09f, NK_PSP_BTN_LTRIGGER_BIT, "L" },
+        { touch_from_right(wide, 0.15f), 0.09f, NK_PSP_BTN_RTRIGGER_BIT, "R" },
+        { touch_from_middle(wide, -0.13f), 0.91f, NK_PSP_BTN_SELECT_BIT, "Select" },
+        { touch_from_middle(wide, 0.13f), 0.91f, NK_PSP_BTN_START_BIT, "Start" },
+        { touch_from_right(wide, 0.26f), 0.41f, triangle, "Triangle" },
+        { touch_from_right(wide, 0.11f), 0.56f, circle, "Circle" },
+        { touch_from_right(wide, 0.26f), 0.71f, cross, "Cross" },
+        { touch_from_right(wide, 0.41f), 0.56f, NK_PSP_BTN_SQUARE_BIT, "Square" },
+        { touch_from_left(wide, 0.26f), 0.37f, NK_PSP_BTN_UP_BIT, "D-pad up" },
+        { touch_from_left(wide, 0.26f), 0.53f, NK_PSP_BTN_DOWN_BIT, "D-pad down" },
+        { touch_from_left(wide, 0.18f), 0.45f, NK_PSP_BTN_LEFT_BIT, "D-pad left" },
+        { touch_from_left(wide, 0.34f), 0.45f, NK_PSP_BTN_RIGHT_BIT, "D-pad right" },
+        { touch_from_left(wide, 0.32f), 0.39f, NK_PSP_BTN_UP_BIT | NK_PSP_BTN_RIGHT_BIT, "D-pad up-right" },
+        { touch_from_left(wide, 0.20f), 0.51f, NK_PSP_BTN_DOWN_BIT | NK_PSP_BTN_LEFT_BIT, "D-pad down-left" },
+        /* 20 degrees off up is still up; 25 degrees is the diagonal (the border is 22.5). */
+        { touch_from_left(wide, 0.26f + 0.0364f), 0.35f, NK_PSP_BTN_UP_BIT, "D-pad 20 degrees" },
+        { touch_from_left(wide, 0.26f + 0.0466f), 0.35f, NK_PSP_BTN_UP_BIT | NK_PSP_BTN_RIGHT_BIT, "D-pad 25 degrees" },
+        { touch_from_left(wide, 0.26f), 0.45f, 0u, "D-pad middle" },
+        { 0.50f, 0.50f, 0u, "the screen's middle" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        nk_touch_controls_finger_down(&tc, 100 + (int64_t)i, cases[i].x, cases[i].y, wide);
+        touch_expect(&tc, cases[i].bit, 128, 128, cases[i].name);
+        nk_touch_controls_finger_up(&tc, 100 + (int64_t)i);
+        touch_expect(&tc, 0u, 128, 128, "after the UP");
+    }
+
+    /* The stick: 0.4 of the zone's radius (0.14 heights) is 179 right and 77 left (128 is
+     * the middle, and the low side has one step more), and a drag past the ring stays at the
+     * edge. A stick finger dragged over another zone still presses nothing. */
+    {
+        const float sx = 0.26f, sy = 0.78f, d = 0.4f * 0.14f;
+        nk_touch_controls_finger_down(&tc, 1, touch_from_left(wide, sx), sy, wide);
+        touch_expect(&tc, 0u, 128, 128, "stick finger at the middle");
+        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx + d), sy + d, wide);
+        touch_expect(&tc, 0u, 179, 179, "stick 0.4 right and down");
+        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx - d), sy - d, wide);
+        touch_expect(&tc, 0u, 77, 77, "stick 0.4 left and up");
+        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx + 0.3f), sy + 0.2f, wide);
+        touch_expect(&tc, 0u, 255, 255, "stick past the ring, right and down");
+        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx - 0.24f), sy, wide);
+        touch_expect(&tc, 0u, 0, 128, "stick past the ring, left");
+        /* Up into the D-pad's zone: the stick is pushed up, and no D-pad button is pressed. */
+        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx), 0.39f, wide);
+        touch_expect(&tc, 0u, 128, 0, "stick dragged up over the D-pad");
+        nk_touch_controls_finger_up(&tc, 1);
+        touch_expect(&tc, 0u, 128, 128, "stick finger lifted");
+    }
+
+    /* The window's shape (S1): on a 2400 x 1080 phone a 45-degree drag is 45 degrees on the
+     * stick, the right-hand zones stay at their distance from the right edge, and a zone is
+     * round in pixels. */
+    {
+        const float d = 0.4f * 0.14f;   /* in heights: 60.48 px each way on 1080 px */
+        nk_touch_controls_finger_down(&tc, 2, touch_from_left(phone, 0.26f), 0.78f, phone);
+        nk_touch_controls_finger_motion(&tc, 2, touch_from_left(phone, 0.26f + d), 0.78f - d, phone);
+        touch_expect(&tc, 0u, 179, 77, "a 45-degree drag on 2400 x 1080");
+        nk_touch_controls_finger_up(&tc, 2);
+        nk_touch_controls_finger_down(&tc, 3, touch_from_right(phone, 0.26f), 0.71f, phone);
+        touch_expect(&tc, cross, 128, 128, "Cross on 2400 x 1080");
+        nk_touch_controls_finger_up(&tc, 3);
+        /* 100 px left of Cross's middle is past its 81 px radius. */
+        nk_touch_controls_finger_down(&tc, 4, touch_from_right(phone, 0.26f) - 100.0f / 2400.0f,
+                                      0.71f, phone);
+        touch_expect(&tc, 0u, 128, 128, "100 px left of Cross on 2400 x 1080");
+        nk_touch_controls_finger_up(&tc, 4);
+        /* An aspect that is not above 0 is the PSP screen's. */
+        nk_touch_controls_finger_down(&tc, 5, touch_from_right(psp, 0.26f), 0.71f, 0.0f);
+        touch_expect(&tc, cross, 128, 128, "Cross with no aspect");
+        nk_touch_controls_finger_up(&tc, 5);
+    }
+
+    /* Several fingers at once: the stick, Cross and R; then the Cross finger slides off. */
+    nk_touch_controls_finger_down(&tc, 10, touch_from_left(wide, 0.26f), 0.78f, wide);
+    nk_touch_controls_finger_down(&tc, 11, touch_from_right(wide, 0.26f), 0.71f, wide);
+    nk_touch_controls_finger_down(&tc, 12, touch_from_right(wide, 0.15f), 0.09f, wide);
+    nk_touch_controls_finger_motion(&tc, 10, touch_from_left(wide, 0.56f), 0.48f, wide);
+    touch_expect(&tc, cross | NK_PSP_BTN_RTRIGGER_BIT, 255, 0, "stick, Cross and R together");
+    nk_touch_controls_finger_motion(&tc, 11, 0.50f, 0.50f, wide);
+    touch_expect(&tc, NK_PSP_BTN_RTRIGGER_BIT, 255, 0, "the Cross finger slid off");
+    nk_touch_controls_init(&tc);
+    touch_expect(&tc, 0u, 128, 128, "init lets go of every finger");
+
+    /* A second finger in the stick zone is not the stick and presses nothing; once the stick
+     * finger lifts, the next finger to go down there is the stick. */
+    {
+        const float d = 0.4f * 0.14f;
+        nk_touch_controls_finger_down(&tc, 20, touch_from_left(wide, 0.26f), 0.78f, wide);
+        nk_touch_controls_finger_motion(&tc, 20, touch_from_left(wide, 0.26f + d), 0.78f, wide);
+        nk_touch_controls_finger_down(&tc, 21, touch_from_left(wide, 0.26f - d), 0.78f, wide);
+        touch_expect(&tc, 0u, 179, 128, "a second finger in the stick zone");
+        nk_touch_controls_finger_motion(&tc, 21, touch_from_left(wide, 0.26f - 2.0f * d), 0.78f, wide);
+        touch_expect(&tc, 0u, 179, 128, "the second finger moved");
+        nk_touch_controls_finger_up(&tc, 20);
+        touch_expect(&tc, 0u, 128, 128, "the stick finger lifted, the second still down");
+        nk_touch_controls_finger_down(&tc, 22, touch_from_left(wide, 0.26f - d), 0.78f, wide);
+        touch_expect(&tc, 0u, 77, 128, "a new finger takes the free stick");
+        nk_touch_controls_init(&tc);
+    }
+
+    /* A stick finger whose id goes down again (its UP was lost) is the stick again (W3), and
+     * a button finger's DOWN anew presses only what is under it now. */
+    {
+        const float d = 0.4f * 0.14f;
+        nk_touch_controls_finger_down(&tc, 30, touch_from_left(wide, 0.26f), 0.78f, wide);
+        nk_touch_controls_finger_motion(&tc, 30, touch_from_left(wide, 0.26f + d), 0.78f, wide);
+        touch_expect(&tc, 0u, 179, 128, "stick finger before its DOWN anew");
+        nk_touch_controls_finger_down(&tc, 30, touch_from_left(wide, 0.26f - d), 0.78f, wide);
+        touch_expect(&tc, 0u, 77, 128, "stick finger after its DOWN anew");
+        nk_touch_controls_finger_down(&tc, 31, touch_from_right(wide, 0.26f), 0.71f, wide);
+        nk_touch_controls_finger_down(&tc, 31, touch_from_right(wide, 0.11f), 0.56f, wide);
+        touch_expect(&tc, circle, 77, 128, "a Cross finger down anew on Circle");
+        nk_touch_controls_init(&tc);
+    }
+
+    /* Ten fingers are tracked; an eleventh is ignored and takes no finger's slot, and its UP
+     * lets go of nothing. Once a finger lifts, a new one is tracked again. */
+    {
+        nk_touch_controls_finger_down(&tc, 40, touch_from_right(wide, 0.26f), 0.71f, wide);
+        for (int64_t id = 41; id < 49; id++) {
+            nk_touch_controls_finger_down(&tc, id, 0.50f, 0.50f, wide);
+        }
+        nk_touch_controls_finger_down(&tc, 49, touch_from_right(wide, 0.11f), 0.56f, wide);
+        touch_expect(&tc, cross | circle, 128, 128, "ten fingers");
+        nk_touch_controls_finger_down(&tc, 50, touch_from_right(wide, 0.26f), 0.41f, wide);
+        touch_expect(&tc, cross | circle, 128, 128, "an eleventh finger");
+        nk_touch_controls_finger_motion(&tc, 50, touch_from_right(wide, 0.41f), 0.56f, wide);
+        nk_touch_controls_finger_up(&tc, 50);
+        touch_expect(&tc, cross | circle, 128, 128, "the eleventh finger moved and lifted");
+        nk_touch_controls_finger_up(&tc, 40);
+        touch_expect(&tc, circle, 128, 128, "the Cross finger lifted");
+        nk_touch_controls_finger_down(&tc, 51, touch_from_right(wide, 0.26f), 0.41f, wide);
+        touch_expect(&tc, circle | triangle, 128, 128, "a finger after one lifted");
+        nk_touch_controls_init(&tc);
+    }
+    printf("[INPUT_SETTINGS_TEST] Subtest 14 PASSED!\n");
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -1798,6 +1974,7 @@ int main(void) {
     test_stick_keys_and_saving();
     test_per_title_rebind_persists();
     test_binding_glyphs();
+    test_touch_controls();
 
     native_test_assert_real_config_untouched();
 
