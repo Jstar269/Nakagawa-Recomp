@@ -323,7 +323,7 @@ class TestReleaseManifest(unittest.TestCase):
         self._check_manifest_integrity(data, git_tracked)
 
     def _check_manifest_integrity(self, data: dict, git_tracked: set[str] | None) -> None:
-        components = data.get("components")
+        components = data.get("components") or []
         self.assertTrue(components, "release manifest has no components to check")
         # A materialized public-safe export keeps the full manifest but not the
         # profile-excluded component files; skip exactly those entries and hold
