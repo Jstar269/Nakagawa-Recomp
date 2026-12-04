@@ -24,9 +24,9 @@ Classes are listed strongest first. A path takes the first class whose source na
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 196 | 88 |
+| `ppsspp-derived` | 197 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 403 | 187 |
+| `synthetic` | 402 | 187 |
 | `unverified` | 62 | 22 |
 | total | 725 | 374 |
 
@@ -249,7 +249,7 @@ a title that translates none has generated code unchanged.
 | `0x37295ed8` | `sceMpegRingbufferConstruct` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x37431849` | `sceKernelTryLockLwMutex_600` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0x37fb5c42` | `sceKernelGetGPI` | kernel_utils | `synthetic` | HLE selftest dispatch |
-| `0x383f7bcc` | `sceKernelTerminateDeleteThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
+| `0x383f7bcc` | `sceKernelTerminateDeleteThread` | kernel_thread | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x38553111` | `sceAudioSRCChReserve` | audio | `hardware-measured` | PSP oracle PSP-HLE-AUDIO-SRC-001 |
 | `0x39461b4d` | `sceRegFlushRegistry` | system | `synthetic` | HLE selftest dispatch |
 | `0x39810265` | `sceKernelReferVplStatus` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |

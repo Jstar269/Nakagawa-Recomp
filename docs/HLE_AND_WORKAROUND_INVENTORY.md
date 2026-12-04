@@ -986,8 +986,10 @@ Semantic handler census: **652** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/intr/releasesub.expected and enablesub.expected at f573fe8c (the code for every line and VBLANK sub-interrupt -2 to 69; NOTFOUND_HANDLER for a number never registered, released or NULL-registered; Release clears the enable state)
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes
 - **`h_ReleaseWaitThread`** (`sceKernel`): `sceKernelReleaseWaitThread` (0x2c34e053)
-  - Limitation: the cited cell covers releasing one blocked target and the waiter's WAIT_RELEASE result; self/UID-zero targets, already-finished targets, and multiple-waiter ordering are not established; a DelayThread wait is released with WAIT_RELEASE as PPSSPP does (PPSSPP-derived, not PSP-measured), and a ready, dormant or runtime-internally delayed target stops by name
+  - Limitation: the cited cells cover releasing one blocked target and the waiter's WAIT_RELEASE result, and NOT_WAIT for a dormant target; multiple-waiter ordering is not established; a DelayThread wait is released with WAIT_RELEASE, and a ready or runtime-internally delayed target answers NOT_WAIT, as PPSSPP does (PPSSPP-derived, not PSP-measured); the thread an interrupt handler interrupted stops by name
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B3-01: ReleaseWaitThread wakes a blocked target with WAIT_RELEASE)
+  - Evidence: PSPAutotests tests/threads/threads/release.expected at e614d1e0 (a thread that exited and one never started answer 0x800201a6)
+  - Evidence: tests/native/hle_thread_selftest.c:test_cancel_release_wake_results
 - **`h_ResumeDispatchThread`** (`sceKernel`): `sceKernelResumeDispatchThread` (0x27e22ec2)
   - Limitation: Resume with the token 1 is measured; other token values are not (#341)
   - Evidence: PSPAutotests tests/threads/scheduling/dispatch.expected (Resume with the token answers 0; with interrupts suspended 0x80020066)
@@ -1081,11 +1083,11 @@ Semantic handler census: **652** handlers across **30** API families, covering *
   - Evidence: PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured values
   - Evidence: tests/native/hle_thread_selftest.c:test_unregistered_batch_sysclock_wide
 - **`h_TerminateDeleteThread`** (`sceKernel`): `sceKernelTerminateDeleteThread` (0x383f7bcc)
-  - Limitation: as sceKernelTerminateThread; the release of the thread's stack partition is not observed by any cell (#341)
+  - Limitation: as sceKernelTerminateThread, except that from an interrupt handler a thread the handler did not interrupt is stopped and deleted whatever the SDK version (PPSSPP-derived, not PSP-measured), and the call stops by name with SDK 3.08 or later and dispatch disabled; the release of the thread's stack partition is not observed by any cell (#341)
   - Evidence: PSPAutotests tests/threads/threads/terminate.expected (sceKernelTerminateDeleteThread: created, ready, finished, suspended and waiting threads 0; 0 and the current thread 0x80020197; the id answers 0x80020198 afterwards)
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_terminate_waiting_thread
 - **`h_TerminateThread`** (`sceKernel`): `sceKernelTerminateThread` (0x616403ba)
-  - Limitation: the recorded thread states and the waiter's wake code are reproduced; terminating a thread that holds a mutex or is blocked inside an HLE I/O wait is not measured (#341); from an interrupt handler the call answers ILLEGAL_CONTEXT for a compiled SDK version of 3.08 or later (PPSSPP-derived, not PSP-measured) and stops by name for an earlier one
+  - Limitation: the recorded thread states and the waiter's wake code are reproduced; terminating a thread that holds a mutex or is blocked inside an HLE I/O wait is not measured (#341); from an interrupt handler the call answers ILLEGAL_CONTEXT for a compiled SDK version of 3.08 or later and, for an earlier one, stops a thread the handler did not interrupt (PPSSPP-derived, not PSP-measured); the interrupted thread itself stops by name
   - Evidence: PSPAutotests tests/threads/threads/terminate.expected (unknown and deleted ids 0x80020198; 0 and the current thread 0x80020197; created and finished threads 0x800201a2; ready, suspended and waiting threads 0; a thread waiting for the end wakes with 0x800201ac)
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_terminate_waiting_thread
 - **`h_TryAllocateFpl`** (`sceKernel`): `sceKernelTryAllocateFpl` (0x623ae665)

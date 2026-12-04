@@ -30797,16 +30797,20 @@ static void test_cancel_release_wake_results(void) {
 
     /* ---- ReleaseWaitThread of a live thread that is not waiting ----------------------
      * PSP-B3-01 measures a waiter, the caller and a deleted thread. A live thread that is
-     * ready, dormant or in a delay the runtime takes inside another call (no guest_delay) is
-     * none of those: it stops by name and keeps its state, and only a uid no live thread
-     * holds answers UNKNOWN_THID.
+     * not waiting answers NOT_WAIT (0x800201A6) and keeps its state: dormant is PSP-recorded
+     * (PSPAutotests e614d1e0 tests/threads/threads/release.expected, "Not waiting" and "Not
+     * started"); ready, ready and suspended, and a delay the runtime takes inside another call
+     * (no guest_delay) are PPSSPP-derived, not PSP-measured. Only a uid no live thread holds
+     * answers UNKNOWN_THID.
      * MUTANT: return UNKNOWN_THID whenever the wake fails -- a live thread reads as deleted.
      * MUTANT: drop the guest_delay test in sched_release_thread_delay -- a runtime-internal
-     *   delay is cut short. */
+     *   delay is cut short.
+     * MUTANT: answer NOT_WAIT for any live state -- the interrupted thread below no longer
+     *   stops by name. */
     {
-        static const struct { int state; const char *what; } cells[] = {
-            { TH_READY, "ready" }, { TH_DORMANT, "dormant" },
-            { TH_WAIT_DELAY, "runtime-internal delayed" },
+        static const struct { int state; int suspended; const char *what; } cells[] = {
+            { TH_READY, 0, "ready" }, { TH_READY, 1, "ready and suspended" },
+            { TH_DORMANT, 0, "dormant" }, { TH_WAIT_DELAY, 0, "runtime-internal delayed" },
         };
         for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
             reset_fixture();
@@ -30814,16 +30818,19 @@ static void test_cancel_release_wake_results(void) {
             TCB *main_t = fixture_thread(0x1e3u, TH_RUNNING, 32);
             main_t->started = 1;
             TCB *target = fixture_thread(0x1e4u, cells[i].state, 40);
+            target->started = cells[i].state != TH_DORMANT;
+            target->suspended = cells[i].suspended;
             s_cur = (int)(main_t - s_tcb);
             const uint32_t stops_before = sr_hle_test_unmodelled_stops();
             memset(&cpu, 0, sizeof cpu);
             cpu.r[4] = target->uid;
             snprintf(msg, sizeof msg,
-                     "ReleaseWaitThread of a live %s thread stops by name, not UNKNOWN_THID",
+                     "ReleaseWaitThread of a live %s thread answers NOT_WAIT and leaves it as it was",
                      cells[i].what);
-            expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-                       sr_hle_test_unmodelled_stops() == stops_before + 1u &&
-                       target->state == cells[i].state,
+            expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == 0x800201a6u &&
+                       sr_hle_test_unmodelled_stops() == stops_before &&
+                       target->state == cells[i].state &&
+                       target->suspended == cells[i].suspended && !target->wake_result_valid,
                    msg);
             memset(&cpu, 0, sizeof cpu);
             cpu.r[4] = 0x1e5u;
@@ -30831,10 +30838,29 @@ static void test_cancel_release_wake_results(void) {
                      "ReleaseWaitThread of a uid no live thread holds answers UNKNOWN_THID (%s cell)",
                      cells[i].what);
             expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == 0x80020198u &&
-                       sr_hle_test_unmodelled_stops() == stops_before + 1u,
+                       sr_hle_test_unmodelled_stops() == stops_before,
                    msg);
             s_cur = -1;
         }
+    }
+    /* The kept stop: from an interrupt handler, the thread it interrupted is RUNNING (s_cur is
+     * -1 there, as deliver_vblank leaves it); no source covers it, so it stops by name. */
+    {
+        reset_fixture();
+        sr_hle_init();
+        TCB *interrupted = fixture_thread(0x1e3u, TH_RUNNING, 32);
+        interrupted->started = 1;
+        s_cur = -1;
+        s_servicing_interrupts = 1;
+        const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = interrupted->uid;
+        const uint32_t rc = sr_syscall(&cpu, NID_WCR_RELEASE_WAIT);
+        s_servicing_interrupts = 0;
+        expect(rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+                   sr_hle_test_unmodelled_stops() == stops_before + 1u &&
+                   interrupted->state == TH_RUNNING,
+               "ReleaseWaitThread of the interrupted thread from its handler stops by name");
     }
 }
 
@@ -30885,45 +30911,223 @@ static void rv_end(TCB *t) {
 }
 
 /* ---- TerminateThread and TerminateDeleteThread from an interrupt handler -----------
- * PPSSPP-derived, not PSP-measured: TerminateThread answers ILLEGAL_CONTEXT there with a
- * compiled SDK version of 3.08 or later. An earlier SDK, and TerminateDeleteThread (which
- * PPSSPP lets through), are unmeasured and stop by name; the target is never touched.
+ * PPSSPP-derived, not PSP-measured (no PSP measurement covers either call there):
+ * TerminateThread answers ILLEGAL_CONTEXT with a compiled SDK version of 3.08 or later; with
+ * an earlier SDK, and TerminateDeleteThread with any SDK, a thread the handler did not
+ * interrupt is stopped (and deleted) as from a thread, thread 0 answers ILLEGAL_THID and a
+ * stopped target DORMANT (TerminateThread). TerminateDeleteThread with SDK 3.08 or later and
+ * dispatch disabled stays a named stop. The handler runs with s_cur at -1 on another
+ * coroutine than the target's, as deliver_vblank does.
  * MUTANT: answer ILLEGAL_CONTEXT whatever the SDK version -- the pre-3.08 call no longer
- *   stops by name. MUTANT: drop the interrupt test in h_TerminateDeleteThread -- the call
- *   reaches the scheduler's silent ILLEGAL_CONTEXT. */
+ *   stops its target. MUTANT: restore the scheduler's blanket interrupt refusal -- no target
+ *   is stopped. MUTANT: drop the dispatch test -- the dispatch-disabled cell deletes. */
 extern uint32_t g_sdk_version;
+enum { TI_ILLEGAL_CONTEXT, TI_STOP, TI_TERMINATED, TI_DELETED, TI_ILLEGAL_THID, TI_DORMANT };
 static void test_terminate_from_interrupt_handler(void) {
     const uint32_t saved_sdk = g_sdk_version;
+    static const struct {
+        uint32_t nid; uint32_t sdk; int dispatch_off; int dormant; int zero; int want;
+        const char *what;
+    } cells[] = {
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x06060010u, 0, 0, 0, TI_ILLEGAL_CONTEXT,
+          "TerminateThread, SDK 6.60" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03080000u, 0, 0, 0, TI_ILLEGAL_CONTEXT,
+          "TerminateThread, SDK 3.08" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 0, 0, 0, TI_TERMINATED,
+          "TerminateThread, SDK 3.07" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0u, 0, 0, 0, TI_TERMINATED,
+          "TerminateThread, no SDK version" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 1, 0, 0, TI_TERMINATED,
+          "TerminateThread, SDK 3.07, dispatch disabled" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 0, 1, 0, TI_DORMANT,
+          "TerminateThread, SDK 3.07, dormant target" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 0, 0, 1, TI_ILLEGAL_THID,
+          "TerminateThread, SDK 3.07, thread 0" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 0, 0, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 6.60" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x03070000u, 0, 0, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 3.07" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 0, 1, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 6.60, dormant target" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x03070000u, 1, 0, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 3.07, dispatch disabled" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 1, 0, 0, TI_STOP,
+          "TerminateDeleteThread, SDK 6.60, dispatch disabled" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 0, 0, 1, TI_ILLEGAL_THID,
+          "TerminateDeleteThread, SDK 6.60, thread 0" },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        char msg[224];
+        TCB *self = wsv_begin();
+        const int self_idx = s_cur;
+        const int start_state = cells[i].dormant ? TH_DORMANT : TH_READY;
+        TCB *target = fixture_thread(0x1e6u, start_state, 40);
+        target->started = !cells[i].dormant;
+        g_sdk_version = cells[i].sdk;
+        const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+        if (cells[i].dispatch_off) s_dispatch_enabled = 0;
+        s_cur = -1;                     /* as deliver_vblank leaves it */
+        s_servicing_interrupts = 1;
+        const uint32_t rc = b1_call(cells[i].nid, cells[i].zero ? 0u : target->uid, 0u, 0u, 0u);
+        s_servicing_interrupts = 0;
+        s_cur = self_idx;
+        s_dispatch_enabled = 1;
+        const int stopped = sr_hle_test_unmodelled_stops() != stops_before;
+        int ok = 0;
+        switch (cells[i].want) {
+            case TI_ILLEGAL_CONTEXT:
+                ok = !stopped && rc == 0x80020064u && target->state == TH_READY && !target->deleted;
+                break;
+            case TI_STOP:
+                ok = sr_hle_test_unmodelled_stops() == stops_before + 1u &&
+                     rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED && target->state == TH_READY &&
+                     !target->deleted;
+                break;
+            case TI_TERMINATED:
+                ok = !stopped && rc == 0u && target->state == TH_DORMANT && !target->deleted &&
+                     (uint32_t)target->exit_status == 0x800201acu;
+                break;
+            case TI_DELETED:
+                ok = !stopped && rc == 0u && target->deleted &&
+                     b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x1e6u, 0u, 0u, 0u) ==
+                         0x80020198u;
+                break;
+            case TI_ILLEGAL_THID:
+                ok = !stopped && rc == 0x80020197u && target->state == start_state &&
+                     !target->deleted;
+                break;
+            case TI_DORMANT:
+                ok = !stopped && rc == 0x800201a2u && target->state == TH_DORMANT &&
+                     !target->deleted;
+                break;
+        }
+        snprintf(msg, sizeof msg, "%s from an interrupt handler (rc 0x%08x, state %d, deleted %d)",
+                 cells[i].what, rc, target->state, target->deleted);
+        expect(ok, msg);
+        expect(self->state == TH_RUNNING, "the interrupted caller keeps running");
+        s_cur = -1;
+    }
+    g_sdk_version = saved_sdk;
+}
+
+/* ---- The thread an interrupt handler interrupted cannot be terminated from it -------
+ * The handler runs on that thread's own host coroutine with s_cur at -1. Terminating or
+ * deleting it there would destroy the running stack (v0.0.3 did), so every SDK version of
+ * TerminateThread before 3.08 and of TerminateDeleteThread stops by name, and the thread keeps
+ * its coroutine, state and object. TerminateThread with SDK 3.08 or later answers
+ * ILLEGAL_CONTEXT first, as for any target.
+ * MUTANT: drop the coroutine test in sched_terminate_thread's interrupt guard -- the handler's
+ *   own coroutine is destroyed (the run faults or the thread reads dormant). */
+static SrCoro  *s_tiself_main;
+static uint32_t s_tiself_nid;
+static uint32_t s_tiself_rc;
+static uint32_t s_tiself_stops;
+static void tiself_body(void *arg) {
+    TCB *t = (TCB *)arg;
+    const int save_cur = s_cur;
+    s_cur = -1;                         /* as deliver_vblank does */
+    s_servicing_interrupts = 1;         /* as scheduler_service_pending does */
+    const uint32_t before = sr_hle_test_unmodelled_stops();
+    s_tiself_rc = b1_call(s_tiself_nid, t->uid, 0u, 0u, 0u);
+    s_tiself_stops = sr_hle_test_unmodelled_stops() - before;
+    s_servicing_interrupts = 0;
+    s_cur = save_cur;
+    sr_coro_switch(s_tiself_main);
+}
+static void test_terminate_interrupted_thread_from_its_handler(void) {
+    const uint32_t saved_sdk = g_sdk_version;
     static const struct { uint32_t nid; uint32_t sdk; int stops; const char *what; } cells[] = {
-        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x06060010u, 0, "TerminateThread, SDK 6.60" },
-        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03080000u, 0, "TerminateThread, SDK 3.08" },
         { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 1, "TerminateThread, SDK 3.07" },
-        { NID_SCE_KERNEL_TERMINATE_THREAD, 0u, 1, "TerminateThread, no SDK version" },
-        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 1, "TerminateDeleteThread" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x06060010u, 0, "TerminateThread, SDK 6.60" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x03070000u, 1, "TerminateDeleteThread, SDK 3.07" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 1, "TerminateDeleteThread, SDK 6.60" },
     };
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
         char msg[192];
         TCB *self = wsv_begin();
-        TCB *target = fixture_thread(0x1e6u, TH_READY, 40);
-        target->started = 1;
+        self->state = TH_READY;
+        TCB *t = fixture_thread(0x1e7u, TH_RUNNING, 30);
+        t->started = 1;
         g_sdk_version = cells[i].sdk;
-        const uint32_t stops_before = sr_hle_test_unmodelled_stops();
-        s_servicing_interrupts = 1;
-        const uint32_t rc = b1_call(cells[i].nid, target->uid, 0u, 0u, 0u);
-        s_servicing_interrupts = 0;
-        const int stopped = sr_hle_test_unmodelled_stops() == stops_before + 1u;
-        snprintf(msg, sizeof msg, "%s from an interrupt handler %s", cells[i].what,
-                 cells[i].stops ? "stops by name" : "answers ILLEGAL_CONTEXT");
-        expect(cells[i].stops ? (stopped && rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED)
-                              : (!stopped && rc == 0x80020064u),
+        s_tiself_main = sr_coro_current();
+        s_tiself_nid = cells[i].nid;
+        s_tiself_rc = 0xffffffffu;
+        s_tiself_stops = 0xffffffffu;
+        t->coro = sr_coro_create(tiself_body, t, (size_t)1 << 20);
+        expect(t->coro != NULL, "interrupted-thread fixture coroutine created");
+        if (!t->coro) { g_sdk_version = saved_sdk; return; }
+        SrCoro *coro = t->coro;
+        s_cur = (int)(t - s_tcb);
+        sr_coro_switch(coro);
+        s_cur = -1;
+        snprintf(msg, sizeof msg, "%s of the interrupted thread from its handler %s (rc 0x%08x)",
+                 cells[i].what, cells[i].stops ? "stops by name" : "answers ILLEGAL_CONTEXT",
+                 s_tiself_rc);
+        expect(cells[i].stops ? (s_tiself_stops == 1u && s_tiself_rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED)
+                              : (s_tiself_stops == 0u && s_tiself_rc == 0x80020064u),
                msg);
-        snprintf(msg, sizeof msg, "%s from an interrupt handler leaves its target ready",
+        snprintf(msg, sizeof msg, "%s: the interrupted thread keeps its coroutine, state and object",
                  cells[i].what);
-        expect(target->state == TH_READY && !target->deleted, msg);
+        expect(t->coro == coro && t->state == TH_RUNNING && !t->deleted &&
+                   !t->resources_released,
+               msg);
+        sr_coro_destroy(coro);
+        t->coro = NULL;
+        (void)self;
+    }
+    g_sdk_version = saved_sdk;
+}
+
+/* ---- TerminateDeleteThread of a waiter from an interrupt leaves nothing behind -------
+ * The same call from a thread and from an interrupt handler: a thread blocked in WaitSema is
+ * stopped and deleted; its joiner wakes with THREAD_TERMINATED; the semaphore has no waiter
+ * left (a later signal raises its count instead of handing it to the deleted thread); the
+ * thread's coroutine is gone and its uid resolves to nothing. PPSSPP-derived, not
+ * PSP-measured, from an interrupt (PSP-recorded from a thread: PSPAutotests
+ * tests/threads/threads/terminate.expected "Waiting: 00000000", joiner 800201ac).
+ * MUTANT: skip sched_release_thread_resources / sched_wait_abandon_owner on the interrupt
+ *   path -- the semaphore keeps a deleted waiter. */
+static void test_terminate_delete_waiter_from_interrupt_leaves_nothing(void) {
+    for (int intr = 0; intr <= 1; intr++) {
+        const char *ctx = intr ? "from an interrupt handler" : "from a thread";
+        char msg[224];
+        TCB *self = wsv_begin();
+        const int self_idx = s_cur;
+        uint32_t sema = wsv_create(0, 1);
+        RvCall wc = { NID_CNW_WAIT_SEMA, { sema, 1u, 0u, 0u }, 0u, 0 };
+        TCB *w = rv_spawn(&wc, 0x1f1u, 40);
+        RvCall jc = { NID_CNW_WAIT_THREAD_END, { 0x1f1u, 0u, 0u, 0u }, 0u, 0 };
+        TCB *j = rv_spawn(&jc, 0x1f2u, 40);
+        snprintf(msg, sizeof msg, "%s: the waiter and its joiner blocked", ctx);
+        expect(!wc.returned && w->state == TH_WAIT_OBJ && !jc.returned && j->state == TH_WAIT_OBJ,
+               msg);
+        uint32_t rc;
+        if (intr) {
+            s_cur = -1;
+            s_servicing_interrupts = 1;
+            rc = b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, w->uid, 0u, 0u, 0u);
+            s_servicing_interrupts = 0;
+            s_cur = self_idx;
+        } else {
+            rc = b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, w->uid, 0u, 0u, 0u);
+        }
+        snprintf(msg, sizeof msg, "%s: TerminateDeleteThread of the waiter returns 0 and deletes it, "
+                 "with its coroutine", ctx);
+        expect(rc == 0u && w->deleted && w->coro == NULL && w->wait_obj == 0u && !wc.returned, msg);
+        snprintf(msg, sizeof msg, "%s: the deleted waiter's uid resolves to nothing", ctx);
+        expect(b1_call(NID_WCR_RELEASE_WAIT, 0x1f1u, 0u, 0u, 0u) == 0x80020198u, msg);
+        snprintf(msg, sizeof msg, "%s: the semaphore keeps no waiter: a signal raises its count", ctx);
+        expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u) == 0u && wsv_count(sema) == 1, msg);
+        snprintf(msg, sizeof msg, "%s: the joiner is ready", ctx);
+        expect(j->state == TH_READY, msg);
+        rv_resume(j);
+        snprintf(msg, sizeof msg, "%s: the joiner wakes with THREAD_TERMINATED (0x%08x)", ctx, jc.ret);
+        expect(jc.returned && jc.ret == 0x800201acu, msg);
+        rv_end(j);
+        wsv_delete(sema);
         (void)self;
         s_cur = -1;
     }
-    g_sdk_version = saved_sdk;
 }
 
 /* ---- A timed WaitSema[CB] that gets its count writes the time it had left ----------
@@ -77615,6 +77819,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_hle_liveness_queue_full_empty();
     test_cancel_release_wake_results();
     test_terminate_from_interrupt_handler();
+    test_terminate_interrupted_thread_from_its_handler();
+    test_terminate_delete_waiter_from_interrupt_leaves_nothing();
     test_sema_timed_wait_writes_time_left();
     test_lwmutex_waiter_order();
     test_lwmutex_delete_schedules_released_waiter(18); /* stronger */
