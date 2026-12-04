@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Callable, Iterator, Optional
@@ -207,20 +209,57 @@ class PreparationBusyError(RuntimeError):
 
 @contextmanager
 def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
-    """Hold an exclusive per-title promotion lock file in ``games_root``."""
+    """Hold a non-blocking OS-level promotion lock for ``disc_id`` in ``games_root``.
+
+    The lock file is left in place on release so another writer cannot lock a
+    newly created file while a holder still owns the old one; the OS releases
+    the lock automatically if the holding process terminates unexpectedly.
+    """
     lock_path = games_root / f".promote_{disc_id}.lock"
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-    try:
-        fd = os.open(lock_path, flags, 0o600)
-    except FileExistsError as exc:
-        raise PreparationBusyError(
-            f"Another preparation is already promoting files for {disc_id}."
-        ) from exc
-    try:
-        os.close(fd)
-        yield lock_path
-    finally:
-        lock_path.unlink(missing_ok=True)
+    if lock_path.is_symlink() or getattr(lock_path, "is_junction", lambda: False)():
+        raise ValueError(
+            f"The promotion lock file for {disc_id} is a link; refusing to follow it."
+        )
+    with lock_path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise PreparationBusyError(
+                        f"Another preparation is already promoting files for {disc_id}."
+                    ) from exc
+                raise
+            try:
+                yield lock_path
+            finally:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise PreparationBusyError(
+                        f"Another preparation is already promoting files for {disc_id}."
+                    ) from exc
+                raise
+            try:
+                yield lock_path
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 #: The file in the per-title folder that records which build of the executable

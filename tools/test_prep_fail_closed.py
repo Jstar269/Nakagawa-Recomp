@@ -679,13 +679,36 @@ class TransactionHardeningTests(PreparationFailClosedCase):
         self.assertFalse((target_dir / "marker.bin").exists())
         self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
         self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
-        self.assertEqual(list(self.dest_root.glob(".promote_*.lock")), [])
+        lock_file = self.dest_root / f".promote_{RAW_ISO}.lock"
+        self.assertTrue(lock_file.is_file())
 
-        # After the first promotion finishes, its lock is released and a new run succeeds.
+        # After the first promotion finishes, its OS lock is released so the
+        # retained lock file does not block a subsequent run.
         third_result = engine.prepare_game(iso_file, destination_root=self.dest_root)
         self.assertTrue(third_result.success, third_result.error_message)
         self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
-        self.assertEqual(list(self.dest_root.glob(".promote_*.lock")), [])
+        self.assertTrue(lock_file.is_file())
+
+    def test_leftover_unlocked_promotion_lock_file_does_not_block_preparation(self) -> None:
+        """A leftover .promote_<disc_id>.lock file from a crashed run must not block (#3645)."""
+        self.dest_root.mkdir(parents=True, exist_ok=True)
+        stale_lock = self.dest_root / f".promote_{RAW_ISO}.lock"
+        stale_lock.write_bytes(b"\0")
+
+        iso_file = self.temp_dir / "raw.iso"
+        _create_mock_iso(iso_file, disc_id=RAW_ISO)
+
+        result = self._engine(claphanz=False).prepare_game(
+            iso_file,
+            destination_root=self.dest_root,
+        )
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.disc_id, RAW_ISO)
+        self.assertIsNotNone(result.prepared_root)
+        self.assertTrue(stale_lock.is_file())
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
 
     def test_cso_preparation_uses_the_expanded_iso_for_identity_and_staging(self) -> None:
         from test_disc_expand import build_cso
