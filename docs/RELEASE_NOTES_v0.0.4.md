@@ -211,6 +211,10 @@ code as this release apart from the version number and the documents:
   ([#3591](https://github.com/Jstar269/Nakagawa-Recomp/pull/3591)).
 - Library, settings and controller files written by v0.0.3 open in the candidate player and stay unchanged, with
   the same results as in the v0.0.3 player.
+- The Windows package was made twice from a locally built bundle: the two ZIPs and the two source ZIPs were
+  byte-identical, and the package passed its scans, the publication audit and the asset-name check.
+- The unpacked ZIP matched every line of its `SHA256SUMS.txt` and the bundled build tools passed their check. The
+  packaged player started with no development tools on `PATH` and an empty data folder, and showed both demos.
 - **Hot Shots Tennis: Get a Grip**, compared with v0.0.3 on the same day and the same PC, which was also running
   other work, answering No at the game's install prompt (see [Known issues](#known-issues)). Frames a second,
   v0.0.4 against v0.0.3: Authentic 29.12 against 28.99 over the whole route and 29.95 against 29.93 in the match;
@@ -218,7 +222,8 @@ code as this release apart from the version number and the documents:
   build 485 seconds against 715.
 - **LittleBigPlanet:** TBD-BY-LEAD (run in progress).
 - **Star Wars Battlefront: Elite Squadron:** TBD-BY-LEAD (run in progress).
-- **Linux source build with and without SDL3, and the synthetic suite above:** TBD-BY-LEAD (in progress).
+- **Linux source build (Ubuntu 24.04 under WSL):** with SDL3, the native core tests, the player build and its
+  UI tests passed. The native core tests without SDL3, and the synthetic suite above: TBD-BY-LEAD (in progress).
 
 On the release commit, as for v0.0.3, the release workflow builds and attests the binaries, the package is made
 from them twice and compared, and its scans, publication audit and asset-name checks run again. Not run, as for
@@ -241,8 +246,9 @@ Nakagawa data lives (no installer ships).
   fonts.
 - **Windows only for the download, and no installer.** The release is one portable ZIP for Windows 11 x64; a
   `Setup.exe` installer is planned for v0.1.0. On Linux, the runtime builds from source and runs the showcase demos
-  without a window; games and interactive play are not supported there
-  ([Linux development](LINUX_DEVELOPMENT.md)). There is no Android APK and no New 3DS build.
+  without a window; games and interactive play are not supported there. The Linux player needs SDL3 installed on
+  the system, and SDL3_ttf for its launcher ([Linux development](LINUX_DEVELOPMENT.md)). There is no Android APK
+  and no New 3DS build.
 - **No save states in the player.** A first stage for developers exists in source builds only. Its files are tied
   to the exact build that wrote them, and no release carries them forward. Use in-game saves.
   [#3464](https://github.com/Jstar269/Nakagawa-Recomp/pull/3464),
@@ -318,12 +324,13 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
   start is a good idea.
 - Settings > **CHECK FOR UPDATES** in v0.0.3 shows v0.0.4 and links to its release page. Neither v0.0.3 nor v0.0.4
   downloads an update itself: neither build carries an update-signing key, so each links to the release page.
-- Games built by v0.0.3 or older are marked as built by an older version of Nakagawa. They still start; building
-  them again gets this release's fixes, and the library offers **Rebuild all**. **Loading speed: Automatic** needs
-  that rebuild.
-- If the timing or picture settings behind a chosen Ace package change, the player refuses the old package
-  instead of reusing it; build again from the game's page.
-  [#3116](https://github.com/Jstar269/Nakagawa-Recomp/pull/3116)
+- A game package carries its own runtime. A package built by v0.0.3 or older keeps playing as it did, and the
+  fixes in this release reach that game when you rebuild its package. The player suggests it: at start it offers
+  **Rebuild your games** (**Rebuild all** or **Later**), the game is marked **Older build**, and **PLAY** asks once
+  before it starts the old package (**Play anyway**). **Loading speed: Automatic** also needs that rebuild.
+- An Ace or 60 FPS package built by v0.0.3 asks for one rebuild: its game page offers **REBUILD PACKAGE**. The
+  package predates the check that it still matches its Ace declaration, and the player refuses to reuse an Ace
+  package whose declaration changed. [#3116](https://github.com/Jstar269/Nakagawa-Recomp/pull/3116)
 - If you built from source: a development build that calls itself `0.1.0-dev` ranks above 0.0.4, so its Check for
   updates says it has the newest version. Build from this release's commit to get a player that calls itself 0.0.4.
 
