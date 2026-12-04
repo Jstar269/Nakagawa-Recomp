@@ -379,10 +379,18 @@ go on decides the transition:
   display's native orientation (a phone's driver) or the window's (the emulator's), so the extent
   is swapped when its orientation differs from SDL's window size, and the compositor rotates the
   finished image. On Android a new window pixel size or display orientation from SDL also rebuilds
-  the swapchain at the next present, for drivers that report neither suboptimal nor out of date. The picture is letterboxed upright in that image and is never pre-rotated, so creating the
-  swapchain with the surface's own transform, as before, showed it on its side and stretched. Android
-  reports a swapchain whose transform differs from the display's as suboptimal on every frame; when
-  the compositor rotates by design, such a result rebuilds only if the window's own extent changed.
+  the swapchain at the next present or pause-overlay query, for drivers that report neither
+  suboptimal nor out of date. The picture is letterboxed upright in that image and is never
+  pre-rotated, so creating the swapchain with the surface's own transform, as before, showed it on
+  its side and stretched. Android reports a swapchain whose transform differs from the display's as
+  suboptimal on every frame; when the compositor rotates by design, such a result rebuilds only if
+  the extent the swapchain would be made with (`sdl3vk_swap_extent`, clamped to the surface's image
+  extent limits as the swapchain's own is) differs from the one it has. The decisions are the pure
+  functions `sdl3vk_swap_extent`, `sdl3vk_suboptimal_needs_rebuild` and
+  `sdl3vk_resize_rebuild_due`, which `tests/native/gpu_capture_selftest.c` drives, and the
+  lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
+  line on stderr (surface extent, transform, the transform it was created with) is printed on
+  Android; elsewhere only for a surface whose transform is not the identity.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why

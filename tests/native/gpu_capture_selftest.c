@@ -53,6 +53,40 @@ int main(void) {
         /* No identity on offer: the current transform and extent are kept. */
         assert(sdl3vk_pick_swap_transform(0x2, 0x2, 1080, 2342, 2342, 1080, &w, &h) == 2);
         assert(w == 1080 && h == 2342);
+        /* The extent the swapchain is made with: clamped to the surface's image extent limits, and
+         * the window's pixel size when the surface lets the swapchain choose. */
+        assert(sdl3vk_swap_extent(all, 0x2, 1080, 2342, 2342, 1080, 1, 1, 4096, 4096, &w, &h) == 1);
+        assert(w == 2342 && h == 1080);
+        assert(sdl3vk_swap_extent(all, 0x2, 1080, 2342, 2342, 1080, 1, 1, 2000, 2000, &w, &h) == 1);
+        assert(w == 2000 && h == 1080);
+        assert(sdl3vk_swap_extent(all, 0x1, 640, 480, 640, 480, 800, 600, 4096, 4096, &w, &h) == 1);
+        assert(w == 800 && h == 600);
+        assert(sdl3vk_swap_extent(all, 0x1, 0xFFFFFFFFu, 0xFFFFFFFFu, 1280, 720, 1, 1, 4096, 4096,
+                                  &w, &h) == 1);
+        assert(w == 1280 && h == 720);
+        /* A turned surface whose largest image is smaller than its extent: the clamped extent the
+         * swapchain has is what a later look at the surface gives again, so it is not "changed". */
+        {
+            unsigned sw = 0, sh = 0, nw = 0, nh = 0;
+            sdl3vk_swap_extent(all, 0x2, 1080, 2342, 2342, 1080, 1, 1, 2000, 2000, &sw, &sh);
+            sdl3vk_swap_extent(all, 0x2, 1080, 2342, 2342, 1080, 1, 1, 2000, 2000, &nw, &nh);
+            assert(!sdl3vk_suboptimal_needs_rebuild(1, nw, nh, sw, sh));
+        }
+        /* A suboptimal result: rebuilt everywhere but on a swapchain the compositor rotates, where
+         * only a changed extent counts. */
+        assert(sdl3vk_suboptimal_needs_rebuild(0, 640, 480, 640, 480) == 1);
+        assert(sdl3vk_suboptimal_needs_rebuild(0, 800, 600, 640, 480) == 1);
+        assert(sdl3vk_suboptimal_needs_rebuild(1, 2342, 1080, 2342, 1080) == 0);
+        assert(sdl3vk_suboptimal_needs_rebuild(1, 1080, 2342, 2342, 1080) == 1);
+        assert(sdl3vk_suboptimal_needs_rebuild(1, 2342, 1081, 2342, 1080) == 1);
+        assert(sdl3vk_suboptimal_needs_rebuild(1, 2343, 1080, 2342, 1080) == 1);
+        /* A window size change is rebuilt only with a swapchain, in the foreground, on a live
+         * surface. */
+        assert(sdl3vk_resize_rebuild_due(1, 1, 0, 0) == 1);
+        assert(sdl3vk_resize_rebuild_due(0, 1, 0, 0) == 0);
+        assert(sdl3vk_resize_rebuild_due(1, 0, 0, 0) == 0);
+        assert(sdl3vk_resize_rebuild_due(1, 1, 1, 0) == 0);
+        assert(sdl3vk_resize_rebuild_due(1, 1, 0, 1) == 0);
     }
     {
         static const int fifo_only[] = { 2 };
