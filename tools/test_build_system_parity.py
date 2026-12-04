@@ -927,7 +927,9 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
 
 
 _COUNT_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
-                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+                "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+                "twenty": 20}
 
 
 class GpuCoherenceMutantWiringTests(unittest.TestCase):
@@ -980,6 +982,31 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertIn(target, documented, f"gpu-coherence-selftest runs {target}, which docs/CI.md does not list")
         self.assertEqual(len(run), len(set(run)), f"gpu-coherence-selftest runs a mutant target twice: {run}")
+
+    def test_make_help_counts_match_the_variants_each_mutant_recipe_runs(self) -> None:
+        """``make help`` says how many broken variants a mutant target kills; the recipe's
+        ``for m in ...`` list is the number it runs (#3602: the lines target said twelve, ran 14)."""
+        makefile = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8")
+        public = (ROOT / "mk/public_targets.mk").read_text(encoding="utf-8")
+        words = "|".join(_COUNT_WORDS)
+        checked = []
+        for target, description in re.findall(r"(?m)^HELP_DESCRIPTION_(\S+) := (.+)$", public):
+            said = re.findall(rf"\b({words}) (?:broken|binaries)\b", description)
+            if not said:
+                continue
+            with self.subTest(target=target):
+                start = makefile.index(f"\n{target}:")
+                recipe = makefile[start:makefile.index("\n\n", start)]
+                loop = re.search(r"for [mn] in ((?:[^;\\]|\\\n)+); do", recipe)
+                self.assertIsNotNone(loop, f"{target} has no `for m in ...` variant list")
+                assert loop is not None
+                variants = len(loop.group(1).replace("\\", " ").split())
+                for word in said:
+                    self.assertEqual(
+                        _COUNT_WORDS[word], variants,
+                        f"make help says {target} runs {word} variants; its recipe runs {variants}")
+                checked.append(target)
+        self.assertGreaterEqual(len(checked), 5, f"expected the counted mutant targets, found {checked}")
 
 
 # The gpu-coherence mutant families that build one binary per mutant, each with the macro it switches on.

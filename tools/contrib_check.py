@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import lru_cache
@@ -486,6 +487,15 @@ SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
     ),
 }
 
+#: ``tools/test_*.py`` modules that glob a ``src/`` or ``tests/native/`` folder but are NOT selected by
+#: ``contrib-check`` when a file there changes (#3609).  ``SOURCE_TEST_EXCLUSIONS`` applies here too.  Every
+#: entry carries its reason and is verified by ``tools/test_contrib_check.py``.
+TREE_SCAN_EXCLUSIONS: dict[str, str] = {
+    "tools.test_hst_doctor": (
+        "globs the src/rt/gpu_sdl3vk copy it makes in a temporary folder; never reads the checkout's tree"
+    ),
+}
+
 PASS, FAIL, SKIP, NOT_RUN, MAINTAINER_SIDE = "PASS", "FAIL", "SKIP", "NOT_RUN", "MAINTAINER-SIDE"
 
 #: The interpreter that runs the sub-gates. It defaults to the one running
@@ -695,12 +705,8 @@ def _resolve_path_call(node: ast.Call, env: dict[str, str]) -> str | None:
     return _extract_source_prefix(joined)
 
 
-@lru_cache(maxsize=512)
-def _module_source_paths(root: Path, module_path: Path, text: str) -> frozenset[str]:
-    """Extract existing ``src/`` and ``tests/native/`` paths referenced by *module_path*."""
-    existing, by_basename = _existing_source_files(root)
-    tree = ast.parse(text, filename=str(module_path))
-    docs = _docstring_node_ids(tree)
+def _source_path_env(tree: ast.AST) -> dict[str, str]:
+    """Names a test module assigns a path under ``src/`` or ``tests/native/`` (``RT = ROOT / "src" / "rt"``)."""
     env: dict[str, str] = {}
     assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1]
     for _ in range(2):
@@ -724,6 +730,16 @@ def _module_source_paths(root: Path, module_path: Path, text: str) -> frozenset[
                     resolved = candidate
             if resolved:
                 env[name] = resolved
+    return env
+
+
+@lru_cache(maxsize=512)
+def _module_source_paths(root: Path, module_path: Path, text: str) -> frozenset[str]:
+    """Extract existing ``src/`` and ``tests/native/`` paths referenced by *module_path*."""
+    existing, by_basename = _existing_source_files(root)
+    tree = ast.parse(text, filename=str(module_path))
+    docs = _docstring_node_ids(tree)
+    env = _source_path_env(tree)
 
     found: set[str] = set()
     for node in ast.walk(tree):
@@ -749,6 +765,80 @@ def _module_source_paths(root: Path, module_path: Path, text: str) -> frozenset[
             if call_resolved and call_resolved in existing:
                 found.add(call_resolved)
     return frozenset(found)
+
+
+@lru_cache(maxsize=512)
+def _module_scanned_trees(root: Path, module_path: Path, text: str) -> frozenset[tuple[str, str, bool]]:
+    """``(directory, pattern, recursive)`` for each ``glob`` or ``rglob`` of an existing ``src/`` or
+    ``tests/native/`` directory in *module_path*.
+
+    A module that walks a tree (``tools/test_env_registry.py`` reads every file under ``src/rt``) names
+    none of the files it reads, so the literal scan of ``_module_source_paths`` never selects it (#3609).
+    A call whose directory is not a folder of the checkout (a temporary tree a test builds) is left out.
+    """
+    tree = ast.parse(text, filename=str(module_path))
+    env = _source_path_env(tree)
+    found: set[tuple[str, str, bool]] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"glob", "rglob"}):
+            continue
+        owner = node.func.value
+        directory: str | None = None
+        if isinstance(owner, ast.Name):
+            directory = env.get(owner.id)
+        elif isinstance(owner, ast.Attribute):
+            directory = env.get(owner.attr)
+        elif isinstance(owner, ast.BinOp) and isinstance(owner.op, ast.Div):
+            directory = _resolve_path_div(owner, env)
+        elif isinstance(owner, ast.Call):
+            directory = _resolve_path_call(owner, env)
+        if directory is None or not (root / directory).is_dir():
+            continue
+        first = node.args[0] if node.args else None
+        # A pattern the module computes could match anything, so it matches every file.
+        pattern = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else "*"
+        found.add((directory, pattern, node.func.attr == "rglob"))
+    return frozenset(found)
+
+
+def _scan_matches(directory: str, pattern: str, recursive: bool, path: str) -> bool:
+    """True when ``Path(directory).glob(pattern)`` (``rglob`` when *recursive*) would list *path*."""
+    if not path.startswith(directory + "/"):
+        return False
+    relative = path[len(directory) + 1:]
+    if recursive:
+        return fnmatch.fnmatchcase(relative, pattern) or fnmatch.fnmatchcase(PurePosixPath(relative).name, pattern)
+    if "/" in pattern:
+        return fnmatch.fnmatchcase(relative, pattern)
+    return "/" not in relative and fnmatch.fnmatchcase(relative, pattern)
+
+
+def _tree_scan_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
+    """Select ``tools/test_*.py`` modules that scan a tree holding a changed ``src/`` or ``tests/native/`` file.
+
+    ``_source_tests_for_paths`` selects the modules that name a changed file; a module that globs the
+    folder (``tools.test_env_registry`` over ``src/rt/**`` and ``tests/native/*_selftest.c``) reads the
+    file just the same, and hosted CI runs it (#3609)."""
+    active_root = ROOT if root is None else root
+    targets = {
+        _normalise_repo_path(path)
+        for path in paths
+        if _normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS)
+    }
+    if not targets:
+        return set()
+    modules: set[str] = set()
+    for module_name, module_path, text in _test_module_texts(active_root):
+        if module_name in SOURCE_TEST_EXCLUSIONS or module_name in TREE_SCAN_EXCLUSIONS:
+            continue
+        if "glob(" not in text:
+            continue
+        for directory, pattern, recursive in _module_scanned_trees(active_root, module_path, text):
+            if any(_scan_matches(directory, pattern, recursive, target) for target in targets):
+                modules.add(module_name)
+                break
+    return modules
 
 
 def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
@@ -909,7 +999,9 @@ def python_test_modules(paths: list[str]) -> list[str]:
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
     that name it, as hosted CI runs the Python job for it.  A changed document selects the
     test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
-    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351)."""
+    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351).  A changed ``src/`` or
+    ``tests/native/`` file also selects the modules that ``glob`` or ``rglob`` its folder and name
+    none of its files (#3609)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
@@ -929,6 +1021,7 @@ def python_test_modules(paths: list[str]) -> list[str]:
         if (ROOT / f"tools/test_{name}").is_file():
             modules.add(f"tools.test_{name[:-3]}")
     modules.update(_source_tests_for_paths(paths, ROOT))
+    modules.update(_tree_scan_tests_for_paths(paths, ROOT))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
     modules.update(_doc_reader_tests_for_paths(paths, ROOT))
     return sorted(modules)
