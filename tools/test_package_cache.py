@@ -646,6 +646,21 @@ class PackageCacheTests(unittest.TestCase):
         package_cache.write_completion_manifest(package_dir, key)
         return package_dir, key
 
+    def test_package_and_completion_manifest_must_name_the_same_cache_key(self) -> None:
+        # #3659: the completion manifest's key was checked only against an optional caller key,
+        # so it could name another build's key than package.json without invalidating the package.
+        package_dir, key = self._completed_package("disagreeing-keys")
+        valid, reason = package_cache.validate_package_cache(package_dir)
+        self.assertTrue(valid, reason)
+        other = self.key(compiler="gcc:other")
+        self.assertNotEqual(other, key)
+        package_cache.write_completion_manifest(package_dir, other)
+        for expected in (None, other):
+            with self.subTest(expected_key="none" if expected is None else "completion manifest's"):
+                valid, reason = package_cache.validate_package_cache(package_dir, expected_key=expected)
+                self.assertFalse(valid)
+                self.assertIn("key", reason)
+
     def test_completion_validation_reads_each_artifact_once_and_keeps_the_set_check(self) -> None:
         # Fast path: the artifact-set check enumerates paths and reads no bytes.
         # Slow path: the digest-bearing writer enumeration must describe the same

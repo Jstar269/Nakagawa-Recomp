@@ -481,13 +481,14 @@ def _exec_quote(value: str) -> str:
     return '"' + escaped.replace("%", "%%") + '"'
 
 
-def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS) -> list[Path]:
+def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
+                        player_name: str = "nakagawa_player") -> list[Path]:
     """Write the per-user application entry and its 256 px icon; return both paths."""
     dest = dest.resolve()
     data = xdg_data_home()
     entry = data / "applications" / DESKTOP_ENTRY_NAME
     icon = data / "icons" / "hicolor" / "256x256" / "apps" / DESKTOP_ICON_NAME
-    player = dest / "bin" / "nakagawa_player"
+    player = dest / "bin" / player_name
     lines = [
         "[Desktop Entry]",
         "Type=Application",
@@ -1584,7 +1585,8 @@ def main(argv=None) -> int:
               f"into {args.dest.resolve()}")
         if not IS_WINDOWS:
             if args.desktop_shortcut or args.start_menu_shortcut:
-                entry, icon = write_desktop_entry(args.dest, args.arguments)
+                entry, icon = write_desktop_entry(args.dest, args.arguments,
+                                                  Path(record["player"]).name)
                 record_integration(args.dest, [entry, icon])
                 print(f"stage_install: desktop entry {entry}")
         else:
