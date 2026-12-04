@@ -253,6 +253,10 @@ static void test_versions(void) {
        build that called itself 0.1.0-dev ranks above it and reads it as not newer. */
     assert(compare("0.0.2", "0.0.3") < 0);
     assert(compare("0.1.0-dev", "0.0.3") > 0);
+    /* v0.0.4 as the installed base sees it: a v0.0.3 player is offered it, and a
+       development build that calls itself 0.1.0-dev still ranks above it. */
+    assert(compare("0.0.3", "0.0.4") < 0);
+    assert(compare("0.1.0-dev", "0.0.4") > 0);
     printf("[UPDATE_CHECK_TEST] versions: PASS\n");
 }
 
