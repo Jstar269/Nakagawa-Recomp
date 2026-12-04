@@ -1933,14 +1933,44 @@ int gegpu_validate_guest_fb_descriptor(const GeGpuFbDescriptor *desc,
     return 1;
 }
 
+/* The guest rows of a colour target: FB_H, or, for a base too near the end of VRAM for FB_H rows
+ * of `stride`, the whole rows that lie inside VRAM (0 when not one does). The GE has no buffer
+ * height, and a title may draw a small surface there: LittleBigPlanet draws its tile atlas at
+ * VRAM offsets 0x198000-0x198600 with a 512-pixel 8888 stride, 208 rows from the end. The target
+ * holds those rows only; a draw whose scissor reaches a row past them stays on ge.c
+ * (target_rows_cover_scissor), so the GPU never draws a pixel that has no place in guest VRAM, and
+ * where ge.c puts such a pixel is unchanged. */
+static uint32_t target_rows(uint32_t fba, uint32_t stride, uint32_t fmt) {
+    const uint64_t row = (uint64_t)(stride ? stride : 512u) * ((fmt & 3u) == 3u ? 4u : 2u);
+    if (fba >= GEGPU_VRAM_BYTES || !row) return 0u;
+    const uint64_t fit = (GEGPU_VRAM_BYTES - fba) / row;
+    return fit < FB_H ? (uint32_t)fit : FB_H;
+}
+
+static uint32_t tgt_rows(const Target *t) { return target_rows(t->fba, t->stride, t->fmt); }
+
+/* Bytes of guest VRAM a target holds from its base: its rows times its stride. */
+static uint64_t tgt_span_bytes(const Target *t) {
+    return (uint64_t)t->stride * tgt_rows(t) * (t->fmt == 3u ? 4u : 2u);
+}
+
 static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     GeGpuFbDescriptor d;
     d.addr = 0x04000000u | fba;
     d.format = fmt;
     d.stride = stride;
     d.width = stride < FB_W ? stride : FB_W;
-    d.height = FB_H;
+    d.height = target_rows(fba, stride, fmt);
     return d;
+}
+
+/* Whether the GE's current scissor keeps every pixel the next primitive may draw inside the rows
+ * of the colour target at `fba` (ge.c clips each pixel to the scissor and to row 271). */
+static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt) {
+    const uint32_t rows = target_rows(fba, stride, fmt);
+    if (rows >= FB_H) return 1;
+    const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
+    return last < (int)rows;
 }
 
 /* Guest memory keeps the top-left device pixel of each scale x scale cell, so a readback takes
@@ -1987,6 +2017,8 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
     }
     uint32_t wb = desc.width;
     uint32_t rba = span.base;
+    if (y1 > (int)desc.height) y1 = (int)desc.height;   /* the target's rows inside VRAM */
+    if (y1 < y0) y1 = y0;
     for (uint32_t y = (uint32_t)y0; y < (uint32_t)y1; y++) {
         const uint32_t *sl = src + y * readback_row_step() * srow;
         if ((fmt & 3) == 3) {
@@ -3831,7 +3863,10 @@ static int target_upload(Target *t) {
     uint32_t *dst = (uint32_t *)upload.map;
     uint32_t drow = SCL_W;
     for (uint32_t y = 0; y < FB_H; y++) {
-        if (t->fmt == 3) {
+        if (y >= desc.height) {
+            /* below the rows inside VRAM (target_rows): no guest pixel, and nothing draws there */
+            memset(row, 0, FB_W * sizeof(*row));
+        } else if (t->fmt == 3) {
             memcpy(row, (const uint32_t *)SR_HOST(base + y * guest_span.row_pitch),
                    t->stride * 4);
         } else {
@@ -3924,7 +3959,7 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     if (!gegpu_validate_guest_fb_descriptor(&desc, &guest_span, &why)) return 0;
     uint32_t bpp = t->fmt == 3 ? 4u : 2u;
     uint64_t target0 = t->fba;
-    uint64_t target1 = target0 + (uint64_t)t->stride * FB_H * bpp;
+    uint64_t target1 = target0 + tgt_span_bytes(t);
     uint64_t dirty0 = dirty_addr;
     uint64_t dirty1 = dirty0 + dirty_bytes;
     uint64_t overlap0 = dirty0 > target0 ? dirty0 : target0;
@@ -4816,6 +4851,9 @@ static int begin_target(void) {
     if (!is_vram(s_ge->fbp)) return 0;       /* render-to-RAM: software path owns it */
     uint32_t fba = vram_off(s_ge->fbp);
     uint32_t stride = s_ge->fbw ? s_ge->fbw : 512;
+    /* A target near the end of VRAM holds only its rows inside VRAM: a draw whose scissor reaches
+     * past them stays on ge.c, which places those pixels as it always has. */
+    if (!target_rows_cover_scissor(fba, stride, s_ge->fbfmt & 3u)) return 0;
     /* The depth surface is part of the key: a title may move zbp (or zbw) and keep the colour
      * target, and its next draws then test and write the other depth buffer. */
     uint32_t zba = vram_off(s_ge->zbp);
@@ -7054,7 +7092,7 @@ static int tex_vram_meets_target(uint32_t addr, uint32_t bytes) {
     for (int t = 0; t < MAX_TGT; t++) {
         const Target *tg = &s_tgts[t];
         if (!tg->used) continue;
-        const uint64_t t0 = tg->fba, t1 = t0 + (uint64_t)tg->stride * FB_H * (tg->fmt == 3u ? 4u : 2u);
+        const uint64_t t0 = tg->fba, t1 = t0 + tgt_span_bytes(tg);
         if (a0 < t1 && t0 < a1) return 1;
     }
     return 0;
@@ -8019,16 +8057,15 @@ _Static_assert(VK_COMPARE_OP_NEVER + VK_COMPARE_OP_ALWAYS == 7 && VK_COMPARE_OP_
 static uint8_t zfunc_inverse(uint8_t op) { return (uint8_t)(7u - (op & 7u)); }
 
 /* Find the target that holds VRAM offset `a` (gpu_valid not required). The GE has no buffer height
- * register, so a target's span below is its widest case, 272 rows: a title that stacks short
- * targets puts the next target's base inside that span. The nearest base at or below `a` owns the
+ * register, so a target's span below is its widest case, 272 rows (or the rows inside VRAM,
+ * target_rows): a title that stacks short targets puts the next target's base inside that span. The nearest base at or below `a` owns the
  * address. */
 static Target *target_containing(uint32_t a) {
     Target *best = NULL;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
         if (!t->used) continue;
-        uint32_t bpp_t = t->fmt == 3 ? 4 : 2;
-        if (a < t->fba || a >= t->fba + t->stride * FB_H * bpp_t) continue;
+        if (a < t->fba || a >= t->fba + tgt_span_bytes(t)) continue;
         if (!best || t->fba > best->fba || (t->fba == best->fba && t->gpu_valid && !best->gpu_valid))
             best = t;
     }
@@ -10195,8 +10232,7 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
         if (!t->used || !t->gpu_valid) continue;
-        uint32_t bpp_t = t->fmt == 3 ? 4 : 2;
-        uint32_t flen = t->stride * FB_H * bpp_t;
+        uint32_t flen = (uint32_t)tgt_span_bytes(t);
         if (a0 < t->fba + flen && t->fba < a0 + bytes) {
             /* Held until the GE next uses the target (target_sync_cpu_writes). A readback
              * already in flight holds the image from before this write: it must not copy
@@ -10314,7 +10350,7 @@ static int hook_xfer(uint32_t startdata) {
     /* A row past either stride wraps into the next guest row (ge.c's copy, as the GE allows a
      * width above the stride), which the images do not hold beside it: the CPU path copies it. */
     if (sx + w > src->stride || dx + w > dst->stride || sx + w > FB_W || dx + w > FB_W ||
-        sy + h > FB_H || dy + h > FB_H) return 0;
+        sy + h > tgt_rows(src) || dy + h > tgt_rows(dst)) return 0;
     /* The transfer is the GE's next use of both targets: the CPU writes held for them come first,
      * so the copy reads the source's newer bytes and no held span is later patched from guest VRAM
      * over what it wrote. A failure leaves the target invalid: the CPU path copies guest VRAM. */
@@ -10680,6 +10716,15 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
      * GPU-resident; folding them into the VRAM window could alias a real target. */
     if (!is_vram(fbaddr)) { s_cnt_present_cpu++; return GEGPU_PRESENT_NOT_RESIDENT; }
     uint32_t fba = vram_off(fbaddr);
+    /* A display buffer too near the end of VRAM for 272 rows shows rows the target does not hold
+     * (target_rows): the CPU presents it from guest VRAM, as before targets there were made, once
+     * what the GPU drew there is written back. */
+    if (target_rows(fba, stride ? stride : 512u, (uint32_t)fmt) < FB_H) {
+        Target *near_end = target_find_by_fba(fba);
+        if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;
+        s_cnt_present_cpu++;
+        return GEGPU_PRESENT_NOT_RESIDENT;
+    }
     Target *t = target_color_acquire(fba, stride ? stride : 512u, (uint32_t)fmt, 1);
     if (!t || !t->gpu_valid || (int)t->fmt != (fmt & 3)) {
         { static int n = 0; if (n < 3 || getenv("SR_GPU_PRESENT_DBG"))

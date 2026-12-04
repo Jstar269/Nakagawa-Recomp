@@ -19564,6 +19564,54 @@ static int coherence_run_target_fail_handover(void) {
     return 1;
 }
 
+/* target-near-vram-end: a colour buffer whose base is too near the end of VRAM for 272 rows of its
+ * stride (LittleBigPlanet's tile atlas: 8888, stride 512, base 0x198000, 208 rows from the end). A
+ * primitive whose scissor keeps it inside those rows is drawn on the GPU into a target that holds
+ * them, and reads back to the same guest pixels ge.c writes; the rest of VRAM is untouched. One
+ * whose scissor reaches past them stays on ge.c. Failing before: no target could be made there, so
+ * every primitive went to ge.c (target_failed_fallback), each one flushing the GPU's batches. */
+static int coherence_run_target_near_vram_end(void) {
+    const char *name = "target-near-vram-end";
+    const uint32_t fba = 0x00198000u, base = 0x04000000u | fba, stride = 512u, fmt = 3u;
+    const uint32_t rows = (GEGPU_VRAM_BYTES - fba) / (stride * 4u);   /* 208 */
+    const uint32_t g0 = 0x10203040u, pixel = coherence_gbatch(fmt);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    coherence_fill_raw((uint8_t *)SR_HOST(base), stride * rows, 4u, g0);
+    GeState saved = *s_ge;
+    int ok = coherence_queue_g1_batch(base, stride, fmt) == 0;   /* scissor to row 271: ge.c draws */
+    const int past_end_on_cpu = ok;
+    s_ge->scis_y2 = (int)rows - 1;
+    const uint32_t rgba = fb_unpack(pixel, fmt);
+    GeVtx p0 = { 10.0f, 10.0f, 1.0f, 1.0f, 0, 0, 1.0f,
+                 (int)(rgba & 0xffu), (int)((rgba >> 8) & 0xffu), (int)((rgba >> 16) & 0xffu), (int)(rgba >> 24) };
+    GeVtx p1 = p0;
+    p1.x = 20.0f; p1.y = 20.0f;
+    const int hook = hook_sprite(&p0, &p1, 0);
+    Target *t = target_find_by_fba(fba);
+    ok = ok && hook == 1 && t && target_containing(fba + 100u * stride * 4u) == t &&
+         submit_pending();
+    /* the drawn box reads back as ge.c draws it, and every other row inside VRAM is guest VRAM */
+    const uint32_t in = MEM_R32(base + (15u * stride + 15u) * 4u);
+    const uint32_t beside = MEM_R32(base + (15u * stride + 20u) * 4u);
+    const uint32_t last = MEM_R32(base + ((rows - 1u) * stride + stride - 1u) * 4u);
+    ok = ok && in == pixel && beside == g0 && last == g0;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a draw at VRAM offset 0x%06x: past-end scissor on "
+                "ge.c=%d, scissor inside the %u rows: hook=%d (want 1, the GPU draws), pixel "
+                "0x%08x (want 0x%08x) beside 0x%08x last row 0x%08x (want 0x%08x)%s\n", name, fba,
+                past_end_on_cpu, rows, hook, in, pixel, beside, last, g0,
+                hook == 0 ? " -- no target was made near the end of VRAM" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a draw inside the %u rows before the end of VRAM went to the GPU "
+           "and read back as ge.c draws it\n", name, rows);
+    return 1;
+}
+
 static int coherence_run_depth_view_dirty(void) {
     const char *name = "depth-view-dirty";
     const uint32_t zba = 0x00100000u;
@@ -19766,6 +19814,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tex-key-bufw") == 0) return coherence_run_tex_key_bufw();
         if (strcmp(only, "fallback-zbp-moved") == 0) return coherence_run_fallback_zbp_moved();
         if (strcmp(only, "target-fail-handover") == 0) return coherence_run_target_fail_handover();
+        if (strcmp(only, "target-near-vram-end") == 0) return coherence_run_target_near_vram_end();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
@@ -19838,6 +19887,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tex_key_bufw()) ok = 0;
     if (!coherence_run_fallback_zbp_moved()) ok = 0;
     if (!coherence_run_target_fail_handover()) ok = 0;
+    if (!coherence_run_target_near_vram_end()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
