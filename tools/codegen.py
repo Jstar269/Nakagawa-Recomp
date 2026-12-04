@@ -1551,6 +1551,23 @@ _STORE_OPCODES = frozenset({0x28, 0x29, 0x2A, 0x2B, 0x2E, 0x39, 0x3A, 0x3D, 0x3E
 #: A pseudo-register the walk keeps while no path to a word has loaded $sp from anything but
 #: the frame's own slot. The meet keeps it only where every path does.
 _OWN_SP = -1
+#: _LOADED + r: a pseudo-register the walk keeps while, on every path to a word, GPR r holds a
+#: word loaded from memory that is no offset known here, or a copy of one. Writing it to $sp
+#: (`move sp, a1`, `addiu sp, a1, imm`) is a load of $sp in two steps, as a context switch that
+#: reads the other stack's pointer from a global makes it.
+_LOADED = 64
+
+
+def _moves_into_sp(w):
+    """True when ``w`` writes $sp from a register other than $sp itself: `move sp, reg` (addu or
+    or with $zero) or `addiu sp, reg, imm`. Only such a word can move a loaded word into $sp."""
+    if w is None:
+        return False
+    op, fn = w >> 26, w & 0x3F
+    if op in (0x08, 0x09):
+        return rt(w) == 29 and rs(w) not in (0, 29)
+    return (op == 0 and fn in (0x21, 0x25) and rd(w) == 29 and 0 in (rs(w), rt(w))
+            and (rs(w) or rt(w)) not in (0, 29))
 
 
 def _frame_step(w, regs, slots):
@@ -1558,16 +1575,22 @@ def _frame_step(w, regs, slots):
     regs, slots = dict(regs), dict(slots)
     op, fn = w >> 26, w & 0x3F
     offset = (regs[rs(w)] + s16(w)) & 0xFFFFFFFF if rs(w) in regs else None
-    target, value = None, None
+    target, value, source = None, None, None
     if op in (0x08, 0x09):
-        target, value = rt(w), offset
+        target, value, source = rt(w), offset, rs(w)
     elif op == 0x23:
         target, value = rt(w), slots.get(offset)
         # The frame's own slot: read through the $fp this body bound, where it saved $sp.
         if rt(w) == 29 and (rs(w) != 30 or offset not in slots):
             regs.pop(_OWN_SP, None)
     elif op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)):
-        target, value = rd(w), regs.get(rs(w) or rt(w))
+        source = rs(w) or rt(w)
+        target, value = rd(w), regs.get(source)
+    # A word this body loaded and knows nothing of, or a copy of one, moved into $sp: a switch.
+    loaded = value is None and target and (
+        op == 0x23 or (source is not None and _LOADED + source in regs))
+    if loaded and target == 29 and op != 0x23:
+        regs.pop(_OWN_SP, None)
     if op in _STORE_OPCODES and offset is not None:
         width = 16 if op in (0x3D, 0x3E) else 4
         for slot in [slot for slot in slots if offset - 4 < slot < offset + width]:
@@ -1585,8 +1608,11 @@ def _frame_step(w, regs, slots):
                    frozenset() if op in _VFPU_OPCODES else frozenset(range(32)))
     for reg in written:
         regs.pop(reg, None)
+        regs.pop(_LOADED + reg, None)
     if target and value is not None:
         regs[target] = value
+    if loaded and target != 29:
+        regs[_LOADED + target] = 0
     return regs, slots
 
 
@@ -1596,8 +1622,9 @@ def guest_sp_exits(elf, start, insns, labels, ranges):
 
 
 def _loads_foreign_sp(w, regs, slots):
-    """True when ``w`` loads $sp from anything but the frame's own slot (_frame_step's test)."""
-    return (w is not None and w >> 26 == 0x23 and rt(w) == 29
+    """True when ``w`` loads $sp from anything but the frame's own slot, or moves a word this
+    body loaded into $sp (_frame_step's test)."""
+    return (w is not None and (w >> 26 == 0x23 and rt(w) == 29 or _moves_into_sp(w))
             and _OWN_SP not in _frame_step(w, {**regs, _OWN_SP: 0}, slots)[0])
 
 
@@ -1610,7 +1637,10 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     loaded, and restoring the entry $sp after it would undo it. So every exit a path through
     such a load reaches leaves $sp to the guest, as a resume body's exits do. The body's
     other exits keep the contract. A frame adjustment (`addiu sp, sp, imm`) or `move sp, fp`
-    keeps it too.
+    keeps it too. A load in two steps is such a load as well: a word this body loaded, which
+    the walk does not know as an offset, moved into $sp (`lw a1, 0x6148(a0); move sp, a1`),
+    the way a stack-swapping coroutine switch reads the other stack's pointer from a global
+   . A `move sp, fp` whose $fp this body did not load keeps the contract as before.
 
     So does freeing an alloca: the body binds $fp from $sp, saves $sp in its frame and
     reloads it through $fp. It must record the entry $sp at its tail transfers, because the
@@ -1636,6 +1666,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     "skipped".
     """
     if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
+               or _moves_into_sp(read32(elf, addr))
                for addr in insns):
         return frozenset(), frozenset(), frozenset()
     states, pending, guest, exits, foreign = {}, [], set(), set(), set()
@@ -1708,7 +1739,8 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
         elif pc_read:
             reach(addr + 8, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or (is_link(w) and not linked_branch):
-            kept = {k: v for k, v in after[0].items() if k in _CALL_SAVED_GPRS or k == _OWN_SP}
+            kept = {k: v for k, v in after[0].items()
+                    if k in _CALL_SAVED_GPRS or k == _OWN_SP or k - _LOADED in _CALL_SAVED_GPRS}
             reach(addr + 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)

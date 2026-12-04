@@ -2059,7 +2059,20 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                             " resume=0x%08" PRIx32 "\n",
                             transfer.target, resume_pc);
                 }
-                if (dispatch_call_interp(s, transfer.target, resume_pc)) {
+                /* As for a `jr $ra` past this run (below): under a TAIL step, or under a call
+                 * a checked generated site began, the invoker honours an unwind, so the call
+                 * is checked and a callee that returns past this run ends it. */
+                const int called = dispatch_call_interp(
+                    s, transfer.target, resume_pc, boundary == NULL || boundary->site_boundary);
+                if (called == 2) {
+                    if (log_dispatch) {
+                        fprintf(stderr,
+                                "GUEST_INTERP_CALL_RETURNED_PAST target=0x%08" PRIx32
+                                " resume=0x%08" PRIx32 "\n", transfer.target, resume_pc);
+                    }
+                    return SR_GUEST_INTERP_CALL_RETURN;
+                }
+                if (called) {
                     /* The COSIM guest lane refused an import under the call: none of this
                      * caller's continuation runs, and the fatal flow goes to the lane's
                      * entry (#2196). */

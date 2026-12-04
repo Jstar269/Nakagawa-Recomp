@@ -2665,6 +2665,36 @@ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const ui
     return 1;
 }
 
+/* A computed TAIL transfer onto the resume PC of a live linked call, with $sp back at or above
+ * that call's entry $sp, is that call's return, as a `jr $ra` there is: a swapcontext-style
+ * switch loads the other context's stack and ends in `jr $a1` to the word after the call that
+ * switched away from it. Dispatching the target as a TAIL step instead would run the enclosing
+ * caller's continuation a second time, nested inside the frames the guest left, and every
+ * later switch would nest again until a return met a dispatch-owned frame and stopped
+ * (AOT_RETURN_TARGET_MISMATCH). The return is captured on the innermost call, whose end check
+ * unwinds the frames in between (sr_aot_return_boundary_unwind_to), only where that unwind
+ * reaches: no dispatch-owned call before the target and no callback or interrupt floor. */
+static int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target) {
+    SrAotReturnBoundary *top = sr_aot_return_boundary_top;
+    if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || top == NULL ||
+        top->state != s || !top->has_resume_pc || top->dispatch_owned || top->unwinding != 0u) {
+        return 0;
+    }
+    const uint32_t sp = s->r[29];
+    for (size_t index = sr_aot_return_boundary_depth; index > sr_aot_return_boundary_floor;
+         index--) {
+        const SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
+        if (enclosing->state != s) return 0;
+        if (enclosing->has_resume_pc && enclosing->resume_pc == target &&
+            enclosing->call_sp <= sp) {
+            top->observed_target = UINT64_C(0x100000000) | target;
+            return 1;
+        }
+        if (enclosing->dispatch_owned) return 0;
+    }
+    return 0;
+}
+
 /* A guest `jr $ra` that returns past its own caller (#1034). Hand-written routines do
  * this: a branch-and-link into a block that restores the enclosing frame's $ra and $sp
  * and returns straight to that frame's caller, so the linked call never resumes. When
@@ -3210,6 +3240,9 @@ static int dispatch_try(CpuState *s, uint32_t target) {
 }
 
 void dispatch_tail_step(CpuState *s, uint32_t target) {
+    /* A computed transfer onto a live call's resume PC is that call's return: the drain ends
+     * and the call site's end check unwinds to it. */
+    if (sr_aot_return_boundary_capture_tail_return(s, target)) return;
     if (dispatch_try_with_boundary(s, target, NULL, SR_DRAIN_SEGMENT) < 0) {
         /* The COSIM guest lane refused an import under the step: the step returns to its
          * drain with the fatal flow pending. The refused body recorded no transfer, so the
@@ -3280,7 +3313,32 @@ int sr_guest_lane_refuse_import(CpuState *s, uint32_t nid) {
  * that a COSIM guest-lane refusal under the call returns 1, and the interpreter then returns
  * with the fatal flow pending instead of running on at resume_pc (#2196). 0 when the call
  * returned; any other failure ends the run, as dispatch_call does. */
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+    if (checked) {
+        /* The interpreter's invoker honours an unwind, so the call is checked as a generated
+         * site's is (dispatch_call_checked): a callee that returns past the interpreter's run,
+         * as a coroutine switch back to the context that resumed it does, unwinds to that
+         * return instead of stopping at this call, and the interpreter returns at once. */
+#ifdef SR_VERIFY
+        sr_verify_suppress_direct = 1;   /* sampled with its target where the callee is native */
+#endif
+        const int refused = sr_aot_return_boundary_begin(s, resume_pc, resume_pc - 8u, 1u);
+#ifdef SR_VERIFY
+        sr_verify_suppress_direct = 0;
+#endif
+        if (refused) return 1;
+        if (dispatch_call_try_at(s, target, resume_pc, 1u) < 0) {
+            if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
+                (void)sr_aot_return_boundary_end(s);
+                return 1;
+            }
+            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
+            fflush(stderr);
+            exit(1);
+        }
+        if (!sr_aot_return_boundary_end(s)) return 0;
+        return s->flow_kind == SR_FLOW_FATAL ? 1 : 2;
+    }
     if (dispatch_call_try(s, target, resume_pc) < 0) {
         if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) return 1;
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);

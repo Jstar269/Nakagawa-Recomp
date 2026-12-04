@@ -1086,6 +1086,79 @@ def _a_coroutine_switch_from_a_yield() -> tuple[int, ...]:
     return words
 
 
+def _switch_to_a_lower_stack_through_a_register() -> tuple[int, ...]:
+    """F loads the other stack's pointer into a register and moves it into $sp, below where
+    it was, then hands on to T by `j`: a $sp load in two steps.
+
+    The slot F reads is at an offset the frame walk does not know (F addresses it through a
+    copy of $sp), so the word is a loaded one. As for a `lw sp`, the move leaves F's frame
+    downwards and F owes no restore: T returns to F's caller on the stack F switched to,
+    v0 = 0x5A, v1 = _PROBE_SP - 0x60.
+    """
+    t = 0x102C
+    words = _probe_program([
+        _addiu(_SP, _SP, -0x20), _addiu(_T8, _SP, -0x40),    # 0x1010 F
+        _ori(_A1, _SP, 0), _sw(_T8, 0x10, _A1),              # 0x1018 the slot, through a copy
+        _lw(_T9, 0x10, _A1),                                 # 0x1020 load the other $sp
+        _j(t), _addu(_SP, _T9, 0),                           # 0x1024 move sp, t9 in the slot
+        _addiu(_V0, 0, 0x5A), _jr(_RA), _NOP,                # 0x102C T
+        _jal(t), _NOP,                                       # T is an entry
+    ])
+    assert len(words) == (t + 0x14 - _PROBE_BASE) // 4, "the fixture's labels moved"
+    return words
+
+
+#: The coroutine scheduler's labels: _a_scheduler_resuming_a_coroutine.
+_CORO_SCHED, _CORO_LOOP, _CORO_SWAP, _CORO_BODY = 0x1010, 0x103C, 0x1060, 0x1098
+#: Its two globals, in RAM below the probe's stack: the saved other $sp, and the
+#: coroutine's first context (its resume address and its stack).
+_CORO_OTHER_SP, _CORO_CONTEXT = _PROBE_SP - 0x800, _PROBE_SP - 0x400
+
+
+def _a_scheduler_resuming_a_coroutine() -> tuple[int, ...]:
+    """SCHED resumes the coroutine CO n times (a0) through SWAP, a swapcontext-style switch.
+
+    SWAP saves $ra and $s0 in a small frame, reads the other context's $sp from a global
+    into a1 and moves it into $sp (a $sp load in two steps), stores the $sp it left in the
+    global, then loads $ra and the resume address from the new stack and ends in `jr a1`
+    with its frame freed in the slot. The first switch enters CO at its start; each of CO's
+    yields (a linked call of SWAP) switches back, and the computed `jr a1` lands on SCHED's
+    resume PC after its `jal SWAP`: that transfer is SCHED's call returning, not a jump
+    nested in CO's run. Each of SCHED's resumes of CO returns at CO's resume PC in turn.
+    CO counts in v0; SCHED returns on its own stack: v0 = n, v1 = _PROBE_SP.
+    """
+    loop, swap, co = _CORO_LOOP, _CORO_SWAP, _CORO_BODY   # SCHED is the probe's callee, 0x1010
+    other, context = _CORO_OTHER_SP, _CORO_CONTEXT
+    words = _probe_program([
+        _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # 0x1010 SCHED
+        _sw(_S0, 0x18, _SP), _addu(_S0, _A0, 0),             # n resumes
+        _lui(_T9, context >> 16), _ori(_T9, _T9, context & 0xFFFF),
+        _ori(_T8, 0, co), _sw(_T8, 0, _T9),                  # CO's context resumes at CO
+        _lui(_A0, other >> 16), _ori(_A0, _A0, other & 0xFFFF),
+        _sw(_T9, 0, _A0),                                    # the other $sp: CO's context
+        _jal(swap), _NOP,                                    # 0x103C loop: resume CO
+        _addiu(_S0, _S0, -1),
+        _i(0x05, _S0, 0, (loop - (loop + 0x10)) >> 2), _NOP,  # bne s0, zero, loop
+        _lw(_RA, 0x1C, _SP), _lw(_S0, 0x18, _SP),
+        _jr(_RA), _addiu(_SP, _SP, 0x20),
+        _addiu(_SP, _SP, -0x10), _sw(_RA, 0, _SP),           # 0x1060 SWAP
+        _sw(_S0, 4, _SP), _addu(_T8, _SP, 0),
+        _lui(_T9, other >> 16), _ori(_T9, _T9, other & 0xFFFF),
+        _lw(_A1, 0, _T9),                                    # the other $sp
+        _addu(_SP, _A1, 0),                                  # move sp, a1: switch stacks
+        _sw(_T8, 0, _T9),                                    # the $sp it left
+        _lw(_A1, 0, _SP), _lw(_RA, 0, _SP), _lw(_S0, 4, _SP),
+        _jr(_A1), _addiu(_SP, _SP, 0x10),                    # resume the other context
+        _addiu(_SP, _SP, -0x20),                             # 0x1098 CO
+        _addiu(_V0, _V0, 1),                                 # count a resume
+        _jal(swap), _NOP,                                    # yield to SCHED
+        _j(co + 4), _NOP,
+        _jal(co), _NOP,                                      # CO is an entry
+    ])
+    assert len(words) == (co + 0x20 - _PROBE_BASE) // 4, "the fixture's labels moved"
+    return words
+
+
 def _alloca_tail_end(*, saved_through_a_copy: bool = False) -> tuple[int, ...]:
     """A function that frees an alloca in the delay slot of a `j` to its own epilogue.
 
@@ -2122,6 +2195,30 @@ class GeneratedCallDepthTests(unittest.TestCase):
             lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP - 0x60,
         )
 
+    def test_a_switch_through_a_register_keeps_the_stack_it_loaded(self):
+        # F moves a loaded word into $sp (`lw t9; move sp, t9`), a $sp load in two steps.
+        # Before, the frame walk counted only `lw sp` as a load, so F owed its entry $sp and
+        # its record raised $sp back above the switch: v1 = _PROBE_SP. With F interpreted,
+        # the interpreter's check (sp_load_leaves_frame) still sees only `lw sp`, so that tier
+        # is not covered here.
+        for codegen_args in ((), ("--omit-aot=0x0000102c",)):
+            with self.subTest(omitted=codegen_args):
+                _generated, results = self._probe(
+                    _switch_to_a_lower_stack_through_a_register(), (0,),
+                    codegen_args=codegen_args)
+                rc, output, fields = results[0]
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 0x5A, output)
+                self.assertEqual(fields.get("v1"), _PROBE_SP - 0x60, output)
+        # K3: the walk counts only `lw sp` as a load of $sp.
+        self._assert_mutant_fails(
+            "K3-a-move-of-a-loaded-word-is-not-a-sp-load",
+            _switch_to_a_lower_stack_through_a_register(), (0,),
+            {"codegen.py": ("(w >> 26 == 0x23 and rt(w) == 29 or _moves_into_sp(w))",
+                            "(w >> 26 == 0x23 and rt(w) == 29)")},
+            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP - 0x60,
+        )
+
     def test_a_piece_that_releases_its_frame_keeps_the_released_sp(self):
         # P records its lowered entry $sp, and the chain ends above it at F's entry $sp.
         # Before (BASE_SHA, 9832da426): natively the drain lowered $sp to P's record. On
@@ -2337,6 +2434,40 @@ class GeneratedCallDepthTests(unittest.TestCase):
                           "!(call_boundary != NULL && call_boundary->continuation))",
                           "if (drain == SR_DRAIN_CHAIN)")},
             raised, codegen_args=("--omit-aot=0x00001010",))
+
+    def test_a_scheduler_resuming_a_coroutine_returns_from_each_switch(self):
+        # Each `jr a1` of SWAP back onto SCHED's resume PC is SCHED's `jal SWAP` returning.
+        # Before, dispatch ran it as a TAIL step nested in CO's frames, and the interpreter's
+        # linked call of SWAP from CO's continuation was a wall no unwind could cross: SCHED's
+        # call ended at a return target it did not expect (AOT_RETURN_TARGET_MISMATCH). Every
+        # tier now completes n resumes in constant native depth, SWAP interpreted included.
+        iterations = (16, 2048)
+        for omitted in (None, _CORO_SCHED, _CORO_SWAP, _CORO_BODY):
+            codegen_args = () if omitted is None else (f"--omit-aot=0x{omitted:08x}",)
+            with self.subTest(omitted=omitted):
+                _generated, results = self._probe(
+                    _a_scheduler_resuming_a_coroutine(), iterations, codegen_args=codegen_args)
+                for (rc, output, fields), n in zip(results, iterations, strict=True):
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), n, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                growth = results[1][2]["native_bytes"] - results[0][2]["native_bytes"]
+                self.assertLess(growth, self._TAIL_BOUND, f"each switch nests: {results}")
+        # S12: a computed transfer onto a live call's resume PC runs as a nested TAIL step:
+        # each switch back nests the scheduler's continuation one level deeper.
+        self._assert_mutant_fails(
+            "S12-a-tail-onto-a-live-resume-pc-is-not-a-return",
+            _a_scheduler_resuming_a_coroutine(), iterations,
+            {"recomp.c": ("if (sr_aot_return_boundary_capture_tail_return(s, target)) return;",
+                          "(void)0;")},
+            lambda r: (r[0][0] != 0 or r[1][0] != 0 or r[1][2]["native_bytes"]
+                       - r[0][2]["native_bytes"] >= self._TAIL_BOUND))
+        # S13: the interpreter's linked call is a wall: SWAP's switch back cannot unwind it.
+        self._assert_mutant_fails(
+            "S13-an-interpreted-linked-call-is-a-wall",
+            _a_scheduler_resuming_a_coroutine(), iterations,
+            {"guest_interp.c": ("boundary == NULL || boundary->site_boundary);", "0);")},
+            lambda r: r[0][0] != 0 or r[1][0] != 0)
 
     def test_a_call_site_drains_before_the_caller_goes_on(self):
         _generated, results = self._probe(_call_into_a_live_frame_tail(), (0,))

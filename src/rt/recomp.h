@@ -1866,8 +1866,12 @@ void     dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
  * return without running its continuation (sr_aot_return_boundary_end). */
 int      dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc);
 /* The interpreter's linked call (guest_interp.c): 1 when the COSIM guest lane refused an
- * import under it and the interpreter must return with that fatal flow, else 0 (#2196). */
-int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc);
+ * import under it, or the call ended in a fatal flow, and the interpreter must return with
+ * that flow; 2 when `checked` and the call returned past the interpreter's run, whose frames
+ * the unwind abandoned (the interpreter returns at once, running nothing more); else 0
+ * (#2196). `checked` is the interpreter's word that its own invoker honours such an unwind:
+ * the run is a TAIL step or a call a checked generated site began. */
+int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked);
 /* Set only by the COSIM guest lane (domain_mode.c): its refused import unwinds through
  * dispatch_call_checked, dispatch_call_continue, dispatch_call_interp, dispatch_tail_step
  * and dispatch instead of ending the run. */
