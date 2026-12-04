@@ -2994,10 +2994,10 @@ void sr_hle_test_set_memstick_free_bytes(int mode, uint64_t bytes) {
 }
 #endif
 
-/* Free bytes of the host-backed Memory Stick, from the same measurement and
- * 32-bit clamp as the capacity devctl above, so the value never exceeds
- * UINT32_MAX. Savedata SIZES/GETSIZE re-express it in their own 32 KiB
- * sectors. Returns 0 when the host volume cannot be queried. */
+/* Free bytes of the Memory Stick card, from the same figures as the capacity
+ * devctl (hle_io.c), so the value never exceeds UINT32_MAX and is what a write
+ * can still use. Savedata SIZES/GETSIZE re-express it in their own 32 KiB
+ * sectors. Returns 0 when the card or the host volume cannot be queried. */
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes) {
     if (!free_bytes) return 0;
 #ifdef SR_HLE_THREAD_SELFTEST

@@ -197,9 +197,13 @@ enum { SD_AUTOLOAD=0, SD_AUTOSAVE=1, SD_LOAD=2, SD_SAVE=3, SD_LISTLOAD=4, SD_LIS
  * as PPSSPP's PSPSaveDialog writes it on cancel). */
 #define SAVEDATA_DIALOG_RESULT_CANCEL     1u
 
-/* src/rt/hle.c: free bytes of the host-backed Memory Stick, clamped as the
- * capacity devctl clamps them (never above UINT32_MAX). 0 = query failed. */
+/* src/rt/hle_data.c: free bytes of the Memory Stick card, as the capacity devctl reports them
+ * (never above UINT32_MAX). 0 = query failed. */
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes);
+/* src/rt/hle_io.c: whether a file growing from old_end to new_end bytes fits the card (#3745):
+ * 1 it fits, 0 it does not, -1 the Memory Stick folder could not be read. */
+int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                            uint64_t *free_clusters);
 
 /* PPSSPP's savedata model keeps file-list requests within 99 entries.  The
  * PSP GETSIZE structure has no separate array-capacity field, so this existing
@@ -1024,6 +1028,17 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if ((n > 0 && !data) || !path_sanitize(name)) return 0;
+    /* The new file must fit the card the size calls report (#3745), as a full host volume
+     * would refuse it: nothing is created. */
+    uint64_t need = 0, avail = 0;
+    const int fits = io_memstick_card_admits(0u, n, &need, &avail);
+    if (fits < 0) return 0;
+    if (fits == 0) {
+        fprintf(stderr, "savedata: MEMSTICK_FULL: %s needs %llu 32 KiB clusters; the card has "
+                        "%llu free\n", name, (unsigned long long)need, (unsigned long long)avail);
+        if (nospace) *nospace = 1;
+        return 0;
+    }
     int ok, time_ok;
 #ifdef _WIN32
     HANDLE h;
