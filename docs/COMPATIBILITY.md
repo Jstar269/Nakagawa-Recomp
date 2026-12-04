@@ -410,10 +410,9 @@ refused:
 
 Redump's list of 2026-11-12 has 3,546 discs, about 11 tags a disc and at most five disc IDs in a `<serial>`.
 
-Two images with one disc ID still share some folders, so only one of them is ready to play at a time:
-
-- both build into one package folder, so the last one built is the one the player launches;
-- the player keys expanded `.cso`, `.zso` and `.chd` images by a hash of the compressed file.
+Two images with one disc ID build into one package folder (`packages/<disc ID>`), so only one of them is ready to
+play at a time: the last one built is the one the player launches. Compressed images do not conflict on disk: the
+player keys each expanded `.cso`, `.zso` or `.chd` image by a hash of the compressed file.
 
 When two images share a disc ID, `nk_cli.py build-package` needs `--iso-path` to say which one to build, and the
 player's remove refuses to guess which of the two to take out.

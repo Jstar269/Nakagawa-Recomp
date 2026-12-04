@@ -495,7 +495,8 @@ any command with `--help` for its exact options. The runtime's environment switc
   - `build-package` returns `0` when the package is ready. An invalid disc ID or a refused title lock
     returns `2`. AOT staging or compile failures can also return `2`. The CLI reports some planner failures,
     including unsupported build paths and missing private backends, as compile failures with exit status `1`.
-    Use the diagnostic or the `--progress-json` failure event to distinguish causes.
+    Use the diagnostic or the `--progress-json` failure event to distinguish causes. Every other refusal before
+    or during the build, such as a missing library entry or a failed preflight, also returns `1`.
 - **Fail closed.** A step that can't be done correctly stops with a named reason; nothing reports a success it
   didn't achieve.
 
