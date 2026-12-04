@@ -759,9 +759,13 @@ option to the table and assign it a stability class below.
 | Removed, kept as a tombstone | `--ui <ignored>` | Retained in `k_player_cli_options` in `src/player/main.c` so shortcuts made before removal can still pass `--ui=next`. |
 | Compile-gated test options | `--ui-test-events`, `--ui-test-screenshot`, `--ui-test-error-code`, `--ui-test-iso-path`, `--ui-test-wait-background`, `--ui-test-catalog-reload-path`, `--ui-test-catalog-reload-count` | `k_player_cli_options` in `src/player/main.c` includes these only with `NK_PLAYER_UI_REGRESSION_TEST`. |
 
-`player_cli_normalize` rejects an unknown option, a stray argument, a missing
-value or a value supplied to a switch. The `cli_good` check in `main` prints
-the diagnostic and returns exit code 2 (`src/player/main.c`).
+`player_cli_normalize` rejects a missing value or a value supplied to a
+switch, and an unknown option or a stray argument beside an option whose
+`unattended` field is set (one that runs without the launcher window, `--help`
+and `--version` included). The `cli_good` check in `main` prints the diagnostic
+and returns exit code 2 (`src/player/main.c`). In a start that opens the
+launcher, an unknown option or a stray argument is logged and named in the
+library's notice line (`player_cli_notice`), then ignored.
 Stable user-facing flags follow the notice policy below. Hidden and test flags
 may change or disappear. The current legacy spellings have their own behavior.
 `--runtime-bin` still names the runtime root, and `--ui=next` is accepted with

@@ -920,10 +920,16 @@ for supported contracts and how changes are announced.
 - **Spaces in a path:** quote the whole path in the front-end's template, as in `--iso "<path>"` or
   `"--iso=<path>"`. Every option that takes a value accepts `--name=value` or `--name value`, so either
   spelling works; a value cannot itself start with `--`.
-- **Nothing is ignored.** An unknown option, a game path without `--iso`, an option missing its value, or a value
-  given to a switch is refused: the player names the problem on standard error (and in `player-output.txt` in the
-  logs folder when it has no console), shows no window and exits with code 2. `nakagawa_player.exe --help` lists
-  the options and `--version` prints `Nakagawa Recomp v<version> (commit <hash>)` on one line and exits 0.
+- **Nothing is ignored in silence.** An option missing its value, or a value given to a switch, is refused: the
+  player names the problem on standard error (and in `player-output.txt` in the logs folder when it has no
+  console), shows no window and exits with code 2. An unknown option or a game path without `--iso` is refused the
+  same way beside an option that runs without the launcher window (`--launch-now`, `--launch-title`,
+  `--launch-index`, `--stage-only`, `--prepare`, `--expect-disc`, `--screenshot`, the `--headless-*` options,
+  `--help` and `--version`), so a front-end template with a typo fails loudly. Otherwise, as when a disc image is
+  dragged onto `nakagawa_player.exe` or opened with it, the launcher opens and its library names what it ignored
+  (a path by its file name only), and so does the log; add the game with `O` or by dropping it on the window.
+  `nakagawa_player.exe --help` lists the options and `--version` prints
+  `Nakagawa Recomp v<version> (commit <hash>)` on one line and exits 0.
 - **Where the data lives:** per user by default (`%LOCALAPPDATA%\Nakagawa\data`). An empty `portable.txt` beside
   `nakagawa_player.exe` (see Portable mode above; Quiver can add one from its Manage menu) moves it to
   `<program folder>\data`, and `--user-data-root=<folder>` wins over both. A launcher that backs up saves reads
