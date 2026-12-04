@@ -33,6 +33,13 @@
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
 #include "nk_zip.h"
+/* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
+ * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
+ * once this file has already pulled the headers in. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "native_test_isolation.h"
 #include "nk_psp_builtin_keys.h"
 #include "nk_psp_keystore.h"
