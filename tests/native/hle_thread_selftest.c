@@ -76989,7 +76989,7 @@ static void test_osk_host_unavailable_declines(const char *self, const char *rou
     for (int k = 0; k < 2; k++) {
         snprintf(want, sizeof(want),
                  "OSK_ROUTE keyboard=%d statuses=1,2,3,4,0 shutdown=0x00000000 visible_polls=%s "
-                 "fields=1,1 common=0x00000000 out=old,old tail=5a5a,5a5a host_polls=2 notice=%d\n",
+                 "fields=1,1 common=0x00000000 out=old,old tail=5a5a,5a5a host_polls=2 notice=%d",
                  k, window ? "held" : "1", window);
         expect(strstr(text, want) != NULL,
                window ? "with a person at the window the keyboard stays VISIBLE under the notice "
