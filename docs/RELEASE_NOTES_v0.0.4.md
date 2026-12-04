@@ -222,8 +222,10 @@ code as this release apart from the version number and the documents:
   build 485 seconds against 715.
 - **LittleBigPlanet:** TBD-BY-LEAD (run in progress).
 - **Star Wars Battlefront: Elite Squadron:** TBD-BY-LEAD (run in progress).
-- **Linux source build (Ubuntu 24.04 under WSL):** with SDL3, the native core tests, the player build and its
-  UI tests passed. The native core tests without SDL3, and the synthetic suite above: TBD-BY-LEAD (in progress).
+- **Linux source build (Ubuntu 24.04 under WSL):** with SDL3 installed, the native core tests, the player build
+  and its UI tests passed. Without SDL3 the runtime does not build, as in v0.0.3 (see
+  [Known issues](#known-issues)).
+- **The synthetic suite above:** TBD-BY-LEAD (in progress).
 
 On the release commit, as for v0.0.3, the release workflow builds and attests the binaries, the package is made
 from them twice and compared, and its scans, publication audit and asset-name checks run again. Not run, as for
@@ -344,6 +346,8 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
   notice, its ticker and its menu greeting; v0.0.3 drew them whole ([#3715](https://github.com/Jstar269/Nakagawa-Recomp/issues/3715)).
 - **A yes/no message box the window cannot draw can be answered Yes unread.** It takes its default button. Save
   delete and overwrite questions are not affected ([#3714](https://github.com/Jstar269/Nakagawa-Recomp/issues/3714)).
+- **Linux: the runtime does not build without SDL3.** A Linux build needs SDL3 installed even for the parts
+  that open no window; v0.0.3 was the same ([#3734](https://github.com/Jstar269/Nakagawa-Recomp/issues/3734)).
 - **Online features are Experimental.** Which games and relay servers work together is not measured for this
   release.
 - **Hot Shots Tennis at 60 FPS is short of a steady 60.** An earlier version of its package measured 57 to 60
