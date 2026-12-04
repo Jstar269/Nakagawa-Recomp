@@ -18,7 +18,8 @@ documents the current renderer and codec decisions.
 | Planned | macOS arm64 and x86_64 | Reuse POSIX/SDL3. Qualify MoltenVK portability or GL on each architecture through a dedicated hosted CI change. |
 | Planned | Nintendo Switch homebrew | devkitA64/libnx adapter, initially with software GE and a statically linked showcase. |
 | Planned | PS Vita homebrew | VitaSDK adapter. Prove the 32-bit ABI, memory budget and software GE showcase. |
-| Planned, design only | iOS and tvOS sideloading | Account for app lifecycle, signed code and storage. Coordinate with the iOS lane. |
+| In progress in the iOS lane | iOS sideloading | First candidate is iPod touch (7th generation, A10 Fusion, about 2 GB RAM, iOS 15). The sixth generation is arm64 and ends on iOS 12. Start with a signed source-owned showcase and measure device memory. See [issue #3489](https://github.com/Jstar269/Nakagawa-Recomp/issues/3489). |
+| Planned, design only | tvOS sideloading | Establish the tvOS app lifecycle, signed-code route and storage contract before bring-up. |
 | Planned, design only | Xbox Dev Mode | Establish sandbox and lifecycle requirements before choosing build and presentation routes. |
 | Planned, design only | WebAssembly | Account for browser scheduling, persistent storage, memory and workers. Coordinate with the WebAssembly lane. |
 
@@ -59,6 +60,40 @@ presentation and dialog input. Preserve shared savedata and dialog decisions.
 FAT replacement needs interruption tests. Decoder availability is independent
 of presentation. Report external recording availability at its existing
 boundary. Keep GE and movie optimization work independently reviewable.
+
+## Renderer choices
+
+The GE command decoder, state tracking and software rasterizer are shared.
+A platform can present the finished software frame or use an accelerated
+GE backend that implements guest rendering and VRAM coherence.
+
+| Route | Status |
+| --- | --- |
+| Software GE | Shared runtime rasterizer. A host presents the resulting guest framebuffer. Lite uses its own 3DS display path, and Windows has a legacy GDI presenter. |
+| SDL3 and Vulkan | Existing default desktop runtime presenter and the current Android route. The Vulkan GE backend accelerates supported draws and uses the shared software path where required. |
+| OpenGL 3.3 and OpenGL ES 3.0 | The GL presenter uploads a completed RGBA frame. Linux CI covers presenter pixels through Mesa. A production SDL window/input integration and a hardware GL/ES GE backend need separate qualification. |
+| PICA | A separate New 3DS accelerator effort. The admitted Lite runtime uses software GE. |
+
+For a new SDL3 target, start with software GE and an SDL texture presenter.
+That is the bring-up default. SDL supplies platform presentation APIs. The
+runtime still needs to wire the window, input, lifecycle and frame upload.
+Targets without SDL can implement the same frame contract with a native
+presenter.
+
+OpenGL ES 3 and WebGL 2 define a candidate capability baseline for one
+portable accelerated GE backend. Retain Vulkan on existing targets. Qualify
+the GL profiles, drivers and wrappers independently, including Switch and
+Vita. The current GL/ES presenter is sufficient to develop frame upload,
+scaling and readback. Accelerated GE requires draw and depth semantics,
+destination reads, and guest VRAM coherence before it can become a default.
+See the [renderer seam](PLATFORM_PORTABILITY.md#renderer-seam-3493).
+
+For the iOS 15 route, start with a signed arm64 app containing a source-owned
+showcase. Ahead-of-time translation lets that app run without a JIT. Build the
+app and runtime with Xcode on macOS. A first frame through software GE and
+SDL3's Metal presentation would establish device launch and frame presentation.
+Track memory headroom on the device. Keep Vulkan through MoltenVK as a
+separate acceleration check.
 
 ## Build contract
 
