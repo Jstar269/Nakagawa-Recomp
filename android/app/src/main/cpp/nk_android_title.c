@@ -148,6 +148,11 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
        the launcher then still reports the missing pid and boot event. */
     (void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());
     write_number_file("NK_ANDROID_PID_FILE", (long)getpid());
+    /* The GE the in-app Play path asks for (nk_launch_start sets SR_GPU_GE=1), so a title started
+       straight through TitleActivity (a kit's start-title.py, adb am start) does not fall back to
+       the runtime's software default. After the import, so an explicit value it brought, 0
+       included, is kept. */
+    (void)setenv("SR_GPU_GE", "1", 0);
     (void)nk_platform_host_startup("nakagawa-title");
     __wrap_exit(main(argc, argv));
 }

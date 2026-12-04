@@ -467,6 +467,35 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual(pid_file.read_text(encoding="utf-8"), f"{process.pid}\n")
             self.assertEqual(exit_file.read_text(encoding="utf-8"), "7\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_gets_the_gpu_ge_unless_it_names_one(self) -> None:
+        """In-app Play sets SR_GPU_GE=1 (nk_launch_start); a title started straight through
+        TitleActivity had none, so the runtime took its software default. The title's process
+        start now supplies 1 when the launch named no GE, and keeps a value it named, whether the
+        process had it or the import brought it."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            cases = {
+                "unset": ({}, None, "ge=1 "),
+                "process-zero": ({"SR_GPU_GE": "0"}, None, "ge=0 "),
+                "imported-zero": ({}, "SR_GPU_GE=0\n", "ge=0 "),
+                "imported-one": ({}, "SR_GPU_GE=1\n", "ge=1 "),
+            }
+            for name, (extra, imported, trace) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_GPU_GE", "NK_TEST_IMPORTED_ENV", "NK_ANDROID_PID_FILE",
+                                          "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "gpu-ge"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 8)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    self.assertEqual(traced.replace("import ", "").replace("shutdown(no-exit-file) ", ""), trace)
+
     def test_the_title_applies_the_launchers_variables_first(self) -> None:
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
         body = shim[shim.index("int nk_android_title_main(int argc, char **argv) {"):]
@@ -474,6 +503,10 @@ class AndroidAppContractTests(unittest.TestCase):
         statements = [line.strip() for line in body.splitlines()[1:] if line.strip()]
         self.assertEqual(statements[0], "(void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());")
         self.assertEqual(statements[1], 'write_number_file("NK_ANDROID_PID_FILE", (long)getpid());')
+        # A direct launch (start-title.py, adb am start) gets the GE in-app Play asks for, after
+        # the import so an explicit SR_GPU_GE it brought is kept.
+        self.assertEqual(statements[2], '(void)setenv("SR_GPU_GE", "1", 0);')
+        self.assertEqual(statements[3], '(void)nk_platform_host_startup("nakagawa-title");')
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -1274,6 +1307,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
     if (strcmp(mode, "_exit") == 0) { atexit(handler_a); _exit(4); }
     if (strcmp(mode, "race") == 0) { atexit(handler_a); atexit(handler_slow); exit(2); }
     if (strcmp(mode, "foreign") == 0) { __real_atexit(handler_foreign); atexit(handler_a); exit(6); }
+    if (strcmp(mode, "gpu-ge") == 0) {
+        const char *ge = getenv("SR_GPU_GE");
+        say("ge=");
+        say(ge ? ge : "(unset)");
+        say(" ");
+        return 8;
+    }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");
         if (s_startup_app_dir) say(s_startup_app_dir);
