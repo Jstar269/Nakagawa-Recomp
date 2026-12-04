@@ -966,6 +966,14 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                 memcpy(last_grid, grid, strlen(grid) + 1u);
                 printf("[PLAYER_UI_TEST] library_grid frame=%d %s\n", frame_number, grid);
             }
+            /* The notice line the library drew, word for word, each time it changes. */
+            static char last_notice[4u * NK_MAX_PATH + 2048u];
+            const char *notice = player_ui_nk_test_library_notice(g_ui_test_next_ui);
+            if (strncmp(notice, last_notice, sizeof(last_notice) - 1u) != 0) {
+                snprintf(last_notice, sizeof(last_notice), "%s", notice);
+                printf("[PLAYER_UI_TEST] library_notice frame=%d text=%s\n", frame_number,
+                       last_notice[0] ? last_notice : "none");
+            }
         }
     }
 

@@ -1863,6 +1863,9 @@ const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* Test only: how many of the library's games the last library frame's grid held (the
    find box's matches while it is open), and in *total how many games it has. */
 size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total);
+/* Test only: the notice line the last library frame drew (its data folder, library file, drop
+   and command-line notices together), or "" when it drew none. */
+const char *player_ui_nk_test_library_notice(const PlayerUiNk *player);
 /* Test only: the next UI's last frame was laid out (nk_ui_laid_out), so the
    next frame takes a move at once; false without a next UI. */
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player);
