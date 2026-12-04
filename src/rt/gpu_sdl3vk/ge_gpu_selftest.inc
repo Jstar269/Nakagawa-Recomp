@@ -3977,6 +3977,98 @@ static int coherence_run_texture_ram_unnotified_change(void) {
     return 1;
 }
 
+/* The renderer's half of an inline data-cache `cache` instruction (#3754). A guest that writes a
+ * texel into a RAM texture and writes its line back with `cache 0x1A` (or invalidates it, 0x19 or
+ * 0x1B) now tells the renderer through sr_dcache_line_notify_gpu, which reports the 64-byte line
+ * holding the address, SR_DCACHE_LINE_BYTES from its first byte (hle_thread_selftest pins that
+ * call; the cache unit's HLE headers keep it out of this binary). Here the texel is one the
+ * content hash does not sample: a 32x32 RGBA8888 texture is 4096 bytes, hashed 16 bytes in every
+ * 64, and texel 4 of row 0 is bytes 16-19. So the control draw, after a store with no notice,
+ * keeps the old decode, as a title's draw did before the instruction gave its notice; the draw
+ * after the line's notice shows the new texel, and the texels outside the line are unchanged. */
+static int coherence_run_texture_ram_dcache_line(void) {
+    const uint32_t fba = 0x00140000u;
+    const uint32_t base = 0x04000000u | fba;
+    const uint32_t tex_base = 0x08534000u;   /* 64-byte aligned main RAM */
+    const uint32_t stride = 512u;
+    const uint32_t rgb = 0x00FFFFFFu;
+    const uint32_t red = 0xFF0000FFu, green = 0xFF00FF00u;   /* ABGR */
+    const unsigned texel = 4u;               /* bytes 16-19: outside every hashed 16 bytes */
+    uint32_t *guest = (uint32_t *)SR_HOST(base);
+    uint32_t *tex = (uint32_t *)SR_HOST(tex_base);
+
+    coherence_reset_targets();
+    memset(guest, 0, stride * FB_H * 4u);
+    sr_gpu_vram_dirty(base, stride * FB_H * 4u);
+    for (unsigned i = 0; i < 32u * 32u; i++) tex[i] = red;
+
+    wrap_state(base, stride);
+    s_ge->tex_enable = 1;
+    s_ge->tex_addr = tex_base;
+    s_ge->tex_bufw = 32;
+    s_ge->tex_fmt = 3;
+    s_ge->tex_w = 32;
+    s_ge->tex_h = 32;
+    s_ge->tex_func = 3;      /* REPLACE: the framebuffer shows the texel */
+    s_ge->tex_filter = 0;    /* NEAREST */
+    ge_set_gpu_hooks(&k_hooks);
+
+    GeVtx p0, p1;
+    const uint32_t white = 0xFFFFFFFFu;
+    const float lefts[3] = {10.0f, 50.0f, 90.0f};
+    uint64_t invalidations_before = 0;
+    int ok = 1;
+    for (unsigned draw = 0; ok && draw < 3u; draw++) {
+        if (draw == 1u) tex[texel] = green;                       /* the guest's store */
+        if (draw == 2u) {                                         /* the instruction's notice */
+            const uint32_t line = (tex_base + texel * 4u) & ~(SR_DCACHE_LINE_BYTES - 1u);
+            invalidations_before = s_cnt_tex_invalidations;
+            sr_gpu_vram_dirty(line, SR_DCACHE_LINE_BYTES);
+        }
+        wrap_vtx(&p0, lefts[draw], 10.0f, white); p0.u = 0.0f; p0.v = 0.0f;
+        wrap_vtx(&p1, lefts[draw] + 32.0f, 42.0f, white); p1.u = 32.0f; p1.v = 32.0f;
+        /* A submission between draws, as a frame's present gives in a title: within one, an
+         * unchanged draw state reuses its template, texture included. */
+        ok = hook_sprite(&p0, &p1, 0) && submit_pending();
+    }
+    ok = ok && s_cur && target_readback(s_cur);
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [texture-ram-dcache-line]: draw or readback failed\n");
+        coherence_reset_targets();
+        return 0;
+    }
+    uint32_t got[3], beside[3];
+    for (unsigned draw = 0; draw < 3u; draw++) {
+        got[draw] = guest[10u * stride + (unsigned)lefts[draw] + texel] & rgb;
+        beside[draw] = guest[10u * stride + (unsigned)lefts[draw] + texel - 1u] & rgb;
+    }
+    const unsigned long long invalidations =
+        (unsigned long long)(s_cnt_tex_invalidations - invalidations_before);
+    if (got[0] != (red & rgb) || got[1] != (red & rgb)) {
+        fprintf(stderr,
+                "gpu coherence selftest [texture-ram-dcache-line]: before the notice first=%06x "
+                "control=%06x (want %06x)%s\n", got[0], got[1], red & rgb,
+                got[1] == (green & rgb) ? " -- the content hash now samples the texel, so this case "
+                                          "no longer shows the notice is needed: move the texel" : "");
+        coherence_reset_targets();
+        return 0;
+    }
+    if (got[2] != (green & rgb) || beside[0] != (red & rgb) || beside[1] != (red & rgb) ||
+        beside[2] != (red & rgb) || invalidations != 1u) {
+        fprintf(stderr,
+                "gpu coherence selftest [texture-ram-dcache-line]: after the line's notice texel=%06x "
+                "(want %06x) beside=%06x/%06x/%06x (want %06x) invalidations=%llu (want 1)%s\n",
+                got[2], green & rgb, beside[0], beside[1], beside[2], red & rgb, invalidations,
+                got[2] == (red & rgb) ? " -- the draw reused the stale decode" : "");
+        coherence_reset_targets();
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s control=%06x after-notice=%06x invalidations=1\n",
+           "texture-ram-dcache-line", got[1], got[2]);
+    coherence_reset_targets();
+    return 1;
+}
+
 /* A linear texture can expose more texels in its last row than fit in the declared
  * pitch. A plain RAM store to that tail must change what the next GPU draw samples. */
 static int coherence_texture_ram_linear_tail_cell(unsigned fmt, unsigned pitch) {
@@ -19696,6 +19788,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "through-float-z") == 0) return coherence_run_through_float_z();
         if (strcmp(only, "clut-stride-padding") == 0) return coherence_run_clut_stride_padding();
         if (strcmp(only, "texture-ram-linear-tail") == 0) return coherence_run_texture_ram_linear_tail();
+        if (strcmp(only, "texture-ram-dcache-line") == 0) return coherence_run_texture_ram_dcache_line();
         if (strcmp(only, "depth-alias-no-zwrite") == 0) return coherence_run_depth_alias_no_zwrite();
         if (strcmp(only, "wide-fill") == 0) return coherence_run_wide_fill();
         if (strcmp(only, "cull-matrix-vram") == 0) return coherence_run_cull_matrix_vram();
@@ -19813,6 +19906,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_texture_dirty_same_state()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
     if (!coherence_run_texture_ram_unnotified_change()) ok = 0;
+    if (!coherence_run_texture_ram_dcache_line()) ok = 0;
     if (!coherence_run_texture_ram_linear_tail()) ok = 0;
     if (!coherence_run_clut_format_same_palette()) ok = 0;
     if (!coherence_run_clut_format_list()) ok = 0;

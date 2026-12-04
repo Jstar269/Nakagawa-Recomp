@@ -52,6 +52,7 @@ import enhancement_package
 import entry_frame_balance
 import miss_seeds
 from imports import ImportTableError, format_boundary
+from lowering_plan import DCACHE_GPU_NOTICES
 
 
 CPU_STATE_ABI_VERSION = 3
@@ -2551,9 +2552,16 @@ def _effect_fpu(addr, w, options, delay_branch_pc):
 
 
 def _effect_cache(addr, w, options, delay_branch_pc):
-    if options.stale_detect:
-        return f"sr_stale_note_cache_op((uint32_t)({R(rs(w))} + {simm(w)}));", None, 0
-    return "(void)0;", None, 0
+    address = f"(uint32_t)({R(rs(w))} + {simm(w)})"
+    stmts = [f"sr_stale_note_cache_op({address});"] if options.stale_detect else []
+    # A data-cache write-back or invalidate tells the renderer, as the kernel call built from it
+    # does (lowering_plan.DCACHE_GPU_NOTICES, #3754); every other function emits what it did.
+    notice = DCACHE_GPU_NOTICES.get(rt(w))
+    if notice == "line":
+        stmts.append(f"sr_dcache_line_notify_gpu({address});")
+    elif notice == "all":
+        stmts.append("sr_dcache_all_notify_gpu();")
+    return " ".join(stmts) or "(void)0;", None, 0
 
 
 def _effect_vflush(addr, w, options, delay_branch_pc):

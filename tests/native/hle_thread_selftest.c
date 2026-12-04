@@ -45658,6 +45658,73 @@ static void test_dcache_maintenance_notifies_renderer(void) {
     ge_set_gpu_hooks(NULL);
 }
 
+/* An inline data-cache `cache` instruction (#3754). Codegen translates ops 0x19, 0x1A and 0x1B
+ * into sr_dcache_line_notify_gpu(rs + imm) and op 0x14 into sr_dcache_all_notify_gpu()
+ * (tools/test_lowering_plan.py pins the emission); before, every op translated to nothing, so a
+ * title that wrote a RAM texture back with its own loop of these instructions left the renderer
+ * a decode its content hash could not see was stale. Each call must give the notice the kernel
+ * call built from that op gives (test_dcache_maintenance_notifies_renderer above), for what the
+ * instruction covers: the 64-byte line holding the address, or every span the whole-cache call
+ * names (main RAM, and below the VRAM window a zero-based image's RAM, #3726). The renderer's
+ * half, that the line's notice re-decodes such a texture, is the gpu-coherence-selftest case
+ * texture-ram-dcache-line. */
+static void test_inline_dcache_op_notifies_renderer(void) {
+    static const struct { uint32_t addr, line; const char *what; } lines[] = {
+        { 0x08abc07cu, 0x08abc040u, "an address inside a line reports that line" },
+        { 0x08abc040u, 0x08abc040u, "a line's first byte reports that line" },
+        { 0x48abc004u, 0x48abc000u, "an uncached RAM alias reports the line through that alias" },
+        { 0x88abc0ffu, 0x88abc0c0u, "a kernel-segment RAM alias reports the line through that alias" },
+        { SR_GUEST_RAM_END - 1u, SR_GUEST_RAM_END - SR_DCACHE_LINE_BYTES,
+          "the last byte of RAM reports the last line" },
+        { 0x00400010u, 0x00400000u, "a zero-based image's RAM below the VRAM window reports its line" },
+    };
+    static const struct { uint32_t addr; const char *what; } quiet[] = {
+        { 0x04100010u, "a VRAM line, whose stores already reported themselves" },
+        { 0x4400003fu, "an uncached VRAM line" },
+        { 0x0000003fu, "the null line" },
+        { SR_GUEST_RAM_END, "the first line past the arena" },
+        { 0xfffffff0u, "a line whose span would wrap the address space" },
+    };
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        gpu_dirty_reset();
+        sr_dcache_line_notify_gpu(lines[i].addr);
+        snprintf(msg, sizeof(msg), "inline dcache line op at 0x%08x: %s (0x%08x, %u bytes)",
+                 (unsigned)lines[i].addr, lines[i].what, (unsigned)lines[i].line,
+                 (unsigned)SR_DCACHE_LINE_BYTES);
+        expect(s_gpu_dirty_calls == 1u && s_gpu_dirty_addr == lines[i].line &&
+                   s_gpu_dirty_bytes == SR_DCACHE_LINE_BYTES, msg);
+    }
+    for (size_t i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++) {
+        gpu_dirty_reset();
+        sr_dcache_line_notify_gpu(quiet[i].addr);
+        snprintf(msg, sizeof(msg), "inline dcache line op at 0x%08x reports nothing: %s",
+                 (unsigned)quiet[i].addr, quiet[i].what);
+        expect(s_gpu_dirty_calls == 0u, msg);
+    }
+    /* Op 0x14 gives exactly the spans sceKernelDcacheWritebackInvalidateAll, built from it, gives. */
+    uint32_t kernel_addr[SELFTEST_GPU_DIRTY_SPANS], kernel_bytes[SELFTEST_GPU_DIRTY_SPANS];
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    gpu_dirty_reset();
+    (void)sr_syscall(&cpu, 0xb435dec5u);   /* sceKernelDcacheWritebackInvalidateAll */
+    const unsigned long kernel_calls = s_gpu_dirty_calls;
+    memcpy(kernel_addr, s_gpu_dirty_span_addr, sizeof(kernel_addr));
+    memcpy(kernel_bytes, s_gpu_dirty_span_bytes, sizeof(kernel_bytes));
+    gpu_dirty_reset();
+    sr_dcache_all_notify_gpu();
+    expect(kernel_calls >= 1u && kernel_calls <= SELFTEST_GPU_DIRTY_SPANS && s_gpu_dirty_calls == kernel_calls &&
+               memcmp(kernel_addr, s_gpu_dirty_span_addr, sizeof(kernel_addr)) == 0 &&
+               memcmp(kernel_bytes, s_gpu_dirty_span_bytes, sizeof(kernel_bytes)) == 0,
+           "inline dcache index op 0x14 names the spans sceKernelDcacheWritebackInvalidateAll names");
+    expect(gpu_dirty_covers(SR_RAM_BASE, (uint64_t)SR_RAM_BASE + SR_GUEST_RAM_SIZE) &&
+               !gpu_dirty_touches(SR_VRAM_CPU_BASE, SR_RAM_BASE),
+           "inline dcache index op 0x14 reports all of main RAM and nothing from VRAM up to it");
+    ge_set_gpu_hooks(NULL);
+}
+
 /* sceKernelDcacheWritebackAll (0x79d1c3fa): the cache-wball cell of PSP-CACHE-001 (#2807). The
  * record (docs/HARDWARE_ORACLE.md, case cache-alias: a PSP-3000 on system software 6.61 with
  * ARK-5.1.0, PSPLink 3.2.1; the 2026-10-10 campaign launch of f6ccfb33 and the acceptance-eligible
@@ -77886,6 +77953,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_reads_vram_under_the_status_word();
     test_ge_texture_decode_notes_the_capture();
     test_dcache_maintenance_notifies_renderer();
+    test_inline_dcache_op_notifies_renderer();
     test_dcache_writeback_all_cached_store_reaches_the_uncached_alias();
     test_icache_maintenance_returns_zero_for_every_range();
     test_exit_game_ignores_argument_registers(argc > 0 ? argv[0] : NULL);

@@ -1256,6 +1256,11 @@ void     sr_swr_pc(uint32_t addr, uint32_t rtv, uint32_t pc);
 void     sr_break(CpuState *s, uint32_t code, uint32_t pc);
 void     sr_raw_syscall(CpuState *s, uint32_t code, uint32_t pc);
 uint32_t sr_bitrev(uint32_t x);
+/* The renderer notices of an inline data-cache `cache` instruction (#3754), defined in
+ * hle_cache_dma.c beside the sceKernelDcache* handlers that give the same notices. */
+#define SR_DCACHE_LINE_BYTES 64u
+void     sr_dcache_line_notify_gpu(uint32_t addr);
+void     sr_dcache_all_notify_gpu(void);
 
 /* Fired-patch report (#1274), defined in title_config.c and declared in title_config.h
  * too: generated code calls it where a codegen temporary compatibility patch applies. */
