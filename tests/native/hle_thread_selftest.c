@@ -76942,7 +76942,8 @@ static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
 }
 static void test_gamedata_install_notice_in_window(void) {
     static const char notice[] = "This game asked to install data to the Memory Stick. Installing "
-                                 "game data is not supported yet; the game continues without it.";
+                                 "game data is not supported yet. The game was told the install was "
+                                 "cancelled.";
     CpuState cpu;
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
     sr_hle_init();
@@ -76991,6 +76992,40 @@ static void test_gamedata_install_notice_in_window(void) {
            "with nobody at the window nothing opens and the dialog finishes CANCELLED at once");
     expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
            "with nobody at the window no other word of the block is written either");
+    sr_hle_test_osk_slot_reset();
+
+    /* A person is at the window but another request holds the dialog there: the notice cannot
+     * open, the log says that (not "nobody at the window"), the open request is left alone, and
+     * the dialog finishes CANCELLED at the next Update. */
+    static const uint16_t busy_text[] = {'B', 'u', 's', 'y', 0};
+    static char logged[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    s_test_dialog_host = 1;
+    sr_msgdialog_overlay_set_host(1);
+    const int busy = sr_msgdialog_overlay_open_request(busy_text, 0, 0u, 0u);
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const int started = utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u;
+    const uint32_t declined = gamedata_ui_frame(&cpu, 0u);
+    const uint32_t finished = gamedata_ui_frame(&cpu, 0u);
+    logged[0] = '\0';
+    if (capturing) (void)hle_data_stderr_capture_end(capture, saved_fd, logged, sizeof(logged));
+    fputs(logged, stderr);
+    expect(busy && capturing && started, "a gamedata dialog starts while another request is open");
+    expect(declined == 2u && finished == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u &&
+               gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "the notice cannot open: the dialog finishes CANCELLED at once and writes nothing else");
+    expect(sr_msgdialog_overlay_active() && view->len == 4 && view->text[0] == 'B',
+           "the request already open stays as it was");
+    expect(strstr(logged, "the window could not open the notice (another dialog is open), no "
+                          "notice shown") != NULL &&
+               strstr(logged, "nobody at the window") == NULL,
+           "the log says the window could not open the notice, not that nobody is there");
+    sr_msgdialog_overlay_abandon();
+    s_test_dialog_host = 0;
     sr_hle_test_osk_slot_reset();
 }
 

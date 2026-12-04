@@ -730,11 +730,14 @@ static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
  * is named once per run. With a person at the window (dialog_ui_host) the window says the
  * install is not supported and the dialog stays RUNNING until they confirm it; with nobody there
  * (a hidden, headless or automated run, or a window that cannot draw the dialog) the dialog
- * finishes on the next Update, as every other dialog keeps its answer at once there. Returns 1
- * when the notice is open in the window. */
+ * finishes on the next Update, as every other dialog keeps its answer at once there, and so it
+ * does when the window cannot open the notice because another dialog holds it. The notice and
+ * the log say only what the runtime knows: what a game does with a cancelled install is its own
+ * (Hot Shots Tennis plays on; one that needs the data may not). Returns 1 when the notice is
+ * open in the window. */
 static const char k_gamedata_notice[] =
     "This game asked to install data to the Memory Stick. Installing game data is not supported "
-    "yet; the game continues without it.";
+    "yet. The game was told the install was cancelled.";
 static int gamedata_install_decline(void) {
     static int s_derived_logged;
     if (!s_derived_logged) {
@@ -748,12 +751,15 @@ static int gamedata_install_decline(void) {
     for (; k_gamedata_notice[n] && n + 1u < MSGDIALOG_TEXT_MAX; n++)
         text[n] = (uint16_t)(unsigned char)k_gamedata_notice[n];
     text[n] = 0;
-    const int shown = dialog_ui_host() && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
+    const int host = dialog_ui_host();
+    const int shown = host && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
     fprintf(stderr, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate declined the "
             "install of PSP_GAME/INSDIR to the Memory Stick: nothing was copied and the dialog "
-            "finishes CANCELLED (result %u); the game continues without the install data; %s "
+            "finishes CANCELLED (result %u), so the game is told the install was cancelled; %s "
             "(#3387)\n", (unsigned)UTILITY_DIALOG_RESULT_CANCEL,
-            shown ? "the window tells the player" : "nobody at the window to tell, no notice shown");
+            shown ? "the window tells the player"
+            : host ? "the window could not open the notice (another dialog is open), no notice shown"
+                   : "nobody at the window to tell, no notice shown");
     return shown;
 }
 
