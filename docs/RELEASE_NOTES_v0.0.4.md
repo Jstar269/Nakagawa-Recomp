@@ -13,13 +13,17 @@ SDL3 and Vulkan. The player decrypts the game's program files from your own disc
 PPSSPP emulator does.
 
 v0.0.4 is the fourth public build, an interim pre-release of the fixes that landed after v0.0.3. Like v0.0.3, it is
-one portable ZIP for Windows with its checksum file, and the source archive of the bundled build tools with its
-own. There is no installer, no Linux download, no Android APK and no New 3DS build: on Linux, the runtime builds from
-source as a development setup ([Linux development](LINUX_DEVELOPMENT.md)).
+one portable ZIP for Windows with its checksum file, and the source archive of the bundled build tools with its own
+checksum file. There is no installer, no Linux download, no Android APK and no New 3DS build: on Linux, the runtime
+builds from source as a development setup ([Linux development](LINUX_DEVELOPMENT.md)).
+
+A game plays in one of three modes. **Authentic** is the game as released. **Enhanced** adds optional improvements
+that work for any game, such as a higher resolution. **Ace** is Enhanced plus parts made for one game, such as Hot
+Shots Tennis's 60 FPS game logic; a game's page offers it only when an Ace package exists for that game.
 
 What it adds: the player's first opt-in online features (achievements, cover art, online play and a cheat database
-download), CWCheat files you supply, a game's message boxes and save lists drawn inside its window, faster silent disc
-loads in Enhanced and Ace, a Pause button on the build queue, and a setup route for RecompLauncher. The download no
+download), CWCheat files you supply, a game's message boxes and save lists drawn inside its window, faster disc
+loading in Enhanced and Ace while the game plays no sound, a Pause button on the build queue, and a setup route for RecompLauncher. The download no
 longer carries keys for the PSP firmware modules the player refuses. Many system-call, graphics, movie and save-data
 fixes follow. Hot Shots Tennis is still the one retail game rated **Playable**. When a game needs something Nakagawa
 doesn't support, it usually stops and names the missing piece, but not always: some games end without naming a cause,
@@ -55,11 +59,25 @@ and some keep running on a black screen.
   [#3188](https://github.com/Jstar269/Nakagawa-Recomp/pull/3188),
   [#3041](https://github.com/Jstar269/Nakagawa-Recomp/pull/3041),
   [#3502](https://github.com/Jstar269/Nakagawa-Recomp/pull/3502)
+- **Reports say more.** **Copy details** says when the game's run reported a crash, the Picture card keeps a game's
+  last rendering notice after **Stop**, and a run that ends because no game thread can go on says so by name instead
+  of ending as if it finished. A game package's build report lists each unsupported import once, so a large game
+  no longer fails to package because of the report's size.
+  [#2970](https://github.com/Jstar269/Nakagawa-Recomp/pull/2970),
+  [#3036](https://github.com/Jstar269/Nakagawa-Recomp/pull/3036),
+  [#3461](https://github.com/Jstar269/Nakagawa-Recomp/pull/3461),
+  [#3536](https://github.com/Jstar269/Nakagawa-Recomp/pull/3536)
+- **Steam shortcuts show the game's own pictures.** When the player adds a Steam shortcut for a game, it copies the
+  game's own icon and background picture from your disc into Steam, on your PC.
+  [#2630](https://github.com/Jstar269/Nakagawa-Recomp/pull/2630)
+- **Credits and a theme.** The launcher has a credits page, and a launcher theme you can unlock.
+  [#2914](https://github.com/Jstar269/Nakagawa-Recomp/pull/2914)
 
 ### Online features, all opt-in (Experimental)
 
-v0.0.3 made no internet connection except the build-tool download and the update check. v0.0.4 adds four more, each
-off until you turn it on and accept its consent card. [Network use](SETUP.md#network-use) lists each host, what is
+v0.0.3 connected only for Check for updates and for its build-tool download, which the ZIP doesn't need because
+the tools are in it; v0.0.4 is the same. It adds four more connections, each off until you turn it on and accept its
+consent card. [Network use](SETUP.md#network-use) lists each host, what is
 sent and when, and the [online features guide](ONLINE_FEATURES.md) has the details. How well each works across games
 and network conditions is not measured for this release, so all four are **Experimental**.
 
@@ -93,6 +111,15 @@ and network conditions is not measured for this release, so all four are **Exper
   [#2964](https://github.com/Jstar269/Nakagawa-Recomp/pull/2964),
   [#2621](https://github.com/Jstar269/Nakagawa-Recomp/pull/2621),
   [#2620](https://github.com/Jstar269/Nakagawa-Recomp/pull/2620)
+- **Smooth motion keeps a game's own frames.** When a game leaves 30 frames a second and draws a new picture on
+  every screen refresh, Smooth motion no longer holds back the game's own frames for about half a second.
+  [#3149](https://github.com/Jstar269/Nakagawa-Recomp/pull/3149)
+- **Texture scaling stalls less.** It uses a worker for each spare processor core, frees old scaled textures without
+  stopping the graphics card, and sizes its memory budget to the graphics card's memory. The graphics pipeline
+  cache is saved whenever a game ends normally, and not after a crash.
+  [#2624](https://github.com/Jstar269/Nakagawa-Recomp/pull/2624),
+  [#2628](https://github.com/Jstar269/Nakagawa-Recomp/pull/2628),
+  [#2629](https://github.com/Jstar269/Nakagawa-Recomp/pull/2629)
 - **Graphics options.** A 32-bit depth choice now reaches Enhanced and Ace launches, and the graphics preset card says
   when FSR 1 cannot start. Supersampling 4x runs at 2x at render scale 3x or 4x unless you choose **4x anyway**,
   and the speed readout says **GPU LIMITED** when the graphics card is the limit.
@@ -101,9 +128,11 @@ and network conditions is not measured for this release, so all four are **Exper
   [#3019](https://github.com/Jstar269/Nakagawa-Recomp/pull/3019),
   [#2625](https://github.com/Jstar269/Nakagawa-Recomp/pull/2625)
 - **Enhancement packages (Experimental).** The package format gains version 2, which can rescale a game's logic from
-  any stock rate, not only 30 to 60. No new game package ships with it in this release.
+  any stock rate, not only 30 to 60, and a timing package can change only the game's data, with no change to its
+  code. No new game package ships with them in this release.
   [#3496](https://github.com/Jstar269/Nakagawa-Recomp/pull/3496),
-  [#3525](https://github.com/Jstar269/Nakagawa-Recomp/pull/3525)
+  [#3525](https://github.com/Jstar269/Nakagawa-Recomp/pull/3525),
+  [#3043](https://github.com/Jstar269/Nakagawa-Recomp/pull/3043)
 
 ### Hot Shots Tennis
 
@@ -119,23 +148,38 @@ and network conditions is not measured for this release, so all four are **Exper
 - **System calls.** Many kernel, thread, file, Memory Stick, clock, audio and display calls now return the codes and
   results a PSP does. Some follow results recorded on a PSP, for example
   [#2645](https://github.com/Jstar269/Nakagawa-Recomp/pull/2645),
-  [#2656](https://github.com/Jstar269/Nakagawa-Recomp/pull/2656),
-  [#3339](https://github.com/Jstar269/Nakagawa-Recomp/pull/3339) and
+  [#2656](https://github.com/Jstar269/Nakagawa-Recomp/pull/2656) and
   [#3472](https://github.com/Jstar269/Nakagawa-Recomp/pull/3472). Failed writes and reads on your PC now reach the
   game as errors instead of success. [#3070](https://github.com/Jstar269/Nakagawa-Recomp/pull/3070)
+- **Library modules a game ships.** A module's start code runs on a thread of its own instead of the thread that
+  loaded it. [#3414](https://github.com/Jstar269/Nakagawa-Recomp/pull/3414)
 - **Fonts and movies.** An upper-case `LIBFONT.PRX` runs the translated font library (this was a Gran Turismo stop),
-  a game's own `mpeg.prx` can play more than one movie, and a movie feed that stops short opens again when data
-  arrives. [#2622](https://github.com/Jstar269/Nakagawa-Recomp/pull/2622),
+  a game's own `mpeg.prx` can play more than one movie, and a movie feed that stops short closes, then opens again
+  when data arrives. [#2622](https://github.com/Jstar269/Nakagawa-Recomp/pull/2622),
   [#2888](https://github.com/Jstar269/Nakagawa-Recomp/pull/2888),
+  [#3459](https://github.com/Jstar269/Nakagawa-Recomp/pull/3459),
   [#3597](https://github.com/Jstar269/Nakagawa-Recomp/pull/3597)
+- **Stand-in fonts.** When you have not imported your PSP's fonts, the project's stand-in fonts now use letter
+  widths and spacing measured from a PSP's, and a Korean stand-in is sized to fit. Replacement fonts from other
+  projects are recognised and counted as stand-ins, not as your PSP's own, and a game's page says when Authentic
+  will show text in a stand-in font. See [Known issues](#known-issues) for missing letters.
+  [#2788](https://github.com/Jstar269/Nakagawa-Recomp/pull/2788),
+  [#2797](https://github.com/Jstar269/Nakagawa-Recomp/pull/2797),
+  [#2783](https://github.com/Jstar269/Nakagawa-Recomp/pull/2783)
+- **Sound.** The low-level MP3 decoder decodes one frame per call, and ATRAC3+ music keeps playing when its buffer
+  runs short and keeps its loop refills.
+  [#3176](https://github.com/Jstar269/Nakagawa-Recomp/pull/3176),
+  [#2962](https://github.com/Jstar269/Nakagawa-Recomp/pull/2962)
 - **Graphics.** Vulkan draws more stencil, logic-operation, colour-test, line and point cases on the graphics card,
-  and a render target drawn with another stride or format keeps its images.
+  and a render target drawn with another stride or format keeps its images. Antialiased lines are drawn as a
+  PSP-3000 measures them.
   [#3292](https://github.com/Jstar269/Nakagawa-Recomp/pull/3292),
   [#3310](https://github.com/Jstar269/Nakagawa-Recomp/pull/3310),
   [#3302](https://github.com/Jstar269/Nakagawa-Recomp/pull/3302),
   [#3306](https://github.com/Jstar269/Nakagawa-Recomp/pull/3306),
   [#3243](https://github.com/Jstar269/Nakagawa-Recomp/pull/3243),
-  [#3467](https://github.com/Jstar269/Nakagawa-Recomp/pull/3467)
+  [#3467](https://github.com/Jstar269/Nakagawa-Recomp/pull/3467),
+  [#3339](https://github.com/Jstar269/Nakagawa-Recomp/pull/3339)
 - **Star Wars Battlefront: Elite Squadron.** Its stall reports name the running thread, and its package records the
   runtime source commit, which makes reports easier to follow. In the release check it played on through the
   Bespin ground battle, where v0.0.3 froze (see [What was checked](#what-was-checked-for-this-release)). Its play
@@ -156,18 +200,20 @@ and network conditions is not measured for this release, so all four are **Exper
 
 ### Security hardening
 
-- **No firmware keys.** The player refuses PSP system software, and v0.0.4 no longer carries PPSSPP's keys for the
+- **No keys for the firmware modules it refuses.** The player refuses PSP system software, and v0.0.4 no longer carries PPSSPP's keys for the
   flash0 firmware module tags (kernel, VSH and user-mode modules), except two user-module tags that the library
   modules games ship on their own disc also carry. It opens those only for a file it reads from that disc
   ([how](SETUP.md#encrypted-executables)). [#2717](https://github.com/Jstar269/Nakagawa-Recomp/pull/2717),
   [#3245](https://github.com/Jstar269/Nakagawa-Recomp/pull/3245),
   [#3501](https://github.com/Jstar269/Nakagawa-Recomp/pull/3501)
 - **Disc images.** An imported disc is known by the SHA-256 of all of its bytes. Staging refuses member names that
-  Windows would merge or that are only dots and spaces, and disc readers refuse Windows device paths.
+  Windows would merge or that are only dots and spaces. Disc readers, and a launch given a disc image or Memory
+  Stick folder, refuse Windows device paths.
   [#2779](https://github.com/Jstar269/Nakagawa-Recomp/pull/2779),
   [#3570](https://github.com/Jstar269/Nakagawa-Recomp/pull/3570),
   [#3381](https://github.com/Jstar269/Nakagawa-Recomp/pull/3381),
-  [#3377](https://github.com/Jstar269/Nakagawa-Recomp/pull/3377)
+  [#3377](https://github.com/Jstar269/Nakagawa-Recomp/pull/3377),
+  [#3336](https://github.com/Jstar269/Nakagawa-Recomp/pull/3336)
 - **Bundled libraries.** Security fixes from FFmpeg, monocypher, libchdr and other bundled libraries are taken as
   dated local changes. [#2816](https://github.com/Jstar269/Nakagawa-Recomp/pull/2816),
   [#2821](https://github.com/Jstar269/Nakagawa-Recomp/pull/2821),
@@ -255,8 +301,8 @@ Nakagawa data lives (no installer ships).
 - **No PSP fonts included.** You import them from your own PSP in **Settings > PSP FONTS**
   ([how to copy them](SETUP.md#copying-the-fonts-from-your-psp)). Without them a game shows the project's own open
   fonts.
-- **Windows only for the download, and no installer.** The release is one portable ZIP for Windows 11 x64; a
-  `Setup.exe` installer is planned for v0.1.0. On Linux, the runtime builds from source and runs the showcase demos
+- **Windows only for the download, and no installer.** The release is one portable ZIP for Windows 11 x64, with
+  no `Setup.exe` installer. On Linux, the runtime builds from source and runs the showcase demos
   without a window; games and interactive play are not supported there. The Linux player needs SDL3 installed on
   the system, and SDL3_ttf for its launcher ([Linux development](LINUX_DEVELOPMENT.md)). There is no Android APK
   and no New 3DS build.
@@ -280,7 +326,18 @@ choose **More info** and then **Run anyway**, check that the download is the one
    ```
 
 2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
-   `SHA256SUMS.txt` there lists the SHA-256 of every file in the package.
+   `SHA256SUMS.txt` there lists the SHA-256 of every file in the package. This checks each one and prints any
+   file that does not match, then the number of mismatches, which should be 0:
+
+   ```powershell
+   $Bad = 0
+   Get-Content .\SHA256SUMS.txt | ForEach-Object {
+       $Hash, $Name = $_ -split '  ', 2
+       if ((Get-FileHash -LiteralPath $Name -Algorithm SHA256).Hash.ToLower() -ne $Hash) { $Name; $Bad++ }
+   }
+   "Mismatches: $Bad"
+   ```
+
 3. With the [GitHub CLI](https://cli.github.com/), check that each executable and DLL under `bin\` was
    built by this repository's release workflow. Each file carries a signed build attestation (SLSA Build
    Level 2). The GitHub CLI needs you to sign in once first (`gh auth login`). Set `$Commit` to the full commit
@@ -342,6 +399,11 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
 - An Ace or 60 FPS package built by v0.0.3 asks for one rebuild: its game page offers **REBUILD PACKAGE**. The
   package predates the check that it still matches its Ace declaration, and the player refuses to reuse an Ace
   package whose declaration changed. [#3116](https://github.com/Jstar269/Nakagawa-Recomp/pull/3116)
+- If a launcher or shortcut starts `nakagawa_player.exe` with options: v0.0.4 refuses an unknown option, a stray
+  argument or a missing value by name and exits with code 2, where v0.0.3 ignored it and opened the launcher.
+  `--iso <path>` now works as well as `--iso=<path>`, and `--version` prints the version
+  ([Start a game from another launcher](SETUP.md#start-a-game-from-another-launcher)).
+  [#2881](https://github.com/Jstar269/Nakagawa-Recomp/pull/2881)
 - If you built from source: a development build that calls itself `0.1.0-dev` ranks above 0.0.4, so its Check for
   updates says it has the newest version. Build from this release's commit to get a player that calls itself 0.0.4.
 
@@ -349,7 +411,9 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
 
 - **Hot Shots Tennis: answer No when the game offers to install game data.** Answering Yes stops the game with
   the named stop `GAMEDATA_INSTALL_UNMEASURED`, because installing game data is not supported yet. v0.0.3 went on
-  at that prompt only because it reported an install it never performed ([#3387](https://github.com/Jstar269/Nakagawa-Recomp/issues/3387)).
+  at that prompt only because it reported an install it never performed ([#3387](https://github.com/Jstar269/Nakagawa-Recomp/issues/3387),
+  [#3495](https://github.com/Jstar269/Nakagawa-Recomp/pull/3495)).
+  TBD-BY-LEAD (#3732): if #3732 lands before the freeze, describe its behaviour here instead, from `origin/main`.
 - **Some text in the stand-in system font can be missing letters.** When you have not imported your PSP's system
   fonts, text some games draw with the stand-in font can lose letters. It shows in Hot Shots Tennis's auto-save
   notice, its ticker and its menu greeting; v0.0.3 drew them whole ([#3715](https://github.com/Jstar269/Nakagawa-Recomp/issues/3715)).
