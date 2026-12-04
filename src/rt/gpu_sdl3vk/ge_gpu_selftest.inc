@@ -19243,8 +19243,10 @@ static int coherence_run_submit_fail(void) {
  * address bits: 0x08640000 at width 64 and 0x08440000 at width 96) get an entry each. Failing
  * before: the second updated the first's entry in place, which kept the first's address and
  * source ranges, so CPU writes to the second were watched at the first's bytes. */
-#define AUD2_T0  0x00040000u   /* target-keep-unsynced: nine 8888 targets of stride 128 */
-#define AUD2_TSZ 0x00022000u
+#define AUD2_T0  0x00040000u   /* target-keep-unsynced: MAX_TGT + 1 8888 targets of stride 64 */
+#define AUD2_STRIDE 64u
+#define AUD2_TSZ (AUD2_STRIDE * 4u * FB_H)
+_Static_assert(AUD2_T0 + (MAX_TGT + 1u) * AUD2_TSZ <= GEGPU_VRAM_BYTES, "target-keep-unsynced fits in VRAM");
 
 static int aud2_keep_one(int restride) {
     const char *name = "target-keep-unsynced";
@@ -19252,10 +19254,10 @@ static int aud2_keep_one(int restride) {
     const uint32_t xfba = AUD2_T0, nfba = AUD2_T0 + (uint32_t)MAX_TGT * AUD2_TSZ;
     coherence_reset_targets();
     memset(SR_HOST(0x04000000u | AUD2_T0), 0, ((uint32_t)MAX_TGT + 1u) * AUD2_TSZ);
-    Target *x = target_color_acquire(xfba, 128u, 3u, 1);
+    Target *x = target_color_acquire(xfba, AUD2_STRIDE, 3u, 1);
     int ok = x && x->gpu_valid;
     for (uint32_t k = 1; ok && !restride && k < (uint32_t)MAX_TGT; k++) {
-        Target *f = target_color_acquire(AUD2_T0 + k * AUD2_TSZ, 128u, 3u, 1);
+        Target *f = target_color_acquire(AUD2_T0 + k * AUD2_TSZ, AUD2_STRIDE, 3u, 1);
         ok = f && f->gpu_valid;
     }
     if (!ok) {
@@ -19267,10 +19269,10 @@ static int aud2_keep_one(int restride) {
     const VkImage ximg = x->img;
     (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
     s_cmd_failed = 1;   /* the readback cannot record */
-    Target *n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, 128u, 3u, 0);
+    Target *n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, AUD2_STRIDE, 3u, 0);
     s_cmd_failed = 0;
     const Target *kept = target_find_by_fba(xfba);
-    if (n || !kept || kept->img != ximg || kept->stride != 128u || !kept->gpu_valid ||
+    if (n || !kept || kept->img != ximg || kept->stride != AUD2_STRIDE || !kept->gpu_valid ||
         kept->clean_gen == kept->render_gen) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s, its readback failing: new target made=%d, "
                 "kept=%d%s\n", name, what, n != NULL, kept && kept->img == ximg && kept->gpu_valid,
@@ -19278,7 +19280,7 @@ static int aud2_keep_one(int restride) {
         coherence_reset_targets();
         return 0;
     }
-    n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, 128u, 3u, 0);
+    n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, AUD2_STRIDE, 3u, 0);
     if (!n || (restride ? n->stride != 256u : target_find_by_fba(xfba) != NULL)) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s, its readback working again: the new target "
                 "was not made in its place\n", name, what);
@@ -19929,6 +19931,183 @@ static int coherence_run_near_end_texture_rows(void) {
     return 1;
 }
 
+/* The tile-chain cases draw frames over a working set of colour targets, as LittleBigPlanet's
+ * levels do: its two 8888 display buffers (0x000000, 0x088000) and a chain of 128x128 tiles in
+ * 128-pixel columns of one 512-pixel stride, four at 0x158000-0x158600 and four at
+ * 0x198000-0x198600 (near the end of VRAM: 208 rows), each tile textured from the one before.
+ * Every target shares one depth surface (0x110000, as the title's). */
+#define TCH_ZBP 0x04110000u
+
+/* A clear-mode box at (x, y)-(x + 8, y + 8) of colour `raw` (8888) into the 512-stride target at
+ * VRAM offset `fba`, scissored to (1, 1)-(x2, y2); then, when `tex_fba` is not ~0, a sprite at
+ * (40, 40)-(56, 56) textured from the 128x128 tile at `tex_fba`. Returns 1 when the GPU drew both. */
+static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, uint32_t tex_fba) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = 0x04000000u | fba;
+    s_ge->fbw = 512u;
+    s_ge->fbfmt = 3u;
+    s_ge->zbp = TCH_ZBP;
+    s_ge->zbw = 512u;
+    s_ge->scis_x1 = 1;
+    s_ge->scis_y1 = 1;
+    s_ge->scis_x2 = x2;
+    s_ge->scis_y2 = y2;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    GeVtx p0 = { (float)x, (float)y, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu),
+                 (int)((raw >> 16) & 0xffu), (int)(raw >> 24) };
+    GeVtx p1 = p0;
+    p1.x = (float)(x + 8);
+    p1.y = (float)(y + 8);
+    if (hook_sprite(&p0, &p1, 0) != 1) return 0;
+    if (tex_fba == ~0u) return 1;
+    s_ge->clear = 0;
+    s_ge->clear_mode = 0;
+    s_ge->tex_enable = 1;
+    s_ge->tex_addr = 0x04000000u | tex_fba;
+    s_ge->tex_bufw = 512u;
+    s_ge->tex_fmt = 3u;
+    s_ge->tex_w = 128;
+    s_ge->tex_h = 128;
+    GeVtx t0 = { 40.0f, 40.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 };
+    GeVtx t1 = t0;
+    t1.x = 56.0f; t1.y = 56.0f; t1.u = 16.0f; t1.v = 16.0f;
+    return hook_sprite(&t0, &t1, 0) == 1;
+}
+
+/* The colour frame `f` draws into the working set's target `k`: distinct per target and frame. */
+static uint32_t tch_colour(uint32_t k, uint32_t f) {
+    return 0xff000000u | ((k * 23u + 7u) & 0xffu) << 16 | ((f * 41u + 3u) & 0xffu) << 8 | (k * 9u + f + 1u);
+}
+
+/* tile-chain-cached: ten targets drawn over six frames, the working set of a LittleBigPlanet level.
+ * Each is made and seeded from guest VRAM once; after the first frame no target is made, seeded
+ * or written back while the guest reads nothing, and the tiles are sampled from their images. A
+ * guest read after the last frame then sees each target's pixels. Failing before (eight slots):
+ * every frame evicted targets round robin, each eviction writing one back, draining the GPU and
+ * making and seeding a new one (40 more targets made, as many uploads, and write-backs). */
+static int coherence_run_tile_chain_cached(void) {
+    const char *name = "tile-chain-cached";
+    static const uint32_t fbas[10] = { 0x000000u, 0x088000u, 0x158000u, 0x158200u, 0x158400u, 0x158600u,
+                                       0x198000u, 0x198200u, 0x198400u, 0x198600u };
+    const uint32_t frames = 6u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const unsigned long made0 = s_cnt_target_made, up0 = s_cnt_upload;
+    unsigned long made1 = 0, up1 = 0, rb1 = 0, direct1 = 0, rb_steady = 0, direct_steady = 0;
+    int ok = 1;
+    uint32_t bad_f = 0, bad_k = 0;
+    for (uint32_t f = 0; ok && f < frames; f++) {
+        if (f == 1u) {
+            made1 = s_cnt_target_made;
+            up1 = s_cnt_upload;
+            rb1 = s_cnt_readback;
+            direct1 = s_cnt_rtt_direct;
+        }
+        for (uint32_t k = 0; ok && k < 10u; k++) {
+            const int tile = k >= 2u;
+            /* a display buffer is 480x272; a tile's scissor keeps it in its 128x128 */
+            ok = tch_draw(fbas[k], tile ? 126 : 479, tile ? 126 : 271, 10, 10, tch_colour(k, f),
+                          tile && k > 2u ? fbas[k - 1u] : ~0u);
+            if (!ok) { bad_f = f; bad_k = k; }
+        }
+        ok = ok && submit_pending();
+    }
+    const unsigned long made = s_cnt_target_made - made0, uploads = s_cnt_upload - up0;
+    if (ok) {
+        rb_steady = s_cnt_readback - rb1;
+        direct_steady = s_cnt_rtt_direct - direct1;
+        made1 -= made0;
+        up1 -= up0;
+    }
+    /* the guest reads each target's box: the last frame's colour, through the CPU read path */
+    uint32_t got = 0, want = 0, at = 0;
+    for (uint32_t k = 0; ok && k < 10u; k++) {
+        at = 0x04000000u | (fbas[k] + (14u * 512u + 14u) * 4u);
+        got = MEM_R32(at);
+        want = tch_colour(k, frames - 1u);
+        if (got != want) { ok = 0; bad_k = k; bad_f = frames; }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || made != 10u || made1 != 10u || uploads != 10u || up1 != 10u || rb_steady != 0u ||
+        direct_steady != 7u * (frames - 1u)) {
+        if (!ok && bad_f < frames)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target 0x%06x: the GPU did not draw it\n",
+                    name, bad_f, fbas[bad_k]);
+        else if (!ok)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL guest read of target 0x%06x at 0x%08x = 0x%08x, "
+                    "want 0x%08x\n", name, fbas[bad_k], at, got, want);
+        else
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL over %u frames of 10 targets: made %lu (%lu in the "
+                    "first frame), uploads %lu (%lu), write-backs after the first frame %lu, direct tile reads "
+                    "after it %lu (want 10 (10), 10 (10), 0, %u)%s\n", name, frames, made, made1, uploads, up1,
+                    rb_steady, direct_steady, 7u * (frames - 1u),
+                    made > 10u ? " -- the targets are evicted and made again every frame" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s 10 targets over %u frames were made and seeded once, never written "
+           "back while the guest read nothing, and read back to the guest's pixels\n", name, frames);
+    return 1;
+}
+
+/* tile-chain-evict: a working set of MAX_TGT + 1 targets, one more than the cache holds, drawn over
+ * three frames. Every switch then evicts one: slower, but each evicted target's pixels reach guest
+ * VRAM first and the next use seeds from them, so every frame's boxes stay, and a guest read sees
+ * each target's last box. Targets 0x10000 apart (32 rows of a 512-pixel 8888 stride) overlap as
+ * LittleBigPlanet's do, and their boxes do not. */
+static int coherence_run_tile_chain_evict(void) {
+    const char *name = "tile-chain-evict";
+    const uint32_t n = (uint32_t)MAX_TGT + 1u, frames = 3u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback;
+    int ok = 1;
+    uint32_t bad_k = 0, bad_f = 0, got = 0, want = 0, at = 0;
+    for (uint32_t f = 0; ok && f < frames; f++) {
+        /* each frame draws its box beside the earlier frames' (x = 10 + 12 f), so a lost one shows */
+        for (uint32_t k = 0; ok && k < n; k++) {
+            ok = tch_draw(k * 0x10000u, 479, 271, 10 + 12 * (int)f, 10, tch_colour(k, f), ~0u);
+            if (!ok) { bad_k = k; bad_f = f; }
+        }
+        ok = ok && submit_pending();
+    }
+    const unsigned long made = s_cnt_target_made - made0, readbacks = s_cnt_readback - rb0;
+    for (uint32_t k = 0; ok && k < n; k++) {
+        for (uint32_t f = 0; ok && f < frames; f++) {
+            at = 0x04000000u | (k * 0x10000u + (14u * 512u + 14u + 12u * f) * 4u);
+            got = MEM_R32(at);
+            want = tch_colour(k, f);
+            if (got != want) { ok = 0; bad_k = k; bad_f = frames + f; }
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || made <= n || !readbacks) {
+        if (!ok && bad_f < frames)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target %u: the GPU did not draw it\n",
+                    name, bad_f, bad_k);
+        else if (!ok)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL guest read of target %u's frame-%u box at 0x%08x = "
+                    "0x%08x, want 0x%08x -- an evicted target's pixels were lost\n", name, bad_k,
+                    bad_f - frames, at, got, want);
+        else
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, write-backs "
+                    "%lu (want more than %u, and some: the cache must evict)\n", name, n, frames, made, readbacks, n);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %u targets over %u frames evicted (made %lu, write-backs %lu) and "
+           "every frame's box reached guest VRAM\n", name, n, frames, made, readbacks);
+    return 1;
+}
+
 static int coherence_run_depth_view_dirty(void) {
     const char *name = "depth-view-dirty";
     const uint32_t zba = 0x00100000u;
@@ -20138,6 +20317,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-transfer") == 0) return coherence_run_near_end_transfer();
         if (strcmp(only, "near-end-containment") == 0) return coherence_run_near_end_containment();
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
+        if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
+        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
@@ -20217,6 +20398,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_transfer()) ok = 0;
     if (!coherence_run_near_end_containment()) ok = 0;
     if (!coherence_run_near_end_texture_rows()) ok = 0;
+    if (!coherence_run_tile_chain_cached()) ok = 0;
+    if (!coherence_run_tile_chain_evict()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;

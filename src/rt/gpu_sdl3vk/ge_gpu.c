@@ -189,7 +189,15 @@ static int s_ssaa = 1;
 #define MAX_BATCH  4096
 #define PIPE_CACHE_INITIAL 192   /* growable: the state key space is not bounded by a constant */
 #define MAX_TEX    1024
-#define MAX_TGT    8
+/* Colour targets held at once. A title that draws to more distinct buffers in a frame than this
+ * evicts one per switch, round robin, and each eviction writes the target back, drains the GPU
+ * and makes and seeds a new image: LittleBigPlanet's levels draw a chain of eight 128x128 tiles
+ * (four at 0x158000-0x158600, four at 0x198000-0x198600) besides its two display buffers, ten
+ * in all, which a cache of eight turned into four evictions a frame. Slots are made only when a
+ * title uses them, so the cost is only the memory of the targets a title really draws to. */
+#define MAX_TGT    16
+/* Ace smooth motion keeps its HUD boxes per target slot (ace_hud_note, ace_hud_forget). */
+_Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list");
 #define MAX_DEP    4
 #define READBACK_FRAMES 3
 #define SUBMIT_FRAMES 8
