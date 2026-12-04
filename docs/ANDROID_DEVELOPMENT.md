@@ -417,7 +417,7 @@ leave the folder, damaged headers and archives that end early.
 
 The player's data, settings, caches, logs and saves are in `Nakagawa/` in the app's private
 files folder (`NK_ANDROID_DATA_DIR`, set by the activities), the folder name every host uses. The files the APK bundles (`assets/`
-with the UI fonts, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
+with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
 unpacked into the files folder itself on the first start after an install or update, and it is
 the working directory: SDL resolves a relative path against that folder, so `SDL_GetBasePath()`
 (`./` on Android) finds them, and the launcher finds `demos/` there as the desktop player finds
