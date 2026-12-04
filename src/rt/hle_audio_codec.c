@@ -259,19 +259,30 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
      *
      * The delay alone is not the rule: a retail track the PSP plays (the stage music of
      * ULUS10068) carries a fact delay of 1914, and its fact samples + delay + 69 (the decoder's
-     * own delay) fill its data chunk's frames exactly.  The measured stream reported end sample
-     * 176255 on the PSP; its frame count is not in the public record, and its boundary (1797
-     * accepted, 1855 refused) is what that span rule gives a 174-frame data chunk (boundary
-     * 1851).  So a refusal is modelled only when the delay is in the measured refused range AND
-     * the track's fact samples + delay + 69 exceed its data chunk's frames (rounded up) x 1024.
-     * INFERRED from those two cases, not PSP-measured on a fitting high-delay track; delays
-     * below 1855 keep the measured acceptance whatever the data length. */
+     * own delay) fill its data chunk's frames exactly.  The measured stream is a 52964-byte file
+     * whose fact chunk sits at byte 52 with size 8 (the probe checks both), so its frames start
+     * at byte 76: 52888 data bytes, 173.97 frames of 304 bytes.  Rounded up to 174 frames, its
+     * reported end sample (176255, so 176255 or 176256 fact samples) puts the span rule's
+     * boundary at 1851 or 1852, inside the unmeasured 1798 .. 1854; rounded down to 173 frames
+     * it would refuse every delay from about 828 and contradict the measured acceptance of
+     * 955 .. 1797.  So a delay in the measured refused range is accepted only when the track's
+     * fact samples + delay + 69 fit its data chunk's frames, rounded up, x 1024, and the delay
+     * + 69 stays below two frames (d < 1979), where the measured first-frame drop
+     * (atrac3_first_frame_skip) does not wrap; d >= 1979 stays refused as measured.  The data
+     * chunk counts only up to the RIFF extent (a project-authored bound: a header claiming more
+     * data than the file holds is not trusted).  INFERRED from those two cases, not PSP-measured
+     * on a fitting high-delay track (#3703 tracks that measurement); delays below 1855 keep the
+     * measured acceptance whatever the data length. */
     if (a->codecType == ATRAC_CODEC_AT3 && at3FactSize == 8u && at3FactDelay >= ATRAC3_SETDATA_DELAY_REFUSED) {
+        uint32_t data_bytes = dataChunkSize;
+        const uint32_t data_room = riff_end > dataByteOffset ? riff_end - dataByteOffset : 0u;
+        if (data_bytes > data_room) data_bytes = data_room;
         const uint64_t frames = bytesPerFrame
-            ? ((uint64_t)dataChunkSize + bytesPerFrame - 1u) / bytesPerFrame : 0u;
-        const uint64_t span = (uint64_t)(uint32_t)endSample + at3FactDelay +
-                              ATRAC3_FIRST_FRAME_DECODER_DELAY;
-        if (span > frames * (uint64_t)ATRAC3_SAMPLES_PER_FRAME) {
+            ? (uint64_t)(data_bytes / bytesPerFrame) + (data_bytes % bytesPerFrame != 0u) : 0u;
+        const uint64_t lead = (uint64_t)at3FactDelay + ATRAC3_FIRST_FRAME_DECODER_DELAY;
+        const uint64_t span = (uint64_t)(uint32_t)endSample + lead;
+        if (lead >= 2u * (uint64_t)ATRAC3_SAMPLES_PER_FRAME ||
+            span > frames * (uint64_t)ATRAC3_SAMPLES_PER_FRAME) {
             if (refusal) *refusal = ATRAC_ERROR_BAD_CODEC_PARAMS;
             return 0;
         }
@@ -1047,10 +1058,12 @@ int sr_hle_test_atrac_second_buffer(uint32_t id, uint32_t *addr, uint32_t *size)
  * fabricating PCM (no fake audio). */
 /* The channels sceAtracDecodeData writes. A track set by a MOut call (mono tracks only here)
  * is written mono; every other call's track is written as stereo, a mono track's samples on
- * both channels. PPSSPP-derived (emulator behaviour, not PSP-measured): hrydgard/ppsspp
+ * both channels. PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
  * 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 (GPL-2.0-or-later), Core/HLE/sceAtrac.cpp: every
  * SetData / SetHalfwayBuffer form passes 2 output channels and only the sceAtracSetMOut* forms
- * pass 1; Core/HLE/AtracCtx.cpp decodes a frame to that count. Writing a mono track mono
+ * pass 1; Core/HLE/AtracCtx2.cpp (Atrac2::SetData, Atrac2::DecodeInternal) decodes to that
+ * count, and Core/HW/Atrac3Standalone.cpp (Atrac3Audio::Decode) writes a mono frame's samples
+ * to both channels. The first such decode is logged once per run. Writing a mono track mono
  * hands a game that plays the buffer as stereo half the samples it expects: the voice sounds
  * an octave high at twice the speed.  Mega Man: Maverick Hunter X (ULUS10068) imports only
  * sceAtracSetDataAndGetID and carries hundreds of mono ATRAC3plus tracks beside its stereo music. */
@@ -1158,6 +1171,14 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
             for (int i = 0; i < kept * a->channels; i++)
                 MEM_W16(out + (uint32_t)i * 2u, (uint16_t)pcm[i]);
         } else {
+            static int noted;
+            if (!noted) {
+                noted = 1;
+                fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceAtracDecodeData writes "
+                                "mono ID %u as stereo, each sample on both channels (hrydgard/ppsspp "
+                                "22ceb12c0afa, Core/HLE/AtracCtx2.cpp, Core/HW/Atrac3Standalone.cpp)\n",
+                        (unsigned)(a - s_atrac));
+            }
             for (int i = 0; i < kept; i++) {
                 MEM_W16(out + (uint32_t)i * 4u, (uint16_t)pcm[i]);
                 MEM_W16(out + (uint32_t)i * 4u + 2u, (uint16_t)pcm[i]);
@@ -1189,8 +1210,10 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
  *     returns 1024 samples, identical whatever d is;
  *   1 <= d <= 954: sceAtracSetData accepts the track, but every DecodeData returns 0x80630002 with
  *     0 samples and consumes nothing;
- *   d >= 1855: refused by sceAtracSetData when the samples then run past the data chunk
- *     (atrac_parse_track); a track they fit is accepted and keeps the length rule (INFERRED).
+ *   d >= 1855: refused by sceAtracSetData when the samples then run past the data chunk, and
+ *     always from 1979, where d + 69 reaches two frames (atrac_parse_track); a 1855 .. 1978
+ *     track they fit is accepted and keeps the length rule (INFERRED, #3703), so the drop below
+ *     never wraps past one frame.
  * 1798 .. 1854 is not measured: the same length rule is applied and ATRAC3_NOT_MEASURED is reported
  * once.  A 12-byte fact chunk is not measured either and keeps the complete decoder frame. */
 #define ATRAC3_FIRST_FRAME_MIN_DELAY 955u        /* smallest nonzero delay the first decode accepts */

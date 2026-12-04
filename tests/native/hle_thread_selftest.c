@@ -3552,6 +3552,31 @@ static void test_runtime_placed_modules(void) {
                            strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") != NULL,
                        "runtime placement: LoadExec with no dialog passes the dialog check");
             }
+            /* The declared program's staged file is not the translated module: one named stop
+             * naming the file, not its path, instead of an error the title retries. */
+            {
+                FILE *capture = NULL;
+                int saved_fd = -1;
+                const uint32_t stops = sr_hle_test_unmodelled_stops();
+                expect(write_runtime_module_prx(alpha_path, 2u),
+                       "runtime placement: the declared program's file is replaced by other bytes");
+                int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+                memset(&lc, 0, sizeof(lc));
+                lc.r[4] = RT_PATH_ADDR;
+                const uint32_t rc = sr_syscall(&lc, NID_SCE_KERNEL_LOAD_EXEC);
+                log[0] = '\0';
+                if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+                expect(capturing && rc == 0x80020002u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                           strstr(log, "UNSUPPORTED_IMPORT: sceKernelLoadExec LOAD_EXEC_PROGRAM_SOURCE_REFUSED") != NULL &&
+                           strstr(log, "program 'RT_ALPHA.PRX'") != NULL &&
+                           strstr(log, "the run stops here") != NULL &&
+                           strstr(log, "ms0:/NKRT") == NULL &&
+                           strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") == NULL,
+                       "runtime placement: LoadExec of a declared program whose file differs from the "
+                       "translation is one named stop naming the program's file");
+                expect(write_runtime_module_prx(alpha_path, 1u),
+                       "runtime placement: the declared program's translated file is restored");
+            }
         }
         /* The program a LoadExec boots decides from then on: the disc title replaced by
          * its ms0: program (the manifest's required runtime module) may load from ms0:. */
@@ -48045,6 +48070,45 @@ static void test_at3_set_data_delay_2048_1096(void) {
         id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
         expect(id == 0u, "#1096: the refused overrun track left every ID free");
         if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+
+        /* From 1979, delay + 69 reaches two frames and the first-frame drop would wrap: a track
+         * whose samples fit its data exactly is still refused. */
+        enum { WRAP_FRAMES = 4u, WRAP_DELAY = 1979u,
+               WRAP_SAMPLES = WRAP_FRAMES * 1024u - WRAP_DELAY - 69u };
+        td1096_build_at3_frames(TRACK, 0x0270u, WRAP_FRAMES, WRAP_SAMPLES, WRAP_DELAY);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK,
+                               TD1096_HEADER + WRAP_FRAMES * TD1096_FRAME, 0u, 0u) ==
+                   AT1096_BAD_CODEC_PARAMS,
+               "#1096: delay 1979, whose samples fit the data, is refused (delay + 69 reaches two frames)");
+
+        /* The measured stream's shape: 52964 bytes, frames from byte 76, so 52888 data bytes,
+         * 173.97 frames of 304, rounded up to 174 (178176 samples). With its 176256 fact samples
+         * 1797 is accepted and 1855 refused, as measured. A delay-1914 track of that shape whose
+         * samples fill 174 frames exactly is accepted only because the partial last frame
+         * counts; one sample more is refused. */
+        enum { BIG = 0x08100000u, BIG_FILE = 52964u, BIG_DATA = BIG_FILE - TD1096_HEADER,
+               BIG_FIT = 174u * 1024u - 1914u - 69u };
+        static const struct { uint32_t samples, delay, ret; const char *what; } big[] = {
+            {176256u, 1797u, 0u, "#1096: 52964-byte shape: delay 1797 is accepted, as measured"},
+            {176256u, 1855u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: delay 1855 is refused, as measured"},
+            {BIG_FIT, 1914u, 0u, "#1096: 52964-byte shape: delay 1914 filling 174 frames is accepted (the partial last frame counts)"},
+            {BIG_FIT + 1u, 1914u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: one sample past 174 frames is refused"},
+        };
+        for (unsigned r = 0; r < sizeof(big) / sizeof(big[0]); r++) {
+            td1096_build_at3_frames(BIG, 0x0270u, (BIG_DATA + TD1096_FRAME - 1u) / TD1096_FRAME,
+                                    big[r].samples, big[r].delay);
+            td24c_wr32(BIG + 4u, BIG_FILE - 8u);
+            td24c_wr32(BIG + 72u, BIG_DATA);
+            uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, BIG, BIG_FILE, 0u, 0u);
+            expect(big[r].ret ? rid == big[r].ret : rid < 8u, big[r].what);
+            if (rid < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, rid, 0u, 0u, 0u);
+        }
+        /* A data chunk claiming more bytes than the RIFF holds counts only up to the RIFF end. */
+        td1096_build_at3_frames(TRACK, 0x0270u, FIT_FRAMES, FIT_SAMPLES + 1024u, FIT_DELAY);
+        td24c_wr32(TRACK + 72u, (FIT_FRAMES + 1u) * TD1096_FRAME);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, fit_bytes, 0u, 0u) ==
+                   AT1096_BAD_CODEC_PARAMS,
+               "#1096: a data chunk size past the RIFF end does not let a delay-1914 overrun through");
     }
 
     /* The *AndGetID call shares the analysis (UNMEASURED beyond SetData) and
