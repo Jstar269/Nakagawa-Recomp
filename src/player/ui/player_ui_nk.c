@@ -2558,6 +2558,16 @@ const char *player_ui_nk_test_library_notice(const PlayerUiNk *player) {
     return player != NULL ? player->library_notice : "";
 }
 
+bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right,
+                                          float *layout_width) {
+    if (player == NULL || player->ui == NULL ||
+        !player_ui_library_right_edge(player->ui, right)) {
+        return false;
+    }
+    *layout_width = nk_ui_layout_width(player->ui);
+    return true;
+}
+
 size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total) {
     if (total != NULL) *total = player != NULL ? player->library_game_total : 0u;
     return player != NULL ? player->library_grid_count : 0u;

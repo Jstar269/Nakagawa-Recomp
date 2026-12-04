@@ -974,6 +974,22 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                 printf("[PLAYER_UI_TEST] library_notice frame=%d text=%s\n", frame_number,
                        last_notice[0] ? last_notice : "none");
             }
+            /* How far right the page reaches against the layout's width, once laid out: a
+               word in the notice that cannot wrap must break, not widen the page past the
+               window. */
+            static float last_right = -1.0f;
+            static float last_width = -1.0f;
+            float notice_right = 0.0f;
+            float layout_width = 0.0f;
+            if (last_notice[0] &&
+                player_ui_nk_test_library_notice_fit(g_ui_test_next_ui, &notice_right,
+                                                     &layout_width) &&
+                (notice_right != last_right || layout_width != last_width)) {
+                last_right = notice_right;
+                last_width = layout_width;
+                printf("[PLAYER_UI_TEST] library_notice_fit frame=%d right=%.1f width=%.1f\n",
+                       frame_number, (double)notice_right, (double)layout_width);
+            }
         }
     }
 

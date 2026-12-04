@@ -4955,6 +4955,8 @@ static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
                          (int)name_length, arg);
             }
             player_cli_ignore(cli, arg, name_length, false);
+            /* `--name value`: the next argument is its value, ignored with it, never shown. */
+            if (!equals && i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) i++;
             continue;
         }
         if (option->unattended) cli->unattended = true;
@@ -8780,8 +8782,8 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     if (cli.ignored_count > 0u) {
-        fprintf(stderr, "[PLAYER] Ignoring what this player does not use: %s. The launcher opens; "
-                        "run nakagawa_player --help to list the options.\n", cli.ignored);
+        fprintf(stderr, "[PLAYER] Ignoring what this player does not use: %s. Run "
+                        "nakagawa_player --help to list the options.\n", cli.ignored);
     }
     player_report_legacy_data_root();
 

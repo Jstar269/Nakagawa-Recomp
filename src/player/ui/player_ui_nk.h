@@ -1556,6 +1556,9 @@ size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model);
 size_t player_ui_library_grid_title(const PlayerUiLibraryModel *model, size_t position);
 size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t index);
+/* The right edge of the library page, its body and the empty library's card by the last
+   layout (nk_ui_element_rect), whichever reaches furthest; false before one was laid out. */
+bool player_ui_library_right_edge(const NkUi *ui, float *right);
 
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
@@ -1866,6 +1869,11 @@ size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total);
 /* Test only: the notice line the last library frame drew (its data folder, library file, drop
    and command-line notices together), or "" when it drew none. */
 const char *player_ui_nk_test_library_notice(const PlayerUiNk *player);
+/* Test only: how far right the library page reaches by the last layout
+   (player_ui_library_right_edge), and the layout's width, in logical px; false before the
+   library was laid out. */
+bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right,
+                                          float *layout_width);
 /* Test only: the next UI's last frame was laid out (nk_ui_laid_out), so the
    next frame takes a move at once; false without a next UI. */
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player);

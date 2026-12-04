@@ -237,6 +237,18 @@ size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count) {
     return demos;
 }
 
+bool player_ui_library_right_edge(const NkUi *ui, float *right) {
+    static const NkUiId parts[] = {LIBRARY_ID_ROOT, LIBRARY_ID_BODY, LIBRARY_ID_EMPTY};
+    bool found = false;
+    for (size_t i = 0u; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+        NkUiRect rect;
+        if (!nk_ui_element_rect(ui, parts[i], &rect)) continue;
+        if (!found || rect.x + rect.w > *right) *right = rect.x + rect.w;
+        found = true;
+    }
+    return found;
+}
+
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model) {
     if (model == NULL || model->titles == NULL) return 0u;
     if (model->grid != NULL) return model->grid_count;
@@ -859,8 +871,13 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
            empty library without a word: the notice says why no games are listed. */
         bool has_notice = model->library_notice != NULL && model->library_notice[0] != '\0';
         if (has_notice) {
-            nk_ui_text_role(ui, LIBRARY_ID_NOTICE, model->library_notice, NK_UI_TYPE_BODY,
-                            theme->warning);
+            /* A file name in it may have no space to wrap at (a dragged file the command line
+               named), so a word wider than the page breaks rather than widen the page. */
+            NkUiTextStyle notice = nk_ui_type(NK_UI_TYPE_BODY, theme->warning);
+            nk_ui_text(ui, LIBRARY_ID_NOTICE,
+                       nk_ui_text_break(ui, model->library_notice, &notice,
+                                        width - 2.0f * gutter),
+                       &notice);
         }
 
         if (model->find_open) {

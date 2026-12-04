@@ -2917,16 +2917,40 @@ class NativePlayerUiTests(unittest.TestCase):
         the library's notice line by its name only (never its value) and in the log, then
         ignored; the launcher opens as v0.0.3 did."""
         run = self.run_player("empty",
-                              extra_args=("--no-such-option", "--old-switch=C:/secret/value"))
+                              extra_args=("--no-such-option", "--old-switch=C:/secret/value",
+                                          "--old-token", "SECRET-VALUE-123"))
         self.assert_next_ui_active(run["stdout"])
         notices = self.library_notices(run["stdout"])
         expected = ("Nakagawa did not use what it was started with: '--no-such-option', "
-                    "'--old-switch'. Check the shortcut that starts it (nakagawa_player --help "
-                    "lists the options).")
+                    "'--old-switch', '--old-token'. Check the shortcut that starts it "
+                    "(nakagawa_player --help lists the options).")
         self.assertEqual(notices, [expected], run["stdout"])
         self.assertIn("[PLAYER] Ignoring what this player does not use: '--no-such-option', "
-                      "'--old-switch'.", str(run["stderr"]))
-        self.assertNotIn("secret", str(run["stdout"]) + str(run["stderr"]))
+                      "'--old-switch', '--old-token'.", str(run["stderr"]))
+        # Neither value is shown, in the `=` form or the space form.
+        for value in ("secret", "SECRET-VALUE-123"):
+            self.assertNotIn(value, str(run["stdout"]) + str(run["stderr"]))
+
+    def test_a_long_unbroken_ignored_name_wraps_inside_the_window(self) -> None:
+        """A dragged file's name with no space to wrap at, at text size 150 %: the library's
+        notice breaks the word inside the page instead of widening the page past the window,
+        which would push the empty library's card and the prompt bar out of view for the whole
+        run (the notice stays)."""
+        name = "UCUS98701_" + "Long_Unbroken_Disc_Image_Name_" * 6 + "USA.iso"
+        self.assertGreater(len(name), 190)
+        self.assertNotIn(" ", name)
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            disc = Path(tmp) / name
+            disc.write_bytes(b"synthetic disc image bytes\n")
+            run = self.run_player("empty", ("WAIT_MS=200",), extra_args=(str(disc),),
+                                  settings={"text_size": 150})
+        self.assert_next_ui_active(run["stdout"])
+        self.assertIn(name, self.library_notices(run["stdout"])[-1])
+        fits = re.findall(r"^\[PLAYER_UI_TEST\] library_notice_fit frame=\d+ right=([0-9.]+) "
+                          r"width=([0-9.]+)$", str(run["stdout"]), re.M)
+        self.assertTrue(fits, run["stdout"])
+        for right, width in fits:
+            self.assertLessEqual(float(right), float(width) + 0.5, fits)
 
     def test_prepare_refuses_a_command_line_it_cannot_finish(self) -> None:
         """--prepare is a launcher's headless setup step (RecompLauncher's prepare): it needs a
