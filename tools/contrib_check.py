@@ -493,7 +493,11 @@ SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
 #: walks ``src/rt``) or through a tools helper (``tools.test_hle_sources`` through
 #: ``hle_sources.unlisted_hle_files()``).  A key ending in ``/`` matches every path below it; any other
 #: key is a glob over one folder, whose ``*`` stays inside that folder.  Only cheap readers belong here.
+#: A ``tools.test_x.TestClass`` entry runs one class of a module otherwise left to hosted CI
+#: (``TREE_READER_HOSTED_ONLY``): the AGENTS.md Section 5 egress scan of every ``src/`` file.
 TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
+    "src/": ("tools.test_failure_codes", "tools.test_fsr3_port", "tools.test_workspace_paths",
+             "tools.test_prereq_fetcher.TestNetworkEgressAllowlist"),
     "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c"),
     "src/rt/*.c": ("tools.test_dispatch_fatal_policy", "tools.test_perf_attribution"),
     "src/rt/*.h": ("tools.test_perf_attribution",),
@@ -501,10 +505,9 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
 
-#: Tree readers that a ``src/`` or ``tests/native/`` change does not select locally: a heavy module
-#: reads the tree in a few of its tests, or a module reads all of ``src/`` and would run for every
-#: change, so locally it costs more than it catches before the push; hosted CI runs the whole Python
-#: suite for a native change
+#: Tree readers that a ``src/`` or ``tests/native/`` change does not select locally: each heavy module
+#: reads the tree in a few of its tests, so locally it costs more than it catches before the push;
+#: hosted CI runs the whole Python suite for a native change
 #: (``ci_paths``: ``python_scope=all``).  Each reason gives the module's hosted weight
 #: (``tools/ci_test_weights.json``).  A module that names the changed file is still selected
 #: (``_source_tests_for_paths``).  ``tools/test_contrib_check.py`` fails when a module that reads a tree
@@ -518,15 +521,13 @@ TREE_READER_HOSTED_ONLY: dict[str, str] = {
         "runs itself (c_gate); 42 s hosted"),
     "tools.test_cpu_lle": "rglobs src/**/*.c for a few of its tests; 12 s hosted",
     "tools.test_enhancement_package": "globs src/rt/*.c for a few of its tests; 8.5 s hosted",
-    "tools.test_failure_codes": (
-        "rglobs src/**/*.[ch] and globs src/player/*.c, so it would run for every src/ change; 2.8 s hosted"),
-    "tools.test_fsr3_port": "rglobs src, so it would run for every src/ change; 2.1 s hosted",
     "tools.test_native_host_backends": "rglobs src/rt for a few of its tests; 39 s hosted",
     "tools.test_nk_core": "globs src/player/*.c and src/player/ui/*.c for a few of its tests; 6.7 s hosted",
-    "tools.test_prereq_fetcher": "rglobs src, src/player and src/rt for a few of its tests; 39 s hosted",
+    "tools.test_prereq_fetcher": (
+        "rglobs src, src/player and src/rt for a few of its tests (its TestNetworkEgressAllowlist class is "
+        "in TREE_READER_TESTS); 39 s hosted"),
     "tools.test_title_runtime_config": (
         "globs src/rt/*.c and tests/native/*.c for a few of its tests; 13 s hosted"),
-    "tools.test_workspace_paths": "rglobs src, so it would run for every src/ change; 4.1 s hosted",
 }
 
 PASS, FAIL, SKIP, NOT_RUN, MAINTAINER_SIDE = "PASS", "FAIL", "SKIP", "NOT_RUN", "MAINTAINER-SIDE"
@@ -1039,9 +1040,12 @@ def tree_reading_modules(root: Path | None = None) -> dict[str, frozenset[_Scan]
     """Every ``tools/test_*.py`` module that globs a ``src/`` or ``tests/native/`` folder of the checkout,
     itself or through a tools helper, with the scans it runs (#3609).
 
-    Not seen: ``iterdir`` and ``os.walk``, a glob of the root whose pattern the module computes, and a
-    helper loaded with ``importlib``.  This only checks ``TREE_READER_TESTS`` and
-    ``TREE_READER_HOSTED_ONLY`` (``tree_reader_drift``); it selects nothing."""
+    Not seen: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" / "rt" / "*.c"))``),
+    a glob of the root whose pattern the module computes, a helper loaded with ``importlib``, and a
+    helper chain: a helper that reaches the tree through another helper module or through a method of
+    one of its classes (only calls between a helper's own top-level functions are followed).  This
+    only checks ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY`` (``tree_reader_drift``); it
+    selects nothing."""
     active_root = ROOT if root is None else root
     helpers = _helper_tree_scans(active_root)
     found: dict[str, frozenset[_Scan]] = {}
@@ -1091,13 +1095,26 @@ def tree_reader_drift(
 ) -> list[str]:
     """Where ``TREE_READER_TESTS`` and ``TREE_READER_HOSTED_ONLY`` disagree with ``tree_reading_modules``:
     a tree reader in neither, a reader in the table whose keys miss a folder it lists, an entry that
-    no longer reads a tree, and a module in both."""
+    no longer reads a tree, and a module in both.  A ``tools.test_x.TestClass`` entry names one class
+    of a module in ``TREE_READER_HOSTED_ONLY``; the class must exist."""
+    active_root = ROOT if root is None else root
     table = TREE_READER_TESTS if table is None else table
     hosted_only = TREE_READER_HOSTED_ONLY if hosted_only is None else hosted_only
-    readers = tree_reading_modules(root)
-    cheap = {module for modules in table.values() for module in modules}
+    readers = tree_reading_modules(active_root)
+    entries = {entry for modules in table.values() for entry in modules}
+    cheap = {entry for entry in entries if entry.count(".") == 1}
     problems = [f"{module} is in both TREE_READER_TESTS and TREE_READER_HOSTED_ONLY"
                 for module in sorted(cheap & hosted_only.keys())]
+    for entry in sorted(entries - cheap):
+        module, _, class_name = entry.rpartition(".")
+        if module not in hosted_only:
+            problems.append(f"{entry} runs one class of {module}, which is not in TREE_READER_HOSTED_ONLY")
+        module_path = active_root / "tools" / f"{module.removeprefix('tools.')}.py"
+        defined = module_path.is_file() and any(
+            isinstance(node, ast.ClassDef) and node.name == class_name
+            for node in ast.parse(module_path.read_text(encoding="utf-8")).body)
+        if not defined:
+            problems.append(f"{entry}: tools/{module_path.name} defines no class {class_name}")
     for module, scans in sorted(readers.items()):
         if module in hosted_only:
             continue
@@ -1121,7 +1138,7 @@ def tree_reader_drift(
 
 
 def _tree_reader_tests_for_paths(paths: list[str]) -> set[str]:
-    """The ``TREE_READER_TESTS`` modules a changed path selects (#3609)."""
+    """The ``TREE_READER_TESTS`` modules (or single classes) a changed path selects (#3609)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
@@ -1315,7 +1332,16 @@ def python_test_modules(paths: list[str]) -> list[str]:
     modules.update(_tree_reader_tests_for_paths(paths))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
     modules.update(_doc_reader_tests_for_paths(paths, ROOT))
-    return sorted(modules)
+    # A class whose whole module is selected already runs with it.
+    return sorted(entry for entry in modules if entry.count(".") == 1 or entry.rpartition(".")[0] not in modules)
+
+
+def hosted_tree_readers(paths: list[str], modules: list[str]) -> list[str]:
+    """The ``TREE_READER_HOSTED_ONLY`` modules a ``src/`` or ``tests/native/`` change leaves to hosted CI:
+    every one that *modules* (the local selection) does not run whole."""
+    if not any(_normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS) for path in paths):
+        return []
+    return sorted(set(TREE_READER_HOSTED_ONLY) - set(modules))
 
 
 def _run(label: str, command: list[str], *, timeout: int) -> Gate:
@@ -2045,6 +2071,9 @@ def run(base: str) -> list[Gate]:
     modules = python_test_modules(paths)
     if modules:
         print("  test modules: " + ", ".join(modules))
+    left = hosted_tree_readers(paths, modules)
+    if left:
+        print("  tree readers left to hosted CI: " + ", ".join(left))
     gates = [
         ruff_gate(python_paths),
         unit_gate(modules),

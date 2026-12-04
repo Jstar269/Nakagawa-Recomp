@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterator, Mapping
+import contextlib
 from contextlib import contextmanager, redirect_stdout
 import io
 import math
@@ -505,6 +506,38 @@ class TestSourceFileTestSelection(unittest.TestCase):
         for path in ("src/rt/zz_new_unit.c", "src/rt/sub/hle_zz_r3706.c"):
             with self.subTest(path=path):
                 self.assertNotIn("tools.test_hle_sources", contrib_check.python_test_modules([path]))
+        # The cheap guards that read every src/ file, and the AGENTS.md Section 5 egress scan as one
+        # class of a module left to hosted CI (review of #3706).
+        guards = {"tools.test_failure_codes", "tools.test_fsr3_port", "tools.test_workspace_paths",
+                  "tools.test_prereq_fetcher.TestNetworkEgressAllowlist"}
+        for path in ("src/rt/zz_new_unit.c", "src/player/zz_new.c", "src/core/sub/zz_new.h"):
+            with self.subTest(path=path):
+                self.assertLessEqual(guards, set(contrib_check.python_test_modules([path])))
+        self.assertFalse(guards & set(contrib_check.python_test_modules(["tests/native/zz_new_selftest.c"])))
+        # A class whose whole module is selected runs with it, not again on its own.
+        both = contrib_check.python_test_modules(["src/rt/zz_new_unit.c", "tools/test_prereq_fetcher.py"])
+        self.assertIn("tools.test_prereq_fetcher", both)
+        self.assertNotIn("tools.test_prereq_fetcher.TestNetworkEgressAllowlist", both)
+
+    def test_a_source_change_names_the_tree_readers_left_to_hosted_ci(self) -> None:
+        """The review of #3706: the output named what it ran, not the tree readers it left to hosted CI."""
+        hosted = sorted(contrib_check.TREE_READER_HOSTED_ONLY)
+        self.assertEqual(contrib_check.hosted_tree_readers(["src/rt/zz_new.c"], []), hosted)
+        self.assertEqual(contrib_check.hosted_tree_readers(["tests/native/zz_selftest.c"], []), hosted)
+        self.assertEqual(contrib_check.hosted_tree_readers(["docs/zz.md", "tools/zz.py"], []), [])
+        self.assertEqual(
+            contrib_check.hosted_tree_readers(["src/rt/zz_new.c"], ["tools.test_nk_core"]),
+            [module for module in hosted if module != "tools.test_nk_core"])
+        gate = contrib_check.Gate("stub", contrib_check.PASS, "")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(contrib_check, "changed_paths", return_value=["src/rt/zz_new.c"]))
+            for name in ("ruff_gate", "unit_gate", "c_gate", "markdown_gate", "docs_gate", "purity_gate"):
+                stack.enter_context(mock.patch.object(contrib_check, name, return_value=gate))
+            stack.enter_context(mock.patch.object(contrib_check, "publication_gate", return_value=[gate]))
+            stack.enter_context(redirect_stdout(out))
+            contrib_check.run("HEAD")
+        self.assertIn("  tree readers left to hosted CI: " + ", ".join(hosted) + "\n", out.getvalue())
 
     def test_every_tree_reader_is_declared_or_hosted_only(self) -> None:
         """A module that globs a src/ or tests/native/ folder is selected by a TREE_READER_TESTS key
@@ -640,6 +673,9 @@ class TestSourceFileTestSelection(unittest.TestCase):
             ROOT = Path(__file__).resolve().parent.parent
             FLAT = sorted((ROOT / "src" / "rt").glob("*.c"))
             DEEP = sorted((ROOT / "tests" / "native").rglob("*_selftest.c"))
+
+            class T:
+                pass
             """
         name = "tools.test_walker"
         with tempfile.TemporaryDirectory() as tmp:
@@ -666,6 +702,13 @@ class TestSourceFileTestSelection(unittest.TestCase):
             self.assertEqual(
                 drift(covered, {name: "slow; 9 s hosted"}),
                 [f"{name} is in both TREE_READER_TESTS and TREE_READER_HOSTED_ONLY"])
+            # One class of a module left to hosted CI: the module must be on that list and define the class.
+            slow = {name: "slow; 9 s hosted"}
+            self.assertEqual(drift({"src/": (f"{name}.T",)}, slow), [])
+            self.assertEqual(drift({"src/": (f"{name}.Nope",)}, slow),
+                             [f"{name}.Nope: tools/test_walker.py defines no class Nope"])
+            self.assertIn(f"{name}.T runs one class of {name}, which is not in TREE_READER_HOSTED_ONLY",
+                          drift({"src/": (f"{name}.T",)}, {}))
             self.assertEqual(
                 drift(covered, {"tools.test_gone": "slow; 9 s hosted"}),
                 ["tools.test_gone is listed as a tree reader but no longer globs a src/ or tests/native/ folder"])
