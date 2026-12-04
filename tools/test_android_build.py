@@ -658,6 +658,7 @@ class AndroidMakeTargetTests(unittest.TestCase):
     make: str | None
     root: Path
     sdl: Path
+    ttf_include: Path
     build_dir: Path
     android_out: str
 
