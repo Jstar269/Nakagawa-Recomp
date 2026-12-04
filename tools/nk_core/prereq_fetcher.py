@@ -405,10 +405,12 @@ def _folded(path: PurePosixPath) -> tuple[str, ...]:
     return tuple(part.casefold() for part in path.parts)
 
 
-_LINK_LOOPS_BACK = ("ARCHIVE_LINK_REJECTED: package link points at itself, its own folder or a folder "
-                    "above it.")
+_LINK_LOOPS_BACK = ("ARCHIVE_LINK_REJECTED: package link points at itself, inside itself, its own folder "
+                    "or a folder above it.")
 _LINK_ESCAPES = "ARCHIVE_LINK_REJECTED: package link escapes its install directory."
 _HARD_LINK_TO_FOLDER = "ARCHIVE_LINK_REJECTED: package hard link names a folder."
+_LINK_TAKES_A_PLACE = ("ARCHIVE_LINK_REJECTED: package link has the same name as another member, or another "
+                       "member is inside it.")
 
 
 def _check_tar_link_layout(members: list[tuple[tarfile.TarInfo, PurePosixPath]]) -> None:
@@ -433,10 +435,7 @@ def _check_tar_link_layout(members: list[tuple[tarfile.TarInfo, PurePosixPath]])
     for member, relative in members:
         key = _folded(relative)
         if (key in links and counts[key] > 1) or any(_folded(parent) in links for parent in relative.parents):
-            raise PrerequisiteFetchError(
-                "ARCHIVE_LINK_REJECTED: package link has the same name as another member, or another "
-                "member is inside it."
-            )
+            raise PrerequisiteFetchError(_LINK_TAKES_A_PLACE)
         if member.islnk() and _folded(PurePosixPath(member.linkname)) in folders:
             raise PrerequisiteFetchError(_HARD_LINK_TO_FOLDER)
 
@@ -445,8 +444,13 @@ def _check_resolved_link(member: tarfile.TarInfo, source: Path, destination: Pat
     """Resolve a link's target through the links already made, before the link is made or copied.
 
     The names were checked one by one; a chain of them can still lead back: a hard link to
-    ``a/s``, where ``a/s`` is a link to ``a/b``, names the folder that holds ``a/b/h``.
+    ``a/s``, where ``a/s`` is a link to ``a/b``, names the folder that holds ``a/b/h``, and
+    ``a/l1`` to ``l2/x`` with ``a/l2`` to ``l1`` puts ``a/l2`` inside itself. Links are made after
+    every member, so a path that already exists is another member's: on Windows a name can reach
+    it that the folded names do not match, such as the 8.3 alias ``LONGFO~1``.
     """
+    if os.path.lexists(destination):
+        raise PrerequisiteFetchError(_LINK_TAKES_A_PLACE)
     try:
         resolved_root = root.resolve()
         resolved = source.resolve()
@@ -455,7 +459,7 @@ def _check_resolved_link(member: tarfile.TarInfo, source: Path, destination: Pat
         raise PrerequisiteFetchError(_LINK_LOOPS_BACK) from exc
     if resolved != resolved_root and resolved_root not in resolved.parents:
         raise PrerequisiteFetchError(_LINK_ESCAPES)
-    if resolved == place or resolved in place.parents:
+    if resolved == place or resolved in place.parents or place in resolved.parents:
         raise PrerequisiteFetchError(_LINK_LOOPS_BACK)
     if member.islnk() and resolved.is_dir():
         raise PrerequisiteFetchError(_HARD_LINK_TO_FOLDER)
@@ -493,8 +497,10 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                 if any(part == ".." for part in combined.parts):
                     raise PrerequisiteFetchError(_LINK_ESCAPES)
                 # "." or an empty target names the link's own folder, which the fallback below
-                # copied into itself; a hard link may name any folder above it (#3746).
-                if _folded(combined) == _folded(relative) or _folded(combined) in {
+                # copied into itself; a hard link may name any folder above it, and a target
+                # inside the link (``a/l`` to ``l/x``) makes a loop (#3746).
+                folded_target, folded_link = _folded(combined), _folded(relative)
+                if folded_target[:len(folded_link)] == folded_link or folded_target in {
                         _folded(parent) for parent in relative.parents}:
                     raise PrerequisiteFetchError(_LINK_LOOPS_BACK)
             safe_members.append((member, relative))
