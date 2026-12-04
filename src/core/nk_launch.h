@@ -182,12 +182,47 @@ typedef struct {
        was named. Empty only when the platform cannot resolve a per-user directory. */
     char user_data_root[NK_MAX_PATH];
     /* Memory Stick root handed to the runtime as SR_MEMSTICK. Resolved by
-       nk_launch_prepare_session to a directory that is known to be writable;
-       a caller with a user-configured save location may overwrite it with an
-       absolute path before nk_launch_start. Never empty after a successful
-       prepare: the runtime must not be told to write saves somewhere it
-       cannot. */
+       nk_launch_prepare_session: an explicit SR_MEMSTICK, else for a package launch the shared
+       stick, <saves>/Memory Stick (#2744), which nk_launch_start makes ready under the stick
+       lock before it spawns, else a developer root known to be writable. A caller with a
+       user-configured save location may overwrite it with an absolute path before
+       nk_launch_start. Never empty after a successful prepare: the runtime must not be told
+       to write saves somewhere it cannot. */
     char memstick_root[NK_MAX_PATH];
+    /* The shared stick's saves folder (NK_PATH_SAVES, resolved) when memstick_root is the
+       shared stick, "" otherwise: only then does nk_launch_start take the stick lock, run the
+       first move and set SR_SAVES_CLAIMS. */
+    char shared_stick_saves[NK_MAX_PATH];
+    /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
+       nk_launch_wait_status or nk_launch_stop sees the child end, and dropped on every start
+       failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
+    NkFileLock shared_stick_lock;
+    /* The player's version, recorded as written_by when the first move writes the layout
+       record; "" records "unknown". */
+    char stick_written_by[64];
+    /* Called between the first move's groups with the groups done and their total, on the
+       thread that runs nk_launch_start; false cancels the move there (SAVES_MOVE_CANCELLED).
+       NULL runs the move to its end. The progress log commits each group whole, so a cancel
+       or a crash leaves no half-copied unit counted as moved, and the next start resumes. */
+    bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
+    void *stick_move_context;
+    /* "Start without these saves": old folders of <saves> the user chose to leave out, one
+       name per line, recorded as left-by-choice before the move is planned again. Only these
+       are left out; another folder that cannot move is still named and refused. */
+    char stick_leave_out[1024];
+    /* After a SAVES_NOT_MOVED refusal of folders that are unreadable or changing: their names,
+       one per line, for the card that offers to start without them; "" otherwise. Names only,
+       never a path. */
+    char stick_move_folders[1024];
+    /* This start set an unfinished first move aside and planned it again
+       (MIGRATION_RESTARTED): the old folders no longer matched its frozen plan, or the user
+       chose to start without folders that changed during its copy. At most once a start. */
+    bool stick_move_restarted;
+    /* When this start finished the first move: each save two old folders held with different
+       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder kept
+       in Kept copies>", as many as fit; stick_kept_count counts all of them. Names only. */
+    char stick_kept[2048];
+    size_t stick_kept_count;
     char title_id[64];
     char disc_id[NK_MAX_DISC_ID_LEN];
     /* PARAM.SFO TITLE of the selected disc; handed to the runtime as SR_GAME_TITLE for the caption

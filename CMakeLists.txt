@@ -1270,6 +1270,7 @@ set(NK_RUNTIME_SOURCES
     src/core/nk_input_profile.c
     src/core/nk_font.c
     src/core/nk_json.c
+    src/core/nk_memstick_layout.c
     src/core/nk_platform_posix.c
     src/core/nk_shared_helpers.c
 )

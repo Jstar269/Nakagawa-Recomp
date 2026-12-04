@@ -246,6 +246,7 @@
     X("SR_SAVEDATA_LIST_SELECT", "string", "unset: the user picks from the list", "savedata.c", "Save name to choose automatically in the savedata list dialog; CANCEL cancels it.") \
     X("SR_SAVESTATE_AT", "list", "unset (F2 only)", "replay_checkpoint.c", "Up to 8 ascending VBLANK numbers, comma-separated, at which the run saves a state as F2 does; needs SR_SAVESTATE_DIR.") \
     X("SR_SAVESTATE_DIR", "path", "unset (save states off)", "cheats.c,replay_checkpoint.c", "Folder save states are written to (#2146): the run keeps its recording from boot and F2 saves <disc>.nkstate there; needs SR_DETERMINISTIC_CLOCK=1.") \
+    X("SR_SAVES_CLAIMS", "path", "unset: no names are recorded", "hle_data.c", "The game's saves claims record, set by the launcher: the savedata game names of saves it wrote and new ms0: files outside PSP/SAVEDATA it creates.") \
     X("SR_SMART_2D", "string", "unset", "ace.c", "Retired (the smart 2D filter is the SR_ACE line's smart2d=on key): any non-empty value refuses the run at start with a line that names the key.") \
     X("SR_STALE_DETECT", "flag-nonzero", "off", "stale_code.c", "When nonzero, enables stale translated-code detection.") \
     X("SR_STATLOG", "flag-presence", "off", "debug.h,hle_io.c", "Logs memory stick Getstat results to stderr.") \

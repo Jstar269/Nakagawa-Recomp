@@ -449,10 +449,17 @@ static inline bool nk_guest_memory_notification_set_loaded(const char *text,
    with LockFileEx, which excludes Python's msvcrt.locking on it; POSIX uses
    flock, which excludes Python's fcntl.flock. The file is created when missing
    and left in place. The OS releases the lock when its holder exits. */
+typedef enum {
+    NK_FILE_LOCK_OK = 0,  /* held, or never tried */
+    NK_FILE_LOCK_HELD,    /* another holder kept it for the whole wait */
+    NK_FILE_LOCK_IO       /* the file could not be opened or locked at all */
+} NkFileLockFailure;
+
 typedef struct {
     void *native_handle;  /* Win32 */
     int fd;               /* POSIX */
     bool held;
+    NkFileLockFailure failure; /* why the last acquire returned false */
 } NkFileLock;
 
 /* One running program per name (#2006): the player takes one per data folder, so a second
@@ -482,11 +489,15 @@ NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance,
 void nk_platform_single_instance_release(NkSingleInstance *instance);
 
 /* Take the lock on path, trying again every 50 ms for up to timeout_ms (0 tries
-   once). False when another holder keeps it that long or the file cannot be
-   opened. */
+   once). False when another holder keeps it that long (lock->failure HELD) or the file
+   cannot be opened or locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);
+/* Close this reference without unlocking: on POSIX a child that inherited the locked
+   descriptor (nk_platform_spawn_locked_process) keeps the lock until it exits. Win32 has no
+   inherited reference, so this is nk_platform_file_lock_release there. */
+void nk_platform_file_lock_drop(NkFileLock *lock);
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);
@@ -704,6 +715,17 @@ bool nk_platform_spawn_process(
     const char *output_log_path,
     NkProcessHandle *out_process
 );
+
+/* Start a game while its launcher holds the shared Memory Stick's lock (#2744). POSIX desktop
+ * gives the child a duplicate of the locked descriptor across exec, so the stick stays held
+ * while the runtime lives even if the launcher ends first. Win32 and Android start the child
+ * as nk_platform_spawn_process does: the launcher's handle holds the lock, and on Win32 the
+ * child runs in the launcher's kill-on-close job. The caller keeps its own reference until it
+ * sees the child exit. False, starting nothing, when the lock is not held. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process);
 
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a
  * low-priority package build keeps every compiler it starts low too. */
