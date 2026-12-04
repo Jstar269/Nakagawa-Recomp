@@ -23,6 +23,9 @@
 #define OVERLAY_TTF_LIBRARY "SDL3_ttf.dll"
 #elif defined(__APPLE__)
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.0.dylib"
+#elif defined(__ANDROID__)
+/* The APK's library carries no version. */
+#define OVERLAY_TTF_LIBRARY "libSDL3_ttf.so"
 #else
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.so.0"
 #endif

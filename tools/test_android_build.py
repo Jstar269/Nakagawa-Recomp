@@ -211,6 +211,26 @@ class AndroidAppContractTests(unittest.TestCase):
             assert ci_pin is not None and android_pin is not None
             self.assertEqual(android_pin.group(1), ci_pin.group(1), cmake_name)
 
+    def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
+        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK
+        carries their licence texts from the same pinned checkout it builds them from, beside the
+        project UI fonts and their own OFL texts."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', gradle, re.S)
+        self.assertIsNotNone(stage)
+        assert stage is not None
+        body = stage.group(1)
+        # The checkout must exist before Gradle reads the licence files out of it.
+        self.assertIn("dependsOn(fetchNativeDeps)", body)
+        self.assertIn('from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
+        for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
+                             ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
+                             ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
+                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING")):
+            self.assertIn(f'from(File(depsDir, "{source}"))', body)
+            self.assertIn(f'rename {{ "{name}" }}', body)
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 4)
+
     def test_manifest_requests_no_permissions(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
         # An empty glob (a moved source set) would otherwise pass without reading one manifest.
@@ -634,6 +654,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
             "#define SDL_MICRO_VERSION   18\n", encoding="ascii")
         (cls.sdl / "lib").mkdir()
         (cls.sdl / "lib" / "libSDL3.so").write_bytes(b"")
+        # The pinned checkouts sit side by side (<deps>/SDL/include, <deps>/SDL_ttf/include).
+        cls.ttf_include = cls.root / "SDL_ttf" / "include"
+        (cls.ttf_include / "SDL3_ttf").mkdir(parents=True)
+        for header in ("SDL_ttf.h", "SDL_textengine.h"):
+            (cls.ttf_include / "SDL3_ttf" / header).write_bytes(b"")
         cls.build_dir = cls.root / "build" / "demo"
         cls.build_dir.mkdir(parents=True)
         for name in ("demo_recomp.c", "demo_recomp_0.c", "demo_recomp_funcs.h"):
@@ -681,6 +706,34 @@ class AndroidMakeTargetTests(unittest.TestCase):
         self.assertIn(f'-L"{(self.sdl / "lib").as_posix()}"', link_words)
         # The entry point TitleActivity calls is compiled and linked.
         self.assertRegex(out, r"-c android/app/src/main/cpp/nk_android_title\.c -o \S+/nk_android_title\.o")
+
+    def test_the_in_game_ui_text_is_built_in_with_the_pinned_sdl3_ttf_headers(self) -> None:
+        """A title built without the SDL3_ttf headers logged "this runtime was built without the
+        SDL3_ttf headers" and its pause menu and message dialogs had no text. The Android build
+        finds the headers of the pinned SDL_ttf checkout beside SDL's (the APK carries
+        libSDL3_ttf.so, which the title loads by name), or where ANDROID_SDL3_TTF_INCLUDE says."""
+        commands = self._android_dry_run().replace("\\\n", " ").splitlines()
+        overlay = next((c for c in commands if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(overlay, "the overlay host is not compiled")
+        assert overlay is not None
+        self.assertIn("-DNK_UI_WITH_SDL_TTF", overlay.split())
+        self.assertIn(f'-I"{self.ttf_include.as_posix()}"', overlay)
+        self.assertTrue(any(" -c src/ui/nk_ui_ttf.c " in c and "-DNK_UI_WITH_SDL_TTF" in c
+                            for c in commands), "the text engine is built without SDL3_ttf")
+        # Without the headers the text engine stays out, and the run says why at run time.
+        proc = self._dry_run("compile", *self._android_overrides(),
+                             f"ANDROID_SDL3_TTF_INCLUDE={(self.root / 'missing').as_posix()}")
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        bare = next((c for c in proc.stdout.replace("\\\n", " ").splitlines()
+                     if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(bare)
+        assert bare is not None
+        self.assertNotIn("-DNK_UI_WITH_SDL_TTF", bare.split())
+
+    def test_the_title_loads_the_apks_unversioned_sdl3_ttf(self) -> None:
+        host = (ROOT / "src" / "rt" / "overlay" / "overlay_host.c").read_text(encoding="utf-8")
+        self.assertRegex(host, r'#elif defined\(__ANDROID__\)\n(?:/\*[^\n]*\*/\n)?'
+                               r'#define OVERLAY_TTF_LIBRARY "libSDL3_ttf\.so"\n')
 
     def test_every_object_is_position_independent_and_posix(self) -> None:
         out = self._android_dry_run()

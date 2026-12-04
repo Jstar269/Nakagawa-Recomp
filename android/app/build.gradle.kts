@@ -165,8 +165,16 @@ val fetchNativeDeps = tasks.register<Exec>("fetchNativeDeps") {
 // track (#2207), the bundled Redump PSP list the disc check reads, and for each bundled title its
 // flat image and package description.
 val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
+    // The licence texts below are read from the pinned checkout the native build compiles.
+    dependsOn(fetchNativeDeps)
     into(bundledAssets)
     from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK ships their
+    // licence texts, the same texts the pinned checkout holds. The fonts' own OFL texts sit beside them.
+    from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/LICENSE.TXT")) { into("app/assets/licenses"); rename { "FreeType-LICENSE.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/docs/FTL.TXT")) { into("app/assets/licenses"); rename { "FreeType-FTL.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }
     from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
     from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
     for (title in titles) {
