@@ -13,7 +13,7 @@ the controls from the private trusted ledger.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, redirect_stdout
 import io
 import math
@@ -473,115 +473,202 @@ class TestSourceFileTestSelection(unittest.TestCase):
         selected = contrib_check.python_test_modules(["tests/native/dispatch_isolation_selftest.c"])
         self.assertGreater(len(selected), 0)
         self.assertLess(len(selected), len(all_test_modules) // 10)
-        # A new runtime .c file is read by every module that globs src/rt (#3609); a file no module
-        # names or globs (a .txt in tests/native, which only *.c and *_selftest.c globs list) is not.
+        # A file no module names and no TREE_READER_TESTS key matches selects nothing.
         self.assertEqual(
             contrib_check.python_test_modules(["tests/native/nonexistent_unreferenced_file.txt"]),
             [],
         )
+        # A runtime change stays focused (review of #3706: a one-line src/rt/ace.c change had grown
+        # from 6 modules to 20): the modules that name the file, plus the declared cheap tree
+        # readers, never every module that reads the tree.
+        cheap = {module for modules in contrib_check.TREE_READER_TESTS.values() for module in modules}
+        for path in ("src/rt/ace.c", "src/rt/zz_new_unit.c", "tests/native/zz_new_selftest.c"):
+            with self.subTest(path=path):
+                selected = contrib_check.python_test_modules([path])
+                self.assertLess(len(selected), len(all_test_modules) // 10)
+                naming = contrib_check._source_tests_for_paths([path], ROOT)
+                self.assertLessEqual(set(selected) - naming, cheap)
 
-    def test_synthetic_root_selects_and_excludes_literal_source_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_root = Path(tmp)
-            (fake_root / "src" / "rt").mkdir(parents=True)
-            (fake_root / "tests" / "native").mkdir(parents=True)
-            (fake_root / "tools").mkdir(parents=True)
-            (fake_root / "src" / "rt" / "demo_unit.c").write_text("int demo(void) { return 0; }\n", encoding="utf-8")
-            (fake_root / "tests" / "native" / "demo_selftest.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
-            (fake_root / "tools" / "test_demo_unit.py").write_text(
-                'from pathlib import Path\n'
-                'ROOT = Path(__file__).resolve().parent.parent\n'
-                'UNIT = ROOT / "src" / "rt" / "demo_unit.c"\n'
-                'SELFTEST = "tests/native/demo_selftest.c"\n',
-                encoding="utf-8",
-            )
-            with mock.patch.object(contrib_check, "ROOT", fake_root):
-                self.assertEqual(
-                    contrib_check.python_test_modules(["src/rt/demo_unit.c"]),
-                    ["tools.test_demo_unit"],
-                )
-                self.assertEqual(
-                    contrib_check.python_test_modules(["tests/native/demo_selftest.c"]),
-                    ["tools.test_demo_unit"],
-                )
-                with mock.patch.dict(
-                    contrib_check.SOURCE_TEST_EXCLUSIONS,
-                    {"tools.test_demo_unit": "synthetic exclusion"},
-                ):
-                    self.assertEqual(
-                        contrib_check.python_test_modules(["src/rt/demo_unit.c"]),
-                        [],
-                    )
-                    self.assertEqual(
-                        contrib_check.python_test_modules(["tools/test_demo_unit.py"]),
-                        ["tools.test_demo_unit"],
-                    )
-
-    def test_a_runtime_change_selects_the_tests_that_scan_the_tree(self) -> None:
+    def test_a_runtime_change_selects_the_declared_tree_readers(self) -> None:
         """tools/test_env_registry.py names no runtime file: it walks src/rt and globs the native
-        selftests, so a new SR_* read there must still select it (#3609)."""
+        selftests, so a new SR_* read there must still select it (#3609).  tools/test_hle_sources.py
+        reads src/rt/hle*.c through hle_sources.unlisted_hle_files(), so a new HLE file selects it
+        (review of #3706)."""
         for path in ("src/rt/zz_new_unit.c", "src/rt/ace.c", "src/rt/gpu_sdl3vk/zz_new_unit.c",
                      "tests/native/zz_new_selftest.c"):
             with self.subTest(path=path):
                 self.assertIn("tools.test_env_registry", contrib_check.python_test_modules([path]))
-        self.assertNotIn(
-            "tools.test_env_registry", contrib_check.python_test_modules(["tests/native/zz_new_helper.c"]))
+        for path in ("tests/native/zz_new_helper.c", "tests/native/sub/zz_new_selftest.c"):
+            with self.subTest(path=path):
+                self.assertNotIn("tools.test_env_registry", contrib_check.python_test_modules([path]))
+        self.assertIn("tools.test_hle_sources", contrib_check.python_test_modules(["src/rt/hle_zz_r3706.c"]))
+        for path in ("src/rt/zz_new_unit.c", "src/rt/sub/hle_zz_r3706.c"):
+            with self.subTest(path=path):
+                self.assertNotIn("tools.test_hle_sources", contrib_check.python_test_modules([path]))
 
-    def test_synthetic_root_selects_a_module_that_globs_a_tree_by_its_pattern(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_root = Path(tmp)
-            for folder in ("src/rt/sub", "tests/native", "tools"):
-                (fake_root / folder).mkdir(parents=True)
-            (fake_root / "tools" / "test_walker.py").write_text(
-                'from pathlib import Path\n'
-                'ROOT = Path(__file__).resolve().parent.parent\n'
-                'RT = ROOT / "src" / "rt"\n'
-                'FLAT = sorted(RT.glob("*.c"))\n'
-                'DEEP = sorted((ROOT / "tests" / "native").rglob("*_selftest.c"))\n'
-                'GONE = sorted((ROOT / "src" / "missing").glob("*"))\n'
-                'TMP = sorted(Path("scratch").glob("*"))\n',
-                encoding="utf-8",
-            )
-            walker = ["tools.test_walker"]
-            with mock.patch.object(contrib_check, "ROOT", fake_root):
-                for path in ("src/rt/new.c", "tests/native/new_selftest.c", "tests/native/sub/new_selftest.c"):
-                    with self.subTest(path=path):
-                        self.assertEqual(contrib_check.python_test_modules([path]), walker)
-                for path in ("src/rt/new.h", "src/rt/sub/new.c", "tests/native/new_helper.c",
-                             "src/missing/new.c", "src/player/new.c", "docs/new.c"):
-                    with self.subTest(path=path):
-                        self.assertEqual(contrib_check.python_test_modules([path]), [])
-                with mock.patch.dict(contrib_check.TREE_SCAN_EXCLUSIONS, {"tools.test_walker": "synthetic"}):
-                    self.assertEqual(contrib_check.python_test_modules(["src/rt/new.c"]), [])
-
-    def test_synthetic_root_selects_a_module_whose_glob_pattern_is_computed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_root = Path(tmp)
-            for folder in ("tests/native", "tools"):
-                (fake_root / folder).mkdir(parents=True)
-            (fake_root / "tools" / "test_computed.py").write_text(
-                "from pathlib import Path\n"
-                "ROOT = Path(__file__).resolve().parent.parent\n"
-                "def found(pattern):\n"
-                "    return sorted((ROOT / 'tests' / 'native').glob(pattern))\n",
-                encoding="utf-8",
-            )
-            with mock.patch.object(contrib_check, "ROOT", fake_root):
-                self.assertEqual(
-                    contrib_check.python_test_modules(["tests/native/anything.txt"]), ["tools.test_computed"])
-
-    def test_tree_scan_exclusions_are_valid_documented_and_non_stale(self) -> None:
-        texts = {name: (path, text) for name, path, text in contrib_check._test_module_texts(ROOT)}
-        for module, reason in contrib_check.TREE_SCAN_EXCLUSIONS.items():
+    def test_every_tree_reader_is_declared_or_hosted_only(self) -> None:
+        """A module that globs a src/ or tests/native/ folder is selected by a TREE_READER_TESTS key
+        for every folder it lists, or is left to hosted CI with its reason; no entry is stale."""
+        self.assertEqual(contrib_check.tree_reader_drift(), [])
+        for module, reason in contrib_check.TREE_READER_HOSTED_ONLY.items():
             with self.subTest(module=module):
-                self.assertIn(module, texts)
-                self.assertTrue(reason.strip(), f"{module} exclusion has an empty reason")
-                path, text = texts[module]
-                self.assertTrue(
-                    contrib_check._module_scanned_trees(ROOT, path, text),
-                    f"{module} is in TREE_SCAN_EXCLUSIONS but no longer globs a src/ or tests/native/ folder",
-                )
-                self.assertIn(module, contrib_check.python_test_modules([f"tools/{path.name}"]))
+                self.assertRegex(reason, r"\d s hosted", f"{module}: give the reason and the hosted weight")
+                self.assertIn(module, contrib_check.python_test_modules([f"tools/{module.removeprefix('tools.')}.py"]))
+
+    @staticmethod
+    def _fake_root(tmp: str, folders: tuple[str, ...], modules: dict[str, str]) -> Path:
+        root = Path(tmp)
+        for folder in folders:
+            (root / folder).mkdir(parents=True, exist_ok=True)
+        (root / "tools").mkdir(exist_ok=True)
+        for name, text in modules.items():
+            (root / "tools" / name).write_text(dedent(text), encoding="utf-8")
+        return root
+
+    def test_tree_readers_are_found_through_each_kind_of_folder_expression(self) -> None:
+        walker = """\
+            from pathlib import Path
+            import unittest
+            ROOT = Path(__file__).resolve().parent.parent
+            RT = ROOT / "src" / "rt"
+            FLAT = sorted(RT.glob("*.c"))
+            DEEP = sorted((ROOT / "tests" / "native").rglob("*_selftest.c"))
+            GONE = sorted((ROOT / "src" / "missing").glob("*"))
+            RELATIVE = sorted(Path("scratch").glob("*"))
+            JOINED = sorted(ROOT.joinpath("src", "core").glob("*.h"))
+            CALLED = sorted(Path(ROOT, "src", "ui").glob("*.inc"))
+            UNDER_ROOT = sorted(ROOT.glob("src/gen/*.c"))
+
+            def computed(pattern):
+                return sorted((ROOT / "src" / "player").glob(pattern))
+
+            class T(unittest.TestCase):
+                def setUp(self):
+                    self.audio = ROOT / "src" / "audio"
+
+                def test_attribute(self):
+                    self.assertTrue(list(self.audio.rglob("*.c")))
+            """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(
+                tmp, ("src/rt", "src/core", "src/ui", "src/gen", "src/player", "src/audio", "tests/native"),
+                {"test_walker.py": walker})
+            self.assertEqual(contrib_check.tree_reading_modules(root), {"tools.test_walker": frozenset({
+                ("src/rt", "*.c", False),
+                ("tests/native", "*_selftest.c", True),
+                ("src/core", "*.h", False),       # joinpath (the ast.Call owner)
+                ("src/ui", "*.inc", False),       # Path(ROOT, ...) (the ast.Call owner)
+                ("src/gen", "*.c", False),        # the root with a constant pattern
+                ("src/player", "*", False),       # a computed pattern matches every file
+                ("src/audio", "*.c", True),       # self.audio (the ast.Attribute owner)
+            })})
+
+    def test_a_tree_built_on_a_temporary_folder_is_not_the_checkout(self) -> None:
+        """``tmp / "src" / "rt"`` is a copy the test makes, not the checkout's src/rt (review of
+        #3706: tools.test_hst_doctor needed a hand-kept exclusion for this)."""
+        copier = """\
+            import tempfile
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parents[1]
+
+            def copies():
+                tmp = Path(tempfile.mkdtemp())
+                gpu = tmp / "src" / "rt"
+                return [*(tmp / "src" / "rt").glob("*.c"), *gpu.rglob("*"), *Path(tmp, "src", "rt").glob("*"),
+                        *tmp.joinpath("src", "rt").glob("*"), *tmp.glob("src/rt/*.c")]
+
+            def copied(root):
+                return sorted((root / "tests" / "native").glob("*.c"))
+            """
+        reader = """\
+            from pathlib import Path
+            TOOLS = Path(__file__).resolve().parent
+            ROOT = TOOLS.parent
+
+            def listed(root: Path = ROOT):
+                return sorted((root / "tests" / "native").glob("*.c"))
+            """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "tests/native"),
+                                   {"test_copier.py": copier, "test_reader.py": reader})
+            self.assertEqual(contrib_check.tree_reading_modules(root), {
+                "tools.test_reader": frozenset({("tests/native", "*.c", False)})})
+
+    def test_a_tree_read_through_a_tools_helper_is_found(self) -> None:
+        """tools/test_hle_sources.py reads src/rt/hle*.c through hle_sources.unlisted_hle_files();
+        the review of #3706 added src/rt/hle_zz_r3706.c and the reader was not found."""
+        helper = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parents[1]
+
+            def unlisted(root: Path = ROOT):
+                return sorted((root / "src" / "rt").glob("hle*.c"))
+
+            def wrapper():
+                return unlisted()
+
+            def unrelated():
+                return 1
+            """
+        on_import = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parents[1]
+            SELFTESTS = sorted((ROOT / "tests" / "native").glob("*_selftest.c"))
+            """
+        hle = ("src/rt", "hle*.c", False)
+        selftests = ("tests/native", "*_selftest.c", False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "tests/native"), {
+                "walk_helper.py": helper,
+                "import_helper.py": on_import,
+                "test_by_attribute.py": "import walk_helper\n\ndef t():\n    return walk_helper.wrapper()\n",
+                "test_by_dotted.py": "import tools.walk_helper\n\nX = tools.walk_helper.unlisted()\n",
+                "test_by_name.py": "from tools.walk_helper import unlisted as u\n\nX = u()\n",
+                "test_by_import.py": "from tools import import_helper\n",
+                "test_unrelated.py": "import walk_helper\n\nX = walk_helper.unrelated()\n",
+            })
+            self.assertEqual(contrib_check.tree_reading_modules(root), {
+                "tools.test_by_attribute": frozenset({hle}),
+                "tools.test_by_dotted": frozenset({hle}),
+                "tools.test_by_name": frozenset({hle}),
+                "tools.test_by_import": frozenset({selftests}),
+            })
+
+    def test_drift_names_an_unlisted_uncovered_stale_or_doubled_entry(self) -> None:
+        walker = """\
+            from pathlib import Path
+            ROOT = Path(__file__).resolve().parent.parent
+            FLAT = sorted((ROOT / "src" / "rt").glob("*.c"))
+            DEEP = sorted((ROOT / "tests" / "native").rglob("*_selftest.c"))
+            """
+        name = "tools.test_walker"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._fake_root(tmp, ("src/rt", "tests/native"), {"test_walker.py": walker})
+
+            def drift(table: Mapping[str, tuple[str, ...]], hosted_only: Mapping[str, str]) -> list[str]:
+                problems: list[str] = contrib_check.tree_reader_drift(root, table, hosted_only)
+                return problems
+
+            covered: dict[str, tuple[str, ...]] = {"src/rt/*.c": (name,), "tests/native/": (name,)}
+            self.assertEqual(drift(covered, {}), [])
+            self.assertEqual(drift({}, {name: "slow; 9 s hosted"}), [])
+            [unlisted] = drift({}, {})
+            self.assertIn(f"{name} reads src/rt (glob '*.c'), tests/native (rglob '*_selftest.c')", unlisted)
+            # A flat key misses the subfolders an rglob lists.
+            self.assertEqual(
+                drift({"src/rt/*.c": (name,), "tests/native/*_selftest.c": (name,)}, {}),
+                [f"{name} lists tests/native/zz_sub/zz_drift_selftest.c (('tests/native', '*_selftest.c', True)); "
+                 "no TREE_READER_TESTS key selects it there"])
+            # A key for another module does not cover this one.
+            self.assertIn(
+                f"{name} lists src/rt/zz_drift.c (('src/rt', '*.c', False)); no TREE_READER_TESTS key selects it there",
+                drift({"src/rt/": ("tools.test_other",), "tests/native/": (name,)}, {}))
+            self.assertEqual(
+                drift(covered, {name: "slow; 9 s hosted"}),
+                [f"{name} is in both TREE_READER_TESTS and TREE_READER_HOSTED_ONLY"])
+            self.assertEqual(
+                drift(covered, {"tools.test_gone": "slow; 9 s hosted"}),
+                ["tools.test_gone is listed as a tree reader but no longer globs a src/ or tests/native/ folder"])
 
 
 class TestGateStatusVocabulary(unittest.TestCase):
