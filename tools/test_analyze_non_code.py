@@ -1254,14 +1254,19 @@ class PublicFixtureTest(unittest.TestCase):
     # runs it (`_t = (s->r[N] & ~3u)`, codegen.emit_latched_target), and ctc1 drops FCR31 bits
     # 18..22 as well as 25..31 (`& ~0xfe7c0000u`, #3197); nothing else in any output differs.
     # The cosim guest also gains the jrlow cells.
+    # #3398: an import stub traces its two guest words, so each stub body gains
+    # `sr_begin(s, <stub>, MEM_R32(<stub>)); sr_end(s, 0u, 0);` and `sr_begin(s, <stub+4>,
+    # MEM_R32(<stub+4>));` before its call. Only the PRX outputs carry import stubs (display_smoke
+    # and production_smoke three each, snapshot one); nothing else in any output differs, and
+    # unless SR_INSTRUCTION_TRACE or PERF_AOT_INSTRUCTIONS is set both hooks compile to nothing.
     MAIN_DIGESTS = {
         ("cosim", "prx"): "fc6910b20de5e3ba20ccab88df1b524fc40eb03cede69b0397a96344f764d2d7",
         ("cosim", "exec"): "9347defaf5236f50382294471057c486db410a04f1e603a10782c205457981fe",
-        ("display_smoke", "prx"): "9d003fad6b10ceb2246b75b9fd15a1f9da009f9da2769e69b4c117c9dfa2dce2",
+        ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
-        ("production_smoke", "prx"): "d7708c6c84d4e8bf47988cce66ebee1223435360883b268e49d2feac7333197d",
+        ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",
         ("production_smoke", "exec"): "77bb5eda3e87d99152eca0029c6eee04316bb7c74888c2519accc1c318e2b2cf",
-        ("snapshot", "prx"): "f8c8e950be519899c4af93669f577cf09ce9ea1e0fd9debaaca500132b3b8916",
+        ("snapshot", "prx"): "0224d869d64757bd60e5021cdb208b035310c8160892ccebcd9d009da1ec92ca",
         ("snapshot", "exec"): "ee5e1de99992d161d56a98ea21c305ea457dfe4a6c463d7830efae1189e1d4b0",
     }
 
