@@ -29,14 +29,18 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-POSIX_MAKE = shutil.which("make") if os.name == "posix" else None
-POSIX_CC = (shutil.which("gcc") or shutil.which("cc")) if os.name == "posix" else None
-WINDOWS_MAKE = shutil.which("mingw32-make") if os.name == "nt" else None
-WINDOWS_CC = shutil.which("gcc") if os.name == "nt" else None
-POSIX_MISSING = "TOOLCHAIN_MISSING: NK_HEADLESS_SDL3 builds on a POSIX host with make and gcc; none found here"
+# The platform is its own skip below, so a compiler lookup answers only whether the compiler is there.
+POSIX_MAKE = shutil.which("make")
+POSIX_CC = shutil.which("gcc") or shutil.which("cc")
+WINDOWS_MAKE = shutil.which("mingw32-make")
+WINDOWS_CC = shutil.which("gcc")
+# Each class stacks its skips outermost first: the platform, then make, then the compiler, so a
+# TOOLCHAIN_MISSING: skip fires only for a host of the right platform that lacks the compiler.
+POSIX_ONLY = "NK_HEADLESS_SDL3 builds on a POSIX host"
+POSIX_NO_MAKE = "NK_HEADLESS_SDL3 builds with make; none found here"
 # Off Windows the Windows case is WINDOWS_ONLY, never TOOLCHAIN_MISSING: hosted python_tools fails on that.
-WINDOWS_SKIP = ("TOOLCHAIN_MISSING: the off-POSIX refusal is checked on Windows with mingw32-make and gcc"
-                if os.name == "nt" else "WINDOWS_ONLY: the off-POSIX refusal is checked on a Windows host")
+WINDOWS_ONLY = "WINDOWS_ONLY: the off-POSIX refusal is checked on a Windows host"
+WINDOWS_NO_MAKE = "the off-POSIX refusal is checked with mingw32-make; none found here"
 # A host with SDL3 discovered, without asking pkg-config: the command line overrides discovery.
 SDL3_FOUND = ("SDL3_PROVIDER=pkg_config", "SDL3_VERSION=3.4.22", "SDL3_ERROR=")
 SDL3_ABSENT = ("SDL3_PROVIDER=none", "SDL3_VERSION=none", "SDL3_ERROR=")
@@ -51,7 +55,9 @@ def _make(make: str, cc: str, build_root: str, *args: str, timeout: int = 300) -
                           encoding="utf-8", errors="replace", timeout=timeout, check=False)
 
 
-@unittest.skipUnless(POSIX_MAKE and POSIX_CC, POSIX_MISSING)
+@unittest.skipUnless(os.name == "posix", POSIX_ONLY)
+@unittest.skipUnless(POSIX_MAKE, POSIX_NO_MAKE)
+@unittest.skipUnless(POSIX_CC, "TOOLCHAIN_MISSING: NK_HEADLESS_SDL3 builds with gcc or cc; none found here")
 class PosixHeadlessSwitchTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="nk-headless-switch-")
@@ -111,7 +117,9 @@ class PosixHeadlessSwitchTests(unittest.TestCase):
         self.assertIn((ROOT / "tests" / "native" / "sdl3_headless.h").as_posix(), forward)
 
 
-@unittest.skipUnless(WINDOWS_MAKE and WINDOWS_CC, WINDOWS_SKIP)
+@unittest.skipUnless(os.name == "nt", WINDOWS_ONLY)
+@unittest.skipUnless(WINDOWS_MAKE, WINDOWS_NO_MAKE)
+@unittest.skipUnless(WINDOWS_CC, "TOOLCHAIN_MISSING: the off-POSIX refusal is checked with gcc; none found here")
 class WindowsHeadlessSwitchTests(unittest.TestCase):
     def test_refused_off_posix(self) -> None:
         assert WINDOWS_MAKE and WINDOWS_CC
