@@ -24434,6 +24434,95 @@ int main(int argc, char **argv) {
         assert(test_remove_tree(root));
         printf("[PLAYER_STATE_TEST] factory reset of a rooted layout keeps the logs PASSED\n");
     }
+    {
+        /* #3742: a folder given with --user-data-root is the data folder itself, and it can be a
+           personal one. A reset there moves the folder only when everything at its top is the
+           player's own; anything else stays where it is, untouched, and nothing moves. Failing
+           before: the whole folder, the user's file in it included, was renamed to
+           "<folder>-backup-<stamp>". The default layout (Subtest 24) moves its folders whatever
+           they hold, as before: those folders are the player's. */
+        char rsep = nk_platform_path_separator();
+        char cache[NK_MAX_PATH];
+        char root[NK_MAX_PATH + 32];
+        char config[NK_MAX_PATH + 48];
+        char logs[NK_MAX_PATH + 48];
+        char packages[NK_MAX_PATH + 48];
+        char library[NK_MAX_PATH + 48];
+        char library_tmp[NK_MAX_PATH + 64];
+        char settings[NK_MAX_PATH + 64];
+        char foreign[NK_MAX_PATH + 48];
+        char foreign_dir[NK_MAX_PATH + 48];
+        char moved_root[NK_MAX_PATH + 64];
+        char moved_config[NK_MAX_PATH + 96];
+        assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+        snprintf(root, sizeof(root), "%s%creset-own-root", cache, rsep);
+        snprintf(config, sizeof(config), "%s%cconfig", root, rsep);
+        snprintf(logs, sizeof(logs), "%s%clogs", root, rsep);
+        snprintf(packages, sizeof(packages), "%s%cpackages", root, rsep);
+        snprintf(library, sizeof(library), "%s%clibrary.json", root, rsep);
+        snprintf(library_tmp, sizeof(library_tmp), "%s%c.library.json.a1b2.tmp", root, rsep);
+        snprintf(settings, sizeof(settings), "%s%csettings.json", config, rsep);
+        snprintf(foreign, sizeof(foreign), "%s%cmy-notes.txt", root, rsep);
+        snprintf(foreign_dir, sizeof(foreign_dir), "%s%cHoliday photos", root, rsep);
+        snprintf(moved_root, sizeof(moved_root), "%s-backup-20261204-010203", root);
+        snprintf(moved_config, sizeof(moved_config), "%s%cconfig", moved_root, rsep);
+        assert(nk_platform_mkdir_p(config) && nk_platform_mkdir_p(logs) &&
+               nk_platform_mkdir_p(packages));
+        write_text_file(settings, "{}\n");
+        write_text_file(library, "{}\n");
+        write_text_file(library_tmp, "{}\n");
+        write_text_file(foreign, "the user's own notes\n");
+        PlayerApp *own = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(own != NULL);
+
+        /* A file of the user's beside the player's data: refused, and nothing moves. */
+        assert(nk_platform_set_app_data_dir_override(root));
+        bool refused = !player_app_factory_reset(own, "20261204-010203");
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        assert(refused);
+        assert(strcmp(own->last_error.error_code, "FACTORY_RESET_FOREIGN_ENTRY") == 0);
+        assert(strstr(own->last_error.message, "my-notes.txt") != NULL);
+        assert(strstr(own->last_error.message, "Nothing was moved.") != NULL);
+        assert(!own->factory_reset_done && !own->should_quit);
+        assert(!nk_platform_dir_exists(moved_root));
+        assert(nk_platform_file_exists(settings) && nk_platform_file_exists(library));
+        {
+            FILE *kept = nk_fopen_utf8(foreign, "rb");
+            char text[64] = "";
+            assert(kept != NULL);
+            size_t got = fread(text, 1, sizeof(text) - 1u, kept);
+            fclose(kept);
+            text[got] = '\0';
+            assert(strcmp(text, "the user's own notes\n") == 0);
+        }
+
+        /* A folder of the user's is refused the same way. */
+        assert(remove(foreign) == 0);
+        assert(nk_platform_mkdir_p(foreign_dir));
+        memset(&own->last_error, 0, sizeof(own->last_error));
+        assert(nk_platform_set_app_data_dir_override(root));
+        refused = !player_app_factory_reset(own, "20261204-010203");
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        assert(refused);
+        assert(strcmp(own->last_error.error_code, "FACTORY_RESET_FOREIGN_ENTRY") == 0);
+        assert(strstr(own->last_error.message, "Holiday photos") != NULL);
+        assert(nk_platform_dir_exists(foreign_dir) && nk_platform_dir_exists(config));
+        assert(!nk_platform_dir_exists(moved_root));
+
+        /* Only the player's own entries: the folder moves aside as before, logs stay. */
+        assert(test_rmdir(foreign_dir) == 0);
+        memset(&own->last_error, 0, sizeof(own->last_error));
+        assert(nk_platform_set_app_data_dir_override(root));
+        bool reset_ok = player_app_factory_reset(own, "20261204-010203");
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        assert(reset_ok && own->factory_reset_done);
+        assert(nk_platform_dir_exists(moved_config) && !nk_platform_dir_exists(config));
+        assert(nk_platform_dir_exists(logs));
+        free(own);
+        assert(test_remove_tree(moved_root));
+        assert(test_remove_tree(root));
+        printf("[PLAYER_STATE_TEST] factory reset of a data-root override moves only the player's own folder PASSED\n");
+    }
 
     /* 25. The file pickers (owner, 2026-10-29): a first run opens them at the
        Desktop, not at the folder Windows last remembered for this program (on

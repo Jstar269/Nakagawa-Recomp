@@ -399,6 +399,9 @@ are done with it.
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+In portable mode or with `--user-data-root`, the reset moves that whole folder aside, so it does so only when the
+folder holds nothing but Nakagawa's own files and folders. When it holds anything else, the reset names the entry,
+moves nothing and stops with `FACTORY_RESET_FOREIGN_ENTRY`: move your own files out first, then reset again.
 
 ## Wine and Proton
 

@@ -2880,7 +2880,11 @@ void player_app_remove_prerequisites(PlayerApp *app);
  *
  * player_factory_reset_folders lists the folders that would move (at most
  * `cap`). player_app_factory_reset refuses while a game, a launch, a build or
- * a tool download runs; otherwise it renames each folder, and when one rename
+ * a tool download runs. In a rooted layout (config inside data: a
+ * --user-data-root folder, portable mode, Android) the data folder is the root
+ * itself, which the user may have named; there it refuses with
+ * FACTORY_RESET_FOREIGN_ENTRY, naming the entry and moving nothing, unless every
+ * top-level entry is one the player makes (#3742). Otherwise it renames each folder, and when one rename
  * fails it moves the earlier ones back and raises FACTORY_RESET_FAILED naming
  * the folder. On success it sets factory_reset_done and should_quit. `stamp`
  * is the backup suffix (YYYYMMDD-HHMMSS). */

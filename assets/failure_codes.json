@@ -1324,6 +1324,12 @@
         "player"
       ]
     },
+    "FACTORY_RESET_FOREIGN_ENTRY": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "FOLDER_OPEN_FAILED": {
       "stage": "host",
       "in": [
