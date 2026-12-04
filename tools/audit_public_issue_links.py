@@ -23,9 +23,12 @@ one of those documents is reported as historical evidence rather than silently r
 current public issue. If the sanitized public tracker has reused the number, the historical live
 URL fails closed instead of linking readers to an unrelated object. A live URL in such a
 document is accepted only when Git shows its line was committed after the public item was
-created: the author could then have meant that item, so it is no reused pre-export number. A line
-Git cannot date (uncommitted, in a root or shallow-clone boundary commit, or no Git) stays a
-collision. ``--strict`` additionally fails when the live GitHub query itself cannot run.
+created: the author could then have meant that item, so it is not taken for a reused pre-export
+number. A line Git cannot date (uncommitted, in a root or shallow-clone boundary commit, or no
+Git) stays a collision. The commit date is the only evidence, so text older than its commit
+passes: a later commit that rewraps or re-commits an older line, or moves it in from another
+file, dates it anew. ``--strict`` additionally fails when the live GitHub query itself cannot
+run.
 """
 
 from __future__ import annotations
@@ -232,12 +235,20 @@ def line_committed_at(repo_root: pathlib.Path, rel: str, line: int) -> datetime.
     oldest commit of a shallow clone, which would otherwise date every line as recent), and
     any Git failure. Callers treat None as "not known to postdate anything".
     """
+    # blame.showRoot=true would stop marking the root commit as a boundary and date every
+    # pre-export line; the output is decoded as UTF-8 because a line or a commit summary may hold
+    # characters the Windows locale codec cannot decode.
     try:
         res = subprocess.run(
-            ["git", "blame", "--porcelain", "-L", f"{line},{line}", "--", rel],
+            [
+                "git", "-c", "blame.showRoot=false",
+                "blame", "--porcelain", "-L", f"{line},{line}", "--", rel,
+            ],
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
     except (OSError, subprocess.SubprocessError):
@@ -256,6 +267,23 @@ def line_committed_at(repo_root: pathlib.Path, rel: str, line: int) -> datetime.
             except ValueError:
                 return None
     return None
+
+
+def is_shallow_repository(repo_root: pathlib.Path) -> bool:
+    """True when the checkout at ``repo_root`` is a shallow clone, so its history is incomplete."""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.stdout.strip() == "true"
 
 
 def _written_after_item_existed(
@@ -543,6 +571,12 @@ def audit_markdown_files(
                 if is_historical_doc and not _written_after_item_existed(
                     repo_root, rel, idx, obj
                 ):
+                    shallow_hint = (
+                        "; no commit date because this is a shallow clone, so fetch the "
+                        "full history"
+                        if is_shallow_repository(repo_root)
+                        else ""
+                    )
                     findings.append(
                         (
                             rel,
@@ -553,6 +587,7 @@ def audit_markdown_files(
                                 f"public {obj['type']} ({obj['title']}); preserve the old "
                                 "number as plain historical text instead of a live URL "
                                 "(a line committed after the item was created is accepted)"
+                                f"{shallow_hint}"
                             ),
                             False,
                         )

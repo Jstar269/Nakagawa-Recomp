@@ -17,6 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
+from nk_core.git_isolation import isolated_git_env
 from tools.audit_public_issue_links import (
     CURRENT_FACING_DOCS,
     PRIVATE_EXCLUDED_DOCS,
@@ -24,6 +25,7 @@ from tools.audit_public_issue_links import (
     audit_markdown_files,
     fetch_public_issues_map,
     get_tracked_markdown_files,
+    is_shallow_repository,
     line_committed_at,
     main,
     status_findings,
@@ -213,40 +215,104 @@ class TestAuditPublicIssueLinks(unittest.TestCase):
         self.assertFalse(findings[0][4])
         self.assertIn("TYPE MISMATCH", findings[0][3])
 
-    def test_line_committed_at_dates_only_lines_after_the_boundary_commit(self) -> None:
-        env = {
-            **os.environ,
-            "GIT_AUTHOR_NAME": "Test",
-            "GIT_AUTHOR_EMAIL": "test@example.invalid",
-            "GIT_COMMITTER_NAME": "Test",
-            "GIT_COMMITTER_EMAIL": "test@example.invalid",
-        }
+    def _commit_history(self, root: pathlib.Path, line_two: str = "later line") -> None:
+        """Build a two-commit repository in ``root``; the second commit adds ``line_two``.
 
-        def git(*args: str, when: str | None = None) -> None:
-            run_env = dict(env)
-            if when:
-                run_env["GIT_COMMITTER_DATE"] = when
-                run_env["GIT_AUTHOR_DATE"] = when
-            subprocess.run(
-                ["git", *args], cwd=self.repo_path, env=run_env, check=True, capture_output=True
-            )
+        The first commit is the root (committed 2026-08-12). The second is authored 2026-11-01
+        and committed 2026-12-02, so author time and committer time differ.
+        """
 
-        doc = self.repo_path / "doc.md"
-        git("init", "-q")
+        def git(*args: str, committed: str, authored: str) -> None:
+            env = isolated_git_env()
+            env["GIT_COMMITTER_DATE"] = committed
+            env["GIT_AUTHOR_DATE"] = authored
+            subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True)
+
+        doc = root / "doc.md"
+        root_date = "2026-08-12T00:00:00+0000"
+        git("init", "-q", committed=root_date, authored=root_date)
         doc.write_text("root line\n", encoding="utf-8")
-        git("add", "doc.md")
-        git("commit", "-q", "-m", "root", when="2026-08-12T00:00:00+0000")
-        doc.write_text("root line\nlater line\n", encoding="utf-8")
-        git("commit", "-q", "-a", "-m", "later", when="2026-12-02T00:00:00+0000")
+        git("add", "doc.md", committed=root_date, authored=root_date)
+        git("commit", "-q", "-m", "root", committed=root_date, authored=root_date)
+        doc.write_text(f"root line\n{line_two}\n", encoding="utf-8")
+        git(
+            "commit", "-q", "-a", "-m", f"add {line_two}",
+            committed="2026-12-02T00:00:00+0000", authored="2026-11-01T00:00:00+0000",
+        )
+
+    def test_line_committed_at_dates_only_lines_after_the_boundary_commit(self) -> None:
+        self._commit_history(self.repo_path)
+        doc = self.repo_path / "doc.md"
         doc.write_text("root line\nlater line\nuncommitted line\n", encoding="utf-8")
 
         self.assertIsNone(line_committed_at(self.repo_path, "doc.md", 1))
+        # Committer time (2026-12-02), not author time (2026-11-01), is the line's date.
         self.assertEqual(
             line_committed_at(self.repo_path, "doc.md", 2),
             datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc),
         )
         self.assertIsNone(line_committed_at(self.repo_path, "doc.md", 3))
         self.assertIsNone(line_committed_at(self.repo_path, "missing.md", 1))
+
+    def test_line_committed_at_ignores_the_blame_show_root_setting(self) -> None:
+        # With blame.showRoot=true Git stops marking the root commit as a boundary, which would
+        # date every pre-export line as recent.
+        self._commit_history(self.repo_path)
+        config = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "blame.showRoot",
+            "GIT_CONFIG_VALUE_0": "true",
+        }
+        with patch.dict(os.environ, config):
+            self.assertIsNone(line_committed_at(self.repo_path, "doc.md", 1))
+            self.assertIsNotNone(line_committed_at(self.repo_path, "doc.md", 2))
+
+    def test_line_committed_at_reads_non_ascii_history_under_a_non_utf8_locale(self) -> None:
+        # The locale codec on Windows cannot decode every UTF-8 byte of a line or commit summary;
+        # the audit must still date the line instead of crashing.
+        self._commit_history(self.repo_path, line_two="arrow \u2190 cross \u274c")
+        code = (
+            "import pathlib, sys; sys.path.insert(0, sys.argv[1]); "
+            "from tools.audit_public_issue_links import line_committed_at; "
+            "r = line_committed_at(pathlib.Path(sys.argv[2]), 'doc.md', 2); "
+            "print(r.isoformat() if r else r)"
+        )
+        env = isolated_git_env()
+        env.pop("PYTHONUTF8", None)
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8=0", "-c", code, str(ROOT), str(self.repo_path)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "2026-12-02T00:00:00+00:00")
+
+    def test_shallow_clone_has_no_line_dates_and_is_reported_as_shallow(self) -> None:
+        self._commit_history(self.repo_path)
+        with tempfile.TemporaryDirectory() as clone_dir:
+            clone = pathlib.Path(clone_dir) / "clone"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth", "1", self.repo_path.as_uri(), str(clone)],
+                env=isolated_git_env(), check=True, capture_output=True,
+            )
+            self.assertFalse(is_shallow_repository(self.repo_path))
+            self.assertTrue(is_shallow_repository(clone))
+            self.assertIsNone(line_committed_at(clone, "doc.md", 2))
+
+    def test_collision_message_says_when_the_clone_is_shallow(self) -> None:
+        self._historical_link_doc()
+        for shallow in (True, False):
+            with self.subTest(shallow=shallow):
+                with patch(
+                    "tools.audit_public_issue_links.line_committed_at", return_value=None
+                ), patch(
+                    "tools.audit_public_issue_links.is_shallow_repository", return_value=shallow
+                ):
+                    findings = audit_markdown_files(
+                        self.repo_path, self._created_pr("2026-11-30T16:47:31Z")
+                    )
+                self.assertEqual(len(findings), 1)
+                self.assertIn("HISTORICAL NUMBER COLLISION", findings[0][3])
+                self.assertEqual("shallow clone" in findings[0][3], shallow)
 
     def test_shorthand_dead_number_in_current_doc_fails(self) -> None:
         doc = self.repo_path / "NOTICE.md"
