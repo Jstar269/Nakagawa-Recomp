@@ -78,6 +78,35 @@ static void thread_call_probe(void *arg) {
     probe->value = strcmp(text, "2.5") == 0 ? 0x5eedu : 0u;
 }
 
+/* A thread-stack call made from inside one (an exit handler that shuts the window down, which
+ * itself asks for the thread stack) runs below the outer call's frames and leaves them intact.
+ * The inner call fills a local block of its own: had it started at the outer call's address,
+ * the block would overwrite the outer canary (and the outer call's return address). */
+#define NESTED_BLOCK 2048
+typedef struct NestedCallProbe {
+    uintptr_t outer_frame, inner_frame;
+    int canary_ok, inner_ran;
+} NestedCallProbe;
+
+static void nested_inner_probe(void *arg) {
+    NestedCallProbe *probe = (NestedCallProbe *)arg;
+    volatile unsigned char block[NESTED_BLOCK];
+    for (size_t i = 0; i < sizeof block; i++) block[i] = 0xa5u;
+    probe->inner_frame = (uintptr_t)&block[0];
+    probe->inner_ran = block[NESTED_BLOCK - 1] == 0xa5u;
+}
+
+static void nested_outer_probe(void *arg) {
+    NestedCallProbe *probe = (NestedCallProbe *)arg;
+    volatile unsigned char canary[NESTED_BLOCK];
+    for (size_t i = 0; i < sizeof canary; i++) canary[i] = (unsigned char)(i * 7u + 1u);
+    probe->outer_frame = (uintptr_t)&canary[0];
+    sr_coro_call_on_thread_stack(nested_inner_probe, probe);
+    probe->canary_ok = 1;
+    for (size_t i = 0; i < sizeof canary; i++)
+        if (canary[i] != (unsigned char)(i * 7u + 1u)) probe->canary_ok = 0;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #define RING_NOINLINE __attribute__((noinline))
 #else
@@ -171,6 +200,20 @@ static void ring_body(void *arg) {
         int on_coro = probe.frame < top && probe.frame > top - SR_GUEST_CORO_STACK_SIZE;
         b->thread_call_ok = probe.value == 0x5eedu && sr_coro_current() == b->self &&
             (sr_coro_thread_stack_calls_switch() ? on_thread : on_coro);
+    }
+    {
+        NestedCallProbe nested = {0u, 0u, 0, 0};
+        sr_coro_call_on_thread_stack(nested_outer_probe, &nested);
+        uintptr_t inner = nested.inner_frame, outer = nested.outer_frame;
+        int both_placed = sr_coro_thread_stack_calls_switch()
+            ? inner >= s_thread_stack_low && outer < s_thread_stack_top
+            : inner < top && inner > top - SR_GUEST_CORO_STACK_SIZE;
+        if (!(nested.inner_ran && nested.canary_ok && inner + NESTED_BLOCK <= outer &&
+              both_placed && sr_coro_current() == b->self)) {
+            fprintf(stderr, "sr_coro nested thread-stack call: inner=%d canary=%d below=%d placed=%d\n",
+                    nested.inner_ran, nested.canary_ok, inner + NESTED_BLOCK <= outer, both_placed);
+            b->thread_call_ok = 0;
+        }
     }
     for (;;) {
         ring_fill_noise(b, b->rounds);

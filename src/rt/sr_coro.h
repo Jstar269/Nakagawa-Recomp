@@ -99,9 +99,12 @@ int sr_coro_stack_top(uintptr_t *top_out);
  * return to the calling coroutine. A host call that can enter a managed runtime must use it:
  * Android's JVM checks that a JNI call's frame lies within the stack it registered for the
  * thread, and a coroutine's mmap'ed stack does not, so SDL calls that reach Java (event pumping,
- * device polling) raise StackOverflowError from a guest coroutine. fn must not switch
- * coroutines. Called from the main coroutine, or on a backend whose coroutines need no such
- * care (Win32 fibers, ucontext), it calls fn(arg) directly. */
+ * device polling, the text input, window and audio teardown) raise StackOverflowError from a
+ * guest coroutine. SDL does not check for it, so the error stays pending and the next JNI call
+ * the thread makes aborts the process (CheckJNI). fn must not switch coroutines. A call made
+ * from inside fn is already on the thread stack and runs in place. Called from the main
+ * coroutine, or on a backend whose coroutines need no such care (Win32 fibers, ucontext), it
+ * calls fn(arg) directly. */
 void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg);
 
 /* 1 when sr_coro_call_on_thread_stack moves a coroutine's call onto the thread stack (the

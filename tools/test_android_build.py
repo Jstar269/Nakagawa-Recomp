@@ -199,6 +199,49 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
+    # polls the input and haptic devices, the text input shows the system keyboard, and window
+    # and subsystem teardown and the pointer grab call the activity. SDL_SetWindowFullscreen
+    # would too, but the presenter refuses a fullscreen change on Android before SDL
+    # (sdl3vk_fullscreen), and the window is made full screen by the activity.
+    JAVA_REACHING_SDL_CALLS = (
+        "SDL_PollEvent", "SDL_PumpEvents", "SDL_WaitEvent", "SDL_WaitEventTimeout",
+        "SDL_StartTextInput", "SDL_StopTextInput", "SDL_SetWindowRelativeMouseMode",
+        "SDL_DestroyWindow", "SDL_QuitSubSystem", "SDL_Quit", "SDL_Init", "SDL_InitSubSystem",
+        "SDL_CreateWindow", "SDL_CreateWindowWithProperties", "SDL_RumbleGamepad",
+        "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
+        "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
+        "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
+    )
+
+    def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
+        """The JVM takes a JNI call made from a guest coroutine's stack, which lies outside the
+        stack it registered for the thread, for a stack overflow. SDL leaves that
+        StackOverflowError pending, and the thread's next JNI call aborts the process under
+        CheckJNI: a phone died at every system keyboard and save notice, and at the end of a run.
+        So each such call in the presenter sits in a function that only
+        sr_coro_call_on_thread_stack runs, or in sdl3vk_init's window setup, which runs before the
+        scheduler starts a guest thread."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
+        source = re.sub(r"//[^\n]*", "", source)
+        lines = source.splitlines()
+        on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
+        before_the_guest = {"sdl3vk_init", "sdl3vk_create_window"}
+        definition = re.compile(r"^[A-Za-z_][\w \*]*?\b(\w+)\([^;{}]*\)\s*\{\s*$")
+        calls = re.compile(r"\b(" + "|".join(self.JAVA_REACHING_SDL_CALLS) + r")\s*\(")
+        found = 0
+        for number, line in enumerate(lines):
+            for call in calls.findall(line):
+                found += 1
+                owner = next((m.group(1) for m in (definition.match(text) for text in
+                              reversed(lines[:number])) if m), None)
+                with self.subTest(call=call, line=number + 1, function=owner):
+                    self.assertIn(owner, on_thread_stack | before_the_guest)
+        self.assertGreaterEqual(found, 6)
+        self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
+                         "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+
     def test_sdl_pins_match_hosted_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
@@ -405,16 +448,19 @@ class AndroidAppContractTests(unittest.TestCase):
         only the runtime's handlers run (one registered with the C library itself does not), last
         registered first and once, a handler's own exit() goes on with the rest,
         a second thread's exit() waits for the first, and the exit file is written after the log
-        is drained, with the status the process ends with."""
+        is drained, with the status the process ends with. The handlers run inside one
+        thread-stack call ("[" to "]"): a guest coroutine's exit() closes the window and the
+        audio device, which reach Java, and the JVM refuses a call from a coroutine's stack. A
+        handler's own exit() is already on the thread stack and opens no second call."""
         with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
             work = Path(tmp)
             program = self._build_title_shim(work)
             cases = {
-                "order": (3, "b a shutdown(no-exit-file) "),
-                "nested": (5, "b nested a shutdown(no-exit-file) "),
+                "order": (3, "[b a ] shutdown(no-exit-file) "),
+                "nested": (5, "[b nested a shutdown(no-exit-file) "),
                 "_exit": (4, "shutdown(no-exit-file) "),
-                "race": (2, "slow racer slow-done a shutdown(no-exit-file) "),
-                "foreign": (6, "a shutdown(no-exit-file) "),
+                "race": (2, "[slow racer slow-done a ] shutdown(no-exit-file) "),
+                "foreign": (6, "[a ] shutdown(no-exit-file) "),
             }
             for mode, (status, trace) in cases.items():
                 with self.subTest(mode=mode):
@@ -1243,6 +1289,18 @@ bool nk_platform_host_startup(const char *log_tag) {
 }
 void nk_platform_host_shutdown(void) {
     say(access(getenv("NK_ANDROID_EXIT_FILE"), F_OK) == 0 ? "shutdown(exit-file) " : "shutdown(no-exit-file) ");
+}
+
+/* The coroutine primitive (src/rt/sr_coro.c), as on Android: "[" and "]" mark a call moved to
+   the thread stack; a call made from inside one is already there and runs in place. */
+static int s_on_thread_stack;
+void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
+    if (s_on_thread_stack) { fn(arg); return; }
+    s_on_thread_stack = 1;
+    say("[");
+    fn(arg);
+    say("] ");
+    s_on_thread_stack = 0;
 }
 
 static void handler_a(void) { say("a "); }
