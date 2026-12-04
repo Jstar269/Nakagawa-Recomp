@@ -31,7 +31,7 @@ The release is a Windows public-source and reproducibility package built from th
 
 The package includes both `nakagawa_player.exe` (native player desktop application) and `production_smoke.exe` (synthetic verification binary) under `bin/`.
 
-The package also includes the public documentation selected by the packaging command, `LICENSE`, `NOTICE.md`, and the reviewed third-party notice files. It excludes generated build intermediates and title inputs.
+The package also includes the public documentation selected by the packaging command, `LICENSE`, `NOTICE.md`, `CREDITS.md`, and the reviewed third-party notice files. It excludes generated build intermediates and title inputs.
 
 ## What this release does not do
 
@@ -244,7 +244,7 @@ function New-WindowsReleaseLayout([string]$Layout) {
     if (Test-Path -LiteralPath $SigningRecord -PathType Leaf) {
         Copy-Item -LiteralPath $SigningRecord -Destination (Join-Path $Layout 'signing-record.json')
     }
-    Copy-Item LICENSE, NOTICE.md (Join-Path $Layout '.')
+    Copy-Item LICENSE, NOTICE.md, CREDITS.md (Join-Path $Layout '.')
     Copy-Item README.md (Join-Path $Layout '.')
     # RecompLauncher reads its setup file at the top of the ZIP, beside bin\ (docs/SETUP.md).
     Copy-Item recomplauncher.json (Join-Path $Layout '.')
@@ -326,7 +326,7 @@ Write-Output $Zip, "$Zip.sha256", $SourceZip, "$SourceZip.sha256"
 Write-Output "Record: $ZipRecord"
 ```
 
-The package contains the native player and synthetic verification binary under `bin/`, the showcase demos under `bin/demos/`, the mechanically resolved SDL3/SDL3_ttf runtime DLL closures and their notices, the public-safe source export under `source/`, setup and smoke instructions, root README/license/notices, `recomplauncher.json` (the [RecompLauncher](SETUP.md#recomplauncher) setup file, at the top of the ZIP beside `bin/`), `SOURCE.txt`, LGPL relinking material, the third-party notice bundle, three SBOM formats (each records the SHA-256 of every executable and DLL directly in `bin/`, from `bin/runtime-manifest.json`), and `SHA256SUMS.txt`. It does not copy the whole `build/` tree, generated translation units, fixture PRXs, Vulkan SDK files, local databases, or title outputs. `SHA256SUMS.txt` covers every staged file except itself, in ordinal path order. Two runs of this script on the same commit with the same attested bundle, trusted ledger and prerequisite pins give a byte-identical ZIP when the same CPython writes it (Deflate output depends on the zlib build, which `--portable-zip` reports as `zlib`). Attach `nakagawa-recomp-<version>-windows-x64.zip.sha256` to the release next to the ZIP: the release binaries are not Authenticode-signed, so the published checksum and the per-file build attestations are how a user checks a download.
+The package contains the native player and synthetic verification binary under `bin/`, the showcase demos under `bin/demos/`, the mechanically resolved SDL3/SDL3_ttf runtime DLL closures and their notices, the public-safe source export under `source/`, setup and smoke instructions, root README/license/notices/credits, `recomplauncher.json` (the [RecompLauncher](SETUP.md#recomplauncher) setup file, at the top of the ZIP beside `bin/`), `SOURCE.txt`, LGPL relinking material, the third-party notice bundle, three SBOM formats (each records the SHA-256 of every executable and DLL directly in `bin/`, from `bin/runtime-manifest.json`), and `SHA256SUMS.txt`. It does not copy the whole `build/` tree, generated translation units, fixture PRXs, Vulkan SDK files, local databases, or title outputs. `SHA256SUMS.txt` covers every staged file except itself, in ordinal path order. Two runs of this script on the same commit with the same attested bundle, trusted ledger and prerequisite pins give a byte-identical ZIP when the same CPython writes it (Deflate output depends on the zlib build, which `--portable-zip` reports as `zlib`). Attach `nakagawa-recomp-<version>-windows-x64.zip.sha256` to the release next to the ZIP: the release binaries are not Authenticode-signed, so the published checksum and the per-file build attestations are how a user checks a download.
 
 Then sign that checksum file on the offline signing machine, as [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release) describes, and attach `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig` next to it. The player's update download (v0.0.2 and later) trusts the checksum only under a valid signature from the update-signing key built into it; a release without the `.minisig` is not downloaded by the player, which offers its release page instead. Build the release only from a commit that has `assets/update_signing_key.pub`: the build then embeds the key, and `test_update_check` in `native-core-tests` checks that the embedded key reads back. A player built without the file can't download any later update itself. No release so far (v0.0.2 and v0.0.3) is built with the file, because `assets/update_signing_key.pub` does not exist yet, so each of their players links to the release page for every later version.
 
