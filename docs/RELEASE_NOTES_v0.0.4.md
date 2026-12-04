@@ -231,7 +231,10 @@ code as this release apart from the version number and the documents:
 - **Linux source build (Ubuntu 24.04 under WSL):** with SDL3 installed, the native core tests, the player build
   and its UI tests passed. Without SDL3 the runtime does not build, as in v0.0.3 (see
   [Known issues](#known-issues)).
-- **The synthetic suite above:** TBD-BY-LEAD (in progress).
+- **The synthetic tests**, which use no game, passed all 10 of their checks on `32bc8f466`: the production smoke
+  test and its gap case, the co-simulation, platform-ladder (19 of 19), core, scheduler (2,740 checks) and HLE
+  thread selftests, the public-safety and shader checks, and the display smoke test (60 frames). They run again on
+  the release commit.
 
 On the release commit, as for v0.0.3, the release workflow builds and attests the binaries, the package is made
 from them twice and compared, and its scans, publication audit and asset-name checks run again. Not run, as for
