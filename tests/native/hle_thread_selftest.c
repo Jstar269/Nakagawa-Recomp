@@ -73709,6 +73709,97 @@ static void test_aot_return_boundary_nonlocal_return(void) {
     sr_aot_return_boundaries_reset();
 }
 
+/* A computed TAIL transfer onto a live call's resume PC (sr_aot_return_boundary_capture_tail_return):
+ * the return of that call only with $sp exactly its entry $sp, only for the innermost call with
+ * that resume PC, and never past a dispatch-owned call. Anything else is ordinary control flow:
+ * nothing is latched and the transfer is dispatched. */
+static void test_aot_return_boundary_tail_return(void) {
+    enum {
+        OUTER_CALL = 0x08a00010u, OUTER_RESUME = 0x08a00018u,
+        MIDDLE_CALL = 0x08a00110u, MIDDLE_RESUME = 0x08a00118u,
+        INNER_CALL = 0x08a00210u, INNER_RESUME = 0x08a00218u,
+        OUTER_SP = 0x09f00000u, MIDDLE_SP = 0x09effff0u, INNER_SP = 0x09efffc0u,
+    };
+    CpuState cpu = {0};
+
+    /* The switch back: $sp at the outer call's entry $sp. The middle call is abandoned and the
+     * outer call continues on the $sp the guest set. */
+    sr_aot_return_boundaries_reset();
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
+    cpu.r[29] = OUTER_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 1,
+           "AOT tail return: a jump to a live call's resume PC at its entry $sp is its return");
+    int middle = sr_aot_return_boundary_end(&cpu);
+    int outer = sr_aot_return_boundary_end(&cpu);
+    expect(middle == 1 && outer == 0 && cpu.flow_kind == SR_FLOW_NONE && cpu.r[29] == OUTER_SP,
+           "AOT tail return: the frames between are abandoned and the call continues");
+
+    /* A callee's frame still below the call's entry $sp: a jump table reaching the word after
+     * a recursive call, not a return. */
+    sr_aot_return_boundaries_reset();
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: a jump there with a callee's frame below is not a return");
+    /* Nor from another stack above the call's entry $sp. */
+    cpu.r[29] = OUTER_SP + 0x100u;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: a jump there from above the call's entry $sp is not a return");
+
+    /* A dispatch-owned call between: its caller runs its own continuation, so no return
+     * crosses it. */
+    sr_aot_return_boundaries_reset();
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
+    sr_aot_return_boundary_top->dispatch_owned = 1u;
+    cpu.r[29] = INNER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, INNER_RESUME, INNER_CALL, 1u);
+    cpu.r[29] = OUTER_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: never crosses a dispatch-owned call");
+    /* The dispatch-owned call's own resume PC at its entry $sp is still its return. */
+    cpu.r[29] = MIDDLE_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, MIDDLE_RESUME) == 1,
+           "AOT tail return: a dispatch-owned call's own resume PC is its return");
+
+    /* Two live calls with one resume PC (one shared switch site): the inner one is the call the
+     * unwind resumes, so only its entry $sp makes the jump its return. */
+    sr_aot_return_boundaries_reset();
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = INNER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, INNER_RESUME, INNER_CALL, 1u);
+    cpu.r[29] = OUTER_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: an outer call with the same resume PC is not the one returned to");
+    cpu.r[29] = MIDDLE_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 1,
+           "AOT tail return: the innermost call with the resume PC, at its entry $sp, returns");
+    int inner = sr_aot_return_boundary_end(&cpu);
+    int shared = sr_aot_return_boundary_end(&cpu);
+    expect(inner == 1 && shared == 0 && cpu.r[29] == MIDDLE_SP &&
+               sr_aot_return_boundary_top != NULL &&
+               sr_aot_return_boundary_top->call_sp == OUTER_SP,
+           "AOT tail return: the unwind resumes that same call on the $sp the guest set");
+    sr_aot_return_boundaries_reset();
+}
+
 static void test_aot_return_boundary_thread_isolation(void) {
     reset_fixture();
     sr_hle_init();
@@ -73783,6 +73874,7 @@ static void test_aot_return_boundary_thread_isolation(void) {
     sr_test_guest_fn_reset();
     test_aot_return_boundary_callback_and_interrupt_scopes();
     test_aot_return_boundary_nonlocal_return();
+    test_aot_return_boundary_tail_return();
 }
 
 /* ---- a parked thread is one sr_yield has switched out (#2172) ---------------------------

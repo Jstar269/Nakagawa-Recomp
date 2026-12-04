@@ -2665,29 +2665,31 @@ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const ui
     return 1;
 }
 
-/* A computed TAIL transfer onto the resume PC of a live linked call, with $sp back at or above
- * that call's entry $sp, is that call's return, as a `jr $ra` there is: a swapcontext-style
- * switch loads the other context's stack and ends in `jr $a1` to the word after the call that
- * switched away from it. Dispatching the target as a TAIL step instead would run the enclosing
- * caller's continuation a second time, nested inside the frames the guest left, and every
- * later switch would nest again until a return met a dispatch-owned frame and stopped
+/* A computed TAIL transfer onto the resume PC of a live linked call, with $sp back at that
+ * call's entry $sp, is that call's return, as a `jr $ra` there is: a swapcontext-style switch
+ * loads the other context's stack and ends in `jr $a1` to the word after the call that switched
+ * away from it. Dispatching the target as a TAIL step instead would run the enclosing caller's
+ * continuation a second time, nested inside the frames the guest left, and every later switch
+ * would nest again until a return met a dispatch-owned frame and stopped
  * (AOT_RETURN_TARGET_MISMATCH). The return is captured on the innermost call, whose end check
- * unwinds the frames in between (sr_aot_return_boundary_unwind_to), only where that unwind
- * reaches: no dispatch-owned call before the target and no callback or interrupt floor. */
-static int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target) {
+ * unwinds to the call it names (sr_aot_return_boundary_unwind_to), so the call checked here is
+ * the one that unwind resumes: the innermost live call with that resume PC, reached before any
+ * dispatch-owned call and inside the callback or interrupt floor. Its $sp must be exactly the
+ * call's entry $sp, which the unwind restores: a jump there with a callee's frame still below
+ * (a jump table that reaches the word after a recursive call) or from another stack is ordinary
+ * control flow and stays a TAIL step. Returns 1 when the transfer is captured. */
+int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target) {
     SrAotReturnBoundary *top = sr_aot_return_boundary_top;
     if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || top == NULL ||
-        top->state != s || !top->has_resume_pc || top->dispatch_owned || top->unwinding != 0u) {
+        top->state != s || !top->has_resume_pc || top->unwinding != 0u) {
         return 0;
     }
-    const uint32_t sp = s->r[29];
     for (size_t index = sr_aot_return_boundary_depth; index > sr_aot_return_boundary_floor;
          index--) {
         const SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
         if (enclosing->state != s) return 0;
-        const int returns_here = enclosing->has_resume_pc && enclosing->resume_pc == target &&
-                                 enclosing->call_sp <= sp;
-        if (returns_here) {
+        if (enclosing->resume_pc == target && enclosing->has_resume_pc) {
+            if (enclosing->call_sp != s->r[29]) return 0;
             top->observed_target = UINT64_C(0x100000000) | target;
             return 1;
         }

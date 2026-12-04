@@ -1991,6 +1991,11 @@ extern SrAotReturnBoundary *sr_aot_return_boundary_top;
 int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
                                  uint32_t call_pc, uint32_t has_resume_pc);
 int sr_aot_return_boundary_end(CpuState *s);
+/* A computed TAIL transfer (dispatch_tail_step) onto the resume PC of the innermost live call
+ * that has it, before any dispatch-owned call, with $sp exactly that call's entry $sp: that
+ * call's return. Latches the target on the top call, whose end check unwinds to it, and
+ * returns 1; otherwise 0, and the transfer is dispatched as usual. */
+int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target);
 /* How many guest returns past their caller the runtime has unwound (#1034). */
 uint64_t sr_aot_return_unwind_count(void);
 void sr_aot_return_boundaries_reset(void);
@@ -2202,7 +2207,9 @@ static inline void sr_resume_unpark(CpuState *s) {
  * invoker clears it, since the body's caller is then native code that goes on in its own
  * frame (#1935).
  *
- * A transfer to a computed target is one dispatch (dispatch_tail_step). The direct transfers
+ * A transfer to a computed target is one dispatch (dispatch_tail_step), except a jump onto the
+ * resume PC of a live linked call at exactly that call's entry $sp: that is the call's return,
+ * and it ends the drain (sr_aot_return_boundary_capture_tail_return). The direct transfers
  * that follow it used to nest inside that dispatch, so the step drains them itself
  * (sr_tail_drain_segment): exception and ERET flow they raise is handled by the step's own
  * dispatch, at the SP the nested model had there. The step hands only the next computed
