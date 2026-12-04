@@ -2806,6 +2806,22 @@ class TestEnhancementDataTransforms(unittest.TestCase):
                                               {"column_index": 1, "transform": "step_x0.5", "rows": [1]}]
         validate_package(disjoint)
 
+    def test_a_data_file_format_or_cell_type_of_another_json_type_has_a_named_refusal(self) -> None:
+        csv = b"V\n5\n"
+        values: tuple[Any, ...] = ([], {}, 7, 1.5, None, True)
+        for value in values:
+            with self.subTest(format=value):
+                entry = self._csv_entry(csv, [{"column": "V", "transform": "count_x2"}])
+                entry["format"] = value
+                with self.assertRaisesRegex(
+                        EnhancementPackageError, r"^data_files\[0\]\.format: Unknown data file format "):
+                    _validate_data_files([entry])
+            with self.subTest(type=value):
+                cell: dict[str, Any] = {"column": "V", "type": value, "transform": "count_x2"}
+                with self.assertRaisesRegex(
+                        EnhancementPackageError, r"^data_files\[0\]\.cells\[0\]\.type: Unknown data type "):
+                    _validate_data_files([self._csv_entry(csv, [cell])])
+
     def test_find_data_file_matches_path_without_case_and_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -2953,6 +2969,24 @@ class TestEnhancementPhysicsAndOffsetTransforms(unittest.TestCase):
         self.assertEqual(struct.unpack(">d", bytes.fromhex("4021000000000000"))[0], 8.5)
         with self.assertRaises(EnhancementPackageError):
             self._plan("decay_k_to_1-sqrt(1-k)", 0x3C043FE0, operand="f64_high")
+
+    def test_a_site_operand_of_another_json_type_has_a_named_refusal(self) -> None:
+        pkg: dict[str, Any] = {
+            "schema_version": 1, "id": "synth.operand", "display_name": "Synthetic operand", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00", "executable_sha256": "a" * 64, "capabilities": ["count_x2"],
+            "rng_policy": {"mode": "subtick_30hz", "reason": "Every roll stays on alternate updates."},
+            "sites": [{"id": "S1", "function": "f", "insn_offset": 0, "stock_digest": "b" * 64,
+                       "transform": "count_x2", "operand": "f64_high"}],
+        }
+        validate_package(copy.deepcopy(pkg))
+        operands: tuple[Any, ...] = ([], {}, 7, 1.5, None, True, "f64_low")
+        for operand in operands:
+            with self.subTest(operand=operand):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][0]["operand"] = operand
+                with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.operand: Unknown operand "):
+                    validate_package(bad)
 
     def test_launch_velocity_matches_the_30hz_arc_every_second_update(self) -> None:
         """v0' = v0/2 + g/8 with g' = g/4 puts a semi-implicit Euler arc on the same points."""
