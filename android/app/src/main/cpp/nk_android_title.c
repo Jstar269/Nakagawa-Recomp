@@ -96,6 +96,17 @@ static void write_number_file(const char *env_name, long value) {
     if (written == (ssize_t)length) (void)rename(temp, path);
 }
 
+/* Sets NAME only when the launch did not (setenv with overwrite 0). setenv is POSIX: MinGW, which
+   contrib-check's strict syntax check also builds this Android-only file with, has none. */
+static void set_env_default(const char *name, const char *value) {
+#if defined(_WIN32)
+    (void)name;
+    (void)value;
+#else
+    (void)setenv(name, value, 0);
+#endif
+}
+
 /* The last step before the process ends: the log is drained first, so the launcher, which takes
    the exit file as the end of the run, has every line by then. Called with s_exit_lock held. */
 static void finish_process(int status) {
@@ -152,7 +163,7 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
        straight through TitleActivity (a kit's start-title.py, adb am start) does not fall back to
        the runtime's software default. After the import, so an explicit value it brought, 0
        included, is kept. */
-    (void)setenv("SR_GPU_GE", "1", 0);
+    set_env_default("SR_GPU_GE", "1");
     (void)nk_platform_host_startup("nakagawa-title");
     __wrap_exit(main(argc, argv));
 }

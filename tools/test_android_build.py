@@ -505,7 +505,8 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertEqual(statements[1], 'write_number_file("NK_ANDROID_PID_FILE", (long)getpid());')
         # A direct launch (start-title.py, adb am start) gets the GE in-app Play asks for, after
         # the import so an explicit SR_GPU_GE it brought is kept.
-        self.assertEqual(statements[2], '(void)setenv("SR_GPU_GE", "1", 0);')
+        self.assertEqual(statements[2], 'set_env_default("SR_GPU_GE", "1");')
+        self.assertIn("(void)setenv(name, value, 0);", shim)
         self.assertEqual(statements[3], '(void)nk_platform_host_startup("nakagawa-title");')
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
