@@ -2622,6 +2622,28 @@ class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
             codegen.ENHANCEMENT_APPLIED.clear()
 
 
+# A placeholder string in a package that _refusal_of_raw_value() replaces with raw JSON text, and the
+# two list values json.dumps cannot write or that make a long repr: nested 20000 deep (its repr
+# raises RecursionError) and 5000 elements long.
+_RAW_VALUE = "__raw_json_value__"
+_RAW_LISTS = {"20000 deep": "[" * 20000 + "]" * 20000, "5000 long": "[" + ",".join(["7"] * 5000) + "]"}
+_SHORT_REFUSAL = 200
+
+
+def _refusal_of_raw_value(test: unittest.TestCase, pkg: dict[str, Any], raw: str) -> str:
+    """Write ``pkg`` to a file with its one ``_RAW_VALUE`` string replaced by the JSON text ``raw``, and
+    return the refusal load_and_validate_package() raises for that file."""
+    text = json.dumps(pkg)
+    placeholder = json.dumps(_RAW_VALUE)
+    test.assertEqual(text.count(placeholder), 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "package.json"
+        path.write_text(text.replace(placeholder, raw), encoding="utf-8")
+        with test.assertRaises(EnhancementPackageError) as ctx:
+            enhancement_package.load_and_validate_package(path)
+    return str(ctx.exception)
+
+
 class TestEnhancementDataTransforms(unittest.TestCase):
     """Data values and CSV cells rescale exactly or refuse."""
 
@@ -2810,17 +2832,48 @@ class TestEnhancementDataTransforms(unittest.TestCase):
         csv = b"V\n5\n"
         values: tuple[Any, ...] = ([], {}, 7, 1.5, None, True)
         for value in values:
+            name = type(value).__name__
             with self.subTest(format=value):
                 entry = self._csv_entry(csv, [{"column": "V", "transform": "count_x2"}])
                 entry["format"] = value
                 with self.assertRaisesRegex(
-                        EnhancementPackageError, r"^data_files\[0\]\.format: Unknown data file format "):
+                        EnhancementPackageError, rf"^data_files\[0\]\.format: format must be a string, got {name}\Z"):
                     _validate_data_files([entry])
             with self.subTest(type=value):
                 cell: dict[str, Any] = {"column": "V", "type": value, "transform": "count_x2"}
                 with self.assertRaisesRegex(
-                        EnhancementPackageError, r"^data_files\[0\]\.cells\[0\]\.type: Unknown data type "):
+                        EnhancementPackageError,
+                        rf"^data_files\[0\]\.cells\[0\]\.type: type must be a string, got {name}\Z"):
                     _validate_data_files([self._csv_entry(csv, [cell])])
+
+    def test_a_deep_or_long_data_file_format_or_cell_type_is_refused_by_its_type_name(self) -> None:
+        """A list nested 20000 deep, or one of 5000 elements, as a data file format or a cell type is
+        refused by name through load_and_validate_package(), with a short message that names the
+        type and does not echo the value (a repr of the deep list raises RecursionError)."""
+        csv = b"V\n5\n"
+        pkg: dict[str, Any] = {
+            "schema_version": 1, "id": "synth.data", "display_name": "Synthetic data", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00", "executable_sha256": "a" * 64, "capabilities": ["count_x2"],
+            "rng_policy": {"mode": "subtick_30hz", "reason": "Every roll stays on alternate updates."},
+            "sites": [{"id": "S1", "function": "f", "insn_offset": 0,
+                       "stock_digest": "b" * 64, "transform": "count_x2"}],
+            "data_files": [self._csv_entry(csv, [{"column": "V", "type": "u16", "transform": "count_x2"}])],
+        }
+        validate_package(copy.deepcopy(pkg))
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(format=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["format"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "data_files[0].format: format must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
+            with self.subTest(type=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["cells"][0]["type"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "data_files[0].cells[0].type: type must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
 
     def test_find_data_file_matches_path_without_case_and_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -2980,13 +3033,28 @@ class TestEnhancementPhysicsAndOffsetTransforms(unittest.TestCase):
                        "transform": "count_x2", "operand": "f64_high"}],
         }
         validate_package(copy.deepcopy(pkg))
-        operands: tuple[Any, ...] = ([], {}, 7, 1.5, None, True, "f64_low")
+        operands: tuple[Any, ...] = ([], {}, 7, 1.5, None, True)
         for operand in operands:
             with self.subTest(operand=operand):
                 bad = copy.deepcopy(pkg)
                 bad["sites"][0]["operand"] = operand
-                with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.operand: Unknown operand "):
+                with self.assertRaisesRegex(
+                        EnhancementPackageError,
+                        rf"^sites\[0\]\.operand: operand must be a string, got {type(operand).__name__}\Z"):
                     validate_package(bad)
+        bad = copy.deepcopy(pkg)
+        bad["sites"][0]["operand"] = "f64_low"
+        with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.operand: Unknown operand 'f64_low'; "):
+            validate_package(bad)
+        # A list nested 20000 deep (its repr raises RecursionError) or 5000 long is refused by its type
+        # name through load_and_validate_package(), with a short message that does not echo it.
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(operand=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][0]["operand"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "sites[0].operand: operand must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
 
     def test_launch_velocity_matches_the_30hz_arc_every_second_update(self) -> None:
         """v0' = v0/2 + g/8 with g' = g/4 puts a semi-implicit Euler arc on the same points."""
@@ -9746,6 +9814,23 @@ class TestFormatVersion2(unittest.TestCase):
         del racer["logic"]["intervals"][0]["boundary"]
         racer["tier"] = "scaffold"
         validate_package(racer)
+
+    def test_a_site_operand_of_another_json_type_is_refused_by_name_on_the_version_1_view(self) -> None:
+        """A version 2 site reaches the version 1 operand rule through its version 1 view (#3521)."""
+        pkg = self._towers()
+        self.assertEqual(pkg["sites"][1]["id"], "S1")
+        operands: tuple[Any, ...] = ([], {}, 7, None, True)
+        for operand in operands:
+            with self.subTest(operand=operand):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][1]["operand"] = operand
+                self._refused(bad, rf"^sites\[1\]\.operand: operand must be a string, got {type(operand).__name__}\Z")
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(operand=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["sites"][1]["operand"] = _RAW_VALUE
+                self.assertEqual(_refusal_of_raw_value(self, bad, raw),
+                                 "sites[1].operand: operand must be a string, got list")
 
     def test_a_version_this_build_does_not_know_is_refused_with_the_sentence(self) -> None:
         for version in (3, 0, -1, True, "2", 2.0, None):

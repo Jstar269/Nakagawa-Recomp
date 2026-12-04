@@ -1090,8 +1090,11 @@ def _validate_site_extras(site: Mapping[str, Any], path: str) -> None:
     elif "arguments" in site:
         fail(f"{path}.arguments", "arguments belongs only to argument_x2")
     if "operand" in site:
-        if not isinstance(site["operand"], str) or site["operand"] not in SITE_OPERANDS:
-            fail(f"{path}.operand", f"Unknown operand {site['operand']!r}; must be one of {sorted(SITE_OPERANDS)}")
+        operand = site["operand"]
+        if not isinstance(operand, str):
+            fail(f"{path}.operand", f"operand must be a string, got {type(operand).__name__}")
+        if operand not in SITE_OPERANDS:
+            fail(f"{path}.operand", f"Unknown operand {operand!r}; must be one of {sorted(SITE_OPERANDS)}")
         if site["word_count"] != 1:
             fail(f"{path}.operand", "operand f64_high names one lui word")
     if transform == "launch_velocity_x0.5":
@@ -1360,8 +1363,12 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
         if key in seen_files:
             fail(path, f"duplicate data file {file_path!r} with the same sha256")
         seen_files.add(key)
-        if not isinstance(entry["format"], str) or entry["format"] not in DATA_FILE_FORMATS:
-            fail(f"{path}.format", f"Unknown data file format {entry['format']!r}; must be one of {sorted(DATA_FILE_FORMATS)}")
+        file_format = entry["format"]
+        if not isinstance(file_format, str):
+            fail(f"{path}.format", f"format must be a string, got {type(file_format).__name__}")
+        if file_format not in DATA_FILE_FORMATS:
+            fail(f"{path}.format",
+                 f"Unknown data file format {file_format!r}; must be one of {sorted(DATA_FILE_FORMATS)}")
         header_row = _check_int(entry["header_row"], f"{path}.header_row", 0, CSV_HEADER_ROW_MAX)
         first_data_row = _check_int(entry["first_data_row"], f"{path}.first_data_row", 1, CSV_FIRST_DATA_ROW_MAX)
         if first_data_row <= header_row:
@@ -1389,7 +1396,9 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                      f"Transform {transform!r} has no data rescale; must be one of {sorted(DATA_TRANSFORMS)}")
             if rng_unmodified and transform == "probability_per_update_x0.5":
                 fail(f"{cpath}.transform", "probability rescaling requires an RNG policy other than 'unmodified'")
-            if "type" in cell and (not isinstance(cell["type"], str) or cell["type"] not in DATA_TYPES):
+            if "type" in cell and not isinstance(cell["type"], str):
+                fail(f"{cpath}.type", f"type must be a string, got {type(cell['type']).__name__}")
+            if "type" in cell and cell["type"] not in DATA_TYPES:
                 fail(f"{cpath}.type", f"Unknown data type {cell['type']!r}; must be one of {sorted(DATA_TYPES)}")
             if "rows" in cell:
                 rows = cell["rows"]
