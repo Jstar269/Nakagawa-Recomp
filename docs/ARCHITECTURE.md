@@ -754,7 +754,15 @@ drains it:
 Each drained body may record the next transfer, so a loop of tail transfers runs in constant host
 stack. A transfer to a computed target is one dispatch (`dispatch_tail_step`). That dispatch runs
 the direct transfers that follow it and handles the exception and ERET flow they raise. It hands
-only the next computed transfer back to the enclosing drain.
+only the next computed transfer back to the enclosing drain. One computed transfer is a return,
+not a dispatch: a jump onto the resume PC of a live linked call, with `$sp` exactly that call's
+entry `$sp`, as a swapcontext-style switch ends with `jr $a1`. It ends the drain as that call's
+return (`sr_aot_return_boundary_capture_tail_return`), and the call site's end check unwinds the
+frames in between. Only the innermost live call with that resume PC counts, and never past a
+dispatch-owned call or a callback or interrupt floor. A linked call the interpreter makes from a
+TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
+can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
+of `$sp`, in generated code and in the interpreter alike.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
