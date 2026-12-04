@@ -191,6 +191,24 @@ extern int g_ace_on;   /* the run's switch: 1 only after a valid line with Ace o
  * Returns g_ace_on. ace_init_spec initializes a given line without reading the environment.
  * A retired variable that is set (ace_retired_env) stops the run first: the named line and exit 1. */
 int ace_init_from_env(void);
+/* ---- Nakagawa Lite (#3492) ------------------------------------------------------------------ */
+
+/* A Lite build (SR_LITE_PROFILE, `make LITE_PROFILE=1`) is one game whose settings are fixed when
+ * it is built: Authentic play at native resolution, as the player's launcher exports it for an
+ * Authentic launch (src/core/nk_launch.c), with no launcher to export it. The fixed settings are a
+ * table of variable names and values; "" means exported empty, which every reader takes as unset,
+ * and each reader takes an unset variable as the table's value.
+ * ace_lite_fixed_* read the table: its size, and the name and value of entry i (NULL past the end). */
+size_t ace_lite_fixed_count(void);
+const char *ace_lite_fixed_name(size_t i);
+const char *ace_lite_fixed_value(size_t i);
+/* Sets every fixed variable to its value, in this process, before anything reads one. Each that
+ * the environment set to another value is named on its own "LITE_PROFILE: <name> ignored"
+ * line (never its value, which may be a private path); then one "LITE_PROFILE: on" line. Returns
+ * how many inherited values it replaced, or -1 when the host refused to set one, after a
+ * "LITE_PROFILE: refused" line naming it; the caller stops the run then. */
+int ace_lite_profile_apply(void);
+
 /* SR_GLYPHS (its value, NULL or "" for unset) once switched sharp game text; the launch line's glyphs
  * key replaced it. Returns 1 and writes the line that names the key to `why` when it is set, else 0. */
 int ace_retired_env(const char *glyphs, char *why, size_t why_cap);
