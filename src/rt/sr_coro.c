@@ -1095,7 +1095,21 @@ void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
          * s_main->sp, and nothing runs below it until it resumes, which cannot happen during
          * fn (fn does not switch). */
         uintptr_t top = ((uintptr_t)s_main->sp - SR_CORO_THREAD_CALL_GAP) & ~(uintptr_t)15u;
-        if (s_on_main_call) { fn(arg); return; }
+        /* A call made from inside one is already on the thread stack and runs in place. The
+         * flag alone does not decide it: a call that left without returning (a longjmp out of
+         * fn, which the contract forbids) would leave it set, and every later call from a
+         * coroutine would then run on the coroutine's stack, the abort this function prevents.
+         * So the call must also be running off the coroutine's own stack; a flag still set
+         * there is stale, is reported by name, and the call switches as usual. */
+        const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+        const int on_own_stack = s_current->stack &&
+            here - (uintptr_t)s_current->stack < s_current->stack_size;
+        if (s_on_main_call && !on_own_stack) { fn(arg); return; }
+        if (s_on_main_call) {
+            fprintf(stderr, "sr_coro: THREAD_STACK_CALL_FLAG_STALE: an earlier thread-stack call "
+                            "left without returning; this call is moved to the thread stack\n");
+            s_on_main_call = 0;
+        }
 #if defined(__3DS__)
         if ((uintptr_t)s_main->sp < (uintptr_t)s_main->stack + SR_CORO_THREAD_CALL_GAP ||
             top - (uintptr_t)s_main->stack < SR_CTR_MAIN_CALL_HEADROOM) {

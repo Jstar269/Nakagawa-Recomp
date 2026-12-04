@@ -200,7 +200,8 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 
 class AndroidAppContractTests(unittest.TestCase):
     # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
-    # polls the input and haptic devices, the text input shows the system keyboard, and window
+    # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
+    # manager, the text input shows the system keyboard, and window
     # and subsystem teardown and the pointer grab call the activity. SDL_SetWindowFullscreen
     # would too, but the presenter refuses a fullscreen change on Android before SDL
     # (sdl3vk_fullscreen), and the window is made full screen by the activity.
@@ -209,6 +210,7 @@ class AndroidAppContractTests(unittest.TestCase):
         "SDL_StartTextInput", "SDL_StopTextInput", "SDL_SetWindowRelativeMouseMode",
         "SDL_DestroyWindow", "SDL_QuitSubSystem", "SDL_Quit", "SDL_Init", "SDL_InitSubSystem",
         "SDL_CreateWindow", "SDL_CreateWindowWithProperties", "SDL_RumbleGamepad",
+        "SDL_OpenGamepad", "SDL_CloseGamepad",
         "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
         "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
         "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
@@ -509,7 +511,7 @@ class AndroidAppContractTests(unittest.TestCase):
             process = subprocess.Popen([str(program), "import"], env=env)
             self.assertEqual(process.wait(timeout=60), 7)
             self.assertEqual((work / "trace").read_text(encoding="utf-8"),
-                             f"import startup-app={app} shutdown(no-exit-file) ")
+                             f"import startup-app={app} [] shutdown(no-exit-file) ")
             self.assertEqual(pid_file.read_text(encoding="utf-8"), f"{process.pid}\n")
             self.assertEqual(exit_file.read_text(encoding="utf-8"), "7\n")
 

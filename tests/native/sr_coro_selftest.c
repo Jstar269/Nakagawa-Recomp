@@ -14,6 +14,8 @@
 #include <string.h>
 #if !defined(_WIN32)
 #include <fenv.h>
+#include <signal.h>
+#include <unistd.h>
 #endif
 
 #if defined(_WIN32)
@@ -109,6 +111,15 @@ static void nested_outer_probe(void *arg) {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RING_NOINLINE __attribute__((noinline))
+/* A thread-stack call that leaves without returning (a longjmp out of fn, which the contract
+ * forbids) must not make the next call from a coroutine run on the coroutine's own stack. The
+ * GCC builtins jump back without glibc's longjmp checks, which refuse a jump between stacks. */
+#define RING_ESCAPE_TEST 1
+static void *s_escape[5];
+static void escaping_probe(void *arg) {
+    (void)arg;
+    __builtin_longjmp(s_escape, 1);
+}
 #else
 #define RING_NOINLINE
 #endif
@@ -215,6 +226,21 @@ static void ring_body(void *arg) {
             b->thread_call_ok = 0;
         }
     }
+#if defined(RING_ESCAPE_TEST)
+    {
+        if (__builtin_setjmp(s_escape) == 0) sr_coro_call_on_thread_stack(escaping_probe, NULL);
+        ThreadCallProbe probe = {0u, 0u};
+        sr_coro_call_on_thread_stack(thread_call_probe, &probe);
+        int on_thread = probe.frame >= s_thread_stack_low && probe.frame < s_thread_stack_top;
+        int on_coro = probe.frame < top && probe.frame > top - SR_GUEST_CORO_STACK_SIZE;
+        if (!(probe.value == 0x5eedu && sr_coro_current() == b->self &&
+              (sr_coro_thread_stack_calls_switch() ? on_thread : on_coro))) {
+            fprintf(stderr, "sr_coro thread-stack call after one that escaped: on_thread=%d on_coro=%d\n",
+                    on_thread, on_coro);
+            b->thread_call_ok = 0;
+        }
+    }
+#endif
     for (;;) {
         ring_fill_noise(b, b->rounds);
         b->total += ring_recurse(b, b->depth, b->rounds, 1);
@@ -308,7 +334,40 @@ static int ring_selftest(SrCoro *main_coro) {
 }
 
 
+#if !defined(_WIN32)
+/* A thread-stack call that overwrites the frames of the call it runs inside does not return: it
+ * loops or jumps into stale frames. The limit turns that into a named failure, not a job that
+ * hangs until CI kills it. The handler runs on its own stack, as the hung one may be damaged. */
+#define CORO_SELFTEST_LIMIT_SECONDS 120u
+static void coro_selftest_timed_out(int sig) {
+    static const char text[] = "coro selftest: TIMED OUT: a thread-stack call did not return "
+                               "(a nested call overwrote the outer call's frames?)\n";
+    (void)sig;
+    (void)!write(2, text, sizeof text - 1u);
+    _exit(1);
+}
+
+static void coro_selftest_arm_limit(void) {
+    static unsigned char alt[64u * 1024u];
+    stack_t ss;
+    struct sigaction sa;
+    memset(&ss, 0, sizeof ss);
+    ss.ss_sp = alt;
+    ss.ss_size = sizeof alt;
+    (void)sigaltstack(&ss, NULL);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = coro_selftest_timed_out;
+    sa.sa_flags = SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGALRM, &sa, NULL);
+    alarm(CORO_SELFTEST_LIMIT_SECONDS);
+}
+#endif
+
 int main(void) {
+#if !defined(_WIN32)
+    coro_selftest_arm_limit();
+#endif
     SrCoro *main_coro = sr_coro_main();
     if (!main_coro) {
         fprintf(stderr, "coro selftest: initial adoption failed\n");

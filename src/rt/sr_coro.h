@@ -101,8 +101,9 @@ int sr_coro_stack_top(uintptr_t *top_out);
  * thread, and a coroutine's mmap'ed stack does not, so SDL calls that reach Java (event pumping,
  * device polling, the text input, window and audio teardown) raise StackOverflowError from a
  * guest coroutine. SDL does not check for it, so the error stays pending and the next JNI call
- * the thread makes aborts the process (CheckJNI). fn must not switch coroutines. A call made
- * from inside fn is already on the thread stack and runs in place. Called from the main
+ * the thread makes aborts the process (CheckJNI). fn must not switch coroutines and must
+ * return (no longjmp out of it). A call made from inside fn is already on the thread stack and
+ * runs in place; one made on a coroutine's own stack always switches. Called from the main
  * coroutine, or on a backend whose coroutines need no such care (Win32 fibers, ucontext), it
  * calls fn(arg) directly. */
 void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg);
