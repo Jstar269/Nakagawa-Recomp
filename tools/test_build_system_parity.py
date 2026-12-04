@@ -1044,7 +1044,8 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
 
     def test_recipe_variant_count_names_a_missing_recipe(self) -> None:
         """A counted target with no recipe is None (a named failure above), not a bare ``str.index`` error."""
-        makefile = "a-mutants:\n\t@for m in 1 2 \\\n\t\t3; do echo $$m; done\n\nb-mutants:\n\t@echo none\n"
+        continued = "\\" + "\n"  # a backslash continuation, as the twin target's list has
+        makefile = f"a-mutants:\n\t@for m in 1 2 {continued}\t\t3; do echo $$m; done\n\nb-mutants:\n\t@echo none\n"
         self.assertEqual(_recipe_variant_count(makefile, "a-mutants"), 3)
         self.assertIsNone(_recipe_variant_count(makefile, "b-mutants"))
         self.assertIsNone(_recipe_variant_count(makefile, "c-mutants"))
