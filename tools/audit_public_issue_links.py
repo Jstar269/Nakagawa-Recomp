@@ -21,13 +21,17 @@ The audit checks:
 Historical evidence documents may intentionally preserve pre-export tracker numbers. A 404 in
 one of those documents is reported as historical evidence rather than silently reclassified as a
 current public issue. If the sanitized public tracker has reused the number, the historical live
-URL fails closed instead of linking readers to an unrelated object. ``--strict`` additionally
-fails when the live GitHub query itself cannot run.
+URL fails closed instead of linking readers to an unrelated object. A live URL in such a
+document is accepted only when Git shows its line was committed after the public item was
+created: the author could then have meant that item, so it is no reused pre-export number. A line
+Git cannot date (uncommitted, in a root or shallow-clone boundary commit, or no Git) stays a
+collision. ``--strict`` additionally fails when the live GitHub query itself cannot run.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import pathlib
@@ -192,6 +196,7 @@ def fetch_public_issues_map() -> dict[int, dict] | None:
                 "type": "PR" if is_pr else "Issue",
                 "state": item["state"],
                 "merged_at": pull_meta.get("merged_at") if is_pr else None,
+                "created_at": item.get("created_at"),
                 "title": item["title"],
                 "url": item["html_url"],
             }
@@ -208,6 +213,60 @@ def fetch_public_issues_map() -> dict[int, dict] | None:
             )
 
     return issues_map
+
+
+def _parse_timestamp(value: object) -> datetime.datetime | None:
+    """Parse a GitHub ISO 8601 timestamp such as ``2026-11-30T16:47:31Z``, or return None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def line_committed_at(repo_root: pathlib.Path, rel: str, line: int) -> datetime.datetime | None:
+    """Return when Git first committed the current text of a line, or None if it cannot say.
+
+    None covers an uncommitted line, a line in a boundary commit (the root commit, or the
+    oldest commit of a shallow clone, which would otherwise date every line as recent), and
+    any Git failure. Callers treat None as "not known to postdate anything".
+    """
+    try:
+        res = subprocess.run(
+            ["git", "blame", "--porcelain", "-L", f"{line},{line}", "--", rel],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = res.stdout.splitlines()
+    if not lines or set(lines[0].split(" ", 1)[0]) <= {"0"}:
+        return None
+    if "boundary" in lines:
+        return None
+    for entry in lines:
+        if entry.startswith("committer-time "):
+            try:
+                return datetime.datetime.fromtimestamp(
+                    int(entry.split(" ", 1)[1]), datetime.timezone.utc
+                )
+            except ValueError:
+                return None
+    return None
+
+
+def _written_after_item_existed(
+    repo_root: pathlib.Path, rel: str, line: int, obj: dict
+) -> bool:
+    """True when Git shows the line was committed after the public item was created."""
+    created = _parse_timestamp(obj.get("created_at"))
+    if created is None:
+        return False
+    committed = line_committed_at(repo_root, rel, line)
+    return committed is not None and committed > created
 
 
 def _next_link(headers) -> str | None:
@@ -481,7 +540,9 @@ def audit_markdown_files(
                     continue
 
                 obj = issues_map[num]
-                if is_historical_doc:
+                if is_historical_doc and not _written_after_item_existed(
+                    repo_root, rel, idx, obj
+                ):
                     findings.append(
                         (
                             rel,
@@ -490,7 +551,8 @@ def audit_markdown_files(
                             (
                                 f"HISTORICAL NUMBER COLLISION: #{num} now resolves to "
                                 f"public {obj['type']} ({obj['title']}); preserve the old "
-                                "number as plain historical text instead of a live URL"
+                                "number as plain historical text instead of a live URL "
+                                "(a line committed after the item was created is accepted)"
                             ),
                             False,
                         )

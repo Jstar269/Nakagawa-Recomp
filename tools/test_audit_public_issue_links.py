@@ -3,8 +3,11 @@
 
 """Deterministic offline unit tests for tools/audit_public_issue_links.py."""
 
+import datetime
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +24,7 @@ from tools.audit_public_issue_links import (
     audit_markdown_files,
     fetch_public_issues_map,
     get_tracked_markdown_files,
+    line_committed_at,
     main,
     status_findings,
 )
@@ -139,6 +143,110 @@ class TestAuditPublicIssueLinks(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertFalse(findings[0][4])
         self.assertIn("HISTORICAL NUMBER COLLISION", findings[0][3])
+
+    def _historical_link_doc(self, url_type: str = "pull") -> None:
+        doc = self.repo_path / "docs" / "HARDWARE_ORACLE.md"
+        doc.parent.mkdir()
+        doc.write_text(
+            f"Run report https://github.com/Jstar269/Nakagawa-Recomp/{url_type}/3370\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _created_pr(created_at: str | None) -> dict:
+        return {
+            3370: {
+                "number": 3370,
+                "is_pr": True,
+                "type": "PR",
+                "state": "closed",
+                "merged_at": None,
+                "created_at": created_at,
+                "title": "PSP oracle run",
+                "url": "",
+            }
+        }
+
+    def test_historical_link_written_after_the_public_item_existed_passes(self) -> None:
+        # Issue #3702: a link committed after pull request 3370 was created cannot be a reused
+        # pre-export number, so the historical-evidence document may keep it live.
+        self._historical_link_doc()
+        committed = datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc)
+        with patch("tools.audit_public_issue_links.line_committed_at", return_value=committed):
+            findings = audit_markdown_files(self.repo_path, self._created_pr("2026-11-30T16:47:31Z"))
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0][4])
+        self.assertIn("LIVE PUBLIC PR", findings[0][3])
+
+    def test_historical_link_older_than_the_public_item_still_collides(self) -> None:
+        self._historical_link_doc()
+        committed = datetime.datetime(2026, 8, 12, tzinfo=datetime.timezone.utc)
+        with patch("tools.audit_public_issue_links.line_committed_at", return_value=committed):
+            findings = audit_markdown_files(self.repo_path, self._created_pr("2026-11-30T16:47:31Z"))
+        self.assertEqual(len(findings), 1)
+        self.assertFalse(findings[0][4])
+        self.assertIn("HISTORICAL NUMBER COLLISION", findings[0][3])
+
+    def test_historical_link_with_an_unknown_date_still_collides(self) -> None:
+        # No commit date (uncommitted, boundary commit, no Git) or no creation date fails closed.
+        self._historical_link_doc()
+        for created_at, committed in (
+            ("2026-11-30T16:47:31Z", None),
+            (None, datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc)),
+            ("not a date", datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc)),
+        ):
+            with self.subTest(created_at=created_at, committed=committed):
+                with patch(
+                    "tools.audit_public_issue_links.line_committed_at", return_value=committed
+                ):
+                    findings = audit_markdown_files(self.repo_path, self._created_pr(created_at))
+                self.assertEqual(len(findings), 1)
+                self.assertFalse(findings[0][4])
+                self.assertIn("HISTORICAL NUMBER COLLISION", findings[0][3])
+
+    def test_historical_link_written_later_keeps_the_type_check(self) -> None:
+        self._historical_link_doc("issues")
+        committed = datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc)
+        with patch("tools.audit_public_issue_links.line_committed_at", return_value=committed):
+            findings = audit_markdown_files(self.repo_path, self._created_pr("2026-11-30T16:47:31Z"))
+        self.assertEqual(len(findings), 1)
+        self.assertFalse(findings[0][4])
+        self.assertIn("TYPE MISMATCH", findings[0][3])
+
+    def test_line_committed_at_dates_only_lines_after_the_boundary_commit(self) -> None:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+
+        def git(*args: str, when: str | None = None) -> None:
+            run_env = dict(env)
+            if when:
+                run_env["GIT_COMMITTER_DATE"] = when
+                run_env["GIT_AUTHOR_DATE"] = when
+            subprocess.run(
+                ["git", *args], cwd=self.repo_path, env=run_env, check=True, capture_output=True
+            )
+
+        doc = self.repo_path / "doc.md"
+        git("init", "-q")
+        doc.write_text("root line\n", encoding="utf-8")
+        git("add", "doc.md")
+        git("commit", "-q", "-m", "root", when="2026-08-12T00:00:00+0000")
+        doc.write_text("root line\nlater line\n", encoding="utf-8")
+        git("commit", "-q", "-a", "-m", "later", when="2026-12-02T00:00:00+0000")
+        doc.write_text("root line\nlater line\nuncommitted line\n", encoding="utf-8")
+
+        self.assertIsNone(line_committed_at(self.repo_path, "doc.md", 1))
+        self.assertEqual(
+            line_committed_at(self.repo_path, "doc.md", 2),
+            datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc),
+        )
+        self.assertIsNone(line_committed_at(self.repo_path, "doc.md", 3))
+        self.assertIsNone(line_committed_at(self.repo_path, "missing.md", 1))
 
     def test_shorthand_dead_number_in_current_doc_fails(self) -> None:
         doc = self.repo_path / "NOTICE.md"
