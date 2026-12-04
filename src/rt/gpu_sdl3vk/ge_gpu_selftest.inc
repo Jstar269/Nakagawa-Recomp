@@ -18760,9 +18760,15 @@ static int coherence_run_batch_state_elision(void) {
 #define AUD_VTX  0x00104800u
 #define AUD_X    0x00020000u   /* VRAM offsets: 8888 targets of stride 512 (0x88000 bytes) */
 #define AUD_M    0x000B0000u
-#define AUD_FILL 0x00140000u   /* six 8888 targets of stride 128, 0x11000 bytes apart */
+/* MAX_TGT - 2 8888 targets of stride 128, 0x4000 bytes (32 rows) apart: with X and M they fill
+ * every slot, so the next new framebuffer takes the LRU one, X. */
+#define AUD_FILL 0x00140000u
+#define AUD_FILL_N ((uint32_t)MAX_TGT - 2u)
+#define AUD_FILL_STEP 0x4000u
+#define AUD_FILL_END (AUD_FILL + (AUD_FILL_N - 1u) * AUD_FILL_STEP + 128u * 4u * FB_H)
 #define AUD_NEW  0x001B0000u   /* 8888, stride 128 */
 #define AUD_Z    0x001E0000u   /* the list's depth buffer: stride 128, below the end of VRAM */
+_Static_assert(AUD_FILL_END <= AUD_NEW, "target-evict-pending's filler targets end below AUD_NEW");
 
 static int coherence_run_tex_evict_fail(void) {
     const char *name = "tex-evict-fail";
@@ -18910,8 +18916,8 @@ static void aud_rtt_list(void) {
     #undef DL_EMIT
 }
 
-/* One sub-cell of target-evict-pending: `restride` re-makes X at stride 256, else six more
- * targets fill the slots and a new framebuffer takes X's (the LRU one). */
+/* One sub-cell of target-evict-pending: `restride` re-makes X at stride 256, else MAX_TGT - 2
+ * more targets fill the slots and a new framebuffer takes X's (the LRU one). */
 static int aud_target_evict_one(int restride) {
     const char *name = "target-evict-pending";
     const char *what = restride ? "X re-made at another stride" : "X taken as the LRU slot";
@@ -18920,12 +18926,12 @@ static int aud_target_evict_one(int restride) {
     coherence_reset_depths();
     coherence_fill_raw((uint8_t *)SR_HOST(0x04000000u | AUD_X), 512u * FB_H, 4u, xcol);
     memset(SR_HOST(mbase), 0, 512u * FB_H * 4u);
-    memset(SR_HOST(0x04000000u | AUD_FILL), 0, 6u * 0x11000u);
+    memset(SR_HOST(0x04000000u | AUD_FILL), 0, AUD_FILL_END - AUD_FILL);
     memset(SR_HOST(0x04000000u | AUD_NEW), 0, 128u * FB_H * 4u);
     Target *x = target_color_acquire(AUD_X, 512u, 3u, 1);
     int ok = x && x->gpu_valid;
-    for (uint32_t k = 0; ok && !restride && k < 6u; k++) {
-        Target *f = target_color_acquire(AUD_FILL + k * 0x11000u, 128u, 3u, 1);
+    for (uint32_t k = 0; ok && !restride && k < AUD_FILL_N; k++) {
+        Target *f = target_color_acquire(AUD_FILL + k * AUD_FILL_STEP, 128u, 3u, 1);
         ok = f && f->gpu_valid;
     }
     if (!ok) {
@@ -19243,8 +19249,10 @@ static int coherence_run_submit_fail(void) {
  * address bits: 0x08640000 at width 64 and 0x08440000 at width 96) get an entry each. Failing
  * before: the second updated the first's entry in place, which kept the first's address and
  * source ranges, so CPU writes to the second were watched at the first's bytes. */
-#define AUD2_T0  0x00040000u   /* target-keep-unsynced: nine 8888 targets of stride 128 */
-#define AUD2_TSZ 0x00022000u
+#define AUD2_T0  0x00040000u   /* target-keep-unsynced: MAX_TGT + 1 8888 targets of stride 64 */
+#define AUD2_STRIDE 64u
+#define AUD2_TSZ (AUD2_STRIDE * 4u * FB_H)
+_Static_assert(AUD2_T0 + (MAX_TGT + 1u) * AUD2_TSZ <= GEGPU_VRAM_BYTES, "target-keep-unsynced fits in VRAM");
 
 static int aud2_keep_one(int restride) {
     const char *name = "target-keep-unsynced";
@@ -19252,10 +19260,10 @@ static int aud2_keep_one(int restride) {
     const uint32_t xfba = AUD2_T0, nfba = AUD2_T0 + (uint32_t)MAX_TGT * AUD2_TSZ;
     coherence_reset_targets();
     memset(SR_HOST(0x04000000u | AUD2_T0), 0, ((uint32_t)MAX_TGT + 1u) * AUD2_TSZ);
-    Target *x = target_color_acquire(xfba, 128u, 3u, 1);
+    Target *x = target_color_acquire(xfba, AUD2_STRIDE, 3u, 1);
     int ok = x && x->gpu_valid;
     for (uint32_t k = 1; ok && !restride && k < (uint32_t)MAX_TGT; k++) {
-        Target *f = target_color_acquire(AUD2_T0 + k * AUD2_TSZ, 128u, 3u, 1);
+        Target *f = target_color_acquire(AUD2_T0 + k * AUD2_TSZ, AUD2_STRIDE, 3u, 1);
         ok = f && f->gpu_valid;
     }
     if (!ok) {
@@ -19267,10 +19275,10 @@ static int aud2_keep_one(int restride) {
     const VkImage ximg = x->img;
     (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
     s_cmd_failed = 1;   /* the readback cannot record */
-    Target *n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, 128u, 3u, 0);
+    Target *n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, AUD2_STRIDE, 3u, 0);
     s_cmd_failed = 0;
     const Target *kept = target_find_by_fba(xfba);
-    if (n || !kept || kept->img != ximg || kept->stride != 128u || !kept->gpu_valid ||
+    if (n || !kept || kept->img != ximg || kept->stride != AUD2_STRIDE || !kept->gpu_valid ||
         kept->clean_gen == kept->render_gen) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s, its readback failing: new target made=%d, "
                 "kept=%d%s\n", name, what, n != NULL, kept && kept->img == ximg && kept->gpu_valid,
@@ -19278,7 +19286,7 @@ static int aud2_keep_one(int restride) {
         coherence_reset_targets();
         return 0;
     }
-    n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, 128u, 3u, 0);
+    n = restride ? target_color_acquire(xfba, 256u, 3u, 0) : target_color_acquire(nfba, AUD2_STRIDE, 3u, 0);
     if (!n || (restride ? n->stride != 256u : target_find_by_fba(xfba) != NULL)) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s, its readback working again: the new target "
                 "was not made in its place\n", name, what);
@@ -19564,6 +19572,551 @@ static int coherence_run_target_fail_handover(void) {
     return 1;
 }
 
+/* target-near-vram-end: a colour buffer whose base is too near the end of VRAM for 272 rows of its
+ * stride (LittleBigPlanet's tile atlas: 8888, stride 512, base 0x198000, 208 rows from the end). A
+ * primitive whose scissor keeps it inside those rows is drawn on the GPU into a target that holds
+ * them, and reads back to the same guest pixels ge.c writes; the rest of VRAM is untouched. One
+ * whose scissor reaches past them stays on ge.c. Failing before: no target could be made there, so
+ * every primitive went to ge.c (target_failed_fallback), each one flushing the GPU's batches. */
+static int coherence_run_target_near_vram_end(void) {
+    const char *name = "target-near-vram-end";
+    const uint32_t fba = 0x00198000u, base = 0x04000000u | fba, stride = 512u, fmt = 3u;
+    const uint32_t rows = (GEGPU_VRAM_BYTES - fba) / (stride * 4u);   /* 208 */
+    const uint32_t g0 = 0x10203040u, pixel = coherence_gbatch(fmt);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    coherence_fill_raw((uint8_t *)SR_HOST(base), stride * rows, 4u, g0);
+    GeState saved = *s_ge;
+    const unsigned long past0 = s_cnt_past_vram_end, failed0 = s_cnt_target_failed;
+    int ok = coherence_queue_g1_batch(base, stride, fmt) == 0;   /* scissor to row 271: ge.c draws */
+    /* counted as a draw past the end of VRAM, not as a target that could not be made */
+    const unsigned long past = s_cnt_past_vram_end - past0, failed = s_cnt_target_failed - failed0;
+    ok = ok && past == 1u && failed == 0u;
+    const int past_end_on_cpu = ok;
+    s_ge->scis_y2 = (int)rows - 1;
+    const uint32_t rgba = fb_unpack(pixel, fmt);
+    GeVtx p0 = { 10.0f, 10.0f, 1.0f, 1.0f, 0, 0, 1.0f,
+                 (int)(rgba & 0xffu), (int)((rgba >> 8) & 0xffu), (int)((rgba >> 16) & 0xffu), (int)(rgba >> 24) };
+    GeVtx p1 = p0;
+    p1.x = 20.0f; p1.y = 20.0f;
+    const int hook = hook_sprite(&p0, &p1, 0);
+    Target *t = target_find_by_fba(fba);
+    ok = ok && hook == 1 && t && target_containing(fba + 100u * stride * 4u) == t &&
+         submit_pending();
+    /* the drawn box reads back as ge.c draws it, and every other row inside VRAM is guest VRAM */
+    const uint32_t in = MEM_R32(base + (15u * stride + 15u) * 4u);
+    const uint32_t beside = MEM_R32(base + (15u * stride + 20u) * 4u);
+    const uint32_t last = MEM_R32(base + ((rows - 1u) * stride + stride - 1u) * 4u);
+    ok = ok && in == pixel && beside == g0 && last == g0;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a draw at VRAM offset 0x%06x: past-end scissor on "
+                "ge.c=%d (counted past-vram-end %lu, target-failed %lu; want 1, 0), scissor inside the %u "
+                "rows: hook=%d (want 1, the GPU draws), pixel 0x%08x (want 0x%08x) beside 0x%08x last row "
+                "0x%08x (want 0x%08x)%s\n", name, fba, past_end_on_cpu, past, failed, rows, hook, in, pixel,
+                beside, last, g0,
+                hook == 0 ? " -- no target was made near the end of VRAM" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a draw inside the %u rows before the end of VRAM went to the GPU "
+           "and read back as ge.c draws it\n", name, rows);
+    return 1;
+}
+
+/* The near-end-* cases pin each bound a target near the end of VRAM keeps (target_rows): the same
+ * 8888 target as target-near-vram-end, 208 rows of a 512-pixel stride at VRAM offset 0x198000.
+ * Its rows past the end of VRAM would be guest addresses from 0x04200000 on, the first view of
+ * VRAM (sr_vram_cpu_address folds it onto the start of VRAM), so a sentinel there shows any
+ * access past the end. */
+#define NVE_FBA 0x00198000u
+#define NVE_STRIDE 512u
+#define NVE_ROWS ((GEGPU_VRAM_BYTES - NVE_FBA) / (NVE_STRIDE * 4u))
+#define NVE_ALIAS_BYTES 0x40000u       /* VRAM bytes the view of 64 rows past the end reaches */
+
+/* Whether the view of the rows past the end lies inside the first NVE_ALIAS_BYTES of VRAM. */
+static int nve_alias_inside(void) {
+    const uint8_t *vram0 = SR_HOST(0x04000000u);
+    for (uint32_t y = NVE_ROWS; y < FB_H; y++) {
+        const uint8_t *first = SR_HOST(0x04000000u + NVE_FBA + y * NVE_STRIDE * 4u);
+        const uint8_t *last = SR_HOST(0x04000000u + NVE_FBA + (y + 1u) * NVE_STRIDE * 4u - 1u);
+        if (first < vram0 || last >= vram0 + NVE_ALIAS_BYTES) return 0;
+    }
+    return 1;
+}
+
+/* Fills those bytes with `sentinel` and returns what they held (nve_restore puts it back). */
+static uint8_t *nve_sentinel(uint32_t sentinel) {
+    uint8_t *vram0 = SR_HOST(0x04000000u), *saved = (uint8_t *)malloc(NVE_ALIAS_BYTES);
+    if (!saved) return NULL;
+    memcpy(saved, vram0, NVE_ALIAS_BYTES);
+    coherence_fill_raw(vram0, NVE_ALIAS_BYTES / 4u, 4u, sentinel);
+    return saved;
+}
+
+static int nve_sentinel_kept(uint32_t sentinel) {
+    const uint8_t *vram0 = SR_HOST(0x04000000u);
+    for (uint32_t i = 0; i < NVE_ALIAS_BYTES; i += 4u) {
+        uint32_t v;
+        memcpy(&v, vram0 + i, 4u);
+        if (v != sentinel) return 0;
+    }
+    return 1;
+}
+
+static void nve_restore(uint8_t *saved) {
+    if (!saved) return;
+    memcpy(SR_HOST(0x04000000u), saved, NVE_ALIAS_BYTES);
+    free(saved);
+}
+
+/* A clear-mode box at (10,10)-(20,20) in the near-end target, scissored to its rows; returns
+ * hook_sprite's result (1: the GPU drew it). */
+static int nve_draw_box(void) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = 0x04000000u | NVE_FBA;
+    s_ge->fbw = NVE_STRIDE;
+    s_ge->fbfmt = 3u;
+    s_ge->zbp = 0x04080000u;
+    s_ge->zbw = NVE_STRIDE;
+    s_ge->scis_x2 = (int)FB_W - 1;
+    s_ge->scis_y2 = (int)NVE_ROWS - 1;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    const uint32_t rgba = fb_unpack(coherence_gbatch(3u), 3u);
+    GeVtx p0 = { 10.0f, 10.0f, 1.0f, 1.0f, 0, 0, 1.0f,
+                 (int)(rgba & 0xffu), (int)((rgba >> 8) & 0xffu), (int)((rgba >> 16) & 0xffu), (int)(rgba >> 24) };
+    GeVtx p1 = p0;
+    p1.x = 20.0f; p1.y = 20.0f;
+    return hook_sprite(&p0, &p1, 0);
+}
+
+/* near-end-upload-clip: seeding the target from guest VRAM (target_upload) reads only its rows
+ * inside VRAM; the image's rows below them are 0, not the bytes past the end. Failing without
+ * the clip: the image's rows 208-271 hold the sentinel the view past the end reads. */
+static int coherence_run_near_end_upload_clip(void) {
+    const char *name = "near-end-upload-clip";
+    const uint32_t base = 0x04000000u | NVE_FBA, g0 = coherence_g0(3u), sentinel = 0x5a6b7c8du;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!nve_alias_inside()) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the view past the end of VRAM is not where this "
+                "case puts its sentinel\n", name);
+        return 0;
+    }
+    uint8_t *saved = nve_sentinel(sentinel);
+    uint32_t *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    coherence_fill_raw(SR_HOST(base), NVE_STRIDE * NVE_ROWS, 4u, g0);
+    Target *t = saved && dev ? target_color_acquire(NVE_FBA, NVE_STRIDE, 3u, 1) : NULL;
+    int ok = t && t->gpu_valid && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev);
+    const int read = ok;
+    uint32_t bx = 0, by = 0, got = 0, want = 0;
+    for (uint32_t y = 0; ok && y < SCL_H; y++) {
+        for (uint32_t x = 0; x < SCL_W; x++) {
+            want = y / (uint32_t)s_scale < NVE_ROWS ? fb_unpack(g0, 3u) : 0u;
+            if (dev[y * SCL_W + x] != want) { bx = x; by = y; got = dev[y * SCL_W + x]; ok = 0; break; }
+        }
+    }
+    coherence_reset_targets();
+    nve_restore(saved);
+    free(dev);
+    if (!ok) {
+        if (!read) fprintf(stderr, "gpu coherence selftest [%s]: FAIL the target could not be made or read\n", name);
+        else fprintf(stderr, "gpu coherence selftest [%s]: FAIL device pixel (%u,%u) = 0x%08x, want 0x%08x%s\n",
+                     name, bx, by, got, want, got == fb_unpack(sentinel, 3u) ? " -- the upload read past the "
+                     "end of VRAM" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s the upload filled the %u rows from guest VRAM and left the "
+           "rest 0\n", name, NVE_ROWS);
+    return 1;
+}
+
+/* near-end-readback-clamp: a write-back of all 272 rows (write_guest_fb) stops at the rows
+ * inside VRAM. Failing without the clamp: the sentinel past the end is overwritten. */
+static int coherence_run_near_end_readback_clamp(void) {
+    const char *name = "near-end-readback-clamp";
+    const uint32_t base = 0x04000000u | NVE_FBA, g0 = coherence_g0(3u), sentinel = 0x5a6b7c8du;
+    const uint32_t ink = 0xff336699u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!nve_alias_inside()) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the view past the end of VRAM is not where this "
+                "case puts its sentinel\n", name);
+        return 0;
+    }
+    const size_t words = (size_t)FB_H * readback_row_step() * SCL_W;
+    uint32_t *src = (uint32_t *)malloc(words * 4u);
+    uint8_t *saved = src ? nve_sentinel(sentinel) : NULL;
+    int wrote = 0, kept = 0;
+    uint32_t last = 0;
+    if (saved) {
+        for (size_t i = 0; i < words; i++) src[i] = ink;
+        coherence_fill_raw(SR_HOST(base), NVE_STRIDE * NVE_ROWS, 4u, g0);
+        wrote = write_guest_fb(src, NVE_FBA, NVE_STRIDE, 3u, 0, (int)FB_H);
+        last = MEM_R32(base + ((NVE_ROWS - 1u) * NVE_STRIDE + 7u) * 4u);
+        kept = nve_sentinel_kept(sentinel);
+    }
+    nve_restore(saved);
+    free(src);
+    if (!wrote || last != ink || !kept) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL write-back=%d last row inside VRAM 0x%08x (want "
+                "0x%08x), bytes past the end kept=%d (want 1)\n", name, wrote, last, ink, kept);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a 272-row write-back wrote the %u rows inside VRAM only\n",
+           name, NVE_ROWS);
+    return 1;
+}
+
+/* near-end-present: a display buffer at the near-end target is presented by the CPU from guest
+ * VRAM, once what the GPU drew is written back, since the image holds no rows past the end.
+ * Failing without that branch: it is presented from the image (GEGPU_PRESENT_SHOWN). */
+static int coherence_run_near_end_present(void) {
+    const char *name = "near-end-present";
+    const uint32_t base = 0x04000000u | NVE_FBA, g0 = coherence_g0(3u), box = coherence_gbatch(3u);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    coherence_fill_raw(SR_HOST(base), NVE_STRIDE * NVE_ROWS, 4u, g0);
+    GeState saved = *s_ge;
+    const int hook = nve_draw_box();
+    const int pr = gegpu_present(base, 3, NVE_STRIDE);
+    const uint32_t in = MEM_R32(base + (15u * NVE_STRIDE + 15u) * 4u);
+    /* Its write-back failing (no GPU work can be recorded): the box is only in the image, so the
+     * present says TARGET_FAILED, guest VRAM keeps its older pixels, and gui.c's guest sync for the
+     * frame (272 rows from the buffer, past the end of VRAM) fails, which declines the frame. */
+    coherence_reset_targets();
+    coherence_fill_raw(SR_HOST(base), NVE_STRIDE * NVE_ROWS, 4u, g0);
+    const int hook2 = nve_draw_box();
+    const int drained = submit_pending() && cmd_drain(GEGPU_BOUNDARY_LIFETIME);
+    s_cmd_failed = 1;
+    const int pr2 = gegpu_present(base, 3, NVE_STRIDE);
+    uint32_t kept = 0;
+    memcpy(&kept, SR_HOST(base + (15u * NVE_STRIDE + 15u) * 4u), 4u);
+    const GeGpuFbDescriptor frame = { base, 3u, NVE_STRIDE, 480u, FB_H };
+    const int sync2 = gegpu_sync_guest_fb(&frame);
+    s_cmd_failed = 0;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (hook != 1 || pr != GEGPU_PRESENT_NOT_RESIDENT || in != box) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL GPU box hook=%d (want 1), present=%d (want %d, the "
+                "CPU presents), box in guest VRAM 0x%08x (want 0x%08x)\n", name, hook, pr,
+                GEGPU_PRESENT_NOT_RESIDENT, in, box);
+        return 0;
+    }
+    if (hook2 != 1 || !drained || pr2 != GEGPU_PRESENT_TARGET_FAILED || kept != g0 || sync2 != GEGPU_SYNC_FAILED) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL its write-back failing: hook=%d drained=%d present=%d "
+                "(want %d) guest pixel 0x%08x (want 0x%08x, unchanged) guest sync=%d (want %d: the frame is "
+                "declined)\n", name, hook2, drained, pr2, GEGPU_PRESENT_TARGET_FAILED, kept, g0, sync2,
+                GEGPU_SYNC_FAILED);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s the near-end display buffer was written back and presented "
+           "from guest VRAM; a failed write-back said TARGET_FAILED and its frame is declined\n", name);
+    return 1;
+}
+
+/* near-end-transfer: a block transfer into the near-end target is copied on the GPU when its rows
+ * stay inside the target's rows, and by ge.c when one row passes them. Failing without the row
+ * bound: the GPU takes the second one. */
+static int coherence_run_near_end_transfer(void) {
+    const char *name = "near-end-transfer";
+    const uint32_t sfba = 0x00100000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    coherence_fill_raw(SR_HOST(0x04000000u | sfba), NVE_STRIDE * FB_H, 4u, coherence_g1(3u));
+    coherence_fill_raw(SR_HOST(0x04000000u | NVE_FBA), NVE_STRIDE * NVE_ROWS, 4u, coherence_g0(3u));
+    Target *a = target_color_acquire(sfba, NVE_STRIDE, 3u, 1);
+    Target *b = target_color_acquire(NVE_FBA, NVE_STRIDE, 3u, 1);
+    int inside = -1, past = -1;
+    if (a && b && a->gpu_valid && b->gpu_valid) {
+        GeState saved = *s_ge;
+        s_ge->xf_src = sfba; s_ge->xf_srcw = NVE_STRIDE | (0x04u << 16);
+        s_ge->xf_dst = NVE_FBA; s_ge->xf_dstw = NVE_STRIDE | (0x04u << 16);
+        s_ge->xf_spos = 0u;
+        s_ge->xf_size = 63u | (9u << 10);                       /* 64 x 10 */
+        s_ge->xf_dpos = (NVE_ROWS - 10u) << 10;                 /* the last 10 rows inside VRAM */
+        inside = hook_xfer(1u);
+        s_ge->xf_dpos = (NVE_ROWS - 9u) << 10;                  /* its last row is past the end */
+        past = hook_xfer(1u);
+        *s_ge = saved;
+    }
+    coherence_reset_targets();
+    if (inside != 1 || past != 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL transfer inside the %u rows took=%d (want 1), one "
+                "row past them took=%d (want 0, ge.c copies)\n", name, NVE_ROWS, inside, past);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a transfer inside the rows went to the GPU, one past them to "
+           "ge.c\n", name);
+    return 1;
+}
+
+/* near-end-containment: the target holds VRAM up to the end of its rows and no further
+ * (tgt_span_bytes), the span target_containing, the dirty hook and the texture lookups use.
+ * Failing with a 272-row span: the target claims the address past its rows. */
+static int coherence_run_near_end_containment(void) {
+    const char *name = "near-end-containment";
+    const uint32_t row = NVE_STRIDE * 4u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    coherence_fill_raw(SR_HOST(0x04000000u | NVE_FBA), NVE_STRIDE * NVE_ROWS, 4u, coherence_g0(3u));
+    Target *t = target_color_acquire(NVE_FBA, NVE_STRIDE, 3u, 1);
+    const Target *last = target_containing(NVE_FBA + (NVE_ROWS - 1u) * row + row - 4u);
+    const Target *past = target_containing(NVE_FBA + NVE_ROWS * row);
+    const int ok = t && last == t && past == NULL;
+    coherence_reset_targets();
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL target=%p, the last pixel of its rows is held by "
+                "%p (want the target), the byte after them by %p (want none)\n", name, (void *)t,
+                (const void *)last, (const void *)past);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s the target holds its %u rows and nothing past them\n", name,
+           NVE_ROWS);
+    return 1;
+}
+
+/* A sprite into `dst` textured from the near-end target, 8 x `tex_h` texels at its base;
+ * hook_sprite's result (1: the GPU drew it, 0: ge.c does). */
+static int nve_textured_sprite(uint32_t dst, int tex_h) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = dst;
+    s_ge->fbw = NVE_STRIDE;
+    s_ge->fbfmt = 3u;
+    s_ge->zbp = 0x04080000u;
+    s_ge->zbw = NVE_STRIDE;
+    s_ge->scis_x2 = (int)FB_W - 1;
+    s_ge->scis_y2 = (int)FB_H - 1;
+    s_ge->maxz = 65535;
+    s_ge->tex_enable = 1;
+    s_ge->tex_addr = 0x04000000u | NVE_FBA;
+    s_ge->tex_bufw = NVE_STRIDE;
+    s_ge->tex_fmt = 3u;
+    s_ge->tex_w = 8;
+    s_ge->tex_h = tex_h;
+    GeVtx p0 = { 10.0f, 10.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 };
+    GeVtx p1 = p0;
+    p1.x = 18.0f; p1.y = 18.0f; p1.u = 8.0f; p1.v = 8.0f;
+    return hook_sprite(&p0, &p1, 0);
+}
+
+/* near-end-texture-rows: a texture that starts in the near-end target is bound from its image
+ * when its rows stay inside the target's rows; one whose rows reach past them (a 256-row texture
+ * at its base) would sample the image's zero rows where ge.c reads guest memory, so ge.c draws
+ * that primitive, counted as past the end of VRAM. */
+static int coherence_run_near_end_texture_rows(void) {
+    const char *name = "near-end-texture-rows";
+    const uint32_t dst = 0x04000000u | 0x00100000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    coherence_fill_raw(SR_HOST(dst), NVE_STRIDE * FB_H, 4u, coherence_g1(3u));
+    coherence_fill_raw(SR_HOST(0x04000000u | NVE_FBA), NVE_STRIDE * NVE_ROWS, 4u, coherence_g0(3u));
+    Target *src = target_color_acquire(NVE_FBA, NVE_STRIDE, 3u, 1);
+    GeState saved = *s_ge;
+    const unsigned long direct0 = s_cnt_rtt_direct, past0 = s_cnt_past_vram_end;
+    const int held = src && src->gpu_valid ? nve_textured_sprite(dst, 128) : -1;
+    const unsigned long direct = s_cnt_rtt_direct - direct0;
+    const int reaching = held == 1 ? nve_textured_sprite(dst, 256) : -1;
+    const unsigned long past = s_cnt_past_vram_end - past0;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (held != 1 || direct != 1u || reaching != 0 || past != 1u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL 128-row texture: hook=%d direct binds=%lu (want 1, "
+                "1); 256-row texture: hook=%d past-vram-end=%lu (want 0, 1: ge.c draws it)\n", name, held,
+                direct, reaching, past);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a texture inside the rows bound the image; one past them went "
+           "to ge.c\n", name);
+    return 1;
+}
+
+/* The tile-chain cases draw frames over a working set of colour targets, as LittleBigPlanet's
+ * levels do: its two 8888 display buffers (0x000000, 0x088000) and a chain of 128x128 tiles in
+ * 128-pixel columns of one 512-pixel stride, four at 0x158000-0x158600 and four at
+ * 0x198000-0x198600 (near the end of VRAM: 208 rows), each tile textured from the one before.
+ * Every target shares one depth surface (0x110000, as the title's). */
+#define TCH_ZBP 0x04110000u
+
+/* A clear-mode box at (x, y)-(x + 8, y + 8) of colour `raw` (8888) into the 512-stride target at
+ * VRAM offset `fba`, scissored to (1, 1)-(x2, y2); then, when `tex_fba` is not ~0, a sprite at
+ * (40, 40)-(56, 56) textured from the 128x128 tile at `tex_fba`. Returns 1 when the GPU drew both. */
+static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, uint32_t tex_fba) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = 0x04000000u | fba;
+    s_ge->fbw = 512u;
+    s_ge->fbfmt = 3u;
+    s_ge->zbp = TCH_ZBP;
+    s_ge->zbw = 512u;
+    s_ge->scis_x1 = 1;
+    s_ge->scis_y1 = 1;
+    s_ge->scis_x2 = x2;
+    s_ge->scis_y2 = y2;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    GeVtx p0 = { (float)x, (float)y, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu),
+                 (int)((raw >> 16) & 0xffu), (int)(raw >> 24) };
+    GeVtx p1 = p0;
+    p1.x = (float)(x + 8);
+    p1.y = (float)(y + 8);
+    if (hook_sprite(&p0, &p1, 0) != 1) return 0;
+    if (tex_fba == ~0u) return 1;
+    s_ge->clear = 0;
+    s_ge->clear_mode = 0;
+    s_ge->tex_enable = 1;
+    s_ge->tex_addr = 0x04000000u | tex_fba;
+    s_ge->tex_bufw = 512u;
+    s_ge->tex_fmt = 3u;
+    s_ge->tex_w = 128;
+    s_ge->tex_h = 128;
+    GeVtx t0 = { 40.0f, 40.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 };
+    GeVtx t1 = t0;
+    t1.x = 56.0f; t1.y = 56.0f; t1.u = 16.0f; t1.v = 16.0f;
+    return hook_sprite(&t0, &t1, 0) == 1;
+}
+
+/* The colour frame `f` draws into the working set's target `k`: distinct per target and frame. */
+static uint32_t tch_colour(uint32_t k, uint32_t f) {
+    return 0xff000000u | ((k * 23u + 7u) & 0xffu) << 16 | ((f * 41u + 3u) & 0xffu) << 8 | (k * 9u + f + 1u);
+}
+
+/* tile-chain-cached: ten targets drawn over six frames, the working set of a LittleBigPlanet level.
+ * Each is made and seeded from guest VRAM once; after the first frame no target is made, seeded
+ * or written back while the guest reads nothing, and the tiles are sampled from their images. A
+ * guest read after the last frame then sees each display buffer's pixels. (The tiles are not read:
+ * a guest read of a tile that shares its rows with other tiles is #3758, with eight slots or
+ * sixteen.) Failing before (eight slots):
+ * every frame evicted targets round robin, each eviction writing one back, draining the GPU and
+ * making and seeding a new one (40 more targets made, as many uploads, and write-backs). */
+static int coherence_run_tile_chain_cached(void) {
+    const char *name = "tile-chain-cached";
+    static const uint32_t fbas[10] = { 0x000000u, 0x088000u, 0x158000u, 0x158200u, 0x158400u, 0x158600u,
+                                       0x198000u, 0x198200u, 0x198400u, 0x198600u };
+    const uint32_t frames = 6u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const unsigned long made0 = s_cnt_target_made, up0 = s_cnt_upload;
+    unsigned long made1 = 0, up1 = 0, rb1 = 0, direct1 = 0, rb_steady = 0, direct_steady = 0;
+    int ok = 1;
+    uint32_t bad_f = 0, bad_k = 0;
+    for (uint32_t f = 0; ok && f < frames; f++) {
+        if (f == 1u) {
+            made1 = s_cnt_target_made;
+            up1 = s_cnt_upload;
+            rb1 = s_cnt_readback;
+            direct1 = s_cnt_rtt_direct;
+        }
+        for (uint32_t k = 0; ok && k < 10u; k++) {
+            const int tile = k >= 2u;
+            /* a display buffer is 480x272; a tile's scissor keeps it in its 128x128 */
+            ok = tch_draw(fbas[k], tile ? 126 : 479, tile ? 126 : 271, 10, 10, tch_colour(k, f),
+                          tile && k > 2u ? fbas[k - 1u] : ~0u);
+            if (!ok) { bad_f = f; bad_k = k; }
+        }
+        ok = ok && submit_pending();
+    }
+    const unsigned long made = s_cnt_target_made - made0, uploads = s_cnt_upload - up0;
+    if (ok) {
+        rb_steady = s_cnt_readback - rb1;
+        direct_steady = s_cnt_rtt_direct - direct1;
+        made1 -= made0;
+        up1 -= up0;
+    }
+    /* the guest reads each display buffer's box: the last frame's colour, through the CPU read path */
+    uint32_t got = 0, want = 0, at = 0;
+    for (uint32_t k = 0; ok && k < 2u; k++) {
+        at = 0x04000000u | (fbas[k] + (14u * 512u + 14u) * 4u);
+        got = MEM_R32(at);
+        want = tch_colour(k, frames - 1u);
+        if (got != want) { ok = 0; bad_k = k; bad_f = frames; }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || made != 10u || made1 != 10u || uploads != 10u || up1 != 10u || rb_steady != 0u ||
+        direct_steady != 7u * (frames - 1u)) {
+        if (!ok && bad_f < frames)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target 0x%06x: the GPU did not draw it\n",
+                    name, bad_f, fbas[bad_k]);
+        else if (!ok)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL guest read of target 0x%06x at 0x%08x = 0x%08x, "
+                    "want 0x%08x\n", name, fbas[bad_k], at, got, want);
+        else
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL over %u frames of 10 targets: made %lu (%lu in the "
+                    "first frame), uploads %lu (%lu), write-backs after the first frame %lu, direct tile reads "
+                    "after it %lu (want 10 (10), 10 (10), 0, %u)%s\n", name, frames, made, made1, uploads, up1,
+                    rb_steady, direct_steady, 7u * (frames - 1u),
+                    made > 10u ? " -- the targets are evicted and made again every frame" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s 10 targets over %u frames were made and seeded once, never written "
+           "back while the guest read nothing; the display buffers read back to the guest's pixels\n",
+           name, frames);
+    return 1;
+}
+
+/* tile-chain-evict: a working set of MAX_TGT + 1 targets, one more than the cache holds, drawn over
+ * three frames. Every switch then evicts one: slower, but each evicted target's pixels reach guest
+ * VRAM first and the next use seeds from them, so every frame's boxes stay, and a guest read sees
+ * each target's last box. Targets 0x10000 apart (32 rows of a 512-pixel 8888 stride) overlap as
+ * LittleBigPlanet's do, and their boxes do not. */
+static int coherence_run_tile_chain_evict(void) {
+    const char *name = "tile-chain-evict";
+    const uint32_t n = (uint32_t)MAX_TGT + 1u, frames = 3u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback;
+    int ok = 1;
+    uint32_t bad_k = 0, bad_f = 0, got = 0, want = 0, at = 0;
+    for (uint32_t f = 0; ok && f < frames; f++) {
+        /* each frame draws its box beside the earlier frames' (x = 10 + 12 f), so a lost one shows */
+        for (uint32_t k = 0; ok && k < n; k++) {
+            ok = tch_draw(k * 0x10000u, 479, 271, 10 + 12 * (int)f, 10, tch_colour(k, f), ~0u);
+            if (!ok) { bad_k = k; bad_f = f; }
+        }
+        ok = ok && submit_pending();
+    }
+    const unsigned long made = s_cnt_target_made - made0, readbacks = s_cnt_readback - rb0;
+    for (uint32_t k = 0; ok && k < n; k++) {
+        for (uint32_t f = 0; ok && f < frames; f++) {
+            at = 0x04000000u | (k * 0x10000u + (14u * 512u + 14u + 12u * f) * 4u);
+            got = MEM_R32(at);
+            want = tch_colour(k, f);
+            if (got != want) { ok = 0; bad_k = k; bad_f = frames + f; }
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || made <= n || !readbacks) {
+        if (!ok && bad_f < frames)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target %u: the GPU did not draw it\n",
+                    name, bad_f, bad_k);
+        else if (!ok)
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL guest read of target %u's frame-%u box at 0x%08x = "
+                    "0x%08x, want 0x%08x -- an evicted target's pixels were lost\n", name, bad_k,
+                    bad_f - frames, at, got, want);
+        else
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, write-backs "
+                    "%lu (want more than %u, and some: the cache must evict)\n", name, n, frames, made, readbacks, n);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %u targets over %u frames evicted (made %lu, write-backs %lu) and "
+           "every frame's box reached guest VRAM\n", name, n, frames, made, readbacks);
+    return 1;
+}
+
 static int coherence_run_depth_view_dirty(void) {
     const char *name = "depth-view-dirty";
     const uint32_t zba = 0x00100000u;
@@ -19766,6 +20319,15 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tex-key-bufw") == 0) return coherence_run_tex_key_bufw();
         if (strcmp(only, "fallback-zbp-moved") == 0) return coherence_run_fallback_zbp_moved();
         if (strcmp(only, "target-fail-handover") == 0) return coherence_run_target_fail_handover();
+        if (strcmp(only, "target-near-vram-end") == 0) return coherence_run_target_near_vram_end();
+        if (strcmp(only, "near-end-upload-clip") == 0) return coherence_run_near_end_upload_clip();
+        if (strcmp(only, "near-end-readback-clamp") == 0) return coherence_run_near_end_readback_clamp();
+        if (strcmp(only, "near-end-present") == 0) return coherence_run_near_end_present();
+        if (strcmp(only, "near-end-transfer") == 0) return coherence_run_near_end_transfer();
+        if (strcmp(only, "near-end-containment") == 0) return coherence_run_near_end_containment();
+        if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
+        if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
+        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
@@ -19838,6 +20400,15 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tex_key_bufw()) ok = 0;
     if (!coherence_run_fallback_zbp_moved()) ok = 0;
     if (!coherence_run_target_fail_handover()) ok = 0;
+    if (!coherence_run_target_near_vram_end()) ok = 0;
+    if (!coherence_run_near_end_upload_clip()) ok = 0;
+    if (!coherence_run_near_end_readback_clamp()) ok = 0;
+    if (!coherence_run_near_end_present()) ok = 0;
+    if (!coherence_run_near_end_transfer()) ok = 0;
+    if (!coherence_run_near_end_containment()) ok = 0;
+    if (!coherence_run_near_end_texture_rows()) ok = 0;
+    if (!coherence_run_tile_chain_cached()) ok = 0;
+    if (!coherence_run_tile_chain_evict()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
