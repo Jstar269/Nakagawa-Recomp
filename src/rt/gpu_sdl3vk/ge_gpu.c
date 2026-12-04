@@ -1051,6 +1051,10 @@ static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
 static unsigned long s_cnt_target_failed = 0;      /* primitives handed to ge.c because begin_target failed */
+/* Primitives handed to ge.c because their scissor reaches past the rows a target near the end of
+ * VRAM holds (target_rows_cover_scissor): a choice, not a failure, so counted apart. */
+static unsigned long s_cnt_past_vram_end = 0;
+static int s_begin_past_vram_end;                  /* the last begin_target refused for that reason */
 /* Movie pictures (#2111): texture uploads that were one, and presents handed to the movie
  * upscaler because a drawn (tex) or decoded-into (target) picture covered the frame. */
 static unsigned long s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target;
@@ -1971,6 +1975,26 @@ static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt
     if (rows >= FB_H) return 1;
     const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
     return last < (int)rows;
+}
+
+static Target *target_containing(uint32_t a);
+
+/* Whether the GE's current texture, when it starts in a target near the end of VRAM, keeps its
+ * rows inside the rows that target holds. A direct bind of the target's image would sample its
+ * zero rows below them, where ge.c reads the texels from guest memory (through the VRAM mirror,
+ * past the end of VRAM), and the VRAM decoder refuses a span into the mirror: ge.c draws such a
+ * primitive. Only a base past VRAM's last 272 rows of 512 8888 pixels can lie in such a target. */
+static int texture_rows_held(void) {
+    /* A read through a reordering view of VRAM (address bit 21) never binds a target directly. */
+    if (!s_ge->tex_enable || s_ge->clear || !s_ge->tex_addr || !is_vram(s_ge->tex_addr) ||
+        (s_ge->tex_addr & 0x00200000u))
+        return 1;
+    const uint32_t off = vram_off(s_ge->tex_addr);
+    if (off < GEGPU_VRAM_BYTES - FB_H * FB_W * 4u) return 1;
+    const Target *src = target_containing(off);
+    if (!src || !src->gpu_valid || tgt_rows(src) >= FB_H) return 1;
+    const uint32_t bpp = src->fmt == 3u ? 4u : 2u;
+    return (off - src->fba) / bpp / src->stride + (uint32_t)s_ge->tex_h <= tgt_rows(src);
 }
 
 /* Guest memory keeps the top-left device pixel of each scale x scale cell, so a readback takes
@@ -3685,10 +3709,12 @@ static void stats_tick(void) { stats_emit(0); }
  * the counts, so a later gegpu_init says each first one again. */
 static int failures_line(char *buf, size_t cap) {
     buf[0] = '\0';
-    if (!s_cnt_tex_evict_failed && !s_cnt_target_kept && !s_cnt_fallback_refused && !s_cnt_target_failed)
+    if (!s_cnt_tex_evict_failed && !s_cnt_target_kept && !s_cnt_fallback_refused && !s_cnt_target_failed &&
+        !s_cnt_past_vram_end)
         return 0;
-    snprintf(buf, cap, "gegpu: failures: tex-evict=%lu target-kept=%lu fallback-refused=%lu target-failed=%lu\n",
-             s_cnt_tex_evict_failed, s_cnt_target_kept, s_cnt_fallback_refused, s_cnt_target_failed);
+    snprintf(buf, cap, "gegpu: failures: tex-evict=%lu target-kept=%lu fallback-refused=%lu target-failed=%lu "
+             "past-vram-end=%lu\n", s_cnt_tex_evict_failed, s_cnt_target_kept, s_cnt_fallback_refused,
+             s_cnt_target_failed, s_cnt_past_vram_end);
     return 1;
 }
 
@@ -4848,12 +4874,17 @@ static Target *target_acquire(void) {
 /* Ensure s_cur points at the GE's current target, submitting pending work on a switch. */
 static int begin_target(void) {
     if (s_cpu_profile) s_cpu_profile_stats.target_calls++;
+    s_begin_past_vram_end = 0;
     if (!is_vram(s_ge->fbp)) return 0;       /* render-to-RAM: software path owns it */
     uint32_t fba = vram_off(s_ge->fbp);
     uint32_t stride = s_ge->fbw ? s_ge->fbw : 512;
     /* A target near the end of VRAM holds only its rows inside VRAM: a draw whose scissor reaches
-     * past them stays on ge.c, which places those pixels as it always has. */
-    if (!target_rows_cover_scissor(fba, stride, s_ge->fbfmt & 3u)) return 0;
+     * past them, or whose texture's rows do in a target there (texture_rows_held), stays on ge.c,
+     * which places and reads those pixels as it always has. */
+    if (!target_rows_cover_scissor(fba, stride, s_ge->fbfmt & 3u) || !texture_rows_held()) {
+        s_begin_past_vram_end = 1;
+        return 0;
+    }
     /* The depth surface is part of the key: a title may move zbp (or zbw) and keep the colour
      * target, and its next draws then test and write the other depth buffer. */
     uint32_t zba = vram_off(s_ge->zbp);
@@ -8058,8 +8089,8 @@ static uint8_t zfunc_inverse(uint8_t op) { return (uint8_t)(7u - (op & 7u)); }
 
 /* Find the target that holds VRAM offset `a` (gpu_valid not required). The GE has no buffer height
  * register, so a target's span below is its widest case, 272 rows (or the rows inside VRAM,
- * target_rows): a title that stacks short targets puts the next target's base inside that span. The nearest base at or below `a` owns the
- * address. */
+ * target_rows): a title that stacks short targets puts the next target's base inside that span.
+ * The nearest base at or below `a` owns the address. */
 static Target *target_containing(uint32_t a) {
     Target *best = NULL;
     for (int i = 0; i < MAX_TGT; i++) {
@@ -9195,9 +9226,15 @@ static int software_fallback_begin_counted(int forced, int cause, int counted) {
 /* A primitive the GPU would draw but has no target for: begin_target failed (a colour target or
  * depth surface could not be made, or a depth stride above 512). It is handed to ge.c through
  * the software fallback's handover, so ge.c draws it over current guest VRAM; said once, then
- * counted. The hook's result, as fallback_hook_result gives it (0, or 1 when refused). */
+ * counted. A draw past the rows of a target near the end of VRAM takes the same path, counted
+ * apart (s_cnt_past_vram_end). The hook's result, as fallback_hook_result gives it (0, or 1 when
+ * refused). */
 static int target_failed_fallback(void) {
-    if (!s_cnt_target_failed++)
+    if (s_begin_past_vram_end) {
+        if (!s_cnt_past_vram_end++)
+            fprintf(stderr, "gegpu: a primitive's scissor reaches past the end of VRAM; ge.c draws it "
+                    "(later ones are counted)\n");
+    } else if (!s_cnt_target_failed++)
         fprintf(stderr, "gegpu: a primitive has no GPU target (its colour target or depth surface could "
                 "not be made); ge.c draws it (later ones are counted)\n");
     return software_fallback_handover(-1, -1) > 0 ? 0 : 1;
@@ -11639,6 +11676,7 @@ static void gegpu_release(void) {
     s_cnt_wide_present = s_cnt_wide_black = 0;
     /* gegpu_shutdown printed their exit line: a later gegpu_init says each first failure again. */
     s_cnt_tex_evict_failed = s_cnt_target_kept = s_cnt_fallback_refused = s_cnt_target_failed = 0;
+    s_cnt_past_vram_end = 0;
     wide_image_free(0);
     for (int i = 0; i < MAX_TGT; i++) target_destroy(&s_tgts[i]);
     depth_slots_release();
