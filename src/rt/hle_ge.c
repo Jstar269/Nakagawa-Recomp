@@ -368,16 +368,31 @@ static int ge_list_run(CpuState *s, int slot, uint32_t pc, int resume, uint32_t 
             return 1;
         }
         if (dispatches) {
-            /* The list waits where the run stopped while its handlers run. */
-            l->current_pc = next;
+            /* The list waits where the run stopped while its handlers run. The compiled SDK
+             * version picks the third argument. None set (0, as in every PSPSDK program) is the
+             * capture's case: a PSPSDK probe that sets none read 0x06060110 on the PSP-3000
+             * (PSP-GE-SIGNAL-001 gsg-setup, CAPTURED). A version set to 0x02000010 or lower takes
+             * uofw f7b06231 _sceGeListInterrupt's other path (MIT, reference only, UNMEASURED): a
+             * NULL third argument, and for HANDLER_SUSPEND a list state set from the END argument
+             * after the handler, on which the driver's FINISH handling then depends. That state
+             * is not modelled, so that one case stops by name before its handler runs. */
             const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
+            const int old_sdk = sdk != 0u && sdk <= 0x02000010u;
+            l->current_pc = next;
             for (unsigned i = 0; i < dispatches; i++) {
-                const uint32_t a2 = sdk > 0x02000010u ? dispatch[i].after_end : 0u;
+                if (old_sdk && dispatch[i].behaviour == 0x01u) {
+                    (void)hle_unmodelled_stop(hle_import_name(import_nid),
+                                              "GE SIGNAL HANDLER_SUSPEND under compiled SDK version "
+                                              "0x%08x (0x02000010 or lower): the list state the driver "
+                                              "sets after the handler is not modelled", sdk);
+                    *next_pc = next;
+                    return 1;
+                }
+                const uint32_t a2 = old_sdk ? 0u : dispatch[i].after_end;
                 if (!ge_signal_callback_run(s, l->cbid, dispatch[i].behaviour, dispatch[i].id, a2)) {
                     *next_pc = next;
                     return 1;
                 }
-                if (dispatch[i].behaviour == 0x01u && sdk <= 0x02000010u) l->signal_old_sdk_suspend = 1;
                 if (l->order != order || l->status != GE_LIST_STALLED) return 0;
             }
         }
@@ -385,18 +400,6 @@ static int ge_list_run(CpuState *s, int slot, uint32_t pc, int resume, uint32_t 
             pc = next;
             resume = 1;
             continue;
-        }
-        if (!stopped && next != 0u && l->signal_old_sdk_suspend) {
-            /* uofw f7b06231 _sceGeListInterrupt (MIT, reference only; UNMEASURED): under a compiled
-             * SDK version of 0x02000010 or lower the driver sets the list's state to the END
-             * argument's low byte after a HANDLER_SUSPEND handler. A list that runs on to its END
-             * hides that state; one that stalls first would show it, and it is not modelled. */
-            (void)hle_unmodelled_stop(hle_import_name(import_nid),
-                                      "GE list 0x%08x stalled at 0x%08x after a SIGNAL HANDLER_SUSPEND "
-                                      "under a compiled SDK version of 0x02000010 or lower: the list "
-                                      "state the driver sets then is not modelled", l->start_pc, next);
-            *next_pc = next;
-            return 1;
         }
         if (!stopped) {
             *next_pc = next;

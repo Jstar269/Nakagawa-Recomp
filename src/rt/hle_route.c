@@ -2594,10 +2594,11 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  *     PSP-GE-SIGNAL-001 b01 and b02 (CAPTURED, not accepted) agree for both behaviours.
  *   - signal_arg: the argument sceGeSetCallback registered (PSP-GE-SIGNAL-001 b01/b02, CAPTURED).
  *   - a2: the address of the word after the END that follows the SIGNAL, under a compiled SDK
- *     version above 0x02000010 (PSP-GE-SIGNAL-001 b01/b02 at 0x06060110, CAPTURED; that it is
- *     this address is an inference, as no record holds the list base). Under 0x02000010 or lower,
- *     or none set (PSPSDK programs set none), 0: uofw f7b06231 src/kd/ge/ge.c
- *     _sceGeListInterrupt (MIT, reference only), UNMEASURED.
+ *     version above 0x02000010 or none set (PSP-GE-SIGNAL-001 b01/b02, CAPTURED, from a PSPSDK
+ *     probe that sets none and read 0x06060110; that it is this address is an inference, as no
+ *     record holds the list base). Under a version set to 0x02000010 or lower, 0: uofw f7b06231
+ *     src/kd/ge/ge.c _sceGeListInterrupt (MIT, reference only), UNMEASURED; the caller chooses
+ *     (hle_ge.c ge_list_run).
  * The PSP runs the handler in the GE interrupt; here it runs on the thread that ran the list, as
  * the finish callback does. So this runtime takes one only where an interrupt could be taken and
  * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt

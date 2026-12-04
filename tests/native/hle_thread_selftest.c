@@ -43165,14 +43165,16 @@ static void test_ge_signal_jump_call_ret(void) {
  * without calling the handler. What the evidence supports:
  *   - id is the SIGNAL's 16-bit argument (PSP-GE-TIMING-001 c4, MEASURED; PSP-GE-SIGNAL-001 b01/b02);
  *   - arg is the registered signal_arg, and a2 the address of the word after the END that follows
- *     the SIGNAL under a compiled SDK version of 0x06060110 (b01/b02, CAPTURED; the address is an
- *     inference); under 0x02000010 or lower, or none set, a2 is 0 (uofw f7b06231, reference only);
+ *     the SIGNAL under a compiled SDK version of 0x06060110 or none set (b01/b02, CAPTURED, from a
+ *     PSPSDK probe that sets none and read 0x06060110; the address is an inference); under a version
+ *     set to 0x02000010 or lower, a2 is 0 (uofw f7b06231, reference only, UNMEASURED);
  *   - 0x01 holds the list at the SIGNAL while the handler runs (b01: marker A only), 0x02 lets it
  *     run on (b02: marker B already there), and the finish callback runs after the handler
  *     (b01, b02-block).
  * What stays a named stop: a list call of sceGe from inside the handler (so no handler nests), a
- * dispatch with the interrupts suspended or inside a finish callback, and, under an old SDK, a list
- * that stalls after a HANDLER_SUSPEND (the list state the driver sets then is not modelled). */
+ * dispatch with the interrupts suspended or inside a finish callback, and a HANDLER_SUSPEND under a
+ * compiled SDK version set to 0x02000010 or lower (uofw: the list state the driver sets after the
+ * handler, which this runtime does not model). */
 #define GSH_SIG_FN   0x08949000u
 #define GSH_FIN_FN   0x08949010u
 #define GSH_CB       0x08949100u
@@ -43275,7 +43277,7 @@ static void test_ge_signal_handler_dispatch(void) {
             gsh_write_list(GSH_LIST, behaviour);
             const uint32_t stops = sr_hle_test_unmodelled_stops();
             const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
-            const uint32_t a2 = sdks[v] > 0x02000010u ? GSH_LIST + 12u : 0u;
+            const uint32_t a2 = GSH_LIST + 12u;
             snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: the signal handler runs once "
                      "as (0x1234, signal_arg, 0x%08x)", behaviour, sdks[v], a2);
             expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
@@ -43295,43 +43297,57 @@ static void test_ge_signal_handler_dispatch(void) {
         }
     }
 
-    /* The same list driven by stall updates, as libgu does: enqueued held at its start, then
-     * released to its END. */
-    sr_hle_test_set_compiled_sdk_version(0u);
+    /* The libgu shape, with no compiled SDK version set (every PSPSDK program) and with the
+     * capture's: sceGuStart enqueues the list held at its start, sceGuSignal writes SIGNAL and END
+     * and moves the stall address to the word after the END, a later command moves it on, and
+     * sceGuFinish moves it to the list's END. The list stalls right after the handler; it must
+     * run on from there each time, not stop. */
+    for (int capture_sdk = 0; capture_sdk < 2; capture_sdk++) {
+        sr_hle_test_set_compiled_sdk_version(capture_sdk ? 0x06060110u : 0u);
+        for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+            gsh_reset_counts();
+            gsh_write_list(GSH_LIST, behaviour);
+            const uint32_t stops = sr_hle_test_unmodelled_stops();
+            const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
+            const unsigned held = s_gsh_sig_calls;
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 12u, 0u, 0u);
+            const unsigned at_signal = s_gsh_sig_calls;
+            const uint32_t stalled_after_signal = gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u);
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 16u, 0u, 0u);
+            const uint32_t marker_b = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 24u, 0u, 0u);
+            snprintf(msg, sizeof msg, "libgu shape, SIGNAL 0x%02x, compiled SDK %s: the handler runs once "
+                     "as (0x1234, signal_arg, after-END address) when the stall passes the SIGNAL, the list "
+                     "stalls there and runs on through two more stall updates to its finish callback",
+                     behaviour, capture_sdk ? "0x06060110" : "none set");
+            expect(held == 0u && at_signal == 1u && stalled_after_signal == 3u && marker_b == 0xbbu &&
+                       sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
+                       s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == GSH_LIST + 12u &&
+                       gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u && s_gsh_fin_calls == 1u &&
+                       s_gsh_fin_seq > s_gsh_last_sig_seq, msg);
+        }
+    }
+
+    /* A compiled SDK version set to 0x02000010 or lower: CONTINUE calls the handler with a NULL
+     * third argument (uofw f7b06231, reference only, UNMEASURED); SUSPEND stops the run by name
+     * before its handler, as the list state the driver sets after it is not modelled. */
+    sr_hle_test_set_compiled_sdk_version(0x02000010u);
     for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
         gsh_reset_counts();
         gsh_write_list(GSH_LIST, behaviour);
         const uint32_t stops = sr_hle_test_unmodelled_stops();
-        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
-        const uint32_t held = s_gsh_sig_calls;
-        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 24u, 0u, 0u);
-        snprintf(msg, sizeof msg, "SIGNAL 0x%02x in a list released by sceGeListUpdateStallAddr calls its "
-                 "handler once and finishes", behaviour);
-        expect(held == 0u && sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
-                   gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u && s_gsh_fin_calls == 1u &&
-                   s_gsh_fin_seq > s_gsh_last_sig_seq, msg);
-    }
-
-    /* A list that stalls after a HANDLER_SUSPEND: under no compiled SDK version (0x02000010 or
-     * lower) the driver then sets a list state this runtime does not model, a named stop; under
-     * 0x06060110 the list stays stalled and finishes once released. */
-    for (int old_sdk = 0; old_sdk < 2; old_sdk++) {
-        sr_hle_test_set_compiled_sdk_version(old_sdk ? 0x02000010u : 0x06060110u);
-        gsh_reset_counts();
-        gsh_write_list(GSH_LIST, 1u);
-        const uint32_t stops = sr_hle_test_unmodelled_stops();
-        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST + 16u, s_gsh_cbid, 0u);
-        if (old_sdk) {
-            expect(s_gsh_sig_calls == 1u && sr_hle_test_unmodelled_stops() == stops + 1u,
-                   "a list that stalls after a HANDLER_SUSPEND under compiled SDK 0x02000010 stops the "
-                   "run by name (the driver's list state after the handler is not modelled)");
+        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        if (behaviour == 1u) {
+            expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 0u &&
+                       gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) != 0u,
+                   "a HANDLER_SUSPEND under compiled SDK 0x02000010 stops the run by name before its "
+                   "handler, the list unfinished");
         } else {
-            const uint32_t stalled = gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u);
-            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 24u, 0u, 0u);
-            expect(s_gsh_sig_calls == 1u && sr_hle_test_unmodelled_stops() == stops && stalled == 3u &&
-                       gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u && s_gsh_fin_calls == 1u,
-                   "a list that stalls after a HANDLER_SUSPEND under compiled SDK 0x06060110 stays stalled "
-                   "and finishes once released, its handler called once");
+            expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u && s_gsh_a2 == 0u &&
+                       s_gsh_id[0] == 0x1234u && gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
+                       s_gsh_fin_calls == 1u,
+                   "a HANDLER_CONTINUE under compiled SDK 0x02000010 calls its handler once with a NULL "
+                   "third argument, and the list finishes");
         }
     }
 

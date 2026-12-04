@@ -1036,11 +1036,6 @@ typedef struct {
     int executed; // the GE ran this list to its END; a later stall address must not re-run it
     int busy; // the list has started; only sceGeDrawSync(0) or a reset clears it (uofw isBusy)
     int preempted; // stopped short of its stall address for a stronger thread, with work left
-    /* A HANDLER_SUSPEND signal handler ran for it under a compiled SDK version of 0x02000010 or
-     * lower, where the driver sets the list's state to the END argument's low byte after the
-     * handler (uofw _sceGeListInterrupt, UNMEASURED); this runtime does not model that state, so
-     * the list may not stall before its END (hle_ge.c ge_list_run). */
-    int signal_old_sdk_suspend;
     uint64_t order; // enqueue order: the active queue runs the oldest first
     uint32_t finish_id; // the 16-bit argument of the FINISH that ended it: the callback's id
     uint64_t done_us; // GE_LIST_DRAWING: modelled completion time (guest us)
