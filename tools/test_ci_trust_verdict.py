@@ -1916,6 +1916,139 @@ class DispatchedApprovalTests(VerdictAssertions):
         self.assertVerdict(self._approved(route="status"), "failure", "CI_CHANGE_UNAPPROVED")
 
 
+class ApprovalDiagnosticTests(unittest.TestCase):
+    """Refusal diagnostics explain why an approval record was not usable without echoing untrusted text (#3632)."""
+
+    @staticmethod
+    def _collect_verdict(dispatch_runs: list[dict], dispatch_jobs: dict[str, list[dict]], *,
+                         on_main: bool = True, head_digest: str | None = D1) -> ctv.Verdict:
+        scenario = Scenario()
+        scenario.drop_runs(ctv.VERDICT_WORKFLOW)
+        scenario.change("tools/ci_paths.py")
+        scenario.label(at=LABELLED, permission="write")
+        scenario.raw["dispatch_runs"] = dispatch_runs
+        scenario.raw["jobs"] |= dispatch_jobs
+        gh = FakeGitHub(scenario)
+        with mock.patch.object(ctv, "git_facts", return_value=_facts(scenario.raw["protected_changes"])), \
+                mock.patch.object(ctv, "approval_digest", return_value=head_digest), \
+                mock.patch.object(ctv, "default_definition", return_value=on_main):
+            raw = ctv.collect(gh, Path("."), "main", HEAD, PR)
+        assert raw is not None
+        return ctv.evaluate(ctv.normalise(raw))
+
+    def _unapproved_message(self, verdict: ctv.Verdict) -> str:
+        self.assertEqual(verdict.state, "failure", verdict.findings)
+        unapproved = [item for item in verdict.findings if item.code == "CI_CHANGE_UNAPPROVED"]
+        self.assertEqual(len(unapproved), 1, verdict.findings)
+        return str(unapproved[0].message)
+
+    def test_dispatch_run_without_v2_job_is_refused_and_diagnosed(self) -> None:
+        run, _ = _dispatched(6, digest=D1)
+        other_job = _job(601, "Record CI-change approval", sha=MAIN)
+        message = self._unapproved_message(self._collect_verdict([run], {"6": [other_job]}))
+        self.assertIn(f"head digest {D1[:12]}", message)
+        self.assertIn("records read=0", message)
+        self.assertIn("listed=1, read=1 (ids: 6)", message)
+        self.assertIn("without v2 record=1", message)
+        self.assertIn("non-matching jobs=1", message)
+
+    def test_dispatch_run_with_different_digest_is_refused_and_diagnosed(self) -> None:
+        run, job = _dispatched(6, digest=D2)
+        message = self._unapproved_message(self._collect_verdict([run], {"6": [job]}))
+        self.assertIn(f"head digest {D1[:12]}", message)
+        self.assertIn("records read=1 (digest mismatch=1)", message)
+        self.assertIn("listed=1, read=1 (ids: 6)", message)
+        self.assertNotIn(D2[:12], message)
+
+    def test_reasons_distinguish_missing_v2_job_digest_mismatch_and_empty_run_list(self) -> None:
+        run_no_v2, _ = _dispatched(6, digest=D1)
+        msg_no_v2 = self._unapproved_message(
+            self._collect_verdict([run_no_v2], {"6": [_job(601, "Record CI-change approval", sha=MAIN)]}),
+        )
+        run_wrong_digest, job_wrong_digest = _dispatched(7, digest=D2)
+        msg_wrong_digest = self._unapproved_message(
+            self._collect_verdict([run_wrong_digest], {"7": [job_wrong_digest]}),
+        )
+        msg_empty = self._unapproved_message(self._collect_verdict([], {}))
+        self.assertEqual(len({msg_no_v2, msg_wrong_digest, msg_empty}), 3)
+        self.assertIn("without v2 record=1", msg_no_v2)
+        self.assertNotIn("without v2 record=", msg_wrong_digest)
+        self.assertNotIn("without v2 record=", msg_empty)
+        self.assertIn("digest mismatch=1", msg_wrong_digest)
+        self.assertNotIn("digest mismatch=", msg_no_v2)
+        self.assertNotIn("digest mismatch=", msg_empty)
+        self.assertIn("listed=0, read=0", msg_empty)
+
+    def test_injected_untrusted_text_never_appears_in_refusal_reason(self) -> None:
+        injected_title = "::error::forged\n[link](https://evil.example)"
+        injected_job = "CI approval\n::error::job [click](https://evil.example)"
+        bad_title_run, _ = _dispatched(6, title=injected_title)
+        trusted_run, _ = _dispatched(7, digest=D1)
+        bad_job = _job(701, injected_job, sha=MAIN)
+        message = self._unapproved_message(
+            self._collect_verdict([bad_title_run, trusted_run], {"7": [bad_job]}),
+        )
+        for forbidden in ("::error::", "\n", "https://evil.example", "[link]", "[click]", "forged"):
+            self.assertNotIn(forbidden, message)
+        self.assertIn("title/pr=1", message)
+        self.assertIn("without v2 record=1", message)
+        self.assertIn("non-matching jobs=1", message)
+
+    def test_record_drop_reasons_and_missing_digest_are_diagnosed(self) -> None:
+        before = Scenario()
+        before.change("tools/ci_paths.py")
+        before.label(at="2026-10-28T10:35:00Z")
+        before.record(digest=D1, at="2026-10-28T10:31:00Z")
+        msg_before = self._unapproved_message(before.verdict())
+        self.assertIn("before label=1", msg_before)
+
+        retargeted = _carried()
+        retargeted.raw["label_events"].append(
+            {"id": 9, "event": "base_ref_changed", "created_at": "2026-10-28T09:20:00Z"},
+        )
+        msg_retargeted = self._unapproved_message(retargeted.verdict())
+        self.assertIn("retargeted head route=1", msg_retargeted)
+
+        no_digest = _carried(digest=None)
+        msg_no_digest = self._unapproved_message(no_digest.verdict())
+        self.assertIn("head digest none", msg_no_digest)
+
+    def test_dispatch_run_filter_drops_are_counted_in_reason(self) -> None:
+        runs = [
+            _dispatched(10, title="unrelated")[0],
+            _dispatched(11, path=".github/workflows/other.yml")[0],
+            _dispatched(12, event="workflow_run")[0],
+            _dispatched(13, branch="other-branch")[0],
+            _dispatched(14, created="2026-10-28T10:29:59Z")[0],
+            _dispatched(15)[0],   # fails default_definition via side_effect below
+            _dispatched(16, actor=None)[0],
+        ]
+        scenario = Scenario()
+        scenario.drop_runs(ctv.VERDICT_WORKFLOW)
+        scenario.change("tools/ci_paths.py")
+        scenario.label(at=LABELLED, permission="write")
+        scenario.raw["dispatch_runs"] = runs
+        gh = FakeGitHub(scenario)
+        with mock.patch.object(ctv, "git_facts", return_value=_facts(scenario.raw["protected_changes"])), \
+                mock.patch.object(ctv, "approval_digest", return_value=D1), \
+                mock.patch.object(ctv, "default_definition", side_effect=[False, True]):
+            raw = ctv.collect(gh, Path("."), "main", HEAD, PR)
+        assert raw is not None
+        message = self._unapproved_message(ctv.evaluate(ctv.normalise(raw)))
+        self.assertIn("listed=7, read=0", message)
+        for token in ("title/pr=1", "workflow=1", "event=1", "branch=1", "created=1", "definition=1", "actor=1"):
+            self.assertIn(token, message)
+
+    def test_pre_change_snapshot_without_diagnostics_still_evaluates(self) -> None:
+        scenario = _carried(records=())
+        normalised = ctv.normalise(scenario.raw)
+        normalised.pop("approval_diagnostics", None)
+        message = self._unapproved_message(ctv.evaluate(normalised))
+        self.assertIn(f"head digest {D1[:12]}", message)
+        self.assertIn("records read=0", message)
+        self.assertNotIn("dispatch runs:", message)
+
+
 class CarriedApprovalCollectorTests(unittest.TestCase):
     def collect(self, scenario: Scenario, digest: str = D1, **errors) -> dict:
         gh = FakeGitHub(scenario)
