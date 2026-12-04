@@ -105,7 +105,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   destination, so its primitives share the batch, drawn last to first, and match `ge.c` with
   one copy. Points that read the destination share a batch until one lands on a guest pixel
   an earlier point of the batch drew; that point opens the next batch, with a new copy
-  (`point_batch_place`), so points match `ge.c` on this path too. On the interlock path (`VK_EXT_fragment_shader_interlock`
+  (`point_batch_place`), so points match `ge.c` on this path too. A copy takes the whole target,
+  or, when the snapshot already holds the target, only the rows drawn into since, each row whole
+  (#3552): the validation layer's synchronization validation tracks a narrower region as one range
+  per row and carries those ranges into every later render pass of the command buffer.
+  On the interlock path (`VK_EXT_fragment_shader_interlock`
   with `fragmentShaderPixelInterlock` and `fragmentStoresAndAtomics`) such batches run
   `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK`. Each fragment loads the
   target as a storage image, blends, and stores it inside a pixel-ordered interlock, so
@@ -694,8 +698,10 @@ presents and compare with the rule.
   saved and how long pipeline creation took.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
-  if the layer is requested but missing). See `docs/DEBUGGING.md` for FBSNAP/FBDUMP capture
-  controls.
+  if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
+  reported an error, and runs selected legs under it with synchronization validation by itself
+  (`--validation`). See `docs/DEBUGGING.md` (Quick recipes) for that run and for FBSNAP/FBDUMP
+  capture controls.
 
 ## PSP/GE semantics that MUST carry over (hard-won, see ge.c comments)
 

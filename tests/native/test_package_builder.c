@@ -432,18 +432,31 @@ static void route_pause_ms(int ms) {
  * interpreter and the CLI through the player's own lookups, start the build
  * through the player's own session, and report the state the UI would show.
  * Nothing here is stubbed -- nk_cli.py build-package runs the production
- * analysis, codegen and compile. */
+ * analysis, codegen and compile. A release zip's prereqs/ beside install_root
+ * outranks PATH and is refused by name when damaged, as in
+ * player_app_start_package_build (#3458). */
 static int run_build_package_route(const char *install_root,
                                    const char *user_data_root,
                                    const char *disc_id,
                                    const char *log_dir) {
+    char cli_path[NK_MAX_PATH];
+    bool have_cli = package_builder_find_cli(install_root, cli_path, sizeof(cli_path));
+    PackageBundledTools bundled;
+    PackageBundleStatus bundle = have_cli ?
+        package_builder_resolve_bundled_tools(install_root, cli_path, &bundled) : PACKAGE_BUNDLE_ABSENT;
+    if (bundle == PACKAGE_BUNDLE_INVALID) {
+        printf("PACKAGE_BUILD_ROUTE status=FAIL reason=bundle-invalid\n");
+        printf("PACKAGE_BUILD_ROUTE boundary=%s\n", bundled.error);
+        return 2;
+    }
     char python_path[NK_MAX_PATH];
-    if (!package_builder_find_python(python_path, sizeof(python_path))) {
+    if (bundle == PACKAGE_BUNDLE_VALID) {
+        snprintf(python_path, sizeof(python_path), "%s", bundled.python_path);
+    } else if (!package_builder_find_python(python_path, sizeof(python_path))) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=python-not-found\n");
         return 2;
     }
-    char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_cli(install_root, cli_path, sizeof(cli_path))) {
+    if (!have_cli) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=cli-not-found\n");
         return 2;
     }
@@ -452,6 +465,10 @@ static int run_build_package_route(const char *install_root,
 
     PackageBuildSession session;
     package_builder_init_session(&session, disc_id, "Player Package Route");
+    if (bundle == PACKAGE_BUNDLE_VALID) {
+        snprintf(session.prerequisites_root, sizeof(session.prerequisites_root), "%s", bundled.root);
+        printf("PACKAGE_BUILD_ROUTE bundle=%s\n", bundled.root);
+    }
     if (package_builder_start(&session, python_path, cli_path, user_data_root, log_dir) != NK_OK) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=spawn-failed\n");
         printf("PACKAGE_BUILD_ROUTE boundary=%s\n", session.failure_boundary);
@@ -706,6 +723,14 @@ static void test_python_versioned_names(void) {
     python_names_stub(dir, "python3.15", other, sizeof(other));
     python_names_stub(dir, "python3.14", stub, sizeof(stub));
     assert_python_names_case("python-env-bare-python3.14", dir, "python3.14", stub);
+
+    /* 2c. A PYTHON value with a '/' is that path, even off PATH: a 3.14 outside PATH is
+     * the user's choice over a 3.15 on it. */
+    python_names_case_dir("python-names-env-path-off-path", dir_b, sizeof(dir_b));
+    python_names_stub(dir_b, "python3.14", stub, sizeof(stub));
+    python_names_case_dir("python-names-env-path-on-path", dir, sizeof(dir));
+    python_names_stub(dir, "python3.15", other, sizeof(other));
+    assert_python_names_case("python-env-path-off-path", dir, stub, stub);
 
     /* 3. Only a python3.14: the 3.14 pass finds it. */
     python_names_case_dir("python-names-314-only", dir, sizeof(dir));
@@ -1803,6 +1828,37 @@ static void test_prereq_package_record_required(void) {
     assert(list.items[0].installed);
     assert(list.items[1].installed);
     assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+
+    /* Marking the same list again reads the record afresh: an artifact counted once
+     * is not still counted after its record loses the "package" object or the
+     * whole installed.json goes away. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {\n"
+        " \"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"notices\": []},\n"
+        " \"mingw-w64-ucrt-x86_64-gcc\": {\"version\": \"16.2.0-6\", \"size_bytes\": 200,\n"
+        "  \"sha256\": \"2222222222222222222222222222222222222222222222222222222222222222\",\n"
+        "  \"license\": \"GPL-3.0-or-later\", \"notices\": []}\n"
+        "}}\n");
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed);
+    assert(!list.items[1].installed);
+    char installed_json[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(installed_json, sizeof(installed_json), prereqs_root, "installed.json");
+    assert(remove(installed_json) == 0);
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(!list.items[0].installed);
+    assert(!list.items[1].installed);
+
+    /* A per-user install whose pinned list cannot be read is not reported as
+     * incomplete: with no pinned artifacts there is nothing it is missing. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\": 1, \"installed\": {}}\n");
+    char missing_cli[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(missing_cli, sizeof(missing_cli), fx.root, "no-such-nk_cli.py");
+    assert(!package_builder_per_user_prerequisites_incomplete(missing_cli, data_root));
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
 }
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by

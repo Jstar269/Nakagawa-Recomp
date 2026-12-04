@@ -14,6 +14,12 @@
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
 FILE *nk_fopen_utf8(const char *path, const char *mode);
 
+/* Whether `path` names a Windows device rather than a file or folder: the rule
+ * nk_platform_path_is_device documents in nk_platform.h, which calls this on Win32. It lives
+ * here so the readers linked without a platform layer (the disc reader in nk_iso.c, which the
+ * runtime's PSP_ISO reader compiles in) refuse the same paths. POSIX: always false. */
+bool nk_shared_path_is_device(const char *path);
+
 /* What nk_read_file_bounded and nk_read_stream_bounded report. */
 typedef enum NkReadFileStatus {
     NK_READ_FILE_OK = 0,

@@ -294,7 +294,7 @@ each address and access pair is unique. Range and alignment errors name the fiel
 
 The declaration schema is kept lean and focused on core metadata and capability requests:
 
-- **Required root properties:** `schema_version` (must be 1), `id` (package identifier), `display_name`, `version` (semver), `category` (one of the 6 recognized categories), `target_title_id` (title ID or `*`), and `capabilities` (non-empty array of symbolic capability names).
+- **Required root properties:** `schema_version` (must be 1; 2 is the rescale format of section 9.11, which has its own fields), `id` (package identifier), `display_name`, `version` (semver), `category` (one of the 6 recognized categories), `target_title_id` (title ID or `*`), and `capabilities` (non-empty array of symbolic capability names).
 - **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (non-empty array of symbolic instruction-site transform descriptors).
 - **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (an integer from 1 to 16, default `1`, the number of words `stock_digest` covers; only `1` has a defined rewrite, so a larger value refuses the package), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform and carries only `game_version`, `executable_sha256` and `sites` of the timing fields.
 - **Published packages (section 5.1):** a published package adds `published_package` (must be 1), `disc_id`, `disc_version`, `digest_scheme` (`hmac-sha256-executable-key-v1`) and `site_map` (each symbolic name the package uses and its `0x%08x` address, and no other: 4-byte aligned for a name a code site, alternate, ace part site, update boundary or hook uses, otherwise aligned to the largest element type of the data sites that use it), and requires `executable_sha256`. Its stock digests (`stock_digest`, `low_stock_digest`, a data site's `stock_digest`, a data file's `sha256`) are HMAC-SHA-256 under `published_digest_key()`, SHA-256 of a fixed tag and the whole executable. It may not declare `stock_values`: a store site declares `stock_value_digests` instead, the keyed digests (`keyed_stock_value_digest()`) of the tag `stock value`, the site id and each stock value's 32 bits. Codegen embeds the key in the user's own build, and the store-site check (`nk_enh_store`) digests each value the game stores, compares it, and scales the observed value as the builder scales a stock value; a mismatch, or a result outside the f32 or s32 range, stops the run with `ENHANCEMENT_DATA_MISMATCH`, naming the site. `python tools/enhancement_package.py --publish <package> --elf <selected.elf> --base <hex> --disc-id <ID> --disc-version <n.nn> --out <disc_id>-<kind>.json` writes one from a private package and its `.symbols.json`, after checking that it resolves back to the same declaration. Its names come only from that symbol map, and it refuses any name the executable's own symbol table holds. A function without a decompilation name may carry a project-assigned name ending in its own address (`hst_fn_0001ea64`); a name whose 8-hex suffix differs from its site-map address is refused. A published package's `version` has no build metadata and a pre-release tag of at most 16 characters, and its `rng_policy.reason` is at most 1024 characters. Codegen resolves a published package only through `resolve_published_package()`, which refuses `modified_executable` and `site_mismatch`; build-package refuses `other_disc`, `other_revision` and `modified_executable` first, from the disc's PARAM.SFO. `tools/publish_audit.py` (`check_enhancement_packages`) refuses any package outside `assets/enhancements/`, any `.symbols.json`, and any file there, whatever its extension, that is not a valid published package named `<disc id, lowercase>-<kind>.json`. It also refuses a package in which any string or key, outside the digest slots and the site map's addresses, holds an address literal, an 8-hex-digit token delimited by anything but a letter or digit (an instruction word, or an address; a site-map name's own-address suffix is the one exception), a run of more than 8 hex digits, a base64-like run of 32 or more characters, an escaped byte or a control character. A regular-expression gate cannot stop text encoded on purpose: shorter base64 runs, or hex in chunks of 7 digits or fewer, pass it. Bounded fields (`rng_policy.reason` at 1024 characters) limit that, and review covers the rest. The audit checks only a digest's shape: it cannot tell a keyed digest from 32 raw bytes without the executable, so the export command, which computes every digest from the executable, is what makes it a digest.
@@ -303,7 +303,7 @@ The declaration schema is kept lean and focused on core metadata and capability 
 The package loader and AOT codegen hook (`tools/enhancement_package.py` and `tools/codegen.py`) strictly adhere to fail-closed principles:
 
 1. **Unknown Category or Transform:** Any package specifying an unrecognized category string or site transform is immediately rejected.
-2. **Incompatible Schema Version:** Packages with `schema_version != 1` are rejected with an explicit version error.
+2. **Incompatible Schema Version:** Packages whose `schema_version` is neither 1 nor 2 (section 9.11) are rejected with an explicit version error.
 3. **Address Literals:** Any hook symbol, capability name, or site `function` containing address literal patterns (`0x...`, `FUN_...`, `sub_...`, `loc_...`, `func_...`, bare 6–8 digit hex strings, or integer addresses) fails validation.
 4. **Stock Instruction Digest Verification:** Before any AOT transform is emitted, `verify_and_resolve_sites()` checks `executable_sha256` against the guest ELF and verifies that the stock instruction word(s) at `function + insn_offset` match `stock_digest`. If any site's stock word differs, or if a symbolic function cannot be resolved, the entire package is refused and the build stays authentic. Codegen also refuses the package, before it writes any output, when a verified site is not emitted with its rewrite (for example, its function became an untranslatable stub).
 5. **Undeclared Properties:** Extra, unknown, or malformed JSON properties cause validation failure (`additionalProperties: false`).
@@ -477,7 +477,7 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 - `SR_RECORD` and `SR_REPLAY` replay a whole run from a fresh start, so the count starts at zero in both. A recording and its replay are made with the same package and the same `SR_EXPERIMENTAL_60HZ` value.
 - `TestReplayAtOddUpdateCount` in `tools/test_enhancement_package.py` compiles the generated gate, boundary count and `gate_30hz_alt` statement and starts a replay after odd and even numbers of updates.
 
-**Checklist: logic rates above 60 Hz.** This section declares one rate: one logic update per VBLANK, twice the stock rate. A proposal for more updates per second (for a display above 60 Hz) is a new package format, not a new package, and answers each of these first:
+**Checklist: logic rates above 60 Hz.** This section declares one rate: one logic update per VBLANK, twice the stock rate. A proposal for more updates per second (for a display above 60 Hz) is a new package format, not a new package (another stock rate is format version 2, section 9.11), and answers each of these first:
 
 - Every transform of section 9.2 scales by a ratio of two (`count_x2`, `step_x0.5`, $\sqrt{m}$, $\kappa$ and $q$ from a two-update image), and a gate runs one update in two (the parity of the count). Another ratio needs its own transforms and a gate that runs one update in $N$.
 - `vblank_wait_2_to_1` makes the title wait one VBLANK per update; more than one update per VBLANK needs a new pacing rule.
@@ -778,6 +778,137 @@ declares.
   the first story level, through create mode, or to an emitter, a jetpack or a burning object; disc version
   1.00, which the package refuses.
 
+### 9.11. Format Version 2: Any Stock Rate (Format Only)
+
+Sections 9.1 to 9.10 describe format version 1: one stock rate, an update every two VBLANKs. A title that updates
+every three or four VBLANKs (20 or 15 logic updates a second), or at different rates in its menus and in play, needs
+another ratio in every transform, so it needs another format
+([#3291](https://github.com/Jstar269/Nakagawa-Recomp/issues/3291)). Version 2 is that format.
+
+**Format only: planned transforms land in later pull requests.** This build validates a version 2 declaration and
+publishes it (section 5.1). It does not build one: every resolver refuses a version 2 package with
+`version_2_not_built` before a site is rewritten, and no version 1 rewrite is ever applied to a version 2 site.
+Nothing in this section is measured on a PSP or on a title; it states what a file may say.
+
+Version 1 is read exactly as before, and a file is one version or the other: `schema_version` 1 takes the names of
+sections 9.2 to 9.8 and refuses every field below, `schema_version` 2 takes the names below and refuses the
+version 1 names by name. Any other version is refused with "`schema_version` N is not known to this build (it reads 1
+and 2): update Nakagawa Recomp, or ask the package's author for a version 2 file". The shipped packages stay
+version 1 files, and a test pins their declaration digest and fingerprint.
+
+**The model.** A package declares each **stock interval** `k`: how many VBLANKs one logic update takes in the
+unmodified game, from 1 to 8. With the package on, every update takes one VBLANK (`target_interval` is 1, the only
+value), so the ratio of an interval is `R = k`, and version 1 is the case `R = 2`.
+
+| Root field | Required | Meaning |
+| --- | --- | --- |
+| `schema_version` | yes | `2` |
+| `id`, `display_name`, `version`, `target_title_id`, `experimental`, `min_runtime_version`, `game_version`, `executable_sha256` | as version 1 | the same rules; `target_title_id` names one title |
+| `category` | yes | `timing_frame_presentation`; the other categories stay version 1 packages |
+| `capabilities` | yes | `logic_rescale`, plus `launch_velocity_write` when a `damped_launch` site needs it; no other name |
+| `logic` | yes | the intervals, below |
+| `rng_policy` | yes | `mode` (`rescale_probability`, `subtick` or `unmodified`) and `reason`. `unmodified` is refused in a package with a `probability`, `probability_once` or gate site or a probability data value |
+| `sites` | yes | may be empty beside `data_sites`, as in version 1 |
+| `data_sites`, `data_files`, `ace_parts` | no | below |
+| `timing_model` | no | `frame_counted` (the default) or `measured_delta` (a title that measures its own time per update) |
+| `description` | no | what the package covers and its known limits: plain text, at most 1024 characters |
+| `tier` | no | `scaffold`: an authoring start, private only; a published package may not declare it |
+| `site_map` | no | names and their `0x%08x` guest addresses as the loader places the module, so that a private package is one file; the `.symbols.json` file beside the package is still read |
+
+**`logic`** has `target_interval`, `intervals` (1 to 8) and, for a title with several intervals in one loop,
+`selector` and `boundary`. An interval has an `id`, its `stock_interval`, an optional `boundary` (function,
+`insn_offset`, `stock_digest`, as section 9.5), an optional `rescale` (`false` leaves that scene at its stock pace, so
+its ratio is 1) and an optional `note`. The validator refuses:
+
+- a `stock_interval` outside 1 to 8, a lone interval with `stock_interval` 1, and a package in which no interval is
+  rescaled;
+- a `selector` in a package with one interval. A selector is `"wait_argument"`, or a variable (`variable`, `offset`,
+  `type` of `u8`, `u16`, `u32` or `s32`, the offset aligned to the type);
+- with a selector: no `logic.boundary`, an interval with a boundary of its own, or two intervals with the same
+  `stock_interval`;
+- without a selector: `logic.boundary`, an interval of several without its own boundary, or two intervals on one
+  boundary word;
+- one interval with no boundary when a site is a gate or declares `gate_phase` or `split`, or when the package has an
+  `ace_parts.load` part;
+- a boundary on a word a site rewrites.
+
+**Site transforms.** The names are rate-neutral, because `count_x2` would be false at another ratio.
+
+| Version 2 | Version 1 | Version 2 | Version 1 |
+| --- | --- | --- | --- |
+| `wait_interval` | `vblank_wait_2_to_1` | `euler_accel` | `accel_x0.25` |
+| `count` | `count_x2` | `euler_launch` | `launch_velocity_x0.5` |
+| `count_sparse` | `count_x2_even` | `damped_source` | `velocity_source_x_kappa` |
+| `offset` | `offset_x2` | `damped_launch` | `launch_from_rest_60hz` |
+| `window_start` | `window_start_x2` | `gate` | `gate_30hz` |
+| `count_arguments` | `argument_x2` | `gate_hold` | `gate_30hz_hold` |
+| `step` | `step_x0.5` | `gate_alt` | `gate_30hz_alt` |
+| `probability` | `probability_per_update_x0.5` | `gate_store` | `gate_30hz_store` |
+| `decay` | `decay_k_to_1-sqrt(1-k)` | `gate_state_phase` | `gate_30hz_phase` |
+| `retention` | `retention_m_to_sqrt(m)` | `value_reference` | `value_reference` |
+
+Three have no version 1 form: `probability_once` (the chance of at least one event per stock update is kept),
+`rate_setting` (the title's own rate value) and `interval_select` (a store to the selector variable). `clip_x_widen`
+stays a version 1 code-hook transform, and `f32_x3` is a `count` or a `rate_setting` with the stock interval
+declared.
+
+A site keeps its version 1 fields (`id`, `function`, `insn_offset`, `stock_digest`, `word_count`, `operand`,
+`arguments`, `acceleration_site`, the pinned low word, `stock_values`, `requires`, `alternates`, `phase_time`,
+`velocity_offset`, `gravity_axis` and the site references), checked by the version 1 rules themselves, and takes:
+
+| Field | On | Meaning |
+| --- | --- | --- |
+| `note` | any site, data site or interval | a label of at most 160 characters |
+| `intervals` | every site of a package with several intervals, except `interval_select` | the ids of the intervals the site runs under; a data site names exactly one |
+| `stock_intervals` | a site of a package with several intervals | rescaled intervals under which the site runs its stock statement on purpose |
+| `gate_phase` | `gate`, `gate_hold`, `gate_alt`, `gate_store`, `count`, `step` | 0 to `R - 1`, 0 by default; another phase needs a `note` |
+| `split` | `step`; `rate_setting` with a time in `ms` or `us` | `true` spreads an integer step over the updates of a block |
+| `bound` | `count`, `count_arguments`, a `count` data site or cell | `first_at` or `after`: whether the event first holds at the count or after it. Required on `count_arguments`, on a `count` that declares stock values, and on a `count` data site or cell |
+| `field_type` | `count`, `rate_setting` | the integer field the value is stored in (`u8` to `s32`) |
+| `order` | `euler_launch`, required | `semi_implicit` or `explicit` |
+| `role`, `unit`, `rounding` | `rate_setting` | `role` is `vblanks_per_update`, `updates_per_second`, `seconds_per_update` or `step_clamp_min`; the last two take a `unit` of `s`, `ms` or `us`, the first two none; `rounding` is `nearest`, for a time in `ms` or `us`, and never beside `split` |
+| `off_phase_condition` | `gate_state_phase` | version 1's `odd_phase_condition` |
+
+An `interval_select` site needs a selector with a variable, names one store, and declares `stock_values` (the
+stock intervals its store may write, each one an interval of the package) or, published, `stock_value_digests`.
+
+The validator does not read a site's instruction. Whether a `count` on an immediate needs `bound`, whether an image
+fits its field and whether a rate value fits its interval are the planner's checks, which this build does not have.
+
+**Data.** A data site takes `count`, `step`, `probability`, `probability_once`, `decay`, `retention`,
+`euler_accel` or `rate_setting`, with `note`, `bound`, `intervals`, `role`, `unit` and `rounding` as above. A data
+file is `csv` (section 9.6, with version 2 transform names and a `bound` on each `count` cell) or `binary`: `id`,
+`path`, `sha256` and `cells` of `offset`, `type`, optional `count` (1 to 256), `transform` and `bound`, each element
+aligned to its type and no two cells overlapping. A package with several intervals may not declare `data_files` or
+`ace_parts`: neither says yet which interval applies.
+
+**Published form.** Section 5.1 applies unchanged, with these additions: every interval boundary and
+`logic.boundary` is keyed like a site; the site map names each boundary's function (4-byte aligned) and the selector
+variable (aligned to its type); and a store site's `stock_values` become `stock_value_digests` from the stock bits
+alone, with no rewrite planned, so the check that each scaled value fits moves to the build. An inline `site_map`
+is the source of the published one and is not part of the resolved declaration.
+
+A `note` and the `description` are labels. In a published package they are checked like every other string, and
+also refused when they contain a number of four or more digits, a drive path, a rooted path or `://`. The publish
+command, which reads each site's stock word, also refuses a note that states that site's own stock value or the
+value the package makes of it, and prints every note and the description for the publisher to read. Notes are part
+of the declaration digest, so editing one rebuilds every user's package.
+
+The schema aid `assets/enhancement_package.schema.json` describes both versions: `schema_version` chooses
+`$defs/version_1` or `$defs/version_2`. The second holds the names, limits and field rules above that a JSON Schema
+can state; rules that compare two places in a file (a site's interval ids, a boundary on a rewritten word, the fit of
+a `gate_phase` to its ratio) are the validator's alone. The validator is the authority, and a test keeps the aid's
+names, numeric limits and text rules aligned in the hosted Python tests without optional dependencies.
+The whole-document check that the aid accepts validator-approved examples needs a Draft 2020-12 engine to
+evaluate references and conditional rules. It runs when the optional `jsonschema` package is installed.
+
+Two private files may sit beside a package and are never a package: `<disc_id>-60hz.candidates.json` (sites a tool
+proposed) and `<disc_id>-60hz.evidence.json` (the author's evidence for each site). Each takes the package's own file
+name, the disc ID in lowercase and the kind (`ucus12345-60hz`), before its ending. The loader refuses a file with
+either name, and the publication audit refuses one wherever it is in the tree, in any letter case. A file that only
+ends in `.evidence.json` or `.candidates.json` under another name is not a package's file, and neither check judges
+it.
+
 ## 10. Play Modes: Authentic, Enhanced and Ace
 
 The player offers three play modes per game (#2055):
@@ -845,6 +976,20 @@ resolved the same way: every preset turns crisp text on, and Ultra turns full 32
 presets leave it to the library.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
+
+A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
+fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
+(`src/rt/ace.h`) sets each variable that decides how an Authentic launch plays to the value that launch exports:
+`SR_ACE=off` and the other play-mode variables above, the GPU GE (`SR_GPU_GE=1`, which every launch exports), native
+resolution and frame rate with vblank pacing on (`SR_NOVBPACE` removed, as a normal launch removes it), both
+upscalers off, the retired part switches empty, and online play, cheats and developer mode off. It also clears
+`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`. A variable the environment set to another value
+is replaced, and one `LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line
+follows. A Lite run is therefore Authentic whatever it inherits. The rest of what the launcher exports is left as
+inherited: host preferences, the console's nickname and time zone, the online-play and cheat details the fixed
+switches make inert, the game's paths, and the routes only a launcher has. `tools/test_lite_profile.py` fails on a
+variable the launcher writes that is in neither the table nor that named list, and keeps the values the launcher
+spells out for an Authentic launch equal to the table's, with every retired switch in it.
 
 ### 10.2. Authentic Is Untouched
 

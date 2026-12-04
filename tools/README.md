@@ -536,13 +536,16 @@ in issue #317. The measured result snapshot is in
 | `test_ge_flight_overhead.py` | Bench-output parsing, bootstrap interval and verdicts of the GE flight-recorder overhead driver. |
 | `test_funcdiff_cmp.py` | Fail-closed oracle trace comparison: divergence, empty and truncated traces fail. |
 | `test_gate_exit_resolution.py` | Shared exit-stub discovery and trace helpers used by the correctness gates. |
+| `test_gl_present.py` | The OpenGL presenter shows every pixel of a frame where the plan puts it, on desktop OpenGL 3.3 and OpenGL ES 3.0. |
 | `test_ge_capture.py` | GE capture route regressions. |
+| `test_ge_renderer_table.py` | The opt-in renderer table maps each operation to its own Vulkan function, and the Make switch adds the adapter only when asked. |
 | `test_ge_nonfinite_vertex.py` | Tests for the GE's fail-closed handling of a non-finite vertex. |
 | `test_ge_stat_windows.py` | `SR_GESTAT` windows close once per VCOUNT boundary crossing, and the window parser that reads them. |
 | `test_ge_transition_trace.py` | Tests for the narrow GE transition trace and its offline diff. |
 | `test_hardware_runner_protocol.py` | Executable conformance suite for the hardware runner autonomy design. |
 | `test_incident_regression_private.py` | Exact-incident regression against preserved private evidence. |
 | `test_intr_waits_matrix.py` | Guards for the interrupt and dispatch-context conformance matrix. |
+| `test_lite_profile.py` | Nakagawa Lite's build-time settings: an inherited Enhanced environment becomes an Authentic run, in step with the launcher. |
 | `test_library_build.py` | Regressions for the resumable whole-folder library build and its disc check. |
 | `test_compat_table.py` | The whole-library summary's tier rules, and that no title, disc ID, file name or hash reaches it. |
 | `test_disc_verify.py` | Whole-image hashing, the Redump datafile reader (Redump's zip, refused entity-bearing lists), the bundled list against its pin, the verified retail / modified / unknown tiers, and bring-up library records keyed by disc ID plus hash. |
@@ -554,6 +557,7 @@ in issue #317. The measured result snapshot is in
 | `test_padscript_from_log.py` | Controller log to pad script conversion: press widths, mask-change spans and stick columns. |
 | `test_perf_summary_diff.py` | Performance summary comparison within a tolerance. |
 | `test_perf_attribution.py` | Synthetic regressions for the present-cadence and cost attribution report, including source pins on the emitter formats. |
+| `test_lite_pause_pacing.py` | A Lite build's pause menu offers no Frame pacing row and keeps the output cap its profile fixes; a default build keeps the row. |
 | `test_pgf_writer.py` | PGF writer determinism and public-reader round trip over generated glyph sets. |
 | `test_pgf_validate_parity.py` | Field-by-field parity of the native PGF validator and its Python mirror on seeded images and mutations. |
 | `test_ttf2pgf.py` | Converter determinism, manifest/pin binding, named refusals, and public-reader round trip over the pinned font fixture. |

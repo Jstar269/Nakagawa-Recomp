@@ -461,7 +461,8 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
 
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
-    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+    bool exclusive = strchr(mode, 'x') != NULL;
+    int flags = O_WRONLY | O_CREAT | (exclusive ? O_EXCL : O_TRUNC);
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
@@ -470,7 +471,8 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode) {
 #endif
     int fd = open(path, flags, 0600);
     if (fd < 0) return NULL;
-    FILE *file = fdopen(fd, mode);
+    /* The descriptor already carries O_EXCL, so fdopen gets the mode without its 'x'. */
+    FILE *file = fdopen(fd, "wb");
     if (!file) close(fd);
     return file;
 }
@@ -2319,6 +2321,12 @@ bool nk_platform_is_path_separator(char c) {
 
 bool nk_platform_path_is_absolute(const char *path) {
     return path != NULL && path[0] == '/';
+}
+
+/* POSIX has no Win32 device namespace or reserved DOS device path names. */
+bool nk_platform_path_is_device(const char *path) {
+    (void)path;
+    return false;
 }
 
 bool nk_platform_path_chars_equal(char a, char b) {

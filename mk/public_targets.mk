@@ -121,9 +121,11 @@ PUBLIC_TARGETS := \
 	launcher-secret-selftest \
 	coro-selftest \
 	coro-selftest-asm \
+	hle-dialog-render-selftest \
 	hle-thread-selftest \
 	aot-return-boundary-thread-selftest \
 	hle-thread-selftest-build \
+	hle-thread-compact-selftest \
 	sdl3-headless-shim \
 	sdl3-headless-selftest \
 	hle-title-selftest \
@@ -359,9 +361,11 @@ HELP_DESCRIPTION_nk-ui-focus-selftest := build and run the nk_ui focus graph, in
 HELP_DESCRIPTION_launcher-secret-selftest := build and run the launcher's hidden moment, its themes and the Love All table, SDL-free
 HELP_DESCRIPTION_coro-selftest := run the coroutine selftest
 HELP_DESCRIPTION_coro-selftest-asm := run the coroutine selftest on the Android stack-switch backend (POSIX hosts)
+HELP_DESCRIPTION_hle-dialog-render-selftest := check utility dialog acknowledgement through SDL3/Vulkan and savedata
 HELP_DESCRIPTION_hle-thread-selftest := build and run the HLE thread selftest
 HELP_DESCRIPTION_aot-return-boundary-thread-selftest := run the real recomp/scheduler thread-boundary regression
 HELP_DESCRIPTION_hle-thread-selftest-build := build the HLE thread selftest only
+HELP_DESCRIPTION_hle-thread-compact-selftest := build and run the HLE thread selftest in Lite's compact layout
 HELP_DESCRIPTION_sdl3-headless-shim := build the headless SDL3 stand-in for hosts without SDL3 (NK_HEADLESS_SDL3=1)
 HELP_DESCRIPTION_sdl3-headless-selftest := check the headless SDL3 stand-in's contracts
 HELP_DESCRIPTION_hle-title-selftest := run title-configured HLE selftests

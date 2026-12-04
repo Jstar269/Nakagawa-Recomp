@@ -1922,7 +1922,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   not read by a tool). `ge-through-z` (case 185, `tests/fixtures/psp_oracle/probe_ge_sample.c`) on boot 180 at
   `e4e6a3a2`, 23 records. The launch commit is an ancestor of this tree, and its cells, case number and test id
   in `probe_ge_sample.c` and its Makefile CASE lines are identical to this tree's (the case has since changed
-  where it reads the depth words, where it draws its colour and what it restores: the 2026-11-20 entry below). The
+  where it reads the depth words, where it draws its colour and what it restores: the 2026-11-20 entry below; and
+  since #3343 it refuses the XMB context: section 8). The
   envelope is
   acceptance-eligible with 0 blockers (evidence class `PSP_HARDWARE`, source commit binding `MATCH` on a clean
   committed tree), every record is PASS, the stream ends COMPLETE PASS, and every list reached GE idle. The raw
@@ -1953,7 +1954,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   (operator-declared, not read by a tool); PSPLink built from `pspdev/psplinkusb` `7a0035d9`. Both cases (cases 187
   and 188, `tests/fixtures/psp_oracle/probe_ge_sample.c`) were built from `05aafe975`, the head of the pull request that
   added them; it is not an ancestor of this tree, and its `probe_ge_sample.c` and its Makefile CASE lines for these
-  cases are identical to this tree's. Each envelope is acceptance-eligible with 0 blockers (evidence class
+  cases are identical to this tree's apart from the #3343 scanout refusal, which came after these runs and makes
+  both cases refuse the XMB context ("VRAM 0x110000..0x13ffff and the XMB context" in section 8). Each envelope is
+  acceptance-eligible with 0 blockers (evidence class
   `PSP_HARDWARE`, source commit binding on a clean committed tree), every record is PASS, each stream ends COMPLETE
   PASS, every wait ended DONE and no `sceGeBreak` reset ran. The raw envelopes and host0 logs stay in the private
   campaign directory.
@@ -1985,8 +1988,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   `ge-depth-bounds` (case 192, `tests/fixtures/psp_oracle/probe_ge_sample.c`) ran on boot 225 at `306579a11`, 63
   records; `ge-through-z` (case 185, the same file) ran on boot 226 at `6380c2c5a`, 22 records. Both commits are
   ancestors of this tree. The `ge-depth-bounds` section of `probe_ge_sample.c` and both cases' Makefile CASE lines
-  are identical to this tree's; `ge-through-z` has since gained a save and restore (last sub-bullet below), with
-  its cells and per-cell records unchanged. Each envelope is acceptance-eligible with 0 blockers (evidence class
+  are identical to this tree's apart from the #3343 scanout refusal, which came after these runs and makes both
+  cases refuse the XMB context (section 8); `ge-through-z` has since gained a save and restore (last sub-bullet
+  below), with its cells and per-cell records unchanged. Each envelope is acceptance-eligible with 0 blockers (evidence class
   `PSP_HARDWARE`, source commit
   binding `MATCH` on a clean committed tree), every record is PASS, each stream ends COMPLETE PASS, every wait ended
   with the list done or the GE idle and no `sceGeBreak` reset ran. The raw envelopes and host0 logs stay in the
@@ -2036,7 +2040,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   PSP-3000 and firmware identity of the entry above, XMB context, one launch per boot after the `transport-write`
   preflight (PSP-TRANSPORT-001 is not re-cited), with nobody operating the console. `ge-through-z` ran on boot 229
   at `1972d515c`, the revision that saves and restores its VRAM (an ancestor of this tree whose case section and
-  Makefile CASE lines are identical to this tree's), 23 records; `ge-depth-bounds` ran on boot 230 at `306579a11`
+  Makefile CASE lines are identical to this tree's apart from the later #3343 scanout refusal), 23 records; `ge-depth-bounds` ran on boot 230 at `306579a11`
   with the binary of the boot 225 run, 63 records. Each envelope is acceptance-eligible with 0 blockers (evidence
   class `PSP_HARDWARE`, source commit binding `MATCH` on a clean committed tree), every record is PASS, each stream
   ends COMPLETE PASS and no `sceGeBreak` reset ran. The raw envelopes and host0 logs stay in the private campaign
@@ -5441,8 +5445,20 @@ and unload. The verdict also keeps PSPLink's `modstun` reply in `modstun_reply`.
 Its `Status` field is the probe's `module_stop` return value: 0 only after main
 ended and was deleted. Per-partition free-memory changes
 are retained as diagnostics; allocator equality is not a teardown gate. The runner
-also requires a qualified shell and the host0 round-trip. `exprint` output remains
-diagnostic because its interpretation is not qualified, so its status is `NOT_RUN`.
+also requires a qualified shell and the host0 round-trip, and it reads PSPLink's
+`exprint` reply after every case (#3343). PSPLink keeps the first exception it caught
+on a boot, in any thread, and every later `exprint` on that boot repeats it. On
+2026-11-30 a probe's VRAM fill faulted the XMB's own graphics thread; the teardown's
+`exprint` named that exception, the snapshots were clean, the case was reported PASS,
+and the console froze about 13 minutes later. So only the exact reply "No exception
+occurred" from a command that exited passes (`exprint_status` `PASS`). Any other reply
+is `FAIL`: the issue names the exception, thread and module the frame gives, the reply
+stays whole in `exprint_reply` and its named lines in `exprint_exception`, and the runner
+stops with `PHYSICAL_INTERVENTION_REQUIRED` without a reset, so no further case launches on
+that boot. The next launch needs a newer qualified boot: a soft reset has requalified the PSP
+after a probe's deliberate exception (the `exception-a*` and `insn-trace-exception` cases),
+and a console that hangs, as the XMB did, needs a power cycle. No reply, or a command that
+did not exit, is `BLOCKED`, because an exception cannot be ruled out.
 Missing snapshots, incomplete host0 capture, or a failed probe block recovery. Only a
 completed probe with passing case records and a confirmed teardown failure may enter
 the L0/L1/L2 recovery ladder. The ladder allows one PSP reset per runner campaign/session,
@@ -5455,6 +5471,52 @@ stops at L4.
 **Repeated-launch PSPLink
 teardown hardware acceptance** remains `NOT_RUN`; source and unit-test success do not
 establish that a qualified console passes these checks.
+
+### VRAM 0x110000..0x13ffff and the XMB context (#3343)
+
+On 2026-11-30 a `ge-aa-line` launch in the XMB context filled VRAM 0x110000..0x13ffff, which lies
+clear of both XMB display buffers (0x0 and 0x88000). The teardown's `exprint` named an
+address-store exception in the XMB's own graphics thread on a word of that fill, and the console
+froze about 13 minutes later. The XMB keeps live data in that block, and saving and restoring it
+does not help, because the XMB reads it while a probe has it filled. No VRAM range is recorded as
+free in the XMB context, so a probe case that writes the block draws only in the game context: it
+reads `sceDisplayGetFrameBuf` first and goes on only when no framebuffer is scanned out (result
+>= 0 and a null address, what standalone PSPLink reports after a soft reset, PSP-CPU-TIMING-001).
+Any scanout, the XMB's included, or an unreadable display refuses the launch before it touches
+VRAM or the GE. The cases, from their sources:
+
+| Case | What it writes in the block | Measured context | Since #3343 |
+| --- | --- | --- | --- |
+| `ge-aa-line` (194) | colour rows of 0x110000..0x13ffff, saved and restored | XMB (boot 244), not cited | refuses any scanout in `display-check` (#3344) |
+| `ge-raster-bounds` (187), `ge-depth-bounds` (192) | 0x110000..0x197fff, saved and restored | XMB (boots 214, 225 and 230) | `display-check` refuses any scanout; before, it refused a null scanout and drew only in the XMB |
+| `ge-raster` (123), `ge-depth-round` (188) | the GE's depth words, 0x112000..0x113fff | `ge-raster`: not recorded; `ge-depth-round`: XMB (boot 215) | refuses any scanout; every record SKIP |
+| `ge-through-z` (185) | depth and colour, 0x110000..0x120fff, saved and restored | XMB (boots 180, 226 and 229) | refuses any scanout; every record SKIP |
+| `ge-rtt` (158) | its render target, 0x120000..0x120fff | XMB (boot 137) | refuses any scanout; every record SKIP |
+| `dma-timing` (118) | both 1 MiB VRAM halves, the XMB's display buffers included | game context, inferred (boots 61 to 63 are recorded only as after a PSPLink soft reset) | refuses any scanout; every record SKIP |
+
+`ge-sample`, `ge-mip`, `ge-light`, `ge-overlap`, `ge-clut-mip` and `ge-weight` write VRAM only at
+0x100000..0x101fff; their depth pointer is 0x110000 with the depth test and depth writes off, so the
+GE neither reads nor writes there, and they are unchanged. `solid-triangle-8888-v1` writes only the
+first 1 KiB of VRAM, behind its own scanout guard.
+
+The two `display-check` cases keep their record; its word 6 is now refuse | overlap << 1, where it
+was the overlap-or-unreadable flag. The other five add no record: a refused launch writes every
+registered record SKIP, with its usual word count (all 0) and, as its result, the scanned-out
+address or the failed call's result. A launch that draws writes the stream it always wrote, so the
+measured streams and the `ge-raster` and `ge-rtt` corpus runs keep their registered shape.
+`parse_golden.ge_display_rule_problems` and `parse_golden.scanout_refusal` check a stream against
+these rules. Nothing a cell measures changed, and the cited runs stand for the cells they measured.
+On 2026-11-30 (UTC) all seven changed cases ran at `9a49f0d23` (a #3370 head with this tree's
+probe sources) on a PSP-3000 in the game context: no framebuffer scanned out, one soft reset from
+the XMB to standalone PSPLink, one launch per boot after the transport-write preflight (boots 251
+to 263). Every case drew, every record PASSed, every envelope was acceptance-eligible (evidence
+class `PSP_HARDWARE`, source commit `MATCH` on a clean committed tree), and PSPLink's `exprint`
+read "No exception occurred" before and after each launch. The draw streams match the cited runs
+as each row in `tools/psp_oracle/manifest.json` states. This is PSP hardware evidence on synthetic
+patterns, one launch per case, on one console; the boots, cases and PRX SHA-256 values are in
+[the run's report on #3370](https://github.com/Jstar269/Nakagawa-Recomp/pull/3370#issuecomment-7289214806), and the raw envelopes stay private. The refusal path has not
+run on hardware: it needs the XMB context, which is the risk the rule removes. Any new run of
+these cases needs the game context.
 
 An AI agent may own the host-side work. It must **never**:
 

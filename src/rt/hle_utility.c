@@ -299,7 +299,7 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
  * headless or automated run, every dialog keeps the answer it had before there was a UI, at its
  * first Update, so no test or route waits. The overlay's own host flag follows that answer. */
 static int dialog_ui_host(void) {
-    const int host = gui_dialog_host() != 0;
+    const int host = !sr_dialog_ui_draw_failed() && gui_dialog_host() != 0;
     sr_msgdialog_overlay_set_host(host);
     return host;
 }
@@ -493,8 +493,12 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         dialog_unlock();
         if (!taken) return 0;
         /* The row the person chose, with any overwrite or delete confirmed on the list, carried
-         * out from the list as it was opened (savedata.c). A list that went away without an
-         * answer is a cancel: nothing is loaded, saved or deleted that nobody chose. */
+         * out from the list as it was opened (savedata.c). An already-open list that went away
+         * without an answer (for example, abandoned after a dialog draw failure, #3507) finishes
+         * as CANCELLED (result 1) so nothing is loaded, saved or deleted that nobody chose. Note
+         * the parity difference for LISTLOAD and LISTSAVE: a fresh headless run below
+         * (sr_savedata_execute_sized) acts on the focused row, whereas losing the UI mid-list
+         * cancels visibly; LISTDELETE cancels in both paths. */
         const uint32_t result = sr_savedata_execute_list_choice(param, size, answer == 1 ? name : NULL);
         dialog_lock();
         if (generation == s_dlg_generation) {
@@ -1052,7 +1056,49 @@ static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
     return utility_dialog_init(d, param);
 }
 static uint32_t h_GamedataDialogInit(CpuState *s) { return utility_storage_init(&s_gamedata_dialog, A0); }
-UTILITY_DIALOG_HANDLERS(h_GamedataDialog, s_gamedata_dialog)
+/* sceUtilityGamedataInstall copies the disc's PSP_GAME/INSDIR to the Memory Stick and writes a
+ * PARAM.SFO for it. The runtime does not do that install, and no PSP evidence says what the
+ * dialog writes or reports when it cannot: in the one capture (PSP-HLE-UTILITY-DIALOG-001, boot
+ * 206, no disc, not acceptance-eligible) it stayed RUNNING to the poll cap, its progress word 0
+ * and its result word unread. Answering FINISHED with result 0 told a game its data was installed
+ * when nothing was written, and the game then failed looking for the files (#3387). So the
+ * Update that would start the install stops the run by name instead, before the dialog has
+ * written, created or remembered anything: no result word, no Memory Stick directory, no
+ * PARAM.SFO. The measured install waits for a PSP measurement (#3387). */
+static _Noreturn void gamedata_install_stop(void) {
+    fprintf(stderr, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate would install "
+                    "PSP_GAME/INSDIR to the Memory Stick; that install and its result are not "
+                    "measured on a PSP, so the run stops here with nothing written (#3387)\n");
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+    if (path && *path) {
+        FILE *events = fopen(path, "ab");
+        if (events) {
+            fputs("BOOT_EVENT phase=stop reason=semantic-boundary "
+                  "boundary=gamedata-install-unmeasured issue=3387\n", events);
+            fclose(events);
+        }
+    }
+    sr_hit_hle = 1;
+    if (sr_sched_on)
+        sr_run_end(7, "gamedata_install_unmeasured", "GAMEDATA_INSTALL_UNMEASURED stopped the run");
+    longjmp(g_hle_jmp, 1);
+}
+/* Every other state takes the shared rules of utility_dialog_update (WRONG_TYPE, INVALID_STATUS
+ * during INIT and at NONE); only the Update that would start the install work stops. */
+static uint32_t h_GamedataDialogUpdate(CpuState *s) {
+    (void)s;
+    dialog_lock();
+    int install = 0;
+    if (s_utility_slot == UTILITY_SLOT_GAMEDATA) {
+        utility_slot_settle_locked();
+        install = s_gamedata_dialog.status == 2 && !s_gamedata_dialog.work_started;
+    }
+    dialog_unlock();
+    if (install) gamedata_install_stop();
+    return utility_dialog_update(&s_gamedata_dialog);
+}
+static uint32_t h_GamedataDialogStatus(CpuState *s) { (void)s; return utility_dialog_status(&s_gamedata_dialog); }
+static uint32_t h_GamedataDialogShutdown(CpuState *s) { (void)s; return utility_dialog_shutdown(&s_gamedata_dialog); }
 /* sceUtilityHtmlViewerGetStatus and sceUtilityScreenshotGetStatus: the runtime has no HTML viewer
  * or screenshot dialog (their InitStart imports are not registered and stop the run), so neither
  * type can hold the dialog slot, and a GetStatus for a type that does not hold it is WRONG_TYPE.

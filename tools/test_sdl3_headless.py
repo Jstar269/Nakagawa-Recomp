@@ -9,7 +9,8 @@ native job builds the stand-in; this module is what does:
 
 * each refusal (SDL3 found by discovery, NK_REQUIRE_SDL3=1, a non-POSIX target, a clean goal
   that skips discovery) stops Make by name, and a clean goal on its own still runs;
-* without the switch the make database names nothing of it;
+* without the switch the make database names it only in the public target catalog, and its
+  two targets stop by name rather than build nothing;
 * the stand-in's own contract check (`sdl3-headless-selftest`) builds and passes with gcc.
   ``SDL3_PROVIDER=none`` on the command line stands for a host without SDL3, so the target
   builds the same way on a host that has one: it compiles only the stand-in and its selftest,
@@ -47,7 +48,7 @@ SDL3_ABSENT = ("SDL3_PROVIDER=none", "SDL3_VERSION=none", "SDL3_ERROR=")
 _SWITCH_VARIABLES = ("NK_HEADLESS_SDL3", "NK_REQUIRE_SDL3", "NK_TARGET", "MAKEFLAGS", "MAKELEVEL", "MFLAGS")
 
 
-def _make(make: str, cc: str, build_root: str, *args: str, timeout: int = 300) -> subprocess.CompletedProcess:
+def _make(make: str, cc: str, build_root: str, *args: str, timeout: int = 300) -> subprocess.CompletedProcess[str]:
     """Run make at the repository root with the switch's own variables taken only from *args*."""
     env = {key: value for key, value in os.environ.items() if key not in _SWITCH_VARIABLES}
     command = [make, "-C", str(ROOT), f"CC={cc}", "GAME_NAME=ci", f"BUILD_ROOT={build_root}", *args]
@@ -64,11 +65,11 @@ class PosixHeadlessSwitchTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.build_root = Path(self._tmp.name).as_posix()
 
-    def make(self, *args: str, timeout: int = 300) -> subprocess.CompletedProcess:
+    def make(self, *args: str, timeout: int = 300) -> subprocess.CompletedProcess[str]:
         assert POSIX_MAKE and POSIX_CC
         return _make(POSIX_MAKE, POSIX_CC, self.build_root, *args, timeout=timeout)
 
-    def assert_refused(self, result: subprocess.CompletedProcess, reason: str) -> None:
+    def assert_refused(self, result: subprocess.CompletedProcess[str], reason: str) -> None:
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(reason, result.stderr, result.stdout + result.stderr)
         # Refused while Make reads its files: nothing was built or planned.
@@ -95,7 +96,12 @@ class PosixHeadlessSwitchTests(unittest.TestCase):
         result = self.make("NK_HEADLESS_SDL3=1", "-n", "clean")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_without_the_switch_the_make_database_names_nothing_of_it(self) -> None:
+    def test_without_the_switch_the_make_database_names_only_its_catalog_entries(self) -> None:
+        # The public target catalog lists the two stand-in targets, and each is a rule that stops
+        # Make (below); nothing else in the database names the switch or the stand-in.
+        allowed = ("PUBLIC_TARGETS :=", ".PHONY:", "HELP_DESCRIPTION_sdl3-headless-shim :=",
+                   "HELP_DESCRIPTION_sdl3-headless-selftest :=", "sdl3-headless-shim:",
+                   "sdl3-headless-selftest:", "\t$(error $@ needs NK_HEADLESS_SDL3=1")
         for discovery in (SDL3_FOUND, SDL3_ABSENT):
             with self.subTest(discovery=discovery[0]):
                 result = self.make(*discovery, "-p", "-n", "heap-selftest")
@@ -103,8 +109,20 @@ class PosixHeadlessSwitchTests(unittest.TestCase):
                 database = result.stdout
                 self.assertIn("NK_TARGET_OS", database)  # the database was printed
                 # Its variables and its targets; a file list may still name the sources.
-                for name in ("NK_HEADLESS_SDL3", "sdl3-headless"):
-                    self.assertNotIn(name, database)
+                naming = [line for line in database.splitlines()
+                          if "NK_HEADLESS_SDL3" in line or "sdl3-headless" in line]
+                self.assertTrue(naming, "the catalog lists the stand-in's targets")
+                self.assertEqual([line for line in naming if not line.startswith(allowed)], [])
+
+    def test_without_the_switch_the_stand_in_targets_stop_by_name(self) -> None:
+        # Listed in `make help`, they must not report success having built nothing.
+        for discovery in (SDL3_FOUND, SDL3_ABSENT):
+            for target in ("sdl3-headless-shim", "sdl3-headless-selftest"):
+                with self.subTest(discovery=discovery[0], target=target):
+                    result = self.make(*discovery, "-n", target)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(f"{target} needs NK_HEADLESS_SDL3=1", result.stderr)
+                    self.assertNotIn("sdl3_headless.c", result.stdout)
 
     def test_the_stand_in_selftest_builds_and_passes(self) -> None:
         result = self.make("NK_HEADLESS_SDL3=1", *SDL3_ABSENT, "sdl3-headless-selftest", timeout=600)
