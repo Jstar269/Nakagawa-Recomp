@@ -512,8 +512,8 @@ static void quiet_drive_errors_end(BOOL mode_set, DWORD previous_mode) {
     if (mode_set) SetThreadErrorMode(previous_mode, NULL);
 }
 
-/* The drive type of a volume root ("E:\", "\\server\share\", a mounted-folder root), asked
- * with no system dialog. The drive scan below and nk_platform_volume_info both ask here. */
+/* The drive type of a volume root (a drive letter's root, a share's root or a mounted-folder
+ * root), asked with no system dialog. The drive scan below and nk_platform_volume_info both ask here. */
 static UINT drive_type_quiet(const WCHAR *volume_root) {
     DWORD previous_mode;
     const BOOL mode_set = quiet_drive_errors_begin(&previous_mode);
@@ -2050,7 +2050,7 @@ bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volu
               utf8_to_wide(real, wreal, NK_FINAL_PATH_CHARS) &&
               GetVolumePathNameW(wreal, volume, NK_FINAL_PATH_CHARS);
     if (ok) {
-        /* GetVolumePathNameW ends the root with a separator ("C:\", "\\server\share\"); the
+        /* GetVolumePathNameW ends the root with a separator (a drive letter's or a share's root); the
            resolved folder is that root when it differs only by that last separator. */
         size_t real_len = wcslen(wreal);
         size_t volume_len = wcslen(volume);
