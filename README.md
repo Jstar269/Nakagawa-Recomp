@@ -243,8 +243,8 @@ in for the PSP's system software, graphics and sound. The player is written in C
   always: some games end without naming a cause, and some keep running on a black screen.
 - No games, firmware or Sony system fonts ship here, and no game data is ever downloaded. Games show the project's
   own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import the fonts from
-  your own PSP in Settings > **PSP FONTS**, or with `python tools/nk_cli.py fonts import <folder>`
-  ([how to copy them](docs/SETUP.md#copying-the-fonts-from-your-psp)).
+  your own PSP in Settings > **PSP FONTS** (from a source checkout, `python tools/nk_cli.py fonts import <folder>`
+  also works; [how to copy them](docs/SETUP.md#copying-the-fonts-from-your-psp)).
 - The player works offline, and every connection it can make is opt-in and off by default. In v0.0.4 those are
   fetching build tools when they aren't already present, checking for a newer version when you ask, and the
   features new since v0.0.3: achievements, cover art, online play and a cheat database download. v0.0.4 doesn't

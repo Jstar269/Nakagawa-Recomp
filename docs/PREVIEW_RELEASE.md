@@ -8,7 +8,7 @@ Status: CURRENT. The maintained release candidate specification. The current rel
 `v0.0.1`, published on 2026-10-28, `v0.0.2`, published on 2026-11-08, and `v0.0.3`, published on 2026-11-15, it is
 built from an exact, reproducible, publication-clean commit on `main`, whose release manifest and player version
 read `0.0.4`. Like `v0.0.3`, `v0.0.4` is published as the portable Windows ZIP only: the Windows installer this
-guide describes is not built or attached for it, and is planned for v0.1.0.
+guide describes is not built or attached for it.
 After it, `main` builds `0.1.0-dev` again, and the next release, v0.1.0, follows the same procedure.
 Each release follows the procedure below and updates the supported-versions table in
 [`SECURITY.md`](../SECURITY.md#supported-versions). An older proposal for a `0.1.0-preview.1` version is withdrawn.
@@ -692,7 +692,7 @@ Only the maintainer changes GitHub releases. Contributors can draft the notice a
 
 Close the affected player and start the last safe version from its own installation folder. If
 needed, download that version from the link in the withdrawal notice and install it separately.
-The Windows in-app ZIP installer creates a new folder and leaves per-user data where it is.
+A newer ZIP unpacks into a new folder and leaves per-user data where it is.
 
 If the older player refuses a settings or controls file written by the affected version, close
 both players. In the [user data folders](RUNTIME_PACKAGING_ARCHITECTURE.md#7-per-user-data-formats-and-versions), copy the current file
