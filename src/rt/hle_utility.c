@@ -299,7 +299,7 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
  * headless or automated run, every dialog keeps the answer it had before there was a UI, at its
  * first Update, so no test or route waits. The overlay's own host flag follows that answer. */
 static int dialog_ui_host(void) {
-    const int host = gui_dialog_host() != 0;
+    const int host = !sr_dialog_ui_draw_failed() && gui_dialog_host() != 0;
     sr_msgdialog_overlay_set_host(host);
     return host;
 }
@@ -493,8 +493,12 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         dialog_unlock();
         if (!taken) return 0;
         /* The row the person chose, with any overwrite or delete confirmed on the list, carried
-         * out from the list as it was opened (savedata.c). A list that went away without an
-         * answer is a cancel: nothing is loaded, saved or deleted that nobody chose. */
+         * out from the list as it was opened (savedata.c). An already-open list that went away
+         * without an answer (for example, abandoned after a dialog draw failure, #3507) finishes
+         * as CANCELLED (result 1) so nothing is loaded, saved or deleted that nobody chose. Note
+         * the parity difference for LISTLOAD and LISTSAVE: a fresh headless run below
+         * (sr_savedata_execute_sized) acts on the focused row, whereas losing the UI mid-list
+         * cancels visibly; LISTDELETE cancels in both paths. */
         const uint32_t result = sr_savedata_execute_list_choice(param, size, answer == 1 ? name : NULL);
         dialog_lock();
         if (generation == s_dlg_generation) {

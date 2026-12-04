@@ -2043,6 +2043,7 @@
     "tools/test_lite_3ds.py",
     "tools/test_lite_offline.py",
     "tools/test_lite_pause_pacing.py",
+    "tools/test_lite_profile.py",
     "tools/test_llvm_ir.py",
     "tools/test_lowering_plan.py",
     "tools/test_manager_safety.ps1",
