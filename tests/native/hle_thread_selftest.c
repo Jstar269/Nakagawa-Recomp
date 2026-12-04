@@ -76529,6 +76529,31 @@ static void texdump_stop_probe(void) {
     fclose(f);
 }
 
+/* #3387: a gamedata install block (0x590 or 0x598 bytes) whose every word after the size holds
+ * a pattern unique to its offset, so a write the declined install makes anywhere in it shows. */
+static uint32_t gamedata_block_word(uint32_t off) { return 0xa5000000u | off; }
+static void gamedata_block_fill(uint32_t addr, uint32_t size) {
+    MEM_W32(addr, size);
+    for (uint32_t off = 4u; off < size; off += 4u) MEM_W32(addr + off, gamedata_block_word(off));
+}
+/* The words of the block other than the common result word (+0x1c) that no longer hold what
+ * gamedata_block_fill wrote (the size word included). Only +0x1c may change: InitStart clears it and FINISHED writes the result
+ * there. A PSP's cancel writes nothing else that any source records: PPSSPP's Abort writes only
+ * common.result (PSPGamedataInstallDialog::Abort, rev 22ceb12c0afa); its install writes the
+ * progress and file-count words (+0x55c, +0x560, +0x564), which a declined install must not. The
+ * first changed offset goes to *first. */
+static unsigned gamedata_block_changed(uint32_t addr, uint32_t size, uint32_t *first) {
+    unsigned changed = 0u;
+    *first = 0u;
+    for (uint32_t off = 0u; off < size; off += 4u) {
+        const uint32_t want = off ? gamedata_block_word(off) : size;
+        if (off == 0x1cu || MEM_R32(addr + off) == want) continue;
+        if (!changed) *first = off;
+        changed++;
+    }
+    return changed;
+}
+
 static int run_texdump_stop_child(const char *arg) {
     char route[16], log[MAX_PATH];
     const char *colon = strchr(arg, ':');
@@ -76634,7 +76659,8 @@ static int run_texdump_stop_child(const char *arg) {
             char seen[64];
             size_t used = 0;
             uint32_t last = 0xffffffffu;
-            utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+            const uint32_t size = dialog == 1 ? 0x590u : 0x598u;   /* both block versions */
+            gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, size);
             if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u)
                 return 95;
             /* InitStart cleared the result word; any later write by the dialog replaces this. */
@@ -76659,9 +76685,12 @@ static int run_texdump_stop_child(const char *arg) {
                     shutdown = utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u);
                 if (st == 0u) break;
             }
+            uint32_t first = 0u;
+            const unsigned changed = gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, size, &first);
             fprintf(stderr, "GAMEDATA_DIALOG %d update=0x%08x statuses=%s result=0x%08x "
-                    "shutdown=0x%08x\n", dialog, (unsigned)update, seen,
-                    (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu), (unsigned)shutdown);
+                    "shutdown=0x%08x size=0x%03x changed=%u first=0x%03x\n", dialog,
+                    (unsigned)update, seen, (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu),
+                    (unsigned)shutdown, (unsigned)size, changed, (unsigned)first);
         }
         fflush(stderr);
         return 0;   /* the run goes on: no stop ended it */
@@ -76876,12 +76905,14 @@ static void test_gamedata_install_declines_and_run_goes_on(const char *self, con
              "both dialogs and exits 0", route);
     expect(status == 0, what);
     for (int dialog = 1; dialog <= 2; dialog++) {
-        char line[160];
+        char line[200];
         snprintf(line, sizeof(line), "GAMEDATA_DIALOG %d update=0x00000000 statuses=1,2,3,4,0 "
-                 "result=0x00000001 shutdown=0x00000000", dialog);   /* stderr is text mode */
+                 "result=0x00000001 shutdown=0x00000000 size=0x%03x changed=0 first=0x000",
+                 dialog, dialog == 1 ? 0x590u : 0x598u);   /* stderr is text mode: no newline */
         snprintf(what, sizeof(what), "%s dialog %d: Update returns 0, GetStatus goes INIT, "
-                 "RUNNING, FINISHED, SHUTDOWN, NONE, the result word is 1 (CANCEL), never 0, and "
-                 "ShutdownStart from FINISHED is accepted", route, dialog);
+                 "RUNNING, FINISHED, SHUTDOWN, NONE, the result word is 1 (CANCEL), never 0, "
+                 "ShutdownStart from FINISHED is accepted, and no other word of the block changed",
+                 route, dialog);
         expect(strstr(text, line) != NULL, what);
     }
     expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
@@ -76902,7 +76933,7 @@ static void test_gamedata_install_declines_and_run_goes_on(const char *self, con
 /* #3387: with a person at the window the declined install says so there, on the message dialog
  * the utility dialogs draw (#3389), an OK notice in plain words, and the gamedata dialog stays
  * RUNNING until the person confirms it; it then finishes CANCELLED, writing nothing but the
- * common result word. With nobody there the same dialog finishes at the next Update. */
+ * common result word: the whole block is compared (gamedata_block_changed). With nobody there the same dialog finishes at the next Update. */
 static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
     s_osk_test_pulse = pad;
     sr_ctrl_sample();
@@ -76918,8 +76949,8 @@ static void test_gamedata_install_notice_in_window(void) {
     sr_hle_test_osk_slot_reset();
     s_osk_test_pulse = 0u;
     s_test_dialog_host = 1;                /* a person is at a window that draws the dialog */
-    utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x598u);
-    MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x590u, 0x5a5a5a5au);  /* a block word the dialog never writes */
+    uint32_t first = 0u;
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u,
@@ -76938,10 +76969,11 @@ static void test_gamedata_install_notice_in_window(void) {
            "the notice waits for the person (Circle does not close an OK notice); no result yet");
     expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active(),
            "Cross confirms the notice");
-    expect(gamedata_ui_frame(&cpu, 0u) == 3u &&
-               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u &&
-               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x590u) == 0x5a5a5a5au,
-           "the confirmed dialog is FINISHED with result 1 (CANCEL), nothing else written");
+    expect(gamedata_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "the confirmed dialog is FINISHED with result 1 (CANCEL)");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x598u, &first) == 0u,
+           "confirming the notice writes no other word of the block: no button answer at +0x240, "
+           "no progress or file count");
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0u,
@@ -76949,7 +76981,7 @@ static void test_gamedata_install_notice_in_window(void) {
 
     /* With nobody at the window: no notice, FINISHED with CANCEL at the next Update. */
     s_test_dialog_host = 0;
-    utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u &&
@@ -76957,6 +76989,8 @@ static void test_gamedata_install_notice_in_window(void) {
                gamedata_ui_frame(&cpu, 0u) == 3u &&
                MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
            "with nobody at the window nothing opens and the dialog finishes CANCELLED at once");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "with nobody at the window no other word of the block is written either");
     sr_hle_test_osk_slot_reset();
 }
 
