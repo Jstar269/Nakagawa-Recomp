@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
+import uuid
 
 from . import disc_expand_tool
 from .iso_inspect import (
@@ -199,6 +201,28 @@ class PreparationOutputError(RuntimeError):
     """Staged preparation outputs failed validation before atomic promotion."""
 
 
+class PreparationBusyError(RuntimeError):
+    """Another preparation is already promoting outputs for this title."""
+
+
+@contextmanager
+def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
+    """Hold an exclusive per-title promotion lock file in ``games_root``."""
+    lock_path = games_root / f".promote_{disc_id}.lock"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileExistsError as exc:
+        raise PreparationBusyError(
+            f"Another preparation is already promoting files for {disc_id}."
+        ) from exc
+    try:
+        os.close(fd)
+        yield lock_path
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
 #: The file in the per-title folder that records which build of the executable
 #: was imported and what that means for it (#2140).
 BUILD_RECORD_NAME = "build.json"
@@ -280,9 +304,23 @@ def _unlisted_build_message(profile: TitleProfile, build: dict) -> str:
 def _write_build_record(directory: Path, build: dict) -> None:
     """Write the per-title build record atomically."""
     target = directory / BUILD_RECORD_NAME
-    temporary = directory / (BUILD_RECORD_NAME + ".tmp")
-    temporary.write_text(json.dumps(build, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temporary, target)
+    payload = json.dumps(build, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=directory, prefix=f"{BUILD_RECORD_NAME}.", suffix=".tmp"
+    )
+    temporary = Path(tmp_name)
+    try:
+        try:
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(payload)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 class PreparationEngine:
@@ -369,11 +407,16 @@ class PreparationEngine:
         destination_root: Optional[Path],
         emit: Callable[..., None],
         start_time: float,
+        build: dict,
     ) -> PreparationResult:
         def refuse(code: str, message: str) -> PreparationResult:
             emit(PrepStage.FAILED, message, severity=EventSeverity.ERROR)
             return PreparationResult(
-                success=False, disc_id=disc_id, error_code=code, error_message=message
+                success=False,
+                disc_id=disc_id,
+                error_code=code,
+                error_message=message,
+                build=build,
             )
 
         if self.native_stager is None:
@@ -404,6 +447,9 @@ class PreparationEngine:
                  cancellable=False)
 
         result = self.native_stager(iso, disc_id, on_progress)
+        result.build = build
+        if result.success and result.prepared_root is not None and result.prepared_root.is_dir():
+            _write_build_record(result.prepared_root, build)
         result.elapsed_ms = int((time.monotonic() - start_time) * 1000)
         if result.success:
             emit(PrepStage.READY, "The game's files are in place.", completed=100,
@@ -558,13 +604,9 @@ class PreparationEngine:
             # native staging transaction, never by a Python copy of it. Without
             # a stager the route refuses before any filesystem mutation.
             if profile.archive_format not in SUPPORTED_ARCHIVE_FORMATS:
-                staged = self._prepare_with_native_staging(
-                    iso, disc_id, profile, destination_root, emit, start_time
+                return self._prepare_with_native_staging(
+                    iso, disc_id, profile, destination_root, emit, start_time, build
                 )
-                staged.build = build
-                if staged.success and staged.prepared_root is not None and staged.prepared_root.is_dir():
-                    _write_build_record(staged.prepared_root, build)
-                return staged
 
             games_root = destination_root or (self.base_dir / "games")
             target_dir = games_root / disc_id
@@ -637,26 +679,29 @@ class PreparationEngine:
             cancel_token.check()
 
             # Stage 5: Atomic Promotion
-            emit(PrepStage.READY, "Promoting staged game data", completed=5, total=5)
-            # Keep any previous preparation until the new one is in place.
-            # Deleting it first meant a failed or partial rename left the user
-            # with neither the working install nor the new one -- and the outer
-            # handler then removed the staging tree too. Moving it aside keeps
-            # a rollback available for the one operation that can still fail.
-            retired_dir = None
-            if target_dir.exists():
-                retired_dir = target_dir.with_name(target_dir.name + ".retired-" + str(int(time.time())))
-                target_dir.rename(retired_dir)
-            try:
-                staging_dir.rename(target_dir)
-            except OSError:
-                # Promotion failed: restore what the user already had rather
-                # than leaving the title with nothing.
-                if retired_dir is not None and not target_dir.exists():
-                    retired_dir.rename(target_dir)
-                raise
-            if retired_dir is not None:
-                shutil.rmtree(retired_dir, ignore_errors=True)
+            with _promotion_lock(games_root, disc_id):
+                emit(PrepStage.READY, "Promoting staged game data", completed=5, total=5)
+                # Keep any previous preparation until the new one is in place.
+                # Deleting it first meant a failed or partial rename left the user
+                # with neither the working install nor the new one -- and the outer
+                # handler then removed the staging tree too. Moving it aside keeps
+                # a rollback available for the one operation that can still fail.
+                retired_dir: Optional[Path] = None
+                if target_dir.exists():
+                    retired_dir = target_dir.with_name(
+                        f"{target_dir.name}.retired-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+                    )
+                    target_dir.rename(retired_dir)
+                try:
+                    staging_dir.rename(target_dir)
+                except OSError:
+                    # Promotion failed: restore what the user already had rather
+                    # than leaving the title with nothing.
+                    if retired_dir is not None and not target_dir.exists():
+                        retired_dir.rename(target_dir)
+                    raise
+                if retired_dir is not None:
+                    shutil.rmtree(retired_dir, ignore_errors=True)
 
             final_manifest = target_dir / "manifest.json"
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
@@ -681,6 +726,16 @@ class PreparationEngine:
                 disc_id=disc_id,
                 error_code="PREPARATION_CANCELLED",
                 error_message="Preparation was cancelled by user.",
+            )
+        except PreparationBusyError as exc:
+            if staging_dir and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            emit(PrepStage.FAILED, str(exc), severity=EventSeverity.ERROR)
+            return PreparationResult(
+                success=False,
+                disc_id=disc_id,
+                error_code="PREPARATION_BUSY",
+                error_message=str(exc),
             )
         except PreparationOutputError as exc:
             if staging_dir and staging_dir.exists():
