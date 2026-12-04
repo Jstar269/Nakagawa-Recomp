@@ -400,6 +400,67 @@ def _extract_zip(item: dict, archive: Path, target: Path, notices_root: Path,
     return notices
 
 
+def _folded(path: PurePosixPath) -> tuple[str, ...]:
+    """A member path as Windows compares names: ignoring letter case."""
+    return tuple(part.casefold() for part in path.parts)
+
+
+_LINK_LOOPS_BACK = ("ARCHIVE_LINK_REJECTED: package link points at itself, its own folder or a folder "
+                    "above it.")
+_LINK_ESCAPES = "ARCHIVE_LINK_REJECTED: package link escapes its install directory."
+_HARD_LINK_TO_FOLDER = "ARCHIVE_LINK_REJECTED: package hard link names a folder."
+
+
+def _check_tar_link_layout(members: list[tuple[tarfile.TarInfo, PurePosixPath]]) -> None:
+    """Refuse links that tar's order of members would make something else (#3746).
+
+    Links are made after every file and folder, so no member is written through one. A link
+    with another member's name, or with a member inside it, would therefore be merged with that
+    member's folder or overwrite it with the link's target. A hard link names a file:
+    ``os.link`` cannot link a folder, and copying it instead duplicates the folder.
+    """
+    counts: dict[tuple[str, ...], int] = {}
+    links: set[tuple[str, ...]] = set()
+    folders: set[tuple[str, ...]] = set()
+    for member, relative in members:
+        key = _folded(relative)
+        counts[key] = counts.get(key, 0) + 1
+        if member.issym() or member.islnk():
+            links.add(key)
+        if member.isdir():
+            folders.add(key)
+        folders.update(_folded(parent) for parent in relative.parents)
+    for member, relative in members:
+        key = _folded(relative)
+        if (key in links and counts[key] > 1) or any(_folded(parent) in links for parent in relative.parents):
+            raise PrerequisiteFetchError(
+                "ARCHIVE_LINK_REJECTED: package link has the same name as another member, or another "
+                "member is inside it."
+            )
+        if member.islnk() and _folded(PurePosixPath(member.linkname)) in folders:
+            raise PrerequisiteFetchError(_HARD_LINK_TO_FOLDER)
+
+
+def _check_resolved_link(member: tarfile.TarInfo, source: Path, destination: Path, root: Path) -> None:
+    """Resolve a link's target through the links already made, before the link is made or copied.
+
+    The names were checked one by one; a chain of them can still lead back: a hard link to
+    ``a/s``, where ``a/s`` is a link to ``a/b``, names the folder that holds ``a/b/h``.
+    """
+    try:
+        resolved_root = root.resolve()
+        resolved = source.resolve()
+        place = destination.parent.resolve() / destination.name
+    except (OSError, RuntimeError) as exc:
+        raise PrerequisiteFetchError(_LINK_LOOPS_BACK) from exc
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise PrerequisiteFetchError(_LINK_ESCAPES)
+    if resolved == place or resolved in place.parents:
+        raise PrerequisiteFetchError(_LINK_LOOPS_BACK)
+    if member.islnk() and resolved.is_dir():
+        raise PrerequisiteFetchError(_HARD_LINK_TO_FOLDER)
+
+
 def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                  cancelled: CancelCheck | None = None) -> list[str]:
     notices: list[str] = []
@@ -430,8 +491,14 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                     )
                 combined = relative.parent.joinpath(link) if member.issym() else link
                 if any(part == ".." for part in combined.parts):
-                    raise PrerequisiteFetchError("ARCHIVE_LINK_REJECTED: package link escapes its install directory.")
+                    raise PrerequisiteFetchError(_LINK_ESCAPES)
+                # "." or an empty target names the link's own folder, which the fallback below
+                # copied into itself; a hard link may name any folder above it (#3746).
+                if _folded(combined) == _folded(relative) or _folded(combined) in {
+                        _folded(parent) for parent in relative.parents}:
+                    raise PrerequisiteFetchError(_LINK_LOOPS_BACK)
             safe_members.append((member, relative))
+        _check_tar_link_layout(safe_members)
 
         links: list[tuple[tarfile.TarInfo, PurePosixPath]] = []
         for member, relative in safe_members:
@@ -466,6 +533,7 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                     *(relative.parent.joinpath(link).parts if member.issym() else link.parts)
                 )
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                _check_resolved_link(member, source_path, destination, target)
                 try:
                     if member.issym():
                         os.symlink(os.path.relpath(source_path, destination.parent), destination,
