@@ -243,6 +243,11 @@ NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16
    lists whole with nothing in it, not even an entry the archive would leave
    out; UNREADABLE when it cannot be listed whole. Only EMPTY is safe to
    delete without a backup. */
+/* SHA-256 over the relative paths and contents in writer order, with archive
+ * CRC verification. A folder and its archive from nk_zip_write_folder match. */
+NkZipStatus nk_zip_folder_digest(const char *folder, uint8_t out[32], NkZipError *err);
+NkZipStatus nk_zip_reader_digest(NkZipReader *reader, uint8_t out[32], NkZipError *err);
+
 typedef enum {
     NK_ZIP_FOLDER_EMPTY = 0,
     NK_ZIP_FOLDER_HAS_ENTRIES,

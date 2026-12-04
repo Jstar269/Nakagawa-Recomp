@@ -450,6 +450,8 @@ typedef struct {
    pixels of 1x before supersampling multiplies them by 16 (contract section 10.21, Cost). */
 #define PLAYER_SSAA_GUARD_SCALE 3
 
+#define PLAYER_SAVE_BACKUP_KEEP_MAX 20
+
 typedef struct {
     int resolution_scale; /* 1 = Native 480x272, 2 = 2x Vita, 3 = 3x 720p, 4 = 4x 1080p */
     int present_scaling;  /* NK_PRESENT_SCALING_*: how the game window scales its frames */
@@ -474,6 +476,7 @@ typedef struct {
        from the game's volume, as the menu sounds are. */
     bool launcher_music;
     int launcher_music_volume; /* 0..100 */
+    int save_backup_keep;      /* before-launch backups per title, 0 switches them off */
     /* A game's own startup clip on its page (its disc's PSP_GAME/SND0.AT3), at the
        Music volume (player_ui_snd0.h): "launcher_game_music" in settings.json, on by
        default, as a PSP's home menu plays it. */
@@ -1333,6 +1336,7 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
+    bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -1555,10 +1559,11 @@ typedef enum {
     PLAYER_SAVE_BACKUP_MANUAL = 0,      /* Back up saves */
     PLAYER_SAVE_BACKUP_BEFORE_RESTORE,  /* the saves a restore replaced */
     PLAYER_SAVE_BACKUP_BEFORE_ADD,      /* the saves before Add a save replaced one */
-    PLAYER_SAVE_BACKUP_BEFORE_REMOVE    /* the saves Remove from library deleted */
+    PLAYER_SAVE_BACKUP_BEFORE_REMOVE,   /* the saves Remove from library deleted */
+    PLAYER_SAVE_BACKUP_BEFORE_LAUNCH   /* automatic snapshot before Play */
 } PlayerSaveBackupKind;
 
-#define PLAYER_SAVE_BACKUP_KIND_COUNT 4
+#define PLAYER_SAVE_BACKUP_KIND_COUNT 5
 
 typedef struct {
     char path[NK_MAX_PATH];
@@ -2321,6 +2326,7 @@ void player_app_cycle_build_speed(PlayerApp *app);
 void player_app_adjust_volume(PlayerApp *app, int delta);
 /* Steps the launcher music's level, kept within 0 to 100, and saves it. */
 void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta);
+void player_app_adjust_save_backup_keep(PlayerApp *app, int delta);
 
 /* Index of the library entry carrying this disc ID, or -1 if there is none.
    nk_library_add_or_update updates an existing record IN PLACE, so the entry
@@ -2449,12 +2455,14 @@ typedef struct {
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];
     char ui_root[MAX_PATH_LEN];
     int launcher_display_bounds[4];
+    char save_backup_stamp[16];
     /* Results, written by player_launch_work_run. */
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
+    char save_backup_error[256];
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     NkLaunchSession session;
