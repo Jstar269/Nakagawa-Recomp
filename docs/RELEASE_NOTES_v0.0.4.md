@@ -30,8 +30,12 @@ and some keep running on a black screen.
 ### Player and launcher
 
 - **Message boxes and save lists in the game window.** When a game opens a message box or a save list, the player
-  now draws it inside the game window. See [Known issues](#known-issues) for the case where the window cannot draw
-  it. [#3441](https://github.com/Jstar269/Nakagawa-Recomp/pull/3441)
+  now draws it inside the game window. [#3441](https://github.com/Jstar269/Nakagawa-Recomp/pull/3441)
+- **A dialog the window cannot draw no longer holds the game.** If the window cannot draw a save list or a save
+  question, the player cancels it and keeps the save; a message box takes its default answer (see
+  [Known issues](#known-issues)). The controller and the pause menu work again, and the player logs what happened.
+  A save overwrite or delete is accepted only after its question was shown.
+  [#3630](https://github.com/Jstar269/Nakagawa-Recomp/pull/3630), closes [#3507](https://github.com/Jstar269/Nakagawa-Recomp/issues/3507)
 - **RecompLauncher setup for Hot Shots Tennis.** [RecompLauncher](SETUP.md#recomplauncher) can install the ZIP and
   set up Hot Shots Tennis: Get a Grip from your own disc image. It reads `recomplauncher.json` at the top of the
   ZIP. The player gains a `--prepare` option that prepares a game without opening a window, for launchers to use.
@@ -196,10 +200,30 @@ You can check these parts of v0.0.4 yourself, with no retail ISO, PRX, save, key
 
 They create their synthetic inputs under the ignored `build/` folder.
 
-TBD-BY-LEAD: the qualification results of the frozen commit: each gate above with its result, the Windows ZIP's
-clean-machine first run, the v0.0.3 upgrade check, and the title table (title, verdict, number) for Hot Shots
-Tennis: Get a Grip, LittleBigPlanet and Star Wars Battlefront: Elite Squadron, in the form earlier notes publish.
-Write NOT_RUN for anything not run.
+### What was checked for this release
+
+These checks ran on 2026-12-04 on Windows 11, on the commit before the freeze (`32bc8f466`), which has the same
+code as this release apart from the version number and the documents:
+
+- The native core tests, the player screen tests, and the update, About and version tests passed. They include
+  the check that a build with no update-signing key offers only the release page.
+- A game builds with only the build tools in a release ZIP's `prereqs/` folder
+  ([#3591](https://github.com/Jstar269/Nakagawa-Recomp/pull/3591)).
+- Library, settings and controller files written by v0.0.3 open in the candidate player and stay unchanged, with
+  the same results as in the v0.0.3 player.
+- **Hot Shots Tennis: Get a Grip**, compared with v0.0.3 on the same day and the same PC, which was also running
+  other work, answering No at the game's install prompt (see [Known issues](#known-issues)). Frames a second,
+  v0.0.4 against v0.0.3: Authentic 29.12 against 28.99 over the whole route and 29.95 against 29.93 in the match;
+  Enhanced 29.04 against 28.98; Ace 52.7 against 52.8. Setting up the disc took 146 seconds against 619, and the
+  build 485 seconds against 715.
+- **LittleBigPlanet:** TBD-BY-LEAD (run in progress).
+- **Star Wars Battlefront: Elite Squadron:** TBD-BY-LEAD (run in progress).
+- **Linux source build with and without SDL3, and the synthetic suite above:** TBD-BY-LEAD (in progress).
+
+On the release commit, as for v0.0.3, the release workflow builds and attests the binaries, the package is made
+from them twice and compared, and its scans, publication audit and asset-name checks run again. Not run, as for
+v0.0.3: a first run on a clean, offline Windows PC, and the installer check, which must not run where real
+Nakagawa data lives (no installer ships).
 
 ## What v0.0.4 is not
 
@@ -280,8 +304,10 @@ depend on. The Vulkan loader and a Vulkan-capable graphics driver come from your
 **Hardware:** Windows 11 x64 with a Vulkan GPU, 8 GB RAM (16 GB recommended) and 5 GB of free disk space (10 GB on an
 SSD recommended). The measured numbers are in [`SETUP.md`](SETUP.md#system-requirements).
 
-**Download size:** the release page gives the size of the ZIP. TBD-BY-LEAD: the `prereqs/` file count and unpacked
-size, and the prerequisite source archive's size, from the qualified staging run.
+**Download size:** the release page gives the size of the ZIP. The build tools in its `prereqs/` unpack to 7,302
+files and 699 MB, measured on the candidate on 2026-12-04 with the same pinned tools as v0.0.3, and their source
+is a separate download of about 531 MB next to the ZIP (the pinned source files' total); see
+[Source of the bundled build tools](#source-of-the-bundled-build-tools). The release page has the final sizes.
 
 ## Updating from v0.0.3
 
@@ -303,17 +329,19 @@ size, and the prerequisite source archive's size, from the qualified staging run
 
 ## Known issues
 
-- **Game message boxes and save lists can become invisible and stop responding.** New since v0.0.3, they are drawn
-  inside the game window. If the window cannot draw them, you see the game's last picture and no dialog; the
-  controller does nothing in the game and the pause menu does not open, because the game is waiting for an answer
-  you cannot see. A blind key press ends it: Cross or Enter takes the highlighted choice (on an empty save slot
-  that saves at once), and Circle or Esc cancels where the game allows it. The fix,
-  [#3630](https://github.com/Jstar269/Nakagawa-Recomp/pull/3630), is not in this release
-  ([#3507](https://github.com/Jstar269/Nakagawa-Recomp/issues/3507)).
+- **Hot Shots Tennis: answer No when the game offers to install game data.** Answering Yes stops the game with
+  the named stop `GAMEDATA_INSTALL_UNMEASURED`, because installing game data is not supported yet. v0.0.3 went on
+  at that prompt only because it reported an install it never performed ([#3387](https://github.com/Jstar269/Nakagawa-Recomp/issues/3387)).
+- **Some text in the stand-in system font can be missing letters.** When you have not imported your PSP's system
+  fonts, text some games draw with the stand-in font can lose letters. It shows in Hot Shots Tennis's auto-save
+  notice, its ticker and its menu greeting; v0.0.3 drew them whole ([#3715](https://github.com/Jstar269/Nakagawa-Recomp/issues/3715)).
+- **A yes/no message box the window cannot draw can be answered Yes unread.** It takes its default button. Save
+  delete and overwrite questions are not affected ([#3714](https://github.com/Jstar269/Nakagawa-Recomp/issues/3714)).
 - **Online features are Experimental.** Which games and relay servers work together is not measured for this
   release.
 - **Hot Shots Tennis at 60 FPS is short of a steady 60.** An earlier version of its package measured 57 to 60
-  updates a second on a busy PC, with short dips; a `SLOWED` line in the log names a stretch under 57
+  updates a second on a busy PC, with short dips; a `SLOWED` line in the log names a stretch under 57. In this
+  release's check, on a PC running other work, Ace ran at 52.7 frames a second, as v0.0.3 did on the same day
   ([#1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732)).
 - **LittleBigPlanet's 60 FPS package is Experimental**, and for disc version 2.00 only. Two scenes run long,
   gadgets and mechanisms other than the emitter are not surveyed, and the camera follow and the music fade are not
