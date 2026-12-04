@@ -501,22 +501,51 @@ bool nk_platform_sync_dir(const char *dir) {
     return nk_platform_dir_exists(dir);
 }
 
+/* Stops a card reader with no card raising a system dialog while the calling thread works on
+ * drives: it answers "not ready" instead. quiet_drive_errors_end puts the old mode back. */
+static BOOL quiet_drive_errors_begin(DWORD *previous_mode) {
+    *previous_mode = 0;
+    return SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, previous_mode);
+}
+
+static void quiet_drive_errors_end(BOOL mode_set, DWORD previous_mode) {
+    if (mode_set) SetThreadErrorMode(previous_mode, NULL);
+}
+
+/* The drive type of a volume root ("E:\", "\\server\share\", a mounted-folder root), asked
+ * with no system dialog. The drive scan below and nk_platform_volume_info both ask here. */
+static UINT drive_type_quiet(const WCHAR *volume_root) {
+    DWORD previous_mode;
+    const BOOL mode_set = quiet_drive_errors_begin(&previous_mode);
+    const UINT type = GetDriveTypeW(volume_root);
+    quiet_drive_errors_end(mode_set, previous_mode);
+    return type;
+}
+
+NkVolumeKind nk_platform_volume_kind_from_drive_type(unsigned int drive_type) {
+    switch (drive_type) {
+        case DRIVE_FIXED:
+        case DRIVE_RAMDISK:   return NK_VOLUME_FIXED;
+        case DRIVE_REMOVABLE: return NK_VOLUME_REMOVABLE;
+        case DRIVE_REMOTE:    return NK_VOLUME_REMOTE;
+        default:              return NK_VOLUME_OTHER; /* CD-ROM, unknown, no root */
+    }
+}
+
 void nk_platform_list_drive_roots(NkDirFileFn fn, void *ctx) {
     if (!fn) return;
     const DWORD drives = GetLogicalDrives();
-    /* A card reader with no card answers "not ready" instead of opening a dialog. */
-    DWORD previous_mode = 0;
-    const BOOL mode_set = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
-                                             &previous_mode);
+    DWORD previous_mode;
+    const BOOL mode_set = quiet_drive_errors_begin(&previous_mode);
     for (int letter = 0; letter < 26; letter++) {
         if ((drives & (1ul << letter)) == 0) continue;
         const WCHAR wroot[4] = { (WCHAR)(L'A' + letter), L':', L'\\', 0 };
-        const UINT type = GetDriveTypeW(wroot);
+        const UINT type = drive_type_quiet(wroot);
         if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED) continue;
         const char root[4] = { (char)('A' + letter), ':', '\\', 0 };
         if (!fn(root, ctx)) break;
     }
-    if (mode_set) SetThreadErrorMode(previous_mode, NULL);
+    quiet_drive_errors_end(mode_set, previous_mode);
 }
 
 int64_t nk_platform_get_file_size(const char *path) {
@@ -2002,6 +2031,46 @@ bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
         ok = wide_to_utf8(start, out_path, max_len);
     }
     free(final_path);
+    return ok;
+}
+
+bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
+                             char *resolved, size_t resolved_size) {
+    if (!path || !*path || !kind || !is_volume_root || !resolved || resolved_size == 0) {
+        return false;
+    }
+    DWORD previous_mode;
+    const BOOL mode_set = quiet_drive_errors_begin(&previous_mode);
+    char *real = (char *)malloc(NK_FINAL_PATH_CHARS * 3u);
+    WCHAR *wreal = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
+    WCHAR *volume = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
+    bool ok = real && wreal && volume &&
+              nk_platform_real_path(path, real, NK_FINAL_PATH_CHARS * 3u) &&
+              strlen(real) < resolved_size &&
+              utf8_to_wide(real, wreal, NK_FINAL_PATH_CHARS) &&
+              GetVolumePathNameW(wreal, volume, NK_FINAL_PATH_CHARS);
+    if (ok) {
+        /* GetVolumePathNameW ends the root with a separator ("C:\", "\\server\share\"); the
+           resolved folder is that root when it differs only by that last separator. */
+        size_t real_len = wcslen(wreal);
+        size_t volume_len = wcslen(volume);
+        while (real_len > 0 && (wreal[real_len - 1] == L'\\' || wreal[real_len - 1] == L'/')) {
+            real_len--;
+        }
+        while (volume_len > 0 &&
+               (volume[volume_len - 1] == L'\\' || volume[volume_len - 1] == L'/')) {
+            volume_len--;
+        }
+        *is_volume_root = real_len == volume_len &&
+                          CompareStringOrdinal(wreal, (int)real_len, volume, (int)volume_len,
+                                               TRUE) == CSTR_EQUAL;
+        *kind = nk_platform_volume_kind_from_drive_type(drive_type_quiet(volume));
+        memcpy(resolved, real, strlen(real) + 1u);
+    }
+    free(volume);
+    free(wreal);
+    free(real);
+    quiet_drive_errors_end(mode_set, previous_mode);
     return ok;
 }
 
