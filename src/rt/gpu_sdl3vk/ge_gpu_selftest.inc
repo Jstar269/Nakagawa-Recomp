@@ -19777,6 +19777,20 @@ static int coherence_run_near_end_present(void) {
     const int hook = nve_draw_box();
     const int pr = gegpu_present(base, 3, NVE_STRIDE);
     const uint32_t in = MEM_R32(base + (15u * NVE_STRIDE + 15u) * 4u);
+    /* Its write-back failing (no GPU work can be recorded): the box is only in the image, so the
+     * present says TARGET_FAILED, guest VRAM keeps its older pixels, and gui.c's guest sync for the
+     * frame (272 rows from the buffer, past the end of VRAM) fails, which declines the frame. */
+    coherence_reset_targets();
+    coherence_fill_raw(SR_HOST(base), NVE_STRIDE * NVE_ROWS, 4u, g0);
+    const int hook2 = nve_draw_box();
+    const int drained = submit_pending() && cmd_drain(GEGPU_BOUNDARY_LIFETIME);
+    s_cmd_failed = 1;
+    const int pr2 = gegpu_present(base, 3, NVE_STRIDE);
+    uint32_t kept = 0;
+    memcpy(&kept, SR_HOST(base + (15u * NVE_STRIDE + 15u) * 4u), 4u);
+    const GeGpuFbDescriptor frame = { base, 3u, NVE_STRIDE, 480u, FB_H };
+    const int sync2 = gegpu_sync_guest_fb(&frame);
+    s_cmd_failed = 0;
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
@@ -19786,8 +19800,15 @@ static int coherence_run_near_end_present(void) {
                 GEGPU_PRESENT_NOT_RESIDENT, in, box);
         return 0;
     }
+    if (hook2 != 1 || !drained || pr2 != GEGPU_PRESENT_TARGET_FAILED || kept != g0 || sync2 != GEGPU_SYNC_FAILED) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL its write-back failing: hook=%d drained=%d present=%d "
+                "(want %d) guest pixel 0x%08x (want 0x%08x, unchanged) guest sync=%d (want %d: the frame is "
+                "declined)\n", name, hook2, drained, pr2, GEGPU_PRESENT_TARGET_FAILED, kept, g0, sync2,
+                GEGPU_SYNC_FAILED);
+        return 0;
+    }
     printf("gpu coherence selftest: PASS %s the near-end display buffer was written back and presented "
-           "from guest VRAM\n", name);
+           "from guest VRAM; a failed write-back said TARGET_FAILED and its frame is declined\n", name);
     return 1;
 }
 
