@@ -538,7 +538,8 @@ gate runs in exactly one part with the command it had in the serial job:
   merge groups and manual runs skip it, so their time is unchanged.
 - `gpu`: the GPU selftests on lavapipe: the snapshot sync selftest, the lavapipe check and the
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
-  and mip chain selftests and their mutants, the FSR 3 pass selftest and frame generation's
+  and mip chain selftests and their mutants, the utility dialog renderer selftest
+  (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
   refusal. The OpenGL presenter test (#3612) uses the pinned SDL3 offscreen driver and Mesa llvmpipe.
   It runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
   Changes to those test modules route the native matrix on a full pull request run. The step

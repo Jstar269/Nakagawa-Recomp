@@ -19330,6 +19330,14 @@ static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
     return true;
 }
 
+/* A text engine that can rasterise the question mark alone (#3507 review): the confirmation
+ * draws one glyph of its question and none of the save's title or the Yes and No labels. */
+static bool dialog_render_raster_question_mark(void *user, int font, int px, uint32_t glyph,
+                                               NkUiGlyphBitmap *out) {
+    if (glyph != '?') return false;
+    return dialog_render_raster(user, font, px, glyph, out);
+}
+
 /* Real SDL queue -> GUI -> Ace UI/Vulkan -> present_common -> utility Update.
  * All cases begin with the destructive answer queued before its confirmation. */
 static int test_dialog_renderer(const char *which) {
@@ -19338,18 +19346,20 @@ static int test_dialog_renderer(const char *which) {
     static uint32_t pixels[480u * 272u];
     const int scrim_only = strcmp(which, "scrim-only") == 0;
     const int no_glyphs = strcmp(which, "no-glyphs") == 0;
+    const int partial_glyphs = strcmp(which, "partial-glyphs") == 0;
     const int terminal_present = strcmp(which, "terminal-present") == 0;
     const int terminal_submit = strcmp(which, "terminal-submit") == 0;
     const int terminal = terminal_present || terminal_submit;
     const int recover = strcmp(which, "recover") == 0;
     const int deletes = recover || strcmp(which, "success") == 0;
-    if (!scrim_only && !no_glyphs && !terminal && !deletes) return 2;
+    if (!scrim_only && !no_glyphs && !partial_glyphs && !terminal && !deletes) return 2;
     if (!sdl3vk_init("Synthetic utility dialog")) {
         fprintf(stderr, "SKIP dialog renderer: SDL3/Vulkan window unavailable\n");
         return 77;
     }
     NkUiTextBackend text = nk_ui_text_fixed();
-    if (!no_glyphs) text.raster = dialog_render_raster;
+    if (partial_glyphs) text.raster = dialog_render_raster_question_mark;
+    else if (!no_glyphs) text.raster = dialog_render_raster;
     if (!gui_dialog_render_test_start(&text)) {
         sdl3vk_shutdown();
         return 1;

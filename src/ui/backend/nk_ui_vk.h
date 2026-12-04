@@ -111,15 +111,30 @@ void nk_ui_vk_set_scale(NkUiVk *vk, float density);
    reference at a third of their size. An image whose texture cannot be made is
    left out and counted, not an error; other custom commands are skipped and
    counted. */
-/* Track a single draw-list element through batching and framebuffer clipping. ID 0
-   disables tracking. The result is written only for draws actually recorded. */
+/* The draw-list elements a caller needs evidence of (prepare_tracked). Every
+   command of a listed element, required or optional, must draw whole: not
+   clipped away, and for text every character that is not a space drawn by a
+   rasterised glyph (a glyph that could not be rasterised, a run the shaper cut
+   short or a text engine without a rasteriser leaves it unread). Each required
+   element must also have at least one such command; an optional one may be
+   absent (the lines a wrapped message did not need). ID 0 entries are ignored. */
+#define NK_UI_VK_TRACK_MAX 16u
+typedef struct {
+    uint32_t required[NK_UI_VK_TRACK_MAX];
+    uint32_t required_count;
+    uint32_t optional[NK_UI_VK_TRACK_MAX];
+    uint32_t optional_count;
+} NkUiVkTrack;
+/* `any`: render recorded at least one draw. `tracked`: the prepared list met
+   the NkUiVkTrack and render recorded every draw that holds a tracked command
+   (none of them fell outside the framebuffer). */
 typedef struct {
     bool any;
     bool tracked;
 } NkUiVkDrawResult;
 bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
                               struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot,
-                              uint32_t element_id);
+                              const NkUiVkTrack *track);
 bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
                              struct VkCommandBuffer_T *command_buffer, uint32_t width,
                              uint32_t height, NkUiVkDrawResult *result);

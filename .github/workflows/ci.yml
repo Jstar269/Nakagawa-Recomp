@@ -1457,6 +1457,17 @@ jobs:
             exit 1
           fi
 
+      # The utility dialogs through the real SDL3/Vulkan presenter (#3507): keys queued on the SDL
+      # event queue, the Ace UI pass and its draw evidence, present failures and the savedata
+      # Update on a synthetic save, one case per run. The recipe stops at the first case that does
+      # not pass, an exit 77 skip (no window or device) included, so a skip fails the step.
+      - name: Run the utility dialog renderer selftest on lavapipe
+        if: matrix.part == 'gpu'
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
+          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11             make CC=gcc -j4 hle-dialog-render-selftest
+
       # The host twin's fourteen mutants (gpu-coherence-twin-mutants) each build their own
       # coherence selftest, so they run nightly; an exit 77 skip fails the step.
       - name: Run the GPU coherence host twin mutants on lavapipe (nightly)

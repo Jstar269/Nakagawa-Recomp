@@ -62,12 +62,12 @@ void nk_ui_vk_set_scale(NkUiVk *vk, float density) {
 
 bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
                               struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot,
-                              uint32_t element_id) {
+                              const NkUiVkTrack *track) {
     (void)vk;
     (void)list;
     (void)command_buffer;
     (void)frame_slot;
-    (void)element_id;
+    (void)track;
     return false;
 }
 
@@ -305,7 +305,16 @@ struct NkUiVk {
 
     /* The frame being prepared. */
     const NkUiDrawList *list;
+    /* The elements prepare_tracked was asked about (NkUiVkTrack), which of them
+       had a command, whether the command being prepared is one of them, whether
+       it drew whole, and the verdict render reports from. */
+    NkUiVkTrack track;
+    bool track_seen[NK_UI_VK_TRACK_MAX];
     bool command_tracked;
+    bool command_whole;
+    bool track_ok;
+    bool *glyph_drawn;              /* per shaped glyph of a tracked run: drew a quad */
+    size_t glyph_drawn_capacity;
     NkUiVkVertex *extra_vertices;   /* glyph, image and waves quads */
     uint32_t extra_vertex_count;
     size_t extra_vertex_capacity;
@@ -1025,6 +1034,115 @@ static bool nk_ui_vk_add_draw(NkUiVk *vk, uint32_t first, uint32_t count, VkDesc
     return true;
 }
 
+/* ---- draw evidence (NkUiVkTrack) ---- */
+
+static void nk_ui_vk_track_begin(NkUiVk *vk, const NkUiVkTrack *track) {
+    uint32_t i;
+    memset(&vk->track, 0, sizeof(vk->track));
+    memset(vk->track_seen, 0, sizeof(vk->track_seen));
+    vk->command_tracked = false;
+    vk->track_ok = false;
+    if (track == NULL) {
+        return;
+    }
+    vk->track = *track;
+    if (vk->track.required_count > NK_UI_VK_TRACK_MAX) {
+        vk->track.required_count = NK_UI_VK_TRACK_MAX;
+    }
+    if (vk->track.optional_count > NK_UI_VK_TRACK_MAX) {
+        vk->track.optional_count = NK_UI_VK_TRACK_MAX;
+    }
+    /* Evidence needs something asked for: one required element that is not 0. */
+    for (i = 0; i < vk->track.required_count; ++i) {
+        if (vk->track.required[i] != 0) {
+            vk->track_ok = true;
+        }
+    }
+}
+
+/* The command's place in the track: its index among the required elements, or
+   NK_UI_VK_TRACK_MAX plus its index among the optional ones; -1 when untracked. */
+static int nk_ui_vk_track_slot(const NkUiVk *vk, uint32_t element_id) {
+    uint32_t i;
+    if (element_id == 0) {
+        return -1;
+    }
+    for (i = 0; i < vk->track.required_count; ++i) {
+        if (vk->track.required[i] == element_id) {
+            return (int)i;
+        }
+    }
+    for (i = 0; i < vk->track.optional_count; ++i) {
+        if (vk->track.optional[i] == element_id) {
+            return (int)(NK_UI_VK_TRACK_MAX + i);
+        }
+    }
+    return -1;
+}
+
+/* A character a run holds without a glyph of its own to read: the spaces (the
+   no-break spaces a one-line run is laid out with included) and the zero-width
+   marks. */
+static bool nk_ui_vk_blank_char(uint32_t c) {
+    return c == 0x09u || c == 0x0Au || c == 0x0Du || c == 0x20u || c == 0xA0u ||
+           c == 0x1680u || (c >= 0x2000u && c <= 0x200Du) || c == 0x2028u || c == 0x2029u ||
+           c == 0x202Fu || c == 0x205Fu || c == 0x2060u || c == 0x3000u || c == 0xFEFFu;
+}
+
+/* Whether a tracked run drew whole: every character that is not blank lies in
+   the cluster of a shaped glyph, and every glyph of that cluster drew a quad. A
+   glyph's cluster runs from its text_index to the next text_index a shaped glyph
+   starts at, so a ligature answers for the characters it draws and a character
+   drawn as several glyphs needs all of them. Characters count as text_index
+   counts them: every byte that is not a UTF-8 continuation byte. */
+static bool nk_ui_vk_run_whole(const NkUiVk *vk, const NkUiTextRun *run, int count) {
+    const unsigned char *text = (const unsigned char *)run->text;
+    size_t i = 0;
+    uint32_t index = 0;
+    while (i < run->length) {
+        size_t end = i + 1;
+        uint32_t c = text[i];
+        int k;
+        bool found = false;
+        uint32_t owner = 0;
+        if ((text[i] & 0xC0u) == 0x80u) {
+            ++i;                    /* a stray continuation byte: no character */
+            continue;
+        }
+        while (end < run->length && (text[end] & 0xC0u) == 0x80u) {
+            ++end;
+        }
+        if (end - i == 2 && (text[i] & 0xE0u) == 0xC0u) {
+            c = ((uint32_t)(text[i] & 0x1Fu) << 6) | (uint32_t)(text[i + 1] & 0x3Fu);
+        } else if (end - i == 3 && (text[i] & 0xF0u) == 0xE0u) {
+            c = ((uint32_t)(text[i] & 0x0Fu) << 12) | ((uint32_t)(text[i + 1] & 0x3Fu) << 6) |
+                (uint32_t)(text[i + 2] & 0x3Fu);
+        } else if (end - i != 1 || text[i] >= 0x80u) {
+            c = 0xFFFDu;            /* four bytes or malformed: never blank */
+        }
+        if (!nk_ui_vk_blank_char(c)) {
+            for (k = 0; k < count; ++k) {
+                if (vk->glyphs[k].text_index <= index &&
+                    (!found || vk->glyphs[k].text_index > owner)) {
+                    owner = vk->glyphs[k].text_index;
+                    found = true;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+            for (k = 0; k < count; ++k) {
+                if (vk->glyphs[k].text_index == owner && !vk->glyph_drawn[k]) {
+                    return false;
+                }
+            }
+        }
+        i = end;
+        ++index;
+    }
+    return true;
+}
+
 static bool nk_ui_vk_prepare_text(NkUiVk *vk, const NkUiDrawCmd *cmd) {
     const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
     NkUiTextSize size;
@@ -1034,8 +1152,13 @@ static bool nk_ui_vk_prepare_text(NkUiVk *vk, const NkUiDrawCmd *cmd) {
     int origin_x;
     int baseline_y;
     float inverse;
-    if (run == NULL || run->text == NULL || run->length == 0 || run->size_px <= 0 ||
-        vk->text.shape == NULL || vk->text.raster == NULL) {
+    if (run == NULL || run->text == NULL || run->length == 0) {
+        return true;
+    }
+    if (run->size_px <= 0 || vk->text.shape == NULL || vk->text.raster == NULL) {
+        if (vk->command_tracked && !nk_ui_vk_run_whole(vk, run, 0)) {
+            vk->command_whole = false;   /* nothing can draw its characters */
+        }
         return true;
     }
     needed = run->length < NK_UI_VK_MAX_GLYPHS_PER_RUN ? run->length : NK_UI_VK_MAX_GLYPHS_PER_RUN;
@@ -1043,13 +1166,24 @@ static bool nk_ui_vk_prepare_text(NkUiVk *vk, const NkUiDrawCmd *cmd) {
         !nk_ui_vk_reserve_quads(vk, needed)) {
         return false;
     }
+    if (vk->command_tracked &&
+        !nk_ui_vk_grow((void **)&vk->glyph_drawn, &vk->glyph_drawn_capacity, needed,
+                       sizeof(*vk->glyph_drawn))) {
+        return false;
+    }
     count = vk->text.shape(vk->text.user, run->font, run->size_px, run->text, run->length,
                            vk->glyphs, (int)needed);
     if (count <= 0) {
+        if (vk->command_tracked && !nk_ui_vk_run_whole(vk, run, 0)) {
+            vk->command_whole = false;
+        }
         return true;
     }
     if ((size_t)count > needed) {
         count = (int)needed;
+    }
+    if (vk->command_tracked) {
+        memset(vk->glyph_drawn, 0, (size_t)count * sizeof(*vk->glyph_drawn));
     }
     memset(&size, 0, sizeof(size));
     if (vk->text.measure != NULL) {
@@ -1088,7 +1222,17 @@ static bool nk_ui_vk_prepare_text(NkUiVk *vk, const NkUiDrawCmd *cmd) {
         if (!nk_ui_vk_add_draw(vk, first, 6u, vk->pages[entry->page].texture->set, cmd->clip)) {
             return false;
         }
+        if (vk->command_tracked) {
+            vk->glyph_drawn[i] = true;
+        }
         ++vk->delta.glyphs_drawn;
+    }
+    if (vk->command_tracked) {
+        /* A full buffer may have cut the run short: what it left out is unread. */
+        if (((size_t)count == needed && needed < run->length) ||
+            !nk_ui_vk_run_whole(vk, run, count)) {
+            vk->command_whole = false;
+        }
     }
     ++vk->delta.text_runs_drawn;
     return true;
@@ -1462,7 +1606,7 @@ static bool nk_ui_vk_write_buffers(NkUiVk *vk, NkUiVkFrame *frame) {
     return true;
 }
 
-static bool nk_ui_vk_prepare_commands(NkUiVk *vk, uint32_t element_id) {
+static bool nk_ui_vk_prepare_commands(NkUiVk *vk) {
     const NkUiDrawList *list = vk->list;
     uint32_t i;
     if (!vk->white->initialized) {
@@ -1478,12 +1622,17 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk, uint32_t element_id) {
                        (cmd->kind == NK_UI_DRAW_CUSTOM &&
                         (cmd->custom_kind == NK_UI_CUSTOM_WAVES ||
                          cmd->custom_kind == NK_UI_CUSTOM_IMAGE));
+        const int slot = drawing ? nk_ui_vk_track_slot(vk, cmd->element_id) : -1;
         bool ok = true;
         if (drawing && nk_ui_vk_clip_empty(cmd->clip)) {
             ++vk->delta.commands_clipped;
+            if (slot >= 0) {
+                vk->track_ok = false;   /* a tracked command clipped away is not seen */
+            }
             continue;
         }
-        vk->command_tracked = element_id != 0 && cmd->element_id == element_id;
+        vk->command_tracked = slot >= 0;
+        vk->command_whole = true;
         switch (cmd->kind) {
         case NK_UI_DRAW_RECTANGLE:
         case NK_UI_DRAW_BORDER:
@@ -1497,6 +1646,9 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk, uint32_t element_id) {
             /* Already folded into every command's clip. */
             break;
         case NK_UI_DRAW_CUSTOM:
+            /* Tracking is for rectangles, borders and text: a tracked image or waves
+               command is not evidence. */
+            vk->command_whole = false;
             if (cmd->custom_kind == NK_UI_CUSTOM_WAVES) {
                 ok = nk_ui_vk_prepare_waves(vk, cmd);
             } else if (cmd->custom_kind == NK_UI_CUSTOM_IMAGE) {
@@ -1512,7 +1664,16 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk, uint32_t element_id) {
         if (!ok) {
             return false;
         }
+        if (slot >= 0) {
+            if (!vk->command_whole) {
+                vk->track_ok = false;
+            }
+            if ((uint32_t)slot < vk->track.required_count) {
+                vk->track_seen[slot] = true;
+            }
+        }
     }
+    vk->command_tracked = false;
     return true;
 }
 
@@ -1531,13 +1692,14 @@ static void nk_ui_vk_add_stats(NkUiVkStats *total, const NkUiVkStats *delta) {
 
 bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
                               struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot,
-                              uint32_t element_id) {
+                              const NkUiVkTrack *track) {
     NkUiVkFrame *frame;
     size_t i;
     if (vk == NULL) {
         return false;
     }
     vk->prepared = false;
+    nk_ui_vk_track_begin(vk, track);
     if (list == NULL || command_buffer == NULL || frame_slot >= vk->frames_in_flight) {
         ++vk->stats.frames_failed;
         return false;
@@ -1562,11 +1724,17 @@ bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
     vk->atlas_pending = false;
     vk->waves_used = 0;
     memset(&vk->delta, 0, sizeof(vk->delta));
-    if (!nk_ui_vk_prepare_commands(vk, element_id) || !nk_ui_vk_write_buffers(vk, frame)) {
+    if (!nk_ui_vk_prepare_commands(vk) || !nk_ui_vk_write_buffers(vk, frame)) {
         nk_ui_vk_rollback(vk);
         vk->draw_count = 0;
+        vk->track_ok = false;
         ++vk->stats.frames_failed;
         return false;
+    }
+    for (i = 0; i < vk->track.required_count; ++i) {
+        if (vk->track.required[i] != 0 && !vk->track_seen[i]) {
+            vk->track_ok = false;   /* a required element had no command that draws */
+        }
     }
     nk_ui_vk_record_uploads(vk, command_buffer, frame->staging.buffer);
     nk_ui_vk_mark_initialized(vk, vk->white);
@@ -1604,6 +1772,8 @@ bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
     float size[2];
     bool have_scissor = false;
     uint32_t draws = 0;
+    bool tracked_drawn = false;
+    bool tracked_missed = false;
     size_t i;
     if (vk == NULL || list == NULL || command_buffer == NULL || width == 0 || height == 0 ||
         width > (uint32_t)INT32_MAX || height > (uint32_t)INT32_MAX) {
@@ -1641,6 +1811,7 @@ bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
         int x1 = draw->clip[2] > (int)width ? (int)width : draw->clip[2];
         int y1 = draw->clip[3] > (int)height ? (int)height : draw->clip[3];
         if (x1 <= x0 || y1 <= y0) {
+            tracked_missed |= draw->tracked;   /* outside the framebuffer: not seen */
             continue;
         }
         if (!have_scissor || scissor.offset.x != x0 || scissor.offset.y != y0 ||
@@ -1659,10 +1830,13 @@ bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
             bound = draw->set;
         }
         vk->fn.CmdDrawIndexed(command_buffer, draw->count, 1, draw->first, 0, 0);
-        if (result) result->tracked |= draw->tracked;
+        tracked_drawn |= draw->tracked;
         ++draws;
     }
-    if (result) result->any = draws != 0;
+    if (result) {
+        result->any = draws != 0;
+        result->tracked = vk->track_ok && tracked_drawn && !tracked_missed;
+    }
     vk->stats.draws_recorded += draws;
     return true;
 }
@@ -1992,6 +2166,7 @@ void nk_ui_vk_destroy(NkUiVk *vk) {
     free(vk->entries);
     free(vk->table);
     free(vk->glyphs);
+    free(vk->glyph_drawn);
     free(vk->extra_vertices);
     free(vk->extra_indices);
     free(vk->draws);
@@ -2031,7 +2206,7 @@ void nk_ui_vk_get_stats(const NkUiVk *vk, NkUiVkStats *out) {
 
 bool nk_ui_vk_prepare(NkUiVk *vk, const NkUiDrawList *list,
                       struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot) {
-    return nk_ui_vk_prepare_tracked(vk, list, command_buffer, frame_slot, 0);
+    return nk_ui_vk_prepare_tracked(vk, list, command_buffer, frame_slot, NULL);
 }
 
 bool nk_ui_vk_render(NkUiVk *vk, const NkUiDrawList *list,
