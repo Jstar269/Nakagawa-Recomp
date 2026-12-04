@@ -25,6 +25,35 @@ int main(void) {
     sr_perf_init();
     /* Settings consumers that need no window: SR_VSYNC picks the swapchain
      * present mode, SR_RESOLUTION_SCALE/SR_GPU_SCALE pick the render scale. */
+    /* Swapchain transform and extent (Android rotation): the presenter never pre-rotates its
+     * picture, so a surface that offers the identity transform gets it, at the window's own
+     * orientation (a 90 or 270 degree surface may report the display's native extent). */
+    {
+        unsigned w = 0, h = 0;
+        const int all = 0x1 | 0x2 | 0x4 | 0x8;
+        /* Driver reporting the native (portrait) extent for a landscape window: swapped. */
+        assert(sdl3vk_pick_swap_transform(all, 0x2, 1080, 2342, 2342, 1080, &w, &h) == 1);
+        assert(w == 2342 && h == 1080);
+        assert(sdl3vk_pick_swap_transform(all, 0x8, 1080, 2342, 2342, 1080, &w, &h) == 1);
+        assert(w == 2342 && h == 1080);
+        /* Driver reporting the window's own extent with the rotation: kept (the emulator). */
+        assert(sdl3vk_pick_swap_transform(all, 0x2, 2400, 1080, 2400, 1080, &w, &h) == 1);
+        assert(w == 2400 && h == 1080);
+        /* No window size known: a turned surface is swapped. */
+        assert(sdl3vk_pick_swap_transform(all, 0x2, 1080, 2342, 0, 0, &w, &h) == 1);
+        assert(w == 2342 && h == 1080);
+        /* A square surface has nothing to swap. */
+        assert(sdl3vk_pick_swap_transform(all, 0x2, 1000, 1000, 0, 0, &w, &h) == 1);
+        assert(w == 1000 && h == 1000);
+        /* Upright portrait and every desktop surface: identity, extent unchanged. */
+        assert(sdl3vk_pick_swap_transform(0x1, 0x1, 1080, 2342, 1080, 2342, &w, &h) == 1);
+        assert(w == 1080 && h == 2342);
+        assert(sdl3vk_pick_swap_transform(0x1 | 0x2, 0x4, 640, 480, 640, 480, &w, &h) == 1);
+        assert(w == 640 && h == 480);
+        /* No identity on offer: the current transform and extent are kept. */
+        assert(sdl3vk_pick_swap_transform(0x2, 0x2, 1080, 2342, 2342, 1080, &w, &h) == 2);
+        assert(w == 1080 && h == 2342);
+    }
     {
         static const int fifo_only[] = { 2 };
         static const int fifo_mailbox[] = { 2, 1 };

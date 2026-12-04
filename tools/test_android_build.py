@@ -231,6 +231,28 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertIn(f'rename {{ "{name}" }}', body)
         self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 4)
 
+    def test_the_title_asks_for_sensor_landscape_and_handles_its_own_rotation(self) -> None:
+        manifest = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        title = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', manifest, re.S)
+        self.assertIsNotNone(title)
+        assert title is not None
+        self.assertIn('android:screenOrientation="sensorLandscape"', title.group(1))
+        # SDL, not an activity restart, sees the rotation, so the surface is the same one.
+        self.assertRegex(title.group(1), r'android:configChanges="[^"]*orientation[^"]*screenSize')
+
+    def test_the_presenter_follows_a_rotated_surface(self) -> None:
+        """Rotating a title showed its picture on its side and stretched: the swapchain was made
+        with the surface's own rotated transform, which the presenter never pre-rotates for, and
+        was not rebuilt when SDL reported the window's new size."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;", source)
+        self.assertNotIn("sci.preTransform     = caps.currentTransform;", source)
+        self.assertIn("sdl3vk_pick_swap_transform((int)caps.supportedTransforms", source)
+        events = re.search(r"#if defined\(__ANDROID__\)\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:"
+                           r".*?case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
+        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events on Android")
+        self.assertIn("apply_pending_resize()", source.split("static int present_common", 1)[1])
+
     def test_manifest_requests_no_permissions(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
         # An empty glob (a moved source set) would otherwise pass without reading one manifest.

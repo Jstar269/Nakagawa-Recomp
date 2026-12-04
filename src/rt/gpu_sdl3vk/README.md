@@ -373,6 +373,16 @@ go on decides the transition:
   reports it again, rebuilds the swapchain. When that rebuild finds the window minimized (a 0x0
   surface) or the surface query fails, the old swapchain stays and the next acquire rebuilds it;
   the frame was presented and the renderer goes on.
+- The swapchain is made with the identity pre-transform whenever the surface offers it
+  (`sdl3vk_pick_swap_transform`), at the window's own orientation: a surface that reports a 90 or
+  270 degree transform (Android with the phone turned to landscape) may give its extent in the
+  display's native orientation (a phone's driver) or the window's (the emulator's), so the extent
+  is swapped when its orientation differs from SDL's window size, and the compositor rotates the
+  finished image. On Android a new window pixel size or display orientation from SDL also rebuilds
+  the swapchain at the next present, for drivers that report neither suboptimal nor out of date. The picture is letterboxed upright in that image and is never pre-rotated, so creating the
+  swapchain with the surface's own transform, as before, showed it on its side and stretched. Android
+  reports a swapchain whose transform differs from the display's as suboptimal on every frame; when
+  the compositor rotates by design, such a result rebuilds only if the window's own extent changed.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why

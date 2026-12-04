@@ -44,6 +44,23 @@ bool sdl3vk_raise_window(void);
  * count == 0. */
 int sdl3vk_pick_present_mode(int vsync, const int *available, int count);
 
+/* Swapchain pre-transform and extent for a surface (pure, Vulkan-free like the picker above).
+ * `supported` and `current` are VkSurfaceTransformFlagsKHR bit masks as plain ints (1 =
+ * identity, 2 = rotate 90, 8 = rotate 270, and the mirrored rotations 0x20 and 0x80), and
+ * cur_w x cur_h is the surface's current extent. The presenter draws its picture upright
+ * and letterboxed in the swapchain image and does not pre-rotate it, so it asks for the
+ * identity transform whenever the surface offers it: the compositor then rotates the image
+ * to the display, as Android needs once a phone is turned to landscape. The extent is the
+ * window's own orientation, win_w x win_h being the window's size in pixels (0 when unknown):
+ * some Android drivers report a rotated surface's current extent in the display's native
+ * orientation (a portrait extent for a landscape window) and others in the window's, so a 90
+ * or 270 degree transform swaps the extent only when its orientation differs from the
+ * window's (or, with no window size, always). When the surface does not offer the identity
+ * transform the current transform and extent are kept. Returns the transform to create the
+ * swapchain with. */
+int sdl3vk_pick_swap_transform(int supported, int current, unsigned cur_w, unsigned cur_h,
+                               unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h);
+
 /* The stderr line the presenter prints when it creates the first swapchain and when a
  * recreation changes the mode (sdl3vk_present_mode_log_due); pure and Vulkan-free like the
  * picker. It names the present mode in use, why it was chosen (the SR_VSYNC setting and
