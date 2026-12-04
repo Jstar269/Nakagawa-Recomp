@@ -2628,6 +2628,14 @@ class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
 _RAW_VALUE = "__raw_json_value__"
 _RAW_LISTS = {"20000 deep": "[" * 20000 + "]" * 20000, "5000 long": "[" + ",".join(["7"] * 5000) + "]"}
 _SHORT_REFUSAL = 200
+_MIB_STRING = "x" * (1 << 20)
+
+
+def _long_refusal(prefix: str, suffix: str) -> str:
+    """The refusal for the one-mebibyte string: the string's first QUOTED_VALUE_MAX characters quoted, then
+    how many were left out."""
+    kept = enhancement_package.QUOTED_VALUE_MAX
+    return f"{prefix}{_MIB_STRING[:kept]!r}... ({len(_MIB_STRING) - kept} more characters omitted){suffix}"
 
 
 def _refusal_of_raw_value(test: unittest.TestCase, pkg: dict[str, Any], raw: str) -> str:
@@ -2875,6 +2883,28 @@ class TestEnhancementDataTransforms(unittest.TestCase):
                 self.assertEqual(message, "data_files[0].cells[0].type: type must be a string, got list")
                 self.assertLess(len(message), _SHORT_REFUSAL)
 
+    def test_a_one_mebibyte_data_file_format_or_cell_type_is_quoted_in_part(self) -> None:
+        """An unknown string is quoted up to a fixed length and the refusal says how many characters it
+        left out, so the refusal stays short however long the package's string is."""
+        csv = b"V\n5\n"
+        entry = self._csv_entry(csv, [{"column": "V", "transform": "count_x2"}])
+        entry["format"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            _validate_data_files([entry])
+        self.assertEqual(str(ctx.exception), _long_refusal("data_files[0].format: Unknown data file format ",
+                                                           "; must be one of ['csv']"))
+        cell: dict[str, Any] = {"column": "V", "type": _MIB_STRING, "transform": "count_x2"}
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            _validate_data_files([self._csv_entry(csv, [cell])])
+        self.assertTrue(str(ctx.exception).startswith("data_files[0].cells[0].type: Unknown data type 'xxx"))
+        self.assertIn(f"({len(_MIB_STRING) - enhancement_package.QUOTED_VALUE_MAX} more characters omitted)",
+                      str(ctx.exception))
+        self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL * 2)
+        # A short unknown string is still quoted whole.
+        cell = {"column": "V", "type": "f64", "transform": "count_x2"}
+        with self.assertRaisesRegex(EnhancementPackageError, "Unknown data type 'f64'; must be one of"):
+            _validate_data_files([self._csv_entry(csv, [cell])])
+
     def test_find_data_file_matches_path_without_case_and_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -3055,6 +3085,13 @@ class TestEnhancementPhysicsAndOffsetTransforms(unittest.TestCase):
                 message = _refusal_of_raw_value(self, bad, raw)
                 self.assertEqual(message, "sites[0].operand: operand must be a string, got list")
                 self.assertLess(len(message), _SHORT_REFUSAL)
+        # A one-mebibyte unknown string is quoted in part, with the count of characters left out.
+        bad = copy.deepcopy(pkg)
+        bad["sites"][0]["operand"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal("sites[0].operand: Unknown operand ",
+                                                           f"; must be one of {sorted(enhancement_package.SITE_OPERANDS)}"))
 
     def test_launch_velocity_matches_the_30hz_arc_every_second_update(self) -> None:
         """v0' = v0/2 + g/8 with g' = g/4 puts a semi-implicit Euler arc on the same points."""
@@ -9831,6 +9868,58 @@ class TestFormatVersion2(unittest.TestCase):
                 bad["sites"][1]["operand"] = _RAW_VALUE
                 self.assertEqual(_refusal_of_raw_value(self, bad, raw),
                                  "sites[1].operand: operand must be a string, got list")
+        bad = copy.deepcopy(pkg)
+        bad["sites"][1]["operand"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal("sites[1].operand: Unknown operand ",
+                                                           f"; must be one of {sorted(enhancement_package.SITE_OPERANDS)}"))
+
+    def test_a_version_2_data_file_format_of_another_json_type_is_refused_by_name(self) -> None:
+        """A version 2 data file format is checked for its type before it is looked up or quoted, so a list
+        nested 20000 deep (its repr raises RecursionError) or of 5000 elements gets a short named refusal."""
+        pkg = self._towers()
+        pkg["data_files"] = [
+            {"id": "stage", "path": "USRDIR/STAGE/S01.BIN", "sha256": "3" * 64, "format": "binary",
+             "cells": [{"offset": 16, "type": "u16", "transform": "step"}]}]
+        validate_package(copy.deepcopy(pkg))
+        values: tuple[Any, ...] = ([], {}, 7, 1.5, None, True)
+        for value in values:
+            with self.subTest(format=value):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["format"] = value
+                self._refused(bad, rf"^data_files\[0\]\.format: format must be a string, got {type(value).__name__}\Z")
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(format=raw_name):
+                bad = copy.deepcopy(pkg)
+                bad["data_files"][0]["format"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "data_files[0].format: format must be a string, got list")
+                self.assertLess(len(message), _SHORT_REFUSAL)
+
+    def test_a_one_mebibyte_version_2_data_file_format_or_cell_type_is_quoted_in_part(self) -> None:
+        pkg = self._towers()
+        pkg["data_files"] = [
+            {"id": "stage", "path": "USRDIR/STAGE/S01.BIN", "sha256": "3" * 64, "format": "binary",
+             "cells": [{"offset": 16, "type": "u16", "transform": "step"}]}]
+        validate_package(copy.deepcopy(pkg))
+        bad = copy.deepcopy(pkg)
+        bad["data_files"][0]["format"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal("data_files[0].format: Unknown data file format ",
+                                                           "; must be one of ['binary', 'csv']"))
+        bad = copy.deepcopy(pkg)
+        bad["data_files"] = [
+            {"id": "waves", "path": "USRDIR/WAVES.CSV", "sha256": "4" * 64, "format": "csv",
+             "header_row": 0, "first_data_row": 1,
+             "cells": [{"column": "delay", "type": _MIB_STRING, "transform": "retention"}]}]
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        message = str(ctx.exception)
+        self.assertIn("data_files[0].cells[0].type: Unknown data type 'xxx", message)
+        self.assertIn(f"({len(_MIB_STRING) - enhancement_package.QUOTED_VALUE_MAX} more characters omitted)", message)
+        self.assertLess(len(message), _SHORT_REFUSAL * 2)
 
     def test_a_version_this_build_does_not_know_is_refused_with_the_sentence(self) -> None:
         for version in (3, 0, -1, True, "2", 2.0, None):

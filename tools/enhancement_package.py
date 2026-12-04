@@ -389,6 +389,17 @@ def fail(path: str, message: str) -> NoReturn:
     raise EnhancementPackageError(f"{path}: {message}")
 
 
+QUOTED_VALUE_MAX = 64
+
+
+def quoted(value: str) -> str:
+    """Quote a string for a refusal: all of it when short, else its first QUOTED_VALUE_MAX characters and
+    how many were left out, so a refusal stays short however long the package's string is."""
+    if len(value) <= QUOTED_VALUE_MAX:
+        return repr(value)
+    return f"{value[:QUOTED_VALUE_MAX]!r}... ({len(value) - QUOTED_VALUE_MAX} more characters omitted)"
+
+
 def is_address_literal(value: str) -> bool:
     """True when value represents a raw address literal or decompiler symbol.
 
@@ -1094,7 +1105,7 @@ def _validate_site_extras(site: Mapping[str, Any], path: str) -> None:
         if not isinstance(operand, str):
             fail(f"{path}.operand", f"operand must be a string, got {type(operand).__name__}")
         if operand not in SITE_OPERANDS:
-            fail(f"{path}.operand", f"Unknown operand {operand!r}; must be one of {sorted(SITE_OPERANDS)}")
+            fail(f"{path}.operand", f"Unknown operand {quoted(operand)}; must be one of {sorted(SITE_OPERANDS)}")
         if site["word_count"] != 1:
             fail(f"{path}.operand", "operand f64_high names one lui word")
     if transform == "launch_velocity_x0.5":
@@ -1368,7 +1379,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
             fail(f"{path}.format", f"format must be a string, got {type(file_format).__name__}")
         if file_format not in DATA_FILE_FORMATS:
             fail(f"{path}.format",
-                 f"Unknown data file format {file_format!r}; must be one of {sorted(DATA_FILE_FORMATS)}")
+                 f"Unknown data file format {quoted(file_format)}; must be one of {sorted(DATA_FILE_FORMATS)}")
         header_row = _check_int(entry["header_row"], f"{path}.header_row", 0, CSV_HEADER_ROW_MAX)
         first_data_row = _check_int(entry["first_data_row"], f"{path}.first_data_row", 1, CSV_FIRST_DATA_ROW_MAX)
         if first_data_row <= header_row:
@@ -1399,7 +1410,7 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
             if "type" in cell and not isinstance(cell["type"], str):
                 fail(f"{cpath}.type", f"type must be a string, got {type(cell['type']).__name__}")
             if "type" in cell and cell["type"] not in DATA_TYPES:
-                fail(f"{cpath}.type", f"Unknown data type {cell['type']!r}; must be one of {sorted(DATA_TYPES)}")
+                fail(f"{cpath}.type", f"Unknown data type {quoted(cell['type'])}; must be one of {sorted(DATA_TYPES)}")
             if "rows" in cell:
                 rows = cell["rows"]
                 if not isinstance(rows, list) or not rows:
@@ -1972,9 +1983,11 @@ def _validate_data_files_v2(data_files: Any, *, rng_unmodified: bool) -> None:
         if not isinstance(entry, dict):
             fail(path, f"data file entry must be an object, got {type(entry).__name__}")
         file_format = entry.get("format")
+        if not isinstance(file_format, str):
+            fail(f"{path}.format", f"format must be a string, got {type(file_format).__name__}")
         if file_format not in V2_DATA_FILE_FORMATS:
             fail(f"{path}.format",
-                 f"Unknown data file format {file_format!r}; must be one of {list(V2_DATA_FILE_FORMATS)}")
+                 f"Unknown data file format {quoted(file_format)}; must be one of {list(V2_DATA_FILE_FORMATS)}")
         if file_format == "binary":
             _validate_binary_data_file_v2(entry, path, rng_unmodified=rng_unmodified)
         else:
