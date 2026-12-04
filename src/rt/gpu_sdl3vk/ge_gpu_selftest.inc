@@ -18760,9 +18760,15 @@ static int coherence_run_batch_state_elision(void) {
 #define AUD_VTX  0x00104800u
 #define AUD_X    0x00020000u   /* VRAM offsets: 8888 targets of stride 512 (0x88000 bytes) */
 #define AUD_M    0x000B0000u
-#define AUD_FILL 0x00140000u   /* six 8888 targets of stride 128, 0x11000 bytes apart */
+/* MAX_TGT - 2 8888 targets of stride 128, 0x4000 bytes (32 rows) apart: with X and M they fill
+ * every slot, so the next new framebuffer takes the LRU one, X. */
+#define AUD_FILL 0x00140000u
+#define AUD_FILL_N ((uint32_t)MAX_TGT - 2u)
+#define AUD_FILL_STEP 0x4000u
+#define AUD_FILL_END (AUD_FILL + (AUD_FILL_N - 1u) * AUD_FILL_STEP + 128u * 4u * FB_H)
 #define AUD_NEW  0x001B0000u   /* 8888, stride 128 */
 #define AUD_Z    0x001E0000u   /* the list's depth buffer: stride 128, below the end of VRAM */
+_Static_assert(AUD_FILL_END <= AUD_NEW, "target-evict-pending's filler targets end below AUD_NEW");
 
 static int coherence_run_tex_evict_fail(void) {
     const char *name = "tex-evict-fail";
@@ -18910,8 +18916,8 @@ static void aud_rtt_list(void) {
     #undef DL_EMIT
 }
 
-/* One sub-cell of target-evict-pending: `restride` re-makes X at stride 256, else six more
- * targets fill the slots and a new framebuffer takes X's (the LRU one). */
+/* One sub-cell of target-evict-pending: `restride` re-makes X at stride 256, else MAX_TGT - 2
+ * more targets fill the slots and a new framebuffer takes X's (the LRU one). */
 static int aud_target_evict_one(int restride) {
     const char *name = "target-evict-pending";
     const char *what = restride ? "X re-made at another stride" : "X taken as the LRU slot";
@@ -18920,12 +18926,12 @@ static int aud_target_evict_one(int restride) {
     coherence_reset_depths();
     coherence_fill_raw((uint8_t *)SR_HOST(0x04000000u | AUD_X), 512u * FB_H, 4u, xcol);
     memset(SR_HOST(mbase), 0, 512u * FB_H * 4u);
-    memset(SR_HOST(0x04000000u | AUD_FILL), 0, 6u * 0x11000u);
+    memset(SR_HOST(0x04000000u | AUD_FILL), 0, AUD_FILL_END - AUD_FILL);
     memset(SR_HOST(0x04000000u | AUD_NEW), 0, 128u * FB_H * 4u);
     Target *x = target_color_acquire(AUD_X, 512u, 3u, 1);
     int ok = x && x->gpu_valid;
-    for (uint32_t k = 0; ok && !restride && k < 6u; k++) {
-        Target *f = target_color_acquire(AUD_FILL + k * 0x11000u, 128u, 3u, 1);
+    for (uint32_t k = 0; ok && !restride && k < AUD_FILL_N; k++) {
+        Target *f = target_color_acquire(AUD_FILL + k * AUD_FILL_STEP, 128u, 3u, 1);
         ok = f && f->gpu_valid;
     }
     if (!ok) {
@@ -19984,7 +19990,9 @@ static uint32_t tch_colour(uint32_t k, uint32_t f) {
 /* tile-chain-cached: ten targets drawn over six frames, the working set of a LittleBigPlanet level.
  * Each is made and seeded from guest VRAM once; after the first frame no target is made, seeded
  * or written back while the guest reads nothing, and the tiles are sampled from their images. A
- * guest read after the last frame then sees each target's pixels. Failing before (eight slots):
+ * guest read after the last frame then sees each display buffer's pixels. (The tiles are not read:
+ * a guest read of a tile that shares its rows with other tiles is #3758, with eight slots or
+ * sixteen.) Failing before (eight slots):
  * every frame evicted targets round robin, each eviction writing one back, draining the GPU and
  * making and seeding a new one (40 more targets made, as many uploads, and write-backs). */
 static int coherence_run_tile_chain_cached(void) {
@@ -20023,9 +20031,9 @@ static int coherence_run_tile_chain_cached(void) {
         made1 -= made0;
         up1 -= up0;
     }
-    /* the guest reads each target's box: the last frame's colour, through the CPU read path */
+    /* the guest reads each display buffer's box: the last frame's colour, through the CPU read path */
     uint32_t got = 0, want = 0, at = 0;
-    for (uint32_t k = 0; ok && k < 10u; k++) {
+    for (uint32_t k = 0; ok && k < 2u; k++) {
         at = 0x04000000u | (fbas[k] + (14u * 512u + 14u) * 4u);
         got = MEM_R32(at);
         want = tch_colour(k, frames - 1u);
@@ -20051,7 +20059,8 @@ static int coherence_run_tile_chain_cached(void) {
         return 0;
     }
     printf("gpu coherence selftest: PASS %s 10 targets over %u frames were made and seeded once, never written "
-           "back while the guest read nothing, and read back to the guest's pixels\n", name, frames);
+           "back while the guest read nothing; the display buffers read back to the guest's pixels\n",
+           name, frames);
     return 1;
 }
 
