@@ -137,7 +137,9 @@ and network conditions is not measured for this release, so all four are **Exper
   [#3243](https://github.com/Jstar269/Nakagawa-Recomp/pull/3243),
   [#3467](https://github.com/Jstar269/Nakagawa-Recomp/pull/3467)
 - **Star Wars Battlefront: Elite Squadron.** Its stall reports name the running thread, and its package records the
-  runtime source commit, which makes reports easier to follow. Its play is still Experimental.
+  runtime source commit, which makes reports easier to follow. In the release check it played on through the
+  Bespin ground battle, where v0.0.3 froze (see [What was checked](#what-was-checked-for-this-release)). Its play
+  is still Experimental.
   [#2887](https://github.com/Jstar269/Nakagawa-Recomp/pull/2887),
   [#2889](https://github.com/Jstar269/Nakagawa-Recomp/pull/2889)
 
@@ -215,17 +217,17 @@ code as this release apart from the version number and the documents:
   byte-identical, and the package passed its scans, the publication audit and the asset-name check.
 - The unpacked ZIP matched every line of its `SHA256SUMS.txt` and the bundled build tools passed their check. The
   packaged player started with no development tools on `PATH` and an empty data folder, and showed both demos.
-- New for this release: the bundled Python ignores Python files and settings planted in the folder it starts from
-  or named in the environment, and every file in the ZIP is listed in `SHA256SUMS.txt`, with no retail game
-  data, no PSP program files besides the two project-made demo images, and no batch, script-host or installer
-  files.
+- The ZIP's safety checks passed, new among them that its bundled Python ignores Python files and settings planted
+  around it.
 - **Hot Shots Tennis: Get a Grip**, compared with v0.0.3 on the same day and the same PC, which was also running
   other work, answering No at the game's install prompt (see [Known issues](#known-issues)). Frames a second,
   v0.0.4 against v0.0.3: Authentic 29.12 against 28.99 over the whole route and 29.95 against 29.93 in the match;
   Enhanced 29.04 against 28.98; Ace 52.7 against 52.8. Setting up the disc took 146 seconds against 619, and the
   build 485 seconds against 715.
 - **LittleBigPlanet:** TBD-BY-LEAD (run in progress).
-- **Star Wars Battlefront: Elite Squadron:** TBD-BY-LEAD (run in progress).
+- **Star Wars Battlefront: Elite Squadron**, one run each on the same private route: v0.0.3 froze about 5 seconds
+  into the Bespin ground battle, with no new picture after that and nothing naming the stop. v0.0.4 plays on
+  through the battle at about 20 frames a second with a correct picture.
 - **Linux source build (Ubuntu 24.04 under WSL):** with SDL3 installed, the native core tests, the player build
   and its UI tests passed. Without SDL3 the runtime does not build, as in v0.0.3 (see
   [Known issues](#known-issues)).
