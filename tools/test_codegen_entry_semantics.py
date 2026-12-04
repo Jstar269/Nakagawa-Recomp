@@ -1050,11 +1050,14 @@ class _WalkElf:
 
 
 def _stock_sp_exit_walk(elf, start, insns, labels):
-    """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference."""
+    """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference, with
+    the rules made since: a move of a loaded word into $sp is a load of $sp (its early exit,
+    its answer for a body with no `lw sp`, and the loaded registers a call keeps)."""
     read32, rt, rs, rd = codegen.read32, codegen.rt, codegen.rs, codegen.rd
     own_sp = codegen._OWN_SP
-    if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
-               for addr in insns):
+    loads_sp = any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
+                   for addr in insns)
+    if not loads_sp and not any(codegen._moves_into_sp(read32(elf, addr)) for addr in insns):
         return frozenset(), frozenset(), frozenset()
     states: dict = {}
     work: list = []
@@ -1106,11 +1109,14 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
                     reach(label, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or codegen.is_link(w):
             kept = {k: v for k, v in after[0].items()
-                    if k in codegen._CALL_SAVED_GPRS or k == own_sp}
+                    if k in codegen._CALL_SAVED_GPRS or k == own_sp
+                    or k - codegen._LOADED in codegen._CALL_SAVED_GPRS}
             reach(addr + 8, kept, after[1])
         else:
             reach(codegen.branch_target(addr, w), *after, exit_at=addr)
             reach(addr + 8, *((regs, slots) if codegen.is_likely(w) else after))
+    if not loads_sp and not foreign:
+        return frozenset(), frozenset(), frozenset()
     return frozenset(guest), frozenset(exits), frozenset(foreign)
 
 

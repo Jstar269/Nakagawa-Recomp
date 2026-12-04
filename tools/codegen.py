@@ -1639,8 +1639,9 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     other exits keep the contract. A frame adjustment (`addiu sp, sp, imm`) or `move sp, fp`
     keeps it too. A load in two steps is such a load as well: a word this body loaded, which
     the walk does not know as an offset, moved into $sp (`lw a1, 0x6148(a0); move sp, a1`),
-    the way a stack-swapping coroutine switch reads the other stack's pointer from a global
-   . A `move sp, fp` whose $fp this body did not load keeps the contract as before.
+    the way a stack-swapping coroutine switch reads the other stack's pointer from a global.
+    A `move sp, fp` whose $fp this body did not load keeps the contract as before, and a body
+    with no `lw sp` whose moves into $sp load nothing gets the answer it had before: none.
 
     So does freeing an alloca: the body binds $fp from $sp, saves $sp in its frame and
     reloads it through $fp. It must record the entry $sp at its tail transfers, because the
@@ -1665,9 +1666,9 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     were. `work`, when given, receives the counts: "reach" calls, "fanouts" run in full and
     "skipped".
     """
-    if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
-               or _moves_into_sp(read32(elf, addr))
-               for addr in insns):
+    loads_sp = any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
+                   for addr in insns)
+    if not loads_sp and not any(_moves_into_sp(read32(elf, addr)) for addr in insns):
         return frozenset(), frozenset(), frozenset()
     states, pending, guest, exits, foreign = {}, [], set(), set(), set()
     counts = {"reach": 0, "fanouts": 0, "skipped": 0}
@@ -1749,6 +1750,8 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
                 reach(addr + 8, *((regs, slots) if is_likely(w) else after))
     if work is not None:
         work.update(counts)
+    if not loads_sp and not foreign:
+        return frozenset(), frozenset(), frozenset()
     return frozenset(guest), frozenset(exits), frozenset(foreign)
 
 

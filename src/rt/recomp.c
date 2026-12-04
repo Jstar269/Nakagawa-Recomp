@@ -2685,8 +2685,9 @@ static int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t targ
          index--) {
         const SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
         if (enclosing->state != s) return 0;
-        if (enclosing->has_resume_pc && enclosing->resume_pc == target &&
-            enclosing->call_sp <= sp) {
+        const int returns_here = enclosing->has_resume_pc && enclosing->resume_pc == target &&
+                                 enclosing->call_sp <= sp;
+        if (returns_here) {
             top->observed_target = UINT64_C(0x100000000) | target;
             return 1;
         }
