@@ -990,9 +990,13 @@ line names. Under the offscreen presenter, and in a hidden window that draws no 
 the overlay is not drawn and no input box opens. Without a configured script, the field stays open
 while the title continues.
 Otherwise Windows uses its native input box when the presenter cannot draw the keyboard. On a host without
-that fallback, a live field stops the run at `osk-host-unavailable` without supplying an answer or
-changing the field's output. If SDL refuses the surface or renderer after opening a keyboard, the log
-names the SDL error and the next poll uses the same host rules.
+that fallback (Linux or macOS with no SDL3 keyboard), the field is declined: it ends CANCELLED with its
+initial text, as when a person cancels, so the game is told no text was entered, and the run goes on.
+Every declined field is named on an `OSK_HOST_UNAVAILABLE` stderr line. With a person at a window that
+draws the in-game message dialog, the window also says the keyboard cannot be shown, and the keyboard
+stays open until the notice is closed; otherwise no notice is shown. A recording (`SR_RECORD`) keeps
+the cancel. If SDL refuses the surface or renderer after opening a keyboard, the log names the SDL
+error and the next poll uses the same host rules.
 
 ### The message dialog and the save list in the game window
 
