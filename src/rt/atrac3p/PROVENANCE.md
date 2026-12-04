@@ -343,13 +343,27 @@ contract:
   (`atrac3_first_frame_skip()`, `atrac3_first_frame_rule()`): for `d == 0`
   or `955 <= d <= 1797` the first decode drops the leading
   `(d + 69) mod 1024` samples of the first frame; for `1 <= d <= 954`
-  `sceAtracDecodeData` returns `0x80630002` with no samples; `d >= 1855` is
-  refused by `sceAtracSetData` on the measured stream. The HLE refuses
-  `d >= 1979` (where `d + 69` reaches two frames) and, for `1855 .. 1978`,
-  only a track whose fact samples + `d` + 69 exceed its data chunk's frames
-  (rounded up, the chunk bounded by the RIFF size) × 1024, which a retail
-  track the PSP plays (delay 1914, exactly filled) does not; that condition
-  is `INFERRED`, not measured (#3703). Delays `1798 .. 1854` (the measured length
+  `sceAtracDecodeData` returns `0x80630002` with no samples.
+- `sceAtracSetData`'s fit rule is MEASURED on a PSP-3000 (system software
+  6.61, #3703, PSP-AT3-002 `at3-delay-sweep`, 2026-12-04,
+  [the measurement](https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404))
+  and lives in `atrac_parse_track()`: a plain AT3 track with an 8-byte `fact`
+  chunk is accepted exactly when its fact samples + `d` + 69 fit its data
+  frames × 1024, and refused with `0x80630008`, keeping no data, one sample
+  over. Fitting tracks were accepted at every delay tried, `1387 .. 3072`,
+  with no upper delay bound; overruns were refused at `1797 .. 1979`. The HLE
+  applies the rule from `d >= 1387`. Delay 0 and the delays below 1387 keep
+  their acceptance whatever the data length: the synthetic delay-0 tracks
+  were refused on the PSP for a reason not yet established. Caveats: only the
+  XMB context was measured (the game context is `NOT_MEASURED`); only
+  `sceAtracSetData` over a whole track was measured, so the other Set forms
+  sharing the analysis (`sceAtracSetDataAndGetID`, the halfway buffers, the
+  MOut calls) stay `NOT_MEASURED`; counting a partial last frame (the data
+  bytes rounded up to frames) stays `INFERRED`, because every measured track
+  held whole frames; and bounding the data chunk by the RIFF size is
+  project-authored. The per-call counts the HLE returns for fitting tracks
+  match the sweep's from 1387 to 3072, but which decoded samples they carry
+  is not measured (the frames are silent). Delays `1798 .. 1854` (the length
   rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
   kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
 
