@@ -108,7 +108,9 @@ XDG_DATA_HOME="$scratch/player-smoke-data" timeout 60s \
 # Source-owned Linux runtime showcase; dummy video/audio, PSPDEV required.
 make CC=gcc showcase-linux
 
-# Core object build (no SDL3/Vulkan needed)
+# Core object build (no SDL3/Vulkan needed). These objects are the runtime's no-SDL3
+# configuration, scheduler included: it first runs portable-core-sdl3-audit, which fails by
+# name when one of them reaches an SDL3 header, whether or not this host has SDL3 (#3734).
 make CC=gcc GAME_NAME=ci BUILD_DIR=build/portable-check portable-core-objects
 
 # Native selftests
