@@ -147,6 +147,10 @@ def read_sums(package_dir: Path) -> dict[str, str]:
         digest, separator, name = line.partition("  ")
         if not separator or not _SHA256.fullmatch(digest) or not name or name.startswith(("/", "../")) or "\\" in name:
             raise InstallerError(f"INSTALLER_PACKAGE_INVALID: {SUMS_NAME} line {number} is not '<sha256>  <path>'")
+        if name in sums:
+            raise InstallerError(
+                f"INSTALLER_PACKAGE_INVALID: {SUMS_NAME} line {number} repeats {name}"
+            )
         sums[name] = digest
     return sums
 

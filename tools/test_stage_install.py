@@ -663,6 +663,30 @@ class LinuxInstallTests(unittest.TestCase):
         # their windows under this entry.
         self.assertEqual(section["StartupWMClass"], "nakagawa-recomp")
 
+    def test_desktop_shortcut_starts_the_player_selected_on_the_command_line(self):
+        dest = self.root / "custom install"
+        player = self.root / "custom-player"
+        player.write_bytes(b"player")
+        real_stage = stage_install.stage_install
+
+        def stage_with_fixture(target, source, **kwargs):
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = stage_install.main(["--dest", str(dest), "--player", str(player),
+                                         "--desktop-shortcut"])
+        self.assertEqual(status, 0)
+        staged = (dest / "bin" / "custom-player").resolve()
+        self.assertTrue(staged.is_file())
+        entry = self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.optionxform = str
+        parser.read_string(entry.read_text(encoding="utf-8"))
+        section = parser["Desktop Entry"]
+        self.assertEqual(shlex.split(section["Exec"]), [str(staged)])
+        self.assertEqual(section["TryExec"], str(staged))
+
     def test_desktop_icon_is_a_256_pixel_png(self):
         _, icon = stage_install.write_desktop_entry(self.root / "install")
         data = icon.read_bytes()
@@ -1196,21 +1220,28 @@ class PortableZipTests(unittest.TestCase):
         (stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": head}}), encoding="utf-8")
         out = self.root / "out.zip"
         # The relative and upper-case spellings reach the same files (the latter on a
-        # case-insensitive file system only, where the comparison must agree).
-        cases = [(out, out, "PORTABLE_RECORD_IS_ZIP"),
-                 (out, Path(os.path.relpath(out)), "PORTABLE_RECORD_IS_ZIP"),
-                 (out, out / "record.json", "PORTABLE_RECORD_IS_ZIP"),
-                 (self.root / "rec" / "out.zip", self.root / "rec", "PORTABLE_RECORD_IS_ZIP"),
-                 (out, stage / "record.json", "PORTABLE_RECORD_INSIDE_STAGE")]
-        if os.name == "nt":
-            cases.append((out, Path(str(out).upper()), "PORTABLE_RECORD_IS_ZIP"))
-        for zip_path, record, code in cases:
-            with self.subTest(record=str(record)):
-                status, stderr = self._cli_zip(stage, zip_path, record, "HEAD")
-                self.assertEqual(status, 1)
-                self.assertIn(code, stderr)
-                self.assertFalse(zip_path.exists())
-                self.assertFalse((stage / "record.json").exists())
+        # case-insensitive file system only, where the comparison must agree). A relative
+        # record is resolved against the working directory, so this case runs from the
+        # fixture's volume: os.path.relpath() cannot cross drives on Windows.
+        original = Path.cwd()
+        os.chdir(self.root)
+        try:
+            cases = [(out, out, "PORTABLE_RECORD_IS_ZIP"),
+                     (out, Path("out.zip"), "PORTABLE_RECORD_IS_ZIP"),
+                     (out, out / "record.json", "PORTABLE_RECORD_IS_ZIP"),
+                     (self.root / "rec" / "out.zip", self.root / "rec", "PORTABLE_RECORD_IS_ZIP"),
+                     (out, stage / "record.json", "PORTABLE_RECORD_INSIDE_STAGE")]
+            if os.name == "nt":
+                cases.append((out, Path(str(out).upper()), "PORTABLE_RECORD_IS_ZIP"))
+            for zip_path, record, code in cases:
+                with self.subTest(record=str(record)):
+                    status, stderr = self._cli_zip(stage, zip_path, record, "HEAD")
+                    self.assertEqual(status, 1)
+                    self.assertIn(code, stderr)
+                    self.assertFalse(zip_path.exists())
+                    self.assertFalse((stage / "record.json").exists())
+        finally:
+            os.chdir(original)
 
     def _record_reference_inputs(self):
         stage = self.root / "stage"
