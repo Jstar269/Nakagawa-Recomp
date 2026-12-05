@@ -490,10 +490,10 @@ class PreparationEngine:
         result = self.native_stager(iso, disc_id, on_progress)
         result.build = build
         if result.success and result.prepared_root is not None and result.prepared_root.is_dir():
-            games_root = self.base_dir / "games"
-            games_root.mkdir(parents=True, exist_ok=True)
+            # The lock sits beside the folder the record is written in; in the standard layout that is the games
+            # root, the same lock file stage 5 takes.
             try:
-                with _promotion_lock(games_root, disc_id):
+                with _promotion_lock(result.prepared_root.parent, disc_id):
                     _write_build_record(result.prepared_root, build)
             except PreparationBusyError as exc:
                 return refuse("PREPARATION_BUSY", str(exc))
