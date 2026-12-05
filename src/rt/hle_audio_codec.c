@@ -1219,7 +1219,9 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
  * tracks at 1387 .. 3072: the first call returns 1024 - ((d + 69) mod 1024), later calls 1024,
  * and the call that reaches the fact sample count returns the rest with the end flag, also where
  * d + 69 reaches two frames or more (delay 1979 over 4 frames: 1024, 1024; delay 3000 over 5
- * frames: 3, 1024, 1024).  Which decoded samples those calls carry is not measured (the frames
+ * frames: 3, 1024, 1024).  The HLE matches that where the samples fill the data exactly; where the
+ * data holds more, its position counts the dropped samples and it ends one call early with a
+ * whole frame (#3776).  Which decoded samples those calls carry is not measured (the frames
  * are silent), and 1798 .. 1854 is not measured at all, so above 1797 the length rule is applied
  * and ATRAC3_NOT_MEASURED is reported once.  A 12-byte fact chunk is not measured either and
  * keeps the complete decoder frame. */
