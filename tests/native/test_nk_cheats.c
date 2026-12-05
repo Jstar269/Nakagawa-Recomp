@@ -1063,6 +1063,141 @@ static void test_hold_reports_are_bounded(void) {
     }
 }
 
+/* ---- saved choices -------------------------------------------------------------------------- */
+
+static NkCheatSet *load_chosen(const char *text, const char *choices, char *error, size_t error_size) {
+    NkCheatConfig config = k_config;
+    config.choices = choices;
+    config.choices_size = strlen(choices);
+    return nk_cheats_load(text, strlen(text), &config, &k_host, error, error_size);
+}
+
+/* The Cheats panel's choices (nk_cheats.h, "Saved choices"): with them a cheat is on only when
+ * they name it, the text the panel writes reads back to the same list, and a choices text that
+ * is not one refuses the load whole. */
+static void test_saved_choices(void) {
+    static const char text[] =
+        "_S ULUS-12345\n"
+        "_C1 On in the file\n"
+        "_L 0x00000300 0x00000011\n"
+        "_C0 Off in the file\n"
+        "_L 0x00000301 0x00000022\n"
+        "_C0 Cannot run\n"
+        "_L 0xA0000302 0x00000033\n"          /* code type 0xA: refused by name */
+        "_C0 Off in the file\n"               /* the same name, another line: another cheat */
+        "_L 0x00000303 0x00000044\n";
+    char error[NK_CHEATS_REASON_MAX];
+    char choices[1024];
+    char cut[40];
+    uint8_t on[4];
+    NkCheatInfo info[4];
+    NkCheatSummary sum;
+    NkCheatSet *set;
+    size_t length;
+
+    /* Without choices the file's own _C lines decide, as before. */
+    guest_reset();
+    set = load(text);
+    nk_cheats_summary(set, &sum);
+    CHECK(nk_cheats_count(set) == 4u && sum.on == 1u && sum.off == 3u && !sum.chosen && sum.choices_unmatched == 0u,
+          "without saved choices the file's _C lines decide");
+    memset(info, 0, sizeof(info));
+    for (size_t i = 0u; i < 4u; i++) CHECK(nk_cheats_info(set, i, &info[i]), "each cheat has its record");
+    CHECK(info[0].key != info[1].key && info[1].key != info[3].key && info[0].key != 0u,
+          "a key tells cheats apart by name and by code lines");
+    CHECK(info[2].state == NK_CHEAT_OFF && info[2].refused_line == 7u && strstr(info[2].reason, "0xA") != NULL,
+          "an off cheat with an unsupported code type says so by line and type");
+
+    /* The panel turns the file's cheat off and the second and fourth on. */
+    on[0] = 0u; on[1] = 1u; on[2] = 0u; on[3] = 1u;
+    length = nk_cheats_choices_text(set, on, 4u, choices, sizeof(choices));
+    CHECK(length > 0u && length < sizeof(choices) && strlen(choices) == length &&
+              strstr(choices, NK_CHEATS_CHOICES_HEADER "\n") != NULL,
+          "the choices text is written whole, with its header");
+    CHECK(nk_cheats_choices_text(set, on, 4u, cut, sizeof(cut)) == length && strlen(cut) < sizeof(cut),
+          "a buffer too small gets a cut text and the whole length, so the caller can tell");
+    nk_cheats_free(set);
+
+    guest_reset();
+    set = load_chosen(text, choices, error, sizeof(error));
+    CHECK(set != NULL && error[0] == '\0', "the text the panel wrote loads");
+    nk_cheats_summary(set, &sum);
+    CHECK(sum.chosen && sum.on == 2u && sum.off == 2u && sum.refused == 0u && sum.choices_unmatched == 0u,
+          "with saved choices only the cheats they name are on");
+    CHECK(nk_cheats_apply(set, &k_host) == 2u && r8(0x300u) == 0u && r8(0x301u) == 0x22u && r8(0x302u) == 0u &&
+              r8(0x303u) == 0x44u,
+          "a cheat the choices turned off writes nothing, though its _C line says on");
+    nk_cheats_free(set);
+
+    /* A choice for a cheat that cannot run: it is on and refused, by name, and never applied. */
+    on[0] = 0u; on[1] = 0u; on[2] = 1u; on[3] = 0u;
+    set = load(text);
+    (void)nk_cheats_choices_text(set, on, 4u, choices, sizeof(choices));
+    nk_cheats_free(set);
+    guest_reset();
+    set = load_chosen(text, choices, error, sizeof(error));
+    nk_cheats_summary(set, &sum);
+    memset(&info[2], 0, sizeof(info[2]));
+    CHECK(set && sum.on == 0u && sum.refused == 1u && nk_cheats_info(set, 2u, &info[2]) &&
+              info[2].state == NK_CHEAT_REFUSED && strstr(info[2].reason, "0xA") != NULL &&
+              nk_cheats_apply(set, &k_host) == 0u && r8(0x302u) == 0u,
+          "a chosen cheat with an unsupported code type is refused by name and writes nothing");
+    nk_cheats_free(set);
+
+    /* Choices with nothing on, and a choice that names no cheat of the file. */
+    guest_reset();
+    set = load_chosen(text, NK_CHEATS_CHOICES_HEADER "\n", error, sizeof(error));
+    nk_cheats_summary(set, &sum);
+    CHECK(set && sum.chosen && sum.on == 0u && sum.off == 4u && nk_cheats_apply(set, &k_host) == 0u &&
+              r8(0x300u) == 0u,
+          "choices that name nothing turn every cheat off");
+    nk_cheats_free(set);
+    set = load_chosen(text, "\xEF\xBB\xBF# a comment\r\n\r\n" NK_CHEATS_CHOICES_HEADER "\r\n"
+                            "on 0123456789abcdef a cheat that is gone\r\n", error, sizeof(error));
+    nk_cheats_summary(set, &sum);
+    CHECK(set && sum.on == 0u && sum.choices_unmatched == 1u, "a choice that names no cheat is counted and changes nothing");
+    nk_cheats_free(set);
+
+    /* A text that is not a choices text refuses the load: no cheat runs on half a choice. */
+    CHECK(load_chosen(text, "", error, sizeof(error)) == NULL && strstr(error, "do not start with"),
+          "an empty choices text is refused by name");
+    CHECK(load_chosen(text, "on 0123456789abcdef\n", error, sizeof(error)) == NULL && strstr(error, "do not start with"),
+          "so is one without its header");
+    CHECK(load_chosen(text, "nakagawa-cheat-choices 2\n", error, sizeof(error)) == NULL && strstr(error, "do not start with"),
+          "and one of another version");
+    CHECK(load_chosen(text, NK_CHEATS_CHOICES_HEADER "\non 0123456789abcdef\noff 0123456789abcdef\n", error,
+                      sizeof(error)) == NULL && strstr(error, "line 3 of the saved cheat choices"),
+          "a line that is not a choice refuses the load and is named");
+    CHECK(load_chosen(text, NK_CHEATS_CHOICES_HEADER "\non 0123456789abcde\n", error, sizeof(error)) == NULL &&
+              strstr(error, "line 2"),
+          "so does a key that is too short");
+    CHECK(load_chosen(text, NK_CHEATS_CHOICES_HEADER "\non 0123456789abcdefg\n", error, sizeof(error)) == NULL &&
+              strstr(error, "line 2"),
+          "and a key that runs on");
+    {
+        const size_t lines = (size_t)NK_CHEATS_MAX_CHEATS + 1u;
+        const size_t header = strlen(NK_CHEATS_CHOICES_HEADER "\n");
+        char *many = (char *)malloc(header + lines * 20u + 1u);
+        CHECK(many != NULL, "the oversized choices text is built");
+        if (many) {
+            NkCheatConfig config = k_config;
+            memcpy(many, NK_CHEATS_CHOICES_HEADER "\n", header);
+            for (size_t i = 0u; i < lines; i++) memcpy(many + header + i * 20u, "on 0000000000000000\n", 20u);
+            many[header + lines * 20u] = '\0';
+            config.choices = many;
+            config.choices_size = header + lines * 20u;
+            CHECK(nk_cheats_load(text, strlen(text), &config, &k_host, error, sizeof(error)) == NULL &&
+                      strstr(error, "more than 4096"),
+                  "more choices than the reader keeps cheats are refused by name");
+            config.choices_size = (size_t)NK_CHEATS_MAX_CHOICES_BYTES + 1u;
+            CHECK(nk_cheats_load(text, strlen(text), &config, &k_host, error, sizeof(error)) == NULL &&
+                      strstr(error, "larger than 1 MiB"),
+                  "a choices text over its size limit is refused before it is read");
+            free(many);
+        }
+    }
+}
+
 #ifdef SR_SELFTEST_BUILD_ROOT
 static void test_file_loader(void) {
     const char *path = SR_SELFTEST_BUILD_ROOT "/test_nk_cheats.ini";
@@ -1111,6 +1246,7 @@ int main(void) {
     test_frame_budget_of_the_file();
     test_load_bounds();
     test_hold_reports_are_bounded();
+    test_saved_choices();
 #ifdef SR_SELFTEST_BUILD_ROOT
     test_file_loader();
 #endif

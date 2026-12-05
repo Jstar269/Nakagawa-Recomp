@@ -422,8 +422,8 @@ def _transfer(cg, elf, ranges, addr, w, ds, dsw, known, resume_owners, labels, c
                 return Transfer(addr, w, "return", target_reg=31, slot_syscall=(dsw >> 6) & 0xFFFFF)
             return Transfer(addr, w, "return", target_reg=31, slot=_slot(cg, ds, dsw, options))
         if ds_syscall:
-            # Not reachable for import stubs (handled apart); a raw syscall, then a host return.
-            return Transfer(addr, w, "return", slot_syscall=(dsw >> 6) & 0xFFFFF)
+            return Transfer(addr, w, "tail-computed", target_reg=rs,
+                            slot_syscall=(dsw >> 6) & 0xFFFFF)
         return Transfer(addr, w, "tail-computed", target_reg=rs, slot=_slot(cg, ds, dsw, options))
     if op == 2:                                                    # j
         cg.ADDRESS_SPACE.check_jump(addr, w)

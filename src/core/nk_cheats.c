@@ -47,7 +47,10 @@
  *       the refusal of a write into code the recompiler translated, asked when the file is
  *       read and again before every write, where PPSSPP writes and invalidates its JIT cache;
  *       the whole-or-nothing apply: an undo journal puts back what a cheat wrote on a frame it
- *       cannot finish, and each cause of a hold is reported once.
+ *       cannot finish, and each cause of a hold is reported once;
+ *       the saved choices of the player's Cheats panel (added 2026-12-01): a cheat's key, the
+ *       choices text and its reader. No CWCheat tool has them, and nothing of PPSSPP was read
+ *       for them.
  *   - Stricter than PPSSPP. Each of these refuses its whole cheat by name, where PPSSPP picks
  *     a meaning or skips the code: a value wider than its form holds (PPSSPP makes a type 0x0
  *     write 16 or 32 bits wide when the value has higher bits set); bits set where a form has
@@ -142,6 +145,7 @@ typedef struct {
     uint8_t said_why;        /* one bit per HoldWhy this cheat has reported a hold for */
     bool said_again;         /* "applies again" was reported */
     bool over_limit;         /* refused for the file's frame limit, not for a line of its own */
+    uint64_t key;            /* what a saved choice names it by (cheat_key) */
 } Cheat;
 
 typedef struct {
@@ -177,6 +181,8 @@ struct NkCheatSet {
     uint32_t undo_data_cap;
     uint32_t undo_used;
     bool out_of_memory;
+    bool chosen;             /* saved choices decided what is on */
+    uint32_t choices_unmatched;
 };
 
 static void set_error(char *error, size_t error_size, const char *text) {
@@ -858,6 +864,123 @@ done:
     c->line_count = c->line_cap = 0u;
 }
 
+/* ---- saved choices ------------------------------------------------------------------------- */
+
+/* What a saved choice names a cheat by: FNV-1a (64 bits) over its name as the list shows it, a
+ * zero byte, and each code line's two words, low byte first. It is made before the cheat is
+ * checked, from the lines as the file gives them, so it does not depend on the run's memory
+ * layout or on which other cheats are on. */
+static uint64_t cheat_key(const Cheat *c) {
+    uint64_t hash = 1469598103934665603ull;
+    const uint64_t prime = 1099511628211ull;
+    for (const char *p = c->name; *p; p++) hash = (hash ^ (unsigned char)*p) * prime;
+    hash = (hash ^ 0u) * prime;
+    for (size_t i = 0u; i < c->line_count; i++) {
+        const uint32_t words[2] = { c->lines[i].a, c->lines[i].b };
+        for (unsigned w = 0u; w < 2u; w++) {
+            for (unsigned shift = 0u; shift < 32u; shift += 8u) {
+                hash = (hash ^ ((words[w] >> shift) & 0xFFu)) * prime;
+            }
+        }
+    }
+    return hash;
+}
+
+typedef struct {
+    uint64_t *keys;
+    bool *matched;
+    size_t count;
+} Choices;
+
+static void choices_free(Choices *ch) {
+    free(ch->keys);
+    free(ch->matched);
+    memset(ch, 0, sizeof(*ch));
+}
+
+/* Reads the choices text whole (nk_cheats.h has the form). False, with the reason, for a text
+ * that is not one: nothing of it is used then. */
+static bool choices_parse(Choices *ch, const char *text, size_t size, char *error, size_t error_size) {
+    static const char header[] = NK_CHEATS_CHOICES_HEADER;
+    const size_t header_len = sizeof(header) - 1u;
+    size_t pos = 0u;
+    unsigned long file_line = 0u;
+    unsigned long bad_line = 0u;   /* the first line that is not a choices line */
+    bool seen_header = false;
+    bool too_many = false;
+    memset(ch, 0, sizeof(*ch));
+    if (size > NK_CHEATS_MAX_CHOICES_BYTES) {
+        set_error(error, error_size, "the saved cheat choices are larger than 1 MiB");
+        return false;
+    }
+    ch->keys = (uint64_t *)malloc(NK_CHEATS_MAX_CHEATS * sizeof(*ch->keys));
+    ch->matched = (bool *)calloc(NK_CHEATS_MAX_CHEATS, sizeof(*ch->matched));
+    if (!ch->keys || !ch->matched) {
+        choices_free(ch);
+        set_error(error, error_size, "out of memory");
+        return false;
+    }
+    if (size >= 3u && (unsigned char)text[0] == 0xEFu && (unsigned char)text[1] == 0xBBu &&
+        (unsigned char)text[2] == 0xBFu) {
+        pos = 3u;
+    }
+    while (pos < size && bad_line == 0u && !too_many) {
+        const char *line = text + pos;
+        size_t len = 0u;
+        uint64_t key = 0u;
+        bool is_choice;
+        while (pos + len < size && line[len] != '\n') len++;
+        pos += len < size - pos ? len + 1u : len;
+        file_line++;
+        while (len > 0u && is_blank(line[0])) { line++; len--; }
+        while (len > 0u && is_blank(line[len - 1u])) len--;
+        if (len == 0u || line[0] == '#') continue;
+        if (!seen_header) {
+            if (len == header_len && memcmp(line, header, header_len) == 0) seen_header = true;
+            else bad_line = file_line;
+            continue;
+        }
+        /* "on", a blank, 16 hexadecimal digits, then the end or a blank and anything. */
+        is_choice = len >= 19u && line[0] == 'o' && line[1] == 'n' && is_blank(line[2]) &&
+                    (len == 19u || is_blank(line[19]));
+        for (size_t i = 3u; is_choice && i < 19u; i++) {
+            const int digit = hex_digit(line[i]);
+            if (digit < 0) is_choice = false;
+            else key = (key << 4) | (uint64_t)digit;
+        }
+        if (!is_choice) bad_line = file_line;
+        else if (ch->count == NK_CHEATS_MAX_CHEATS) too_many = true;
+        else ch->keys[ch->count++] = key;
+    }
+    if (bad_line != 0u || too_many || !seen_header) {
+        char what[160];
+        if (too_many) {
+            snprintf(what, sizeof(what), "the saved cheat choices turn on more than %lu cheats",
+                     (unsigned long)NK_CHEATS_MAX_CHEATS);
+        } else if (!seen_header) {
+            snprintf(what, sizeof(what), "the saved cheat choices do not start with \"%s\"", header);
+        } else {
+            snprintf(what, sizeof(what), "line %lu of the saved cheat choices is not \"on\" and a "
+                                         "16-digit key", bad_line);
+        }
+        choices_free(ch);
+        set_error(error, error_size, what);
+        return false;
+    }
+    return true;
+}
+
+static bool choices_take(Choices *ch, uint64_t key) {
+    bool found = false;
+    for (size_t i = 0u; i < ch->count; i++) {
+        if (ch->keys[i] == key) {
+            ch->matched[i] = true;
+            found = true;
+        }
+    }
+    return found;
+}
+
 /* ---- loading ------------------------------------------------------------------------------- */
 
 static bool cheat_applies(const Cheat *c) {
@@ -867,8 +990,10 @@ static bool cheat_applies(const Cheat *c) {
 NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *config,
                            const NkCheatHost *host, char *error, size_t error_size) {
     NkCheatSet *set;
+    Choices choices;
     uint32_t undo_records = 0u, undo_bytes = 0u;
     uint64_t frame_writes = 0u, frame_bytes = 0u, frame_codes = 0u;
+    memset(&choices, 0, sizeof(choices));
     set_error(error, error_size, "");
     if ((!text && size != 0u) || !config || config->user_base >= config->user_end) {
         set_error(error, error_size, "the cheat reader was given no text or no user memory");
@@ -884,11 +1009,18 @@ NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *c
         set_error(error, error_size, "the cheat file is larger than 64 MiB");
         return NULL;
     }
+    /* The saved choices are read before the file: a choices text that cannot be read whole
+     * refuses the load, so no cheat runs on half a choice. */
+    if (config->choices && !choices_parse(&choices, config->choices, config->choices_size, error, error_size)) {
+        return NULL;
+    }
     set = (NkCheatSet *)calloc(1u, sizeof(*set));
     if (!set) {
+        choices_free(&choices);
         set_error(error, error_size, "out of memory");
         return NULL;
     }
+    set->chosen = config->choices != NULL;
     set->user_base = config->user_base;
     set->user_end = config->user_end;
     set->hole_base = config->hole_base;
@@ -902,6 +1034,10 @@ NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *c
     parse_text(set, text, size);
     for (size_t i = 0u; i < set->count && !set->out_of_memory; i++) {
         Cheat *c = &set->cheats[i];
+        /* The key is made while the lines are still as the file gave them; with saved choices
+         * it decides whether the cheat is on, and the _C line's digit does not. */
+        c->key = cheat_key(c);
+        if (set->chosen) c->enabled = choices_take(&choices, c->key);
         check_cheat(set, c, host);
         if (!cheat_applies(c)) continue;
         /* The frame's budget is handed out in file order. A cheat that does not fit is refused
@@ -932,6 +1068,10 @@ NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *c
         if (c->undo_records > undo_records) undo_records = c->undo_records;
         if (c->undo_bytes > undo_bytes) undo_bytes = c->undo_bytes;
     }
+    for (size_t i = 0u; i < choices.count; i++) {
+        if (!choices.matched[i]) set->choices_unmatched++;
+    }
+    choices_free(&choices);
     if (!set->out_of_memory && undo_records > 0u) {
         set->undo = (UndoRecord *)malloc((size_t)undo_records * sizeof(*set->undo));
         set->undo_data = (uint8_t *)malloc(undo_bytes > 0u ? undo_bytes : 1u);
@@ -1010,6 +1150,7 @@ bool nk_cheats_info(const NkCheatSet *set, size_t index, NkCheatInfo *out) {
     out->held_frames = c->held_frames;
     out->held = c->held;
     out->over_frame_limit = c->over_limit;
+    out->key = c->key;
     return true;
 }
 
@@ -1028,6 +1169,28 @@ void nk_cheats_summary(const NkCheatSet *set, NkCheatSummary *out) {
     out->over_frame_limit = set->over_limit;
     out->over_frame_limit_line = set->over_limit_line;
     out->not_kept = set->not_kept;
+    out->chosen = set->chosen;
+    out->choices_unmatched = set->choices_unmatched;
+}
+
+size_t nk_cheats_choices_text(const NkCheatSet *set, const uint8_t *on, size_t on_count, char *out,
+                              size_t cap) {
+    size_t total = 0u;
+    int n;
+    if (out && cap > 0u) out[0] = '\0';
+    n = snprintf(out && total < cap ? out + total : NULL, out && total < cap ? cap - total : 0u,
+                 "# Which cheats are on for this game. The Cheats panel writes this file.\n%s\n",
+                 NK_CHEATS_CHOICES_HEADER);
+    if (n > 0) total += (size_t)n;
+    for (size_t i = 0u; set && on && i < set->count && i < on_count; i++) {
+        const Cheat *c = &set->cheats[i];
+        if (!on[i]) continue;
+        n = snprintf(out && total < cap ? out + total : NULL, out && total < cap ? cap - total : 0u,
+                     "on %08lx%08lx %s\n", (unsigned long)(c->key >> 32),
+                     (unsigned long)(c->key & 0xFFFFFFFFu), c->name);
+        if (n > 0) total += (size_t)n;
+    }
+    return total;
 }
 
 size_t nk_cheats_note_count(const NkCheatSet *set) {

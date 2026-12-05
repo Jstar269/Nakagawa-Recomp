@@ -1034,6 +1034,114 @@ class _MapElf:
         return self.words[addr].to_bytes(4, "little")
 
 
+class FrameStoreOverlapTests(unittest.TestCase):
+    """A partial VFPU store must forget every saved-SP slot it can overwrite (#3628)."""
+
+    def test_left_and_right_quad_stores_forget_opposite_sides_of_the_address(self):
+        slots = {offset: offset for offset in range(0, 36, 4)}
+        for word, kept in (
+            (0xF7C0000C, {16, 20, 24, 28, 32}),  # svl.q C000,12(fp)
+            (0xF7C0000E, {0, 4, 8, 28, 32}),    # svr.q C000,12(fp)
+        ):
+            with self.subTest(word=f"{word:08x}"):
+                _, after = codegen._frame_step(word, {30: 0}, slots)
+                self.assertEqual(set(after), kept)
+        self.assertEqual(slots, {offset: offset for offset in range(0, 36, 4)})
+
+    def test_vfpu_store_register_bits_are_not_part_of_the_signed_displacement(self):
+        slots = {offset & 0xFFFFFFFF: offset for offset in range(-16, 24, 4)}
+        cases = (
+            (0x3A, (0, 1, 2, 3), {0}),              # sv.s
+            (0x3D, (0, 1), {-12, -8, -4, 0}),      # svl.q
+            (0x3D, (2, 3), {0, 4, 8, 12}),         # svr.q
+            (0x3E, (0, 1, 2, 3), {0, 4, 8, 12}),   # sv.q
+        )
+        for opcode, flags, erased in cases:
+            for flag in flags:
+                with self.subTest(opcode=opcode, flag=flag):
+                    # $fp is entry-SP + 4; the encoded displacement is -4 plus flag bits.
+                    word = (opcode << 26) | (30 << 21) | 0xFFFC | flag
+                    _, after = codegen._frame_step(word, {30: 4}, slots)
+                    self.assertEqual(set(after), set(slots) - {x & 0xFFFFFFFF for x in erased})
+
+    def test_a_scalar_overwrite_forgets_only_its_own_saved_word(self):
+        slots = {0xFFFFFFFC: -4, 0: 0, 4: 4}
+        _, after = codegen._frame_step(0xAFC80000, {30: 0}, slots)  # sw t0,0(fp)
+        self.assertEqual(after, {0xFFFFFFFC: -4, 4: 4})
+
+    def test_quad_span_overlap_is_conservative_for_an_unknown_entry_alignment(self):
+        # The entry may be only word-aligned. At entry+0, a left store can reach entry-12;
+        # at entry+12, a right store can reach entry+24. Neither may assume alignment 16.
+        for word, slots, kept in (
+            (0xF7C00000, {0xFFFFFFF4: 0, 4: 4}, {4: 4}),
+            (0xF7C0000E, {8: 8, 24: 24}, {8: 8}),
+        ):
+            with self.subTest(word=f"{word:08x}"):
+                _, after = codegen._frame_step(word, {30: 0}, slots)
+                self.assertEqual(after, kept)
+
+    def test_overwritten_slot_makes_the_following_sp_load_guest_owned(self):
+        for store, foreign in ((0xF7C0000C, True), (0xF7C0000E, False), (0xAFC80000, True)):
+            words = {
+                0x1000: 0x27BDFFF0,  # addiu sp,sp,-16
+                0x1004: 0x03A0F021,  # move fp,sp
+                0x1008: 0xAFDD0000,  # sw sp,0(fp)
+                0x100C: store,
+                0x1010: 0x8FDD0000,  # lw sp,0(fp)
+                0x1014: 0x03E00008,  # jr ra
+                0x1018: 0,
+            }
+            elf, ranges = _MapElf(words), [(0x1000, 0x101C)]
+            with self.subTest(store=f"{store:08x}"):
+                insns, labels, _ = codegen.function_flow(elf, 0x1000, ranges, {0x1000})
+                guest, exits, loads = codegen._sp_exit_walk(
+                    elf, 0x1000, insns, labels, ranges=ranges)
+                self.assertEqual(exits, {0x1014})
+                self.assertEqual(guest, {0x1014} if foreign else set())
+                self.assertEqual(loads, {0x1010} if foreign else set())
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated-C regression")
+    def test_partial_store_then_sp_reload_keeps_the_value_written_by_the_guest(self):
+        from test_dispatch_call_boundary import (
+            SELFTEST, _PROBE_SP, _build_depth_probe, _probe_program, _run_depth_probe,
+        )
+
+        changed_sp = _PROBE_SP + 0x100
+        cases = (
+            ("left", 0xF7C0000C, changed_sp, changed_sp),
+            ("right", 0xF7C0000E, _PROBE_SP - 16, _PROBE_SP),
+            ("scalar", 0xAFC80000, changed_sp, changed_sp),
+        )
+        for name, store, saved_word, returned_sp in cases:
+            with self.subTest(name), scratch_dir.TemporaryDirectory(prefix="frame_store_") as tmp:
+                work = Path(tmp)
+                # The dispatch harness normally stubs VFPU. This cell executes the production
+                # decoder as well as the generated body, so the overwrite is an observed store.
+                (work / SELFTEST.name).write_text(
+                    '#define sr_vfpu_interp unused_dispatch_vfpu_stub\n'
+                    f'#include "{SELFTEST.as_posix()}"\n'
+                    '#undef sr_vfpu_interp\n'
+                    '#include "vfpu_interp.c"\n', encoding="utf-8")
+                words = _probe_program([
+                    0x3C080000 | (changed_sp >> 16),     # lui t0,high(changed_sp)
+                    0x35080000 | (changed_sp & 0xFFFF),  # ori t0,t0,low(changed_sp)
+                    0x48E80000, 0x48E80020,             # mtv t0,S000; mtv t0,S010
+                    0x48E80040, 0x48E80060,             # mtv t0,S020; mtv t0,S030
+                    0x27BDFFF0, 0x03A0F021,             # addiu sp,-16; move fp,sp
+                    0xAFDD0000, store,                  # sw sp,0(fp); overwrite
+                    0x8FDD0000, 0x03E00008,             # lw sp,0(fp); jr ra
+                    0x8FC20000,                         # slot: report the saved word in v0
+                ])
+                exe, build_output = _build_depth_probe(words, work)
+                self.assertIsNotNone(exe, build_output)
+                assert exe is not None
+                rc, output, fields = _run_depth_probe(exe, 0)
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), saved_word, output)
+                self.assertEqual(fields.get("v1"), returned_sp, output)
+                self.assertEqual(fields.get("interp"), 0, output)
+
+
 _WALK_BASE = 0x08900000
 
 

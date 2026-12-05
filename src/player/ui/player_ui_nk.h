@@ -44,7 +44,8 @@ typedef enum {
     PLAYER_UI_ROUTE_SAVES = 8,     /* a title's saves: back up, restore, add (#1883) */
     PLAYER_UI_ROUTE_STEAM = 9,     /* a title's Add to Steam (#2152) */
     PLAYER_UI_ROUTE_QUEUE = 10,    /* the build queue: its order, Remove, Resume */
-    PLAYER_UI_ROUTE_LOVE_ALL = 11  /* the hidden credits (launcher_secret.h) */
+    PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
+    PLAYER_UI_ROUTE_CHEATS = 12    /* a title's cheats: each one on or off (#2639) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -150,6 +151,9 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
+    PLAYER_UI_ACTION_OPEN_CHEATS,       /* the title page's Cheats (#2639) */
+    PLAYER_UI_ACTION_CHEATS,            /* a Cheats panel control; .primary carries the op
+                                           (PlayerUiCheatsOp) */
     PLAYER_UI_ACTION_ADD_TO_STEAM,      /* the title page's Add to Steam (#2152) */
     PLAYER_UI_ACTION_STEAM,             /* an Add to Steam dialog control; .primary carries
                                            the op (PlayerUiSteamOp) */
@@ -163,6 +167,16 @@ typedef enum {
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL      /* About's Love All: the hidden credits */
 } PlayerUiActionKind;
+
+/* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
+   PLAYER_UI_ACTION_BACK. */
+typedef enum {
+    PLAYER_UI_CHEATS_NONE = 0,
+    PLAYER_UI_CHEATS_SWITCH,         /* the Cheats setting, on or off */
+    PLAYER_UI_CHEATS_PREVIOUS,       /* the list's previous page */
+    PLAYER_UI_CHEATS_NEXT,           /* the list's next page */
+    PLAYER_UI_CHEATS_ROW_BASE = 0x100 /* + the cheat's row: turn it on or off */
+} PlayerUiCheatsOp;
 
 /* What a build queue control asks for (PLAYER_UI_ACTION_QUEUE). main.c runs
    the player_state handlers; the player UI opens the queue and turns its pages.
@@ -1239,6 +1253,11 @@ typedef struct {
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
+    /* Cheats (#2639) is offered: one of the user's own games with a disc ID, never a showcase
+       demo. The button's words say how many cheats a start applies while the Cheats setting
+       is on ("Cheats (2 on)"); NULL reads "Cheats". */
+    bool cheats_shown;
+    const char *cheats_label;
     double now_s;           /* drives the starting bar (0 holds it still) */
     float logical_width;    /* 0 selects 1280 */
     float logical_height;   /* 0 selects 800 */
@@ -1323,6 +1342,12 @@ enum {
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
+    PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
+    PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
+    PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
+    PLAYER_UI_ID_CHEATS_PREVIOUS = 0x4463u,
+    PLAYER_UI_ID_CHEATS_NEXT = 0x4464u,
+    PLAYER_UI_ID_CHEATS_ROW_BASE = 0x4470u,         /* + the cheat's row on this page */
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
@@ -1680,6 +1705,52 @@ typedef struct {
 } PlayerUiSteamModel;
 
 PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model);
+
+/* Cheats (#2639): the cheats of the file a launch reads for the game, a page at a time, each
+   with its state in a word and Turn on or Turn off, under the Cheats setting's own switch. A
+   cheat that cannot run says so in its state and gives the reason under its name, by the
+   file's line (in words, never by colour alone); its Turn on is off. `note` says what a
+   launch will apply; `problem` is a warning about the file or the saved choices; `status` is
+   why the last change was refused. */
+#define PLAYER_UI_CHEATS_ROW_CAP 4u
+typedef struct {
+    const char *name;           /* the cheat's name, as its file gives it */
+    const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
+    const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
+    bool on;                    /* its button reads Turn off */
+    bool can_turn_on;           /* false: it cannot run, so Turn on is off */
+} PlayerUiCheatsRow;
+
+typedef struct {
+    const char *title;          /* the game */
+    size_t title_index;
+    bool switch_on;             /* the Cheats setting */
+    const char *lead;           /* which file the list is from, or where to put one */
+    const char *note;           /* what a launch applies */
+    PlayerUiNoteKind note_kind;
+    const char *problem;        /* the file or the saved choices cannot be used, or NULL */
+    const PlayerUiCheatsRow *rows;  /* this page of cheats, in file order */
+    size_t row_count;           /* up to PLAYER_UI_CHEATS_ROW_CAP */
+    size_t first_row;           /* the page's first cheat, from 0 */
+    size_t total;               /* cheats in the list */
+    const char *status;         /* why the last change was refused, or NULL */
+    PlayerUiNoteKind status_kind;
+    float logical_width;
+    float logical_height;
+} PlayerUiCheatsModel;
+
+PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *model);
+/* The Cheats panel's lead for the cheat file at `path`: the file a launch reads (`has_file`),
+   or where to put one of the user's own. It names the path's last part after "cheats/". A
+   launch's file is <DISC>.ini, so a real name is always whole; a name of
+   PLAYER_UI_CHEATS_NAME_SHOWN bytes or more keeps its start and its end (the extension) around
+   an ellipsis, each cut on a character boundary, so the shortening shows and the sentence
+   around the name stays whole. A sentence that still does not fit `out_size` (a catalog's
+   longer words) ends in an ellipsis on a character boundary. Writes "" for an empty path.
+   False when anything was shortened. */
+#define PLAYER_UI_CHEATS_NAME_SHOWN 48u
+#define PLAYER_UI_CHEATS_LEAD_SIZE 320u
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file);
 /* The older-build prompt (model->title NULL: Rebuild all, Later) and the launch
    reminder (Rebuild now, Play anyway). Back is the second choice. */
 PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *model);
