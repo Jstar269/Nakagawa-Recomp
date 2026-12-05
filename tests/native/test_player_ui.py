@@ -4274,10 +4274,13 @@ class NativePlayerUiTests(unittest.TestCase):
     TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 17), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
+    # A game's page declares SAVES, CHEATS (a user's own game, #2639) and BACK before the
+    # ENHANCEMENTS card, and Tab goes by that declared order at every text size: four stops
+    # from where the page opens to the card's Play mode. One more is Enhanced options.
+    TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
-    # what it would launch. Tab goes by the page's declared order at every text size: three
-    # stops to Play mode, which steps Authentic, Enhanced, Ace (as the Enhanced walks do).
-    OPEN_TITLE_ACE = (*OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3),
+    # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
+    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE,
                       *(("KEY_RETURN", "WAIT_MS=120") * 3), "WAIT_MS=200")
 
     @staticmethod
@@ -5111,12 +5114,12 @@ class NativePlayerUiTests(unittest.TestCase):
             **library_settings,
             "title_play": {"TEST00005": {"mode": "enhanced"}},
         }
-        # The way to a game's Enhanced page is by Tab, which goes by the order the page declares
-        # its controls in whatever the text size: three stops to the ENHANCEMENTS card's Play
-        # mode, one more to Enhanced options. The arrows go by position there, and at Larger
-        # text the card stacks its buttons: Down from PLAY lands on Enhanced options, past Play
-        # mode, and Right from Enhanced options on Back.
-        to_play_mode = ("KEY_TAB", "WAIT_MS=80") * 3
+        # The way to a game's Enhanced page is by Tab (TITLE_TO_PLAY_MODE), which goes by the
+        # order the page declares its controls in whatever the text size, then one stop more to
+        # Enhanced options. The arrows go by position there, and at Larger text the card stacks
+        # its buttons: Down from PLAY lands on Enhanced options, past Play mode, and Right from
+        # Enhanced options on Back.
+        to_play_mode = self.TITLE_TO_PLAY_MODE
         to_play_options = ("KEY_TAB", "WAIT_MS=80")
         title_open = (*self.OPEN_FIRST, *to_play_mode, *to_play_options,
                       "KEY_RETURN", "WAIT_MS=250")
@@ -5193,7 +5196,7 @@ class NativePlayerUiTests(unittest.TestCase):
                  "enhanced": {"default": "enhanced", "cull": "off"},
                  "title_play": {"TEST00005": {"mode": "enhanced"}}}
         down = ("PAD_DPAD_DOWN", "WAIT_MS=50")
-        to_play_mode = ("KEY_TAB", "WAIT_MS=80") * 3
+        to_play_mode = self.TITLE_TO_PLAY_MODE
         title_open = (*self.OPEN_FIRST, *to_play_mode, "KEY_TAB", "WAIT_MS=80",
                       "KEY_RETURN", "WAIT_MS=250")
         # From Graphics preset: Play mode, the tab, then the tab's rows from the top.
@@ -5383,7 +5386,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the name was one run, drawn far past the panel's right edge."""
         name = ("ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD_"
                 "and_supersampled_fonts")
-        title_open = (*self.OPEN_FIRST, *(("KEY_TAB", "WAIT_MS=80") * 4),
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                       "KEY_RETURN", "WAIT_MS=250")
         rows = self.enhanced_tab_rows(0, own_page=True)
         # Down from Graphics preset: Play mode, the Picture tab, then its rows to the pack's.
@@ -8786,10 +8789,10 @@ class NativePlayerUiTests(unittest.TestCase):
         # fps_cap marks the file as the settings the run reads back, changed or not.
         settings = {**self.LIBRARY_ENHANCED, "fps_cap": -1,
                     "title_play": {"TEST00005": {"mode": "ace"}}}
-        # By Tab, which goes by the order the title page declares its controls in: three stops
-        # to the ENHANCEMENTS card's Play mode, one more to Enhanced options (the card lays its
-        # buttons out otherwise for a saved Ace with no package).
-        to_mode = (*self.OPEN_FIRST, *(("KEY_TAB", "WAIT_MS=80") * 4),
+        # By Tab (TITLE_TO_PLAY_MODE) to the ENHANCEMENTS card's Play mode, one more to
+        # Enhanced options (the card lays its buttons out otherwise for a saved Ace with no
+        # package).
+        to_mode = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                    "KEY_RETURN", "WAIT_MS=250", "KEY_DOWN", "WAIT_MS=80")
         leave = ("KEY_ESCAPE", "WAIT_MS=150")
         for step, mode, saved in (("KEY_RIGHT", "Library (Enhanced)", "library"),
