@@ -123,7 +123,8 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 - Never hand-edit `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` or `assets/public_source_profile.json`.
   Preserve SPDX, copyright, upstream and third-party notices.
 - Every AI-assisted commit, an agent's included, ends with one `Assisted-by: <tool> (<model>)` line per tool, never
-  `Co-Authored-By:` ([form](docs/AI_USAGE.md#disclosing-ai-help-in-commits)).
+  `Co-Authored-By:` ([form](docs/AI_USAGE.md#disclosing-ai-help-in-commits), which also says what to write when a
+  tool does not report its model).
 - Write implementation from specifications, public references and project-owned measurements. Never copy or
   line-by-line translate upstream source, except a GPL-3.0-or-later compatible import. Before vendoring or adapting
   one, read [Importing compatible source](CONTRIBUTING.md#importing-compatible-source). Incompatible licences stay out.

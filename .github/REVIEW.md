@@ -134,8 +134,10 @@ brevity, but every line has to carry information. Reviewers flag:
 - **Terms.** A new word for something the docs already name; use the existing term (see Repository terms above).
 - **UI text.** Labels and messages that aren't short and plain, or that say more than the user needs to act.
 - **Pull request text.** Anything beyond what changed, the evidence for it, and what is not done or not verified.
-  No repeated summaries or decorative formatting. A pull request body carries no tool-generated footer or signature
-  line, such as "Generated with Claude Code"; AI assistance is disclosed by the commits' `Assisted-by:` lines.
+  No repeated summaries or decorative formatting. A footer or signature line that a tool adds to a pull request
+  body, such as "Generated with Claude Code", is not a finding and needs no fix round: some tools add it again on
+  every edit. Leave it out when the tool allows; whoever edits the body next may remove it. AI assistance is
+  disclosed by the commits' `Assisted-by:` lines either way.
 
 ## Review style
 
