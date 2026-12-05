@@ -148,6 +148,21 @@ class TestExactFloat32(unittest.TestCase):
             self.assertEqual(tp.gate_runs(u, 4, 0), tp.gate_runs(u, 2, 0) and tp.gate_runs(u // 2, 2, 0))
 
 
+    def test_f32_is_normal_excludes_the_infinite_and_nan_exponents(self) -> None:
+        # Exponent 0xFF is infinity or NaN, and exponent 0 the subnormal range.
+        self.assertFalse(tp.f32_is_normal(0x7F800000))
+        self.assertFalse(tp.f32_is_normal(0xFF800000))
+        self.assertFalse(tp.f32_is_normal(0x7FC00000))
+        self.assertFalse(tp.f32_is_normal(0x007FFFFF))
+        self.assertTrue(tp.f32_is_normal(0x00800000))
+
+    def test_root_image_domain_excludes_one(self) -> None:
+        for kind in ("decay", "retention"):
+            with self.assertRaises(tp.TimingRefusal) as ctx:
+                tp.root_image(kind, f32(1.0), 3)
+            self.assertEqual(ctx.exception.refusal, "float_domain")
+
+
 class TestCountStepAndGate(unittest.TestCase):
     def test_count_image_fires_at_the_stock_instant(self) -> None:
         for rate in RATES:
@@ -360,6 +375,40 @@ class TestRefusalsByName(unittest.TestCase):
         self.assertEqual(tp.plan_word(site("G", "gate"), JAL_3000, 3, pc=0x2000,
                                       imports={0x3000: "sceKernelDelayThread"})["kind"], "gate")
 
+    def test_a_boundary_takes_no_note(self) -> None:
+        pkg = self._pkg()
+        pkg["logic"]["intervals"][0]["boundary"]["note"] = "x"
+        self._refused("unknown_key", lambda: tp.check_core_package(pkg))
+
+    def test_a_site_missing_a_required_key_is_refused(self) -> None:
+        pkg = self._pkg()
+        del pkg["sites"][0]["stock_digest"]
+        self._refused("unknown_key", lambda: tp.check_core_package(pkg))
+
+    def test_duplicate_site_ids_are_refused(self) -> None:
+        first = site("C", "count", function="syn_fn", insn_offset=0, stock_digest="0" * 64, bound="first_at")
+        self._refused("unknown_key", lambda: tp.check_core_package(self._pkg(sites=[first, dict(first)])))
+
+    def test_a_field_type_names_an_integer_field(self) -> None:
+        pkg = self._pkg()
+        pkg["sites"][0]["field_type"] = "u64"
+        self._refused("unknown_key", lambda: tp.check_core_package(pkg))
+
+    def test_a_probability_site_may_choose_the_one_shot_model(self) -> None:
+        pkg = self._pkg(sites=[site("P", "probability", function="f", insn_offset=0, stock_digest="0" * 64,
+                                   model="one_shot")])
+        tp.check_core_package(pkg)
+
+    def test_word_count_two_is_accepted(self) -> None:
+        pkg = self._pkg()
+        pkg["sites"][0]["word_count"] = 2
+        tp.check_core_package(pkg)
+
+    def test_target_interval_true_is_not_the_target(self) -> None:
+        logic = self._pkg()["logic"]
+        self._refused("target_interval",
+                      lambda: tp.check_core_package(self._pkg(logic=dict(logic, target_interval=True))))
+
 
 class TestEdgesOfTheRules(unittest.TestCase):
     """The edge of each rule the cases above leave open: the carry of a rounding, the normal-float
@@ -464,6 +513,98 @@ class TestEdgesOfTheRules(unittest.TestCase):
         pkg = _package(3, [site("C", "count", function="f", insn_offset=0, stock_digest="0" * 64,
                                 bound="first_at", note=5)])
         self._refused("note_length", lambda: tp.check_core_package(pkg))
+
+    def test_stock_interval_range_ends_at_eight(self) -> None:
+        top = _package(tp.STOCK_INTERVAL_MAX, [])
+        self.assertEqual(tp.stock_interval(tp.check_core_package(top)), 8)
+        self.assertEqual(tp.PhaseCounter(8).rate, 8)
+        over = copy.deepcopy(top)
+        over["logic"]["intervals"][0]["stock_interval"] = 9
+        self._refused("stock_interval_range", lambda: tp.check_core_package(over))
+
+    def test_a_note_is_at_most_160_characters(self) -> None:
+        pkg = _package(3, [site("C", "count", function="f", insn_offset=0, stock_digest="0" * 64,
+                               bound="first_at")])
+        pkg["sites"][0]["note"] = "n" * 160
+        tp.check_core_package(pkg)
+        pkg["sites"][0]["note"] = "n" * 161
+        self._refused("note_length", lambda: tp.check_core_package(pkg))
+
+    def test_wait_interval_takes_an_ori(self) -> None:
+        ori_wait = 0x34000000 | 3   # ori v0, $zero, 3
+        self.assertEqual(plan("wait_interval", ori_wait, 3), {"kind": "word", "word": 0x34000000 | 1})
+
+    def test_gate_takes_a_jalr(self) -> None:
+        self.assertEqual(plan("gate", 0x0320F809, 2), {"kind": "gate", "period": 2, "phase": 0})  # jalr ra, t9
+
+    def test_gate_takes_an_add_s_whose_sources_are_the_same(self) -> None:
+        add_s_f3_f2_f2 = 0x46000000 | (2 << 16) | (3 << 11) | (2 << 6)   # add.s f3, f2, f2
+        self.assertEqual(plan("gate", add_s_f3_f2_f2, 3), {"kind": "gate", "period": 3, "phase": 0})
+
+    def test_a_count_mask_must_be_all_ones(self) -> None:
+        self._refused("instruction_class", lambda: plan("count", ANDI | 5, 2))
+
+    def test_a_count_immediate_at_the_top_of_the_field(self) -> None:
+        # slti v0, v1, 0x3FFF at R = 2 with bound after: 2 * 0x3FFF + 1 = 0x7FFF, the largest immediate.
+        self.assertEqual(plan("count", 0x28623FFF, 2, bound="after")["word"] & 0xFFFF, 0x7FFF)
+
+    def test_a_count_in_a_narrow_field_at_its_top(self) -> None:
+        self.assertEqual(plan("count", 0x28620055, 3, bound="first_at", field_type="u8")["word"] & 0xFFFF, 255)
+
+    def test_a_step_of_zero_has_no_quotient(self) -> None:
+        self._refused("step_not_divisible", lambda: plan("step", 0x28620000, 3))
+
+    def test_a_step_mask_equal_to_the_rate(self) -> None:
+        self.assertEqual(plan("step", ANDI | 3, 4), {"kind": "word", "word": ANDI & 0xFFFF0000})
+
+    def test_a_step_mask_image(self) -> None:
+        self.assertEqual(plan("step", ANDI | 7, 4)["word"] & 0xFFFF, 1)
+
+    def test_a_step_shift_equal_to_the_log_of_the_rate(self) -> None:
+        sll_2 = (SLL & ~(0x1F << 6)) | (2 << 6)
+        self.assertEqual(plan("step", sll_2, 4)["word"], SLL & ~(0x1F << 6))
+
+    def test_a_step_shift_image(self) -> None:
+        sll_3 = (SLL & ~(0x1F << 6)) | (3 << 6)
+        self.assertEqual(plan("step", sll_3, 4)["word"], (SLL & ~(0x1F << 6)) | (1 << 6))
+
+    def test_a_float_pair_starts_with_a_lui_into_a_register(self) -> None:
+        zero_pair = 0x34000000   # ori $zero, $zero, 0
+        self._refused("instruction_class", lambda: tp.plan_float_pair(site("F", "step"), 0x3C000000, zero_pair, 2))
+
+    def test_a_float_pair_keeps_the_high_half_of_its_lui(self) -> None:
+        negative = 0x3C01BF80   # lui at, 0xBF80: -1.0
+        out = tp.plan_float_pair(site("F", "step"), negative, ORI_AT, 2)
+        self.assertEqual(((out[0]["word"] & 0xFFFF) << 16) | (out[1]["word"] & 0xFFFF), f32(-0.5))
+
+    def test_a_u32_element_counts_to_the_top_of_the_field(self) -> None:
+        self.assertEqual(tp.plan_data_value(site("D", "count", type="u32", bound="first_at"),
+                                            struct.pack("<I", 0x40000000), 2), struct.pack("<I", 0x80000000))
+
+    def test_a_data_step_divides_by_the_rate(self) -> None:
+        self.assertEqual(tp.plan_data_value(site("D", "step", type="u16"), struct.pack("<H", 4), 4),
+                         struct.pack("<H", 1))
+        self.assertEqual(tp.plan_data_value(site("D", "step", type="u16"), struct.pack("<H", 8), 4),
+                         struct.pack("<H", 2))
+
+    def test_a_gate_on_a_display_import_is_refused(self) -> None:
+        self._refused("gate_on_clock_import",
+                      lambda: tp.plan_word(site("G", "gate"), JAL_3000, 2, pc=0x2000,
+                                           imports={0x3000: "sceDisplaySetFrameBuf"}))
+
+    def test_a_jal_target_is_in_the_region_of_its_delay_slot(self) -> None:
+        # pc + 4 crosses into region 0x10000000, so the target is 0x10003000 and not 0x3000.
+        self._refused("gate_on_clock_import",
+                      lambda: tp.plan_word(site("G", "gate"), JAL_3000, 3, pc=0x0FFFFFFC,
+                                           imports={0x10003000: "sceRtcGetCurrentTick"}))
+
+    def test_the_phase_counter_wraps_at_the_rate(self) -> None:
+        counter = tp.PhaseCounter(3)
+        seen = []
+        for _ in range(7):
+            seen.append(counter.phase)
+            counter.tick()
+        self.assertEqual(seen, [0, 1, 2, 0, 1, 2, 0])
 
 
 # --- the resolver and the delegation ---------------------------------------------------------
@@ -672,6 +813,63 @@ class TestResolverAndDelegation(unittest.TestCase):
             tp.resolve_package(bad, executable_sha256="a" * 64, symbol_to_addr=SYMBOLS,
                                read_words_fn=lambda a, n: [exe[a + 4 * i] for i in range(n)],
                                read_data_fn=lambda a, n: TABLE[a - 0x8000:a - 0x8000 + n])
+
+
+    def test_r2_two_word_site_delegates(self) -> None:
+        value = 0x3F8CCCCD   # 1.1f
+        words = {0x2000: LUI_AT | (value >> 16), 0x2004: ORI_AT | (value & 0xFFFF)}
+        got = _resolve(_package(2, [_code_site("F1", "step", 0x00, word_count=2)]), words)
+        self.assertTrue(got["delegated"])
+        self.assertEqual(sorted(got["sites"]), [0x2000, 0x2004])
+
+    def test_an_integer_split_plans_natively(self) -> None:
+        pkg = _v2_form_package(2)
+        pkg["sites"][1] = _code_site("C2", "step", 0x04, integer_split=True)
+        words = dict(V1_FORM_WORDS)
+        words[0x2004] = ADDIU_ACC | 6
+        self.assertFalse(_resolve(pkg, words, TABLE)["delegated"])
+
+    def test_an_executable_digest_may_carry_surrounding_space(self) -> None:
+        pkg = _with_digests(_v2_form_package(2), dict(V1_FORM_WORDS))
+        exe = {0x1000: BOUNDARY_WORD, 0x1004: NOP, **V1_FORM_WORDS}
+
+        def read(addr: int, n: int) -> list[int] | None:
+            out = [exe.get(addr + 4 * i) for i in range(n)]
+            return None if any(w is None for w in out) else [int(w) for w in out if w is not None]
+
+        got = tp.resolve_package(pkg, executable_sha256="  " + "A" * 64 + "\n", symbol_to_addr=SYMBOLS,
+                                 read_words_fn=read,
+                                 read_data_fn=lambda a, n: TABLE[a - 0x8000:a - 0x8000 + n])
+        self.assertTrue(got["delegated"])
+
+    def test_two_sites_at_one_address_are_refused(self) -> None:
+        pkg = _package(3, [_code_site("A", "count", 0x00, bound="first_at"), _code_site("B", "step", 0x00)])
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "Duplicate resolved instruction address"):
+            _resolve(pkg, {0x2000: SLTI_45})
+
+    def test_a_u16_data_site_may_start_at_offset_two(self) -> None:
+        element = TABLE[2:6]
+        data_sites = [{"id": "T", "symbol": "syn_table", "offset": 2, "type": "u16", "count": 2,
+                       "transform": "count", "bound": "first_at",
+                       "stock_digest": hashlib.sha256(element).hexdigest()}]
+        got = _resolve(_package(2, [], data_sites, rng_policy={"mode": "unmodified", "reason": "No rolls."}),
+                       {}, TABLE)
+        self.assertEqual(struct.unpack("<2H", got["data_sites"][0]["data"]), (40, 60))
+
+    def test_a_short_data_read_is_refused(self) -> None:
+        # A site of four u16 elements whose digest matches six bytes: the read is short either way.
+        data_sites = [{"id": "T", "symbol": "syn_table", "offset": 0, "type": "u16", "count": 4,
+                       "transform": "count", "bound": "first_at",
+                       "stock_digest": hashlib.sha256(TABLE[:6]).hexdigest()}]
+        pkg = _with_digests(_package(3, [], data_sites), {})
+        exe = {0x1000: BOUNDARY_WORD}
+
+        def read(addr: int, n: int) -> list[int] | None:
+            return [exe[addr]] if addr in exe else None
+
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "bytes of initialised data"):
+            tp.resolve_package(pkg, executable_sha256="a" * 64, symbol_to_addr=SYMBOLS, read_words_fn=read,
+                               read_data_fn=lambda a, n: TABLE[a - 0x8000:a - 0x8000 + 6])
 
 
 class TestShippedPackagesAndEpoch(unittest.TestCase):
