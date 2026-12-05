@@ -19572,6 +19572,207 @@ static int coherence_run_target_fail_handover(void) {
     return 1;
 }
 
+/* What one stretch of a case printed on stderr, from a file under the build root: begin sends
+ * stderr there, end puts it back, replays it (the run's log keeps it) and returns it. */
+#if defined(_WIN32) || defined(_WIN64)
+#include <io.h>
+#define TIF_DUP _dup
+#define TIF_DUP2 _dup2
+#define TIF_CLOSE _close
+#define TIF_FILENO _fileno
+#else
+#include <unistd.h>
+#define TIF_DUP dup
+#define TIF_DUP2 dup2
+#define TIF_CLOSE close
+#define TIF_FILENO fileno
+#endif
+typedef struct { FILE *f; int saved; } TifCapture;
+
+static int tif_capture_begin(TifCapture *c) {
+    char path[400];
+    snprintf(path, sizeof path, "%s/gpu_coherence_target_image_fail.log", SR_SELFTEST_BUILD_ROOT);
+    fflush(stderr);
+    c->saved = -1;
+    c->f = fopen(path, "w+b");
+    if (!c->f) return 0;
+    c->saved = TIF_DUP(TIF_FILENO(stderr));
+    if (c->saved < 0 || TIF_DUP2(TIF_FILENO(c->f), TIF_FILENO(stderr)) < 0) {
+        if (c->saved >= 0) TIF_CLOSE(c->saved);
+        fclose(c->f);
+        c->f = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+static const char *tif_capture_end(TifCapture *c, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!c->f) return out;
+    fflush(stderr);
+    (void)TIF_DUP2(c->saved, TIF_FILENO(stderr));
+    TIF_CLOSE(c->saved);
+    rewind(c->f);
+    const size_t n = fread(out, 1u, cap - 1u, c->f);
+    out[n] = '\0';
+    fclose(c->f);
+    c->f = NULL;
+    fputs(out, stderr);
+    return out;
+}
+
+static unsigned tif_count(const char *log, const char *what) {
+    unsigned n = 0;
+    for (const char *p = strstr(log, what); p; p = strstr(p + 1, what)) n++;
+    return n;
+}
+
+/* The exit line's count of failed images (failures_line), or -1 when the line names none. */
+static long tif_image_failed(void) {
+    char line[320];
+    if (!failures_line(line, sizeof line)) return 0;
+    const char *p = strstr(line, " image-failed=");
+    return p ? strtol(p + 14, NULL, 10) : -1;
+}
+
+/* The state of one clear sprite into the 8888 target at VRAM offset AUD_X (stride 512), its depth
+ * surface at `zba` (stride 512), as coherence_queue_g1_batch draws. */
+static void tif_state(uint32_t zba) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = 0x04000000u | AUD_X; s_ge->fbw = 512u; s_ge->fbfmt = 3u;
+    s_ge->zbp = 0x04000000u | zba; s_ge->zbw = 512u;
+    s_ge->scis_x2 = (int)FB_W - 1; s_ge->scis_y2 = (int)FB_H - 1;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1; s_ge->clear_mode = 0x301;
+}
+
+/* One clear sprite into AUD_X with depth at `zba`. With `fail`, every image memory allocation it
+ * tries fails, as vkAllocateMemory out of device memory: a primitive can try twice, once when
+ * state_get builds its state (begin_target) and again in its hook. The hook's result; `*failed`
+ * is how many allocations failed. */
+#define TIF_FAIL_ALL 64
+static int tif_sprite(uint32_t zba, int fail, int *failed) {
+    static const GeVtx p0 = { 10.0f, 10.0f, 1.0f, 1.0f, 0, 0, 1.0f, 255, 255, 255, 255 };
+    static const GeVtx p1 = { 20.0f, 20.0f, 1.0f, 1.0f, 0, 0, 1.0f, 255, 255, 255, 255 };
+    tif_state(zba);
+    s_selftest_alloc_fail = fail ? TIF_FAIL_ALL : 0;
+    const int hook = hook_sprite(&p0, &p1, 0);
+    *failed = fail ? TIF_FAIL_ALL - s_selftest_alloc_fail : 0;
+    s_selftest_alloc_fail = 0;
+    return hook;
+}
+
+/* Whether every free target and depth slot holds no Vulkan object: a failed image left nothing. */
+static int tif_slots_empty(void) {
+    for (int i = 0; i < MAX_TGT; i++) {
+        const Target *t = &s_tgts[i];
+        if (!t->used && (t->img || t->mem || t->view || t->fb || t->set[0])) return 0;
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        const DepthEnt *d = &s_deps[i];
+        if (!d->used && (d->img || d->mem || d->view)) return 0;
+    }
+    return 1;
+}
+
+/* target-image-fail (#3783): a render target, then a depth surface, whose image's memory cannot be
+ * allocated (injected) for three primitives each, then two textures the same. Each primitive goes
+ * to ge.c, and the next one tries again; no Vulkan object is left in a slot; a primitive with
+ * memory then makes the surface. Each surface's failure is said once, naming it, every other
+ * image's failure is said at most once, and every failure is counted in the exit line. Failing
+ * before: the failure was said at every try, naming no surface, and no count reached the line. */
+static int coherence_run_target_image_fail(void) {
+    const char *name = "target-image-fail";
+    enum { TRIES = 3, TEX_TRIES = 2 };
+    const uint32_t zba = 0x000B0000u, zba2 = 0x00140000u;   /* depth surfaces, stride 512 */
+    const uint32_t tex_addr = 0x08790000u, tex_bytes = 32u * 32u * 4u;
+    static char log[16384];
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (s_nbatch) (void)submit_pending();
+    GeState saved = *s_ge;
+    const long counted0 = tif_image_failed();
+    TifCapture cap;
+    const int capturing = tif_capture_begin(&cap);
+    int hook_c[TRIES], tried_c[TRIES], hook_d[TRIES], tried_d[TRIES], white[TEX_TRIES], tried_t[TEX_TRIES];
+    int empty_c = 1, empty_d = 1;
+    for (int k = 0; k < TRIES; k++) {
+        hook_c[k] = tif_sprite(zba, 1, &tried_c[k]);
+        empty_c = empty_c && !target_find_by_fba(AUD_X) && tif_slots_empty();
+    }
+    int unused = 0;
+    const int made_c = tif_sprite(zba, 0, &unused);
+    const Target *t = target_find_by_fba(AUD_X);
+    const int target_made = t && t->gpu_valid;
+    for (int k = 0; k < TRIES; k++) {
+        hook_d[k] = tif_sprite(zba2, 1, &tried_d[k]);
+        int found = 0;
+        for (int i = 0; i < MAX_DEP; i++) found |= s_deps[i].used && s_deps[i].zba == zba2;
+        empty_d = empty_d && !found && tif_slots_empty();
+    }
+    const int made_d = tif_sprite(zba2, 0, &unused);
+    if (s_nbatch) (void)submit_pending();
+    /* Textures: as tex-make-fail's first leg, at an address no case has cached. */
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->tex_fmt = 3u; s_ge->tex_w = 32; s_ge->tex_h = 32;
+    s_ge->tex_mip_wlog2[0] = 5u; s_ge->tex_mip_hlog2[0] = 5u;
+    s_ge->tex_addr = s_ge->tex_mip_addr[0] = tex_addr;
+    s_ge->tex_bufw = s_ge->tex_mip_bufw[0] = 32u;
+    coherence_fill_raw((uint8_t *)SR_HOST(tex_addr), tex_bytes / 4u, 4u, 0xFF507030u);
+    sr_gpu_vram_dirty(tex_addr, tex_bytes);
+    for (int k = 0; k < TEX_TRIES; k++) {
+        s_selftest_alloc_fail = TIF_FAIL_ALL;
+        white[k] = tex_get() == s_white_set;
+        tried_t[k] = TIF_FAIL_ALL - s_selftest_alloc_fail;
+        s_selftest_alloc_fail = 0;
+    }
+    if (s_nbatch) (void)submit_pending();
+    tif_capture_end(&cap, log, sizeof log);
+    *s_ge = saved;
+    const long counted = tif_image_failed();
+    coherence_reset_targets();
+    coherence_reset_depths();
+    char said_c[96], said_d[96];
+    snprintf(said_c, sizeof said_c, "the render target at VRAM offset 0x%06x has no", AUD_X);
+    snprintf(said_d, sizeof said_d, "the depth surface at VRAM offset 0x%06x has no", zba2);
+    const unsigned n_c = tif_count(log, said_c), n_d = tif_count(log, said_d);
+    const unsigned n_any = tif_count(log, "an image's memory could not be allocated or bound") +
+                           tif_count(log, "gegpu: an image could not be made");
+    long want = 0;
+    int hooks = made_c == 1 && made_d == 1 && target_made, tries = 1;
+    for (int k = 0; k < TRIES; k++) {
+        hooks = hooks && hook_c[k] == 0 && hook_d[k] == 0;
+        tries = tries && tried_c[k] > 0 && tried_d[k] > 0;
+        want += tried_c[k] + tried_d[k];
+    }
+    for (int k = 0; k < TEX_TRIES; k++) {
+        hooks = hooks && white[k];
+        tries = tries && tried_t[k] == 1;
+        want += tried_t[k];
+    }
+    if (!capturing || !hooks || !tries || !empty_c || !empty_d) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL setup or fallback: stderr captured=%d; colour tries: "
+                "hooks %d %d %d (want 0, ge.c draws) failed allocations %d %d %d (want 1 or more), slots empty=%d, "
+                "then hook=%d (want 1) target made=%d; depth tries: hooks %d %d %d (want 0) failed allocations "
+                "%d %d %d, slots empty=%d, then hook=%d (want 1); textures white %d %d (want 1) failed allocations "
+                "%d %d (want 1)\n", name, capturing, hook_c[0], hook_c[1], hook_c[2], tried_c[0], tried_c[1],
+                tried_c[2], empty_c, made_c, target_made, hook_d[0], hook_d[1], hook_d[2], tried_d[0], tried_d[1],
+                tried_d[2], empty_d, made_d, white[0], white[1], tried_t[0], tried_t[1]);
+        return 0;
+    }
+    if (n_c != 1u || n_d != 1u || n_any > 1u || counted0 < 0 || counted - counted0 != want) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %ld failed images: said naming the render target %u "
+                "times, the depth surface %u times (want 1, 1), unnamed %u times (want at most 1); the exit line's "
+                "count went from %ld to %ld (want %ld more)%s\n", name, want, n_c, n_d, n_any, counted0, counted,
+                want, n_any > 1u ? " -- every try said it again" : counted0 < 0 || counted < 0 ?
+                " -- the exit line counts no failed image" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s images whose memory could not be allocated left no object behind; "
+           "their primitives went to ge.c, each surface's failure was said once and every one was counted\n", name);
+    return 1;
+}
+
 /* target-near-vram-end: a colour buffer whose base is too near the end of VRAM for 272 rows of its
  * stride (LittleBigPlanet's tile atlas: 8888, stride 512, base 0x198000, 208 rows from the end). A
  * primitive whose scissor keeps it inside those rows is drawn on the GPU into a target that holds
@@ -20319,6 +20520,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tex-key-bufw") == 0) return coherence_run_tex_key_bufw();
         if (strcmp(only, "fallback-zbp-moved") == 0) return coherence_run_fallback_zbp_moved();
         if (strcmp(only, "target-fail-handover") == 0) return coherence_run_target_fail_handover();
+        if (strcmp(only, "target-image-fail") == 0) return coherence_run_target_image_fail();
         if (strcmp(only, "target-near-vram-end") == 0) return coherence_run_target_near_vram_end();
         if (strcmp(only, "near-end-upload-clip") == 0) return coherence_run_near_end_upload_clip();
         if (strcmp(only, "near-end-readback-clamp") == 0) return coherence_run_near_end_readback_clamp();
@@ -20400,6 +20602,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tex_key_bufw()) ok = 0;
     if (!coherence_run_fallback_zbp_moved()) ok = 0;
     if (!coherence_run_target_fail_handover()) ok = 0;
+    if (!coherence_run_target_image_fail()) ok = 0;
     if (!coherence_run_target_near_vram_end()) ok = 0;
     if (!coherence_run_near_end_upload_clip()) ok = 0;
     if (!coherence_run_near_end_readback_clamp()) ok = 0;
