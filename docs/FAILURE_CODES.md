@@ -79,6 +79,7 @@ The **Where** column of each table names the places a code can appear:
 | `DISC_IMAGE_WRITE_FAILED` | disc, player | The expanded disc image could not be written. |
 | `DISC_IMAGE_WRONG_DISC` | disc, player | `--prepare --expect-disc` was given a compressed disc image of another game; its expansion and anything else the import made were removed. |
 | `DISC_NOT_PSP` | disc, player | The disc image is not a PSP game: it has no `PSP_GAME` folder. |
+| `DISC_PATH_IS_DEVICE` | disc, player | The disc image path names a Windows device (a `\\.\` or `\??\` path, or a name such as `NUL` or `COM1`), not a file, so it was not opened. The add, the setup step and the game's checks name it here; the runtime logs the same name when `PSP_ISO` is such a path. |
 | `EXECUTABLE_UNSUPPORTED` | report | The disc's executable is missing, encrypted with no decrypted copy, or breaks a PSP layout rule. |
 | `INVALID_ISO` | report | The input is not a readable PSP disc image, or its title information is invalid. |
 | `HOMEBREW_ALREADY_ADDED` | player | The same homebrew `EBOOT.PBP` was added before from another folder; a program is added from one folder. |
@@ -137,6 +138,7 @@ The **Where** column of each table names the places a code can appear:
 | `ISO_UNSUPPORTED_TITLE` | staging | No catalogued title profile matches the disc's ID. |
 | `PLAYER_NOT_FOUND` | staging | The native player, which stages the files, was not found. |
 | `PLAYER_START_FAILED` | staging | The native player could not be started to stage the files. |
+| `PREPARATION_BUSY` | staging | Another preparation is already promoting files for this title. Try again when it finishes. |
 | `PREPARATION_CANCELLED` | staging | Staging was cancelled. |
 | `PREPARATION_FAILED` | staging | Staging failed; the message says why. |
 | `PREPARATION_OUTPUT_INVALID` | staging | Staging finished but its output failed the check. |

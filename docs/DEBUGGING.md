@@ -1952,7 +1952,7 @@ capture.
 | `SR_FONTDIR=ABSOLUTE_PATH` | Override the project font directory (relative values are rejected; unset uses the executable's sibling `font`). The `flash0:` font device and the HLE `sceFont` shim both serve the slot files named in `src/core/nk_font_slots.h`, from the user-imported cache first and then from this directory. A cache file is served only when its manifest vouches for it (listed, size and SHA-256 match, accepted by the reader as that slot); otherwise the slot falls through to this directory with a named `flash0:` refusal. This directory never serves files from an imported cache (a directory holding `manifest.json`, or the cache itself); `SR_FONTLOG=1` names each slot's source |
 | `SR_DATAROOT=ABSOLUTE_PATH` | Override the extracted-XB data root (relative values are rejected; unset uses the executable-anchored HST tree). The executable-anchored root and walked descendants reject reparse points; an explicitly configured root is operator-trusted and may be a junction for a staged long-path fixture. Access-time replacement races inside that trusted root are not a containment boundary. |
 | `SR_FSDIR=PATH` | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root; relative paths, including `.`/`..`, are resolved against the current directory. Write/create never creates under this root |
-| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). On Windows the launcher refuses by name a value that names a device (a path under the `\\.\` device namespace, or a folder named `NUL` or `COM1`) instead of falling back to the default stick |
+| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. On Windows the launcher refuses by name a value that names a device (a path under the `\\.\` device namespace, or a folder named `NUL` or `COM1`) instead of falling back to the default stick |
 | `SR_HOST_TIME_ZONE=MINUTES,0\|1` | Set by the launcher from the host's local time zone: the standard offset from UTC in minutes and whether daylight saving is on now. The runtime adopts it as the console's time zone and daylight saving only when the registry overlay does not exist yet or is invalid (that save moves the invalid file to `system.json.corrupt`), and saves it there; an overlay that exists but cannot be read gets nothing seeded and is left in place; an empty or malformed value keeps the measured seed (-300, on) |
 | `SR_SYSTEM_REGISTRY=PATH` | Overlay file of the virtual PSP system registry: every `sceReg` change a game saves with `sceRegFlushCategory`/`sceRegFlushRegistry`, as schema-versioned JSON replaced atomically (default `registry/system.json` in the per-user data directory). A corrupt file is reported, ignored, and moved to `<file>.corrupt` on the next save (at start-up, when `SR_HOST_TIME_ZONE` seeds the time zone); a file that cannot be read is reported and left in place, and no save writes over it in that run |
 
@@ -2712,6 +2712,25 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
   list that stops at a stall address, goes on when the address moves and is left stalled in front of
   stale words must replay as the same two runs and the frame the live GE drew.
+- **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the Vulkan
+  SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
+  `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run
+  `gpu-coherence-selftest`. Each message is a `[VulkanValidation]` line on stderr, so count those lines: a
+  synchronization hazard's line names a `SYNC-HAZARD-` check on layer 1.3.275 (Ubuntu 24.04's package) and says
+  `hazard detected` on the Vulkan SDK's newer layer. A leg whose run the layer reported an error in fails with `FAIL
+  the Vulkan validation layer reported N error(s)`, and a clean leg prints `PASS validation`. The whole target takes
+  several times as long this way, so check one cell first: `build/<game>/gpu_coherence_selftest.exe --validation
+  --case rtt-vram-view` turns both switches on itself (`--scale`, `--twin` and `--dst-read` pick the configuration,
+  as in the recipe in `mk/selftests.mk`), and with them the layer's shader-access heuristic
+  (`VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, unless the shell set it). The Vulkan SDK's newer
+  layer checks what a draw reads through its descriptors, such as a sampled render target, only with that heuristic;
+  layer 1.3.275 checks those reads by default and has no such setting. A whole-target run keeps the setting the
+  shell gives: with the heuristic on, the newer layer also reports `WRITE_AFTER_WRITE` between draws on the
+  interlock destination-read path, whose fragment shaders write the target's storage image in the order the fragment
+  shader interlock gives them, which the layer does not model; the snapshot path (`--dst-read snapshot`) has no such
+  writes. The plain target already runs selected legs with `--validation`; on a machine without the layer each
+  prints a `SKIP` line. The layer checks the calls the run makes on the device it runs on: a clean run is evidence
+  for those paths, not for every driver.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run
   with `SR_EXIT_AT_VBLANK` ([where it stops](#where-sr_exit_at_vblank-actually-stops)), and capture with
   `SR_FBSNAP_WINDOWS` ([both ends of a transition](#capturing-both-ends-of-a-transition--snapwindows)).

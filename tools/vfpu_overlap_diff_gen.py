@@ -226,6 +226,9 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
     for name, word in WIDE_DOT_WORDS:
         cases.append((word, f"wide-{name}", census_gap_size(word)))
 
+    # Finite pair-sized multiply with disjoint banks and asymmetric columns.
+    cases.append((_bin_word(0x3C, 0, 2, 0x00, 0x04, 0x08), "vmmul-p-asymmetric", 2))
+
     # vocp.s S200, S000, vocp.q C200, C000 and vcrs.t C200, C000, C010 at the probe words of
     # PSP-VFPU-WIDEROPS-001 (PSP-3000, 2026-11-10, issue #326); vfim.s S000 with each half of
     # pspautotests e37443a6 tests/cpu/vfpu/vfim.expected and vfim.s S200 with each half of

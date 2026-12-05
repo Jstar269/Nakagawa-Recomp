@@ -829,6 +829,43 @@ class ProtectedPathTests(unittest.TestCase):
         self.assertNotIn("tools/nk_cli.py", paths)
         self.assertNotIn("tools/hle_registry_meta.py", paths)
 
+    def test_a_test_module_a_workflow_names_is_not_protected(self) -> None:
+        """Owner decision 2026-12-01 (rules relief, narrower protected list): a workflow naming a test module does
+        not make it gate code. Failing-before: ``pages.yml`` names ``tools/test_site_mobile.py`` in its path
+        filter, so every edit of that test needed the CI-change approval."""
+        texts = [path.read_text(encoding="utf-8") for path in sorted(WORKFLOWS.glob("*.y*ml"))]
+        self.assertTrue(any("tools/test_site_mobile.py" in ctv.referenced_tools(text) for text in texts))
+        tree = {path.relative_to(ROOT).as_posix(): "x" for path in (ROOT / "tools").iterdir()}
+        self.assertNotIn("tools/test_site_mobile.py", ctv.protected_paths(tree, {}, texts))
+        text = ("    paths: [tools/test_gate.py]\n"
+                "      - run: python tools/test_gate.py\n"
+                "      - run: python tools/gate.py --tests tools/nested/test_case.py\n")
+        trusted = {"tools/test_gate.py": "1", "tools/gate.py": "2", "tools/nested/test_case.py": "3"}
+        candidate = trusted | {"tools/test_gate.py": "9", "tools/nested/test_case.py": "9"}
+        paths = ctv.protected_paths(trusted, candidate, [text])
+        self.assertIn("tools/gate.py", paths)
+        self.assertNotIn("tools/test_gate.py", paths)
+        self.assertNotIn("tools/nested/test_case.py", paths)
+        self.assertEqual(ctv.protected_changes(trusted, candidate, trusted, paths), [])
+
+    def test_gate_code_stays_protected(self) -> None:
+        """The verdict, the publication audit, a workflow and a module the verdict imports stay protected changes,
+        and so does a tool a workflow newly runs as a gate. A name that only looks like a test is not a test
+        module: the rule reads the file name under ``tools/``, not a word in the path."""
+        text = "      - run: python tools/new_gate.py\n      - run: python tools/attest_test_x.py\n"
+        trusted = {path: "1" for path in (
+            "tools/ci_trust_verdict.py", "tools/publish_audit.py", "tools/provenance_mode.py",
+            ".github/workflows/ci.yml", "tools/new_gate.py", "tools/attest_test_x.py", "src/test_x.py")}
+        candidate = {path: "2" for path in trusted}
+        paths = ctv.protected_paths(trusted, candidate, [text])
+        changed = {change["path"] for change in ctv.protected_changes(trusted, candidate, trusted, paths)}
+        self.assertEqual(changed, set(trusted) - {"src/test_x.py"})
+        for path in ("tools/test_x.py", "tools/sub/test_y.py"):
+            self.assertTrue(ctv._is_test_module(path), path)
+        for path in ("tools/testx.py", "tools/test_x.json", "src/test_x.py", "tools/attest_test_x.py",
+                     "tests/tools/test_x.py"):
+            self.assertFalse(ctv._is_test_module(path), path)
+
     def test_an_added_osv_scanner_configuration_is_a_protected_change(self) -> None:
         """OSV-Scanner reads an osv-scanner.toml beside a scanned lockfile or in a parent directory, and its
         [[IgnoredVulns]] turn the required 'OSV Vulnerability Scan' green. Failing-before: no rule named the
@@ -1879,6 +1916,169 @@ class DispatchedApprovalTests(VerdictAssertions):
         self.assertVerdict(self._approved(route="status"), "failure", "CI_CHANGE_UNAPPROVED")
 
 
+class ApprovalDiagnosticTests(unittest.TestCase):
+    """Refusal diagnostics explain why an approval record was not usable without echoing untrusted text (#3632)."""
+
+    @staticmethod
+    def _collect_verdict(dispatch_runs: list[dict], dispatch_jobs: dict[str, list[dict]], *,
+                         on_main: bool = True, head_digest: str | None = D1) -> ctv.Verdict:
+        scenario = Scenario()
+        scenario.drop_runs(ctv.VERDICT_WORKFLOW)
+        scenario.change("tools/ci_paths.py")
+        scenario.label(at=LABELLED, permission="write")
+        scenario.raw["dispatch_runs"] = dispatch_runs
+        scenario.raw["jobs"] |= dispatch_jobs
+        gh = FakeGitHub(scenario)
+        with mock.patch.object(ctv, "git_facts", return_value=_facts(scenario.raw["protected_changes"])), \
+                mock.patch.object(ctv, "approval_digest", return_value=head_digest), \
+                mock.patch.object(ctv, "default_definition", return_value=on_main):
+            raw = ctv.collect(gh, Path("."), "main", HEAD, PR)
+        assert raw is not None
+        return ctv.evaluate(ctv.normalise(raw))
+
+    def _unapproved_message(self, verdict: ctv.Verdict) -> str:
+        self.assertEqual(verdict.state, "failure", verdict.findings)
+        unapproved = [item for item in verdict.findings if item.code == "CI_CHANGE_UNAPPROVED"]
+        self.assertEqual(len(unapproved), 1, verdict.findings)
+        return str(unapproved[0].message)
+
+    def test_dispatch_run_without_v2_job_is_refused_and_diagnosed(self) -> None:
+        run, _ = _dispatched(6, digest=D1)
+        other_job = _job(601, "Record CI-change approval", sha=MAIN)
+        message = self._unapproved_message(self._collect_verdict([run], {"6": [other_job]}))
+        self.assertIn(f"head digest {D1[:12]}", message)
+        self.assertIn("records read=0", message)
+        self.assertIn("listed=1, read=1 (ids: 6)", message)
+        self.assertIn("without v2 record=1", message)
+        self.assertIn("non-matching jobs=1", message)
+
+    def test_dispatch_run_with_different_digest_is_refused_and_diagnosed(self) -> None:
+        run, job = _dispatched(6, digest=D2)
+        message = self._unapproved_message(self._collect_verdict([run], {"6": [job]}))
+        self.assertIn(f"head digest {D1[:12]}", message)
+        self.assertIn("records read=1 (digest mismatch=1)", message)
+        self.assertIn("listed=1, read=1 (ids: 6)", message)
+        self.assertNotIn(D2[:12], message)
+
+    def test_reasons_distinguish_missing_v2_job_digest_mismatch_and_empty_run_list(self) -> None:
+        run_no_v2, _ = _dispatched(6, digest=D1)
+        msg_no_v2 = self._unapproved_message(
+            self._collect_verdict([run_no_v2], {"6": [_job(601, "Record CI-change approval", sha=MAIN)]}),
+        )
+        run_wrong_digest, job_wrong_digest = _dispatched(7, digest=D2)
+        msg_wrong_digest = self._unapproved_message(
+            self._collect_verdict([run_wrong_digest], {"7": [job_wrong_digest]}),
+        )
+        msg_empty = self._unapproved_message(self._collect_verdict([], {}))
+        self.assertEqual(len({msg_no_v2, msg_wrong_digest, msg_empty}), 3)
+        self.assertIn("without v2 record=1", msg_no_v2)
+        self.assertNotIn("without v2 record=", msg_wrong_digest)
+        self.assertNotIn("without v2 record=", msg_empty)
+        self.assertIn("digest mismatch=1", msg_wrong_digest)
+        self.assertNotIn("digest mismatch=", msg_no_v2)
+        self.assertNotIn("digest mismatch=", msg_empty)
+        self.assertIn("listed=0, read=0", msg_empty)
+
+    def test_injected_untrusted_text_never_appears_in_refusal_reason(self) -> None:
+        injected_title = "::error::forged\n[link](https://evil.example)"
+        injected_job = "CI approval\n::error::job [click](https://evil.example)"
+        bad_title_run, _ = _dispatched(6, title=injected_title)
+        trusted_run, _ = _dispatched(7, digest=D1)
+        bad_job = _job(701, injected_job, sha=MAIN)
+        message = self._unapproved_message(
+            self._collect_verdict([bad_title_run, trusted_run], {"7": [bad_job]}),
+        )
+        for forbidden in ("::error::", "\n", "https://evil.example", "[link]", "[click]", "forged"):
+            self.assertNotIn(forbidden, message)
+        self.assertIn("title/pr=1", message)
+        self.assertIn("without v2 record=1", message)
+        self.assertIn("non-matching jobs=1", message)
+
+    def test_record_drop_reasons_and_missing_digest_are_diagnosed(self) -> None:
+        before = Scenario()
+        before.change("tools/ci_paths.py")
+        before.label(at="2026-10-28T10:35:00Z")
+        before.record(digest=D1, at="2026-10-28T10:31:00Z")
+        msg_before = self._unapproved_message(before.verdict())
+        self.assertIn("before label=1", msg_before)
+
+        retargeted = _carried()
+        retargeted.raw["label_events"].append(
+            {"id": 9, "event": "base_ref_changed", "created_at": "2026-10-28T09:20:00Z"},
+        )
+        msg_retargeted = self._unapproved_message(retargeted.verdict())
+        self.assertIn("retargeted head route=1", msg_retargeted)
+
+        no_digest = _carried(digest=None)
+        msg_no_digest = self._unapproved_message(no_digest.verdict())
+        self.assertIn("head digest none", msg_no_digest)
+
+    def test_dispatch_run_filter_drops_are_counted_in_reason(self) -> None:
+        runs = [
+            _dispatched(10, title="unrelated")[0],
+            _dispatched(11, path=".github/workflows/other.yml")[0],
+            _dispatched(12, event="workflow_run")[0],
+            _dispatched(13, branch="other-branch")[0],
+            _dispatched(14, created="2026-10-28T10:29:59Z")[0],
+            _dispatched(15)[0],   # fails default_definition via side_effect below
+            _dispatched(16, actor=None)[0],
+        ]
+        scenario = Scenario()
+        scenario.drop_runs(ctv.VERDICT_WORKFLOW)
+        scenario.change("tools/ci_paths.py")
+        scenario.label(at=LABELLED, permission="write")
+        scenario.raw["dispatch_runs"] = runs
+        gh = FakeGitHub(scenario)
+        with mock.patch.object(ctv, "git_facts", return_value=_facts(scenario.raw["protected_changes"])), \
+                mock.patch.object(ctv, "approval_digest", return_value=D1), \
+                mock.patch.object(ctv, "default_definition", side_effect=[False, True]):
+            raw = ctv.collect(gh, Path("."), "main", HEAD, PR)
+        assert raw is not None
+        message = self._unapproved_message(ctv.evaluate(ctv.normalise(raw)))
+        self.assertIn("listed=7, read=0", message)
+        for token in ("title/pr=1", "workflow=1", "event=1", "branch=1", "created=1", "definition=1", "actor=1"):
+            self.assertIn(token, message)
+
+    def test_pre_change_snapshot_without_diagnostics_still_evaluates(self) -> None:
+        scenario = _carried(records=())
+        normalised = ctv.normalise(scenario.raw)
+        normalised.pop("approval_diagnostics", None)
+        message = self._unapproved_message(ctv.evaluate(normalised))
+        self.assertIn(f"head digest {D1[:12]}", message)
+        self.assertIn("records read=0", message)
+        self.assertNotIn("dispatch runs:", message)
+
+    def test_normalise_keeps_only_known_non_negative_integer_diagnostics(self) -> None:
+        """A snapshot's diagnostics are candidate-shaped data: normalise keeps known non-negative integer counts and
+        integer run IDs only, so nothing else can reach the refusal reason, the log or the step summary."""
+        injected = "1\n::error::forged [link](https://evil.example)"
+        scenario = _carried(records=())
+        scenario.raw["approval_diagnostics"] = {
+            "dispatch": {
+                "runs_listed": 3,
+                "runs_read": True,
+                "dropped_title": 2.0,
+                "dropped_event": -1,
+                "jobs_ignored": injected,
+                "dropped_branch": [1],
+                "not_a_count": 5,
+                "trusted_run_ids": [7, "8", True, -2, 9.0, [10], injected],
+            },
+            "head": {"runs_listed": "[link](https://evil.example)", "runs_read": 1},
+            "unknown_section": {"runs_listed": 4},
+        }
+        normalised = ctv.normalise(scenario.raw)
+        self.assertEqual(normalised["approval_diagnostics"],
+                         {"dispatch": {"runs_listed": 3, "trusted_run_ids": [7]}, "head": {"runs_read": 1}})
+        message = self._unapproved_message(ctv.evaluate(normalised))
+        for forbidden in ("::error::", "\n", "evil.example", "[link]", "forged"):
+            self.assertNotIn(forbidden, message)
+        for shape in (injected, ["dispatch"], 3, None):
+            scenario.raw["approval_diagnostics"] = shape
+            with self.subTest(shape=shape):
+                self.assertIsNone(ctv.normalise(scenario.raw)["approval_diagnostics"])
+
+
 class CarriedApprovalCollectorTests(unittest.TestCase):
     def collect(self, scenario: Scenario, digest: str = D1, **errors) -> dict:
         gh = FakeGitHub(scenario)
@@ -2476,6 +2676,17 @@ class ApprovalDigestTests(unittest.TestCase):
         third = self.push()
         self.write("tools/third.py", "print(2)\n")
         self.assertNotEqual(self.push(), third)
+
+    def test_a_test_module_the_candidates_workflow_names_is_not_hashed(self) -> None:
+        """Owner decision 2026-12-01 (rules relief): editing a test module withdraws no approval, even when a
+        workflow of the head names it. Failing-before: the digest hashed every tool a candidate workflow named."""
+        self.write(".github/workflows/ci.yml", self.WORKFLOW + "      - run: python tools/test_gate.py\n")
+        self.write("tools/test_gate.py", "print('a test')\n")
+        approved = self.push()
+        self.write("tools/test_gate.py", "print('the test, edited')\n")
+        self.assertEqual(self.push(), approved)
+        self.write("tools/gate.py", "raise SystemExit(0)\n")   # the gate tool beside it still counts
+        self.assertNotEqual(self.push(), approved)
 
     def test_a_file_mode_change_changes_the_digest(self) -> None:
         first = self.push()

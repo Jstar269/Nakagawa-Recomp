@@ -106,7 +106,7 @@ opt-in and off by default.
 
 ## RetroAchievements
 
-Built for v0.1.0 (#1316): an opt-in client using the MIT-licensed rcheevos client, in Casual Mode only
+Built for v0.0.4 (#1316): an opt-in client using the MIT-licensed rcheevos client, in Casual Mode only
 (the mode RetroAchievements formerly called Softcore). Hardcore is not offered.
 
 - **Settings > Online and developer options** has an **Achievements** switch, off by default. Turning it on shows a consent

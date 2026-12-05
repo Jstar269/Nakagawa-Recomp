@@ -35,7 +35,6 @@
 
 #if defined(_MSC_VER)
 #define strcasecmp _stricmp
-#define strncasecmp _strnicmp
 #endif
 
 #define PLAYER_STAGE_MAX_PRX_BYTES (256u * 1024u * 1024u)
@@ -173,6 +172,12 @@ static const char *stage_default_error(NkResult result) {
     }
 }
 
+/* A disc image path that names a Windows device (nk_platform_path_is_device) is refused by
+   name before it is looked up or opened (#3337). */
+static const char k_stage_device_path_message[] =
+    "[DISC_PATH_IS_DEVICE] This game's disc image path names a Windows device, not a file, "
+    "so its files were not set up. Add the disc again from its .iso file.";
+
 static bool stage_cancelled(PlayerStageContext *context) {
     if (!context || !context->callbacks.is_cancelled) return false;
     if (!context->callbacks.is_cancelled(context->callbacks.userdata)) return false;
@@ -188,21 +193,6 @@ static void stage_emit(PlayerStageContext *context, const char *path,
     context->last_percent = percent;
     context->callbacks.on_progress(path ? path : "", percent, files, total,
                                    context->callbacks.userdata);
-}
-
-/* ".xb" and ".xb<N>", the archive names the runtime asset index reads back as
-   <archive>.d (sr_asset_index_key_from_rel): any decimal variant up to INT_MAX. */
-static bool has_xb_suffix(const char *path) {
-    if (!path) return false;
-    const char *suffix = strrchr(path, '.');
-    if (!suffix || strncasecmp(suffix, ".xb", 3) != 0) return false;
-    uint64_t variant = 0;
-    for (const char *digit = suffix + 3; *digit != '\0'; digit++) {
-        if (*digit < '0' || *digit > '9') return false;
-        variant = variant * 10u + (uint64_t)(*digit - '0');
-        if (variant > (uint64_t)INT_MAX) return false;
-    }
-    return true;
 }
 
 static bool make_staged_path(const char *root, const char *relative,
@@ -763,7 +753,7 @@ static bool iso_progress(const char *relative_path, uint64_t bytes_complete,
      * closed successfully, so the XB parser never reads a partial file. */
     if (files_complete <= context->last_iso_files_complete) return true;
     context->last_iso_files_complete = files_complete;
-    if (!has_xb_suffix(relative_path)) return true;
+    if (!nk_xb_is_archive_name(relative_path)) return true;
 
     char archive_path[4096];
     if (!make_staged_path(context->staging_root, relative_path,
@@ -819,6 +809,15 @@ NkResult player_stage_game_with_summary(const char *iso_path,
                      "[STAGE_REQUEST_INVALID] Select an ISO and a valid staging destination.");
         }
         return NK_ERROR_GENERIC;
+    }
+    /* Before the staging folder is made or the disc image opened (#3337). */
+    if (nk_platform_path_is_device(iso_path)) {
+        if (error_message && error_message_size > 0) {
+            (void)nk_shared_text_copy(error_message, error_message_size,
+                                      k_stage_device_path_message,
+                                      NK_SHARED_TEXT_COPY_TRUNCATE);
+        }
+        return NK_ERROR_INVALID_ISO;
     }
     if (nk_platform_dir_exists(staging_root)) {
         if (error_message && error_message_size > 0) {
@@ -1334,6 +1333,11 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
         stage_title_message(message, message_size, "%s",
             "[STAGE_REQUEST_INVALID] This game's setup details are incomplete, so its files were not set up. Add the disc again from the library.");
         return NK_ERROR_GENERIC;
+    }
+    /* Before anything looks the path up or opens it (#3337). */
+    if (nk_platform_path_is_device(request->iso_path)) {
+        stage_title_message(message, message_size, "%s", k_stage_device_path_message);
+        return NK_ERROR_INVALID_ISO;
     }
 
     PlayerStageTitlePaths paths;

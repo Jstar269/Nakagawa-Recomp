@@ -35,6 +35,7 @@ import ci_paths  # noqa: E402
 import ci_test_shards  # noqa: E402
 import ci_trust_verdict  # noqa: E402
 import mypy_baseline  # noqa: E402
+import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 from test_ci_test_shards import _bash_path, _step_bash  # noqa: E402
@@ -151,6 +152,30 @@ def _cmake_sources_and_definitions() -> tuple[dict[str, set[str]], dict[str, set
 
 
 class PublicCiWiringTests(unittest.TestCase):
+    def test_every_classifier_output_a_job_reads_is_declared_and_emitted(self) -> None:
+        """#3458 review M3: a job reading a classifier output the classify job no longer
+        declares gets an empty string, so a step gated on ``== 'true'`` skips silently."""
+        blocks = _ci_job_blocks()
+        classify = blocks["classify"]
+        start = classify.index("    outputs:")
+        declared: dict[str, str] = {}
+        for line in classify[start + 1:]:
+            if not line.startswith("      "):
+                break
+            name, _, value = line.strip().partition(": ")
+            declared[name] = value
+        emitted = set(ci_paths.classify([], event_name="workflow_dispatch")) | {"linux_runner", "linux_runner_2604"}
+        for name, value in declared.items():
+            with self.subTest(declared=name):
+                self.assertEqual(value, f"${{{{ steps.paths.outputs.{name} }}}}")
+                self.assertIn(name, emitted)
+        text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        read = set(re.findall(r"needs\.classify\.outputs\.([A-Za-z0-9_]+)", text))
+        self.assertIn("run_release_prereqs", read)
+        for name in sorted(read):
+            with self.subTest(read=name):
+                self.assertIn(name, declared)
+
     def test_mypy_clean_scope_is_explicit_and_uses_the_shared_pin(self) -> None:
         expected = (
             "tools/verify_vfpu_provenance.py",
@@ -312,7 +337,9 @@ class PublicCiWiringTests(unittest.TestCase):
     def test_no_job_level_env_reads_the_runner_context(self) -> None:
         # GitHub allows the runner context only in step-level keys; a job-level env that reads it
         # makes the whole workflow file invalid, so no job in ci.yml runs at all.
-        for name, block in _ci_job_blocks().items():
+        jobs = _ci_job_blocks()
+        self.assertIn("ci_required", jobs, "the required CI job was not parsed from ci.yml")
+        for name, block in jobs.items():
             in_job_env = False
             for line in block[1:]:
                 if re.match(r"^ {4}steps:\s*$", line):
@@ -1114,6 +1141,10 @@ _WINDOWS_SERIAL_GATES = {
     "Fetch the homebrew fixtures built from source": "name: homebrew-fixtures",
     "Run the homebrew import routes on the fixtures built from source":
         "test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+    "Restore the pinned prerequisite archives":
+        "key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}",
+    "Build a title with only the release ZIP's prerequisites":
+        "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs",
     "Build and run display presentation smoke": "VULKAN_SDK=/ucrt64 display-smoke-run",
     "Build and run AOT/interpreter cosimulation gate": "VULKAN_SDK=/ucrt64 cosim-selftest",
     "Prove the cosimulation comparator is load-bearing": "VULKAN_SDK=/ucrt64 cosim-mutants",
@@ -1175,12 +1206,12 @@ _WINDOWS_GROUPS = {
 }
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
-#: limit of every step in its parts: the homebrew import routes' 15 (#2143) and the
-#: Windows-only Python tests' 20.
+#: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20.
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 25,
-    "homebrew": 40,
+    "homebrew": 75,
     "routes": 25,
     "cosim": 25,
     "selftests": 45,
@@ -1205,6 +1236,8 @@ _WINDOWS_PART_STEPS = {
     "homebrew": (
         "Fetch the homebrew fixtures built from source",
         "Run the homebrew import routes on the fixtures built from source",
+        "Restore the pinned prerequisite archives",
+        "Build a title with only the release ZIP's prerequisites",
     ),
     "ladder": ("Build and run the full platform ladder",),
     "routes": (
@@ -1288,8 +1321,11 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         if not conditions:
             return None
         self.assertEqual(len(conditions), 1, name)
+        # A part's step may also run only nightly, or on the classifier's release-prerequisites
+        # events (#3458).
         match = re.fullmatch(
-            r"if: contains\(matrix\.parts, '([A-Za-z0-9_-]+)'\)(?: && github\.event_name == 'schedule')?",
+            r"if: contains\(matrix\.parts, '([A-Za-z0-9_-]+)'\)(?: && (?:github\.event_name == 'schedule'"
+            r"|needs\.classify\.outputs\.run_release_prereqs == 'true'))?",
             conditions[0],
         )
         self.assertIsNotNone(match, f"{name}: a part condition must name exactly one part")
@@ -1317,7 +1353,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                 self.assertIsNotNone(part, f"{name}: a step with its own limit must be in a part")
                 required_part = _required(part, f"{name}: a step with its own limit must be in a part")
                 step_limits[required_part] = step_limits.get(required_part, 0) + int(limit.group(1))
-        self.assertEqual(step_limits, {"homebrew": 15, "selftests": 20})
+        self.assertEqual(step_limits, {"homebrew": 50, "selftests": 20})
         entries = _windows_matrix_entries(self.block)
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
@@ -1583,6 +1619,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
             ("Build and run full production pipeline smoke",
              "Stage and run production smoke outside its build directory"),
             ("Fetch the profile-zero fixture built from source", "Build and run profile-zero production routes"),
+            ("Restore the pinned prerequisite archives", "Build a title with only the release ZIP's prerequisites"),
         ]
         for builder, reader in pairs:
             with self.subTest(builder=builder, reader=reader):
@@ -1612,6 +1649,8 @@ _NIGHTLY_REPEAT_STEP = "Repeat the scheduler and HLE thread selftests until one 
 _NIGHTLY_ONLY_SUFFIX = " && github.event_name == 'schedule'"
 _GPU_ACE_MIPS_STEP = "Run GPU Ace and mip chain selftests and their mutants on lavapipe"
 _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (nightly)"
+_DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
+_GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
 #: native_tools steps that run only on the nightly schedule.
 _NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
 
@@ -1655,10 +1694,12 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux native player UI tests headlessly":
         "run: SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests",
     "Verify lavapipe and run GPU capture selftest": "make CC=gcc gpu-capture-selftest",
+    _GL_PRESENT_STEP: "python3 -m unittest discover -s tools -p 'test_gl_*.py' -v",
     "Run GPU coherence selftest on lavapipe": "make CC=gcc gpu-coherence-selftest vram-view-identity-selftest",
     "Run GPU texture scaling selftest on lavapipe": "make CC=gcc gpu-texscale-selftest gpu-texscale-mutant",
     _GPU_ACE_MIPS_STEP: "make CC=gcc gpu-ace-selftest gpu-mips-selftest gpu-mips-mutant tex-scale-gate-mutant "
                         "gpu-coherence-selftest-movie-mutant 2>&1",
+    _DIALOG_RENDER_STEP: "make CC=gcc -j4 hle-dialog-render-selftest",
     _GPU_TWIN_MUTANTS_STEP: "make CC=gcc gpu-coherence-twin-mutants",
     "Run the FSR 3 pass selftest on lavapipe": "NK_UI_VK_REQUIRE=1 make CC=gcc fsr3-pass-selftest",
     "Run the FSR 3 frame generation refusal on lavapipe":
@@ -1851,6 +1892,56 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", step)
         self.assertIn("tail -n 1 \"$log\" | grep -qx 'OK'", step)
 
+    def test_gl_present_uses_the_pinned_sdl3_and_mesa_software_rendering(self) -> None:
+        step = _uncommented("\n".join(_required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")))
+        self.assertEqual(self.part_of(_GL_PRESENT_STEP), "gpu")
+        for setting in ('SR_WINDOW_HIDDEN: "1"', 'LIBGL_ALWAYS_SOFTWARE: "1"', "GALLIUM_DRIVER: llvmpipe",
+                        'NK_GL_PRESENT_LOG: "1"',
+                        'export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"'):
+            self.assertIn(setting, step)
+        self.assertNotIn("continue-on-error", step)
+        apt = _uncommented("\n".join(_required(self.steps["Install native test dependencies"], "missing apt step")))
+        for package in ("libegl-dev", "libegl-mesa0", "libgl-dev", "libgl1-mesa-dri", "libgles-dev", "libgles2"):
+            self.assertIn(package, apt.split())
+        sdl = _uncommented("\n".join(_required(self.steps["Build pinned SDL3 for headless Linux runtime"],
+                                              "missing SDL3 build")))
+        for option in ("SDL_OFFSCREEN", "SDL_OPENGL", "SDL_OPENGLES"):
+            self.assertIn(f"-D{option}=ON", sdl)
+
+    def test_gl_present_workflow_keeps_the_test_file_class(self) -> None:
+        workflow = ".github/workflows/ci.yml"
+        harness = "tools/test_gl_present.py"
+        blobs = {path: (ROOT / path).read_bytes() for path in (workflow, harness)}
+        self.assertIsNone(provenance_ledger.rule_refusal_for_test_file(harness, blobs))
+
+    def test_gl_present_step_requires_unskipped_llvmpipe_results_for_both_apis(self) -> None:
+        step = _required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")
+        script = textwrap.dedent("\n".join(_run_bodies(step)))
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn("tail -n 1 \"$log\" | grep -qx 'OK'", script)
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        desktop = "API desktop-gl-3.3-core version=[4.5] renderer=[llvmpipe (LLVM)] depth=24 stencil=8"
+        gles = "API gles-3.0 version=[OpenGL ES 3.2] renderer=[llvmpipe (LLVM)] depth=24 stencil=8"
+        cases = (
+            ("both APIs", (desktop, gles, "OK"), 0, 0),
+            ("missing SDL3", ("OK (skipped=1)",), 0, 1),
+            ("partial skip", (desktop, gles, "OK (skipped=1)"), 0, 1),
+            ("one context missing", (desktop, "NOCONTEXT gles-3.0: context unavailable", "OK"), 0, 1),
+            ("different renderer", (desktop, gles.replace("llvmpipe (LLVM)", "softpipe"), "OK"), 0, 1),
+            ("test process failed", (desktop, gles, "OK"), 5, 5),
+        )
+        stub = 'python3() { printf "%s\\n" "$NK_TEST_RESULT"; return "$NK_TEST_STATUS"; }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, lines, status, expected in cases:
+                with self.subTest(case=label):
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_TEST_RESULT": "\n".join(lines),
+                           "NK_TEST_STATUS": str(status)}
+                    result = subprocess.run([bash, "-c", stub + script], capture_output=True, text=True,
+                                            env=env, timeout=30, check=False)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
     def test_every_part_runs_a_gate_and_dependent_steps_share_a_part(self) -> None:
         used = {self.part_of(name) for name in _NATIVE_SERIAL_GATES}
         self.assertEqual(used, set(self.parts), "a declared part runs no gate, or a gate names no part")
@@ -1880,9 +1971,11 @@ class NativeToolsPartitionTests(unittest.TestCase):
         gpu = [
             "Run Linux GPU snapshot sync selftest",
             "Verify lavapipe and run GPU capture selftest",
+            _GL_PRESENT_STEP,
             "Run GPU coherence selftest on lavapipe",
             "Run GPU texture scaling selftest on lavapipe",
             _GPU_ACE_MIPS_STEP,
+            _DIALOG_RENDER_STEP,
             _GPU_TWIN_MUTANTS_STEP,
             "Run the FSR 3 pass selftest on lavapipe",
             "Run the FSR 3 frame generation refusal on lavapipe",
@@ -2711,6 +2804,10 @@ class VfpuFuzzShardTests(unittest.TestCase):
         self.assertIn("needs: [classify, hygiene, public_export, guest_fixtures, python_tools, native_tools, android_build, windows_runtime, windows_installer]", required)
         self.assertIn("WINDOWS_RESULT: ${{ needs.windows_runtime.result }}", required)
         self.assertIn("RUN_WINDOWS: ${{ needs.classify.outputs.run_windows }}", required)
+        # #3458: the release prerequisites steps report through WINDOWS_RESULT, so their flag
+        # is checked to be an explicit boolean (tools/ci_required.py _FOLDED_STEP_FLAGS).
+        self.assertIn("RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}", required)
+        self.assertIn("RUN_RELEASE_PREREQS", ci_required._FOLDED_STEP_FLAGS)
 
     def _fuzz(self, binary: Path, shard: str | None) -> subprocess.CompletedProcess[str]:
         env = {key: value for key, value in os.environ.items() if key not in ("FUZZ_CASE_SHARD", "FUZZ_SEED")}
@@ -3388,6 +3485,9 @@ class CoverageWiringTests(unittest.TestCase):
             "a Python driver over the hle-title-selftest-one build that is measured",
         _NIGHTLY_REPEAT_STEP: "reruns binaries already measured",
         _GPU_TWIN_MUTANTS_STEP: "mutants",
+        _DIALOG_RENDER_STEP: "a presenter route: hle-thread-selftest rebuilt with the GUI dialog fixture "
+                             "(SR_GUI_DIALOG_RENDER_SELFTEST); the HLE step measures it without",
+        _GL_PRESENT_STEP: "a Python presenter harness that compiles in a temporary directory",
         "Run Linux cosimulation mutation corpus": "mutants",
         "Reproduce the FSR 3 shaders with the pinned DXC": "shader bytes, no C",
         "Reproduce the GLSL shaders with the pinned glslc": "shader bytes, no C",
@@ -5686,7 +5786,7 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertFalse(_actions_eval(_job_if(blocks["quick_checks"]), context))
         environment = self._environment(blocks["ci_required"], set(), {
             "run_markdown": "", "run_main_smoke": "", "run_python": "", "run_native": "", "run_windows": "",
-            "run_installer": "", "allow_substantive": "", "draft": "", "tier": "",
+            "run_installer": "", "run_release_prereqs": "", "allow_substantive": "", "draft": "", "tier": "",
         }, "pull_request")
         self.assertFalse(ci_required.evaluate_environment(dict(environment, CLASSIFY_RESULT="failure")))
         self.assertFalse(ci_required.evaluate_environment(environment))
@@ -6369,10 +6469,15 @@ class WorkflowJobLimitsTests(unittest.TestCase):
         # Failing-before (audit 2026-11-17 F-63908bf6): the OSV-Scanner and Scorecard jobs had none, so a hung
         # scan held a runner for GitHub's six-hour default. A job that calls a reusable workflow takes the
         # limits of that workflow's own jobs.
-        for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
-            for job, block in _workflow_job_blocks(path.name).items():
-                with self.subTest(workflow=path.name, job=job):
-                    self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
+        workflows = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+        self.assertTrue(workflows, "no workflow files were discovered")
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                jobs = _workflow_job_blocks(path.name)
+                self.assertTrue(jobs, "no jobs were parsed from the workflow")
+                for job, block in jobs.items():
+                    with self.subTest(job=job):
+                        self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
 
     def test_a_newer_pull_request_push_cancels_its_older_osv_scan(self) -> None:
         # Failing-before: no concurrency group, so every push started another scan while the older ones ran on.

@@ -1321,6 +1321,38 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         separated = {f"tools.{name}" for group in data.separate for name in group}
         self.assertEqual(set(alone[0].modules), separated & set(modules))
 
+    def test_a_split_module_weighs_the_sum_of_its_class_weights(self) -> None:
+        """#3374 review: ``test_production_smoke`` is listed under ``split`` and has only
+        ``MODULE.CLASS`` weights.  Failing before: the gate looked up a module-level weight, found
+        none and used the 0.5 s default, so the module's limit fell from 6 times its measured
+        seconds to the 1800 s floor, and the lane planner packed it as a 0.5 s module."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        self.assertIn("test_production_smoke", data.split)
+        measured = sum(seconds for unit, seconds in data.weights.items()
+                       if unit.startswith("test_production_smoke."))
+        self.assertGreater(6 * measured, contrib_check.UNIT_MIN_TIMEOUT)
+        module = "tools.test_production_smoke"
+        self.assertAlmostEqual(contrib_check._module_weight(module, data), measured, places=2)
+        parallel, alone = contrib_check.plan_unit_batches([module], data, 1)
+        self.assertEqual(alone, ())
+        self.assertGreaterEqual(parallel[0].limits[0], 6 * measured,
+                                f"local limit {parallel[0].limits[0]} s for {measured} measured s")
+        # Beside two unmeasured modules it is the heavy one and takes a lane of its own.
+        light = ["tools.test_unmeasured_a", "tools.test_unmeasured_b"]
+        parallel, _alone = contrib_check.plan_unit_batches([module, *light], data, 2)
+        self.assertIn((module,), [lane.modules for lane in parallel], parallel)
+
+    def test_every_split_module_has_class_weights(self) -> None:
+        """A split module has no module-level weight, so with no ``MODULE.CLASS`` weight either the
+        gate would give it the default seconds and the floor limit, whatever it costs (#3374)."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        for name in data.split:
+            with self.subTest(module=name):
+                self.assertNotIn(name, data.weights)
+                classes = [unit for unit in data.weights
+                           if unit != name and contrib_check.ci_test_shards.unit_module(unit) == name]
+                self.assertTrue(classes, f"{name} is listed under split but has no MODULE.CLASS weight")
+
 
 class TestStrictCompileIncludePath(unittest.TestCase):
     """A `tests/native` unit may include a `src/player` header by bare name.
@@ -1951,8 +1983,30 @@ class TestStrictCompileUnavailableInputs(unittest.TestCase):
         )
         self.assertEqual(gate.status, contrib_check.FAIL)
 
+    def test_a_missing_libctru_header_is_a_skip_with_its_reason_never_a_fail(self) -> None:
+        for header in ("3ds.h", "3ds/types.h", "3ds/services/hid.h"):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(
+                    "src/platform/n3ds/lite_present.c",
+                    f"src/platform/n3ds/lite_present.c:3:10: fatal error: {header}: "
+                    "No such file or directory\ncompilation terminated.",
+                )
+                self.assertEqual(gate.status, contrib_check.SKIP)
+                self.assertIn("libctru", gate.detail)
+                self.assertIn(header, gate.detail)
+
+    def test_a_missing_project_header_named_like_libctru_still_fails(self) -> None:
+        for header in ("3ds_frame.h", "3dsx.h", "n3ds.h", "lite_3ds.h", "3ds.hpp", "3ds/Types.h"):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(
+                    "src/platform/n3ds/lite_present.c",
+                    f"src/platform/n3ds/lite_present.c:3:10: fatal error: {header}: "
+                    "No such file or directory\ncompilation terminated.",
+                )
+                self.assertEqual(gate.status, contrib_check.FAIL)
+
     def test_a_real_error_beside_a_missing_sdk_header_still_fails(self) -> None:
-        for header in ("pspkernel.h", "vulkan/vulkan.h"):
+        for header in ("pspkernel.h", "vulkan/vulkan.h", "3ds.h"):
             with self.subTest(header=header):
                 gate = self._gate_for_output(
                     "tests/fixtures/psp_oracle/probe_ge_sample.c",

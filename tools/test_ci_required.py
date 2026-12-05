@@ -98,6 +98,7 @@ class CiRequiredTests(unittest.TestCase):
             "RUN_WINDOWS": "true",
             "RUN_INSTALLER": "false",
             "RUN_MAIN_SMOKE": "false",
+            "RUN_RELEASE_PREREQS": "false",
             "ALLOW_SUBSTANTIVE": "true",
             "DRAFT": "false",
             "EVENT_NAME": "pull_request",
@@ -152,6 +153,7 @@ class CiRequiredTests(unittest.TestCase):
             "INSTALLER_RESULT": "skipped",
             "RUN_MARKDOWN": "false",
             "RUN_MAIN_SMOKE": "false",
+            "RUN_RELEASE_PREREQS": "false",
             "RUN_PYTHON": "true",
             "RUN_NATIVE": "true",
             "RUN_WINDOWS": "true",
@@ -234,6 +236,7 @@ class CiRequiredTests(unittest.TestCase):
         # Their run flags are still passed, so a missing classifier output fails closed.
         self.assertIn("RUN_MARKDOWN: ${{ needs.classify.outputs.run_markdown }}", workflow)
         self.assertIn("RUN_MAIN_SMOKE: ${{ needs.classify.outputs.run_main_smoke }}", workflow)
+        self.assertIn("RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}", workflow)
         for name in ("markdown", "main-smoke"):
             with self.subTest(name=name):
                 self.assertFalse(required_gate_passes(_results(hygiene="failure", **{name: "success"}), {}, event_name="pull_request"))
@@ -251,6 +254,7 @@ class CiRequiredTests(unittest.TestCase):
             "INSTALLER_RESULT": "skipped",
             "RUN_MARKDOWN": "false",
             "RUN_MAIN_SMOKE": "false",
+            "RUN_RELEASE_PREREQS": "false",
             "RUN_PYTHON": "true",
             "RUN_NATIVE": "false",
             "RUN_WINDOWS": "false",
@@ -279,6 +283,7 @@ def _draft_env(**overrides: str) -> dict[str, str]:
         "INSTALLER_RESULT": "skipped",
         "RUN_MARKDOWN": "true",
         "RUN_MAIN_SMOKE": "false",
+        "RUN_RELEASE_PREREQS": "false",
         "RUN_PYTHON": "false",
         "RUN_NATIVE": "false",
         "RUN_WINDOWS": "false",
@@ -380,6 +385,7 @@ class AllowSubstantiveParsingTests(unittest.TestCase):
             "INSTALLER_RESULT": "skipped",
             "RUN_MARKDOWN": "false",
             "RUN_MAIN_SMOKE": "false",
+            "RUN_RELEASE_PREREQS": "false",
             "RUN_PYTHON": "false",
             # Applicable, but the job was skipped -- this must fail unless
             # suppression was explicitly requested.
@@ -429,6 +435,7 @@ class ApplicabilityParsingTests(unittest.TestCase):
             "INSTALLER_RESULT": "success",
             "RUN_MARKDOWN": "false",
             "RUN_MAIN_SMOKE": "false",
+            "RUN_RELEASE_PREREQS": "false",
             "RUN_PYTHON": "false",
             "RUN_NATIVE": "false",
             "RUN_WINDOWS": "false",
@@ -456,6 +463,7 @@ class ApplicabilityParsingTests(unittest.TestCase):
             "RUN_WINDOWS",
             "RUN_INSTALLER",
             "RUN_MAIN_SMOKE",
+            "RUN_RELEASE_PREREQS",
         ):
             for value in (None, "", "   ", "garbage", "0", "no"):
                 with self.subTest(run_key=run_key, value=value):
@@ -474,6 +482,7 @@ class ApplicabilityParsingTests(unittest.TestCase):
             "RUN_WINDOWS",
             "RUN_INSTALLER",
             "RUN_MAIN_SMOKE",
+            "RUN_RELEASE_PREREQS",
         ):
             with self.subTest(run_key=run_key):
                 env = self._env()
@@ -483,13 +492,14 @@ class ApplicabilityParsingTests(unittest.TestCase):
                 self.assertTrue(evaluate_environment(env))
 
     def test_missing_folded_step_flag_fails_closed(self) -> None:
-        """Markdown and main smoke run as hygiene steps gated on these flags.
+        """Markdown and main smoke run as hygiene steps gated on these flags, and the
+        release prerequisites route (#3458) as windows_runtime steps.
 
-        A dropped or misnamed classifier output would skip the step and leave hygiene
-        green, so the aggregate must fail when either flag is absent, even with every
-        job successful.
+        A dropped or misnamed classifier output would skip the step and leave its job
+        green, so the aggregate must fail when any of these flags is absent, even with
+        every job successful.
         """
-        for run_key in ("RUN_MARKDOWN", "RUN_MAIN_SMOKE"):
+        for run_key in ("RUN_MARKDOWN", "RUN_MAIN_SMOKE", "RUN_RELEASE_PREREQS"):
             with self.subTest(run_key=run_key):
                 env = self._env()
                 self.assertTrue(evaluate_environment(env))
@@ -638,6 +648,7 @@ def _tier_env(**overrides: str) -> dict[str, str]:
         "INSTALLER_RESULT": "success",
         "RUN_MARKDOWN": "false",
         "RUN_MAIN_SMOKE": "false",
+        "RUN_RELEASE_PREREQS": "false",
         "RUN_PYTHON": "true",
         "RUN_NATIVE": "true",
         "RUN_WINDOWS": "true",
