@@ -1297,7 +1297,7 @@ the maintained references for exact behavior.
 | `SR_MSGLOG` | present/unset | Bounded message-pipe diagnostics |
 | `PSP_VFPU_TABLES` | path | Override VFPU lookup-table directory |
 | `PSP_ISO` | path | Private ISO path where a route consumes it |
-| `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`) |
+| `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive |
 | `SR_FSDIR` | path | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root (default `fs/`) |
 | `SR_HOST_TIME_ZONE` | `<minutes>,<0\|1>` | The host's standard offset from UTC and whether daylight saving is on now, set by the launcher; adopted as the console's time zone only on the first run, when the registry overlay does not exist yet or is invalid (the invalid file is moved to `system.json.corrupt`), never over an overlay that cannot be read (#1382) |
 | `SR_SYSTEM_REGISTRY` | path | Per-user overlay file of the virtual PSP system registry that `sceRegFlush*` writes (default `registry/system.json` in the per-user data directory) |
