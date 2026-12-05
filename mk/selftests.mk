@@ -1300,8 +1300,11 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # read back while draws that bind its image are queued), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
 # finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
-# final layout transition), and the 4x snapshot points leg, whose destination snapshot copies the
-# layer tracks (#3552). Those legs also turn on the layer's shader-access heuristic, without which
+# final layout transition), the 4x snapshot points leg, whose destination snapshot copies the
+# layer tracks (#3552), and submit-batch at scale 1 and with the native twin at 4x (#3559): the
+# case that batches snapshot copies and counts their barriers, where the layer also judges the
+# passes that sample a finished target and the twin's depth readback.
+# Those legs also turn on the layer's shader-access heuristic, without which
 # newer layers do not check a draw's reads through its descriptors (the sampled targets here);
 # layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
 # without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
@@ -1434,6 +1437,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --case submit-batch
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
