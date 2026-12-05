@@ -4757,6 +4757,330 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(pump.finish(), "".join(lines))
         self.assertEqual(pump.last_frame_at, 100)
 
+    def test_launch_output_pump_bounds_hostile_runtime_text_before_finish(self):
+        """Guest-controlled output is bounded while it is read, not only when the log is written."""
+        text = "OUTPUT-HEAD\n" + ("synthetic guest text\n" * 1000) + "OUTPUT-TAIL\n"
+
+        with mock.patch.object(nk_cli, "BRINGUP_LAUNCH_LOG_MAX_BYTES", 512):
+            pump = nk_cli._LaunchOutputPump(io.StringIO(text))
+            output = pump.finish()
+
+        self.assertLessEqual(len(output.encode("utf-8")), 512)
+        self.assertTrue(output.startswith("OUTPUT-HEAD\n"))
+        self.assertTrue(output.endswith("OUTPUT-TAIL\n"))
+        self.assertIn("bytes elided", output)
+
+    def test_bringup_classifies_runtime_events_elided_from_the_log(self):
+        noise = "ordinary runtime text\n" * 100
+        events = (
+            self._CLEAN_END_FRAMES
+            + "HLE: unimplemented nid 0x12345678 (unknown) (thread uid 0x117)\n"
+            + "SEMANTIC_BOUNDARY: TEST_BOUNDARY; synthetic runtime stop.\n"
+            + self._time_limit_stall(600, "sceIoPollAsync", 812)
+            + "--- threads (1) cur=0 tick=1 ---\n"
+            + self._time_limit_thread_row(0x117)
+        )
+        pump_type = nk_cli._LaunchOutputPump
+
+        def start_pump(stream):
+            return pump_type(stream, clock=lambda: nk_cli.time.monotonic() - 20.0)
+
+        with mock.patch.object(nk_cli, "BRINGUP_LAUNCH_LOG_MAX_BYTES", 512), \
+                mock.patch.object(nk_cli, "_LaunchOutputPump", side_effect=start_pump):
+            status, report = self._run_case(timeout=True, launch_output=noise + events + noise)
+
+        self.assertEqual(status, 1)
+        log = self.root / "success" / "work" / nk_cli.BRINGUP_LAUNCH_LOG_NAME
+        self.assertLessEqual(log.stat().st_size, 512)
+        self.assertNotIn("TEST_BOUNDARY", log.read_text(encoding="utf-8"))
+        self.assertEqual(report["presentation"]["frame_submissions"], 1)
+        self.assertEqual(report["runtime_output_kind"], "UNIMPLEMENTED_IMPORT")
+        self.assertEqual(report["runtime_imports"][0]["nid"], "0x12345678")
+        self.assertEqual(report["runtime_boundary"], "TEST_BOUNDARY")
+        self.assertEqual(report["time_limit"]["refusal_since_last_frame"], "TEST_BOUNDARY")
+        self.assertEqual(report["time_limit"]["watchdog"]["busy_repeats"], 812)
+        self.assertEqual(report["time_limit"]["threads"][0]["uid"], "0x117")
+
+    # Every line a classifier of the launch output knows (#3644), each kind in more than one
+    # form where the forms read differently.
+    _DIGEST_MARKER_LINES = (
+        "BOOT_EVENT phase=window_ready backend=offscreen",
+        "BOOT_EVENT phase=window_ready backend=vulkan",
+        "BOOT_EVENT phase=window_ready backend=private-sink",
+        "BOOT_EVENT phase=frame_present backend=offscreen frame=1",
+        "BOOT_EVENT phase=frame_present backend=offscreen frame=2 t_ns=1234",
+        "BOOT_EVENT phase=frame_present backend=offscreen frame=x",
+        "HOST_PRESENT_SUBMITTED f=1 buf=0x04000000 fmt=3 stride=512",
+        "HOST_PRESENT_SUBMITTED f=2 buf=0x04000000 fmt=9 stride=512",
+        "HLE: unimplemented nid 0x12345678 (unknown) (thread uid 0x117)",
+        "HLE: unimplemented nid 0x12345678 (sceSyntheticCall) (thread uid 0x117)",
+        "HLE: unimplemented nid 0xABCDEF01 (unknown) (thread uid 0x118)",
+        "DISPATCH_MISS_NEW[1]: target=0x08801234 from=0x08800000",
+        "--- UNIQUE DISPATCH MISSES SUMMARY (1 entries) ---",
+        "unsupported instruction at 0x08800000",
+        "codegen: AOT-GAP at 0x08800010",
+        "sr_unimplemented: function 0x08800020: opcode",
+        "no recompiled function at entry 0x08800100",
+        "invalid read_file params",
+        "cannot open runtime_image.bin",
+        "not an ELF or truncated header",
+        "image guest span invalid: 0x0",
+        "no '# init' in trace.txt",
+        "usage: driver image",
+        "=== PSP RECOMPILER CRASH REPORT ===",
+        "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: sceIoReadAsync on raw device 'umd0:'",
+        "UNSUPPORTED_IMPORT: sceKernelAllocMemoryBlock placement kind 1; the run stops here (#308)",
+        "LIBFONT_STARTUP_UNAVAILABLE: refused at load; the run stops at libfont-startup-unavailable",
+        "HLE: controlled refusal: sceUtilityLoadNetModule (NID 0x1579a159) returned 0x80110103;",
+        "GUEST_MODULE_BOUNDARY: libfont-init the translated module stops here",
+        "MPEG_CONTRACT: scePsmfPlayerStart: the stream's video is not decoded yet",
+        "SDL: no available video device",
+        "Video driver dummy",
+        "an unknown NID was called",
+        "Unimplemented import sceSynthetic",
+        "BOOT_EVENT phase=exit_at_vblank vblanks=600 (SR_EXIT_AT_VBLANK=600)   ",
+        "GAMELOG: Guest requested exit (sceKernelExitGame()) uid=0x111",
+        "GUEST_THREADS_ENDED: every thread ended",
+        "GUEST_THREADS_ASLEEP: nothing can wake a thread",
+        "  CODE_CAPTURE: wrote code_capture_08800000_1234567890abcdef.nkcap [0x0,0x20)",
+        "CODE_CAPTURE: already holds code_capture_08800040_fedcba0987654321.nkcap [0x40,0x60)",
+        "BOOT_EVENT phase=stalled observation=no_new_flip no_frame_vblanks=600 seconds=10 ready=0 "
+        "delay=1 wait=0 spin=0 running=1 busy_uid=0x111 busy_pri=32 busy_import=sceIoPollAsync "
+        "busy_import_ret=0x80010086 busy_repeats=812",
+        "BOOT_EVENT phase=stalled observation=no_new_flip no_frame_vblanks=1200 seconds=20 "
+        "ready=0 delay=1 wait=1 spin=0",
+        "WATCHDOG_MPEG: put=0 getavc=0 avcdec=0 nodata=0",
+        "--- threads (2) cur=-1 tick=99 ---",
+        "  uid=0x110 entry=0x08804000 pc=0x08804000 WAIT_OBJ   pri=32 wait_obj=0x0 wake=0 why=object "
+        "in=INF cb=0",
+        "    uid=0x110 waits on sema 0x4 in sceKernelWaitSema; last import sceKernelWaitSema -> "
+        "0x00000000 (x3)",
+        "  live uid=0x110 pc=0x08804000 ra=0x08804008 sp=0x09ff0000 a0=0x00000000",
+        "  uid=0x111 entry=0x08804000 pc=0x08804000 WAIT_DELAY   pri=32 wait_obj=0x0 wake=0 "
+        "why=delay in=82236us cb=0",
+        "ordinary runtime text",
+        "   ",
+        "",
+    )
+    _DIGEST_IMPORTS = [{"nid": "0x12345678", "library": "sceSynthetic"}]
+    _DIGEST_LOG_LIMIT = 4096
+
+    def _classified(self, output, stopped, *, timing=None):
+        """What the bring-up reads from one launch output, by the functions that read it."""
+        report = {}
+        presented = nk_cli.set_bringup_presentation(report, output, stopped=stopped)
+        rows = nk_cli._runtime_import_rows(output, self._DIGEST_IMPORTS)
+        folded = output.casefold()
+        return {
+            "presentation": (presented, report["presentation"]),
+            # Rows of one NID are in the set order of _runtime_import_rows, whatever reads them.
+            "imports": sorted(rows, key=lambda row: (row["nid"], row["nid_name"] or "")),
+            "kind": nk_cli.runtime_output_kind(output, rows),
+            "stop": nk_cli.runtime_stop(output),
+            "budget": nk_cli._runtime_run_budget_ended(output),
+            "guest_end": nk_cli._runtime_guest_end(output),
+            "words": [word in folded for word in (
+                "unknown nid", "unimplemented import", "unsupported instruction", "aot-gap")],
+            "capture": nk_cli._bringup_capture_stop(output),
+        }
+
+    def _assert_digest_reads_as_the_whole_output(self, text, label):
+        """The pump's digest gives each classification the whole output gives, the log is the
+        whole output's bounded log, and frame submissions are timed as the whole output's."""
+        ticks = iter(range(1, 1 << 30))
+        with mock.patch.object(nk_cli, "BRINGUP_LAUNCH_LOG_MAX_BYTES", self._DIGEST_LOG_LIMIT):
+            pump = nk_cli._LaunchOutputPump(io.StringIO(text), clock=lambda: next(ticks))
+            pump.finish()
+        digest = pump.digest
+        submissions = [index for index, line in enumerate(io.StringIO(text), 1)
+                       if nk_cli._HOST_PRESENT_SUBMITTED.fullmatch(line.strip())]
+        timed = list(range(1, len(submissions) + 1))
+        self.assertEqual(pump.last_frame_at, timed[-1] if timed else None, label)
+        self.assertEqual(digest.log_bytes(),
+                         nk_cli._bounded_launch_output(text, self._DIGEST_LOG_LIMIT), label)
+        self.assertEqual(
+            nk_cli.bringup_time_limit_record(digest.time_limit_output(), 12.0, 10.0, False),
+            nk_cli.bringup_time_limit_record(text, 12.0, 10.0, False), label)
+        output = digest.output()
+        for stopped in (False, True):
+            expected = self._classified(text, stopped)
+            actual = self._classified(output, stopped)
+            report = {}
+            actual["presentation"] = (digest.set_presentation(report, stopped=stopped),
+                                      report["presentation"])
+            self.assertEqual(actual, expected, f"{label} stopped={stopped}")
+
+    def test_launch_output_digest_classifies_as_the_whole_output(self):
+        """#3644: the bring-up reads what the pump keeps, not the whole output; every reading it
+        makes is the whole output's, for every marker alone, every ordered pair, shuffles with
+        noise and other line ends, long lines and a long launch."""
+        import random
+        markers = self._DIGEST_MARKER_LINES
+        cases = []
+        for line in markers:
+            cases += [(line, f"alone {line!r}"), (line + "\n", f"alone ended {line!r}")]
+        for first in markers:
+            for second in markers:
+                if first != second:
+                    cases.append((f"{first}\n{second}", f"pair {first!r} {second!r}"))
+        ends = ("\n", "\n", "\n", "\r\n", "\x0c\n", "\r", "\u2028", "\x85\n", " \n")
+        for seed in range(60):
+            chosen = random.Random(seed)
+            lines = list(markers) * chosen.choice((1, 2))
+            chosen.shuffle(lines)
+            lines = lines[:chosen.randrange(1, len(lines) + 1)]
+            noisy = []
+            for line in lines:
+                noisy += ["ordinary runtime text"] * chosen.randrange(3)
+                noisy.append(line)
+            text = "".join(line + chosen.choice(ends) for line in noisy)
+            cases.append((text if chosen.random() < 0.5 else text.rstrip("\n"), f"shuffle {seed}"))
+        long_noise = "x" * 3000 + " " + "y" * 9000
+        cases += [
+            (long_noise + "\n" + markers[0] + "\n", "long noise"),
+            ("a" * 5000 + " aot-gap " + "b" * 5000 + "\n", "long line marker in the middle"),
+            ("a" * 5000 + "=== PSP RECOMPILER CRASH REPORT ===" + "b" * 5000, "long crash banner"),
+            ("c" * 6000 + "  CODE_CAPTURE: wrote code_capture_08800000_1234567890abcdef.nkcap "
+             + "d" * 6000 + "\n" + markers[39] + "\n", "long line capture then a later one"),
+            (markers[39] + "\n" + "c" * 6000 + " CODE_CAPTURE: wrote "
+             "code_capture_08800080_0000000000000001.nkcap " + "d" * 6000, "long line capture last"),
+            ("LIBFONT_STARTUP_UNAVAILABLE: " + "detail " * 2000 + "the run stops at libfont-x\n",
+             "long named stop"),
+            ("UNSUPPORTED_IMPORT: sceX " + "z" * 9000 + "; the run stops here (#308)\n",
+             "long import stop"),
+            ("cannot open " + "p" * 9000 + "\n", "long driver path"),
+            ("HOST_PRESENT_SUBMITTED " + "f" * 9000 + "\n", "long malformed submission"),
+            (markers[3] + "\n" + markers[6] + "\n" + markers[42] + "\n" + "w" * 9000 + "\n"
+             + markers[43] + "\n", "long line in the watchdog window"),
+            ("\x0c" + markers[34] + "\n", "budget line after a form feed"),
+            ("x" * 4096, "a line exactly at the read size"),
+            ("x" * 4097 + "\n" + markers[24], "a line one past the read size"),
+        ]
+        rounds = []
+        for index in range(4000):
+            rounds.append(f"ordinary runtime text {index} \u00e9\u4e2d")
+            if index % 97 == 0:
+                rounds.append(markers[index % len(markers)])
+        cases.append(("\n".join(rounds) + "\n", "long launch"))
+        for text, label in cases:
+            with self.subTest(label=label[:120]):
+                self._assert_digest_reads_as_the_whole_output(text, label[:120])
+
+    def test_the_digest_keeps_runtime_output_kinds_in_their_order(self):
+        """runtime_output_kind names the first kind of its order that the output holds, wherever
+        each line is: read whole and read from the pump's digest (#3644)."""
+        order = (
+            ("UNIMPLEMENTED_IMPORT", "HLE: unimplemented nid 0x12345678 (unknown) (thread uid 0x117)"),
+            ("DISPATCH_MISS", "DISPATCH_MISS_NEW[1]: target=0x08801234 from=0x08800000"),
+            ("UNSUPPORTED_INSTRUCTION", "codegen: AOT-GAP at 0x08800010"),
+            ("ENTRY_NOT_COMPILED", "no recompiled function at entry 0x08800100"),
+            ("DRIVER_INPUT_READ_FAILURE", "cannot open runtime_image.bin"),
+            ("DRIVER_ELF_REJECTION", "not an ELF or truncated header"),
+            ("DRIVER_TRACE_INPUT_FAILURE", "no '# init' in trace.txt"),
+            ("DRIVER_ARGUMENT_FAILURE", "usage: driver image"),
+            ("NATIVE_CRASH_REPORT", "=== PSP RECOMPILER CRASH REPORT ==="),
+            ("SEMANTIC_BOUNDARY", "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: raw device"),
+            ("VIDEO_UNAVAILABLE", "SDL: no available video device"),
+            ("OTHER", "ordinary runtime text"),
+        )
+        for high in range(len(order)):
+            for low in range(high + 1, len(order)):
+                for lines in ((order[high][1], order[low][1]), (order[low][1], order[high][1])):
+                    text = "\n".join(lines) + "\n"
+                    with self.subTest(lines=lines):
+                        pump = nk_cli._LaunchOutputPump(io.StringIO(text))
+                        pump.finish()
+                        for output in (text, pump.digest.output()):
+                            rows = nk_cli._runtime_import_rows(output, [])
+                            self.assertEqual(nk_cli.runtime_output_kind(output, rows),
+                                             order[high][0])
+
+    class _GeneratedOutput:
+        """A runtime's output made as it is read, so the test holds none of it."""
+
+        def __init__(self, rounds, round_text):
+            self._rounds = rounds
+            self._round_text = round_text
+            self._index = 0
+            self._buffer = ""
+            self.total_bytes = 0
+
+        def readline(self, size=-1):
+            while "\n" not in self._buffer and self._index < self._rounds:
+                self._buffer += self._round_text(self._index)
+                self._index += 1
+            end = self._buffer.find("\n") + 1 or len(self._buffer)
+            if size >= 0:
+                end = min(end, size)
+            line, self._buffer = self._buffer[:end], self._buffer[end:]
+            self.total_bytes += len(line.encode("utf-8"))
+            return line
+
+        def close(self):
+            pass
+
+    @staticmethod
+    def _chatty_round(index):
+        frame = (f"BOOT_EVENT phase=frame_present backend=offscreen frame={index}\n"
+                 f"HOST_PRESENT_SUBMITTED f={index} buf=0x04000000 fmt=3 stride=512\n")
+        stall = ("BOOT_EVENT phase=stalled observation=no_new_flip no_frame_vblanks=600 seconds=10 "
+                 "ready=0 delay=1 wait=0 spin=0\n--- threads (9) cur=-1 tick=99 ---\n")
+        # Every 600th round's table is far longer than any runtime's.
+        rows = 3000 if index % 600 == 599 else 9
+        table = "".join(f"  uid=0x{index:x}{row:04x} entry=0x08804000 pc=0x08804000 WAIT_OBJ   "
+                        "pri=32 wait_obj=0x0 wake=0 why=object in=INF cb=0\n" for row in range(rows))
+        return (frame + f"HLE: unimplemented nid 0x{index:08x} (unknown) (thread uid 0x117)\n"
+                + f"SEMANTIC_BOUNDARY: BOUNDARY_{index:05d}; synthetic\n"
+                + f"CODE_CAPTURE: wrote code_capture_{index:08x}_1234567890abcdef.nkcap \n"
+                + stall + table + "z" * 5000 + f" aot-gap {index}\n"
+                + "ordinary runtime text\n" * 20)
+
+    def _pump_generated(self, rounds):
+        stream = self._GeneratedOutput(rounds, self._chatty_round)
+        with mock.patch.object(nk_cli, "BRINGUP_LAUNCH_LOG_MAX_BYTES", self._DIGEST_LOG_LIMIT), \
+                mock.patch.object(nk_cli, "_LAUNCH_IMPORT_RECORDS_MAX", 100):
+            pump = nk_cli._LaunchOutputPump(stream)
+            log = pump.finish(timeout=600)
+        return pump, stream, log
+
+    def test_launch_output_pump_keeps_a_bounded_part_however_long_the_launch(self):
+        """#3644: what the pump keeps stops growing with the output: the digest's lines, the
+        watchdog table, the unknown-NID records and the log's head and tail are each bounded,
+        and the log names every byte it dropped."""
+        import tracemalloc
+        retained = []
+        for rounds in (600, 1200):
+            tracemalloc.start()
+            try:
+                pump, stream, log = self._pump_generated(rounds)
+                _current, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            with self.subTest(rounds=rounds):
+                # Each round prints about 6.8 KB, so the whole output is 4 or 8 MB, of which the
+                # pump held less than 2 MiB at any time.
+                self.assertGreater(stream.total_bytes, rounds * 6500)
+                self.assertLess(peak, 2 * 1024 * 1024)
+                # The log is the output's head and tail, and names every byte it dropped.
+                self.assertLessEqual(len(log.encode("utf-8")), self._DIGEST_LOG_LIMIT)
+                kept = self._DIGEST_LOG_LIMIT - 128
+                self.assertIn("[... %d bytes elided to keep the launch log bounded ...]"
+                              % (stream.total_bytes - kept), log)
+                digest = pump.digest
+                self.assertIsNotNone(pump.last_frame_at)
+                self.assertEqual(digest._imports, 100)
+                self.assertLess(len(digest.output()), 64 * 1024)
+                # The last round's table is cut at the limit: its stall record, header and rows.
+                self.assertEqual(len(digest._watchdog), 2 + nk_cli._LAUNCH_THREAD_TABLE_LINES_MAX)
+                self.assertLessEqual(len(digest._log_head), self._DIGEST_LOG_LIMIT)
+                self.assertLess(digest._log_tail_bytes,
+                                self._DIGEST_LOG_LIMIT + 4 * (nk_cli._LAUNCH_LINE_MAX_CHARS + 1))
+                self.assertEqual(digest.output().count("CODE_CAPTURE"), 1)
+                self.assertIn(f"BOUNDARY_{rounds - 1:05d};", digest.output())
+            retained.append((digest.retained_chars(), len(digest._lines)))
+        # Twice the output, held in the same space: past the import records' limit nothing grows.
+        self.assertEqual(retained[0], retained[1])
+
     def test_frames_the_presentation_check_refuses_do_not_make_a_launch_presenting(self):
         """#3382: submission lines that keep arriving without their present events are not
         presented frames, so the limit names the launch as no longer presenting."""

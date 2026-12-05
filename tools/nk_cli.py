@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 import contextlib
@@ -5729,6 +5729,15 @@ def _runtime_refusal(line: str) -> str | None:
     return None
 
 
+# The watchdog's own display and media counters sit between the record and its thread table.
+_RUNTIME_THREAD_TABLE_WITHIN_LINES = 3
+
+
+def _runtime_thread_register_line(line: str) -> bool:
+    """A thread table's `live` register line, or one of its saved-register lines."""
+    return line.startswith("live ") or bool(re.match(r"^[as][0-7]=0x[0-9a-f]{8} ", line))
+
+
 def _runtime_thread_waits(lines: list[str]) -> tuple[list[dict], int]:
     """The thread table printed right after a watchdog record: each thread's state and wait,
     the import it blocked in and the last import it finished. Lines are stripped. Returns the
@@ -5767,7 +5776,7 @@ def _runtime_thread_waits(lines: list[str]) -> tuple[list[dict], int]:
                 row["last_import"] = imported.group(1)
                 row["last_import_result"] = imported.group(2)
                 row["last_import_repeats"] = int(imported.group(3))
-        elif not line.startswith("live ") and not re.match(r"^[as][0-7]=0x[0-9a-f]{8} ", line):
+        elif not _runtime_thread_register_line(line):
             break
     threads = list(rows.values())
     return threads[:BRINGUP_TIME_LIMIT_THREADS_MAX], max(0, len(threads) - BRINGUP_TIME_LIMIT_THREADS_MAX)
@@ -5822,8 +5831,8 @@ def bringup_time_limit_record(output: str, seconds_since_last_frame: float | Non
             "busy_import_result": fields[7] if busy_import else None,
             "busy_repeats": int(fields[8]) if busy_import else None,
         }
-        # The watchdog's own display and media counters sit between the record and its table.
-        table = next((index for index in range(stall + 1, min(len(after), stall + 4))
+        window = range(stall + 1, min(len(after), stall + 1 + _RUNTIME_THREAD_TABLE_WITHIN_LINES))
+        table = next((index for index in window
                       if _RUNTIME_THREAD_TABLE.fullmatch(after[index])), None)
         if table is not None:
             threads, omitted = _runtime_thread_waits(after[table:])
@@ -5836,15 +5845,302 @@ def bringup_time_limit_record(output: str, seconds_since_last_frame: float | Non
     return record
 
 
+# The launch pump keeps a bounded part of what the runtime prints, however much it prints
+# (#3644): the launch log's head and tail, and the output's lines the bring-up classifies the
+# launch by. One line of the output is what one read returns, up to its newline; a longer line
+# is kept as its first and last characters with the classified markers found between them (no
+# runtime record is that long). More distinct unknown-NID records, or more thread-table rows,
+# than a runtime prints are not kept beyond these limits.
+_LAUNCH_LINE_MAX_CHARS = 4096
+_LAUNCH_LONG_LINE_KEEP_CHARS = 2048
+_LAUNCH_IMPORT_RECORDS_MAX = 1024
+_LAUNCH_THREAD_TABLE_LINES_MAX = 1024
+# The words the bring-up looks for anywhere in the output, not as a line: those of
+# runtime_output_kind and the import and instruction words _bringup_launch reads, casefolded as
+# both compare them, and the crash report's banner as printed.
+_LAUNCH_FOLDED_MARKERS = (
+    "unsupported instruction", "aot-gap", "no recompiled function at entry",
+    "no available video device", "video driver", "unknown nid", "unimplemented import",
+)
+_LAUNCH_EXACT_MARKERS = ("=== PSP RECOMPILER CRASH REPORT ===",)
+# Longer than any match of _CODE_CAPTURE_STOP_RE, so a capture split across reads is found.
+_LAUNCH_CAPTURE_OVERLAP_CHARS = 128
+
+
+class _PresentationCount:
+    """set_bringup_presentation's evidence, counted line by line instead of kept as lines."""
+
+    def __init__(self) -> None:
+        self.frames = 0
+        self.submissions = 0
+        self.frame_last = False         # the last checked frame or submission line was a frame
+        self.out_of_order = False       # a submission came before its own frame
+        self.malformed = False
+        self.backend: str | None = None
+        self.backends_differ = False
+
+    def add(self, line: str) -> None:
+        """One stripped line."""
+        if line.startswith("HOST_PRESENT_SUBMITTED "):
+            if _HOST_PRESENT_SUBMITTED.fullmatch(line):
+                self.submissions += 1
+                self.out_of_order |= self.submissions > self.frames
+                self.frame_last = False
+            else:
+                self.malformed = True
+        if line.startswith("BOOT_EVENT phase=frame_present backend=offscreen "):
+            if _OFFSCREEN_FRAME_PRESENT.fullmatch(line):
+                self.frames += 1
+                self.frame_last = True
+            else:
+                self.malformed = True
+        if match := _WINDOW_READY_BACKEND.fullmatch(line):
+            if self.backend is None:
+                self.backend = match.group(1)
+            self.backends_differ |= match.group(1) != self.backend
+
+    def write_report(self, report: dict, *, stopped: bool) -> bool:
+        frames = self.frames
+        if stopped and frames == self.submissions + 1 and self.frame_last:
+            frames -= 1
+        backend = (self.backend if self.backend in _PRESENTER_BACKENDS and not self.backends_differ
+                   else "unknown")
+        evidence_ok = (
+            backend in _ACCEPTING_PRESENTER_BACKENDS
+            and not self.malformed
+            and frames > 0
+            and frames == self.submissions
+            and not self.out_of_order
+        )
+        report["presentation"] = {
+            "status": "FRAME_SUBMITTED" if evidence_ok else "NO_FRAME_SUBMISSIONS",
+            "frame_submissions": self.submissions if evidence_ok else 0,
+            "backend": backend,
+        }
+        return evidence_ok
+
+
+class _LaunchOutputDigest:
+    """What the bring-up reads from a launch's output, kept while it is read (#3644).
+
+    `output` is the lines the bring-up's classifiers read, in the order they arrived: for each
+    classification the line that decides it (the first of each runtime_output_kind, marker,
+    guest end, unknown-NID record and budget line, the last named stop and code capture). Each
+    of those classifiers gives the same answer for it as for the whole output, because each
+    answers from its own deciding lines. Presentation is counted instead (one line per frame
+    would grow with the launch), and the time-limit record keeps what it reads after the last
+    frame: the last watchdog record with its thread table, and the last refusal.
+    """
+
+    def __init__(self, log_limit: int) -> None:
+        self._log_limit = log_limit
+        self._log_head = bytearray()
+        self._log_tail: deque[bytes] = deque()
+        self._log_tail_bytes = 0
+        self._log_total = 0
+        self._lines: dict[int, tuple[str, set]] = {}
+        self._arrivals = 0
+        self._held: set = set()
+        self._last: dict[str, int] = {}
+        self._imports = 0
+        self._presentation = _PresentationCount()
+        self._pending: str | None = None
+        self._ends_line = False
+        self._refusal: str | None = None
+        self._watchdog: list[str] = []
+        self._watchdog_state = ""
+        self._table_lines = 0
+        self._long: dict | None = None
+
+    # The launch log: exactly _bounded_launch_output of everything read.
+
+    def _log(self, data: bytes) -> None:
+        self._log_total += len(data)
+        room = max(0, self._log_limit - len(self._log_head))
+        self._log_head += data[:room]
+        data = data[room:]
+        if data:
+            self._log_tail.append(data)
+            self._log_tail_bytes += len(data)
+            while self._log_tail_bytes - len(self._log_tail[0]) >= self._log_limit:
+                self._log_tail_bytes -= len(self._log_tail.popleft())
+
+    def log_bytes(self) -> bytes:
+        tail_data = b"".join(self._log_tail)
+        if self._log_total <= self._log_limit:
+            return bytes(self._log_head) + tail_data
+        keep = self._log_limit - 128  # as _bounded_launch_output
+        head = keep // 4
+        tail = keep - head
+        dropped = self._log_total - head - tail
+        marker = b"\n[... %d bytes elided to keep the launch log bounded ...]\n" % dropped
+        if len(tail_data) < tail:
+            # Nothing was dropped from the tail yet: the head and tail hold every byte.
+            tail_data = bytes(self._log_head) + tail_data
+        return bytes(self._log_head[:head]) + marker + tail_data[len(tail_data) - tail:]
+
+    # Reading.
+
+    def feed(self, chunk: str) -> bool:
+        """One read of at most _LAUNCH_LINE_MAX_CHARS + 1 characters. True when it ended a
+        line that is a checked frame submission."""
+        self._log(chunk.encode("utf-8", errors="replace"))
+        if self._long is None and (chunk.endswith("\n") or len(chunk) <= _LAUNCH_LINE_MAX_CHARS):
+            return self._line(chunk)
+        self._long_part(chunk)
+        return self._line(self._long_line()) if chunk.endswith("\n") else False
+
+    def end(self) -> bool:
+        """The stream ended: a long line still being read is its last line."""
+        return self._line(self._long_line()) if self._long is not None else False
+
+    def _long_part(self, chunk: str) -> None:
+        part = self._long
+        if part is None:
+            part = self._long = {"head": chunk[:_LAUNCH_LONG_LINE_KEEP_CHARS], "tail": "",
+                                 "folded": "", "text": "", "markers": set(), "capture": None}
+        folded = part["folded"] + chunk.casefold()
+        text = part["text"] + chunk
+        part["markers"].update(m for m in _LAUNCH_FOLDED_MARKERS if m in folded)
+        part["markers"].update(m for m in _LAUNCH_EXACT_MARKERS if m in text)
+        captures = list(_CODE_CAPTURE_STOP_RE.finditer(text))
+        if captures:
+            part["capture"] = captures[-1].group(0)
+        part["folded"] = folded[-_LAUNCH_CAPTURE_OVERLAP_CHARS:]
+        part["text"] = text[-_LAUNCH_CAPTURE_OVERLAP_CHARS:]
+        part["tail"] = (part["tail"] + chunk)[-_LAUNCH_LONG_LINE_KEEP_CHARS:]
+
+    def _long_line(self) -> str:
+        """A long line as it is classified: its head, the markers and last capture anywhere in
+        it, and its tail. NUL separates them, so no marker or record spans two of them."""
+        part = self._long
+        assert part is not None
+        self._long = None
+        middle = [m for m in _LAUNCH_FOLDED_MARKERS + _LAUNCH_EXACT_MARKERS
+                  if m in part["markers"]]
+        if part["capture"] is not None:
+            middle.append(part["capture"])  # before the tail, which may hold a later one
+        return "\x00".join([part["head"], *middle, part["tail"]])
+
+    def _hold(self, arrival: int, line: str, reason: Any) -> None:
+        self._lines.setdefault(arrival, (line, set()))[1].add(reason)
+
+    def _hold_first(self, arrival: int, line: str, reason: Any) -> bool:
+        if reason in self._held:
+            return False
+        self._held.add(reason)
+        self._hold(arrival, line, reason)
+        return True
+
+    def _hold_last(self, arrival: int, line: str, reason: str) -> None:
+        previous = self._last.get(reason)
+        if previous is not None:
+            reasons = self._lines[previous][1]
+            reasons.discard(reason)
+            if not reasons:
+                del self._lines[previous]
+        self._last[reason] = arrival
+        self._hold(arrival, line, reason)
+
+    def _line(self, line: str) -> bool:
+        self._arrivals += 1
+        arrival = self._arrivals
+        # Each classifier the bring-up runs on `output`, on this one line.
+        self._hold_first(arrival, line, ("kind", runtime_output_kind(line, [])))
+        folded = line.casefold()
+        for marker in _LAUNCH_FOLDED_MARKERS:
+            if marker in folded:
+                self._hold_first(arrival, line, ("marker", marker))
+        for marker in _LAUNCH_EXACT_MARKERS:
+            if marker in line:
+                self._hold_first(arrival, line, ("marker", marker))
+        if "unimplemented nid" in line:
+            for row in _runtime_import_rows(line, []):
+                if self._imports < _LAUNCH_IMPORT_RECORDS_MAX and self._hold_first(
+                        arrival, line, ("import", row["nid"], row["nid_name"])):
+                    self._imports += 1
+        if "exit_at_vblank" in line and _runtime_run_budget_ended(line):
+            self._hold_first(arrival, line, ("budget",))
+        if (guest_end := _runtime_guest_end(line)) is not None:
+            self._hold_first(arrival, line, ("guest_end", guest_end))
+        if runtime_stop(line) is not None:
+            self._hold_last(arrival, line, "stop")
+        if _bringup_capture_stop(line) is not None:
+            self._hold_last(arrival, line, "capture")
+
+        for each in line.splitlines():
+            each = each.strip()
+            # A stopped launch's last line can be unfinished: held until the next one.
+            if self._pending is not None:
+                self._presentation.add(self._pending)
+            self._pending = each
+            self._watch(each)
+        self._ends_line = line.endswith(("\n", "\r"))
+        return _HOST_PRESENT_SUBMITTED.fullmatch(line.strip()) is not None
+
+    def _watch(self, line: str) -> None:
+        """bringup_time_limit_record's input after the last frame: the last watchdog record,
+        the three lines it reads for its thread table and that table, and the last refusal."""
+        if _HOST_PRESENT_SUBMITTED.fullmatch(line):
+            self._refusal, self._watchdog, self._watchdog_state = None, [], ""
+            return
+        if _runtime_refusal(line) is not None:
+            self._refusal = line
+        if _RUNTIME_STALL_EVENT.fullmatch(line):
+            self._watchdog, self._watchdog_state = [line], "window"
+        elif self._watchdog_state == "window":
+            self._watchdog.append(line)
+            if _RUNTIME_THREAD_TABLE.fullmatch(line):
+                self._watchdog_state, self._table_lines = "table", 0
+            elif len(self._watchdog) == 1 + _RUNTIME_THREAD_TABLE_WITHIN_LINES:
+                self._watchdog_state = ""
+        elif self._watchdog_state == "table":
+            if _RUNTIME_THREAD_ROW.match(line) or _RUNTIME_THREAD_DETAIL.fullmatch(line):
+                self._table_lines += 1
+                if self._table_lines > _LAUNCH_THREAD_TABLE_LINES_MAX:
+                    self._watchdog_state = ""
+                else:
+                    self._watchdog.append(line)
+            elif not _runtime_thread_register_line(line):
+                self._watchdog_state = ""
+            # The table's register lines are skipped where it is read, so they are not kept.
+
+    # What the bring-up reads.
+
+    def output(self) -> str:
+        return "".join(line for line, _reasons in self._lines.values())
+
+    def set_presentation(self, report: dict, *, stopped: bool = False) -> bool:
+        count = copy.copy(self._presentation)
+        if self._pending is not None and not (stopped and not self._ends_line):
+            count.add(self._pending)
+        return count.write_report(report, stopped=stopped)
+
+    def time_limit_output(self) -> str:
+        # The last refusal goes last: it is the last of those lines, and it ends the table.
+        return "\n".join(self._watchdog + ([self._refusal] if self._refusal is not None else []))
+
+    def retained_chars(self) -> int:
+        """Characters held for classification: bounded, however long the launch."""
+        held = sum(len(line) for line, _reasons in self._lines.values())
+        held += sum(map(len, self._watchdog)) + len(self._refusal or "") + len(self._pending or "")
+        if self._long is not None:
+            held += sum(len(self._long[key]) for key in ("head", "tail", "folded", "text"))
+        return held
+
+
 class _LaunchOutputPump:
     """Reads a launched runtime's merged output on a host thread, line by line, and keeps the
     host time the last checked frame-submission line arrived, so a launch stopped at its time
-    limit can say whether the game was still presenting (#3382)."""
+    limit can say whether the game was still presenting (#3382). What it keeps of the output
+    is bounded while it reads (#3644): see _LaunchOutputDigest."""
 
     def __init__(self, stream: Any, clock: Any = time.monotonic) -> None:
         self._stream = stream
         self._clock = clock
-        self._parts: list[str] = []
+        self._lock = threading.Lock()
+        self._finished = False
+        self.digest = _LaunchOutputDigest(BRINGUP_LAUNCH_LOG_MAX_BYTES)
         self.last_frame_at: float | None = None
         self._thread = threading.Thread(target=self._run, name="bringup-launch-output",
                                         daemon=True)
@@ -5852,10 +6148,18 @@ class _LaunchOutputPump:
 
     def _run(self) -> None:
         try:
-            for line in self._stream:
-                self._parts.append(line)
-                if _HOST_PRESENT_SUBMITTED.fullmatch(line.strip()):
-                    self.last_frame_at = self._clock()
+            while True:
+                chunk = self._stream.readline(_LAUNCH_LINE_MAX_CHARS + 1)
+                with self._lock:
+                    if self._finished:
+                        if not chunk:
+                            break
+                        continue   # read on, so the runtime is not blocked on a full pipe
+                    frame = self.digest.feed(chunk) if chunk else self.digest.end()
+                    if frame:
+                        self.last_frame_at = self._clock()
+                if not chunk:
+                    break
         except (OSError, ValueError):
             pass   # the pipe closed under the reader: what arrived is kept
         finally:
@@ -5863,9 +6167,12 @@ class _LaunchOutputPump:
                 self._stream.close()
 
     def finish(self, timeout: float = _LAUNCH_OUTPUT_DRAIN_SECONDS) -> str:
-        """Everything read, once the stream has ended or `timeout` has passed."""
+        """The bounded launch log's text, once the stream has ended or `timeout` has passed.
+        Nothing read after this changes the digest."""
         self._thread.join(timeout)
-        return "".join(list(self._parts))
+        with self._lock:
+            self._finished = True
+        return self.digest.log_bytes().decode("utf-8", errors="replace")
 
 
 BRINGUP_LAUNCH_LOG_NAME = "bringup-launch.log"
@@ -5890,15 +6197,14 @@ def _bounded_launch_output(text: str | None, limit: int) -> bytes:
     return data[:head] + marker + data[len(data) - tail:]
 
 
-def _write_bringup_launch_log(work_dir: Path, launch_output: str | None) -> None:
-    """Keep the launched runtime's stdout and stderr in the work dir, bounded.
+def _write_bringup_launch_log(work_dir: Path, log: bytes) -> None:
+    """Keep the launched runtime's stdout and stderr in the work dir, bounded as
+    _bounded_launch_output bounds it.
 
     A failure to write the log is reported and does not change the launch result.
     """
     try:
-        (work_dir / BRINGUP_LAUNCH_LOG_NAME).write_bytes(
-            _bounded_launch_output(launch_output, BRINGUP_LAUNCH_LOG_MAX_BYTES)
-        )
+        (work_dir / BRINGUP_LAUNCH_LOG_NAME).write_bytes(log)
     except OSError as exc:
         print(f"bring-up: could not keep the launch log: {exc}", file=sys.stderr)
 
@@ -6734,10 +7040,12 @@ def _bringup_launch(st):
         pump = _LaunchOutputPump(process.stdout)
         try:
             process.wait(timeout=timeout)
-            launch_output = pump.finish()
+            pump.finish()
+            # The lines every classification below reads (#3644), not the whole output.
+            launch_output = pump.digest.output()
             st.launch_output = launch_output
-            _write_bringup_launch_log(work_dir, launch_output)
-            presentation_evidence_ok = _set_bringup_presentation(report, launch_output)
+            _write_bringup_launch_log(work_dir, pump.digest.log_bytes())
+            presentation_evidence_ok = pump.digest.set_presentation(report)
             report["runtime_imports"] = _runtime_import_rows(launch_output, unsupported_imports)
             report["runtime_output_kind"] = _runtime_output_kind(
                 launch_output, report["runtime_imports"]
@@ -6846,10 +7154,11 @@ def _bringup_launch(st):
             stopped_at = time.monotonic()
             process.kill()
             process.wait()
-            launch_output = pump.finish()
+            pump.finish()
+            launch_output = pump.digest.output()
             st.launch_output = launch_output
-            _write_bringup_launch_log(work_dir, launch_output)
-            presented = _set_bringup_presentation(report, launch_output, stopped=True)
+            _write_bringup_launch_log(work_dir, pump.digest.log_bytes())
+            presented = pump.digest.set_presentation(report, stopped=True)
             # The runtime ran until the limit: its output is classified as an exit's is, so
             # the report keeps the import, miss or boundary it printed before the kill.
             report["runtime_imports"] = _runtime_import_rows(launch_output, unsupported_imports)
@@ -6862,7 +7171,7 @@ def _bringup_launch(st):
             # Name what the game was doing when the limit stopped it (#3382): still
             # presenting, or stopped with the runtime's record of what its threads waited on.
             report["time_limit"] = bringup_time_limit_record(
-                launch_output,
+                pump.digest.time_limit_output(),
                 None if pump.last_frame_at is None else max(0.0, stopped_at - pump.last_frame_at),
                 min(BRINGUP_TIME_LIMIT_FRAME_WINDOW_SECONDS, timeout / 2),
                 presented,
