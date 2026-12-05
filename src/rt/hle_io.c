@@ -387,6 +387,8 @@ static uint32_t h_IoOpen(CpuState *s) {
     return h_io_open_path(path, A1, -1);
 }
 
+static uint32_t io_memstick_write_admitted(const char *guest, uint64_t old_end, uint64_t new_end);
+
 /* Writable append streams have no deferred output buffer, so a host error
  * after a prefix leaves a precise count and a suffix the guest can retry. */
 static uint32_t io_write_append(Fd *f, uint32_t fd, uint32_t offset,
@@ -458,6 +460,15 @@ uint32_t h_IoWrite(CpuState *s) {
      * a byte past the arena reads back as zero, so the loop below would store zeros in the
      * file and report the full count. Any view will do, because the loop reads byte by byte. */
     if (count != 0u && !sr_inrange_n(src, count)) return 0x80010016u;
+    /* A write that grows a Memory Stick file must fit the card the guest is told about (#3745).
+     * The host size is the file's end before this write, below any gap PSP_O_TRUNC brings back. */
+    if (count != 0u && f->writable && sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED) {
+        uint32_t end = 0;
+        if (!sr_stream_size_u32(f->host, &end)) return 0x80010005u;
+        const uint32_t card_rc = io_memstick_write_admitted(f->guest_path, end,
+                                                            (uint64_t)write_at + count);
+        if (card_rc != 0u) return card_rc;
+    }
     if (f->append) return io_write_append(f, fd, write_at, src, count);
     if (f->truncated_bytes && !io_restore_truncated_gap(f)) return 0x80010005u;
     if (io_seek_for_write(fd, f->host, f->off) != 0) return 0x80010005u;  /* host I/O error */
@@ -1473,21 +1484,49 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
 }
 #endif /* _WIN32 */
 
-/* The Memory Stick under the deterministic clock (SR_DETERMINISTIC_CLOCK=1, #2161).
+/* The Memory Stick card (#2161, #3745).
+ *
+ * The guest sees one fixed card in every run: 2 GiB of 512-byte sectors in 32 KiB clusters,
+ * minus the clusters the files under the Memory Stick folder occupy, so a save the guest writes
+ * uses space. The size and cluster are project-chosen, not measured from a console or taken from
+ * a FAT format (32 KiB is the unit the savedata size calls count in); a measured card geometry
+ * would replace them.
+ *
+ * The card is also the limit. A write that would grow the folder's files past it is refused with
+ * the PSP's no-space error and a named MEMSTICK_FULL line (io_memstick_card_admits), so the free
+ * space the guest is told is what it can still write, and a title cannot fill the host drive
+ * through the Memory Stick.
  *
  * The host volume's size and free space are host inputs: two machines, or one machine at two
  * moments, would tell the guest different numbers, and a title that checks free space before
- * saving can branch on them. Under the deterministic clock the guest sees a fixed virtual card
- * instead: 2 GiB of 512-byte sectors in 32 KiB clusters, minus the clusters the files under the
- * Memory Stick folder occupy, so a save the guest writes still uses space. The free space is
- * therefore a function of the folder's contents, never of the host volume. The size and cluster
- * are project-chosen, not measured from a console or taken from a FAT format (32 KiB is the unit
- * the savedata size calls count in); a measured card geometry would replace them. Normal play reports
- * the host volume as before. A host disk that is really full still fails the write with a host
- * error: nothing here turns a failed write into success. */
+ * saving can branch on them. Under the deterministic clock (SR_DETERMINISTIC_CLOCK=1) the free
+ * space is therefore a function of the folder's contents alone. Without it, a host volume with
+ * less room than the card has free reports its own smaller figure, so a nearly full host disk is
+ * not hidden. A host disk that is really full still fails the write with a host error: nothing
+ * here turns a failed write into success. */
 #define IO_VIRTUAL_MS_SECTOR_BYTES 512u
 #define IO_VIRTUAL_MS_SECTORS_PER_CLUSTER 64u
 #define IO_VIRTUAL_MS_CLUSTERS 65536u   /* 65536 * 32 KiB = 2 GiB */
+#define IO_VIRTUAL_MS_CLUSTER_BYTES (IO_VIRTUAL_MS_SECTOR_BYTES * IO_VIRTUAL_MS_SECTORS_PER_CLUSTER)
+/* sceIoWrite past the card: the PSP's errno form of ENOSPC, 0x80010000 | 28, as 0x80010005 is
+ * EIO (PPSSPP Core/HLE/ErrorCodes.h at 35d5a3a1 names it
+ * SCE_KERNEL_ERROR_ERRNO_DEVICE_NO_FREE_SPACE). That a PSP's sceIoWrite answers it for a full
+ * Memory Stick is UNMEASURED. */
+#define IO_ERRNO_NO_FREE_SPACE 0x8001001cu
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam: a smaller card, so a test can fill it without writing 2 GiB. 0 (the
+ * default) is the real card. */
+static uint32_t s_test_card_clusters;
+void sr_hle_test_set_memstick_card_clusters(uint32_t clusters) { s_test_card_clusters = clusters; }
+#endif
+
+static uint32_t io_memstick_card_clusters(void) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_card_clusters) return s_test_card_clusters;
+#endif
+    return IO_VIRTUAL_MS_CLUSTERS;
+}
 
 /* Adds the clusters of every regular file under `dir` (a host path); links are not followed, so
  * the walk ends and has no depth cap. A directory or file that cannot be read returns 0: the
@@ -1569,22 +1608,20 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
 }
 #endif
 
-static int io_memstick_virtual_capacity(uint32_t info[5]) {
+/* The card's free clusters: its size less what the folder's files occupy. 0 when the folder
+ * cannot be read, which the caller answers as a host I/O error rather than a guessed figure. */
+static int io_memstick_card_free(uint64_t *free_clusters) {
     char *host_root = host_dir_path_alloc("");
     uint64_t used = 0;
     int ok = host_root && io_virtual_ms_walk(host_root, &used);
     free(host_root);
     if (!ok) {
-        fprintf(stderr, "HLE: sceIoDevctl: the Memory Stick folder could not be read to compute "
-                        "the virtual card's used space; answering a host I/O error\n");
+        fprintf(stderr, "HLE: the Memory Stick folder could not be read to compute the card's "
+                        "used space; answering a host I/O error\n");
         return 0;
     }
-    if (used > IO_VIRTUAL_MS_CLUSTERS) used = IO_VIRTUAL_MS_CLUSTERS;
-    info[0] = IO_VIRTUAL_MS_CLUSTERS;
-    info[1] = (uint32_t)(IO_VIRTUAL_MS_CLUSTERS - used);
-    info[2] = IO_VIRTUAL_MS_CLUSTERS * IO_VIRTUAL_MS_SECTORS_PER_CLUSTER;
-    info[3] = IO_VIRTUAL_MS_SECTOR_BYTES;
-    info[4] = IO_VIRTUAL_MS_SECTORS_PER_CLUSTER;
+    const uint32_t clusters = io_memstick_card_clusters();
+    *free_clusters = used < clusters ? clusters - used : 0u;
     return 1;
 }
 
@@ -1599,8 +1636,7 @@ void sr_hle_test_set_host_capacity(const uint32_t info[5]) {
 }
 #endif
 
-int io_memstick_capacity(uint32_t info[5]) {
-    if (sched_clock_deterministic()) return io_memstick_virtual_capacity(info);
+static int io_memstick_host_query(uint32_t info[5]) {
 #ifdef SR_HLE_THREAD_SELFTEST
     if (s_test_host_capacity) {
         memcpy(info, s_test_host_capacity, 5u * sizeof(uint32_t));
@@ -1608,6 +1644,55 @@ int io_memstick_capacity(uint32_t info[5]) {
     }
 #endif
     return io_memstick_host_capacity(info);
+}
+
+int io_memstick_capacity(uint32_t info[5]) {
+    uint64_t free_clusters = 0;
+    if (!io_memstick_card_free(&free_clusters)) return 0;
+    if (!sched_clock_deterministic()) {
+        uint32_t host[5];
+        if (!io_memstick_host_query(host)) return 0;
+        const uint64_t host_free = (uint64_t)host[1] * host[3] * host[4] /
+                                   IO_VIRTUAL_MS_CLUSTER_BYTES;
+        if (host_free < free_clusters) free_clusters = host_free;
+    }
+    const uint32_t clusters = io_memstick_card_clusters();
+    info[0] = clusters;
+    info[1] = (uint32_t)free_clusters;
+    info[2] = clusters * IO_VIRTUAL_MS_SECTORS_PER_CLUSTER;
+    info[3] = IO_VIRTUAL_MS_SECTOR_BYTES;
+    info[4] = IO_VIRTUAL_MS_SECTORS_PER_CLUSTER;
+    return 1;
+}
+
+int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                            uint64_t *free_clusters) {
+    const uint64_t cluster = IO_VIRTUAL_MS_CLUSTER_BYTES;
+    const uint64_t need = new_end > old_end
+                              ? (new_end + cluster - 1u) / cluster - (old_end + cluster - 1u) / cluster
+                              : 0u;
+    uint64_t avail = 0;
+    if (need_clusters) *need_clusters = need;
+    if (free_clusters) *free_clusters = 0;
+    if (need == 0u) return 1;
+    if (!io_memstick_card_free(&avail)) return -1;
+    if (free_clusters) *free_clusters = avail;
+    return need <= avail;
+}
+
+/* sceIoWrite growing a Memory Stick file from old_end to new_end bytes: 0 when the card holds
+ * it, else the error the guest gets, after a named line. Nothing has been written yet. */
+static uint32_t io_memstick_write_admitted(const char *guest, uint64_t old_end, uint64_t new_end) {
+    uint64_t need = 0, avail = 0;
+    const int fits = io_memstick_card_admits(old_end, new_end, &need, &avail);
+    if (fits > 0) return 0u;
+    if (fits < 0) return 0x80010005u;   /* the folder could not be read: named above */
+    fprintf(stderr, "HLE: MEMSTICK_FULL: sceIoWrite to %s would grow it to %llu bytes, which "
+                    "needs %llu more 32 KiB clusters; the card has %llu free: answering "
+                    "0x%08x (no free space), nothing written\n",
+            guest, (unsigned long long)new_end, (unsigned long long)need,
+            (unsigned long long)avail, IO_ERRNO_NO_FREE_SPACE);
+    return IO_ERRNO_NO_FREE_SPACE;
 }
 
 static uint32_t h_IoDevctl(CpuState *s) {
