@@ -18,12 +18,16 @@ Covers:
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -462,6 +466,551 @@ class SerTests2(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("(workers=2)", res.stderr)
+
+
+class ContractReportingPinTests(unittest.TestCase):
+    """Pin the report fields, refusals and CLI exit codes that a mutation survey found unguarded.
+
+    Each test asserts a caller-visible result of ``tools/discovery_contract.py``: an
+    inventory or execution report field, a ``ValueError``/``AssertionError`` from the
+    contract helpers, or the CLI's exit code and output streams.  The synthetic suites
+    are written into a temporary directory and hold project-authored tests only.
+    """
+
+    def tearDown(self) -> None:
+        for k in list(sys.modules.keys()):
+            if k.startswith("test_synth_"):
+                sys.modules.pop(k, None)
+
+    @staticmethod
+    def _write(directory: Path, name: str, body: str) -> None:
+        (directory / name).write_text(body, encoding="utf-8")
+
+    @staticmethod
+    def _cli(*args: str) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "discovery_contract.py"), *args],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_inventory_counts_every_collected_id_and_its_duplicates(self) -> None:
+        """A load_tests hook that yields the same case twice is counted, and named as a duplicate."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_dup.py",
+                "import unittest\n\n"
+                "class Dup(unittest.TestCase):\n"
+                "    def test_once(self):\n        pass\n\n"
+                "class Single(unittest.TestCase):\n"
+                "    def test_single(self):\n        pass\n\n"
+                "def load_tests(loader, tests, pattern):\n"
+                "    return unittest.TestSuite([\n"
+                "        loader.loadTestsFromTestCase(Dup),\n"
+                "        loader.loadTestsFromTestCase(Dup),\n"
+                "        loader.loadTestsFromTestCase(Single),\n"
+                "    ])\n",
+            )
+
+            report = discovery_contract._contract_report(execute=False, start_dir=tmp_path)
+            inventory = report["inventory_a"]
+
+            self.assertEqual(inventory["count"], 3)
+            self.assertEqual(inventory["unique_count"], 2)
+            self.assertEqual(inventory["duplicates"], {"test_synth_dup.Dup.test_once": 2})
+
+    def test_module_level_skip_is_classified_apart_from_a_class_skip(self) -> None:
+        """A setUpModule skip lands in module_level_skips, never in class_level_skips."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_zulu.py",
+                "import unittest\n\n"
+                "def setUpModule():\n"
+                "    raise unittest.SkipTest('module skip reason')\n\n"
+                "class ZuluTests(unittest.TestCase):\n"
+                "    def test_zulu(self):\n        pass\n",
+            )
+
+            report = discovery_contract._contract_report(
+                execute=True, jobs=1, start_dir=tmp_path, serial_only=frozenset()
+            )
+
+            self.assertEqual([r["id"] for r in report["module_level_skips"]], ["setUpModule (test_synth_zulu)"])
+            self.assertEqual(report["class_level_skips"], [])
+            self.assertEqual(report["module_a_only"], ["test_synth_zulu"])
+
+    def test_loader_only_ids_report_their_module_and_class(self) -> None:
+        """Loader-only IDs are attributed to the module and class that skipped them."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_alpha.py",
+                "import unittest\n\n"
+                "class AlphaTests(unittest.TestCase):\n"
+                "    def test_alpha_pass(self):\n        pass\n\n"
+                "class AlphaClassSetUpSkipped(unittest.TestCase):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls):\n"
+                "        raise unittest.SkipTest('class skip reason')\n\n"
+                "    def test_class_skip_item_1(self):\n        pass\n\n"
+                "    def test_class_skip_item_2(self):\n        pass\n",
+            )
+
+            report = discovery_contract._contract_report(
+                execute=True, jobs=1, start_dir=tmp_path, serial_only=frozenset()
+            )
+
+            self.assertEqual(
+                report["a_only"],
+                [
+                    "test_synth_alpha.AlphaClassSetUpSkipped.test_class_skip_item_1",
+                    "test_synth_alpha.AlphaClassSetUpSkipped.test_class_skip_item_2",
+                ],
+            )
+            self.assertEqual(report["class_a_only"], ["test_synth_alpha.AlphaClassSetUpSkipped"])
+            self.assertEqual(report["b_only"], [])
+            self.assertEqual(report["module_b_only"], [])
+
+    def test_default_pattern_leaves_a_non_test_file_uncollected(self) -> None:
+        """With no pattern argument, only test_*.py is collected, so a helper's failing case never runs."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_one.py",
+                "import unittest\n\n"
+                "class OneTests(unittest.TestCase):\n"
+                "    def test_one(self):\n        pass\n",
+            )
+            self._write(
+                tmp_path,
+                "helper_synth.py",
+                "import unittest\n\n"
+                "class HelperTests(unittest.TestCase):\n"
+                "    def test_helper(self):\n"
+                "        self.fail('a helper module is not a test module')\n",
+            )
+
+            report = discovery_contract._contract_report(
+                execute=True, jobs=1, start_dir=tmp_path, serial_only=frozenset()
+            )
+
+            self.assertTrue(report["successful"])
+            self.assertEqual(report["inventory_b"]["count"], 1)
+
+    def test_a_module_name_reused_in_another_directory_is_rediscovered(self) -> None:
+        """Cached modules are dropped first, so discovering the same file name elsewhere sees the new file."""
+        with tempfile.TemporaryDirectory() as first_str, tempfile.TemporaryDirectory() as second_str:
+            first, second = Path(first_str), Path(second_str)
+            self._write(
+                first,
+                "test_synth_reused.py",
+                "import unittest\n\n"
+                "class A(unittest.TestCase):\n"
+                "    def test_a(self):\n        pass\n",
+            )
+            self._write(
+                second,
+                "test_synth_reused.py",
+                "import unittest\n\n"
+                "class A(unittest.TestCase):\n"
+                "    def test_a(self):\n        pass\n\n"
+                "    def test_b(self):\n        pass\n",
+            )
+
+            before = discovery_contract._contract_report(execute=False, start_dir=first)
+            after = discovery_contract._contract_report(execute=False, start_dir=second)
+
+            self.assertEqual(before["inventory_a"]["count"], 1)
+            self.assertEqual(after["inventory_a"]["count"], 2)
+
+    def test_skip_records_are_sorted_by_id_and_reason(self) -> None:
+        """The skip list is a deterministic ordering, not worker completion order."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            for name, reason in (("test_synth_aaa", "alpha reason"), ("test_synth_zzz", "zulu reason")):
+                self._write(
+                    tmp_path,
+                    f"{name}.py",
+                    "import unittest\n\n"
+                    "class Skipped(unittest.TestCase):\n"
+                    "    @classmethod\n"
+                    "    def setUpClass(cls):\n"
+                    f"        raise unittest.SkipTest('{reason}')\n\n"
+                    "    def test_item(self):\n        pass\n",
+                )
+
+            report = discovery_contract._contract_report(
+                execute=True, jobs=2, start_dir=tmp_path, serial_only=frozenset()
+            )
+
+            records = report["skip_records"]
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records, sorted(records, key=lambda r: (r["id"], r["reason"])))
+            self.assertEqual([r["id"] for r in records], sorted([r["id"] for r in records]))
+
+    def test_contract_refuses_an_inventory_only_report(self) -> None:
+        """--assert-contract is meaningless without an execution, so an inventory-only report is refused."""
+        with self.assertRaises(ValueError) as ctx:
+            discovery_contract._assert_contract({"successful": True})
+        self.assertIn("--run", str(ctx.exception))
+
+        discovery_contract._assert_contract({"execution_requested": True, "successful": True})
+
+    def test_contract_refuses_an_id_only_the_execution_found(self) -> None:
+        """An ID or module that the authoritative run started but the loader never collected fails closed."""
+        for extra in ({"b_only": ["test_synth_extra.ExtraTests.test_x"]}, {"module_b_only": ["test_synth_extra"]}):
+            with self.subTest(extra=extra):
+                report = {"execution_requested": True, "successful": True, "b_only": [], **extra}
+                with self.assertRaises(ValueError):
+                    discovery_contract._assert_contract(report)
+
+    def test_contract_refuses_a_loader_only_id_with_no_class_skip(self) -> None:
+        """A loader-only ID is explained only by a class-level SkipTest on its own class."""
+        report = {
+            "execution_requested": True,
+            "successful": True,
+            "a_only": ["test_synth_alpha.AlphaTests.test_never_started"],
+            "class_level_skips": [],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            discovery_contract._assert_contract(report)
+        self.assertIn("test_synth_alpha.AlphaTests.test_never_started", str(ctx.exception))
+
+        explained = {
+            **report,
+            "class_level_skips": [
+                {"id": "setUpClass (test_synth_alpha.AlphaTests)", "reason": "class skip reason"}
+            ],
+        }
+        discovery_contract._assert_contract(explained)
+
+    def test_contract_refuses_a_skip_record_without_a_reason(self) -> None:
+        """An empty skip reason cannot explain a collection difference."""
+        report = {
+            "execution_requested": True,
+            "successful": True,
+            "skip_records": [{"id": "test_synth_alpha.AlphaTests.test_skipped", "reason": ""}],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            discovery_contract._assert_contract(report)
+        self.assertIn("empty reason", str(ctx.exception))
+
+    def test_contract_compares_an_empty_expected_skip_map(self) -> None:
+        """An empty expected map still means 'no skips', so an observed skip disagrees with it."""
+        record = {"id": "test_synth_alpha.AlphaTests.test_skipped", "reason": "alpha reason"}
+        report = {"execution_requested": True, "successful": True, "skip_records": [record]}
+
+        with self.assertRaises(ValueError):
+            discovery_contract._assert_contract(report, expected_skip_reasons={})
+
+        discovery_contract._assert_contract(
+            report, expected_skip_reasons={record["id"]: record["reason"]}
+        )
+
+    def test_parity_refuses_different_id_sets(self) -> None:
+        """Two reports that started different tests are not a parity match."""
+        base = {
+            "inventory_b": {"ids": ["test_synth_alpha.AlphaTests.test_a"]},
+            "skip_records": [],
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0,
+            "successful": True,
+        }
+        other = json.loads(json.dumps(base))
+        other["inventory_b"]["ids"] = ["test_synth_beta.BetaTests.test_b"]
+
+        with self.assertRaises(AssertionError) as ctx:
+            discovery_contract.assert_parity(base, other)
+        self.assertIn("parity mismatch", str(ctx.exception))
+
+        discovery_contract.assert_parity(base, json.loads(json.dumps(base)))
+
+    def test_parity_compares_the_successful_flag(self) -> None:
+        """Identical collection and skips are not parity when one run succeeded and the other did not."""
+        base = {
+            "inventory_b": {"ids": ["test_synth_alpha.AlphaTests.test_a"]},
+            "skip_records": [],
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0,
+            "successful": True,
+        }
+        failed = {**json.loads(json.dumps(base)), "successful": False}
+
+        with self.assertRaises(AssertionError) as ctx:
+            discovery_contract.assert_parity(base, failed)
+        self.assertIn("successful", str(ctx.exception))
+
+    def test_a_single_worker_runs_the_suite_in_this_process(self) -> None:
+        """jobs=1 is the serial lane: the tests run in the calling process, not in a worker."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            pid_file = tmp_path / "pid.txt"
+            self._write(
+                tmp_path,
+                "test_synth_pid.py",
+                "import os\nimport pathlib\nimport unittest\n\n"
+                f"OUT = pathlib.Path(r'{pid_file}')\n\n"
+                "class PidTests(unittest.TestCase):\n"
+                "    def test_pid(self):\n"
+                "        OUT.write_text(str(os.getpid()), encoding='utf-8')\n",
+            )
+
+            report = discovery_contract._contract_report(
+                execute=True, jobs=1, start_dir=tmp_path, serial_only=frozenset()
+            )
+
+            self.assertTrue(report["successful"])
+            self.assertEqual(pid_file.read_text(encoding="utf-8"), str(os.getpid()))
+
+    def test_a_directory_named_like_a_test_module_is_not_imported(self) -> None:
+        """Only files are handed to the pool, so a directory matching the pattern is not an import error."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            (tmp_path / "test_synth_package.py").mkdir()
+            self._write(
+                tmp_path,
+                "test_synth_real.py",
+                "import unittest\n\n"
+                "class RealTests(unittest.TestCase):\n"
+                "    def test_real(self):\n        pass\n",
+            )
+
+            report = discovery_contract._contract_report(
+                execute=True, jobs=2, start_dir=tmp_path, serial_only=frozenset(), quiet=True
+            )
+
+            self.assertTrue(report["successful"])
+            self.assertEqual(report["errors"], 0)
+            self.assertEqual(report["inventory_b"]["count"], 1)
+
+    def test_report_names_the_workers_start_directory_pattern_and_command(self) -> None:
+        """The report records the worker count, the canonical command and the discovery inputs it used."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_real.py",
+                "import unittest\n\n"
+                "class RealTests(unittest.TestCase):\n"
+                "    def test_real(self):\n        pass\n",
+            )
+
+            report = discovery_contract._contract_report(
+                execute=True,
+                jobs=3,
+                start_dir=tmp_path,
+                pattern="test_synth_*.py",
+                serial_only=frozenset(),
+            )
+
+            self.assertEqual(report["workers"], 3)
+            self.assertEqual(
+                report["canonical_command"],
+                "python -m unittest discover -s tools -p 'test_*.py'",
+            )
+            self.assertEqual(report["discovery_start"], str(tmp_path))
+            self.assertEqual(report["discovery_pattern"], "test_synth_*.py")
+
+    def test_serial_run_reports_failures_and_a_failed_status(self) -> None:
+        """The serial lane counts a failing test and reports the suite as unsuccessful."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_failing.py",
+                "import unittest\n\n"
+                "class FailingTests(unittest.TestCase):\n"
+                "    def test_fails(self):\n"
+                "        self.fail('intentional failure')\n",
+            )
+
+            report = discovery_contract._contract_report(
+                execute=True, jobs=1, start_dir=tmp_path, serial_only=frozenset(), quiet=True
+            )
+
+            self.assertFalse(report["successful"])
+            self.assertEqual(report["failures"], 1)
+            self.assertEqual(report["errors"], 0)
+
+    def test_quiet_suppresses_the_per_module_failure_lines(self) -> None:
+        """quiet=True keeps a deliberately failing module from printing into a green run's stderr."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_failing.py",
+                "import unittest\n\n"
+                "class FailingTests(unittest.TestCase):\n"
+                "    def test_fails(self):\n"
+                "        self.fail('intentional failure')\n",
+            )
+
+            quiet_stream = io.StringIO()
+            with contextlib.redirect_stderr(quiet_stream):
+                quiet_report = discovery_contract._contract_report(
+                    execute=True, jobs=2, start_dir=tmp_path, serial_only=frozenset(), quiet=True
+                )
+            self.assertFalse(quiet_report["successful"])
+            self.assertEqual(quiet_stream.getvalue(), "")
+
+            loud_stream = io.StringIO()
+            with contextlib.redirect_stderr(loud_stream):
+                discovery_contract._contract_report(
+                    execute=True, jobs=2, start_dir=tmp_path, serial_only=frozenset()
+                )
+            self.assertIn("test_synth_failing", loud_stream.getvalue())
+
+    def test_run_flag_alone_executes_the_suite_and_keeps_stdout_clean(self) -> None:
+        """--run without --parallel still executes, prints the status line, and writes no JSON to stdout."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_real.py",
+                "import unittest\n\n"
+                "class RealTests(unittest.TestCase):\n"
+                "    def test_real(self):\n        pass\n",
+            )
+
+            res = self._cli("--run", "--start-dir", str(tmp_path))
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Ran 1 tests", res.stderr)
+            self.assertEqual(res.stdout, "")
+
+    def test_a_failing_suite_exits_one_and_a_contract_violation_exits_two(self) -> None:
+        """A red suite returns 1, while a failed --assert-contract returns the refusal code 2."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_failing.py",
+                "import unittest\n\n"
+                "class FailingTests(unittest.TestCase):\n"
+                "    def test_fails(self):\n"
+                "        self.fail('intentional failure')\n",
+            )
+
+            red = self._cli("--run", "--start-dir", str(tmp_path))
+            self.assertEqual(red.returncode, 1, red.stderr)
+            self.assertIn("FAILED", red.stderr)
+
+            refused = self._cli("--run", "--assert-contract", "--start-dir", str(tmp_path))
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+
+    def test_inventory_only_run_prints_json_and_no_status_line(self) -> None:
+        """Without --run/--parallel/jobs the CLI prints the JSON inventory and nothing on stderr."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_real.py",
+                "import unittest\n\n"
+                "class RealTests(unittest.TestCase):\n"
+                "    def test_real(self):\n        pass\n",
+            )
+
+            res = self._cli("--start-dir", str(tmp_path))
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr, "")
+            report = json.loads(res.stdout)
+            self.assertFalse(report["execution_requested"])
+            self.assertEqual(report["inventory_a"]["count"], 1)
+            self.assertNotIn("successful", report)
+
+    def test_output_file_is_rewritten_into_an_existing_directory(self) -> None:
+        """A second --output to the same directory succeeds and reloads as the same report."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_real.py",
+                "import unittest\n\n"
+                "class RealTests(unittest.TestCase):\n"
+                "    def test_real(self):\n        pass\n",
+            )
+            output = tmp_path / "reports" / "discovery.json"
+
+            first = self._cli("--start-dir", str(tmp_path), "--output", str(output))
+            self.assertEqual(first.returncode, 0, first.stderr)
+            first_text = output.read_text(encoding="utf-8")
+
+            second = self._cli("--start-dir", str(tmp_path), "--output", str(output))
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(output.read_text(encoding="utf-8"), first_text)
+            self.assertEqual(json.loads(first_text)["inventory_a"]["count"], 1)
+
+    def test_a_zero_worker_request_uses_the_mocked_core_count(self) -> None:
+        """-j 0 means every core, and the count reaches the status line even without --parallel."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_real.py",
+                "import unittest\n\n"
+                "class RealTests(unittest.TestCase):\n"
+                "    def test_real(self):\n        pass\n",
+            )
+            stream = io.StringIO()
+            with mock.patch.object(discovery_contract.os, "cpu_count", return_value=8):
+                with contextlib.redirect_stderr(stream):
+                    code = discovery_contract.main(["-j", "0", "--start-dir", str(tmp_path)])
+
+            self.assertEqual(code, 0, stream.getvalue())
+            self.assertIn("(workers=8)", stream.getvalue())
+
+    def test_jobs_default_when_the_core_count_is_unknown(self) -> None:
+        """An unknown core count falls back to one worker instead of surfacing None."""
+        with mock.patch.object(discovery_contract.os, "cpu_count", return_value=None):
+            self.assertEqual(discovery_contract.resolve_jobs(None, parallel=True), 1)
+            self.assertEqual(discovery_contract.resolve_jobs(0, parallel=False), 1)
+
+    def test_cli_start_dir_default_is_the_tools_directory(self) -> None:
+        """With no --start-dir the CLI discovers in tools/, as the module docstring documents."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            output = Path(tmp_str) / "discovery.json"
+
+            res = self._cli("--output", str(output), "-p", "test_synth_absent.py")
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(report["discovery_start"], str(ROOT / "tools"))
+            self.assertEqual(report["inventory_a"]["count"], 0)
+
+    def test_cli_pattern_default_is_the_test_prefix(self) -> None:
+        """With no -p the CLI collects test_*.py only, so a helper file's failing case never runs."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            self._write(
+                tmp_path,
+                "test_synth_real.py",
+                "import unittest\n\n"
+                "class RealTests(unittest.TestCase):\n"
+                "    def test_real(self):\n        pass\n",
+            )
+            self._write(
+                tmp_path,
+                "helper_synth.py",
+                "import unittest\n\n"
+                "class HelperTests(unittest.TestCase):\n"
+                "    def test_helper(self):\n"
+                "        self.fail('a helper module is not a test module')\n",
+            )
+
+            res = self._cli("--run", "--start-dir", str(tmp_path))
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Ran 1 tests", res.stderr)
 
 
 if __name__ == "__main__":
