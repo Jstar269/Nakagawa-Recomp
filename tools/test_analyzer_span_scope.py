@@ -2227,7 +2227,6 @@ class SpanIndexMembershipTests(unittest.TestCase):
             self.assertEqual(analyze.in_ranges(addr, index), analyze.in_ranges(addr, ranges))
 
 
-
 def overlapping_segments_elf() -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """An ET_EXEC whose program headers overlap, each with distinct file bytes.
 
@@ -2373,18 +2372,19 @@ class LastWordSeedSweepTests(unittest.TestCase):
         self.assertIn(PRIMARY_BASE, state.noisy)
 
 
-def _sectioned_exec(sections, *, base=0x08804000, gap=b""):
+def _sectioned_exec(sections, *, base=0x08804000, gap=b"", trailing=b""):
     """A fixed-address executable whose one R+X PT_LOAD maps every section in order.
 
     ``sections`` is ``[(name, flags, payload)]``; ``gap`` is file-backed executable
-    bytes before the first section (outside every named section). Returns the blob
-    and each section's guest address.
+    bytes before the first section. The trailing bytes are mapped after the last
+    section. Returns the blob and each section's guest address.
     """
     image = bytearray(gap)
     addresses = {}
     for name, _flags, payload in sections:
         addresses[name] = base + len(image)
         image += payload
+    image += trailing
     names = b"\x00" + b"".join(name.encode("ascii") + b"\x00" for name, _, _ in sections)
     names += b".shstrtab\x00"
     phoff, image_off = 52, 0x60
@@ -2470,6 +2470,43 @@ class DataSectionsInAnExecutableSegment(unittest.TestCase):
             entries = set(analyze.analyze(elf)[0])
         self.assertNotIn(addresses[".rodata"], entries)
 
+    def test_zero_fill_is_outside_file_backed_code(self):
+        base = 0x08804000
+        text = _words(0x03E00008, 0)
+        blob, _ = _sectioned_exec([(".text", 0x6, text)], base=base)
+        blob = bytearray(blob)
+        phoff = struct.unpack_from("<I", blob, 28)[0]
+        struct.pack_into("<I", blob, phoff + 20, len(text) + 16)  # p_memsz > p_filesz
+        elf = analyze.Elf(bytes(blob), base=base)
+
+        self.assertEqual(analyze.file_backed_exec_ranges(elf), [(base, base + len(text))])
+
+    def test_export_table_seeds_only_aligned_functions_in_code(self):
+        base = 0x08804000
+        target = base + 12
+        # The exported variable is data inside .text, immediately after the return slot.
+        variable = target + 12
+        text = _words(0x03E00008, 0, 0, 0x24020007, 0x03E00008, 0, 0)
+        rodata = _words(0x24020009, 0x03E00008, 0)
+        mapped_data = base + len(text)
+        table = mapped_data + len(rodata) + 16
+        record = struct.pack("<IHHBBHI", 0, 0, 0x8000, 4, 1, 3, table)
+        exports = _words(1, 2, 3, 4, target, target + 1, mapped_data, variable)
+        blob, _ = _sectioned_exec(
+            [(".text", 0x6, text), (".rodata", 0x2, rodata), (".lib.ent", 0x2, record)],
+            base=base, trailing=exports)
+        elf = analyze.Elf(blob, base=base)
+        self.assertEqual(elf.read_at_vaddr(mapped_data, len(rodata)), rodata)
+        report = {}
+
+        entries, _ = analyze.analyze(elf, mixed_code_data=True, report=report)
+
+        self.assertIn(target, entries)
+        self.assertIn(target, report["hc"])
+        for rejected in (target + 1, mapped_data, variable):
+            with self.subTest(address=hex(rejected)):
+                self.assertEqual((rejected in entries, rejected in report["hc"]), (False, False))
+
 
 def _lui(rt, imm):
     return (0x0F << 26) | (rt << 16) | (imm & 0xFFFF)
@@ -2508,6 +2545,304 @@ SUMMING_LOOP = (
     0x8C820000, 0x00621821, 0x24840004, 0x0085082B,  # v1 += *a0; a0 += 4
     0x1420FFFB, 0x00000000, 0x03E00008, 0x00601021,  # loop while a0 < a1; return v1
 )
+
+
+def _evidence_image(words, *, base=0x1000, data=b""):
+    sections = [(".text", 0x6, _words(*words))]
+    if data:
+        sections.append((".rodata", 0x2, data))
+    blob, _ = _sectioned_exec(sections, base=base)
+    return analyze.Elf(blob, base=base), [(base, base + 4 * len(words))]
+
+
+class PointerArrayEvidenceTests(unittest.TestCase):
+    def test_walker_back_edge_must_repeat_the_indirect_call(self):
+        walker = list(OPTIMISED_WALKER)
+        walker[13] = 0x5440FFFD  # bnel v0, zero, cursor_increment
+        fixture = CalledPointerArrays()
+        elf, layout = fixture.build(walker)
+
+        entries, owned = fixture.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def test_one_unaligned_array_pointer_rejects_the_whole_array(self):
+        fixture = CalledPointerArrays()
+        _, layout = fixture.build(OPTIMISED_WALKER)
+        elf, layout = fixture.build(OPTIMISED_WALKER, table_extra=(layout["ctor"] + 1,))
+
+        entries, owned = fixture.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def constant_calls(self, words, relocated=None):
+        elf, ranges = _evidence_image(words)
+        return list(analyze._constant_arguments_at_calls(elf, range(*ranges[0], 4), relocated))
+
+    def test_constant_call_arguments_do_not_cross_a_branch_join(self):
+        callee = 0x2000
+        prefix = (_lui(4, 1), _lui(5, 1), _addiu(4, 4, 0x20), _addiu(5, 5, 0x24))
+        call = (_jal(callee), 0)
+        self.assertEqual(self.constant_calls((*prefix, *call)), [(callee, 0x10020, 0x10024)])
+
+        # The backward branch can re-enter directly at the call with clobbered arguments.
+        self.assertEqual(self.constant_calls((*prefix, *call, 0x1440FFFD, 0)), [])
+
+    def test_constant_call_arguments_ignore_lui_writes_to_zero(self):
+        words = (_lui(0, 1), _addiu(4, 0, 0x20), _lui(5, 1), _addiu(5, 5, 0x24),
+                 _jal(0x2000), 0)
+
+        self.assertEqual(self.constant_calls(words), [])
+
+    def test_constant_call_arguments_distinguish_signed_and_unsigned_low_halves(self):
+        words = (_lui(4, 2), _addiu(4, 4, 0x8000), _lui(5, 1), 0x34A58004,
+                 _jal(0x2000), 0)  # ori a1, a1, 0x8004
+
+        self.assertEqual(self.constant_calls(words), [(0x2000, 0x18000, 0x18004)])
+
+    def test_constant_call_arguments_require_both_low_half_relocations(self):
+        words = (_lui(4, 1), _addiu(4, 4, 0x20), _lui(5, 1), _addiu(5, 5, 0x24),
+                 _jal(0x2000), 0)
+        self.assertEqual(self.constant_calls(words, {0x1004: "lo16", 0x100C: "lo16"}),
+                         [(0x2000, 0x10020, 0x10024)])
+        self.assertEqual(self.constant_calls(words, {0x1004: "lo16"}), [])
+
+
+class IndirectEvidenceTests(unittest.TestCase):
+    def high_confidence(self, words, *, data=b""):
+        elf, _ = _evidence_image(words, data=data)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+        analyze._seed_address_materializations(discovery)
+        return discovery.hc
+
+    def test_indexed_table_load_accepts_a_base_in_addu_rt(self):
+        target, table = 0x1014, 0x101C
+        # addu at, a0, at; lw v0, table(at); jr v0
+        words = (_lui(1, 0), 0x00810821, 0x8C220000 | table, 0x00400008,
+                 0, 0x03E00008, 0)
+
+        self.assertEqual(self.high_confidence(words, data=_words(target)), {target})
+
+    def test_two_known_addu_operands_do_not_prove_an_indexed_table(self):
+        target, table = 0x1018, 0x1020
+        words = (_lui(4, 1), _lui(1, 0), 0x00810821, 0x8C220000 | table,
+                 0x00400008, 0, 0x03E00008, 0)
+
+        self.assertNotIn(target, self.high_confidence(words, data=_words(target)))
+
+    def test_unconditional_branch_is_followed_by_a_high_confidence_return_stub(self):
+        words = (0x10000003, 0, 0x03E00008, 0, 0x03E00008, 0)
+
+        self.assertIn(0x1008, self.high_confidence(words))
+
+    def test_masked_goto_requires_a_lui_high_half(self):
+        # andi v1, a2, 4; addiu at, zero, 2; addiu at, at, -32764;
+        # subu at, at, v1; jr at. The first ADDIU is not a high-half producer.
+        words = (0x30C30004, _addiu(1, 0, 2), _addiu(1, 1, 0x8004),
+                 0x00230823, 0x00200008, 0, 0, 0, 0, 0)
+        elf, ranges = _evidence_image(words, base=0x17FE0)
+
+        self.assertEqual(analyze.bounded_computed_goto_targets(elf, ranges), set())
+
+    def test_masked_goto_resolves_a_base_with_low_bit_fifteen_set(self):
+        for high, low in ((_lui(1, 2), _addiu(1, 1, 0x8004)), (_lui(1, 1), 0x34218004)):
+            with self.subTest(low=low):
+                words = (0x30C30004, high, low, 0x00230823, 0x00200008, 0, 0, 0, 0, 0)
+                elf, ranges = _evidence_image(words, base=0x17FE0)
+                self.assertEqual(analyze.bounded_computed_goto_targets(elf, ranges),
+                                 {0x18000, 0x18004})
+
+    def test_traced_register_jump_does_not_reuse_another_registers_definition(self):
+        start, target = 0x1000, 0x1020
+        # The incoming a0 is unknown. Only t9 has a complete LUI/ADDIU pair.
+        words = (_lui(25, 0), _addiu(25, 25, target), 0x00800008, 0,
+                 0, 0, 0, 0, 0x8C820000, 0x03E00008, 0)
+        elf, _ = _evidence_image(words)
+
+        report = {}
+        entries, _ = analyze.analyze(elf, mixed_code_data=True, report=report)
+
+        self.assertEqual(set(entries), {start})
+        self.assertEqual(report["code_candidates"], {target})
+
+
+class DiscoveryBoundaryEvidenceTests(unittest.TestCase):
+    def test_pointer_census_retains_a_high_half_across_nop(self):
+        words = (_lui(4, 0), 0, _addiu(4, 4, 0x1018), 0x04110004, 0,
+                 0, 0x03E00008, 0, 0x03E00008, 0)
+        elf, ranges = _evidence_image(words)
+
+        self.assertEqual(analyze.code_pointer_evidence(elf, ranges)["immediate"], {0x1018})
+
+    def test_allocated_pointer_census_checks_word_alignment_and_section_type(self):
+        base = 0x1000
+        blob, _ = _sectioned_exec(
+            [(".text", 0x6, _words(0x03E00008, 0, 0x03E00008, 0)),
+             (".data", 0x3, _words(base, base + 1)),
+             (".note.synthetic", 0x2, _words(4, 4, 1) + b"NK\0\0" + _words(base + 8))], base=base)
+        blob = bytearray(blob)
+        shoff = struct.unpack_from("<I", blob, 32)[0]
+        struct.pack_into("<I", blob, shoff + 3 * 40 + 4, 7)  # SHT_NOTE
+        elf = analyze.Elf(bytes(blob), base=base)
+
+        evidence = analyze.code_pointer_evidence(elf, [(base, base + 16)])
+
+        self.assertEqual(evidence["data"], {base})
+
+    def test_span_subtraction_removes_its_first_and_last_words(self):
+        self.assertEqual(analyze.spans_without([(0x1000, 0x100C)], {0x1000, 0x1008}),
+                         [(0x1004, 0x1008)])
+        self.assertEqual(analyze.spans_without([(0x1000, 0x1008)], {0x1000, 0x1004}), [])
+
+    def test_fallback_stub_census_requires_word_aligned_stub_addresses(self):
+        base = 0x1000
+        # With no module import records, stub discovery uses the section. Its byte
+        # alignment is valid ELF but cannot place executable MIPS words at base+1.
+        blob, _ = _sectioned_exec(
+            [(".sceStub.text", 0x6, _words(0x03E00008, 0))], base=base, gap=b"\0")
+        blob = bytearray(blob)
+        shoff = struct.unpack_from("<I", blob, 32)[0]
+        struct.pack_into("<I", blob, shoff + 40 + 32, 1)  # sh_addralign
+        elf = analyze.Elf(bytes(blob), base=base)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_import_stubs(discovery)
+
+        self.assertEqual(discovery.hc, set())
+
+    def test_fallback_stub_census_requires_executable_ownership(self):
+        base = 0x1000
+        note = _words(4, 4, 1) + b"NK\0\0" + _words(0)
+        blob, addresses = _sectioned_exec(
+            [(".text", 0x6, _words(0x03E00008, 0)), (".sceStub.text", 0x2, note)], base=base)
+        blob = bytearray(blob)
+        shoff = struct.unpack_from("<I", blob, 32)[0]
+        struct.pack_into("<I", blob, shoff + 2 * 40 + 4, 7)  # SHT_NOTE
+        elf = analyze.Elf(bytes(blob), base=base)
+        report = {}
+
+        entries, owned = analyze.analyze(elf, report=report)
+
+        self.assertIn(base, entries)
+        stub = addresses[".sceStub.text"]
+        self.assertFalse(analyze.in_ranges(stub, owned))
+        self.assertNotIn(stub, report["hc"])
+        self.assertNotIn(stub, entries)
+
+    def test_jump_census_keeps_only_in_range_jump_targets(self):
+        words = (0x08000406, 0, 0x14800003, 0, 0x08000800, 0, 0x03E00008, 0)
+        elf, ranges = _evidence_image(words)
+
+        self.assertEqual(analyze.direct_j_edges(elf, ranges, targets={0x1018, 0x2000}),
+                         {0x1018: (0x1000,)})
+
+    def test_jump_census_uses_complete_words_when_the_bulk_read_is_short(self):
+        # Ranges can include caller-supplied code beyond a file segment. One
+        # complete jump precedes a short tail, and the final word is unmapped.
+        base = 0x1000
+        blob, _ = _sectioned_exec([(".text", 0x6, _words(0x08000403, 0))],
+                                 base=base, trailing=b"\0\x04\x08")
+        elf = analyze.Elf(blob, base=base)
+        ranges = analyze.exec_ranges(elf, extra_spans=[(base + 8, base + 16)])
+
+        self.assertEqual(analyze.direct_j_edges(elf, ranges), {base + 12: (base,)})
+
+    def test_segment_trampoline_rule_does_not_promote_the_start_of_named_text(self):
+        base = 0x1000
+        text = _words(0x27BDFFF0, 0x03E00008, 0x27BD0010, 0x03E00008, 0)
+        blob, _ = _sectioned_exec([(".text", 0x6, text)], base=base)
+        blob = bytearray(blob)
+        struct.pack_into("<I", blob, 24, base + 12)  # e_entry
+        elf = analyze.Elf(bytes(blob), base=base)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_entry_point(discovery)
+
+        self.assertEqual(discovery.hc, {elf.entry})
+
+    def test_taking_an_epilogue_address_does_not_make_it_a_confident_entry(self):
+        target = 0x1010
+        elf, _ = _evidence_image((_lui(2, 0), _addiu(2, 2, target), 0x03E00008, 0,
+                                 0x27BD0010, 0x03E00008, 0))
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_address_materializations(discovery)
+
+        self.assertIn(target, discovery.noisy)
+        self.assertNotIn(target, discovery.hc)
+
+    def test_unaligned_stack_prologue_does_not_seed_blob_sweep(self):
+        # The file sweep sees a prologue at an aligned file offset in both
+        # loads. Only the executable entry maps it to an aligned guest word.
+        blob, headers = overlapping_segments_elf()
+        blob = bytearray(blob)
+        _, text_off, text, _ = headers[1]
+        _, data_off, data, _ = headers[3]
+        unaligned = data + 1
+        blob[text_off:text_off + 12] = _words(0x27BDFFF0, 0x03E00008, 0x27BD0010)
+        blob[data_off:data_off + 4] = _words(0x27BDFFF0)
+        phoff = struct.unpack_from("<I", blob, 28)[0]
+        struct.pack_into("<II", blob, phoff + 3 * 32 + 8, unaligned, unaligned)
+        struct.pack_into("<II", blob, phoff + 3 * 32 + 24, 4, 1)  # PF_R, p_align
+        elf = analyze.Elf(bytes(blob), base=0)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        analyze._seed_prologues_and_terminators(discovery)
+
+        self.assertIn(text, discovery.noisy)
+        self.assertNotIn(unaligned, discovery.noisy)
+
+    def test_text_membership_requires_alignment_and_range(self):
+        elf, _ = _evidence_image((0x03E00008, 0))
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+
+        self.assertTrue(discovery.in_text(0x1000))
+        self.assertFalse(discovery.in_text(0x1001))
+        self.assertFalse(discovery.in_text(0x1008))
+
+    def test_tail_promotion_also_traces_a_new_direct_callee(self):
+        tail, callee = 0x1010, 0x1030
+        words = (0x08000404, 0, 0x03E00008, 0,
+                 0x27BDFFF0, 0xAFBF000C, _jal(callee), 0,    # frame and direct call
+                 0x8FBF000C, 0x03E00008, 0x27BD0010,       # restore and return
+                 0, 0x24020007, 0x03E00008, 0)
+        elf, _ = _evidence_image(words)
+        discovery = analyze._Discovery(elf, extra_spans=None, cfg_gate=False, trace_memo=True)
+        analyze._seed_address_materializations(discovery)
+
+        analyze._promote_tail_calls(discovery)
+
+        self.assertEqual(discovery.functions, {tail, callee})
+        self.assertIn(callee, discovery.covered)
+
+    def test_jump_to_the_first_stub_word_is_an_entry_edge(self):
+        base, stub = 0x1000, 0x1008
+        blob, _ = _sectioned_exec(
+            [(".text", 0x6, _words(0x08000402, 0)), (".sceStub.text", 0x6, _words(0x03E00008, 0))],
+            base=base)
+        elf = analyze.Elf(blob, base=base)
+        covered = set()
+
+        calls = analyze.trace_function(elf, base, [(base, stub + 8)], covered, set(), set())
+
+        self.assertEqual(calls, [stub])
+        self.assertEqual(covered, {base, base + 4})
+
+
+class NonCodeBoundaryEvidenceTests(unittest.TestCase):
+    def test_linked_register_call_can_escape_a_doomed_fallthrough(self):
+        elf, ranges = _evidence_image((0x0080F809, 0, 0xFFFFFFFF))  # jalr ra, a0
+        walk = analyze._BodyWalk(elf, ranges, set(), None)
+
+        self.assertEqual(walk.doomed({0x1000}, {0x1008}), {0x1008})
+
+    def test_live_transfer_slot_is_removed_from_proposed_void(self):
+        elf, ranges = _evidence_image((0x03E00008, 0, 0xFFFFFFFF))
+        walk = analyze._BodyWalk(elf, ranges, set(), None)
+
+        self.assertEqual(walk.without_live_slots({0x1004, 0x1008}), {0x1008})
 
 
 class CalledPointerArrays(unittest.TestCase):
@@ -2566,7 +2901,8 @@ class CalledPointerArrays(unittest.TestCase):
             decoy_at,                                                # a plain data pointer
         )
         blob, _ = _sectioned_exec([(".text", 0x6, text), (".data", 0x3, data)], base=base)
-        layout = {"ctor": ctor_at, "helper": helper_at, "decoy": decoy_at, "data": data_at}
+        layout = {"ctor": ctor_at, "helper": helper_at, "decoy": decoy_at,
+                  "data": data_at, "table": table_at}
         return analyze.Elf(blob, base=base), layout
 
     def analyze(self, elf):
@@ -2617,6 +2953,30 @@ class CalledPointerArrays(unittest.TestCase):
         entries, owned = self.analyze(elf)
         self.assertNotIn(layout["ctor"], entries)
         self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def test_loading_past_the_cursor_does_not_prove_the_array_is_called(self):
+        walker = list(OPTIMISED_WALKER)
+        walker[8] = walker[14] = 0x8E020004  # lw v0, 4(s0) skips the current element
+        elf, layout = self.build(walker)
+
+        entries, owned = self.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+    def test_each_called_array_element_requires_its_own_relocation(self):
+        _, layout = self.build(OPTIMISED_WALKER)
+        elf, layout = self.build(OPTIMISED_WALKER, table_extra=(layout["ctor"],))
+        table = layout["table"]
+        elf.relocated_words = {elf.entry + 16: "lo16", elf.entry + 24: "lo16", table: "word32"}
+
+        entries, owned = self.analyze(elf)
+
+        self.assertNotIn(layout["ctor"], entries)
+        self.assertFalse(analyze.in_ranges(layout["ctor"], owned))
+
+        elf.relocated_words[table + 4] = "word32"
+        self.assert_constructor_owned(elf, layout)
 
 
 if __name__ == "__main__":
