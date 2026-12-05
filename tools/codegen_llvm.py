@@ -85,6 +85,8 @@ ABI_FUNCTIONS = {
     "sr_bitrev": _FN(L.i32, (L.i32,)),
     "sr_llvm_sv_check": _FN(L.void, (L.ptr, L.i32, L.i32, L.i32)),
     "sr_stale_note_cache_op": _FN(L.void, (L.i32,)),
+    "sr_dcache_line_notify_gpu": _FN(L.void, (L.i32,)),
+    "sr_dcache_all_notify_gpu": _FN(L.void, ()),
 }
 
 #: LLVM intrinsics the lowering uses (defined for every input it passes them).
@@ -395,6 +397,14 @@ class FunctionLowering:
             pass
         elif k == "cache_note":                                # --stale-detect's cache hook
             self.call("sr_stale_note_cache_op", b.add(self.R(src[0]), self.c32(op.imm)))
+        elif k in ("dcache_line", "dcache_all"):               # the renderer's notice (#3754)
+            address = b.add(self.R(src[0]), self.c32(op.imm)) if op.aux or k == "dcache_line" else None
+            if op.aux:                                         # --stale-detect's hook first, as in C
+                self.call("sr_stale_note_cache_op", address)
+            if k == "dcache_line":
+                self.call("sr_dcache_line_notify_gpu", address)
+            else:
+                self.call("sr_dcache_all_notify_gpu")
         elif k in ("mfhi", "mflo"):
             self.W(d, self.load_field("hi" if k == "mfhi" else "lo"))
         elif k in ("mthi", "mtlo"):

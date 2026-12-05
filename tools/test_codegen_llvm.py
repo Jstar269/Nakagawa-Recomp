@@ -243,10 +243,10 @@ class LoweringTests(unittest.TestCase):
 
     def test_stale_detect_cache_hook_is_lowered_inside_its_trace_record(self):
         # codegen._effect_cache: under --stale-detect, `cache op, imm(rs)` reports rs + imm to
-        # the detector (sr_stale_note_cache_op); without it the word does nothing. The cache
-        # op 0x14 sits in the rt field, so a lowering that read rt would load r20; the second
-        # word's displacement is negative, so one that zero-extended it would add 65528.
-        words = program(addiu(4, 0, 0x100), cache(0x14, 4, 0x40), cache(0x14, 4, -8), JR_RA, NOP)
+        # the detector (sr_stale_note_cache_op); without it the tag read 0x10 does nothing. The
+        # cache op 0x10 sits in the rt field, so a lowering that read rt would load r16; the
+        # second word's displacement is negative, so one that zero-extended it would add 65528.
+        words = program(addiu(4, 0, 0x100), cache(0x10, 4, 0x40), cache(0x10, 4, -8), JR_RA, NOP)
         options = codegen.CodegenOptions(stale_detect=True)
         c_text = self._c_text(words, options)
         self.assertIn("sr_stale_note_cache_op((uint32_t)(s->r[4] + 0x00000040u));", c_text)
@@ -267,6 +267,37 @@ class LoweringTests(unittest.TestCase):
         self.assertVerifies(text)
         _, plain = self.ir(words)
         self.assertNotIn("sr_stale_note_cache_op", plain)
+        self.assertNotIn("sr_dcache_", plain)
+
+    def test_data_cache_renderer_notices_are_lowered_inside_their_trace_records(self):
+        # #3754: the data-cache write-back and invalidate ops tell the renderer, as
+        # codegen._effect_cache does: 0x1A names the line holding rs + imm, 0x14 all of RAM.
+        # Under --stale-detect the detector's hook comes first, on the same address.
+        words = program(addiu(4, 0, 0x100), cache(0x1A, 4, 0x40), cache(0x14, 4, -8), JR_RA, NOP)
+        for stale_detect in (False, True):
+            with self.subTest(stale_detect=stale_detect):
+                options = codegen.CodegenOptions(stale_detect=stale_detect)
+                c_text = self._c_text(words, options)
+                self.assertIn("sr_dcache_line_notify_gpu((uint32_t)(s->r[4] + 0x00000040u));", c_text)
+                self.assertIn("sr_dcache_all_notify_gpu();", c_text)
+                _, text = self.ir(words, options=options)
+                lines = text.splitlines()
+                for pc, displacement, notice in ((4100, ", 64", "sr_dcache_line_notify_gpu"),
+                                                 (4104, ", -8", "sr_dcache_all_notify_gpu")):
+                    begin = next(i for i, l in enumerate(lines) if f"@sr_llvm_begin(ptr %s, i32 {pc}," in l)
+                    end = next(i for i, l in enumerate(lines) if i > begin and "@sr_llvm_end(" in l)
+                    record = lines[begin + 1:end]
+                    adds = [l.split("=")[0].strip() for l in record
+                            if " add i32 %r4." in l and l.endswith(displacement)]
+                    calls = [l.strip() for l in record if "call void @sr_" in l]
+                    line = notice == "sr_dcache_line_notify_gpu"
+                    self.assertEqual(len(adds), 1 if stale_detect or line else 0, record)
+                    expected = [f"call void @sr_stale_note_cache_op(i32 {adds[0]})"] if stale_detect else []
+                    expected.append(f"call void @{notice}(i32 {adds[0]})" if line else f"call void @{notice}()")
+                    self.assertEqual(calls, expected, record)
+                self.assertIn("declare void @sr_dcache_line_notify_gpu(i32)", text)
+                self.assertIn("declare void @sr_dcache_all_notify_gpu()", text)
+                self.assertVerifies(text)
 
     def test_static_verify_checks_are_the_c_emitters_after_the_same_word(self):
         words = program(addiu(4, 0, 1), addiu(5, 4, 2), addu(6, 4, 5), JR_RA, NOP)
