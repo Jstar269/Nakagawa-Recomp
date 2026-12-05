@@ -1557,7 +1557,8 @@ def _frame_step(w, regs, slots):
     """One non-control word's effect on the values known as offsets from the entry $sp."""
     regs, slots = dict(regs), dict(slots)
     op, fn = w >> 26, w & 0x3F
-    offset = (regs[rs(w)] + s16(w)) & 0xFFFFFFFF if rs(w) in regs else None
+    displacement = s16(w & 0xFFFC) if op in (0x3A, 0x3D, 0x3E) else s16(w)
+    offset = (regs[rs(w)] + displacement) & 0xFFFFFFFF if rs(w) in regs else None
     target, value = None, None
     if op in (0x08, 0x09):
         target, value = rt(w), offset
@@ -1570,7 +1571,11 @@ def _frame_step(w, regs, slots):
         target, value = rd(w), regs.get(rs(w) or rt(w))
     if op in _STORE_OPCODES and offset is not None:
         width = 16 if op in (0x3D, 0x3E) else 4
-        for slot in [slot for slot in slots if offset - 4 < slot < offset + width]:
+        # The entry $sp's alignment is unknown: svl.q may write twelve bytes below its
+        # address, while svr.q and sv.q write forward. Offsets and slots wrap at 32 bits.
+        first = (offset - 12) & 0xFFFFFFFF if op == 0x3D and not (w & 2) else offset
+        for slot in [slot for slot in slots
+                     if (slot - first) & 0xFFFFFFFF < width or (first - slot) & 0xFFFFFFFF < 4]:
             del slots[slot]
         if op == 0x2B and rt(w) in regs:
             slots[offset] = regs[rt(w)]
@@ -2024,6 +2029,11 @@ def wr(i, expr):
     return f"s->r[{i}] = {expr};"
 
 
+def wr_load(i, expr):
+    # A discarded destination still performs the read, including its memory hooks.
+    return f"(void)({expr});" if i == 0 else wr(i, expr)
+
+
 def _nanf(pc, op, fd, out, ins, options=None):
     """SR_NAN_TRAP check for one scalar FPU result. Empty unless --nan-trap.
 
@@ -2218,11 +2228,11 @@ def _lle_access_stmt(addr, w, op, delay_branch_pc):
     in_delay = 1 if delay_branch_pc is not None else 0
     branch = G(delay_branch_pc) if delay_branch_pc is not None else "0u"
     bodies = {
-        0x20: wr(rt(w), "((uint32_t)(int32_t)(int8_t)MEM_R8(_ea))"),
-        0x21: wr(rt(w), "((uint32_t)(int32_t)(int16_t)MEM_R16(_ea))"),
-        0x23: wr(rt(w), "MEM_R32(_ea)"),
-        0x24: wr(rt(w), "MEM_R8(_ea)"),
-        0x25: wr(rt(w), "MEM_R16(_ea)"),
+        0x20: wr_load(rt(w), "((uint32_t)(int32_t)(int8_t)MEM_R8(_ea))"),
+        0x21: wr_load(rt(w), "((uint32_t)(int32_t)(int16_t)MEM_R16(_ea))"),
+        0x23: wr_load(rt(w), "MEM_R32(_ea)"),
+        0x24: wr_load(rt(w), "MEM_R8(_ea)"),
+        0x25: wr_load(rt(w), "MEM_R16(_ea)"),
         0x31: f"s->fi[{rt(w)}] = MEM_R32(_ea);",
         0x28: f"MEM_W8_PC(_ea, {R(rt(w))}, {G(addr)});",
         0x29: f"MEM_W16_PC(_ea, {R(rt(w))}, {G(addr)});",
@@ -2495,7 +2505,7 @@ def _effect_load(addr, w, options, delay_branch_pc):
     op, base, target = w >> 26, rs(w), rt(w)
     address = f"{R(base)} + {simm(w)}"
     access = _LOAD_EFFECT_FORMS[op]
-    return wr(target, access.format(address=address)), None, 0
+    return wr_load(target, access.format(address=address)), None, 0
 
 
 _LOAD_EFFECT_FORMS = {
@@ -4031,7 +4041,7 @@ def is_control(w):
 def ends_straight_line(elf, pc, w, ranges):
     """Whether control never continues past the delay slot of the transfer at ``pc``.
 
-    True for `j`, `jr`, `jalr $zero`, the `b` idiom (beq $zero, $zero; the analyzer's
+    True for `j`, `jr`, `jalr $zero`, a statically taken non-linking branch (the analyzer's
     BRANCH_UNCOND) and a `bal` that is a jump, not a call (#3585;
     entry_frame_balance.linked_branch_is_jump), unless a guest patch or an enhancement
     rewrite replaces that branch: the replacement may fall through, so its not-taken path
@@ -5097,10 +5107,12 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
                                         indent="      ", options=ctx.options))
         out.append(f"      {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
     elif ds_is_syscall and dsw is not None and not lle_cpu:
-        out.append(f"    sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
-        # JR with syscall in delay slot. This is not reachable for current eboot stubs (handled by is_stub),
-        # but if reached in general code, route it via the correct raw-syscall mechanism with PC.
-        out.append(f"    sr_raw_syscall(s, 0x{(dsw >> 6) & 0xFFFFF:x}u, {G(ds)}); {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)}")
+        # The syscall runs before the tail is recorded, and may change the target register.
+        out.append(f"    {{ uint32_t _t = {emit_latched_target(a)};")
+        out.append(f"      {emit_code_pointer_check('_t', addr)}")
+        out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
+        out.append(f"      sr_raw_syscall(s, 0x{(dsw >> 6) & 0xFFFFF:x}u, {G(ds)});")
+        out.append(f"      {emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
     elif ds_is_syscall and dsw is not None:
         # LLE: the delay-slot syscall raises with BD set (spec 3.4).
         out.append(f"    sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")

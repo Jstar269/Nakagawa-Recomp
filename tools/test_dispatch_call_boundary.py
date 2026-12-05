@@ -69,15 +69,32 @@ def _overran_the_window(rc: int, output: str) -> bool:
 
 def _write_minimal_elf(
     path: Path, words: tuple[int, ...], *, base: int = 0x1000,
+    exported_entries: tuple[int, ...] = (),
 ) -> None:
-    """Write a source-owned ELF32 fixture with one executable load span."""
-    payload_off = 52 + 32
+    """Write a source-owned ELF32 fixture, optionally declaring external entry points."""
+    phnum = 2 if exported_entries else 1
+    payload_off = 52 + 32 * phnum
     filesz = len(words) * 4
-    blob = bytearray(payload_off + filesz)
+    metadata = b""
+    shoff = 0
+    end = payload_off + filesz
+    if exported_entries:
+        # An exception handler is entered by the CPU, not a reached JAL. Declare its
+        # entry through the analyzer's supported exports, outside executable bytes.
+        metadata_addr = base + filesz
+        metadata = struct.pack("<IHHBBHI", 0, 0, 0, 4, 0, len(exported_entries), metadata_addr + 16)
+        metadata += b"".join(struct.pack("<I", i) for i in range(len(exported_entries)))
+        metadata += b"".join(struct.pack("<I", addr) for addr in exported_entries)
+        names = b"\0.text\0.lib.ent\0.shstrtab\0"
+        names_off = end + len(metadata)
+        shoff = (names_off + len(names) + 3) & ~3
+        end = shoff + 4 * 40
+    blob = bytearray(end)
     blob[:8] = b"\x7fELF\x01\x01\x01\x00"
     struct.pack_into(
         "<HHIIIIIHHHHHH", blob, 16,
-        2, 8, 1, base, 52, 0, 0, 52, 32, 1, 0, 0, 0,
+        2, 8, 1, base, 52, shoff, 0, 52, 32, phnum,
+        40 if exported_entries else 0, 4 if exported_entries else 0, 3 if exported_entries else 0,
     )
     struct.pack_into(
         "<8I", blob, 52,
@@ -85,6 +102,18 @@ def _write_minimal_elf(
     )
     for index, word in enumerate(words):
         struct.pack_into("<I", blob, payload_off + index * 4, word & 0xFFFFFFFF)
+    if exported_entries:
+        metadata_off = payload_off + filesz
+        struct.pack_into("<8I", blob, 84, 1, metadata_off, metadata_addr, metadata_addr,
+                         len(metadata), len(metadata), 4, 4)
+        blob[metadata_off:metadata_off + len(metadata)] = metadata
+        blob[names_off:names_off + len(names)] = names
+        struct.pack_into("<10I", blob, shoff + 40,
+                         1, 1, 6, base, payload_off, filesz, 0, 0, 4, 0)
+        struct.pack_into("<10I", blob, shoff + 80,
+                         names.index(b".lib.ent"), 1, 2, metadata_addr, metadata_off, 16, 0, 0, 4, 0)
+        struct.pack_into("<10I", blob, shoff + 120,
+                         names.index(b".shstrtab"), 3, 0, 0, names_off, len(names), 0, 0, 1, 0)
     path.write_bytes(blob)
 
 
@@ -573,7 +602,6 @@ def _longjmp_into_live_frame(*, saves_through_its_base: bool = False,
            "longjmp": [_j(longjmp), _NOP, _NOP]}[eret_into]),
         _mfc0(_K0, _CP0_EPC), _addiu(_K0, _K0, 4),           # the vector
         _mtc0(_K0, _CP0_EPC), _ERET,
-        _jal(h + 24), _NOP,                                  # never run: the vector is an entry
     ] if eret_into else []
     words = _probe_program([
         _addiu(_SP, _SP, -0x40), _sw(_RA, 0x3C, _SP),        # 0x1010 F
@@ -602,7 +630,7 @@ def _longjmp_into_live_frame(*, saves_through_its_base: bool = False,
 
 def _eret_vector(words: tuple[int, ...]) -> int:
     """The exception vector of _longjmp_into_live_frame(eret_into=...): its handler."""
-    return _PROBE_BASE + 4 * (len(words) - 6)
+    return _PROBE_BASE + 4 * (len(words) - 4)
 
 
 def _jalr(rs: int) -> int: return (rs << 21) | (_RA << 11) | 0x09
@@ -1518,7 +1546,8 @@ def _build_depth_probe(
     if unknown:
         raise AssertionError(f"unsupported mutation target(s): {sorted(unknown)}")
     elf = work / "fixture.elf"
-    _write_minimal_elf(elf, words, base=_PROBE_BASE)
+    _write_minimal_elf(elf, words, base=_PROBE_BASE,
+                       exported_entries=(vector,) if vector is not None else ())
     generated = work / "probe.c"
     codegen_tool = _mutated_copy(CODEGEN_TOOL, work, mutate.get("codegen.py"))
     analysis = [name for name in ("analyze.py", "entry_frame_balance.py") if name in mutate]
@@ -2787,8 +2816,10 @@ class GeneratedCallDepthTests(unittest.TestCase):
             for omitted in ((0x1080,), (0x1080, vector)):
                 codegen_args = ("--lle-cpu", *(f"--omit-aot=0x{a:08x}" for a in omitted))
                 with self.subTest(kind, handler_interpreted=len(omitted) > 1):
-                    _generated, results = self._probe(
+                    generated, results = self._probe(
                         words, (0,), codegen_args=codegen_args, vector=vector)
+                    self.assertEqual(f"void f_{vector:08x}(CpuState *s) {{" in generated,
+                                     vector not in omitted, "the handler must use the requested tier")
                     rc, output, fields = results[0]
                     self.assertEqual(rc, 0, output)
                     self.assertEqual(fields.get("v0"), v0, output)

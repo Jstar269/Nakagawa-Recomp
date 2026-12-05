@@ -612,7 +612,11 @@ class FunctionLowering:
             if t.link_reg is not None:
                 self.W(t.link_reg, link_value)
             self.end()
-            self.instruction(_require_delay_slot(t))
+            if t.slot_syscall is not None:
+                self.call("sr_raw_syscall", self.s, self.c32(t.slot_syscall),
+                          self.c32(t.addr + 4))
+            else:
+                self.instruction(_require_delay_slot(t))
             if t.kind == "call-computed":
                 self.checked_dispatch_call(latched, link_value)
                 then()
