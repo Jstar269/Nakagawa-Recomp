@@ -1086,29 +1086,6 @@ def _a_coroutine_switch_from_a_yield() -> tuple[int, ...]:
     return words
 
 
-def _switch_to_a_lower_stack_through_a_register() -> tuple[int, ...]:
-    """F loads the other stack's pointer into a register and moves it into $sp, below where
-    it was, then hands on to T by `j`: a $sp load in two steps.
-
-    The slot F reads is at an offset the frame walk does not know (F addresses it through a
-    copy of $sp), so the word is a loaded one. As for a `lw sp`, the move leaves F's frame
-    downwards and F owes no restore: T returns to F's caller on the stack F switched to,
-    v0 = 0x5A, v1 = _PROBE_SP - 0x60.
-    """
-    t = 0x102C
-    words = _probe_program([
-        _addiu(_SP, _SP, -0x20), _addiu(_T8, _SP, -0x40),    # 0x1010 F
-        _ori(_A1, _SP, 0), _sw(_T8, 0x10, _A1),              # 0x1018 the slot, through a copy
-        _lw(_T9, 0x10, _A1),                                 # 0x1020 load the other $sp
-        _j(t), _addu(_SP, _T9, 0),                           # 0x1024 move sp, t9 in the slot
-        _addiu(_V0, 0, 0x5A), _jr(_RA), _NOP,                # 0x102C T
-        _jal(t), _NOP,                                       # T is an entry
-    ])
-    assert len(words) == (t + 0x14 - _PROBE_BASE) // 4, "the fixture's labels moved"
-    return words
-
-
-
 def _a_jump_onto_a_resume_pc_inside_the_callee() -> tuple[int, ...]:
     """G, called by F at 0x101C, jumps through a register to F's resume PC (0x1024) with its
     own frame still allocated, the way a jump table reaches the word after a recursive call.
@@ -2222,40 +2199,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
             lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP - 0x60,
         )
 
-    def test_a_switch_through_a_register_keeps_the_stack_it_loaded(self):
-        # F moves a loaded word into $sp (`lw t9; move sp, t9`), a $sp load in two steps.
-        # Before, the frame walk and the interpreter's check (sp_load_leaves_frame) counted
-        # only `lw sp` as a load, so F owed its entry $sp and its record, or its interpreted
-        # run, raised $sp back above the switch: v1 = _PROBE_SP. Native, F interpreted and T
-        # interpreted agree.
-        for codegen_args in ((), ("--omit-aot=0x00001010",), ("--omit-aot=0x0000102c",)):
-            with self.subTest(omitted=codegen_args):
-                _generated, results = self._probe(
-                    _switch_to_a_lower_stack_through_a_register(), (0,),
-                    codegen_args=codegen_args)
-                rc, output, fields = results[0]
-                self.assertEqual(rc, 0, output)
-                self.assertEqual(fields.get("v0"), 0x5A, output)
-                self.assertEqual(fields.get("v1"), _PROBE_SP - 0x60, output)
-        # K3: the walk counts only `lw sp` as a load of $sp.
-        self._assert_mutant_fails(
-            "K3-a-move-of-a-loaded-word-is-not-a-sp-load",
-            _switch_to_a_lower_stack_through_a_register(), (0,),
-            {"codegen.py": ("(w >> 26 == 0x23 and rt(w) == 29 or _moves_into_sp(w))",
-                            "(w >> 26 == 0x23 and rt(w) == 29)")},
-            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP - 0x60,
-        )
-        # K4: the interpreter counts only `lw sp` as a load of $sp.
-        self._assert_mutant_fails(
-            "K4-an-interpreted-move-of-a-loaded-word-is-not-a-sp-load",
-            _switch_to_a_lower_stack_through_a_register(), (0,),
-            {"guest_interp.c": (
-                "    return dest == 29u && source != 0u && source != 29u && "
-                "(words->mask >> source & 1u) != 0u;",
-                "    (void)dest; (void)source; return 0;")},
-            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP - 0x60,
-            codegen_args=("--omit-aot=0x00001010",),
-        )
+    # A move of a loaded word into $sp (the two-step $sp load) is tested in a module of its
+    # own, built on this module's probe, which keeps this one inside its time limit.
 
     def test_a_jump_onto_a_resume_pc_inside_the_callee_is_no_return(self):
         # G jumps through a register to F's resume PC with its own frame still allocated:
@@ -2263,7 +2208,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # call's return (sr_aot_return_boundary_capture_tail_return), so the word runs inside
         # G and G returns normally: v0 = 2, v1 = _PROBE_SP, native and F interpreted. With G
         # interpreted, the interpreter's own call boundary takes any arrival at the resume PC
-        # as the return whatever $sp is, so that tier is not covered here.
+        # as the return whatever $sp is, so that tier is not covered here (#3730).
         for codegen_args in ((), ("--omit-aot=0x00001010",)):
             with self.subTest(omitted=codegen_args):
                 _generated, results = self._probe(
