@@ -11,6 +11,9 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+#include "../platform/n3ds/lite_log.h"
+#endif
 #include "ge_scene.h"
 #include "cheats.h"            /* the cheats' end-of-run counts at sceKernelExitGame (#2639) */
 
@@ -1606,8 +1609,23 @@ static uint32_t h_LoadExecForUser_362A956B(CpuState *s) {
     return 0;
 }
 
+#ifdef SR_LITE_COMPACT_MEMORY
+/* Diagnostics may see an SP or PC at the end of a guest window. A missing
+ * word is printable even though executing a guest read there would stop. */
+static void exit_print_word(uint32_t base, uint32_t offset) {
+    uint32_t address, word;
+    if (sr_size_add_ok(base, offset, &address) && sr_guest_copy_in(&word, address, sizeof word))
+        fprintf(stderr, "%08x", word);
+    else
+        fputs("<unmapped>", stderr);
+}
+#endif
+
 /* sceKernelExitGame terminates the guest process in thread and interrupt contexts. */
 static uint32_t h_ExitGame(CpuState *s) {
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+    nk_lite_exit_reason("sceKernelExitGame", 0);
+#endif
     sched_auto_load_quit();
     /* sceKernelExitGame takes no argument (PSPSDK psploadexec.h declares
      * `void sceKernelExitGame(void)`; PPSSPP registers NID 0x05572a5f with the
@@ -1626,7 +1644,12 @@ static uint32_t h_ExitGame(CpuState *s) {
     fprintf(stderr, "  stack[%08x..%08x]:", s->r[29], s->r[29] + 0x3cu);
     for (uint32_t off = 0; off < 0x40; off += 4) {
         if ((off & 0x0f) == 0) fprintf(stderr, "\n    +%02x:", off);
+#ifdef SR_LITE_COMPACT_MEMORY
+        fputc(' ', stderr);
+        exit_print_word(s->r[29], off);
+#else
         fprintf(stderr, " %08x", MEM_R32(s->r[29] + off));
+#endif
     }
     fputc('\n', stderr);
     fflush(stderr);
@@ -1658,14 +1681,29 @@ static uint32_t h_ExitGame(CpuState *s) {
          * different CpuState ABI instead of misreading them:
          * "SRCD", format, ABI version, sizeof(CpuState), stack base, stack bytes. */
         uint32_t sp_base = s->r[29] & 0xFFFF0000u;
+#ifdef SR_LITE_COMPACT_MEMORY
+        uint32_t stack_len = sr_guest_span_prefix(sp_base, 0x10000u);
+#else
         uint32_t stack_len = sr_inrange(sp_base) ? 0x10000u : 0u;
+#endif
         uint32_t hdr[6] = { 0x44435253u, 1u, SR_CPUSTATE_ABI_VERSION,
                             (uint32_t)sizeof(CpuState), sp_base, stack_len };
         fwrite(hdr, 1, sizeof hdr, f_dump);
         fwrite(s, 1, sizeof(CpuState), f_dump);
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* A swizzled view is contiguous in guest order only within each run. */
+        for (uint32_t pos = 0; pos < stack_len; ) {
+            uint32_t addr = sp_base + pos;
+            uint32_t run = sr_guest_host_run(addr, stack_len - pos);
+            sr_guest_vram_read_prepare_bytes(addr, run);
+            if (fwrite(SR_HOST(addr), 1, run, f_dump) != run) break;
+            pos += run;
+        }
+#else
         if (stack_len) {
             fwrite(SR_HOST(sp_base), 1, stack_len, f_dump);
         }
+#endif
         fclose(f_dump);
     }
     FILE *f_flag = sr_flag_path ? sr_fopen_utf8(sr_flag_path, L"w") : NULL;
@@ -1684,8 +1722,16 @@ static uint32_t h_ExitGame(CpuState *s) {
          * window disappears. */
         fprintf(stderr, "  pc=0x%08x ra=0x%08x sp=0x%08x gp=0x%08x v0=0x%08x a0=0x%08x a1=0x%08x\n",
                 s->pc, s->r[31], s->r[29], s->r[28], s->r[2], s->r[4], s->r[5]);
+#ifdef SR_LITE_COMPACT_MEMORY
+        fputs("  insn[vblank-cb-begin]=", stderr);
+        exit_print_word(s->pc, 0u);
+        fputs(" insn[vblank-cb-next]=", stderr);
+        exit_print_word(s->pc, 4u);
+        fputc('\n', stderr);
+#else
         fprintf(stderr, "  insn[vblank-cb-begin]=0x%08x insn[vblank-cb-next]=0x%08x\n",
                 s->pc ? MEM_R32(s->pc) : 0, s->pc ? MEM_R32(s->pc + 4) : 0);
+#endif
         fflush(stderr);
         exit(code);
     }

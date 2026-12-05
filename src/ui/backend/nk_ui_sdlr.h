@@ -62,7 +62,11 @@ void nk_ui_sdlr_reset(NkUiSdlr *renderer);
    NK_UI_CUSTOM_IMAGE commands draw the image's texture, uploaded on first use
    and cached by NkUiImage.serial (least recently drawn goes first); an image
    whose texture cannot be made is left out and counted, not an error. Other
-   custom commands are skipped and counted in NkUiSdlrStats.custom_skipped. */
+   custom commands are skipped and counted in NkUiSdlrStats.custom_skipped.
+   On SDL's software renderer, a box that exceeds the scaler's dimension or
+   temporary surface budget is sampled at the visible pixel centers and
+   copied one-to-one. Other boxes use SDL's original draw and filtering.
+   A box entirely outside the viewport is skipped. */
 bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
 
 typedef struct {
@@ -82,6 +86,18 @@ typedef struct {
 } NkUiSdlrStats;
 
 void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out);
+
+/* The draw arithmetic below needs no SDL, so it is defined in every build, and is
+   exposed so a test can check it directly. */
+
+/* The size an image is uploaded at for a draw with `bounds` (x0, y0, x1, y1): its
+   own, or, when the box shrinks it by more than a quarter, the box's size on each
+   shrinking axis (area-averaged on the CPU first, since SDL_Renderer has no
+   mipmaps). An axis drawn larger keeps the image's own size. The box is measured
+   in 64 bits, so a side past INT_MAX / 5 compares without overflowing. False for an
+   empty box or an image side of 0 or past INT_MAX. */
+bool nk_ui_sdlr_image_upload_size(uint32_t image_w, uint32_t image_h, const int bounds[4],
+                                  int *out_w, int *out_h);
 
 /* ---- SDL3_ttf text backend (src/ui/nk_ui_ttf.c) ---- */
 

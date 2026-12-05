@@ -1349,6 +1349,10 @@ struct PlayerApp {
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
     char drop_notice[256];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
+    /* What a start that opens the launcher ignored on its command line (an unknown option, or a
+     * file handed to the program, by its file name only), for the whole run, or an empty string
+     * (player_cli_notice in main.c). Shown on the Library screen with the notices above. */
+    char cli_notice[640];
 
     /* Window & layout metrics */
     int window_width;
@@ -1745,7 +1749,7 @@ typedef struct {
     const char *title_name;
     const char *disc_id;
     const char *disc_version;
-    const char *version;      /* "v0.0.3 (commit 3efc890)" */
+    const char *version;      /* "v0.0.4 (commit 3efc890)" */
     const char *platform;     /* player_platform_name() */
     const char *problem;      /* the named boundary or stop code; "" from a title page */
 } PlayerReportFacts;

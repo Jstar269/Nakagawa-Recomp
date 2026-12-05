@@ -373,6 +373,24 @@ go on decides the transition:
   reports it again, rebuilds the swapchain. When that rebuild finds the window minimized (a 0x0
   surface) or the surface query fails, the old swapchain stays and the next acquire rebuilds it;
   the frame was presented and the renderer goes on.
+- The swapchain is made with the identity pre-transform whenever the surface offers it
+  (`sdl3vk_pick_swap_transform`), at the window's own orientation: a surface that reports a 90 or
+  270 degree transform (Android with the phone turned to landscape) may give its extent in the
+  display's native orientation (a phone's driver) or the window's (the emulator's), so the extent
+  is swapped when its orientation differs from SDL's window size, and the compositor rotates the
+  finished image. On Android a new window pixel size or display orientation from SDL also rebuilds
+  the swapchain at the next present or pause-overlay query, for drivers that report neither
+  suboptimal nor out of date. The picture is letterboxed upright in that image and is never
+  pre-rotated, so creating the swapchain with the surface's own transform, as before, showed it on
+  its side and stretched. Android reports a swapchain whose transform differs from the display's as
+  suboptimal on every frame; when the compositor rotates by design, such a result rebuilds only if
+  the extent the swapchain would be made with (`sdl3vk_swap_extent`, clamped to the surface's image
+  extent limits as the swapchain's own is) differs from the one it has. The decisions are the pure
+  functions `sdl3vk_swap_extent`, `sdl3vk_suboptimal_needs_rebuild` and
+  `sdl3vk_resize_rebuild_due`, which `tests/native/gpu_capture_selftest.c` drives, and the
+  lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
+  line on stderr (surface extent, transform, the transform it was created with) is printed on
+  Android; elsewhere only for a surface whose transform is not the identity.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why
@@ -698,8 +716,10 @@ presents and compare with the rule.
   saved and how long pipeline creation took.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
-  if the layer is requested but missing). See `docs/DEBUGGING.md` for FBSNAP/FBDUMP capture
-  controls.
+  if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
+  reported an error, and runs selected legs under it with synchronization validation by itself
+  (`--validation`). See `docs/DEBUGGING.md` (Quick recipes) for that run and for FBSNAP/FBDUMP
+  capture controls.
 
 ## PSP/GE semantics that MUST carry over (hard-won, see ge.c comments)
 

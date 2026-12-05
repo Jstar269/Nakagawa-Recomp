@@ -218,6 +218,13 @@
         "player"
       ]
     },
+    "DISC_PATH_IS_DEVICE": {
+      "stage": "inspect",
+      "in": [
+        "disc",
+        "player"
+      ]
+    },
     "EXECUTABLE_UNSUPPORTED": {
       "stage": "inspect",
       "in": [
@@ -534,6 +541,12 @@
       ]
     },
     "PLAYER_START_FAILED": {
+      "stage": "import",
+      "in": [
+        "staging"
+      ]
+    },
+    "PREPARATION_BUSY": {
       "stage": "import",
       "in": [
         "staging"

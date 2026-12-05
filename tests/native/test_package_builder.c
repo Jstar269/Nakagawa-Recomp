@@ -432,18 +432,31 @@ static void route_pause_ms(int ms) {
  * interpreter and the CLI through the player's own lookups, start the build
  * through the player's own session, and report the state the UI would show.
  * Nothing here is stubbed -- nk_cli.py build-package runs the production
- * analysis, codegen and compile. */
+ * analysis, codegen and compile. A release zip's prereqs/ beside install_root
+ * outranks PATH and is refused by name when damaged, as in
+ * player_app_start_package_build (#3458). */
 static int run_build_package_route(const char *install_root,
                                    const char *user_data_root,
                                    const char *disc_id,
                                    const char *log_dir) {
+    char cli_path[NK_MAX_PATH];
+    bool have_cli = package_builder_find_cli(install_root, cli_path, sizeof(cli_path));
+    PackageBundledTools bundled;
+    PackageBundleStatus bundle = have_cli ?
+        package_builder_resolve_bundled_tools(install_root, cli_path, &bundled) : PACKAGE_BUNDLE_ABSENT;
+    if (bundle == PACKAGE_BUNDLE_INVALID) {
+        printf("PACKAGE_BUILD_ROUTE status=FAIL reason=bundle-invalid\n");
+        printf("PACKAGE_BUILD_ROUTE boundary=%s\n", bundled.error);
+        return 2;
+    }
     char python_path[NK_MAX_PATH];
-    if (!package_builder_find_python(python_path, sizeof(python_path))) {
+    if (bundle == PACKAGE_BUNDLE_VALID) {
+        snprintf(python_path, sizeof(python_path), "%s", bundled.python_path);
+    } else if (!package_builder_find_python(python_path, sizeof(python_path))) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=python-not-found\n");
         return 2;
     }
-    char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_cli(install_root, cli_path, sizeof(cli_path))) {
+    if (!have_cli) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=cli-not-found\n");
         return 2;
     }
@@ -452,6 +465,10 @@ static int run_build_package_route(const char *install_root,
 
     PackageBuildSession session;
     package_builder_init_session(&session, disc_id, "Player Package Route");
+    if (bundle == PACKAGE_BUNDLE_VALID) {
+        snprintf(session.prerequisites_root, sizeof(session.prerequisites_root), "%s", bundled.root);
+        printf("PACKAGE_BUILD_ROUTE bundle=%s\n", bundled.root);
+    }
     if (package_builder_start(&session, python_path, cli_path, user_data_root, log_dir) != NK_OK) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=spawn-failed\n");
         printf("PACKAGE_BUILD_ROUTE boundary=%s\n", session.failure_boundary);

@@ -53,9 +53,13 @@
 #include <process.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__) && !defined(F_GETPIPE_SZ)
+#define F_GETPIPE_SZ 1032 /* F_LINUX_SPECIFIC_BASE + 8, which glibc shows only to _GNU_SOURCE */
+#endif
 #endif
 
 /* The selftest seams of videorec.h; the Makefile defines this too. */
@@ -643,12 +647,23 @@ static void test_ffmpeg(const char *root) {
  * with "-hide_banner" first (as the recorder starts FFmpeg), it acts as the encoder (input "-")
  * or the muxer (input files) as NK_VIDEOREC_FAKE_FFMPEG says, for example "enc=ok;mux=crash":
  *   enc=ok       read every frame and store the raw bytes in the output file
- *   enc=slow:MS  the same, sleeping MS milliseconds after each frame (a stalled encoder)
+ *   enc=slow:MS  the same, stalling MS milliseconds inside each frame (a stalled encoder)
  *   enc=fail     exit 3 without reading     enc=dead  exit 0 without reading
  *   mux=ok       copy the first input to the output     mux=fail  exit 1
  *   mux=crash    die as a crash does: on Windows exit code 0xC0000005 (negative as an int)
  * display_smoke/generate.py starts the recorder with enc=slow to prove that a stalled encoder
- * leaves the guest timeline as it was. */
+ * leaves the guest timeline as it was.
+ *
+ * enc=slow stalls once each frame's first byte has arrived, so every stall falls inside the
+ * recorder's write of that frame however fast or slow the host makes the frames (#3481): a stall
+ * between frames is felt only by a recorder that is already waiting, so whether one was felt
+ * depended on the host's load. The byte is read unbuffered, so the rest of the frame is still the
+ * recorder's to write. Where that rest is more than the pipe holds (Linux, whose 64 KiB pipe is
+ * smaller than a frame), the recorder cannot finish the write before the stall ends: that stall
+ * held it. With NK_VIDEOREC_FAKE_STALLS naming a file, the encoder writes there
+ * "stalls=N held=N stalled_us=N": its stalls, the ones that held the recorder, and their time on
+ * the monotonic clock the recorder's encoder_write_ms also reads. On Windows the recorder sizes the
+ * pipe to about two frames, so a write can finish while the encoder stalls and held stays 0. */
 
 
 static void sleep_ms(unsigned ms) {
@@ -657,6 +672,32 @@ static void sleep_ms(unsigned ms) {
 #else
     struct timespec ts = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
     nanosleep(&ts, NULL);
+#endif
+}
+
+/* The monotonic clock videorec.c's encoder_write_ms reads (vr_now_us). */
+static uint64_t fake_now_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER c;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    uint64_t f = (uint64_t)freq.QuadPart, t = (uint64_t)c.QuadPart;
+    return t / f * 1000000u + t % f * 1000000u / f;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+#endif
+}
+
+/* How many bytes the pipe on stdin holds, or 0 where that cannot be read. */
+static size_t fake_stdin_pipe_bytes(void) {
+#if defined(F_GETPIPE_SZ)
+    int n = fcntl(0, F_GETPIPE_SZ);
+    return n > 0 ? (size_t)n : 0u;
+#else
+    return 0u;
 #endif
 }
 
@@ -741,14 +782,36 @@ static int fake_ffmpeg(int argc, char **argv) {
     size_t frame = encoder && w && h ? (size_t)w * h * 4u : (size_t)1u << 16;
     uint8_t *buf = (uint8_t *)malloc(frame);
     if (!buf) return 4;
+    int stall = encoder && slow_ms;
+    if (stall && setvbuf(in, NULL, _IONBF, 0) != 0) return 4;
+    size_t pipe_bytes = stall ? fake_stdin_pipe_bytes() : 0u;
+    uint64_t stalls = 0, held = 0, stalled_us = 0;
     for (;;) {
-        size_t got = fread(buf, 1, frame, in);
+        size_t got = 0;
+        if (stall) {
+            int first = getc(in);
+            if (first == EOF) break;
+            buf[got++] = (uint8_t)first;
+            uint64_t t0 = fake_now_us();
+            sleep_ms(slow_ms);
+            stalled_us += fake_now_us() - t0;
+            stalls++;
+            if (pipe_bytes && frame - got > pipe_bytes) held++;
+        }
+        got += fread(buf + got, 1, frame - got, in);
         if (got && fwrite(buf, 1, got, o) != got) return 5;
         if (got < frame) break;
-        if (slow_ms) sleep_ms(slow_ms);
     }
     free(buf);
     if (!encoder) fclose(in);
+    const char *report = stall ? getenv("NK_VIDEOREC_FAKE_STALLS") : NULL;
+    if (report && *report) {
+        FILE *r = fopen(report, "w");
+        if (!r) return 5;
+        int wrote = fprintf(r, "stalls=%llu held=%llu stalled_us=%llu\n", (unsigned long long)stalls,
+                            (unsigned long long)held, (unsigned long long)stalled_us) > 0;
+        if (fclose(r) != 0 || !wrote) return 5;
+    }
     return fclose(o) == 0 ? 0 : 5;
 }
 
@@ -1163,6 +1226,52 @@ static void test_encoder_failures(const char *root, const char *self) {
     }
     set_env("SR_VIDEOREC_FFMPEG", NULL);
     set_env("NK_VIDEOREC_FAKE_FFMPEG", NULL);
+}
+
+/* The stalled encoder display_smoke/generate.py records through (#3481): one stall inside every
+ * frame, each at least as long as asked. With frames larger than a Linux pipe each stall held the
+ * recorder in that frame's write, so encoder_write_ms covers the stalls' time on any host load. */
+static void test_stalled_encoder(const char *root, const char *self) {
+    enum { SW = 320, SH = 240, FRAMES = 6, STALL_MS = 5 };
+    static uint32_t px[SW * SH];
+    int16_t tone[735 * 2] = { 0 };
+    char dir[600], report[700], text[4096];
+    snprintf(dir, sizeof dir, "%s/enc-slow", root);
+    snprintf(report, sizeof report, "%s/enc-slow-stalls.txt", root);
+    (void)remove(report);
+    set_env("SR_VIDEOREC_FFMPEG", self);
+    set_env("NK_VIDEOREC_FAKE_FFMPEG", "enc=slow:5;mux=ok");
+    set_env("NK_VIDEOREC_FAKE_STALLS", report);
+    CHECK(sr_videorec_test_start(dir, "ffv1"), "a recording through a stalled encoder starts");
+    for (uint32_t v = 1; v <= FRAMES; v++) {
+        for (uint32_t i = 0; i < SW * SH; i++) px[i] = 0x00203040u + v;
+        sr_videorec_frame(px, SW, SH, SW * 4u, SR_CAP_ORDER_BGRX);
+        sr_videorec_vblank(v, vtime(v));
+        sr_videorec_audio(0, tone, 735, 0x8000, 0x8000, vtime(v));
+    }
+    CHECK(sr_videorec_finish() == 1, "and finishes PASS");
+    CHECK(record_says(dir, "PASS", NULL), "record.json says PASS");
+    unsigned long long stalls = 0, held = 0, stalled_us = 0, write_ms = 0;
+    FILE *f = fopen(report, "r");
+    int fields = f ? fscanf(f, "stalls=%llu held=%llu stalled_us=%llu", &stalls, &held, &stalled_us) : 0;
+    if (f) fclose(f);
+    CHECK(fields == 3, "the stalled encoder reports its stalls");
+    CHECK(stalls == FRAMES, "one stall inside every frame");
+    CHECK(stalled_us >= (unsigned long long)FRAMES * STALL_MS * 1000u, "each lasting the stall asked for");
+    read_record_text(dir, text, sizeof text);
+    const char *w = strstr(text, "\"encoder_write_ms\": ");
+    CHECK(w && sscanf(w, "\"encoder_write_ms\": %llu", &write_ms) == 1, "record.json gives encoder_write_ms");
+#ifdef __linux__
+    CHECK(held == FRAMES, "each stall held the recorder in a frame write larger than the pipe");
+    CHECK(write_ms >= stalled_us / 1000u, "so the recorder's writes took at least the stalls' time");
+#else
+    CHECK(held == 0 || held == FRAMES, "a stall holds the recorder in every frame or in none");
+    if (held) CHECK(write_ms >= stalled_us / 1000u, "a held recorder's writes took at least the stalls' time");
+#endif
+    set_env("SR_VIDEOREC_FFMPEG", NULL);
+    set_env("NK_VIDEOREC_FAKE_FFMPEG", NULL);
+    set_env("NK_VIDEOREC_FAKE_STALLS", NULL);
+    (void)remove(report);
 }
 
 /* A directory is not an encoder. SR_VIDEOREC_FFMPEG naming one refuses the recording with the
@@ -1581,6 +1690,7 @@ int main(int argc, char **argv) {
      * above, and nothing runs an unresolved path. */
     if (have_self) {
         test_encoder_failures(root, self);
+        test_stalled_encoder(root, self);
         test_ffmpeg_directory(root, self);
 #ifdef _WIN32
         test_ansi_folder(root, self);

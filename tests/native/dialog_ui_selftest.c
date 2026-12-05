@@ -14,6 +14,9 @@
  * failure counters and the units() helper. Modified for Nakagawa Recomp, November 2026: every
  * case is new here.
  */
+#ifndef SR_DIALOG_UI_SELFTEST
+#define SR_DIALOG_UI_SELFTEST 1
+#endif
 #include "dialog_ui.h"
 
 #include <stdio.h>
@@ -274,6 +277,78 @@ static void test_session(void) {
     CHECK(sr_dialog_ui_msg_open(units("Again?"), 0, 0u, 0x10u, 0) == 1, "session: the next dialog opens");
     sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
     CHECK(sr_msgdialog_overlay_poll() == 2, "session: the cancel rule is the open dialog's, not the last one's");
+
+    /* A failed draw abandons any open dialog at once and keeps later dialogs from opening (#3507). */
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(!sr_dialog_ui_draw_failed(), "session: draw-failed starts clear");
+    CHECK(sr_dialog_ui_msg_open(units("No cancel"), 0, 0u, 0x10u, 1) == 1 && sr_dialog_ui_active(),
+          "session: no-cancel message dialog opens before draw failure");
+    sr_dialog_ui_drawn(1);
+    CHECK(sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
+          "session: a successful draw leaves the dialog open");
+    sr_dialog_ui_drawn(0);
+    CHECK(!sr_dialog_ui_active() && !sr_msgdialog_overlay_active() && sr_dialog_ui_draw_failed() &&
+              sr_msgdialog_overlay_poll() == 0,
+          "session: a failed draw abandons the open message dialog and latches draw_failed");
+    CHECK(sr_dialog_ui_msg_open(units("Later"), 0, 0u, 0u, 0) == 0 && !sr_dialog_ui_active(),
+          "session: after a failed draw a later message dialog does not open");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 0 &&
+              !sr_dialog_ui_active(),
+          "session: after a failed draw a later save list does not open");
+
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_DELETE, s_rows, 3, 0) == 1 &&
+              sr_savelist_overlay_active(),
+          "session: save list opens after draw-failed reset");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM,
+          "session: save list enters confirm prompt");
+    sr_dialog_ui_drawn(0);
+    CHECK(!sr_dialog_ui_active() && !sr_savelist_overlay_active() && sr_dialog_ui_draw_failed() &&
+              sr_savelist_overlay_poll(name, sizeof name) == 0,
+          "session: a failed draw abandons a save list even while its confirm prompt is up");
+
+    /* A burst of keys (Select, Left, Select) before the confirmation frame was ever presented
+     * must not commit CHOSEN: a subsequent draw failure must still abandon it (#3507). */
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_DELETE, s_rows, 3, 0) == 1,
+          "session: LISTDELETE opens for unshown-confirm burst test");
+    sr_dialog_ui_drawn(1); /* presents OPEN, not CONFIRM */
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_savelist_overlay_active() &&
+              sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+              sr_savelist_overlay_view()->confirm.cursor == 1,
+          "session: Select/Left/Select before confirm presentation stays on CONFIRM/No");
+    sr_dialog_ui_drawn(0);
+    CHECK(!sr_savelist_overlay_active() && sr_dialog_ui_draw_failed() &&
+              sr_savelist_overlay_poll(name, sizeof name) == 0,
+          "session: draw failure after unshown-confirm burst abandons list with no choice");
+
+    /* Once the current confirmation IS presented, Yes is accepted; backing out with Cancel resets
+     * presentation state so a fresh confirmation requires its own presentation. */
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_DELETE, s_rows, 3, 0) == 1,
+          "session: LISTDELETE opens for presented-confirm test");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_drawn(1); /* presents CONFIRM #1 */
+    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); /* back to OPEN: clears confirm_shown */
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); /* CONFIRM #2 (not yet presented) */
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_savelist_overlay_active() &&
+              sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+              sr_savelist_overlay_view()->confirm.cursor == 1,
+          "session: re-entered confirmation requires its own presentation before accepting Yes");
+    sr_dialog_ui_drawn(1); /* presents CONFIRM #2 */
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(!sr_savelist_overlay_active() && sr_savelist_overlay_poll(name, sizeof name) == 1 &&
+              strcmp(name, "SLOT1") == 0,
+          "session: after confirmation is presented, Left+Select commits the row");
+
+    sr_dialog_ui_reset_draw_failed();
     sr_msgdialog_overlay_set_host(0);
 }
 

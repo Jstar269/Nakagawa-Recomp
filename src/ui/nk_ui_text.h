@@ -508,6 +508,16 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_STEAM_CHOSEN_PREFIX "Chosen: "
 #define NK_UI_EN_REMOVE_STEAM_PORTABLE_NOTE "Exit Steam first: it rewrites this list when it exits. This is a " "portable copy, so if you move its folder, choose Add to Steam here " "again to update the shortcut."
 #define NK_UI_EN_REMOVE_STEAM_EXIT_NOTE "Exit Steam first: it rewrites this list when it exits."
+#define NK_UI_EN_TITLE_CHEATS "Cheats"
+#define NK_UI_EN_TITLE_CHEATS_ON_FORMAT "Cheats (%lu on)"
+#define NK_UI_EN_REMOVE_CHEATS_HEADING "Cheats"
+#define NK_UI_EN_REMOVE_CHEATS_SWITCH_ON "Cheats: On"
+#define NK_UI_EN_REMOVE_CHEATS_SWITCH_OFF "Cheats: Off"
+#define NK_UI_EN_REMOVE_CHEATS_TURN_ON "Turn on"
+#define NK_UI_EN_REMOVE_CHEATS_TURN_OFF "Turn off"
+#define NK_UI_EN_REMOVE_CHEATS_PREVIOUS "Previous"
+#define NK_UI_EN_REMOVE_CHEATS_NEXT "Next"
+#define NK_UI_EN_REMOVE_CHEATS_PAGE_FORMAT "Cheats %lu-%lu of %lu"
 
 /* Settings, controller and form controls. */
 #define NK_UI_EN_SETTINGS_A_NEW_FOLDER "a new folder"
@@ -1111,6 +1121,21 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_COMPAT_PARTIAL "Partially works"
 #define NK_UI_EN_ADAPTER_COMPAT_NAMED_BOUNDARY "Boots to a named boundary"
 #define NK_UI_EN_ADAPTER_COMPAT_NOT_STARTED "Not started"
+#define NK_UI_EN_ADAPTER_CHEATS_ROW_ON "On"
+#define NK_UI_EN_ADAPTER_CHEATS_ROW_OFF "Off"
+#define NK_UI_EN_ADAPTER_CHEATS_ROW_CANNOT_RUN "Cannot run"
+#define NK_UI_EN_ADAPTER_CHEATS_ROW_ON_CANNOT_RUN "On, cannot run"
+#define NK_UI_EN_ADAPTER_CHEATS_ROW_REASON_FORMAT "Line %lu of the file %s."
+#define NK_UI_EN_ADAPTER_CHEATS_LEAD_OWN_FORMAT "From your file cheats/%s. A change applies the next time the game starts."
+#define NK_UI_EN_ADAPTER_CHEATS_LEAD_DATABASE "From your cheat database. A change applies the next time the game starts."
+#define NK_UI_EN_ADAPTER_CHEATS_NO_FILE_FORMAT "No cheats for this game yet. Put your own CWCheat file at cheats/%s in the user data folder, " "or get a cheat database in Settings > Online and developer options."
+#define NK_UI_EN_ADAPTER_CHEATS_EMPTY "The cheat file has no cheats for this game."
+#define NK_UI_EN_ADAPTER_CHEATS_NO_FOLDER "The user data folder could not be found, so there is no cheat list."
+#define NK_UI_EN_ADAPTER_CHEATS_NOTE_OFF "Cheats are off. Nothing here applies until you turn Cheats on."
+#define NK_UI_EN_ADAPTER_CHEATS_NOTE_NONE "Cheats are on, and no cheat is turned on for this game."
+#define NK_UI_EN_ADAPTER_CHEATS_NOTE_ON_FORMAT "Cheats on for this game: %lu. The game shows a marker while they apply."
+#define NK_UI_EN_ADAPTER_CHEATS_NOTE_ON_REFUSED_FORMAT "Cheats on for this game: %lu, and %lu more that cannot run. The game shows a marker while they apply."
+#define NK_UI_EN_ADAPTER_CHEATS_NOTE_SESSION_FILE "This session reads the cheat file named on the command line, as it is written. " "Choices made here apply to later sessions."
 
 /* In-game overlay pages (src/rt/overlay, #2953). The runtime resolves these through the
  * shared UI core it already links, never through the launcher. */

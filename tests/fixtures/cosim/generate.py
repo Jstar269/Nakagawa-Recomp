@@ -268,6 +268,17 @@ def _cell_ldst() -> list[int]:
         _i(0x25, A0, T8, 8),                # lhu   t8, 8(a0)       -> 0x0000fffe
         _i(0x23, A0, V0, 8),                # lw    v0, 8(a0)       -> half lane in word
         _i(0x23, A0, V1, 4),                # lw    v1, 4(a0)       -> byte lane in word
+        _i(0x0F, ZERO, T0, 0x4433),
+        _i(0x0D, T0, T0, 0x2211),
+        _i(0x2B, A0, T0, 16),               # seed bytes on both sides of the halfword
+        _i(0x2B, A0, T0, 20),
+        _i(0x09, A0, A1, 22),
+        _i(0x29, A1, T6, -2),               # sh    t6, -2(a1)      -> 11 22 33 44 fe ff 33 44
+        _i(0x09, A0, A2, 24),
+        _i(0x20, A2, S0, -4),               # lb    s0, -4(a2)      -> 0xfffffffe
+        _i(0x24, A2, S1, -4),               # lbu   s1, -4(a2)      -> 0x000000fe
+        _i(0x21, A2, S2, -4),               # lh    s2, -4(a2)      -> 0xfffffffe
+        _i(0x25, A2, S3, -4),               # lhu   s3, -4(a2)      -> 0x0000fffe
         JR_RA,
         NOP,
     ]
@@ -1109,6 +1120,12 @@ def _cell_imm() -> list[int]:
         _i(0x0E, T0, S5, 0x0033),           # same immediate must give the same result
         _i(0x0C, T0, T6, 0xFF0F),           # andi  t6, t0, 0xff0f   -> 0x0000ff0b
         _i(0x0E, T0, T7, 0x00FF),           # xori  t7, t0, 0x00ff   -> 0xffffff04
+        _i(0x0F, ZERO, T8, 1),               # t8 = 0x00010000
+        _i(0x0B, T8, S0, -3),               # unsigned 0x00010000 < 0xfffffffd
+        _i(0x09, ZERO, T8, -3),
+        _i(0x0B, T8, S1, -3),               # equality is false
+        _i(0x09, ZERO, T8, -1),
+        _i(0x0B, T8, S2, -3),               # unsigned 0xffffffff > 0xfffffffd
         JR_RA,
         NOP,
     ]
