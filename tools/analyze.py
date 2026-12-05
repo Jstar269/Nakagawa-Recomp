@@ -1409,6 +1409,8 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
             op = word >> 26
             funct = word & 0x3F
             rd = (word >> 11) & 0x1F
+            if word == 0x42000018:  # eret transfers through EPC and has no delay slot
+                break
             if op in (2, 3) and not _relocated_as(relocated, pc, "jump26"):
                 # Its target is not this module's code: a call (jal) continues past the delay
                 # slot like any call, a jump (j) ends the path like a tail call.
@@ -1430,6 +1432,13 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
                 covered.add(pc + 4)
                 pc += 8
                 continue
+            if op == 1:
+                continuation = _linked_branch_continuation(elf, pc, word, ranges)
+                if continuation is not None and continuation not in calls:
+                    # The reached BAL and its straight-line veneer prove this computed
+                    # target. It needs an entry for the veneer's ordinary TAIL dispatch.
+                    calls.add(continuation)
+                    new_calls.append(continuation)
             if (op == 1 and ((word >> 16) & 0x1F) in REGIMM_LINK_RT
                     and _linked_branch_is_call(elf, pc, word, ranges)):
                 # bal/bgezal/bltzal (and the likely forms) to a callable: a call wearing
@@ -1450,6 +1459,13 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
             if op == 2:  # j: tail call or local jump
                 target = jump_target(pc, word)
                 covered.add(pc + 4)
+                if not in_ranges(target, ranges) and in_ranges(target, file_exec_ranges):
+                    # A reached jump proves the same executable target as a reached jal.
+                    # Trace it as a new root so only its reached words gain ownership.
+                    if target not in calls:
+                        calls.add(target)
+                        new_calls.append(target)
+                    break
                 if in_ranges(target, ranges):
                     is_stub_target = stub and stub["addr"] <= target < stub["addr"] + stub["size"]
                     tb = elf.read_at_vaddr(target, 4)
@@ -1489,11 +1505,11 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
                 if in_ranges(target, ranges):
                     stack.append(target)
                 covered.add(pc + 4)
-                # Unconditional b (beq/beql $zero,$zero or bgez/bgezl $zero), and a `bal` that
-                # is a jump, not a call (#3585): no fall-through after the delay slot.
-                if (op in (4, 20) and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) == 0) or (
-                    op == 1 and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) in (1, 3)
-                ) or (op == 1 and _linked_branch_is_jump(elf, pc, word, ranges)):
+                # Statically taken branches and a `bal` that is a jump, not a call,
+                # have no fall-through after the delay slot.
+                if branch_kind(word) == BRANCH_UNCOND or (
+                    op == 1 and _linked_branch_is_jump(elf, pc, word, ranges)
+                ):
                     break
                 pc += 8
                 continue
@@ -1503,8 +1519,8 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
 
 def _is_hard_terminator(word):
     # True for instructions after which control never falls through to the next
-    # slot-pair: `j`, any `jr`, unlinked `jalr $zero, $rs`, or an unconditional branch idiom
-    # (`beq`/`beql $0,$0`, `bgez`/`bgezl $0`). `jal`/linked `jalr`/`bal` return, so they are NOT terminators here.
+    # slot-pair: `j`, any `jr`, unlinked `jalr $zero, $rs`, or a statically taken
+    # non-linking branch. `jal`/linked `jalr`/`bal` return, so are not terminators here.
     op = word >> 26
     if op == 2:
         return True
@@ -1515,11 +1531,7 @@ def _is_hard_terminator(word):
         if fn == 0x09 and ((word >> 11) & 0x1F) == 0:  # jalr $zero, rs
             return True
         return False
-    if op in (4, 20) and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) == 0:
-        return True
-    if op == 1 and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) in (1, 3):
-        return True
-    return False
+    return branch_kind(word) == BRANCH_UNCOND
 
 
 #: Public alias. The entry-role audit needs exactly this fall-through rule to
@@ -1660,6 +1672,11 @@ def _linked_branch_is_call(elf, source, word, ranges):
     return entry_frame_balance.linked_branch_is_call(elf, source, word, ranges)
 
 
+def _linked_branch_continuation(elf, source, word, ranges):
+    import entry_frame_balance
+    return entry_frame_balance.linked_branch_continuation(elf, source, word, ranges)
+
+
 def _linked_branch_is_jump(elf, source, word, ranges):
     # A `bal` that is no call has no fall-through (#3585); see
     # entry_frame_balance.linked_branch_is_jump, which every walker uses.
@@ -1669,7 +1686,7 @@ def _linked_branch_is_jump(elf, source, word, ranges):
 
 #: Branch edge kinds reported by :func:`direct_branch_edges`.
 BRANCH_COND = "cond"          # an ordinary two-way conditional branch
-BRANCH_UNCOND = "uncond"      # the ``b`` idiom (``beq $zero, $zero``): no fall-through
+BRANCH_UNCOND = "uncond"      # a statically taken non-linking branch: no fall-through
 BRANCH_LINK = "link"          # ``bal``/``bgezal``/...: a call, not a branch edge
 
 
@@ -1749,10 +1766,13 @@ def is_cond_branch(w):
 def branch_kind(word):
     """Classify a direct branch as conditional, unconditional, or linking."""
     op = word >> 26
-    if op == 1 and ((word >> 16) & 0x1F) in REGIMM_LINK_RT:
+    rs, rt = (word >> 21) & 0x1F, (word >> 16) & 0x1F
+    if op == 1 and rt in REGIMM_LINK_RT:
         return BRANCH_LINK
-    if (op in (4, 20) and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) == 0) or (
-        op == 1 and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) in (1, 3)
+    if (op in (4, 20) and rs == rt) or (
+        op in (6, 22) and rs == 0 and rt == 0
+    ) or (
+        op == 1 and rs == 0 and rt in (1, 3)
     ):
         return BRANCH_UNCOND
     return BRANCH_COND
@@ -1850,6 +1870,8 @@ def _defining_word(elf, start, use_addr, reg):
     A REGIMM trap writes no GPR, so reading through it would be sound, but it
     would change the answer for inputs that analyzed before; it stops the walk,
     as it always has, until a change that regenerates the library takes it."""
+    if reg == 0:
+        return None  # writes to $zero never define a value
     for addr in range(use_addr - 4, start - 4, -4):
         raw = elf.read_at_vaddr(addr, 4)
         if raw is None or len(raw) < 4:
@@ -1874,9 +1896,9 @@ def bounded_computed_goto_targets(elf, ranges):
         subu  at, at, idx        # or addu at, at, idx / addu at, idx, at
         jr    at
 
-    Every target is ``base`` minus (or plus) one value of ``x & mask``, so the
-    whole set is known statically. Each pad must be word-aligned and inside an
-    analyzer-owned range; a pad outside one, a mask naming more than
+    Every target is ``base`` minus (or plus) one value of ``x & mask``, then
+    word-aligned as a PSP ``jr`` does, so the whole set is known statically.
+    Each pad must be inside an analyzer-owned range; a pad outside one, a mask naming more than
     :data:`COMPUTED_GOTO_MAX_TARGETS` pads, or any other write to the index or
     base register between its definition and the ``jr`` leaves the goto
     unresolved (it still dispatches fail-closed at runtime). All matched words
@@ -1904,21 +1926,19 @@ def bounded_computed_goto_targets(elf, ranges):
             mask = _masked_index(elf, window, c_addr, idx_reg)
             if base is None or mask is None:
                 continue
-            values = []
+            pads = set()
+            sign = -1 if funct == 0x23 else 1
             sub = mask
             while True:
-                if sub % 4 == 0:
-                    values.append(sub)
-                if sub == 0:
+                # Clear low bits after the arithmetic: subtraction can borrow into
+                # the preceding instruction. Bound the distinct executed words.
+                pads.add((base + sign * sub) & 0xFFFFFFFC)
+                if len(pads) > COMPUTED_GOTO_MAX_TARGETS or sub == 0:
                     break
                 sub = (sub - 1) & mask
-            if len(values) > COMPUTED_GOTO_MAX_TARGETS:
+            if len(pads) > COMPUTED_GOTO_MAX_TARGETS:
                 break
-            sign = -1 if funct == 0x23 else 1
-            pads = {(base + sign * value) & 0xFFFFFFFF for value in values}
-            # A `jr` to an unaligned address raises an address error and lands nowhere, so a
-            # base that is not word-aligned names no pad at all.
-            if all((pad & 3) == 0 and in_ranges(pad, ranges) for pad in pads):
+            if all(in_ranges(pad, ranges) for pad in pads):
                 targets.update(pads)
             break
     return frozenset(targets)
@@ -1946,6 +1966,8 @@ def _materialized_address(elf, window, use_addr, reg):
 
 def _masked_index(elf, window, use_addr, reg):
     # `andi reg, src, mask`, optionally shifted by `sll reg, reg, k`.
+    if reg == 0:
+        return 0
     found = _defining_word(elf, window, use_addr, reg)
     if found is None:
         return None
@@ -1959,6 +1981,8 @@ def _masked_index(elf, window, use_addr, reg):
         f_word = found[1]
     if f_word >> 26 != 0x0C:
         return None
+    if (f_word >> 21) & 0x1F == 0:
+        return 0  # andi from $zero remains zero through an optional shift
     return ((f_word & 0xFFFF) << shift) & 0xFFFFFFFF
 
 
@@ -2760,7 +2784,16 @@ def _fill_gaps(d, pending_tail_calls):
     # Gap fill: a weak-signal address that no known function covers is an indirect-only
     # function (reached through a register the call graph could not resolve). Add it and trace
     # it, which may reveal further calls. Iterate until stable.
-    pending_gap_calls = pending_tail_calls
+    def drain_calls(work):
+        while work:
+            target = work.pop()
+            if target not in functions and callable_target(target):
+                functions.add(target)
+                work.extend(trace(target, trace_ranges_for_entry(target)))
+
+    # The final tail or weak seed can discover several generations of callees.
+    # Drain every frontier even when there is no later weak seed to flush it.
+    drain_calls(pending_tail_calls)
     changed = True
     while changed:
         changed = False
@@ -2788,13 +2821,7 @@ def _fill_gaps(d, pending_tail_calls):
                         covered.add(c + 4)
                         continue
                 functions.add(c)
-                new_calls = trace(c, ranges)
-                gap_call_batch = pending_gap_calls + new_calls
-                pending_gap_calls = []
-                for t in gap_call_batch:
-                    if t not in functions and callable_target(t):
-                        functions.add(t)
-                        pending_gap_calls.extend(trace(t, trace_ranges_for_entry(t)))
+                drain_calls(trace(c, ranges))
                 changed = True
 
 

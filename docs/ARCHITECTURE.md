@@ -709,9 +709,17 @@ target is its own link (`bal .+8`, which reads the PC) or a frame-releasing cont
 that also writes `$ra`, not a call; the analyzer, the frame walk and codegen share that one rule.
 Such a jump to a continuation that is always taken (`bal`, which is `bgezal $zero`, or `bgezall
 $zero`) has no fall-through either (#3585): the words after its delay slot are the data its target
-reads through `$ra`, not code. Only that proven role drops the fall-through; a target whose role
-the walk cannot establish is called, so the words after the slot stay code and one that does not
-decode is still refused by name (`entry_frame_balance.linked_branch_is_jump`).
+reads through `$ra`, not code. A plain `bal` also takes this path when a short, straight-line
+integer veneer proves a computed continuation at a fixed offset from the link (#3625).
+`entry_frame_balance.linked_branch_continuation` follows the link through the branch's delay
+slot and the veneer, latching the `jr` target before its slot. It admits no stack write, memory
+operation or other control transfer, and proves at most sixteen veneer words. Load-dependent
+relocations and variable-import patch sites cannot supply fixed instruction words for this proof.
+The raw `ProgramImage` view does not use this additional proof because its patch-site metadata is incomplete.
+The analyzer gives the proven continuation an entry; the veneer and its computed transfer still execute normally.
+The proof does not cover a continuation at the ordinary link. A target without either proof
+is called, so `PC+8` stays code and a word there that does not decode is still refused by name
+(`entry_frame_balance.linked_branch_is_jump`).
 A pseudo-direct `jal .+8` also reads the PC (#2574). It writes `$ra = PC+8` before executing its
 delay slot, then continues at the link without starting a nested host call. The analyzer keeps
 the next word executable and keeps any independently established entry there. An independently
@@ -751,6 +759,11 @@ drains it:
 - `sr_call_body`, for runtime direct calls;
 - the stack-census and title profile wrappers, for the bodies they wrap.
 
+In the default CPU lane, a raw syscall in a non-`$ra` `jr` delay slot runs once before the
+TAIL record (#3790). The register target is latched and checked before the syscall, which may
+change that register. The C and LLVM backends retain the same transfer and live stack. The LLE
+lane keeps its existing delay-slot exception path.
+
 Each drained body may record the next transfer, so a loop of tail transfers runs in constant host
 stack. A transfer to a computed target is one dispatch (`dispatch_tail_step`). That dispatch runs
 the direct transfers that follow it and handles the exception and ERET flow they raise. It hands
@@ -774,8 +787,9 @@ The slot is never live across a yield, syscall, dispatch entry or unwind; each o
 live transfer with a named `TAIL_TRANSFER_FAULT`.
 
 **What a body owns.** A body owns exactly the words its entry can run. `j`, `jr`, `jalr $zero`,
-the `b` idiom (`beq $zero, $zero`, which the analyzer's CFG also gives no fall-through) and a `bal`
-that is a jump, not a call (#3585), end a straight line after their delay slot, so the words after
+a statically taken non-linking branch (`beq`/`beql` with equal registers, `blez`/`blezl $zero`,
+or `bgez`/`bgezl $zero`; #3629) and a `bal` that is a jump, not a call (#3585),
+end a straight line after their delay slot, so the words after
 it belong to the body only when another edge reaches them (#1730). Walking on past `b` used to copy the next function into every body that
 reached it: on one compilation disc a module of about 100,000 instructions became 2 GB of C. A
 branch may also land on the delay slot of such a transfer; on that path the slot is an ordinary

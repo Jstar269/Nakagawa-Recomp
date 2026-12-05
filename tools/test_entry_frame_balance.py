@@ -3,8 +3,8 @@
 
 """Structural entry-role classification regressions (issue #51).
 
-Every fixture here is an owned synthetic MIPS word image -- no title bytes and
-no ELF container -- so the cases run host-neutral and in CI.  They cover the
+Every fixture here is an owned synthetic MIPS word image or a small synthetic
+ELF container -- no title bytes -- so the cases run host-neutral and in CI. They cover the
 entry shapes a single ``known`` set conflates: interior epilogues, adjacent
 functions, address-taken leaves, shared tails reached from several owners,
 jump-table landing pads, and ordinary ``jalr`` targets.
@@ -2146,6 +2146,260 @@ class LinkedBranchCallTests(unittest.TestCase):
             efb.linked_target_role(elf, self.TAIL, [(self.TAIL, self.TAIL + 8)]),
             efb.INDETERMINATE,
         )
+
+    def test_bal_veneer_proves_only_a_link_relative_non_ra_jump(self):
+        source, target, continuation = 0x1004, 0x1018, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: NOP,
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
+        }
+        ranges = [(0x1000, 0x1024)]
+        proof = efb.linked_branch_continuation
+        self.assertEqual(proof(WordImage(words), source, word, ranges), continuation)
+        self.assertFalse(efb.linked_branch_is_call(WordImage(words), source, word, ranges))
+        self.assertTrue(efb.linked_branch_is_jump(WordImage(words), source, word, ranges))
+        # The target is read before the JR slot, including when that slot writes it.
+        changed = {**words, target + 8: addiu(8, 0, 0)}
+        self.assertEqual(proof(WordImage(changed), source, word, ranges), continuation)
+        # The branch slot runs after its link write, so its RA adjustment affects the target.
+        changed = {**words, source + 4: addiu(RA, RA, 4), target: addiu(8, RA, 0)}
+        self.assertEqual(proof(WordImage(changed), source, word, ranges), continuation)
+        # Low bits are discarded after the 32-bit addition, as at a real JR transfer.
+        changed = {**words, target: addiu(8, RA, 7)}
+        self.assertEqual(proof(WordImage(changed), source, word, ranges), continuation)
+
+    def test_bal_veneer_unknown_and_ordinary_returns_remain_calls(self):
+        source, target, continuation = 0x1004, 0x1018, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: NOP,
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
+        }
+        ranges = [(0x1000, 0x1024)]
+        cases = (
+            ("ordinary PC+8 return", {target: addiu(8, RA, 0)}),
+            ("register return", {target: addu(8, 4, 0)}),
+            ("loaded target", {target: lw(8, 4, 0)}),
+            ("overwritten link in branch slot", {source + 4: addu(RA, 4, 0)}),
+            ("zero destination cannot define the jump", {target: addiu(0, RA, 4)}),
+            ("stack write", {target + 8: addiu(SP, SP, 4)}),
+            ("control in jump slot", {target + 8: jr(RA)}),
+            ("reserved JR encoding", {target + 4: jr(8) | 0x40}),
+            ("unreadable jump slot", {target + 8: None}),
+            ("unreadable continuation", {continuation: None}),
+            ("continuation outside ranges", {target: addiu(8, RA, 0x100)}),
+        )
+        for name, changes in cases:
+            with self.subTest(name):
+                changed = {addr: value for addr, value in {**words, **changes}.items()
+                           if value is not None}
+                elf = WordImage(changed)
+                self.assertIsNone(efb.linked_branch_continuation(elf, source, word, ranges))
+                self.assertTrue(efb.linked_branch_is_call(elf, source, word, ranges))
+                self.assertFalse(efb.linked_branch_is_jump(elf, source, word, ranges))
+        for selector, reg in ((0x11, A0), (0x10, 0), (0x13, 0)):
+            with self.subTest(selector=selector, reg=reg):
+                conditional = regimm_link(selector, reg, source, target)
+                elf = WordImage({**words, source: conditional})
+                self.assertIsNone(efb.linked_branch_continuation(
+                    elf, source, conditional, ranges))
+        self.assertIsNone(efb.linked_branch_continuation(
+            WordImage(words), source, word, ranges, limit=1))
+
+    def test_bal_veneer_tracks_register_moves_and_signed_offsets(self):
+        source, target, continuation = 0x1004, 0x1020, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: NOP,
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 8), target + 4: addu(10, 8, 0),
+            target + 8: addiu(10, 10, -4), target + 12: jr(10),
+            target + 16: addu(RA, 9, 0),
+        }
+        self.assertEqual(efb.linked_branch_continuation(
+            WordImage(words), source, word, [(0x1000, 0x1034)]), continuation)
+
+    def test_bal_veneer_requires_fixed_instruction_words_at_every_step(self):
+        source, target, continuation = 0x1004, 0x1018, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: addiu(RA, RA, 0),
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
+        }
+        ranges = [(0x1000, 0x1024)]
+        consumed = (source, source + 4, target, target + 4, target + 8)
+        for address in consumed:
+            for displacement in range(-3, 4):
+                with self.subTest(address=address, displacement=displacement):
+                    elf = WordImage(words)
+                    elf.base = 0
+                    elf.relocated_words = {address + displacement: "lo16"}
+                    self.assertIsNone(efb.linked_branch_continuation(elf, source, word, ranges))
+                    self.assertTrue(efb.linked_branch_is_call(elf, source, word, ranges))
+                    self.assertFalse(efb.linked_branch_is_jump(elf, source, word, ranges))
+        # A concrete nonzero load base already supplied the words read by the proof.
+        base = 0x08800000
+        elf = WordImage({address + base: value for address, value in words.items()})
+        elf.base = base
+        elf.relocated_words = {target + base: "lo16"}
+        self.assertEqual(efb.linked_branch_continuation(
+            elf, source + base, word, [(lo + base, hi + base) for lo, hi in ranges]),
+            continuation + base)
+        # Relocations away from the consumed instructions cannot change the proof.
+        elf = WordImage(words)
+        elf.base = 0
+        elf.relocated_words = {continuation: "word32"}
+        self.assertEqual(efb.linked_branch_continuation(elf, source, word, ranges), continuation)
+
+    def test_bal_veneer_variable_import_words_are_dynamic_at_every_base(self):
+        from imports import VariableImport
+
+        source, target, continuation = 0x1004, 0x1018, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: addiu(RA, RA, 0),
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
+        }
+        consumed = (source, source + 4, target, target + 4, target + 8)
+        for base in (0, 0x08800000):
+            for address in consumed:
+                for kind in ("lo16", "hi16", "word32"):
+                    with self.subTest(base=base, address=address, kind=kind):
+                        elf = WordImage({pc + base: value for pc, value in words.items()})
+                        elf.base = base
+                        found = (VariableImport("Synthetic", 1, ((kind, address + base),)),)
+                        with unittest.mock.patch.object(elf, "sec", return_value={"addr": base}), \
+                                unittest.mock.patch("imports.variable_imports", return_value=found) as parse:
+                            ranges = [(0x1000 + base, 0x1024 + base)]
+                            self.assertIsNone(efb.linked_branch_continuation(
+                                elf, source + base, word, ranges))
+                            self.assertTrue(efb.linked_branch_is_call(elf, source + base, word, ranges))
+                            self.assertFalse(efb.linked_branch_is_jump(elf, source + base, word, ranges))
+                            self.assertEqual(parse.call_count, 1, "parse immutable image metadata once")
+
+    def test_bal_veneer_malformed_variable_imports_keep_the_named_boundary(self):
+        from imports import ImportTableError
+
+        source, target = 0x1004, 0x1018
+        word = regimm_link(0x11, 0, source, target)
+        elf = WordImage({source: word, source + 4: NOP, 0x1010: jr(RA),
+                         target: addiu(8, RA, 4), target + 4: jr(8), target + 8: NOP})
+        error = ImportTableError("ANALYZER_IMPORT_TABLE_INVALID", "synthetic broken reference list")
+        with unittest.mock.patch.object(elf, "sec", return_value={"addr": 0}), \
+                unittest.mock.patch("imports.variable_imports", side_effect=error):
+            with self.assertRaises(ImportTableError) as raised:
+                efb.linked_branch_continuation(elf, source, word, [(0x1000, 0x1024)])
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+
+    def test_bal_veneer_prx_relocation_changes_the_link_offset_before_lowering(self):
+        import prxload
+        import scratch_dir
+        from test_prx_loader_cleanroom import Module, PT_REL_A, basic_seg_with_words, reloc_a
+
+        words = [0x03E04821, 0x04110004, NOP, 1, jr(RA), addiu(V0, 0, 7),
+                 addiu(8, RA, 4), jr(8), addu(RA, 9, 0)]
+        data, offsets, memsz = basic_seg_with_words(words, vaddr=0)
+        module = Module(e_entry=offsets[0])
+        module.add_seg(0, data, memsz, flags=5)
+        module.add_reloc(PT_REL_A, reloc_a(offsets[6], 6))
+        blob = module.build()
+        source, target, continuation = offsets[1], offsets[6], offsets[4]
+        ranges = [(offsets[0], offsets[-1] + 4)]
+        link_image = analyze.Elf(blob, base=0)
+        self.assertEqual(link_image.relocated_words, {target: "lo16"})
+        self.assertEqual(efb.read32(link_image, target), addiu(8, RA, 4))
+        loaded = analyze.Elf(blob, base=0x40)
+        loaded_word = efb.read32(loaded, target + 0x40)
+        self.assertEqual(loaded_word, addiu(8, RA, 0x44))
+        self.assertNotEqual((source + 0x40 + 8 + 0x44) & ~3, continuation + 0x40)
+        self.assertIsNone(efb.linked_branch_continuation(
+            link_image, source, words[1], ranges))
+        # A concrete base whose low half is zero still has the original fixed +4.
+        fixed = analyze.Elf(blob, base=0x10000)
+        self.assertEqual(efb.linked_branch_continuation(
+            fixed, source + 0x10000, words[1], [(lo + 0x10000, hi + 0x10000) for lo, hi in ranges]),
+            continuation + 0x10000)
+        # ProgramImage deliberately retains unapplied relocation metadata. Its CFG
+        # cannot promote the pre-relocation bytes to a fixed continuation either.
+        with scratch_dir.TemporaryDirectory(prefix="bal_reloc_") as tmp:
+            path = Path(tmp) / "synthetic.prx"
+            path.write_bytes(blob)
+            image = prxload.load_program_image(path)
+        self.assertTrue(image.relocations)
+        self.assertIsNone(efb.linked_branch_continuation(image, source, words[1], ranges))
+        report = analyze.canonical_cfg_report(image, ranges, [offsets[0]])
+        self.assertTrue(any(edge["source"] == source and edge["kind"] == "call"
+                            for edge in report["edges"]))
+
+    def test_bal_veneer_reads_real_variable_import_metadata_before_lowering(self):
+        import imports
+        import prxload
+        import scratch_dir
+        from test_prx_loader_cleanroom import Module, basic_seg_with_words, import_record
+
+        words = [0x03E04821, 0x04110004, NOP, 1, jr(RA), addiu(V0, 0, 7),
+                 addiu(8, RA, 4), jr(8), addu(RA, 9, 0)]
+        raw, offsets, _memsz = basic_seg_with_words(words, vaddr=0)
+        data = bytearray(raw)
+        table = len(data)
+        name, pairs, refs = table + 24, table + 36, table + 44
+        struct.pack_into("<II", data, 44, table, table + 24)
+        data.extend(import_record(name, 1, 0, 0, 0, vartable=pairs))
+        data.extend(b"Synthetic\0\0\0")
+        data.extend(struct.pack("<II", refs, 0x1234))
+        data.extend(struct.pack("<II", (6 << 26) | (offsets[6] >> 2), 0))
+        source, target = offsets[1], offsets[6]
+        ranges = [(offsets[0], offsets[-1] + 4)]
+        for named in (False, True):
+            with self.subTest(named_module_info=named):
+                module = Module(e_entry=offsets[0])
+                module.add_seg(0, data, flags=5)
+                if named:
+                    module.add_section(".rodata.sceModuleInfo", 1, 0, data[:52], flags=2)
+                blob = module.build()
+                for base in (0, 0x08800000):
+                    elf = analyze.Elf(blob, base=base)
+                    self.assertEqual(imports.variable_imports(elf)[0].references,
+                                     (("lo16", target + base),))
+                    self.assertIsNone(efb.linked_branch_continuation(
+                        elf, source + base, words[1], [(lo + base, hi + base) for lo, hi in ranges]))
+                with scratch_dir.TemporaryDirectory(prefix="bal_import_") as tmp:
+                    path = Path(tmp) / "synthetic.prx"
+                    path.write_bytes(blob)
+                    image = prxload.load_program_image(path)
+                # ProgramImage has no variable sites. Its empty import list in a
+                # stripped image is also inconclusive: it did not parse module info.
+                self.assertEqual(bool(image.imports), named)
+                self.assertIsNone(efb.linked_branch_continuation(image, source, words[1], ranges))
+
+    def test_bal_veneer_raw_program_image_keeps_the_call_contract(self):
+        import prxload
+        import scratch_dir
+        from test_prx_loader_cleanroom import Module, basic_seg_with_words
+
+        words = [0x03E04821, 0x04110004, NOP, 1, jr(RA), addiu(V0, 0, 7),
+                 addiu(8, RA, 4), jr(8), addu(RA, 9, 0)]
+        data, offsets, memsz = basic_seg_with_words(words, vaddr=0)
+        module = Module(e_entry=offsets[0])
+        module.add_seg(0, data, memsz, flags=5)
+        module.add_section(".rodata.sceModuleInfo", 1, 0, data[:52], flags=2)
+        with scratch_dir.TemporaryDirectory(prefix="bal_static_") as tmp:
+            path = Path(tmp) / "synthetic.prx"
+            path.write_bytes(module.build())
+            image = prxload.load_program_image(path)
+        self.assertIsNotNone(image.module)
+        self.assertFalse(image.relocations or image.imports)
+        # The reader's empty lists do not establish complete loader patch metadata.
+        # Keep the new proof on Elf's authoritative interpretation of the same bytes.
+        ranges = [(offsets[0], offsets[-1] + 4)]
+        self.assertIsNone(efb.linked_branch_continuation(image, offsets[1], words[1], ranges))
+        self.assertEqual(efb.linked_branch_continuation(
+            analyze.Elf(module.build(), base=0), offsets[1], words[1], ranges), offsets[4])
 
 
 if __name__ == "__main__":
