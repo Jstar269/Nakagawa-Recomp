@@ -30,6 +30,29 @@ from test_iso_parity import (
 )  # noqa: E402
 
 # A stand-in for `nk_cli.py bringup`: what it does depends on the disc file's name.
+#: A bring-up stand-in that reports every stage PASS. ``BODY`` is replaced by the test's own
+#: lines, which run before the report is written (a package folder, or none at all).
+PASS_STUB = r'''
+import json, sys
+from pathlib import Path
+iso, data, work = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+disc_id = iso.stem.split("-")[1].upper()
+BODY
+stages = {name: {"status": "PASS", "duration_ms": 0} for name in
+          ("inspect", "prepare_import", "analyze", "codegen", "compile",
+           "build_package", "launch")}
+report = {"reached_stage": "launch", "stages": stages, "failure_class": "NONE",
+          "counts": {}, "presentation": {"status": "FRAME_SUBMITTED", "frame_submissions": 1}}
+(work / "bringup.json").write_text(json.dumps(report), encoding="utf-8")
+'''
+
+#: A bring-up stand-in whose report is ``PAYLOAD`` bytes and nothing else.
+BROKEN_REPORT_STUB = r'''
+import sys
+from pathlib import Path
+Path(sys.argv[3], "bringup.json").write_bytes(PAYLOAD)
+'''
+
 STUB_BRINGUP = r'''
 import json, os, sys, time
 from pathlib import Path
@@ -962,6 +985,428 @@ class LibraryBuildTests(unittest.TestCase):
             build.assert_not_called()
             self.assertIn(f"--launch-timeout must be 1..{limit} seconds", stderr.getvalue())
         self.assertEqual(library_build.MAX_LAUNCH_TIMEOUT_SECONDS, limit)
+
+    # -- behaviour a mutation survey found unguarded (2026-12-05) --------------------------
+
+    def pass_command(self, body: str = "pass"):
+        """A command whose stand-in reports every stage PASS after running the test's own
+        ``body`` lines; ``body`` may write a package folder, or write nothing at all."""
+        stub = self.root / f"pass_stub_{len(list(self.root.glob('pass_stub_*.py')))}.py"
+        stub.write_text(PASS_STUB.replace("BODY", body), encoding="utf-8")
+        return lambda iso, data, work, _launch: [
+            sys.executable, str(stub), str(iso), str(data), str(work)]
+
+    def title_record(self, **fields) -> dict:
+        record = {"source": "a/a.iso", "disc_id": "TEST70001", "title": "Synthetic",
+                  "outcome": "BUILT", "wall_seconds": 1, "package_bytes": 2048}
+        record.update(fields)
+        return record
+
+    def summary_markdown(self, records: list[dict], **extra) -> str:
+        manifest = {"titles": records, "counts": {}, "started_at": "t0", "updated_at": "t1",
+                    "user_data_root": "data"}
+        manifest.update(extra)
+        markdown: str = library_build.render_markdown(manifest)
+        return markdown
+
+    def test_the_default_job_count_stays_at_one_for_small_machines(self) -> None:
+        # One worker per eight CPUs, rounded down, and never zero: a count of zero would leave
+        # the pool with no worker to start.
+        for cpus in (1, 4, 15):
+            with self.subTest(cpus=cpus):
+                self.assertEqual(library_build.default_jobs(cpus), 1)
+
+    def test_a_file_that_is_not_a_known_disc_suffix_is_only_skipped(self) -> None:
+        self.disc("ok-test70127.iso", "TEST70127")
+        (self.discs / "notes.bin").write_bytes(b"not a disc image")
+        result = self.build(verify_only=True).run()
+        self.assertEqual(result["skipped_files"], {".bin": 1})
+        self.assertEqual(set(self.by_source(result)), {"ok-test70127.iso"})
+
+    def test_a_disc_id_read_in_lower_case_is_recorded_in_upper_case(self) -> None:
+        # Every other record compares disc IDs, so the disc's own PARAM.SFO spelling is
+        # normalised once, when the disc is identified.
+        metadata = mock.Mock(disc_id="test70128", title="Synthetic", version="1.00")
+        with mock.patch.object(library_build, "inspect_iso", return_value=metadata):
+            identified = library_build.identify(self.discs / "ok-test70128.iso")
+        self.assertEqual(identified["disc_id"], "TEST70128")
+
+    def test_only_matching_ignores_case_on_windows(self) -> None:
+        self.disc("Sub/OK-Test70126.iso", "TEST70126")
+        build = self.build(only=frozenset({"sub/ok-test70126.iso"}))
+        with mock.patch.object(library_build.os, "name", "nt"):
+            todo = build.plan()
+        self.assertEqual([record["source"] for record in todo], ["Sub/OK-Test70126.iso"])
+
+    def test_windows_creation_flags_hide_the_window_and_keep_the_priority(self) -> None:
+        self.disc("ok-test70129.iso", "TEST70129")
+        process = mock.Mock()
+        process.pid = 70129
+        process.wait.return_value = 0
+        with (
+            mock.patch.object(library_build.os, "name", "nt"),
+            mock.patch.object(library_build.subprocess, "Popen", return_value=process) as popen,
+        ):
+            self.build(jobs=1, priority="below").run()
+        flags = popen.call_args.kwargs["creationflags"]
+        self.assertEqual(flags & library_build._CREATE_NO_WINDOW, library_build._CREATE_NO_WINDOW)
+        self.assertEqual(flags & library_build._BELOW_NORMAL_PRIORITY_CLASS,
+                         library_build._BELOW_NORMAL_PRIORITY_CLASS)
+
+    def test_package_bytes_count_a_nested_package_folder(self) -> None:
+        self.disc("ok-test70130.iso", "TEST70130")
+        body = 'package = data / "packages" / disc_id\n' \
+               '(package / "nested").mkdir(parents=True, exist_ok=True)\n' \
+               '(package / "nested" / "blob.bin").write_bytes(b"x" * 1024)'
+        result = self.build(jobs=1, command=self.pass_command(body)).run()
+        self.assertEqual(self.by_source(result)["ok-test70130.iso"]["package_bytes"], 1024)
+
+    def test_a_built_title_without_a_package_folder_neither_measures_nor_replaces(self) -> None:
+        self.disc("a/ok-test70131.iso", "TEST70131")
+        translated = self.discs / "b" / "ok-test70131.iso"
+        translated.parent.mkdir(parents=True)
+        create_test_iso(translated, disc_id="TEST70131", title="Title TEST70131 [T-En]")
+        result = self.build(jobs=1, command=self.pass_command()).run()
+        records = self.by_source(result)
+        self.assertEqual(records["a/ok-test70131.iso"]["outcome"], "BUILT")
+        self.assertIsNone(records["a/ok-test70131.iso"]["package_bytes"])
+        self.assertIsNone(records["b/ok-test70131.iso"]["package_bytes"])
+
+    def test_a_bring_up_report_that_is_not_a_json_object_is_no_report(self) -> None:
+        self.disc("ok-test70110.iso", "TEST70110")
+        for payload in (b"not json", b"[1, 2]"):
+            with self.subTest(payload=payload):
+                stub = self.root / f"broken-report-{len(payload)}.py"
+                stub.write_text(BROKEN_REPORT_STUB.replace("PAYLOAD", repr(payload)),
+                                encoding="utf-8")
+                command = lambda iso, data, work, _launch, stub=stub: [
+                    sys.executable, str(stub), str(iso), str(data), str(work)]
+                result = self.build(jobs=1, command=command, retry_failed=True).run()
+                record = self.by_source(result)["ok-test70110.iso"]
+                self.assertEqual(record["outcome"], "NO_REPORT")
+                self.assertIsNone(record.get("error"), "a report that cannot be read is no report")
+
+    def test_a_timed_out_stage_names_the_failed_stage(self) -> None:
+        summary = library_build.summarize_report({
+            "stages": {"inspect": {"status": "PASS"}, "compile": {"status": "TIMED_OUT"}},
+            "failure_class": "COMPILE_TIME_BUDGET",
+        })
+        self.assertEqual((summary["outcome"], summary["failed_stage"]),
+                         ("BUILD_FAILED", "compile"))
+
+    def test_the_failed_stage_is_the_earliest_one_in_build_order(self) -> None:
+        summary = library_build.summarize_report({
+            "stages": {"compile": {"status": "FAIL"}, "build_package": {"status": "FAIL"}},
+            "failure_class": "COMPILE_FAILED",
+        })
+        self.assertEqual(summary["failed_stage"], "compile")
+
+    def test_an_unsupported_import_without_a_nid_name_keeps_its_placeholder(self) -> None:
+        summary = library_build.summarize_report({
+            "stages": {"build_package": {"status": "PASS"}},
+            "unsupported_imports": [{"library": "sceZulu"}],
+        })
+        self.assertEqual(summary["unsupported_imports"], ["sceZulu:?"])
+
+    def test_a_failed_build_keeps_the_launch_failure_class_empty(self) -> None:
+        summary = library_build.summarize_report({
+            "stages": {"build_package": {"status": "FAIL"}},
+            "failure_class": "COMPILE_FAILED",
+        })
+        self.assertIsNone(summary["launch"]["failure_class"])
+
+    def test_a_manifest_of_another_format_is_not_reused(self) -> None:
+        self.disc("ok-test70116.iso", "TEST70116")
+        self.build(jobs=1).run()
+        manifest = self.manifest()
+        manifest["format"] = "some-other-tool"
+        (self.reports / "library-build.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (self.data / "library-build.json").unlink()
+        self.build(jobs=1).run()
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_the_data_folder_manifest_is_reused_before_a_manifest_dir(self) -> None:
+        self.disc("ok-test70117.iso", "TEST70117")
+        self.build(jobs=1).run()
+        stale = self.manifest()
+        stale["titles"][0]["outcome"] = "BUILD_FAILED"
+        stale["titles"][0]["failure_class"] = "COMPILE_FAILED"
+        stale["counts"] = {"BUILD_FAILED": 1}
+        (self.reports / "library-build.json").write_text(json.dumps(stale), encoding="utf-8")
+        self.build(jobs=1, retry_failed=True).run()
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_the_manifest_lists_titles_in_source_order(self) -> None:
+        self.disc("b/ok-test70101.iso", "TEST70101")
+        self.disc("a/ok-test70102.iso", "TEST70102")
+        self.build(verify_only=True).run()
+        manifest = self.manifest()
+        manifest["titles"].reverse()
+        (self.reports / "library-build.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (self.data / "library-build.json").unlink()
+        result = self.build(verify_only=True).run()
+        self.assertEqual([record["source"] for record in result["titles"]],
+                         ["a/ok-test70102.iso", "b/ok-test70101.iso"])
+
+    def test_a_rewritten_disc_of_the_same_size_builds_again(self) -> None:
+        disc = self.disc("ok-test70115.iso", "TEST70115")
+        self.build(jobs=1).run()
+        original = disc.read_bytes()
+        disc.write_bytes(original[:-1] + bytes([original[-1] ^ 0xFF]))
+        stat = disc.stat()
+        os.utime(disc, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        self.build(jobs=1).run()
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_a_disc_removed_from_the_folder_loses_its_record(self) -> None:
+        first = self.disc("ok-test70113.iso", "TEST70113")
+        self.disc("ok-test70114.iso", "TEST70114")
+        self.build(verify_only=True).run()
+        first.unlink()
+        result = self.build(verify_only=True).run()
+        self.assertEqual(set(self.by_source(result)), {"ok-test70114.iso"})
+
+    def test_an_identification_that_raises_is_recorded_by_name(self) -> None:
+        self.disc("ok-test70111.iso", "TEST70111")
+
+        def fail(_path: Path) -> dict:
+            raise RuntimeError("synthetic identification failure")
+
+        result = self.build(identify_disc=fail, verify_only=True).run()
+        record = self.by_source(result)["ok-test70111.iso"]
+        self.assertEqual(record["identify_error"], "DISC_IDENTIFY_FAILED")
+        self.assertIn("RuntimeError", record["identify_detail"])
+
+    def test_a_successful_identification_drops_the_earlier_detail(self) -> None:
+        self.disc("ok-test70112.iso", "TEST70112")
+
+        def fail(_path: Path) -> dict:
+            raise PermissionError("synthetic transient read failure")
+
+        self.build(identify_disc=fail, verify_only=True).run()
+        self.assertIn("identify_detail", self.by_source(self.manifest())["ok-test70112.iso"])
+        record = self.by_source(self.build(verify_only=True).run())["ok-test70112.iso"]
+        self.assertIsNone(record["identify_error"])
+        self.assertNotIn("identify_detail", record)
+
+    def test_a_lone_disc_is_not_hashed(self) -> None:
+        self.disc("ok-test70120.iso", "TEST70120")
+        hashed: list[Path] = []
+
+        def hash_disc(path: Path) -> disc_verify.DiscDigest:
+            hashed.append(path)
+            return disc_verify.hash_image(path)
+
+        result = self.build(hash_disc=hash_disc).run()
+        self.assertEqual(hashed, [])
+        self.assertEqual(result["counts"], {"BUILT": 1})
+
+    def test_stop_keeps_a_verification_run_from_hashing(self) -> None:
+        retail = self.disc("ok-test70121.iso", "TEST70121")
+        dat = self._redump_list(retail)
+        self.work.mkdir()
+        (self.work / "STOP").write_text("", encoding="utf-8")
+        hashed: list[Path] = []
+
+        def hash_disc(path: Path) -> disc_verify.DiscDigest:
+            hashed.append(path)
+            return disc_verify.hash_image(path)
+
+        self.build(dat=dat, verify_only=True, hash_disc=hash_disc).run()
+        self.assertEqual(hashed, [])
+
+    def test_a_datafile_given_directly_says_it_was_given(self) -> None:
+        retail = self.disc("ok-test70119.iso", "TEST70119")
+        result = self.build(dat=self._redump_list(retail), verify_only=True).run()
+        self.assertEqual(result["datafile"]["source"], "given")
+
+    def test_a_verification_tier_that_changes_drops_the_redump_name(self) -> None:
+        retail = self.disc("ok-test70118.iso", "TEST70118")
+        other = self.root / "elsewhere" / "ok-test70198.iso"
+        other.parent.mkdir(parents=True)
+        create_test_iso(other, disc_id="TEST70198", title="Other disc")
+        first = self.by_source(self.build(dat=self._redump_list(retail), verify_only=True).run())
+        self.assertEqual(first["ok-test70118.iso"]["verification"]["tier"], "VERIFIED_RETAIL")
+        self.assertEqual(first["ok-test70118.iso"]["verification"]["redump_name"], "Disc 0.iso")
+        second = self.by_source(self.build(dat=self._redump_list(other), verify_only=True).run())
+        self.assertEqual(second["ok-test70118.iso"]["verification"]["tier"], "UNKNOWN")
+        self.assertNotIn("redump_name", second["ok-test70118.iso"]["verification"])
+
+    def test_a_stale_progress_file_does_not_name_the_next_timeout(self) -> None:
+        self.disc("slow-test70132.iso", "TEST70132")
+        self.build(title_timeout_seconds=2).run()
+        self.assertEqual(self.by_source(self.manifest())["slow-test70132.iso"]["failed_stage"],
+                         "compile")
+        silent = lambda iso, data, work, _launch: [
+            sys.executable, "-c", "import time; time.sleep(30)"]
+        result = self.build(title_timeout_seconds=2, retry_failed=True,
+                            command=silent).run()
+        record = self.by_source(result)["slow-test70132.iso"]
+        self.assertEqual(record["outcome"], "TIMED_OUT")
+        self.assertIsNone(record["failed_stage"], "a previous run's progress named the stage")
+
+    def test_a_record_left_running_ends_pending_even_when_only_skips_it(self) -> None:
+        self.disc("ok-test70122.iso", "TEST70122")
+        self.disc("ok-test70123.iso", "TEST70123")
+        self.build(jobs=1).run()
+        manifest = self.manifest()
+        for record in manifest["titles"]:
+            if record["source"] == "ok-test70123.iso":
+                record["outcome"] = "RUNNING"
+        (self.reports / "library-build.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (self.data / "library-build.json").unlink()
+        result = self.build(jobs=1, only=frozenset({"ok-test70122.iso"})).run()
+        self.assertEqual(self.by_source(result)["ok-test70123.iso"]["outcome"], "PENDING")
+
+    def test_a_job_count_below_one_still_runs_one_title(self) -> None:
+        self.disc("ok-test70124.iso", "TEST70124")
+        result = self.build(jobs=0, verify_only=True).run()
+        self.assertEqual(result["settings"]["jobs"], 1)
+
+    def test_a_disc_folder_that_does_not_exist_is_refused(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            library_build.LibraryBuild(self.root / "missing", self.data, self.work, [],
+                                       jobs=1, priority="normal",
+                                       title_timeout_seconds=1, launch_timeout_seconds=1)
+
+    def test_posix_priority_nice_is_clamped_to_the_maximum(self) -> None:
+        self.disc("ok-test70125.iso", "TEST70125")
+        process = mock.Mock()
+        process.pid = 70125
+        process.wait.return_value = 0
+        with (
+            mock.patch.object(library_build.os, "name", "posix"),
+            mock.patch.object(library_build.os, "PRIO_PROCESS", 0, create=True),
+            mock.patch.object(library_build.os, "getpriority", return_value=15, create=True),
+            mock.patch.object(library_build.os, "setpriority", create=True) as setpriority,
+            mock.patch.object(library_build.subprocess, "Popen", return_value=process),
+        ):
+            self.build(jobs=1, priority="below").run()
+        setpriority.assert_called_once_with(0, process.pid, 19)
+
+    def test_posix_idle_priority_adds_nineteen_to_nice(self) -> None:
+        self.disc("ok-test70135.iso", "TEST70135")
+        process = mock.Mock()
+        process.pid = 70135
+        process.wait.return_value = 0
+        with (
+            mock.patch.object(library_build.os, "name", "posix"),
+            mock.patch.object(library_build.os, "PRIO_PROCESS", 0, create=True),
+            mock.patch.object(library_build.os, "getpriority", return_value=0, create=True),
+            mock.patch.object(library_build.os, "setpriority", create=True) as setpriority,
+            mock.patch.object(library_build.subprocess, "Popen", return_value=process),
+        ):
+            self.build(jobs=1, priority="idle").run()
+        setpriority.assert_called_once_with(0, process.pid, 19)
+
+    def test_the_markdown_escapes_a_title_that_holds_a_pipe(self) -> None:
+        markdown = self.summary_markdown([self.title_record(title="A|B")])
+        self.assertIn("| A/B |", markdown)
+
+    def test_the_markdown_shows_package_size_in_megabytes(self) -> None:
+        markdown = self.summary_markdown([
+            self.title_record(disc_id="TEST71001", package_bytes=2 * 2**20),
+            self.title_record(disc_id="TEST71002", outcome="PENDING", package_bytes=None),
+        ])
+        rows = {line.split("|")[1].strip(): line for line in markdown.splitlines()
+                if line.startswith("| ") and line.count("|") == 10}
+        self.assertEqual(rows["TEST71001"].split("|")[7].strip(), "2")
+        self.assertEqual(rows["TEST71002"].split("|")[7].strip(), "")
+
+    def test_the_markdown_shows_no_verification_section_without_a_datafile(self) -> None:
+        markdown = self.summary_markdown([self.title_record()],
+                                        verification_counts={"NOT_CHECKED": 1})
+        self.assertNotIn("## Disc verification", markdown)
+
+    def test_the_markdown_counts_every_retryable_failure(self) -> None:
+        # A time limit and a failed build are both retried, so both belong in the summary of
+        # causes; the titles table below it names the same stage and failure for one disc.
+        markdown = self.summary_markdown([self.title_record(
+            outcome="TIMED_OUT", failed_stage="compile", failure_class="TITLE_TIME_BUDGET")])
+        causes, _separator, _titles = markdown.partition("## Titles")
+        self.assertIn("## Build failures by cause", causes)
+        self.assertIn("| compile | TITLE_TIME_BUDGET | 1 |", causes)
+
+    def test_the_markdown_lists_at_most_forty_unsupported_imports(self) -> None:
+        imports = [f"lib{index}:nid{index}" for index in range(41)]
+        markdown = self.summary_markdown([self.title_record(unsupported_imports=imports)])
+        self.assertIn("`lib39:nid39`", markdown)
+        self.assertNotIn("`lib40:nid40`", markdown)
+
+    def test_a_title_timeout_below_one_is_refused_at_once(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(library_build, "LibraryBuild") as build, \
+                contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            library_build.main([str(self.discs), "--user-data-root", str(self.data),
+                                "--work-dir", str(self.work), "--title-timeout", "0"])
+        self.assertEqual(raised.exception.code, 2)
+        build.assert_not_called()
+        self.assertIn("--jobs, --title-timeout and --launch-timeout must be positive",
+                      stderr.getvalue())
+
+    def test_the_largest_launch_timeout_is_accepted(self) -> None:
+        import nk_cli
+        limit = nk_cli.BRINGUP_LAUNCH_TIMEOUT_MAX_SECONDS
+        self.assertEqual(library_build.MAX_LAUNCH_TIMEOUT_SECONDS, limit)
+        manifest = {"counts": {"PENDING": 0}, "verification_counts": {"NOT_CHECKED": 0}}
+        with (
+            mock.patch.object(library_build, "LibraryBuild") as build,
+            mock.patch.object(library_build.disc_verify, "load_verification_dat",
+                              return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            build.return_value.run.return_value = manifest
+            code = library_build.main([str(self.discs), "--user-data-root", str(self.data),
+                                       "--work-dir", str(self.work),
+                                       "--launch-timeout", str(limit)])
+        self.assertEqual(code, 0)
+        build.assert_called_once()
+
+    def test_an_only_list_that_names_no_disc_exits_two(self) -> None:
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(library_build, "LibraryBuild") as build,
+            mock.patch.object(library_build.disc_verify, "load_verification_dat",
+                              return_value=None),
+            contextlib.redirect_stderr(stderr),
+        ):
+            build.return_value.run.side_effect = library_build.OnlyListError(
+                "--only names 1 disc(s) not in the disc folder")
+            code = library_build.main([str(self.discs), "--user-data-root", str(self.data),
+                                       "--work-dir", str(self.work)])
+        self.assertEqual(code, 2)
+        self.assertIn("library_build: --only names 1 disc(s)", stderr.getvalue())
+
+    def test_no_decrypt_skips_the_disc_check(self) -> None:
+        manifest: dict[str, dict] = {"counts": {}, "verification_counts": {}}
+        for flags, expected in (((), "decrypt"), (("--no-decrypt",), None)):
+            with self.subTest(flags=flags), \
+                    mock.patch.object(library_build, "LibraryBuild") as build, \
+                    mock.patch.object(library_build.disc_verify, "load_verification_dat",
+                                      return_value=None), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build.return_value.run.return_value = manifest
+                library_build.main([str(self.discs), "--user-data-root", str(self.data),
+                                    "--work-dir", str(self.work), *flags])
+                decrypt = build.call_args.kwargs["decrypt"]
+                if expected is None:
+                    self.assertIsNone(decrypt)
+                else:
+                    self.assertIsInstance(decrypt, library_build.DiscDecryption)
+
+    def test_the_default_job_count_is_the_cpu_count_default(self) -> None:
+        manifest: dict[str, dict] = {"counts": {}, "verification_counts": {}}
+        with (
+            mock.patch.object(library_build.os, "cpu_count", return_value=128),
+            mock.patch.object(library_build, "LibraryBuild") as build,
+            mock.patch.object(library_build.disc_verify, "load_verification_dat",
+                              return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            build.return_value.run.return_value = manifest
+            library_build.main([str(self.discs), "--user-data-root", str(self.data),
+                                "--work-dir", str(self.work)])
+        self.assertEqual(build.call_args.kwargs["jobs"], 4)
 
 
 if __name__ == "__main__":
