@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -17,7 +19,10 @@ from tools.format_portability_check import (
     ToolchainUnavailable,
     check_format_portability,
     ensure_title_config_header,
+    generate_shim_headers,
+    get_core_sources,
     host_long_width,
+    kernel_header_fallback,
     main,
     narrow_long_flags,
     resolve_compiler,
@@ -26,6 +31,23 @@ from tools.format_portability_check import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+TITLE_CONFIG_HEADER = Path("build") / "title-config" / "generic" / "sr_title_config.h"
+FALLBACK_TITLE_CONFIG = (
+    "#ifndef SR_TITLE_CONFIG_GENERATED_H\n#define SR_TITLE_CONFIG_GENERATED_H\n#endif\n"
+)
+
+
+def write_title_config_generator(repo: Path, body: str) -> Path:
+    """Write a synthetic tools/title_runtime_config.py that runs ``body``."""
+    (repo / "tools").mkdir(parents=True, exist_ok=True)
+    script = repo / "tools" / "title_runtime_config.py"
+    script.write_text(
+        "import argparse\nfrom pathlib import Path\n"
+        "parser = argparse.ArgumentParser()\nparser.add_argument('--output', type=Path)\n"
+        "output = parser.parse_args().output\n" + body,
+        encoding="utf-8",
+    )
+    return script
 
 
 class TestFormatPortabilityCheck(unittest.TestCase):
@@ -280,6 +302,241 @@ class TestFormatPortabilityCheck(unittest.TestCase):
         ensure_title_config_header(repo)
         self.assertEqual(header.stat().st_mtime_ns, stamp)
         self.assertEqual(sorted(path.name for path in header.parent.iterdir()), ["sr_title_config.h"])
+
+
+    def test_generated_title_config_header_is_written_when_absent(self) -> None:
+        """A generator present with no header yet writes it; the missing file is not an error."""
+        repo = self.test_root / "repo"
+        fresh = "#ifndef SR_TITLE_CONFIG_GENERATED_H\n/* fresh */\n#endif\n"
+        write_title_config_generator(repo, f"output.write_text({fresh!r}, encoding='utf-8')\n")
+        header = repo / TITLE_CONFIG_HEADER
+        self.assertEqual(ensure_title_config_header(repo), header.parent)
+        self.assertEqual(header.read_text(encoding="utf-8"), fresh)
+
+    def test_fallback_title_config_header_without_a_generator(self) -> None:
+        """Without its generator a missing header is written once and an existing one is kept."""
+        repo = self.test_root / "repo"
+        header = repo / TITLE_CONFIG_HEADER
+        self.assertEqual(ensure_title_config_header(repo), header.parent)
+        self.assertEqual(header.read_text(encoding="utf-8"), FALLBACK_TITLE_CONFIG)
+        header.write_text("/* a real generated header */\n", encoding="utf-8")
+        ensure_title_config_header(repo)
+        self.assertEqual(header.read_text(encoding="utf-8"), "/* a real generated header */\n")
+
+    def test_a_failing_generator_is_not_swallowed(self) -> None:
+        """A generator that fails leaves the old header in place and raises, instead of passing stale."""
+        repo = self.test_root / "repo"
+        header = repo / TITLE_CONFIG_HEADER
+        header.parent.mkdir(parents=True)
+        header.write_text("/* stale header */\n", encoding="utf-8")
+        write_title_config_generator(repo, "raise SystemExit(3)\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            ensure_title_config_header(repo)
+        self.assertEqual(header.read_text(encoding="utf-8"), "/* stale header */\n")
+
+    def test_windows_fallback_only_replaces_gcc(self) -> None:
+        """The UCRT64 fallback is for gcc only; another compiler name is reported unchanged."""
+        ucrt_bin = self.test_root / "custom-ucrt64" / "bin"
+        ucrt_bin.mkdir(parents=True)
+        (ucrt_bin / "gcc.exe").write_bytes(b"synthetic executable path marker")
+        with mock.patch.dict(os.environ, {"MSYS_PATH": str(ucrt_bin)}), \
+                mock.patch("tools.format_portability_check.sys", types.SimpleNamespace(platform="win32")), \
+                mock.patch("tools.format_portability_check.shutil", types.SimpleNamespace(which=lambda *_: None)):
+            self.assertEqual(resolve_compiler("clang"), "clang")
+
+    def test_windows_fallback_without_msys_path_returns_the_name(self) -> None:
+        """With no MSYS_PATH and nothing on PATH the compiler name comes back, not a path error."""
+        environment = {name: value for name, value in os.environ.items() if name != "MSYS_PATH"}
+        with mock.patch.dict(os.environ, environment, clear=True), \
+                mock.patch("tools.format_portability_check.sys", types.SimpleNamespace(platform="win32")), \
+                mock.patch("tools.format_portability_check.shutil", types.SimpleNamespace(which=lambda *_: None)):
+            self.assertEqual(resolve_compiler("gcc"), "gcc")
+
+    def test_a_compiler_that_fails_the_macro_probe_is_a_toolchain_failure(self) -> None:
+        """A predefined-macro probe that exits non-zero is refused even if it printed the macro."""
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(args, 1, "#define __SIZEOF_LONG__ 8\n", "cc: fatal error\n")
+
+        with mock.patch("tools.format_portability_check.run_compiler", scripted):
+            with self.assertRaises(ToolchainUnavailable):
+                host_long_width("gcc")
+
+    def test_no_multiarch_probe_without_narrow_flags(self) -> None:
+        """Without -m32 nothing is asked of the compiler: the fallback needs no multiarch directory."""
+        calls: list[list[str]] = []
+
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch("tools.format_portability_check.run_compiler", scripted):
+            self.assertEqual(kernel_header_fallback("gcc", []), [])
+        self.assertEqual(calls, [])
+
+    def test_an_empty_multiarch_triplet_adds_no_directory(self) -> None:
+        """A compiler that reports no multiarch triplet gets no -idirafter, even if asm/ exists."""
+        class AlwaysPresent:
+            def __truediv__(self, other: object) -> "AlwaysPresent":
+                return self
+
+            def is_dir(self) -> bool:
+                return True
+
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch("tools.format_portability_check.run_compiler", scripted), \
+                mock.patch("tools.format_portability_check.Path", lambda *_args: AlwaysPresent()):
+            self.assertEqual(kernel_header_fallback("gcc", ["-m32"]), [])
+
+    def test_multiarch_fallback_requires_the_asm_directory(self) -> None:
+        """Only a multiarch directory that really carries asm/ is added as an -idirafter."""
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(args, 0, "no-such-multiarch-triplet-4a1f\n", "")
+
+        with mock.patch("tools.format_portability_check.run_compiler", scripted):
+            self.assertEqual(kernel_header_fallback("gcc", ["-m32"]), [])
+        present = Path("/usr/include") / "x86_64-linux-gnu" / "asm"
+        if present.is_dir():
+            def real_triplet(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+                return subprocess.CompletedProcess(args, 0, "x86_64-linux-gnu\n", "")
+
+            with mock.patch("tools.format_portability_check.run_compiler", real_triplet):
+                self.assertEqual(
+                    kernel_header_fallback("gcc", ["-m32"]),
+                    ["-idirafter", "/usr/include/x86_64-linux-gnu"],
+                )
+
+    def test_a_host_without_32_bit_library_headers_fails_closed(self) -> None:
+        """The -m32 probe that cannot compile its includes stops the check as a toolchain failure."""
+        source = self.test_root / "any.c"
+        source.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            if "-dM" in args:
+                return subprocess.CompletedProcess(args, 0, "#define __SIZEOF_LONG__ 8\n", "")
+            if "-fsyntax-only" in args:
+                # A 64-bit host has these headers; a -m32 compile needs the 32-bit ones.
+                if "-m32" in args:
+                    return subprocess.CompletedProcess(args, 1, "", "fatal error: bits/libc-header-start.h")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch("tools.format_portability_check.run_compiler", scripted):
+            with self.assertRaises(ToolchainUnavailable):
+                check_format_portability(files=[str(source)], shim_dir=self.shim_dir)
+
+    def test_a_missing_file_is_reported_as_a_failure_by_name(self) -> None:
+        """A source that is not there fails the check and the report names it."""
+        missing = self.test_root / "absent_source.c"
+        failed, errors = check_format_portability(
+            files=[str(missing)],
+            shim_dir=self.shim_dir,
+            narrow_long=False,
+        )
+        self.assertEqual(failed, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(str(missing), errors[0])
+
+    def test_core_sources_are_the_documented_defaults_and_a_fresh_copy(self) -> None:
+        """The default set is the 23 portable core files, handed out as a copy the caller may edit."""
+        sources = get_core_sources(REPO_ROOT)
+        self.assertEqual(len(sources), 23)
+        for expected in ("src/rt/recomp.c", "src/rt/cpu_lle.c", "src/rt/sr_coro.c"):
+            self.assertIn(expected, sources)
+        before = list(get_core_sources(REPO_ROOT))
+        sources.append("src/rt/edited_by_the_caller.c")
+        self.assertEqual(get_core_sources(REPO_ROOT), before)
+
+    def test_the_compile_command_carries_the_core_include_paths(self) -> None:
+        """Each core file is compiled with the same include directories the real core build uses."""
+        command = self._check_command(["__SIZEOF_LONG__ 4"], [])
+        for directory in (
+            REPO_ROOT / "src" / "rt",
+            REPO_ROOT / "src" / "core",
+            REPO_ROOT / "src" / "core" / "generated",
+            REPO_ROOT / "src" / "player",
+            REPO_ROOT / "build" / "title-config" / "generic",
+        ):
+            self.assertIn("-I" + str(directory), command)
+
+    def test_the_cli_checks_the_default_core_file_set(self) -> None:
+        """With no file arguments the CLI compiles all 23 default core files and says so."""
+        compiled: list[list[str]] = []
+
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            if "-dM" in args:
+                return subprocess.CompletedProcess(args, 0, "#define __SIZEOF_LONG__ 4\n", "")
+            compiled.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        output = io.StringIO()
+        with mock.patch("tools.format_portability_check.run_compiler", scripted), \
+                contextlib.redirect_stdout(output):
+            rc = main(["--shim-dir", str(self.shim_dir)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(compiled), 23)
+        self.assertIn("23/23 files clean", output.getvalue())
+
+    def test_the_check_defines_the_flight_recorder_macro(self) -> None:
+        """A core source that needs the flight recorder linked builds under the check."""
+        source = self.test_root / "flight.c"
+        source.write_text(
+            '#ifndef SR_FLIGHT_RECORDER_LINKED\n#error "the check must link the flight recorder"\n#endif\n'
+            "int f(void) { return 0; }\n",
+            encoding="utf-8",
+        )
+        failed, errors = check_format_portability(
+            files=[str(source)],
+            shim_dir=self.shim_dir,
+            narrow_long=False,
+        )
+        self.assertEqual(failed, 0, "\n".join(errors))
+
+    def test_a_compiler_failure_report_names_the_file(self) -> None:
+        """A file that fails to compile is reported by name even when the compiler says nothing."""
+        source = self.test_root / "silent_failure.c"
+        source.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            if "-dM" in args:
+                return subprocess.CompletedProcess(args, 0, "#define __SIZEOF_LONG__ 4\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        with mock.patch("tools.format_portability_check.run_compiler", scripted):
+            failed, errors = check_format_portability(
+                files=[str(source)],
+                shim_dir=self.shim_dir,
+                narrow_long=False,
+            )
+        self.assertEqual(failed, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(str(source), errors[0])
+
+    def test_failure_details_go_to_stderr_and_name_the_file(self) -> None:
+        """The failure report is diagnostic stderr text that names the file, not stdout output."""
+        bad_c = self.test_root / "cli_bad_report.c"
+        bad_c.write_text(
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
+            "void f(uint32_t x) { printf(\"%u\\n\", x); }\n",
+            encoding="utf-8",
+        )
+        output, diagnostics = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(diagnostics):
+            rc = main(["--shim-dir", str(self.shim_dir), "--allow-wide-long", str(bad_c)])
+        self.assertEqual(rc, 1)
+        self.assertIn(str(bad_c), diagnostics.getvalue())
+        self.assertNotIn(str(bad_c), output.getvalue())
+
+    def test_shim_headers_are_written_into_the_include_subdirectory(self) -> None:
+        """The generated shims live in <shim>/include so -isystem points at the shim itself."""
+        include_dir = generate_shim_headers(self.shim_dir)
+        self.assertEqual(include_dir, self.shim_dir / "include")
+        self.assertTrue((include_dir / "stdint.h").is_file())
+        self.assertTrue((include_dir / "inttypes.h").is_file())
+        self.assertFalse((self.shim_dir / "stdint.h").exists())
+        self.assertFalse((self.shim_dir / "inttypes.h").exists())
 
 
 if __name__ == "__main__":
