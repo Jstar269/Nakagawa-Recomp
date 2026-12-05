@@ -461,6 +461,93 @@ class NativeStagingRouteTests(PreparationFailClosedCase):
         self.assertEqual(list(prepared.glob("build.json*.tmp")), [])
 
 
+    def test_busy_title_lock_blocks_build_record_write_in_native_route(self) -> None:
+        """A held per-title lock makes the native route busy, not failed (#3646)."""
+        iso_file = self.temp_dir / "claphanz.iso"
+        _create_mock_iso(iso_file, disc_id=CLAPHANZ_ISO)
+        games_root = self.temp_dir / "games"
+        prepared = games_root / CLAPHANZ_ISO
+
+        def make_stager() -> _RecordingStager:
+            prepared.mkdir(parents=True, exist_ok=True)
+            return _RecordingStager(
+                PreparationResult(success=True, disc_id=CLAPHANZ_ISO, prepared_root=prepared)
+            )
+
+        games_root.mkdir(parents=True)
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys, pathlib;"
+                "sys.path.insert(0, sys.argv[1]);"
+                "from nk_core.prep_engine import _promotion_lock;"
+                "cm = _promotion_lock(pathlib.Path(sys.argv[2]), sys.argv[3]);"
+                "cm.__enter__();"
+                "print('locked', flush=True);"
+                "sys.stdin.readline()",
+                str(Path(__file__).resolve().parent),
+                str(games_root),
+                CLAPHANZ_ISO,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout is not None
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            events: list[ProgressEvent] = []
+            busy = self._native_engine(make_stager()).prepare_game(
+                iso_file, on_progress=events.append
+            )
+
+            self.assertFalse(busy.success)
+            self.assertEqual(busy.error_code, "PREPARATION_BUSY")
+            self.assertTrue(busy.error_message.endswith("Try again when it finishes."))
+            self.assertEqual(events[-1].stage.value, "FAILED")
+            self.assertEqual(list(prepared.glob("build.json*")), [])
+            self.assertEqual(list(games_root.glob(".staging_*")), [])
+
+            assert holder.stdin is not None
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+            holder.wait(timeout=30)
+
+            done = self._native_engine(make_stager()).prepare_game(iso_file)
+            self.assertTrue(done.success, done.error_message)
+            self.assertTrue((prepared / "build.json").is_file())
+            self.assertEqual(list(prepared.glob("build.json.*.tmp")), [])
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+            holder.wait(timeout=30)
+            for stream in (holder.stdin, holder.stdout):
+                if stream is not None:
+                    stream.close()
+
+    def test_build_record_is_synced_before_it_replaces_the_target(self) -> None:
+        calls: list[tuple[str, str]] = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def recording_fsync(fd: int) -> None:
+            calls.append(("fsync", ""))
+            real_fsync(fd)
+
+        def recording_replace(source, destination) -> None:
+            calls.append(("replace", Path(source).name))
+            real_replace(source, destination)
+
+        with mock.patch.object(prep_engine.os, "fsync", recording_fsync), mock.patch.object(
+            prep_engine.os, "replace", recording_replace
+        ):
+            prep_engine._write_build_record(self.temp_dir, {"status": "untracked"})
+
+        self.assertEqual([name for name, _ in calls], ["fsync", "replace"])
+        self.assertTrue(calls[1][1].startswith("build.json."))
+        self.assertTrue((self.temp_dir / "build.json").is_file())
+
 class PrepPreflightSideEffectTests(PreparationFailClosedCase):
     """Compatibility selection must never write beside the ISO."""
 
@@ -689,6 +776,38 @@ class TransactionHardeningTests(PreparationFailClosedCase):
         self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
         self.assertTrue(lock_file.is_file())
 
+    def test_lock_is_held_through_staging_to_target_rename(self) -> None:
+        """A second preparation started inside the final rename is busy (#3645)."""
+        self._seed_previous_install(RAW_ISO)
+        iso_file = self.temp_dir / "raw.iso"
+        _create_mock_iso(iso_file, disc_id=RAW_ISO)
+        engine = self._engine(claphanz=False)
+
+        original_rename = Path.rename
+        target_dir = self.dest_root / RAW_ISO
+        second_results: list[PreparationResult] = []
+
+        def interleaving_rename(path_self: Path, target: Path) -> Path:
+            if (
+                not second_results
+                and path_self.name.startswith(".staging_")
+                and Path(target) == target_dir
+            ):
+                second_results.append(
+                    engine.prepare_game(iso_file, destination_root=self.dest_root)
+                )
+            return original_rename(path_self, target)
+
+        with mock.patch.object(Path, "rename", interleaving_rename):
+            first_result = engine.prepare_game(iso_file, destination_root=self.dest_root)
+
+        self.assertEqual(len(second_results), 1)
+        self.assertTrue(first_result.success, first_result.error_message)
+        self.assertFalse(second_results[0].success)
+        self.assertEqual(second_results[0].error_code, "PREPARATION_BUSY")
+        self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
+        self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
+        self.assertFalse((target_dir / "marker.bin").exists())
     def test_leftover_unlocked_promotion_lock_file_does_not_block_preparation(self) -> None:
         """A leftover .promote_<disc_id>.lock file from a crashed run must not block (#3645)."""
         self.dest_root.mkdir(parents=True, exist_ok=True)

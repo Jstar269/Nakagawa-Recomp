@@ -234,7 +234,7 @@ def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
             except OSError as exc:
                 if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise PreparationBusyError(
-                        f"Another preparation is already promoting files for {disc_id}."
+                        f"Another preparation is already promoting files for {disc_id}. Try again when it finishes."
                     ) from exc
                 raise
             try:
@@ -253,7 +253,7 @@ def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
             except OSError as exc:
                 if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                     raise PreparationBusyError(
-                        f"Another preparation is already promoting files for {disc_id}."
+                        f"Another preparation is already promoting files for {disc_id}. Try again when it finishes."
                     ) from exc
                 raise
             try:
@@ -356,6 +356,8 @@ def _write_build_record(directory: Path, build: dict) -> None:
             raise
         with stream:
             stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -488,7 +490,13 @@ class PreparationEngine:
         result = self.native_stager(iso, disc_id, on_progress)
         result.build = build
         if result.success and result.prepared_root is not None and result.prepared_root.is_dir():
-            _write_build_record(result.prepared_root, build)
+            games_root = self.base_dir / "games"
+            games_root.mkdir(parents=True, exist_ok=True)
+            try:
+                with _promotion_lock(games_root, disc_id):
+                    _write_build_record(result.prepared_root, build)
+            except PreparationBusyError as exc:
+                return refuse("PREPARATION_BUSY", str(exc))
         result.elapsed_ms = int((time.monotonic() - start_time) * 1000)
         if result.success:
             emit(PrepStage.READY, "The game's files are in place.", completed=100,
