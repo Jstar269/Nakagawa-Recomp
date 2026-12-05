@@ -191,8 +191,11 @@ and network conditions is not measured for this release, so all four are **Exper
   [#3726](https://github.com/Jstar269/Nakagawa-Recomp/pull/3726), closes [#3715](https://github.com/Jstar269/Nakagawa-Recomp/issues/3715)
 - **LittleBigPlanet levels run on the graphics card.** A render target that starts near the end of the PSP's video
   memory stays on the graphics card instead of falling back to the slower software path, and the graphics card
-  keeps up to 16 render targets instead of 8. LittleBigPlanet's levels needed both.
-  [#3694](https://github.com/Jstar269/Nakagawa-Recomp/pull/3694)
+  keeps up to 16 render targets instead of 8. LittleBigPlanet's levels needed both. The larger cache needs much
+  more graphics memory only at render scale 4x with Ace supersampling 4x and more than eight live targets (about
+  2.4 GB at worst, under 9 MB at default settings); a card that runs out draws those targets on the slower software
+  path and says so in the log.
+  [#3694](https://github.com/Jstar269/Nakagawa-Recomp/pull/3694), [#3783](https://github.com/Jstar269/Nakagawa-Recomp/issues/3783)
 - **Star Wars Battlefront: Elite Squadron.** Its stall reports name the running thread, and its package records the
   runtime source commit, which makes reports easier to follow. In the release check it played on through the
   Bespin ground battle, where v0.0.3 froze (see [What was checked](#what-was-checked-for-this-release)). Its play
@@ -263,8 +266,9 @@ They create their synthetic inputs under the ignored `build/` folder.
 
 ### What was checked for this release
 
-These checks ran on 2026-12-04 on Windows 11, on the commit before the freeze (`32bc8f466`), which has the same
-code as this release apart from the version number and the documents:
+These checks ran on 2026-12-04 on Windows 11, on `32bc8f466`, the `main` commit this freeze started from. The fixes
+that landed after it, among them [#3630](https://github.com/Jstar269/Nakagawa-Recomp/pull/3630), [#3726](https://github.com/Jstar269/Nakagawa-Recomp/pull/3726) and [#3732](https://github.com/Jstar269/Nakagawa-Recomp/pull/3732), are covered by their own
+pull requests' checks and by the runs on the release commit described below, not by the game runs in this list:
 
 - The native core tests, the player screen tests, and the update, About and version tests passed. They include
   the check that a build with no update-signing key offers only the release page.
@@ -413,11 +417,13 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
 - An Ace or 60 FPS package built by v0.0.3 asks for one rebuild: its game page offers **REBUILD PACKAGE**. The
   package predates the check that it still matches its Ace declaration, and the player refuses to reuse an Ace
   package whose declaration changed. [#3116](https://github.com/Jstar269/Nakagawa-Recomp/pull/3116)
-- If a launcher or shortcut starts `nakagawa_player.exe` with options: v0.0.4 refuses an unknown option, a stray
-  argument or a missing value by name and exits with code 2, where v0.0.3 ignored it and opened the launcher.
-  `--iso <path>` now works as well as `--iso=<path>`, and `--version` prints the version
+- If a launcher or shortcut starts `nakagawa_player.exe` with options: beside an option that runs without the
+  launcher window, such as `--launch-title` or `--prepare`, v0.0.4 refuses an unknown option or a stray argument by
+  name and exits with code 2, where v0.0.3 ignored it. A start that opens the launcher ignores them as v0.0.3 did,
+  and the library says what was ignored. A missing value is refused in every start. `--iso <path>` now works as
+  well as `--iso=<path>`, and `--version` prints the version
   ([Start a game from another launcher](SETUP.md#start-a-game-from-another-launcher)).
-  [#2881](https://github.com/Jstar269/Nakagawa-Recomp/pull/2881)
+  [#2881](https://github.com/Jstar269/Nakagawa-Recomp/pull/2881), [#3725](https://github.com/Jstar269/Nakagawa-Recomp/pull/3725)
 - If you built from source: a development build that calls itself `0.1.0-dev` ranks above 0.0.4, so its Check for
   updates says it has the newest version. Build from this release's commit to get a player that calls itself 0.0.4.
 
