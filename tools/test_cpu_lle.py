@@ -677,72 +677,6 @@ class GeneratedLleFatalFlowTests(unittest.TestCase):
         self.assertIn("$(CPU_LLE_AOT_FIXTURE_C)", recipe)
 
 
-# Test-only stand-in for the SDL3 timer entry points src/rt/sched.c calls.
-# It is used only when SDL3 development headers are absent, so the scheduler
-# proof still runs on a host that cannot build the player.
-SDL_TIMER_SHIM = """\
-#ifndef NK_TEST_SDL_TIMER_SHIM_H
-#define NK_TEST_SDL_TIMER_SHIM_H
-#include <stdint.h>
-#include <time.h>
-static inline uint64_t SDL_GetTicksNS(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-static inline void SDL_DelayPrecise(uint64_t ns) {
-    struct timespec ts;
-    ts.tv_sec = (time_t)(ns / 1000000000ull);
-    ts.tv_nsec = (long)(ns % 1000000000ull);
-    nanosleep(&ts, NULL);
-}
-static inline void SDL_DelayNS(uint64_t ns) { SDL_DelayPrecise(ns); }
-#endif
-"""
-
-# sched.c's preemption timer runs on an SDL thread. With no SDL there is no thread: creation
-# fails, and the scheduler reports the timer unavailable. These harnesses never start it.
-SDL_THREAD_SHIM = """\
-#ifndef NK_TEST_SDL_THREAD_SHIM_H
-#define NK_TEST_SDL_THREAD_SHIM_H
-#include <stdint.h>
-#define SDLCALL
-typedef struct SDL_Mutex SDL_Mutex;
-typedef struct SDL_Condition SDL_Condition;
-typedef struct SDL_Thread SDL_Thread;
-typedef int (SDLCALL *SDL_ThreadFunction)(void *data);
-typedef enum { SDL_THREAD_PRIORITY_LOW, SDL_THREAD_PRIORITY_NORMAL, SDL_THREAD_PRIORITY_HIGH,
-               SDL_THREAD_PRIORITY_TIME_CRITICAL } SDL_ThreadPriority;
-static inline int SDL_SetCurrentThreadPriority(SDL_ThreadPriority p) { (void)p; return 1; }
-static inline const char *SDL_GetError(void) { return ""; }
-static inline SDL_Mutex *SDL_CreateMutex(void) { return 0; }
-static inline SDL_Condition *SDL_CreateCondition(void) { return 0; }
-static inline void SDL_DestroyMutex(SDL_Mutex *mutex) { (void)mutex; }
-static inline void SDL_DestroyCondition(SDL_Condition *cond) { (void)cond; }
-static inline SDL_Thread *SDL_CreateThread(SDL_ThreadFunction fn, const char *name, void *data) {
-    (void)fn; (void)name; (void)data; return 0;
-}
-static inline void SDL_DetachThread(SDL_Thread *thread) { (void)thread; }
-static inline void SDL_LockMutex(SDL_Mutex *mutex) { (void)mutex; }
-static inline void SDL_UnlockMutex(SDL_Mutex *mutex) { (void)mutex; }
-static inline void SDL_SignalCondition(SDL_Condition *cond) { (void)cond; }
-static inline void SDL_WaitCondition(SDL_Condition *cond, SDL_Mutex *mutex) { (void)cond; (void)mutex; }
-static inline int SDL_WaitConditionTimeout(SDL_Condition *cond, SDL_Mutex *mutex, int32_t ms) {
-    (void)cond; (void)mutex; (void)ms; return 0;
-}
-#endif
-"""
-
-# sched.c asks SDL which video driver is active before offering the pause presenter;
-# with no SDL there is no driver, which the scheduler reads as "no presenter".
-SDL_VIDEO_SHIM = """\
-#ifndef NK_TEST_SDL_VIDEO_SHIM_H
-#define NK_TEST_SDL_VIDEO_SHIM_H
-static inline const char *SDL_GetCurrentVideoDriver(void) { return 0; }
-#endif
-"""
-
-
 # Host stubs for fixtures that link the production dispatcher, scheduler and LLE core.
 _INTEGRATION_STUBS = r'''#include "recomp.h"
 #include "cpu_lle.h"
@@ -861,12 +795,12 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
         self._run_generated_tail_eret_case(direct_tail=False, mixed_chain=True)
 
     @unittest.skipUnless(os.name == "nt", "the MSYS2 UCRT64 layout probe runs on Windows only")
-    def test_windows_host_without_msys2_ucrt64_at_the_default_root_uses_the_sdl_shim(self):
+    def test_windows_host_without_msys2_ucrt64_at_the_default_root_builds_without_sdl3(self):
         """A Windows host whose MSYS2 is not at C:/msys64 has no SDL3 the fixture can find.
 
-        The fixture then builds with the default gcc and the test-only SDL shim, as on a
-        Linux host without SDL3. Assuming SDL3 on every Windows host linked sched.c's SDL
-        calls with no -lSDL3 and failed the build for a machine-layout reason.
+        The fixture then builds with the default gcc as the runtime's no-SDL3 configuration,
+        as on a Linux host without SDL3. Assuming SDL3 on every Windows host linked sched.c's
+        SDL calls with no -lSDL3 and failed the build for a machine-layout reason.
         """
         real_exists = Path.exists
 
@@ -930,9 +864,10 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
         compiler = CC
         include_flags = []
         link_flags = []
-        # A host without SDL3 development headers (the hosted Python gate) gets a
-        # test-only timer shim below; sched.c reaches SDL for its monotonic clock
-        # and precise delay only, and the fixture runs with VBLANK pacing off. A
+        # A host without SDL3 development headers (the hosted Python gate) builds the
+        # production sources as the runtime's no-SDL3 configuration: no SR_SDL3VK, so
+        # sched.c reads the host's monotonic clock and sleeps on it without SDL3 and
+        # starts no helper thread (#3734). The fixture runs with VBLANK pacing off. A
         # Windows host counts as having SDL3 only when the MSYS2 UCRT64 gcc and
         # its SDL3 headers are both found at the default root.
         sdl_available = False
@@ -971,20 +906,11 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
             exe_path = work / "fixture.exe"
             source_path.write_text(source, encoding="ascii", newline="\n")
             if not sdl_available:
-                shim_dir = work / "sdl_timer_shim"
-                (shim_dir / "SDL3").mkdir(parents=True)
-                (shim_dir / "SDL3" / "SDL_timer.h").write_text(
-                    SDL_TIMER_SHIM, encoding="ascii", newline="\n")
-                (shim_dir / "SDL3" / "SDL_video.h").write_text(
-                    SDL_VIDEO_SHIM, encoding="ascii", newline="\n")
-                for header in ("SDL_thread.h", "SDL_mutex.h"):
-                    (shim_dir / "SDL3" / header).write_text(
-                        SDL_THREAD_SHIM, encoding="ascii", newline="\n")
-                include_flags.extend((f"-I{shim_dir}", "-D_POSIX_C_SOURCE=200809L"))
+                include_flags.append("-D_POSIX_C_SOURCE=200809L")   # clock_gettime, nanosleep
             common = [
                 "-std=c11", "-O0", "-g", "-fno-strict-aliasing",
                 "-ffunction-sections", "-fdata-sections", "-Isrc/rt",
-                "-Isrc/core", *include_flags, "-DSR_SDL3VK",
+                "-Isrc/core", *include_flags, *(("-DSR_SDL3VK",) if sdl_available else ()),
                 "-D_CRT_SECURE_NO_WARNINGS", "-Wall", "-Wextra",
                 "-DSR_FLIGHT_RECORDER_LINKED", "-DPERF_AOT_INSTRUCTIONS=0",
                 "-DSR_PUBLIC_SAFE", '-DSR_BUILD_DIR="build/lle-integrated"',
