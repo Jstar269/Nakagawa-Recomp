@@ -262,6 +262,104 @@ class AndroidAppContractTests(unittest.TestCase):
             assert ci_pin is not None and android_pin is not None
             self.assertEqual(android_pin.group(1), ci_pin.group(1), cmake_name)
 
+    def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
+        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK
+        carries their licence texts from the same pinned checkout it builds them from, beside the
+        project UI fonts and their own OFL texts."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', gradle, re.S)
+        self.assertIsNotNone(stage)
+        assert stage is not None
+        body = stage.group(1)
+        # The checkout must exist before Gradle reads the licence files out of it.
+        self.assertIn("dependsOn(fetchNativeDeps)", body)
+        self.assertIn('from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
+        for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
+                             ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
+                             ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
+                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING")):
+            self.assertIn(f'from(File(depsDir, "{source}"))', body)
+            self.assertIn(f'rename {{ "{name}" }}', body)
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 4)
+
+    @staticmethod
+    def _sdl_orientation_request(hint: str, resizable: bool) -> str:
+        """What SDL 3.4.20's SDLActivity.setOrientationBis asks the activity for, for the part that
+        decides landscape against portrait (the hint's orientations; with none named, a resizable
+        window may turn every way and a fixed one follows its own shape)."""
+        landscape = "LandscapeLeft" in hint or "LandscapeRight" in hint
+        portrait = "Portrait " in hint or hint.endswith("Portrait") or "PortraitUpsideDown" in hint
+        if landscape and portrait:
+            return "landscape-and-portrait"
+        if landscape:
+            return "landscape"
+        if portrait:
+            return "portrait"
+        return "full-user" if resizable else "by-window-shape"
+
+    def test_the_title_keeps_landscape_when_sdl_requests_a_rotation(self) -> None:
+        """The runtime's game window is resizable, and SDL then asks the activity for a rotation
+        of its own, which replaces the manifest's: with no list of orientations it asks for every
+        one, so a phone turned upright rotated the title to portrait. TitleActivity names the
+        orientations in that request."""
+        source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                  / "TitleActivity.java").read_text(encoding="utf-8")
+        override = re.search(r"@Override\s+public void setOrientationBis\(int w, int h, boolean resizable, "
+                             r"String hint\)\s*\{(.*?)\n    \}", source, re.S)
+        self.assertIsNotNone(override, "the title does not decide the orientations SDL may turn it to")
+        assert override is not None
+        self.assertEqual(re.sub(r"\s+", " ", override.group(1)).strip(),
+                         "super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);")
+        orientations = re.search(r'static final String LANDSCAPE_ORIENTATIONS = "([^"]*)";', source)
+        self.assertIsNotNone(orientations)
+        assert orientations is not None
+        # What SDL does with that value, against what it does with none (the failure).
+        self.assertEqual(self._sdl_orientation_request(orientations.group(1), True), "landscape")
+        self.assertIn("LandscapeLeft", orientations.group(1))
+        self.assertIn("LandscapeRight", orientations.group(1))
+        self.assertEqual(self._sdl_orientation_request("", True), "full-user")
+
+    def test_the_manifest_asks_the_title_for_sensor_landscape_and_handles_its_own_rotation(self) -> None:
+        manifest = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        title = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', manifest, re.S)
+        self.assertIsNotNone(title)
+        assert title is not None
+        self.assertIn('android:screenOrientation="sensorLandscape"', title.group(1))
+        # SDL, not an activity restart, sees the rotation, so the surface is the same one.
+        self.assertRegex(title.group(1), r'android:configChanges="[^"]*orientation[^"]*screenSize')
+
+    def test_the_presenter_follows_a_rotated_surface(self) -> None:
+        """Rotating a title showed its picture on its side and stretched: the swapchain was made
+        with the surface's own rotated transform, which the presenter never pre-rotates for, and
+        was not rebuilt when SDL reported the window's new size."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;", source)
+        self.assertNotIn("sci.preTransform     = caps.currentTransform;", source)
+        self.assertIn("sdl3vk_swap_extent((int)caps.supportedTransforms", source)
+        events = re.search(r"#if defined\(__ANDROID__\)\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:"
+                           r".*?case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
+        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events on Android")
+        # The call each present makes, in present_common itself (the overlay query has its own,
+        # which must not stand in for it). The decisions are the pure functions the host selftest
+        # drives (tests/native/gpu_capture_selftest.c and the lifecycle legs in sdl3vk_selftest.inc).
+        match = re.search(r"^static int present_common\(.*?\) \{\n(.*?)^\}$", source, re.S | re.M)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertIn("apply_pending_resize()", match.group(1))
+        self.assertIn("sdl3vk_resize_rebuild_due(", source.split("static int apply_pending_resize", 1)[1]
+                      .split("\n}\n", 1)[0])
+        self.assertIn("sdl3vk_suboptimal_needs_rebuild(", source.split("static int swap_suboptimal_needs_rebuild", 1)[1]
+                      .split("\n}\n", 1)[0])
+
+    def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
+        """Every desktop swapchain replacement printed a new line: it is now Android's, and a
+        desktop surface's only when its transform is not the identity."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        line = re.search(r"#if defined\(__ANDROID__\)\n(?:[^\n]*\n){0,3}?\s*fprintf\(stderr, \"sdl3vk: swapchain %ux%u"
+                         r".*?#else\n\s*if \(cur_xform != 1 \|\| pre_xform != cur_xform\)\n\s*fprintf\(stderr, "
+                         r"\"sdl3vk: swapchain %ux%u.*?#endif", source, re.S)
+        self.assertIsNotNone(line, "the swapchain line is printed on every desktop replacement")
+
     def test_manifest_requests_no_permissions(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
         # An empty glob (a moved source set) would otherwise pass without reading one manifest.
@@ -667,6 +765,7 @@ class AndroidMakeTargetTests(unittest.TestCase):
     make: str | None
     root: Path
     sdl: Path
+    ttf_include: Path
     build_dir: Path
     android_out: str
 
@@ -685,6 +784,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
             "#define SDL_MICRO_VERSION   18\n", encoding="ascii")
         (cls.sdl / "lib").mkdir()
         (cls.sdl / "lib" / "libSDL3.so").write_bytes(b"")
+        # The pinned checkouts sit side by side (<deps>/SDL/include, <deps>/SDL_ttf/include).
+        cls.ttf_include = cls.root / "SDL_ttf" / "include"
+        (cls.ttf_include / "SDL3_ttf").mkdir(parents=True)
+        for header in ("SDL_ttf.h", "SDL_textengine.h"):
+            (cls.ttf_include / "SDL3_ttf" / header).write_bytes(b"")
         cls.build_dir = cls.root / "build" / "demo"
         cls.build_dir.mkdir(parents=True)
         for name in ("demo_recomp.c", "demo_recomp_0.c", "demo_recomp_funcs.h"):
@@ -732,6 +836,65 @@ class AndroidMakeTargetTests(unittest.TestCase):
         self.assertIn(f'-L"{(self.sdl / "lib").as_posix()}"', link_words)
         # The entry point TitleActivity calls is compiled and linked.
         self.assertRegex(out, r"-c android/app/src/main/cpp/nk_android_title\.c -o \S+/nk_android_title\.o")
+
+    def test_the_in_game_ui_text_is_built_in_with_the_pinned_sdl3_ttf_headers(self) -> None:
+        """A title built without the SDL3_ttf headers logged "this runtime was built without the
+        SDL3_ttf headers" and its pause menu and message dialogs had no text. The Android build
+        finds the headers of the pinned SDL_ttf checkout beside SDL's (the APK carries
+        libSDL3_ttf.so, which the title loads by name), or where ANDROID_SDL3_TTF_INCLUDE says."""
+        commands = self._android_dry_run().replace("\\\n", " ").splitlines()
+        overlay = next((c for c in commands if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(overlay, "the overlay host is not compiled")
+        assert overlay is not None
+        self.assertIn("-DNK_UI_WITH_SDL_TTF", overlay.split())
+        self.assertIn(f'-I"{self.ttf_include.as_posix()}"', overlay)
+        self.assertTrue(any(" -c src/ui/nk_ui_ttf.c " in c and "-DNK_UI_WITH_SDL_TTF" in c
+                            for c in commands), "the text engine is built without SDL3_ttf")
+        # Without the headers the text engine stays out, and the run says why at run time.
+        proc = self._dry_run("compile", *self._android_overrides(),
+                             f"ANDROID_SDL3_TTF_INCLUDE={(self.root / 'missing').as_posix()}")
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        bare = next((c for c in proc.stdout.replace("\\\n", " ").splitlines()
+                     if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(bare)
+        assert bare is not None
+        self.assertNotIn("-DNK_UI_WITH_SDL_TTF", bare.split())
+
+    def test_the_text_engine_needs_both_sdl3_ttf_headers(self) -> None:
+        """The runtime includes SDL_ttf.h and SDL_textengine.h: a checkout with only one of them
+        is no checkout the text engine can be built against."""
+        for present in ("SDL_ttf.h", "SDL_textengine.h"):
+            include = self.root / ("one-header-" + present.replace(".", "-")) / "include"
+            (include / "SDL3_ttf").mkdir(parents=True)
+            (include / "SDL3_ttf" / present).write_bytes(b"")
+            proc = self._dry_run("compile", *self._android_overrides(),
+                                 f"ANDROID_SDL3_TTF_INCLUDE={include.as_posix()}")
+            self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+            overlay = next((c for c in proc.stdout.replace("\\\n", " ").splitlines()
+                            if " -c src/rt/overlay/overlay_host.c " in c), None)
+            self.assertIsNotNone(overlay, f"the overlay host is not compiled with only {present}")
+            assert overlay is not None
+            self.assertNotIn("-DNK_UI_WITH_SDL_TTF", overlay.split(), f"built with only {present}")
+
+    def test_the_title_loads_the_apks_unversioned_sdl3_ttf(self) -> None:
+        host = (ROOT / "src" / "rt" / "overlay" / "overlay_host.c").read_text(encoding="utf-8")
+        self.assertRegex(host, r'#elif defined\(__ANDROID__\)\n(?:/\*[^\n]*\*/\n)?'
+                               r'#define OVERLAY_TTF_LIBRARY "libSDL3_ttf\.so"\n')
+
+    def test_the_title_and_the_text_engine_search_the_same_folders_for_sdl3_ttf(self) -> None:
+        """nk_ui_ttf.c skips Android's relative base path ("./") in its default search, and the
+        overlay host's own candidate list must too: a relative ./libSDL3_ttf.so named a library
+        that is never there."""
+        host = (ROOT / "src" / "rt" / "overlay" / "overlay_host.c").read_text(encoding="utf-8")
+        usable = re.search(r"static bool library_root_usable\(const char \*root\) \{\n"
+                           r"#if defined\(__ANDROID__\)\n\s*return root != NULL && root\[0\] == '/';\n"
+                           r"#else\n\s*return root != NULL;\n#endif\n\}", host)
+        self.assertIsNotNone(usable, "an Android relative folder may hold SDL3_ttf")
+        opening = host.split("static NkUiTtf *open_fonts", 1)[1]
+        self.assertRegex(opening, r"if \(library_root_usable\(roots\[r\]\) &&\s+join\(roots\[r\], "
+                                  r"OVERLAY_TTF_LIBRARY")
+        engine = (ROOT / "src" / "ui" / "nk_ui_ttf.c").read_text(encoding="utf-8")
+        self.assertRegex(engine, r"if \(base != NULL && base\[0\] == '/'\) \{")
 
     def test_every_object_is_position_independent_and_posix(self) -> None:
         out = self._android_dry_run()

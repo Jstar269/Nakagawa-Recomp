@@ -173,8 +173,16 @@ require(File(vfpuTables, "PROVENANCE.json").isFile) {
 // tables (assets/vfpu, with their PROVENANCE.json), and for each bundled title its flat image and
 // package description.
 val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
+    // The licence texts below are read from the pinned checkout the native build compiles.
+    dependsOn(fetchNativeDeps)
     into(bundledAssets)
     from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK ships their
+    // licence texts, the same texts the pinned checkout holds. The fonts' own OFL texts sit beside them.
+    from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/LICENSE.TXT")) { into("app/assets/licenses"); rename { "FreeType-LICENSE.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/docs/FTL.TXT")) { into("app/assets/licenses"); rename { "FreeType-FTL.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }
     from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
     from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
     // TitleActivity runs from the app files directory. The runtime loads these
