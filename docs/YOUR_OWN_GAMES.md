@@ -36,10 +36,12 @@ Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the ga
   from a local folder as they are and decrypts nothing. The project
   doesn't include, share or upload them. Connect your PSP by USB as [Copying the fonts from your PSP](SETUP.md#copying-the-fonts-from-your-psp)
   describes and choose **GET FONTS FROM MY PSP** in **Settings > PSP FONTS**, or
-  copy them to a folder and run `python tools/nk_cli.py fonts import <folder>`.
-  If two files cover the same slot, pick one with `--choose <slot>=<file>`
-  (slots: `japanese`, `latin`, `korean`). Check the result with
-  `python tools/nk_cli.py fonts status`. Without them, Nakagawa uses open
+  copy them to a folder and choose **CHOOSE FONT FILES** there. From a source
+  checkout, `python tools/nk_cli.py fonts import <folder>` does the same; the
+  release ZIP has no `python` on `PATH`, so use the Settings page there.
+  If two files cover the same slot, the command takes `--choose <slot>=<file>`
+  (slots: `japanese`, `latin`, `korean`), and
+  `python tools/nk_cli.py fonts status` shows the result. Without them, Nakagawa uses open
   replacement fonts that the project builds with its own converter
   (`tools/ttf2pgf.py`, [#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)).
 

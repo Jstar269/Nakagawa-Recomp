@@ -8,7 +8,10 @@ the two showcase demos without a screen. To play a game you own, start with
 
 ## Prerequisites
 
-Everything a new Windows machine needs, in one list. The versions are floors; the
+**Using the release ZIP?** It carries the build tools, so you need only item 1 and item 7 of this list. Go to
+[Install, update and uninstall](#install-update-and-uninstall-windows).
+
+Everything a new Windows machine needs to build from source, in one list. The versions are floors; the
 [supported baseline](#supported-development-baseline) says what is tested.
 
 1. **Windows 11 x64** with a Vulkan-capable GPU and its current graphics driver. The player loads the
