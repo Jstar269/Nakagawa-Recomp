@@ -473,8 +473,11 @@ typedef struct Target {
     /* The box [draw_x0, draw_x1) x [draw_y0, draw_y1) the GPU drew since guest VRAM last
      * matched. The GE has no buffer height: FB_H is the image's, and what a title keeps below its
      * target, vertices for one, is not the target's. Nor are the columns beside the box: a title
-     * may keep palettes in the stride padding of the rows it draws. Every pixel of the image
-     * outside the box equals guest VRAM. */
+     * may keep palettes in the stride padding of the rows it draws, and targets less than a row
+     * apart share their rows (LittleBigPlanet's 128-pixel tiles of one 512-pixel stride, #3758). A
+     * write-back writes the box alone (write_guest_fb), so no pixel outside it reaches guest VRAM
+     * from this image. Each one equals guest VRAM, except where the write-back of another target
+     * sharing these rows has changed those bytes since this image was seeded. */
     int draw_x0, draw_y0, draw_x1, draw_y1;
     /* The host twin (s_twin only): a host-only image at the twin's scale that every write to
      * `img` also reaches, drawn with the Enhanced picture options; the presenter shows it.
@@ -612,7 +615,7 @@ typedef struct {
     VkImage image;
     uint64_t gen;
     uint32_t fba, stride, fmt;
-    int y0, y1;                            /* the rows the commit writes */
+    int x0, y0, x1, y1;                    /* the box the commit writes */
     int pending;
     int commit;
 } ReadbackSlot;
@@ -2034,10 +2037,11 @@ static void cmd_copy_readback(VkCommandBuffer cmd, VkImage img, VkImageAspectFla
     vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, regions, c);
 }
 
-/* `src` is a readback (cmd_copy_readback); each guest pixel of rows [y0, y1) is written from the
- * top-left device subpixel of its scale x scale cell (identity at scale 1). */
+/* `src` is a readback (cmd_copy_readback); each guest pixel of the box [x0, x1) x [y0, y1) is written
+ * from the top-left device subpixel of its scale x scale cell (identity at scale 1). Only the box:
+ * the rest of its rows may be another target's newer pixels (Target.draw_x0, #3758). */
 static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, uint32_t fmt,
-                          int y0, int y1) {
+                          int x0, int y0, int x1, int y1) {
     uint32_t srow = SCL_W;
     GeGpuFbDescriptor desc = target_descriptor(fba, stride, fmt);
     GeGpuFbSpan span;
@@ -2051,15 +2055,19 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
     uint32_t rba = span.base;
     if (y1 > (int)desc.height) y1 = (int)desc.height;   /* the target's rows inside VRAM */
     if (y1 < y0) y1 = y0;
+    if (x0 < 0) x0 = 0;
+    if (x1 > (int)wb) x1 = (int)wb;                       /* a row's pixels inside its stride */
+    if (x1 < x0) x1 = x0;
+    const uint32_t xa = (uint32_t)x0, xb = (uint32_t)x1;
     for (uint32_t y = (uint32_t)y0; y < (uint32_t)y1; y++) {
         const uint32_t *sl = src + y * readback_row_step() * srow;
         if ((fmt & 3) == 3) {
             uint32_t *dst = (uint32_t *)SR_HOST(rba + y * stride * 4);
-            if (s_scale == 1) memcpy(dst, sl, wb * 4);
-            else for (uint32_t x = 0; x < wb; x++) dst[x] = sl[x * s_scale];
+            if (s_scale == 1) memcpy(dst + xa, sl + xa, (size_t)(xb - xa) * 4u);
+            else for (uint32_t x = xa; x < xb; x++) dst[x] = sl[x * s_scale];
         } else {
             uint16_t *dst = (uint16_t *)SR_HOST(rba + y * stride * 2);
-            for (uint32_t x = 0; x < wb; x++)
+            for (uint32_t x = xa; x < xb; x++)
                 dst[x] = (uint16_t)fb_pack(sl[x * s_scale], fmt);
         }
     }
@@ -2090,7 +2098,7 @@ static int readback_finish(ReadbackSlot *r, int wait, int allow_commit) {
     int commit_failed = 0;
     if (allow_commit && r->commit && t && t->used && t->img == r->image &&
         t->gpu_valid && t->render_gen == r->gen) {
-        if (write_guest_fb(r->map, r->fba, r->stride, r->fmt, r->y0, r->y1)) {
+        if (write_guest_fb(r->map, r->fba, r->stride, r->fmt, r->x0, r->y0, r->x1, r->y1)) {
             /* As target_readback: ge.c's cached depth surface over these rows is now stale. */
             const uint32_t row = r->stride * (r->fmt == 3u ? 4u : 2u);
             ge_zbuf_invalidate_guest_span(0x04000000u + r->fba + (uint32_t)r->y0 * row,
@@ -3762,7 +3770,8 @@ static int target_readback(Target *t) {
     cmd_copy_readback(s_cmd, t->img, VK_IMAGE_ASPECT_COLOR_BIT, s_xfer, 4u);
     if (!cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION)) return 0;
     const int y0 = t->draw_y0, y1 = t->draw_y1;
-    if (!write_guest_fb((const uint32_t *)s_xfer_map, t->fba, t->stride, t->fmt, y0, y1)) return 0;
+    if (!write_guest_fb((const uint32_t *)s_xfer_map, t->fba, t->stride, t->fmt, t->draw_x0, y0, t->draw_x1, y1))
+        return 0;
     uint32_t row = t->stride * (t->fmt == 3u ? 4u : 2u);
     ge_zbuf_invalidate_guest_span(0x04000000u + t->fba + (uint32_t)y0 * row,
                                   (uint32_t)(y1 - y0) * row);
@@ -3868,7 +3877,7 @@ static int target_prepare_present(Target *t) {
     r->image = t->img;
     r->gen = t->render_gen;
     r->fba = t->fba; r->stride = t->stride; r->fmt = t->fmt;
-    r->y0 = t->draw_y0; r->y1 = t->draw_y1;
+    r->x0 = t->draw_x0; r->y0 = t->draw_y0; r->x1 = t->draw_x1; r->y1 = t->draw_y1;
     r->commit = copy;
     r->pending = 1;
     return 1;
