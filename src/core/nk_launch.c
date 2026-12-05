@@ -1237,6 +1237,15 @@ bool nk_launch_runtime_package_cache_identity(
         return false;
     }
     const char *source_iso_path = game->is_showcase_package ? NULL : game->iso_path;
+    /* The checks nk_launch_validate_runtime_package makes, before the path is read: a field
+       with no terminator, or a path that names a Windows device, has no cache identity
+       (#3337). The package-status worker then validates the package, which refuses either
+       by name. */
+    if (source_iso_path && (!memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
+                            nk_platform_path_is_device(source_iso_path))) {
+        if (out_identity) out_identity[0] = '\0';
+        return false;
+    }
     return nk_title_manifest_aot_package_cache_identity(
         user_data_root, game->disc_id, game->enhancement_package_id, game->title_id,
         game->is_experimental,

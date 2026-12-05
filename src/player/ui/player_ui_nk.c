@@ -310,8 +310,9 @@ struct PlayerUiNk {
     bool rebuild_focus_pending;
     char rebuild_text[256];
     char rebuild_notice[96];
-    /* the data folder notice, the library file's notice and the drop summary together */
-    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 4u];
+    /* the data folder notice, the library file's notice, the drop summary and what the command
+       line had that was ignored (player_cli_notice), together */
+    char library_notice[4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 5u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -375,7 +376,8 @@ struct PlayerUiNk {
 };
 
 /* The clip reader: PSP_GAME/SND0.AT3 from the user's disc image, read into memory
-   only (player_ui_snd0.h); a disc without one is silent. */
+   only (player_ui_snd0.h); a disc without one is silent, and so is a library path that
+   names a Windows device, which is never opened and is refused by name at launch. */
 static PlayerUiSnd0ReadResult player_ui_read_snd0(const char *iso_path, uint8_t **bytes,
                                                   size_t *size, void *user,
                                                   bool (*cancel)(void *), void *cancel_user) {
@@ -385,7 +387,8 @@ static PlayerUiSnd0ReadResult player_ui_read_snd0(const char *iso_path, uint8_t 
                                        PLAYER_UI_SND0_MAX_FILE_BYTES, bytes, size,
                                        cancel, cancel_user);
     if (status == NK_ICON_OK) return PLAYER_UI_SND0_READ_OK;
-    return status == NK_ICON_ERR_MISSING || status == NK_ICON_ERR_INVALID_PARAM
+    return status == NK_ICON_ERR_MISSING || status == NK_ICON_ERR_INVALID_PARAM ||
+                   status == NK_ICON_ERR_DEVICE_PATH
                ? PLAYER_UI_SND0_READ_MISSING
                : PLAYER_UI_SND0_READ_FAILED;
 }
@@ -2549,6 +2552,20 @@ unsigned player_ui_nk_test_focus(const PlayerUiNk *player) {
 
 const char *player_ui_nk_test_find(const PlayerUiNk *player) {
     return player_ui_nk_find_open(player) ? player->find_query : NULL;
+}
+
+const char *player_ui_nk_test_library_notice(const PlayerUiNk *player) {
+    return player != NULL ? player->library_notice : "";
+}
+
+bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right,
+                                          float *layout_width) {
+    if (player == NULL || player->ui == NULL ||
+        !player_ui_library_right_edge(player->ui, right)) {
+        return false;
+    }
+    *layout_width = nk_ui_layout_width(player->ui);
+    return true;
 }
 
 size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total) {
@@ -4876,11 +4893,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The data folder notice (#324), the library file's notice and the one summary of files
-           dropped together (#2007), in that order. */
-        const char *notices[3] = {app->data_folder_notice, app->library_notice, app->drop_notice};
+        /* The data folder notice (#324), the library file's notice, the one summary of files
+           dropped together (#2007) and what the command line had that was ignored, in that
+           order. */
+        const char *notices[4] = {app->data_folder_notice, app->library_notice, app->drop_notice,
+                                  app->cli_notice};
         player->library_notice[0] = '\0';
-        for (size_t i = 0u; i < 3u; ++i) {
+        for (size_t i = 0u; i < 4u; ++i) {
             if (notices[i][0] == '\0') continue;
             size_t used = strlen(player->library_notice);
             snprintf(player->library_notice + used, sizeof(player->library_notice) - used, "%s%s",

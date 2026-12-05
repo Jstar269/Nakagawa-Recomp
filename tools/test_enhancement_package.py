@@ -147,6 +147,13 @@ class TestSubprocessBound(unittest.TestCase):
 class TestEnhancementPackageSchema(unittest.TestCase):
     """Test enhancement package schema validation and fail-closed rules."""
 
+    def test_non_utf8_package_has_a_named_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "malformed.json"
+            path.write_bytes(b'{"id":"\xff"}')
+            with self.assertRaisesRegex(EnhancementPackageError, "Package JSON is not valid UTF-8"):
+                load_package(path)
+
     def setUp(self) -> None:
         self.valid_presentation_pkg: dict[str, Any] = {
             "schema_version": 1,
@@ -2684,6 +2691,16 @@ class TestEnhancementDataTransforms(unittest.TestCase):
     def _csv_entry(self, csv: bytes, cells: list[dict[str, Any]]) -> dict[str, Any]:
         return {"id": "F1", "path": "data/p/t.csv", "sha256": hashlib.sha256(csv).hexdigest(),
                 "format": "csv", "header_row": 0, "first_data_row": 1, "cells": cells}
+
+    def test_csv_rescales_small_float32_values_to_plain_decimals(self) -> None:
+        for value in (1e-20, 2**-148, -(2**-148)):
+            with self.subTest(value=value):
+                csv = f"V\n{value:.60f}\n".encode("ascii")
+                entry = self._csv_entry(csv, [{"column": "V", "type": "f32", "transform": "step_x0.5"}])
+                _, cell = transform_data_file(entry, csv).splitlines()
+                self.assertRegex(cell, rb"^-?0\.[0-9]+$")
+                stock = struct.unpack("<f", struct.pack("<f", value))[0]
+                self.assertEqual(struct.pack("<f", float(cell)), struct.pack("<f", stock / 2))
 
     def test_csv_cells(self) -> None:
         csv = b"Key,A,B\nx,3,0.1\ny,10,2.50\n\n"

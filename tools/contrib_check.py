@@ -384,6 +384,10 @@ _SDK_HEADER_PREFIXES = {
 #: root with no directory.  A letter or digit must follow `psp`, so the
 #: project's own `psp_*` headers are never mistaken for the SDK.
 _PSPSDK_HEADER = re.compile(r"psp[a-z0-9]+(?:_[a-z0-9]+)*\.h")
+#: libctru's `3ds.h` and the headers under its `3ds/` folder.  Only the New 3DS
+#: units (`src/platform/n3ds/`) include them, and only devkitARM builds those
+#: (`make -f mk/lite_3ds.mk lite-3ds`), so the host compile never finds them.
+_LIBCTRU_HEADER = re.compile(r"3ds(?:/[a-z0-9_]+)*\.h")
 
 #: A shared tool is exercised by more than the module named after it.  These
 #: extra modules are the ones whose failures the hosted Python gate attributes
@@ -1037,7 +1041,15 @@ def _unit_jobs() -> int:
 
 
 def _module_weight(module: str, data: ci_test_shards.WeightData) -> float:
-    return data.weights.get(module.rsplit(".", 1)[-1], data.default_seconds)
+    """A module's measured seconds.  A module the data lists under ``split`` has no module-level
+    weight, only ``MODULE.CLASS`` weights, and a local run runs it whole in one process, so it
+    weighs the sum of its class weights (#3374)."""
+    name = module.rsplit(".", 1)[-1]
+    if name in data.split:
+        classes = [seconds for unit, seconds in data.weights.items()
+                   if unit != name and ci_test_shards.unit_module(unit) == name]
+        return sum(classes) if classes else data.default_seconds
+    return data.weights.get(name, data.default_seconds)
 
 
 def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs: int) -> tuple[
@@ -1065,7 +1077,9 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
             parallel.append(batch(shared))
         else:
             by_name = {module.rsplit(".", 1)[-1]: module for module in shared}
-            unseparated = ci_test_shards.WeightData(data.default_seconds, data.weights, ())
+            # Whole modules, each at its own weight (a split module's is the sum of its classes).
+            whole = {name: _module_weight(module, data) for name, module in by_name.items()}
+            unseparated = ci_test_shards.WeightData(data.default_seconds, whole, ())
             plan = ci_test_shards.plan_shards(list(by_name), unseparated, count)
             parallel.extend(batch([by_name[name] for name in shard]) for shard in plan.shards if shard)
     alone = (batch(exclusive),) if exclusive else ()
@@ -1500,6 +1514,8 @@ def _missing_sdk(output: str) -> str | None:
             return f"{sdk} ({header}) is not installed"
     if _PSPSDK_HEADER.fullmatch(header):
         return f"the PSPSDK ({header}) is not installed"
+    if _LIBCTRU_HEADER.fullmatch(header):
+        return f"libctru ({header}) is not installed"
     return None
 
 

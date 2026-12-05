@@ -24,6 +24,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from typing import IO, Callable, Iterable, Literal, overload
 import unicodedata
@@ -1450,6 +1451,115 @@ def _artifact_zip_members(archive: zipfile.ZipFile) -> Iterable[ArtifactMember]:
         yield ArtifactMember(name, info.file_size, None if directory else partial(archive.open, info))
 
 
+#: The Linux release archive (#306): gzip's magic, the archive suffix and the only member types it holds.
+_ARTIFACT_GZIP_MAGIC = b"\x1f\x8b"
+_ARTIFACT_TAR_SUFFIX = ".tar.gz"
+_ARTIFACT_TAR_TYPES = frozenset((tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE))
+#: The modes stage_install.write_portable_tar gives: 0755 for every folder and for a file with an
+#: execute bit in the stage, 0644 for every other file.
+_ARTIFACT_TAR_FOLDER_MODES = frozenset((0o755,))
+_ARTIFACT_TAR_FILE_MODES = frozenset((0o644, 0o755))
+#: Programs the Linux archive carries at 0755, so the unpacked folder starts as it is.
+_ARTIFACT_TAR_PROGRAMS = frozenset(("bin/nakagawa_player",))
+#: How much compressed input the gzip check reads, and how much it inflates, at a time.
+_ARTIFACT_GZIP_CHUNK = 1 << 20
+
+
+def _artifact_tar_root(path: Path) -> str:
+    """The one top-level folder of ``<name>.tar.gz``: ``<name>``."""
+    name = path.name
+    if not name.endswith(_ARTIFACT_TAR_SUFFIX) or name == _ARTIFACT_TAR_SUFFIX:
+        raise ArtifactAuditError(f"ARTIFACT_TAR_NAME: {name!r} does not end in {_ARTIFACT_TAR_SUFFIX}")
+    return name.removesuffix(_ARTIFACT_TAR_SUFFIX)
+
+
+def _artifact_tar_open(archive: tarfile.TarFile, info: tarfile.TarInfo) -> IO[bytes]:
+    stream = archive.extractfile(info)
+    if stream is None:
+        raise ArtifactAuditError(f"ARTIFACT_MEMBER_TYPE: {info.name!r} has no file data")
+    return stream
+
+
+def _artifact_tar_members(archive: tarfile.TarFile, root: str) -> Iterable[ArtifactMember]:
+    """The members under ``root/``, named without it; a folder only when it holds nothing.
+
+    The names are the resolved ones (PAX and GNU long names applied). Anything but a
+    regular file or a folder, a sparse or set-id member, a mode the writer does not give
+    (a folder not at 0755, a file not at 0644 or 0755, a program in
+    ``_ARTIFACT_TAR_PROGRAMS`` not at 0755), a name outside ``root/``, a repeated name, and
+    an archive without its ``root`` folder are refused.
+    """
+    _artifact_path(root)
+    prefix = root + "/"
+    names: set[str] = set()
+    members: list[tuple[str, tarfile.TarInfo]] = []
+    parents: set[str] = set()
+    root_seen = False
+    for info in archive.getmembers():
+        name = info.name
+        if info.type not in _ARTIFACT_TAR_TYPES or info.sparse is not None:
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_TYPE: {name!r} is not a regular file or folder")
+        if info.mode & 0o7000:
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_MODE: {name!r} has a set-id or sticky bit")
+        if name in names:
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_DUPLICATE: {name!r}")
+        names.add(name)
+        permissions = info.mode & 0o777
+        if permissions not in (_ARTIFACT_TAR_FOLDER_MODES if info.isdir() else _ARTIFACT_TAR_FILE_MODES):
+            allowed = "a folder must be 0755" if info.isdir() else "a file must be 0644 or 0755"
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_MODE: {name!r} has mode {permissions:04o}; {allowed}")
+        if name == root:
+            if not info.isdir():
+                raise ArtifactAuditError(f"ARTIFACT_MEMBER_TYPE: the top-level {root!r} is not a folder")
+            root_seen = True
+            continue
+        if not name.startswith(prefix):
+            raise ArtifactAuditError(f"ARTIFACT_TAR_OUTSIDE_ROOT: {name!r} is not under {prefix}")
+        relative = _artifact_path(name.removeprefix(prefix))
+        if relative in _ARTIFACT_TAR_PROGRAMS and permissions != 0o755:
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_MODE: {relative} is a program and must be 0755, "
+                                     f"not {permissions:04o}")
+        members.append((relative, info))
+        if "/" in relative:
+            parents.add(relative.rsplit("/", 1)[0])
+    if not root_seen:
+        raise ArtifactAuditError(f"ARTIFACT_TAR_ROOT_MISSING: no {prefix} folder entry")
+    for relative, info in members:
+        if info.isdir():
+            if relative not in parents:
+                yield ArtifactMember(relative + "/", 0, None)
+        else:
+            yield ArtifactMember(relative, info.size, partial(_artifact_tar_open, archive, info))
+
+
+def _artifact_is_gzip(path: Path) -> bool:
+    with path.open("rb") as stream:
+        return stream.read(len(_ARTIFACT_GZIP_MAGIC)) == _ARTIFACT_GZIP_MAGIC
+
+
+def _artifact_gzip_check(path: Path) -> None:
+    """Inflate the whole gzip stream, so its CRC-32 and length trailer are checked.
+
+    The tar reader stops at the archive's end marker and never reaches the trailer. The
+    writer emits one gzip member and nothing after it, so a stream that ends early, a
+    second member and any other trailing byte are refused too.
+    """
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        with path.open("rb") as stream:
+            while not inflate.eof and (chunk := stream.read(_ARTIFACT_GZIP_CHUNK)):
+                while chunk and not inflate.eof:
+                    inflate.decompress(chunk, _ARTIFACT_GZIP_CHUNK)
+                    chunk = inflate.unconsumed_tail
+            trailing = bool(inflate.unused_data or stream.read(1))
+    except zlib.error as exc:
+        raise ArtifactAuditError(f"ARTIFACT_TAR_GZIP: {exc}") from exc
+    if not inflate.eof:
+        raise ArtifactAuditError("ARTIFACT_TAR_GZIP: the gzip stream ends before its CRC-32 and length trailer")
+    if trailing:
+        raise ArtifactAuditError("ARTIFACT_TAR_GZIP: data follows the archive's one gzip stream")
+
+
 def _artifact_record_name(name: str, directory: bool, seen: dict[str, tuple[str, bool]],
                           explicit: set[str]) -> str:
     path = _artifact_path(name, directory=directory)
@@ -1725,18 +1835,29 @@ def _audit_artifact_members(members: Iterable[ArtifactMember], reference: Artifa
                 raise ArtifactAuditError("ARTIFACT_TOOLCHAIN_COMMIT: source identity differs from reference")
 
 
-def audit_artifact(path: Path, reference: ArtifactReference) -> None:
-    """Audit the closed portable ZIP or regular-file directory against approved member pins."""
+def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | None = None) -> None:
+    """Audit the closed portable ZIP, Linux ``.tar.gz`` or regular-file directory against approved member pins.
+
+    A gzip file (by its magic, or a ``.tar.gz`` name) is read as the Linux archive: its
+    members sit under one top-level folder, ``tar_root`` or else the archive's name
+    without ``.tar.gz``, which is stripped before the pins are compared. Its gzip stream
+    is read through its trailer first.
+    """
     try:
         mode = path.lstat().st_mode
         if path.is_junction() or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-            raise ArtifactAuditError("ARTIFACT_INPUT_TYPE: expected a ZIP or directory")
+            raise ArtifactAuditError("ARTIFACT_INPUT_TYPE: expected a ZIP, a .tar.gz or a directory")
         if stat.S_ISDIR(mode):
             _audit_artifact_members(_artifact_directory_members(path), reference)
+        elif path.name.endswith(_ARTIFACT_TAR_SUFFIX) or _artifact_is_gzip(path):
+            root = _artifact_tar_root(path) if tar_root is None else tar_root
+            _artifact_gzip_check(path)
+            with tarfile.open(path, mode="r:gz") as tar:
+                _audit_artifact_members(_artifact_tar_members(tar, root), reference)
         else:
             with zipfile.ZipFile(path) as archive:
                 _audit_artifact_members(_artifact_zip_members(archive), reference)
-    except (OSError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+    except (OSError, zipfile.BadZipFile, tarfile.TarError, zlib.error, EOFError, RuntimeError) as exc:
         raise ArtifactAuditError(f"ARTIFACT_UNREADABLE: {exc}") from exc
 
 
@@ -2530,6 +2651,80 @@ STALE_CONTROL_FIX = (
     "(stage your changes first; a new or removed public path follows "
     "docs/PUBLICATION_READINESS.md instead)"
 )
+
+
+# ---------------------------------------------------------------------------
+# Admission pending (rules relief, owner decision 2026-12-01)
+# ---------------------------------------------------------------------------
+#
+# A new file is a new public path, and only the maintainer's admission makes it
+# one. Until then the local hooks used to refuse the commit and the push, so a
+# maintainer's agent could not open even a Draft before the admission, while a
+# contributor pushing from a fork got admitted later. With
+# ``--admission-pending-base`` the local audit reports the findings that only
+# say "not admitted yet" as a warning for a path the branch adds, and the push
+# goes ahead. Nothing else changes: every other finding stays fatal, a path
+# with any other finding keeps all of its findings fatal, a name that
+# ``policy_sync.py --apply`` never adds on its own stays fatal, a hosted run
+# (``GITHUB_ACTIONS=true``, as in the hygiene job that runs these hooks) ignores
+# the option, and the hosted **Trusted provenance attestation** runs this audit
+# with ``--committed-tree``, which refuses the option, so an unadmitted path
+# still cannot land.
+
+#: The findings an unadmitted new path produces: not classified by the profile (and so not
+#: public scope), or, once the profile lists it, no entry in the provenance ledger.
+ADMISSION_PENDING_CODES = frozenset({"POLICY_UNCLASSIFIED", "UNRESOLVED_PUBLIC", "PROVENANCE_MISSING"})
+ADMISSION_PENDING_NOTE = (
+    "the branch adds this path and the maintainer has not admitted it yet; the push may go ahead, and the "
+    "pull request's Trusted provenance attestation stays red until the admission "
+    "(docs/PUBLICATION_READINESS.md, \"Pushing before admission\")"
+)
+
+
+def admission_base_paths(ref: str, repo_root: Path) -> frozenset[str]:
+    """Every path of the merge base of ``HEAD`` and ``ref``: the paths the branch did not add.
+
+    Raises ``RuntimeError`` when the base cannot be read (no such ref, no common history, no commit yet); the
+    caller then treats no path as pending.
+    """
+    if not ref.strip() or ref.startswith("-"):
+        raise RuntimeError(f"--admission-pending-base names no ref: {ref!r}")
+    base = _git_output(["merge-base", "HEAD", ref], repo_root).strip()
+    listing = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", "--full-tree", "--name-only", f"{base}^{{tree}}"], cwd=repo_root,
+        env=isolated_git_env(root=repo_root), capture_output=True, check=False,
+    )
+    if listing.returncode != 0:
+        raise RuntimeError(f"git ls-tree of the merge base {base} failed")
+    return frozenset(item.decode("utf-8", errors="surrogateescape") for item in listing.stdout.split(b"\0") if item)
+
+
+def split_admission_pending(
+    findings: list[Finding], base_paths: frozenset[str],
+) -> tuple[list[Finding], list[Finding]]:
+    """``(fatal, pending)``: the findings of a path the branch adds that only say it is not admitted yet.
+
+    A path's findings are pending only when all of these hold: the base does not carry the path; its name is
+    not one ``policy_sync.py --apply`` never adds on its own (fonts, binary formats, PGF/PGD, keys and secrets,
+    oracle and private-input names); every finding it has is in ``ADMISSION_PENDING_CODES``; and an
+    ``UNRESOLVED_PUBLIC`` comes with the ``POLICY_UNCLASSIFIED`` that causes it. Anything else keeps every
+    finding of that path fatal.
+    """
+    from policy_sync import is_high_risk  # noqa: PLC0415  (only this option needs it)
+
+    codes: dict[str, set[str]] = {}
+    for finding in findings:
+        codes.setdefault(finding.path, set()).add(finding.code)
+    pending_paths = {
+        path for path, found in codes.items()
+        if path not in base_paths
+        and not is_high_risk(path)
+        and found <= ADMISSION_PENDING_CODES
+        and ("UNRESOLVED_PUBLIC" not in found or "POLICY_UNCLASSIFIED" in found)
+    }
+    fatal = [finding for finding in findings if finding.path not in pending_paths]
+    pending = [finding for finding in findings if finding.path in pending_paths]
+    return fatal, pending
 
 
 #: Text bytes the repository governs as UTF-8 without BOM, LF, final newline.
@@ -4377,12 +4572,25 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         help="Audit candidate public tree scope (fails if unresolved assets marked non-public are present)",
     )
     parser.add_argument(
+        "--admission-pending-base",
+        metavar="REF",
+        default=None,
+        help=(
+            "Local hooks only: for a path absent from merge-base(HEAD, REF) whose only findings say the "
+            "maintainer has not admitted it yet (" + ", ".join(sorted(ADMISSION_PENDING_CODES)) + "), report "
+            "them as an ADMISSION_PENDING warning instead of failing. A high-risk name, and every other "
+            "finding, stays fatal. Ignored on a hosted runner (GITHUB_ACTIONS=true). Refused with "
+            "--committed-tree and --candidate-root, the trusted and release audits"
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print JSON report to stdout instead of text summary",
     )
-    parser.add_argument("--artifact", type=Path, metavar="ZIP_OR_DIRECTORY",
-                        help="audit a closed portable release artifact instead of a source tree")
+    parser.add_argument("--artifact", type=Path, metavar="ARCHIVE_OR_DIRECTORY",
+                        help="audit a closed portable release artifact (a ZIP, a Linux <name>.tar.gz "
+                             "holding one <name>/ folder, or a directory) instead of a source tree")
     parser.add_argument("--artifact-reference", type=Path,
                         help="independently approved release pin JSON or verified reference layout")
     parser.add_argument("--approved-bundle", type=Path,
@@ -4422,6 +4630,15 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
     if args.committed_tree and (args.candidate_root or args.worktree):
         print(
             "publication audit failed: --committed-tree cannot be combined with --candidate-root or --worktree",
+            file=sys.stderr,
+        )
+        return 2
+    if args.admission_pending_base is not None and (args.committed_tree or args.candidate_root):
+        # The trusted attestation audits --committed-tree and a release audits --candidate-root: an unadmitted
+        # path stays a failure there whatever a caller passes.
+        print(
+            "publication audit failed: --admission-pending-base is for the local hooks only and cannot be "
+            "combined with --committed-tree or --candidate-root",
             file=sys.stderr,
         )
         return 2
@@ -4511,6 +4728,26 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         extra_private_roots=args.private_root,
         trusted_waiver_base=trusted_waiver_base,
     )
+    pending: list[Finding] = []
+    if args.admission_pending_base is not None:
+        from policy_sync import hosted_runner  # noqa: PLC0415  (only this option needs it)
+
+        if hosted_runner():
+            # The hosted hygiene job runs the same hook entry as a local commit: fail closed there.
+            print("publication audit: --admission-pending-base is ignored on a hosted runner "
+                  "(GITHUB_ACTIONS=true); every finding stays fatal", file=sys.stderr)
+        else:
+            try:
+                base_paths = admission_base_paths(args.admission_pending_base, audit_root)
+            except (OSError, RuntimeError) as error:
+                # Fail closed: without a base nothing can be shown to be new, so every finding stays fatal.
+                print(f"publication audit: no admission-pending base ({error}); every finding stays fatal",
+                      file=sys.stderr)
+            else:
+                findings, pending = split_admission_pending(findings, base_paths)
+    for path in sorted({finding.path for finding in pending}):
+        codes = ", ".join(sorted({finding.code for finding in pending if finding.path == path}))
+        print(f"ADMISSION_PENDING (warning): {path}: {codes}: {ADMISSION_PENDING_NOTE}", file=sys.stderr)
     report = generate_manifest_report(
         entries,
         findings,
@@ -4557,6 +4794,7 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
             },
             "summary": report["summary"],
             "findings": [{"code": finding.code, "path": finding.path} for finding in findings],
+            "admission_pending": [{"code": finding.code, "path": finding.path} for finding in pending],
         }
         print(json.dumps(safe_report, indent=2))
         return 1 if findings else 0
@@ -4578,7 +4816,9 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
             print(STALE_CONTROL_FIX, file=sys.stderr)
         return 1
 
-    print(f"publication audit: OK ({len(entries)} {scope} files, {content_source} content)")
+    waiting = len({finding.path for finding in pending})
+    note = f"; {waiting} new path(s) awaiting admission, see the warnings above" if waiting else ""
+    print(f"publication audit: OK ({len(entries)} {scope} files, {content_source} content{note})")
     return 0
 
 

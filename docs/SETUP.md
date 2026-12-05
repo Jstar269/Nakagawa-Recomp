@@ -304,8 +304,7 @@ Two known limits:
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
-carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.3 is the ZIP only, and the installer
-is planned for v0.1.0. The unpacked folder, or the installed
+carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.4, like v0.0.3, is the ZIP only. The unpacked folder, or the installed
 program, holds nothing you create, so installing and removing it never touches your games or saves.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
@@ -355,9 +354,9 @@ rather than silently overwritten unless explicitly replaced, and every written p
 picture cannot be written after the list changed, the list is put back and the failure is named; if the list cannot be
 put back, its saved copy is kept and named. Nakagawa never removes a shortcut or the pictures it copied.
 
-**Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy of the development version (`main`), **CHECK FOR UPDATES** only looks for a newer release; downloading its ZIP and installing it are two more clicks. Installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
-one. The new version finds the default per-user folders. In portable mode, follow the
-[copy and verification steps](#portable-mode-portabletxt) before deleting the old folder.
+**Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy, **CHECK FOR UPDATES** only looks for a newer release. A build that carries an update-signing key ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)) can then download its ZIP and install it, two more clicks; installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
+one. No release and no build of `main` carries that key yet, so the player says it doesn't download updates itself and links to the release page: unpack the new ZIP into a new folder yourself. Your data is in the per-user folders below, so the new version finds it. Delete the old folder when you
+are done with it.
 
 **Uninstall the program.**
 
@@ -388,6 +387,10 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+
+**Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
+real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
+card, keep a backup of your PSP's saves on your PC.
 
 ## Wine and Proton
 
@@ -687,8 +690,10 @@ For automated or pre-loaded runs that require installed game data:
   `memstick/PSP/SAVEDATA/<game><save>/` tree.
 - Ordinary guest `sceIoOpen("ms0:...")` calls and utility savedata share one
   canonical host Memory Stick root (`SR_MEMSTICK`, default `memstick/`) and
-  one path resolver. Title-specific cached assets and save identities are
-  private inputs; this public guide deliberately does not enumerate them.
+  one path resolver. Point `SR_MEMSTICK` at a folder on the computer, never at
+  a real Memory Stick, an SD card or a network drive. Title-specific cached
+  assets and save identities are private inputs; this public guide
+  deliberately does not enumerate them.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified
   root, but write/create never creates under `fs/`.
@@ -848,7 +853,7 @@ can find the file on case-sensitive systems. Experimental entries require the ma
 
 A release can also carry `nakagawa-recomp-<version>-windows-x64-setup.exe`
 ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208)), a per-user installer with the same files as the
-ZIP. v0.0.3 does not carry it: the installer is planned for v0.1.0. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
+ZIP. v0.0.3 and v0.0.4 do not carry it. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
 folder). It adds a Start-menu entry and, if you tick it, a Desktop one, both with the player's taskbar identity, and
 an entry under Apps & features. It makes no network call.
 
@@ -918,10 +923,16 @@ for supported contracts and how changes are announced.
 - **Spaces in a path:** quote the whole path in the front-end's template, as in `--iso "<path>"` or
   `"--iso=<path>"`. Every option that takes a value accepts `--name=value` or `--name value`, so either
   spelling works; a value cannot itself start with `--`.
-- **Nothing is ignored.** An unknown option, a game path without `--iso`, an option missing its value, or a value
-  given to a switch is refused: the player names the problem on standard error (and in `player-output.txt` in the
-  logs folder when it has no console), shows no window and exits with code 2. `nakagawa_player.exe --help` lists
-  the options and `--version` prints `Nakagawa Recomp v<version> (commit <hash>)` on one line and exits 0.
+- **Nothing is ignored in silence.** An option missing its value, or a value given to a switch, is refused: the
+  player names the problem on standard error (and in `player-output.txt` in the logs folder when it has no
+  console), shows no window and exits with code 2. An unknown option or a game path without `--iso` is refused the
+  same way beside an option that runs without the launcher window (`--launch-now`, `--launch-title`,
+  `--launch-index`, `--stage-only`, `--prepare`, `--expect-disc`, `--screenshot`, the `--headless-*` options,
+  `--help` and `--version`), so a front-end template with a typo fails loudly. Otherwise, as when a disc image is
+  dragged onto `nakagawa_player.exe` or opened with it, the launcher opens and its library names what it ignored
+  (a path by its file name only), and so does the log; add the game with `O` or by dropping it on the window.
+  `nakagawa_player.exe --help` lists the options and `--version` prints
+  `Nakagawa Recomp v<version> (commit <hash>)` on one line and exits 0.
 - **Where the data lives:** per user by default (`%LOCALAPPDATA%\Nakagawa\data`). An empty `portable.txt` beside
   `nakagawa_player.exe` (see Portable mode above; Quiver can add one from its Manage menu) moves it to
   `<program folder>\data`, and `--user-data-root=<folder>` wins over both. A launcher that backs up saves reads
@@ -1006,31 +1017,47 @@ Fonts must come only from your own device. The project provides no download link
 
 The fonts are optional. Without them, games still run, and their text uses the project's own open fonts, which look different from the PSP's.
 
-The font files live in the PSP's system storage, `flash0:/font/`. They are plain files, not encrypted, but the PSP's official firmware doesn't show its system storage to a PC: on a PSP with official firmware only, there is no way to copy them yet. A PSP with custom firmware can show it as a read-only USB drive. These steps are for ARK (ARK-4 or ARK-5); the PSP only reads, and nothing on it changes:
+The font files live in the PSP's system storage, `flash0:/font/`. They are plain files, not encrypted, but the PSP's official firmware doesn't show its system storage to a PC: on a PSP with official firmware only, there is no way to copy them yet. With custom firmware there are three ways. Use the first one that works for you; they are listed safest first:
+
+1. **A folder you copied before.** If your PSP's `font` folder is already on your PC, open **Settings**, then **PSP FONTS** in the player, choose **CHOOSE FONT FILES** and pick its `.pgf` files. The PSP isn't needed at all.
+2. **Nakagawa Font Copy** ([below](#nakagawa-font-copy)). A small PSP app copies the fonts to your Memory Stick, and **GET FONTS FROM MY PSP** in the player imports them from there. The PC only sees your Memory Stick, never the PSP's system storage.
+3. **The PSP's system storage as a USB drive** ([below](#the-psps-system-storage-as-a-usb-drive)). Use it only when you can't use the first two.
+
+##### Nakagawa Font Copy
+
+Nakagawa Font Copy is a small PSP app built from this project's source in `src/psp_companion/` (#737). It reads the PSP's font files, decrypts nothing and changes nothing on the PSP. It writes only to its own folder, `NAKAGAWA/fonts`, on the Memory Stick, or on a PSP Go's internal storage when you start it from there.
+
+Before you connect the PSP by USB for any step below, make sure your firmware's USB device setting (if it has one) is on **Memory Stick**.
+
+1. Build the app with the PSPSDK (`make -C src/psp_companion`; see [PSPDEV integration](PSPDEV_LOCAL_VERIFICATION.md)), then copy `src/psp_companion/build/EBOOT.PBP` to `PSP/GAME/NAKAGAWAFONTS/EBOOT.PBP` on the Memory Stick. Releases do not include the app.
+2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again replaces the copies.
+3. Leave the app, connect the PSP to your PC with a USB cable, and turn on **Settings > USB Connection** on the PSP. The Memory Stick appears on the PC as a drive. If the drive shows folders such as `font`, `kd` and `vsh` instead of `PSP`, it is the PSP's system storage, not the Memory Stick: don't change anything on it. Eject it, press **O** on the PSP, and set the USB device setting back to **Memory Stick**.
+4. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the Memory Stick's `NAKAGAWA\fonts` folder and imports it. You can instead choose **CHOOSE FONT FILES**, open that folder and pick its `.pgf` files. From a terminal, `python tools/nk_cli.py fonts import <drive>:\NAKAGAWA\fonts` does the same, with your PSP's drive letter in place of `<drive>`.
+5. When the import is done, eject the drive on the PC (right-click it in File Explorer, or select it and press Shift+F10, then choose **Eject**). Then press **O** on the PSP to end the USB connection.
+
+The app only lists `flash0:/font` and opens its files read-only. If the PSP does not let it list the folder, it opens the eighteen firmware font files (`jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` to `ltn15.pgf`) by name instead. Its build pins the file calls it may make, so no remove, rename or file-control call can be in it. The copy code is the hardware oracle's `font-files` case ([`HARDWARE_ORACLE.md`](HARDWARE_ORACLE.md)), and `tools/test_psp_oracle.py` checks which files the app selects and that it writes only inside its folder.
+
+##### The PSP's system storage as a USB drive
+
+Some custom firmware can show the PSP's system storage to the PC as a USB drive.
+
+> [!WARNING]
+> The system storage holds the files your PSP needs to start. If anything on that drive is changed, the PSP may not start again. Use this route only if your firmware's menu has a read-only option for USB, and turn it on. If it has none, use [Nakagawa Font Copy](#nakagawa-font-copy) instead. Only copy from the drive: never move, rename, delete or add anything on it. If Windows offers to scan, fix or format the drive, choose **Cancel** or **Continue without scanning**.
+
+These steps are for ARK (ARK-4 or ARK-5), whose menu has a **USB Read-Only** setting:
 
 1. On the PSP, open **Settings > Custom Firmware Settings**.
-2. Set **USB Device** to **Flash 0**, and **USB Read-Only** to **On**.
-3. Connect the PSP to your PC with a USB cable, then open **Settings > USB Connection** and press **X**. A new drive appears on the PC. It holds the PSP's system files (folders such as `font`, `kd` and `vsh`), not your Memory Stick. If it shows your Memory Stick's folders (`PSP`, `ISO`) instead, end the connection and check step 2 again.
-4. On the PC, copy the drive's `font` folder to a folder of your own, for example `Documents\PSP fonts`. Copy only: don't delete, rename or add anything on that drive.
-5. On the PSP, press **O** to end the USB connection. In **Custom Firmware Settings**, set **USB Device** back to **Memory Stick**.
-6. In the player, open **Settings**, then **PSP FONTS**, choose **CHOOSE FONT FILES**, and pick the `.pgf` files in the folder you copied. The page then says how many fonts it imported and lists where each font comes from. You can also skip step 4: while the PSP's drive is still connected, choose **GET FONTS FROM MY PSP**, and the player finds the drive and imports its `font` folder itself.
+2. Set **USB Read-Only** to **On**, then set **USB Device** to **Flash 0**. Don't skip the read-only setting. If your menu has no **USB Read-Only** setting, leave **USB Device** on **Memory Stick** and use [Nakagawa Font Copy](#nakagawa-font-copy) instead.
+3. Connect the PSP to your PC with a USB cable, then open **Settings > USB Connection** and press **X**. A new drive appears on the PC. It holds the PSP's system files (folders such as `font`, `kd` and `vsh`), not your Memory Stick. If it shows your Memory Stick's folders (`PSP`, `ISO`) instead, end the connection and check step 2 again. If Windows offers to scan, fix or format the drive, choose **Cancel** or **Continue without scanning**.
+4. Copy the fonts in one of two ways. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the drive and imports its `font` folder itself, only reading it. Or, on the PC, copy the drive's `font` folder to a folder of your own, for example `Documents\PSP fonts`. Copy, never move: don't delete, rename or add anything on that drive.
+5. On the PC, eject the drive (right-click it in File Explorer, or select it and press Shift+F10, then choose **Eject**). Then, on the PSP, press **O** to end the USB connection. In **Custom Firmware Settings**, set **USB Device** back to **Memory Stick**.
+6. If you copied the folder in step 4, open **Settings**, then **PSP FONTS** in the player, choose **CHOOSE FONT FILES**, and pick the `.pgf` files in the folder you copied. The page then says how many fonts it imported and lists where each font comes from.
 
-On PRO or LME custom firmware, the VSH menu (press **SELECT** in the XMB) has the same **USB DEVICE** setting: choose **Flash 0**, then follow steps 3 to 6, setting it back to **Memory Stick** afterwards.
+On PRO or LME custom firmware, open the VSH menu (press **SELECT** in the XMB) and look for a read-only option for USB before you change anything. If it has none, leave **USB DEVICE** on **Memory Stick** and use [Nakagawa Font Copy](#nakagawa-font-copy) instead. If it has one, turn it on, set **USB DEVICE** to **Flash 0**, and follow steps 3 to 6 above: copy only, eject the drive, end the USB connection, and set **USB DEVICE** back to **Memory Stick**.
 
 If no drive appears at all, a plugin that uses the USB port, such as PSPLink, is probably running. Turn it off in **Settings > Plugins**, restart the PSP, check step 2 again (after a restart **USB Device** can be back on **Memory Stick**), and repeat from step 3. Turn the plugin back on when you're done.
 
 You can copy the whole `font` folder. The import reads only the `.pgf` files in it: `gb3s1518.bwfon` and `imagefont.bin` are not read, and `arib.pgf` is listed as refused because no game font slot uses it. The sixteen Latin fonts (`ltn0.pgf` to `ltn15.pgf`), the Japanese font `jpn0.pgf` and the Korean font `kr0.pgf` are all used exactly, so all 18 game font slots come from your own PSP ([#1536](https://github.com/Jstar269/nakagawa-recomp/pull/1536)). If you imported fonts with an older build, import them again to pick up the Japanese and Korean ones.
-
-##### Without a Flash 0 USB setting: Nakagawa Font Copy
-
-If your custom firmware has no Flash 0 USB setting, use Nakagawa Font Copy, a small PSP app built from this project's source in `src/psp_companion/` (#737). It reads the PSP's font files, decrypts nothing and changes nothing on the PSP. It writes only to its own folder, `NAKAGAWA/fonts`, on the Memory Stick, or on a PSP Go's internal storage when you start it from there.
-
-1. Build the app with the PSPSDK (`make -C src/psp_companion`; see [PSPDEV integration](PSPDEV_LOCAL_VERIFICATION.md)), then copy `src/psp_companion/build/EBOOT.PBP` to `PSP/GAME/NAKAGAWAFONTS/EBOOT.PBP` on the Memory Stick. Releases do not include the app.
-2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again replaces the copies.
-3. Leave the app, connect the PSP to your PC with a USB cable, and turn on **Settings > USB Connection** on the PSP. The Memory Stick appears on the PC as a drive.
-4. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the Memory Stick's `NAKAGAWA\fonts` folder and imports it. You can instead choose **CHOOSE FONT FILES**, open that folder and pick its `.pgf` files. From a terminal, `python tools/nk_cli.py fonts import <drive>:\NAKAGAWA\fonts` does the same, with your PSP's drive letter in place of `<drive>`.
-
-The app only lists `flash0:/font` and opens its files read-only. If the PSP does not let it list the folder, it opens the eighteen firmware font files (`jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` to `ltn15.pgf`) by name instead. Its build pins the file calls it may make, so no remove, rename or file-control call can be in it. The copy code is the hardware oracle's `font-files` case ([`HARDWARE_ORACLE.md`](HARDWARE_ORACLE.md)), and `tools/test_psp_oracle.py` checks which files the app selects and that it writes only inside its folder.
 
 #### Importing fonts
 
@@ -1912,7 +1939,11 @@ python -m pre_commit run --all-files
 `install` sets up both the commit and the push hook (`default_install_hook_types` in
 `.pre-commit-config.yaml`). The publication audit runs at both stages on purpose: the push stage
 audits the index, not each pushed commit, and a pushed branch is public, so only the commit stage
-checks every commit before it can leave the machine.
+checks every commit before it can leave the machine. A file the branch adds that the maintainer has
+not admitted yet gets an `ADMISSION_PENDING` warning there, not a failure. The two publication hooks
+run verbose, so pre-commit prints their output on every run, the warning included. The hosted
+**Hygiene and security** job runs the same hooks without this relief and fails such a file until the
+admission ([Pushing before admission](PUBLICATION_READINESS.md#pushing-before-admission)).
 
 Invoked as `python -m pre_commit` rather than the bare `pre-commit` console script: pip
 installs that script into a user `Scripts/` directory that is frequently absent from `PATH` on

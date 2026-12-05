@@ -404,6 +404,26 @@ static int host_read_file(const char *dir, const char *name, uint8_t *data, uint
 #endif
 }
 
+/* Test builds only: every file with this name reports this modification time, as a host file
+ * system that stores 64-bit seconds (tmpfs, btrfs) can, whatever the test host's own file system
+ * keeps (#3426). An empty name turns it off. */
+#ifdef SR_HLE_THREAD_SELFTEST
+static char s_sd_mtime_name[64];
+static int64_t s_sd_mtime_value;
+void sr_savedata_test_mtime(const char *name, int64_t when) {
+    snprintf(s_sd_mtime_name, sizeof(s_sd_mtime_name), "%s", name ? name : "");
+    s_sd_mtime_value = when;
+}
+#endif
+
+static int64_t sd_reported_mtime(const char *name, int64_t when) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_sd_mtime_name[0] && !strcmp(name, s_sd_mtime_name)) return s_sd_mtime_value;
+#endif
+    (void)name;
+    return when;
+}
+
 /* One regular file's size and modification time (seconds since 1970-01-01 UTC), through the
  * same contained routes as host_read_file. A link, directory or special file is refused, so a
  * listing never reports an object outside the save directory. */
@@ -429,7 +449,7 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     ft.LowPart = info.ftLastWriteTime.dwLowDateTime;
     ft.HighPart = info.ftLastWriteTime.dwHighDateTime;
     if (size) *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
-    if (mtime) *mtime = (int64_t)(ft.QuadPart / 10000000u) - 11644473600;
+    if (mtime) *mtime = sd_reported_mtime(name, (int64_t)(ft.QuadPart / 10000000u) - 11644473600);
     return 1;
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     char rel[SR_CD_REL_MAX];
@@ -445,7 +465,7 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     if (fclose(f) != 0) ok = 0;
     if (!ok) return 0;
     if (size) *size = (uint64_t)info.st_size;
-    if (mtime) *mtime = (int64_t)info.st_mtime;
+    if (mtime) *mtime = sd_reported_mtime(name, (int64_t)info.st_mtime);
     return 1;
 #else
     (void)dir; (void)size; (void)mtime;
@@ -1592,6 +1612,11 @@ enum { SD_LOCK_HELD = 1, SD_LOCK_NONE = 0, SD_LOCK_BUSY = -1 };
 /* create: make PSP/SAVEDATA first when it is missing (a SAVE); otherwise a missing PSP/SAVEDATA
  * means there is no save data at all and nothing to lock (SD_LOCK_NONE). */
 static int savedata_lock(int create) {
+#ifdef SR_CD_BACKEND_3DS
+    (void)create;
+    fprintf(stderr, "SAVEDATA_LOCK_UNAVAILABLE: %s\n", sr_cd_backend_name());
+    return SD_LOCK_BUSY;
+#else
     char root[PATH_MAX];
     snprintf(root, sizeof(root), "%s/PSP/SAVEDATA", ms_root());
     if (!dir_exists(root)) {
@@ -1646,6 +1671,7 @@ static int savedata_lock(int create) {
     return SD_LOCK_BUSY;
 #endif
     return SD_LOCK_HELD;
+#endif
 }
 
 static void savedata_unlock(int held) {
@@ -1789,7 +1815,17 @@ typedef struct {
     int64_t year, month, day, hour, minute, second;   /* all 0 when the year does not fit 16 bits */
 } SdCivilTime;
 
+/* Years 0 to 65535 lie within about 2.1e12 seconds of 1970 and a zone offset within 1.3e11
+ * (32-bit minutes), so any time beyond 1e13 seconds already maps to the zero date. A host file
+ * system that stores 64-bit seconds (tmpfs, btrfs) can report one near INT64_MIN or INT64_MAX;
+ * answering it here keeps the offset addition and the negation below inside int64_t (#3426). */
+#define SD_CIVIL_SECONDS_LIMIT 10000000000000ll
+
 static void sd_civil_time(int64_t unix_seconds, SdCivilTime *c) {
+    if (unix_seconds > SD_CIVIL_SECONDS_LIMIT || unix_seconds < -SD_CIVIL_SECONDS_LIMIT) {
+        memset(c, 0, sizeof(*c));
+        return;
+    }
     int64_t t = unix_seconds + (int64_t)sr_savedata_console_offset_minutes() * 60;
     int64_t days = t >= 0 ? t / 86400 : -((-t + 86399) / 86400);
     int64_t secs = t - days * 86400;

@@ -7,8 +7,9 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 
 | Version | Supported | Status / Support Policy |
 | :--- | :--- | :--- |
-| `main` | :white_check_mark: | Active development line, toward v0.1.0; its builds call themselves `0.1.0-dev`. Fixes for all security reports land here. |
-| `v0.0.3` | :white_check_mark: | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
+| `main` | :white_check_mark: | Active development line, toward v0.1.0. Fixes for all security reports land here. |
+| `v0.0.4` | :white_check_mark: | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
+| `v0.0.3` | :x: | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Superseded by `v0.0.4`; it receives no fixes. |
 | `v0.0.2` | :x: | Second experimental release ([release notes](docs/RELEASE_NOTES_v0.0.2.md)). Superseded by `v0.0.3`; it receives no fixes. |
 | `v0.0.1` | :x: | First experimental release ([#278](https://github.com/Jstar269/nakagawa-recomp/issues/278)). Superseded by `v0.0.2`; it receives no fixes. |
 
@@ -171,6 +172,7 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/ui/backend/nk_ui_sdlr.c` | FNV-32 | Glyph atlas cache key | Keep: cache key, not integrity |
 | `src/ui/backend/nk_ui_vk.c` | FNV-32 | Glyph atlas cache key, as in `nk_ui_sdlr.c` | Keep: cache key, not integrity |
 | `src/ui/nk_ui_widgets.c` | FNV-32 | Picks a placeholder art tint from a key | Keep: not a digest check |
+| `src/platform/n3ds/lite_frame.h` | FNV-32 | Fingerprint of the 16 x 9 picture-centre samples of a presented New 3DS frame (`nk_lite_sample_top`), written to the `LITE_SCANOUT` device-log line so a run shows whether early frames changed | Keep: change detector in a device log, not integrity |
 
 Outside the scan: the vendored FFmpeg subset compiles its byte-identical `libavutil/sha.c`
 ([`src/rt/h264_ffmpeg_sub/PROVENANCE.md`](src/rt/h264_ffmpeg_sub/PROVENANCE.md)), used only by its own
