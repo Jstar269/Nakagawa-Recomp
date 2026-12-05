@@ -134,6 +134,11 @@ The Makefile builds a title for Android when `NK_TARGET=android`. The compile go
 built `-fPIC`, the exit wrappers that `nk_android_title.c` provides, and the libraries `-lSDL3
 -lvulkan -lm -llog -landroid`. `CC` is an Android Clang. `ANDROID_SDL3_INCLUDE` names the folder
 that holds `SDL3/SDL.h`, and `ANDROID_SDL3_LIBDIR` the folder that holds the APK's `libSDL3.so`.
+The pause menu and message dialogs draw their text with SDL3_ttf and the project UI fonts, which the
+APK carries (`libSDL3_ttf.so`, `assets/fonts/ui`). The title loads that library by name, so Make only
+needs its headers: it takes them from `<deps>/SDL_ttf/include` beside `ANDROID_SDL3_INCLUDE`'s
+`<deps>/SDL/include`, or from `ANDROID_SDL3_TTF_INCLUDE`. A title built without them runs with no
+in-game text and says so in its log.
 The conditionals about the built program (platform source, libraries, H.264 backend) follow
 `NK_TARGET`; the ones about the host's own shell follow the host. From a PC with the NDK:
 
@@ -417,7 +422,7 @@ leave the folder, damaged headers and archives that end early.
 
 The player's data, settings, caches, logs and saves are in `Nakagawa/` in the app's private
 files folder (`NK_ANDROID_DATA_DIR`, set by the activities), the folder name every host uses. The files the APK bundles (`assets/`
-with the UI fonts, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
+with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
 unpacked into the files folder itself on the first start after an install or update, and it is
 the working directory: SDL resolves a relative path against that folder, so `SDL_GetBasePath()`
 (`./` on Android) finds them, and the launcher finds `demos/` there as the desktop player finds

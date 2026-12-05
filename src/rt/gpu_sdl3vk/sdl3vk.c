@@ -238,6 +238,13 @@ void sdl3vk_present_fault_inject(int vk_result) {
     s_present_fault_result = (VkResult)vk_result;
 }
 
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+void sdl3vk_dialog_test_fail_submit(void) {
+    s_pstep_fault = PSTEP_SUBMIT;
+    s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+}
+#endif
+
 void sdl3vk_present_fault_clear(void) {
     s_present_fault_armed = 0;
     s_present_fault_result = VK_SUCCESS;
@@ -322,6 +329,7 @@ const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
 }
 
 static int (*s_ui_pass)(const Sdl3VkUiPass *frame);
+static void (*s_ui_done)(int presented, int terminal);
 static Sdl3VkShowPass s_show_pass;
 static Sdl3VkShowDone s_show_done;
 static uint64_t s_present_submitted;  /* present submissions made, the newest one's serial */
@@ -377,6 +385,10 @@ void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass) {
 
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame)) {
     s_ui_pass = pass;
+}
+
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal)) {
+    s_ui_done = done;
 }
 
 static uint32_t s_buttons;
@@ -551,6 +563,57 @@ static int init_step_fails(void);
  * steps, as it was when the semaphores were per frame, so the init unwind reaches every one. */
 static int s_swapchain_in_init = 0;
 
+/* Set when the swapchain was made with a transform other than the surface's current one (the
+ * identity transform on a rotated surface): the compositor rotates its images. */
+static int s_swap_rotated_by_compositor = 0;
+
+/* Surface seam for the lifecycle selftest: the next look at the surface in
+ * swap_suboptimal_needs_rebuild finds it asking for a wider swapchain than the one made, as a
+ * window resized under a rotated swapchain does. One-shot; 0 in production. */
+static int s_swap_want_wider_fault = 0;
+
+/* Whether a suboptimal result asks for a rebuild. Android reports a swapchain whose transform
+ * differs from the display's as suboptimal on every frame; when the compositor rotates it by
+ * design, only a change of the window's own size needs a new swapchain, so a rebuild per frame
+ * is not made. Everywhere else a suboptimal result rebuilds. */
+static int swap_suboptimal_needs_rebuild(void) {
+    if (!s_swap_rotated_by_compositor) return 1;
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 1;
+    unsigned w = 0, h = 0;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    /* The extent create_swapchain would pick now, clamped as it clamps, against the clamped
+     * extent the swapchain has: a surface whose largest image is smaller than its current extent
+     * must not look changed on every frame. */
+    (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
+                             caps.currentExtent.width, caps.currentExtent.height,
+                             (unsigned)win_w, (unsigned)win_h,
+                             caps.minImageExtent.width, caps.minImageExtent.height,
+                             caps.maxImageExtent.width, caps.maxImageExtent.height, &w, &h);
+    if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; w += 1u; }
+    return sdl3vk_suboptimal_needs_rebuild(1, w, h, s_swap_ext.width, s_swap_ext.height);
+}
+
+/* Set (Android only) when SDL reports a new pixel size or display orientation for the window: the
+ * Android driver does not report a rotated or resized window as suboptimal or out of date on every
+ * device (the emulator never does), so the swapchain it made for the old size would go on showing
+ * the picture stretched into the new window. The next present or overlay query rebuilds it. */
+static int s_swapchain_resize_pending = 0;
+
+/* Rebuilds the swapchain for a window size change SDL reported. 0 when the renderer can go on
+ * (rebuilt, kept as it was because the window is minimized, or the surface was lost and the
+ * present replaces it); -1 when the rebuild made the renderer terminal. */
+static int create_swapchain(void);
+static int apply_pending_resize(void) {
+    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
+                                   s_app_background, s_surface_lost)) return 0;
+    s_swapchain_resize_pending = 0;
+    fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
+    if (!create_swapchain() && s_renderer_terminal) return -1;
+    return 0;
+}
+
 /* Creates the swapchain, or replaces the current one: the old swapchain is retired into the new
  * one and destroyed once its images are no longer in use, and its present semaphores with it. */
 static int create_swapchain(void) {
@@ -572,16 +635,25 @@ static int create_swapchain(void) {
         return 0;
     }
 
+    /* The picture is drawn upright and letterboxed in the swapchain image, never pre-rotated, so
+     * the swapchain asks for the identity transform and the window's own orientation and the
+     * compositor rotates it to the display. Creating it with the surface's current transform (as
+     * a rotated Android window reports) left the image unrotated on a rotated display: the
+     * picture lay on its side and filled the whole screen. */
     VkExtent2D ext = caps.currentExtent;
-    if (ext.width == UINT32_MAX) {   /* surface lets us choose: use the window pixel size */
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(s_win, &w, &h);
-        ext.width  = (uint32_t)w;  ext.height = (uint32_t)h;
-    }
-    if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
-    if (ext.width  > caps.maxImageExtent.width)  ext.width  = caps.maxImageExtent.width;
-    if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
-    if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+    const int cur_xform = (int)caps.currentTransform;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    unsigned xw = 0, xh = 0;
+    const int pre_xform = sdl3vk_swap_extent((int)caps.supportedTransforms, cur_xform,
+                                             ext.width, ext.height, (unsigned)win_w,
+                                             (unsigned)win_h, caps.minImageExtent.width,
+                                             caps.minImageExtent.height,
+                                             caps.maxImageExtent.width,
+                                             caps.maxImageExtent.height, &xw, &xh);
+    ext.width = xw;
+    ext.height = xh;
+    s_swap_rotated_by_compositor = pre_xform != cur_xform;
     if (s_swap_extent_zero_fault) { s_swap_extent_zero_fault = 0; ext.width = ext.height = 0; }
     /* Minimized: the old swapchain is kept, so nothing waits for its frames or the queue. A
      * present to a minimized window comes back here every frame. */
@@ -623,7 +695,7 @@ static int create_swapchain(void) {
     sci.imageArrayLayers = 1;
     sci.imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform     = caps.currentTransform;
+    sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     /* Game speed is paced by the scheduler's vblank clock (sched.c vblank_pace), not by
      * presentation. MAILBOX (no tearing, never blocks) avoids beating against the monitor
@@ -673,6 +745,20 @@ static int create_swapchain(void) {
         return 0;
     }
     s_swap = made;
+#if defined(__ANDROID__)
+    /* What the surface reported and what the swapchain was made with: the facts a rotated
+     * display turns on. Desktop output stays as it was unless the surface is turned. */
+    fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+            (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+            (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+            old ? ", replacing the previous one" : "");
+#else
+    if (cur_xform != 1 || pre_xform != cur_xform)
+        fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+                (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+                (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+                old ? ", replacing the previous one" : "");
+#endif
     if (sdl3vk_present_mode_log_due(&s_present_logged_mode, &s_present_logged_vsync,
                                     (int)sci.presentMode, vsync_on))
         fprintf(stderr, "%s\n", present_line);
@@ -914,6 +1000,64 @@ int sdl3vk_pick_present_mode(int vsync, const int *available, int count) {
     for (int i = 0; i < count; i++)
         if (available[i] == immediate) return immediate;
     return fifo;
+}
+
+/* Guard the Vulkan surface transform bits sdl3vk_pick_swap_transform compares against. */
+typedef char sdl3vk_xform_identity_is_1[(int)VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR == 1 ? 1 : -1];
+typedef char sdl3vk_xform_rot90_is_2[(int)VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR == 2 ? 1 : -1];
+typedef char sdl3vk_xform_rot270_is_8[(int)VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR == 8 ? 1 : -1];
+typedef char sdl3vk_xform_mrot90_is_32[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR == 32 ? 1 : -1];
+typedef char sdl3vk_xform_mrot270_is_128[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR == 128 ? 1 : -1];
+
+int sdl3vk_pick_swap_transform(int supported, int current, unsigned cur_w, unsigned cur_h,
+                               unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h) {
+    const int identity = 1;
+    const int turned = 2 | 8 | 32 | 128;   /* the 90 and 270 degree transforms, mirrored or not */
+    unsigned w = cur_w, h = cur_h;
+    int pre = current;
+    if (supported & identity) {
+        pre = identity;
+        /* A turned surface may report its extent in the display's native orientation: the window's
+         * own orientation is the one the picture is drawn in. */
+        if ((current & turned) && cur_w != cur_h &&
+            (win_w == 0u || win_h == 0u || (cur_w > cur_h) != (win_w > win_h))) {
+            w = cur_h;
+            h = cur_w;
+        }
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_swap_extent(int supported, int current, unsigned cur_w, unsigned cur_h,
+                       unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                       unsigned max_w, unsigned max_h, unsigned *out_w, unsigned *out_h) {
+    unsigned w = cur_w, h = cur_h;
+    const int pre = sdl3vk_pick_swap_transform(supported, current, cur_w, cur_h, win_w, win_h,
+                                               &w, &h);
+    if (cur_w == UINT32_MAX) {   /* the surface lets the swapchain choose: the window's pixel size */
+        w = win_w;
+        h = win_h;
+    }
+    if (w < min_w) w = min_w;
+    if (w > max_w) w = max_w;
+    if (h < min_h) h = min_h;
+    if (h > max_h) h = max_h;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, unsigned want_h,
+                                    unsigned have_w, unsigned have_h) {
+    if (!rotated_by_compositor) return 1;
+    return want_w != have_w || want_h != have_h;
+}
+
+int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
+                              int surface_lost) {
+    return pending && have_swapchain && !in_background && !surface_lost;
 }
 
 /* Guard the Vulkan values sdl3vk_pick_surface_format compares against (passed as plain
@@ -1930,6 +2074,15 @@ static void poll_input_on_this_stack(void *arg) {
             s_surface_proven = 1;
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND: s_app_background = 0; break;
+#if defined(__ANDROID__)
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            if (s_win && ev.window.windowID == SDL_GetWindowID(s_win)) s_swapchain_resize_pending = 1;
+            break;
+        case SDL_EVENT_DISPLAY_ORIENTATION:
+            if (s_win && ev.display.displayID == SDL_GetDisplayForWindow(s_win))
+                s_swapchain_resize_pending = 1;
+            break;
+#endif
         case SDL_EVENT_GAMEPAD_ADDED:
             if (!s_pad) s_pad = SDL_OpenGamepad(ev.gdevice.which);
             break;
@@ -3033,17 +3186,23 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload) {
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
-    if (s_renderer_terminal) { sr_capture_fail("renderer is terminal"); return -1; }
+    if (s_renderer_terminal) {
+        if (s_ui_done) s_ui_done(0, 1);
+        sr_capture_fail("renderer is terminal");
+        return -1;
+    }
     const char *why = NULL;
     int quit = 0;
     int presented = 0;
     int pass_ran = 0;                /* the show pass recorded into this present (Sdl3VkShowDone) */
+    int ui_ran = 0;                  /* the UI pass ran during this present (sdl3vk_set_ui_done) */
     uint64_t pass_submission = 0;
     poll_input(&quit);
     if (quit) { why = "window closed during present"; goto fail_quit; }
     /* A lost window surface is replaced first; while there is none (the app is in the
      * background, or the platform has no window surface) the frame is not shown and nothing
      * failed (#360). */
+    if (apply_pending_resize() < 0) { why = "swapchain rebuild after a window size change failed"; goto fail; }
     if (s_app_background || s_surface_lost || !s_swap) {
         const int ready = surface_ready();
         if (ready < 0) { why = "the window's surface could not be replaced"; goto fail; }
@@ -3288,6 +3447,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.swapchain_gen = s_swapchain_gen;
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
+            ui_ran = 1;
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
         if (slowed && !hud_drawn && !slowed_shown && f->hud_staging_map) {
@@ -3400,6 +3560,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
 
         case PRESENT_ENQUEUED_REBUILD:
             presented = 1;
+            if (!swap_suboptimal_needs_rebuild()) break;
             /* create_swapchain makes the renderer terminal itself whenever a failure loses the
              * swapchain. A window minimized to a 0x0 extent, or a surface query that failed,
              * keeps the old one, which the next acquire reports again and rebuilds then: this
@@ -3497,6 +3658,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             sr_capture_publish_recorded(s_cap.map, s_cap_w * 4u, s_cap_order);
     }
     if (pass_ran && s_show_done) s_show_done(1, pass_submission);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(1, s_renderer_terminal);
     return 1;
 
 display_busy:
@@ -3520,6 +3682,7 @@ fail:
         terminal_line("sdl3vk: %s; the renderer is terminal\n", why ? why : "present failed");
     sr_capture_fail(why);
     if (pass_ran && s_show_done) s_show_done(-1, pass_submission);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(0, s_renderer_terminal);
     return -1;
 fail_quit:
     sr_capture_fail(why);
@@ -3705,6 +3868,7 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
     /* A lost window surface is replaced first, as a game present does (#360). A replacement
      * that turns the renderer terminal is told to the pause caller, as a failed overlay present
      * is, so the pause ends instead of waiting on a window it can no longer draw. */
+    if (s_dev && !s_renderer_terminal) (void)apply_pending_resize();
     if (s_dev && !s_renderer_terminal && (s_app_background || s_surface_lost || !s_swap))
         (void)surface_ready();
     if (s_renderer_terminal) return -1;
@@ -3929,6 +4093,7 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     case PRESENT_ENQUEUED_REBUILD:
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
+        if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
         if (!create_swapchain()) {
             /* The rebuild found the surface lost: it is replaced here (#360). */
             if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
@@ -4085,7 +4250,9 @@ static void shutdown_on_this_stack(void *unused) {
     s_terminal_reported = 0;
     s_terminal_lines = 0;
     s_swap_extent_zero_fault = 0;
+    s_swap_want_wider_fault = 0;
     s_surface_lost = 0;
+    s_swapchain_resize_pending = 0;
     s_app_background = 0;
     s_surface_proven = 1;
 #ifdef SR_VIDEOREC_SELFTEST

@@ -13,7 +13,7 @@ Start here if you want to play or try the project rather than change it:
 - [`../README.md`](../README.md): what the project is, the download and the quick start.
 - [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md): playing a game you own.
 - [`COMPATIBILITY.md`](COMPATIBILITY.md): which games work.
-- [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md): what the current release does, and how to check the download.
+- [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md): what the current release does, and how to check the download.
 - [`SETUP.md`](SETUP.md#windows-host-pitfalls): troubleshooting on Windows.
 - [`SHOWCASE.md`](SHOWCASE.md): the two demo programs.
 - [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace): the three play
@@ -134,8 +134,10 @@ a target and what isn't built yet.
 - [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md) — scope, packaging and qualification
   guide for each release. Creating a tag or release needs the maintainer's
   explicit authorization in the current turn (`AGENTS.md` section 3).
+- [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md) — the notes of the
+  v0.0.4 release, the latest. `main` is the development version, toward v0.1.0.
 - [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md) — the notes of the
-  v0.0.3 release, the latest. `main` is the development version, `0.1.0-dev`, toward v0.1.0.
+  v0.0.3 release, kept as released.
 - [`RELEASE_NOTES_v0.0.2.md`](RELEASE_NOTES_v0.0.2.md) — the notes of the
   v0.0.2 release, kept as released.
 - [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) — the notes of the
@@ -263,7 +265,8 @@ Every substantial document carries one status.
 | `NATIVE_UI_REGRESSION_MATRIX.md` | CURRENT | Authoritative capability disposition table plus the native slice functional checklist |
 | `NATIVE_PLAYER_IMPLEMENTATION_PROGRESS.md` | CURRENT | Native player implementation narrative and launch-path evidence; per-capability status is maintained in `NATIVE_UI_REGRESSION_MATRIX.md` |
 | `PREVIEW_RELEASE.md` | CURRENT | Release scope and qualification guide; tags and releases are maintainer-only |
-| `RELEASE_NOTES_v0.0.3.md` | CURRENT | Notes of the v0.0.3 release |
+| `RELEASE_NOTES_v0.0.4.md` | CURRENT | Notes of the v0.0.4 release |
+| `RELEASE_NOTES_v0.0.3.md` | HISTORICAL | Notes of the v0.0.3 release, kept as released |
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |
 | `RELEASE_NOTES_v0.0.1.md` | HISTORICAL | Notes of the v0.0.1 release, kept as released |
 | `RELEASE_SIGNING.md` | CURRENT | Update-signing key procedure (minisign, offline) and what the player checks before an update download |
