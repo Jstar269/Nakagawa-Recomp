@@ -72,6 +72,17 @@ and some keep running on a black screen.
   [#2630](https://github.com/Jstar269/Nakagawa-Recomp/pull/2630)
 - **Credits and a theme.** The launcher has a credits page, and a launcher theme you can unlock.
   [#2914](https://github.com/Jstar269/Nakagawa-Recomp/pull/2914)
+- **Plainer launcher text.** 52 sentences the launcher shows are reworded into words a person would say; the setup
+  wizard's **Files staged** badge now reads **Files copied**. [#3470](https://github.com/Jstar269/Nakagawa-Recomp/pull/3470), closes [#3460](https://github.com/Jstar269/Nakagawa-Recomp/issues/3460)
+- **The setup wizard's summary wraps** to fit the window. [#3487](https://github.com/Jstar269/Nakagawa-Recomp/pull/3487), closes [#3475](https://github.com/Jstar269/Nakagawa-Recomp/issues/3475)
+- **Cancel works while setup checks a disc's same-named files**, and that check is bounded.
+  [#3448](https://github.com/Jstar269/Nakagawa-Recomp/pull/3448)
+- **A game that ends cleanly after its first picture is not reported as "couldn't start".**
+  [#3139](https://github.com/Jstar269/Nakagawa-Recomp/pull/3139)
+- **The launcher survives a graphics driver reset.** After the driver resets, its fallback renderer remakes its
+  text, cover art and waves instead of drawing from lost pictures. [#2841](https://github.com/Jstar269/Nakagawa-Recomp/pull/2841)
+- **The launcher's fallback renderer fits very large picture and waves boxes** instead of running out of memory.
+  [#3613](https://github.com/Jstar269/Nakagawa-Recomp/pull/3613), closes [#3538](https://github.com/Jstar269/Nakagawa-Recomp/issues/3538)
 
 ### Online features, all opt-in (Experimental)
 
@@ -158,6 +169,10 @@ and network conditions is not measured for this release, so all four are **Exper
   game as errors instead of success. [#3070](https://github.com/Jstar269/Nakagawa-Recomp/pull/3070)
 - **Library modules a game ships.** A module's start code runs on a thread of its own instead of the thread that
   loaded it. [#3414](https://github.com/Jstar269/Nakagawa-Recomp/pull/3414)
+- **Graphics lists.** Queuing a display list at a misaligned address, or one that is already queued, returns an
+  error code to the game. [#3074](https://github.com/Jstar269/Nakagawa-Recomp/pull/3074), fixes [#3073](https://github.com/Jstar269/Nakagawa-Recomp/issues/3073)
+- **Ad hoc discovery.** Five ad hoc discovery calls that had no handler are refused by name instead of stopping
+  at an unknown function. [#3503](https://github.com/Jstar269/Nakagawa-Recomp/pull/3503)
 - **Fonts and movies.** An upper-case `LIBFONT.PRX` runs the translated font library (this was a Gran Turismo stop),
   a game's own `mpeg.prx` can play more than one movie, and a movie feed that stops short closes, then opens again
   when data arrives. [#2622](https://github.com/Jstar269/Nakagawa-Recomp/pull/2622),
@@ -230,6 +245,10 @@ and network conditions is not measured for this release, so all four are **Exper
   [#3381](https://github.com/Jstar269/Nakagawa-Recomp/pull/3381),
   [#3377](https://github.com/Jstar269/Nakagawa-Recomp/pull/3377),
   [#3336](https://github.com/Jstar269/Nakagawa-Recomp/pull/3336)
+- **Disc folder loops.** Setup refuses a disc image whose module folders form a loop, instead of walking it
+  without end. [#3434](https://github.com/Jstar269/Nakagawa-Recomp/pull/3434), [#3453](https://github.com/Jstar269/Nakagawa-Recomp/pull/3453)
+- **Large font tables.** A font file with a very large character table no longer makes the font check, the font
+  import or a game's text lookups hang. [#3431](https://github.com/Jstar269/Nakagawa-Recomp/pull/3431), [#3435](https://github.com/Jstar269/Nakagawa-Recomp/pull/3435)
 - **Bundled libraries.** Security fixes from FFmpeg, monocypher, libchdr and other bundled libraries are taken as
   dated local changes. [#2816](https://github.com/Jstar269/Nakagawa-Recomp/pull/2816),
   [#2821](https://github.com/Jstar269/Nakagawa-Recomp/pull/2821),
@@ -404,10 +423,10 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
 ## Updating from v0.0.3
 
 - Close v0.0.3, then unpack v0.0.4 into a new folder. Your library, built games, saves and settings are in the
-  per-user data folder, so v0.0.4 finds them, and the old folder can be deleted afterwards
-  ([`SETUP.md`](SETUP.md#install-update-and-uninstall-windows)). For a portable install, copy its data with its
-  portable marker ([portable mode](SETUP.md#portable-mode-portabletxt)). A copy of your data folder before the first
-  start is a good idea.
+  per-user data folder, so v0.0.4 finds them ([`SETUP.md`](SETUP.md#install-update-and-uninstall-windows)). A
+  portable install keeps its data in its own folder: copy that data with its portable marker into the new folder
+  first ([portable mode](SETUP.md#portable-mode-portabletxt)). A copy of your data folder before the first start is
+  a good idea. Delete the old folder only after v0.0.4 shows your games and saves.
 - Settings > **CHECK FOR UPDATES** in v0.0.3 shows v0.0.4 and links to its release page. Neither v0.0.3 nor v0.0.4
   downloads an update itself: neither build carries an update-signing key, so each links to the release page.
 - A game package carries its own runtime. A package built by v0.0.3 or older keeps playing as it did, and the
