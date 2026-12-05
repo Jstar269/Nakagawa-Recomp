@@ -136,6 +136,11 @@ and network conditions is not measured for this release, so all four are **Exper
 
 ### Hot Shots Tennis
 
+- **Yes at the install-data prompt no longer stops the game.** Installing game data is not supported yet, so the
+  player tells the game the install was cancelled, and with a window it can draw in, it says so in a notice. The
+  game shows its own "installation cancelled" message and goes on. Nothing is copied to the Memory Stick, and the
+  log names each refusal. v0.0.3 went on only because it reported an install it never performed.
+  [#3732](https://github.com/Jstar269/Nakagawa-Recomp/pull/3732), [#3387](https://github.com/Jstar269/Nakagawa-Recomp/issues/3387)
 - **Setup works again with some disc images.** Setup accepts archive entries whose names differ only by case when
   their contents are identical. [#3265](https://github.com/Jstar269/Nakagawa-Recomp/pull/3265)
 - **More of the game runs its own code.** Its memory allocator and its copy and fill routines now run as the game's
@@ -162,7 +167,7 @@ and network conditions is not measured for this release, so all four are **Exper
 - **Stand-in fonts.** When you have not imported your PSP's fonts, the project's stand-in fonts now use letter
   widths and spacing measured from a PSP's, and a Korean stand-in is sized to fit. Replacement fonts from other
   projects are recognised and counted as stand-ins, not as your PSP's own, and a game's page says when Authentic
-  will show text in a stand-in font. See [Known issues](#known-issues) for missing letters.
+  will show text in a stand-in font.
   [#2788](https://github.com/Jstar269/Nakagawa-Recomp/pull/2788),
   [#2797](https://github.com/Jstar269/Nakagawa-Recomp/pull/2797),
   [#2783](https://github.com/Jstar269/Nakagawa-Recomp/pull/2783)
@@ -180,6 +185,14 @@ and network conditions is not measured for this release, so all four are **Exper
   [#3243](https://github.com/Jstar269/Nakagawa-Recomp/pull/3243),
   [#3467](https://github.com/Jstar269/Nakagawa-Recomp/pull/3467),
   [#3339](https://github.com/Jstar269/Nakagawa-Recomp/pull/3339)
+- **Text keeps all its letters.** When a game copies new letters into the picture it keeps them in and then writes
+  back the whole cache, the graphics card now uses the new letters. Without this, Hot Shots Tennis's auto-save
+  notice, ticker and menu greeting lost letters during development after v0.0.3.
+  [#3726](https://github.com/Jstar269/Nakagawa-Recomp/pull/3726), closes [#3715](https://github.com/Jstar269/Nakagawa-Recomp/issues/3715)
+- **LittleBigPlanet levels run on the graphics card.** A render target that starts near the end of the PSP's video
+  memory stays on the graphics card instead of falling back to the slower software path, and the graphics card
+  keeps up to 16 render targets instead of 8. LittleBigPlanet's levels needed both.
+  [#3694](https://github.com/Jstar269/Nakagawa-Recomp/pull/3694)
 - **Star Wars Battlefront: Elite Squadron.** Its stall reports name the running thread, and its package records the
   runtime source commit, which makes reports easier to follow. In the release check it played on through the
   Bespin ground battle, where v0.0.3 froze (see [What was checked](#what-was-checked-for-this-release)). Its play
@@ -266,11 +279,12 @@ code as this release apart from the version number and the documents:
 - The ZIP's safety checks passed, new among them that its bundled Python ignores Python files and settings planted
   around it.
 - **Hot Shots Tennis: Get a Grip**, compared with v0.0.3 on the same day and the same PC, which was also running
-  other work, answering No at the game's install prompt (see [Known issues](#known-issues)). Frames a second,
+  other work, answering No at the game's install prompt. Frames a second,
   v0.0.4 against v0.0.3: Authentic 29.12 against 28.99 over the whole route and 29.95 against 29.93 in the match;
   Enhanced 29.04 against 28.98; Ace 52.7 against 52.8. Setting up the disc took 146 seconds against 619, and the
   build 485 seconds against 715.
-- **LittleBigPlanet:** TBD-BY-LEAD (run in progress).
+- **LittleBigPlanet:** in-level speed matches v0.0.3 (29.7 frames a second on the measured route), and the
+  in-level tutorial speech bubbles now draw.
 - **Star Wars Battlefront: Elite Squadron**, one run each on the same private route: v0.0.3 froze about 5 seconds
   into the Bespin ground battle, with no new picture after that and nothing naming the stop. v0.0.4 plays on
   through the battle at about 20 frames a second with a correct picture.
@@ -409,18 +423,19 @@ is a separate download of about 531 MB next to the ZIP (the pinned source files'
 
 ## Known issues
 
-- **Hot Shots Tennis: answer No when the game offers to install game data.** Answering Yes stops the game with
-  the named stop `GAMEDATA_INSTALL_UNMEASURED`, because installing game data is not supported yet. v0.0.3 went on
-  at that prompt only because it reported an install it never performed ([#3387](https://github.com/Jstar269/Nakagawa-Recomp/issues/3387),
-  [#3495](https://github.com/Jstar269/Nakagawa-Recomp/pull/3495)).
-  TBD-BY-LEAD (#3732): if #3732 lands before the freeze, describe its behaviour here instead, from `origin/main`.
-- **Some text in the stand-in system font can be missing letters.** When you have not imported your PSP's system
-  fonts, text some games draw with the stand-in font can lose letters. It shows in Hot Shots Tennis's auto-save
-  notice, its ticker and its menu greeting; v0.0.3 drew them whole ([#3715](https://github.com/Jstar269/Nakagawa-Recomp/issues/3715)).
 - **A yes/no message box the window cannot draw can be answered Yes unread.** It takes its default button. Save
   delete and overwrite questions are not affected ([#3714](https://github.com/Jstar269/Nakagawa-Recomp/issues/3714)).
 - **Linux: the runtime does not build without SDL3.** A Linux build needs SDL3 installed even for the parts
   that open no window; v0.0.3 was the same ([#3734](https://github.com/Jstar269/Nakagawa-Recomp/issues/3734)).
+- **Linux and macOS: a game's on-screen keyboard can stop the game.** When the game window cannot draw the
+  keyboard, the run stops by name (`OSK_HOST_UNAVAILABLE`) where v0.0.3 answered "cancelled" and the game went
+  on. Windows is not affected: it falls back to its own input box ([#3737](https://github.com/Jstar269/Nakagawa-Recomp/issues/3737)).
+- **Two thread calls stop the run by name where v0.0.3 answered them:** releasing the wait of a thread that is not
+  waiting, and ending or deleting a thread from an interrupt handler. No retail game is known to reach either
+  ([#3728](https://github.com/Jstar269/Nakagawa-Recomp/issues/3728)).
+- **Programs that use graphics signals with a signal callback stop by name.** Homebrew built with the PSPSDK
+  graphics library that calls `sceGuSignal` stops at its first signal, where v0.0.3 went on without calling the
+  game's handler. No retail game is known to hit it ([#3729](https://github.com/Jstar269/Nakagawa-Recomp/issues/3729)).
 - **Online features are Experimental.** Which games and relay servers work together is not measured for this
   release.
 - **Hot Shots Tennis at 60 FPS is short of a steady 60.** An earlier version of its package measured 57 to 60
