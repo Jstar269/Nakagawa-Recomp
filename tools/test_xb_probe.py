@@ -759,5 +759,237 @@ class RetailFramingTests(unittest.TestCase):
             self._open(rows, string_section=section)
 
 
+def _sjis_reference(raw: bytes) -> int:
+    """The documented Shift-JIS name hash, written independently of the probe."""
+
+    value = 0
+    for byte in raw:
+        value = (((value << 1) & 0xFE) | (value >> 7)) ^ byte
+    return value & 0xFF
+
+
+class FramingAndLimitPinTests(unittest.TestCase):
+    """Behaviour a mutation survey found unguarded: forms nothing exercised."""
+
+    def test_variant_suffix_is_case_insensitive_and_decimal(self) -> None:
+        self.assertEqual(variant_from_path("DATA.XB3").label, "xb3")
+        self.assertEqual(variant_from_path("DATA.XB3").locale_hint, "SPA")
+        self.assertEqual(variant_from_path("data.xb10").number, 10)
+        self.assertEqual(variant_from_path("data.xb10").label, "xb10")
+        self.assertIsNone(variant_from_path("data.xb10").locale_hint)
+
+    def test_shift_jis_name_hash_is_the_documented_formula(self) -> None:
+        self.assertEqual(_sjis_reference(b"a.bin"), 0x52)
+        self.assertEqual(_sjis_reference(b"data/menu/common.to"), 0xC7)
+        paths = ["a.bin", "data/menu/common.to"]
+        table = b"".join(
+            bytes((len(raw), _sjis_reference(raw))) + raw + b"\0"
+            for raw in (path.encode("shift_jis") for path in paths)
+        )
+        section = struct.pack("<II", len(table), 0) + table
+        archive = XBArchiveReader.from_bytes(
+            _raw_archive(
+                [(path, 1, XBCompression.NONE, b"x") for path in paths],
+                string_section=section,
+            )
+        )
+        self.assertEqual([entry.path for entry in archive.entries], paths)
+
+    def test_lzs_short_run_and_full_rewind_decode(self) -> None:
+        # 0x31 is a short-run code: distance 3, length 3.  0x21 is a short run
+        # at distance 2, i.e. a back-reference to the start of the output.
+        cases = (
+            (6, bytes((8,)) + b"abc" + bytes((0x31, 0x00)), b"abcabc"),
+            (5, bytes((4,)) + b"ab" + bytes((0x21, 0x00)), b"ababa"),
+        )
+        for expanded, body, expected in cases:
+            with self.subTest(expected=expected):
+                stream = struct.pack("<II", expanded, 8 + len(body)) + body
+                archive = XBArchiveReader.from_bytes(
+                    _raw_archive([("data/r.bin", expanded, XBCompression.LZS, stream)])
+                )
+                self.assertEqual(archive.read_entry("data/r.bin"), expected)
+
+    def test_huffman_code_deeper_than_the_lookup_is_a_literal(self) -> None:
+        # One eleven-bit code for symbol 0x2A, then eight literal bits: a code
+        # longer than the ten-bit lookup is emitted from the raw bit buffer.
+        table = bytes((11,)) + bytes(10) + bytes((1, 0x2A))
+        self.assertEqual(len(table), 13)
+        bits = (0x41 << 10) | (0xF << 18)
+        stream = struct.pack("<I", bits)
+        payload = struct.pack("<II", 1, len(stream)) + table + b"\0" + stream
+        archive = XBArchiveReader.from_bytes(
+            _raw_archive([("data/lit.bin", 1, XBCompression.HUFFMAN, payload)])
+        )
+        self.assertEqual(archive.read_entry("data/lit.bin"), b"A")
+
+    def test_huffman_table_with_depth_zero_is_refused(self) -> None:
+        payload = struct.pack("<II", 1, 2) + b"\0" + b"\0" + b"\0\0"
+        with self.assertRaisesRegex(XBProbeError, "Huffman depth"):
+            XBArchiveReader.from_bytes(
+                _raw_archive([("data/z.bin", 1, XBCompression.HUFFMAN, payload)])
+            )
+
+    def test_odd_length_huffman_table_is_realigned(self) -> None:
+        table = bytes((1, 1, 0x41))
+        stream = b"\0\0"
+        # The alignment byte is outside the code table, so a non-zero value here
+        # must not reach the bitstream.
+        payload = struct.pack("<II", 16, len(stream)) + table + b"\xff" + stream
+        archive = XBArchiveReader.from_bytes(
+            _raw_archive([("data/o.bin", 16, XBCompression.HUFFMAN, payload)])
+        )
+        self.assertEqual(archive.read_entry("data/o.bin"), b"A" * 16)
+
+    def test_deflate_stored_intermediate_lzs_stream_decodes(self) -> None:
+        data = b"stored nested"
+        body = _lzs_body(data)
+        inner = struct.pack("<II", len(data), 8 + len(body)) + body
+        payload = struct.pack("<II", len(inner), 0) + inner
+        archive = XBArchiveReader.from_bytes(
+            _raw_archive([("data/s.bin", len(data), XBCompression.DEFLATE, payload)])
+        )
+        self.assertEqual(archive.read_entry("data/s.bin"), data)
+
+    def test_big_endian_archive_reads_from_a_path(self) -> None:
+        import tempfile
+
+        raw = _make_archive([("data/test.bin", b"big-endian", XBCompression.NONE)], endian=">")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.xb"
+            path.write_bytes(raw)
+            self.assertEqual(XBArchiveReader(path, endian=">").read_entry("data/test.bin"), b"big-endian")
+
+    def test_metadata_limit_reports_truncation_and_refuses_negative(self) -> None:
+        archive = XBArchiveReader.from_bytes(
+            _make_archive(
+                [
+                    ("a.bin", b"x", XBCompression.NONE),
+                    ("b.bin", b"y", XBCompression.NONE),
+                ]
+            )
+        )
+        empty = archive.metadata(limit=0)
+        self.assertEqual(empty["entries"], [])
+        self.assertTrue(empty["entries_truncated"])
+        one = archive.metadata(limit=1)
+        self.assertEqual([entry["path"] for entry in one["entries"]], ["a.bin"])
+        self.assertTrue((one["entries_truncated"]))
+        full = archive.metadata(limit=2)
+        self.assertEqual(len(full["entries"]), 2)
+        self.assertFalse(full["entries_truncated"])
+        with self.assertRaises(XBProbeError):
+            archive.metadata(limit=-1)
+
+    def test_metadata_reports_the_reader_byte_order(self) -> None:
+        little = XBArchiveReader.from_bytes(_make_archive([("a.bin", b"x", XBCompression.NONE)]))
+        big = XBArchiveReader.from_bytes(
+            _make_archive([("a.bin", b"x", XBCompression.NONE)], endian=">"), endian=">"
+        )
+        self.assertEqual(little.metadata()["endian"], "little")
+        self.assertEqual(big.metadata()["endian"], "big")
+
+    def test_string_table_with_trailing_bytes_is_refused(self) -> None:
+        table = _names_table(["a.bin"]) + b"x"
+        section = struct.pack("<II", len(table), 0) + table
+        with self.assertRaisesRegex(XBProbeError, "trailing bytes"):
+            XBArchiveReader.from_bytes(
+                _raw_archive([("a.bin", 1, XBCompression.NONE, b"x")], string_section=section)
+            )
+
+    def test_cli_entry_limit_zero_prints_no_entries(self) -> None:
+        import tempfile
+
+        data = _make_archive(
+            [("a.bin", b"x", XBCompression.NONE), ("b.bin", b"y", XBCompression.NONE)]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.xb"
+            path.write_bytes(data)
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(main([str(path), "--limit", "0"]), 0)
+        lines = stdout.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("entries=2", lines[0])
+
+    def test_archive_exactly_at_the_byte_limit_is_accepted(self) -> None:
+        import tempfile
+
+        raw = _make_archive([("a.bin", b"x", XBCompression.NONE)])
+        limits = XBLimits(max_archive_bytes=len(raw))
+        self.assertEqual(XBArchiveReader.from_bytes(raw, limits=limits).read_entry("a.bin"), b"x")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.xb"
+            path.write_bytes(raw)
+            self.assertEqual(XBArchiveReader(path, limits=limits).read_entry("a.bin"), b"x")
+        with self.assertRaises(XBProbeError):
+            XBArchiveReader.from_bytes(raw, limits=XBLimits(max_archive_bytes=len(raw) - 1))
+
+    def test_expansion_limits_are_inclusive(self) -> None:
+        text = b"lzs payload"
+        lzs = _make_archive([("a.bin", text, XBCompression.LZS)])
+        self.assertEqual(
+            XBArchiveReader.from_bytes(lzs, limits=XBLimits(max_entry_bytes=len(text))).read_entry("a.bin"),
+            text,
+        )
+        huffman = b"ABBAAB"
+        packed = _make_archive([("b.bin", huffman, XBCompression.HUFFMAN)])
+        self.assertEqual(
+            XBArchiveReader.from_bytes(packed, limits=XBLimits(max_entry_bytes=len(huffman))).read_entry("b.bin"),
+            huffman,
+        )
+        two = _make_archive(
+            [("a.bin", b"x" * 10, XBCompression.NONE), ("b.bin", b"y" * 10, XBCompression.NONE)]
+        )
+        self.assertEqual(len(XBArchiveReader.from_bytes(two, limits=XBLimits(max_total_expanded_bytes=20)).entries), 2)
+
+    def test_huffman_table_limits_are_inclusive(self) -> None:
+        data = b"ABBAAB"
+        body = _huffman_body(data)
+        payload = struct.pack("<II", len(data), len(body) - HUFFMAN_TABLE_LEN) + body
+        raw = _raw_archive([("data/h.bin", len(data), XBCompression.HUFFMAN, payload)])
+        self.assertEqual(
+            XBArchiveReader.from_bytes(raw, limits=XBLimits(max_huffman_depth=9)).read_entry("data/h.bin"),
+            data,
+        )
+        self.assertEqual(
+            XBArchiveReader.from_bytes(raw, limits=XBLimits(max_huffman_codes=258)).read_entry("data/h.bin"),
+            data,
+        )
+        with self.assertRaises(XBProbeError):
+            XBArchiveReader.from_bytes(raw, limits=XBLimits(max_huffman_depth=8))
+        with self.assertRaises(XBProbeError):
+            XBArchiveReader.from_bytes(raw, limits=XBLimits(max_huffman_codes=257))
+
+    def test_name_at_the_name_limit_is_accepted(self) -> None:
+        longest = "a" * 255
+        archive = XBArchiveReader.from_bytes(_make_archive([(longest, b"x", XBCompression.NONE)]))
+        self.assertEqual([entry.path for entry in archive.entries], [longest])
+        with self.assertRaises(XBProbeError):
+            XBArchiveReader.from_bytes(
+                _make_archive([(longest, b"x", XBCompression.NONE)]),
+                limits=XBLimits(max_name_bytes=254),
+            )
+
+    def test_compressed_string_table_size_limit_is_enforced(self) -> None:
+        table = _names_table(["data/a.bin"])
+        body = _lzs_body(table)
+        self.assertGreater(8 + len(body), len(table))
+        section = struct.pack("<II", len(table), 8 + len(body)) + body
+        with self.assertRaisesRegex(XBProbeError, "oversized string-table"):
+            XBArchiveReader.from_bytes(
+                _raw_archive([("data/a.bin", 1, XBCompression.NONE, b"x")], string_section=section),
+                limits=XBLimits(max_string_table_bytes=len(table)),
+            )
+
+    def test_archive_with_a_foreign_signature_is_refused(self) -> None:
+        raw = bytearray(_make_archive([("a.bin", b"x", XBCompression.NONE)]))
+        raw[0] ^= 0xFF
+        with self.assertRaisesRegex(XBProbeError, "not an XB archive"):
+            XBArchiveReader.from_bytes(bytes(raw))
+
+
+
 if __name__ == "__main__":
     unittest.main()
