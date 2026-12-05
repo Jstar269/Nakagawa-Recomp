@@ -411,6 +411,29 @@ _LINK_ESCAPES = "ARCHIVE_LINK_REJECTED: package link escapes its install directo
 _HARD_LINK_TO_FOLDER = "ARCHIVE_LINK_REJECTED: package hard link names a folder."
 _LINK_TAKES_A_PLACE = ("ARCHIVE_LINK_REJECTED: package link has the same name as another member, or another "
                        "member is inside it.")
+# ERROR_CANT_RESOLVE_FILENAME: Windows' answer to opening a path through a symlink loop.
+_WINDOWS_CANT_RESOLVE_FILENAME = 1921
+
+
+def _refuse_symlink_loops(made: list[Path]) -> None:
+    """Refuse the archive when a symlink it made cannot be followed because it loops.
+
+    ``_check_resolved_link`` resolves each target before its link is made, but on Windows a
+    non-strict ``resolve()`` stops reading links at the first missing part, so a cycle such as
+    ``a/l1`` to ``l2/x``, ``a/l2`` to ``l3``, ``a/l3`` to ``l1``, or a link to its own 8.3 alias,
+    can pass it. With every link made the loop is complete, and following it fails. The links
+    are removed before the refusal, so no loop is left behind. A dangling target fails with
+    "not found" instead and keeps its handling.
+    """
+    for path in made:
+        try:
+            os.stat(path)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP or getattr(exc, "winerror", None) == _WINDOWS_CANT_RESOLVE_FILENAME:
+                for link in made:
+                    if link.is_symlink():
+                        link.unlink()
+                raise PrerequisiteFetchError(_LINK_LOOPS_BACK) from None
 
 
 def _check_tar_link_layout(members: list[tuple[tarfile.TarInfo, PurePosixPath]]) -> None:
@@ -562,6 +585,8 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                     "ARCHIVE_LINK_UNRESOLVED: package link target is missing."
                 ) from None
             pending_links = deferred
+        _refuse_symlink_loops([target.joinpath(*relative.parts) for _member, relative in links
+                               if target.joinpath(*relative.parts).is_symlink()])
     return notices
 
 

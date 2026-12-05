@@ -1612,9 +1612,9 @@ such as `NUL` or `COM1.txt` stops it with `ARCHIVE_PATH_REJECTED`. A tar link
 whose target has one of those parts stops it with `ARCHIVE_LINK_REJECTED`, and
 so does a link that points at itself, inside itself, its own folder or a folder
 above it (also through other links of the archive, checked before each link is
-made), a hard link to a folder, and a link with another member's name or with a
-member inside it (also where the path already exists, as a Windows 8.3 alias
-can make it). A device or FIFO stops it with `ARCHIVE_SPECIAL_FILE_REJECTED`. Nothing is
+made and again by following every link once all are made), a hard link to a
+folder, and a link with another member's name or with a member inside it (also
+where the path already exists, as a Windows 8.3 alias can make it). A device or FIFO stops it with `ARCHIVE_SPECIAL_FILE_REJECTED`. Nothing is
 kept from a refused archive.
 
 Downloaded tools, verified archives, and extracted licence texts live under the
