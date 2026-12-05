@@ -1,0 +1,154 @@
+From 0d8254b70d0fcb4a2627eb71654d1d3a4fe59278 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 05:24:27 +0000
+Subject: [PATCH] HLE: sceIoRead reports a failed host read instead of the end
+ of the file
+
+sceIoRead of a host-backed file (a Memory Stick file, a loose or
+extracted data file served in a disc file's place) read with fread and
+treated every short result as the end of the file: a host read that
+failed (EIO from a failing or removed drive, a stream that cannot be
+read) returned 0 or a short count with no error, and a game loading
+its data took the truncated or empty read as the file's real contents.
+
+The read loop now clears the stream's error flag before it starts and,
+when fread stopped on an error rather than at the end of the file,
+answers the host I/O error 0x80010005 (the code the same function
+already gives a failed host seek) with the position unchanged.
+sceIoReadAsync's completion runs the same read and gets the same result.
+
+The regression writes three bytes to an ordinary ms0: file through the
+production sceIoOpen and sceIoWrite, puts a stream opened on a directory
+(every read fails with EISDIR) in place of its host stream through a
+test-only seam, and drives sceIoRead and sceIoLseek32; the descriptor
+reads its bytes again once its stream is restored. Linux only.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_data.c                  |  7 ++++
+ src/rt/hle_io.c                    |  8 +++++
+ tests/native/hle_thread_selftest.c | 57 ++++++++++++++++++++++++++++++
+ 3 files changed, 72 insertions(+)
+
+diff --git a/src/rt/hle_data.c b/src/rt/hle_data.c
+index c984bfa..dfe5a12 100644
+--- a/src/rt/hle_data.c
++++ b/src/rt/hle_data.c
+@@ -3073,6 +3073,13 @@ void sr_hle_test_io_async_import_boundary(void) { io_async_dispatch_tick(); }
+ int sr_hle_test_fd_kind(uint32_t fd) {
+     return fd < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) ? (int)s_fds[fd].kind : -1;
+ }
++/* Put `host` in place of a file descriptor's host stream; the previous stream, or NULL. */
++FILE *sr_hle_test_io_replace_host(uint32_t fd, FILE *host) {
++    if (!hle_fd_is_file(fd)) return NULL;
++    FILE *previous = s_fds[fd].host;
++    s_fds[fd].host = host;
++    return previous;
++}
+ #endif
+ #ifdef SR_HLE_THREAD_SELFTEST
+ uint32_t sr_hle_test_ms0_legacy_import_count(void) {
+diff --git a/src/rt/hle_io.c b/src/rt/hle_io.c
+index b321b5a..0a38f6b 100644
+--- a/src/rt/hle_io.c
++++ b/src/rt/hle_io.c
+@@ -487,6 +487,7 @@ static uint32_t io_read_payload(CpuState *s) {
+     uint8_t tmp[4096];
+     uint32_t done = 0;
+     if (f->host && io_host_seek(f->host, f->off) != 0) return 0x80010005u;
++    if (f->host) clearerr(f->host);   /* an earlier write's error is not this read's */
+     while (done < count) {
+         uint32_t n = count - done; if (n > sizeof(tmp)) n = sizeof(tmp);
+         if (f->host) { size_t got = fread(tmp, 1, n, f->host); if (got < n) n = (uint32_t)got; }
+@@ -498,6 +499,13 @@ static uint32_t io_read_payload(CpuState *s) {
+         done += n;
+         if (n == 0) break;
+     }
++    /* fread stops short both at the end of the file and on a host error; only the first is
++     * the end of the guest's file. A failed host read answers the host I/O error with the
++     * position unchanged, never a short count the guest takes for the end. */
++    if (f->host && ferror(f->host)) {
++        clearerr(f->host);
++        return 0x80010005u;
++    }
+     if (f->host && perf_started)
+         sr_perf_storage_read(SR_PERF_STORAGE_VFS, done, perf_started, done == count);
+     f->off += done;
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..d2ffb4d 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -223,6 +223,7 @@ extern uint32_t sr_hle_test_io_read(CpuState *s);
+ extern uint32_t hle_io_umd_read_us(uint64_t bytes);   /* the UMD drive's read time (hle_io.c) */
+ extern int sr_hle_test_io_disc_fetches_in_flight(void);
+ extern uint32_t sr_hle_test_io_write(CpuState *s);
++extern FILE *sr_hle_test_io_replace_host(uint32_t fd, FILE *host);
+ extern uint32_t sr_hle_test_io_lseek(CpuState *s);
+ extern uint32_t sr_hle_test_io_lseek32(CpuState *s);
+ extern uint32_t sr_hle_test_io_dopen(CpuState *s);
+@@ -5259,6 +5260,62 @@ static void test_fd_namespace(void) {
+     expect(fd_host_bytes_equal(result_host, payload, sizeof(payload) - 1u),
+            "Phase-5 payload is persisted byte-for-byte through the ordinary fd");
+ 
++#ifdef __linux__
++    /* A host read that fails must not reach the guest as the end of the file. A directory
++     * opened as a stream fails every read (EISDIR); it stands in for the host stream of an
++     * ordinary three-byte ms0: file, and the production sceIoRead runs against it. The read
++     * answers the host I/O error and leaves the position where it was. */
++    {
++        char failing_host[256];
++        fd_host_path(failing_host, sizeof(failing_host), "ms0:/");
++        FILE *failing = fopen(failing_host, "rb");
++        if (!failing) {
++            printf("hle_thread_selftest: SKIP failing-read sceIoRead (a directory does not open)\n");
++        } else {
++            fd_set_path(&cpu, path_addr, "ms0:/NAKAGAWA_READ_ERROR.BIN");
++            uint32_t rd_fd = sr_hle_test_io_open(&cpu);
++            fd_guest_copy(payload_addr, "abc", 3u);
++            fd_set_write(&cpu, rd_fd, payload_addr, 3u);
++            expect(rd_fd < 64u && sr_hle_test_io_write(&cpu) == 3u,
++                   "the failing-read fixture holds three bytes");
++            memset(&cpu, 0, sizeof(cpu));
++            cpu.r[4] = rd_fd; cpu.r[5] = 0u; cpu.r[6] = 0u;   /* SEEK_SET 0 */
++            (void)sr_hle_test_io_lseek32(&cpu);
++            FILE *real_host = rd_fd < 64u ? sr_hle_test_io_replace_host(rd_fd, failing) : NULL;
++            if (real_host) {
++                memset(&cpu, 0, sizeof(cpu));
++                cpu.r[4] = rd_fd; cpu.r[5] = payload_addr + 0x40u; cpu.r[6] = 3u;
++                uint32_t failed_read = sr_hle_test_io_read(&cpu);
++                expect(failed_read == 0x80010005u,
++                       "sceIoRead answers the host I/O error when the host read fails");
++                if (failed_read != 0x80010005u)
++                    fprintf(stderr, "  failing-read sceIoRead: 0x%08x (want 0x80010005)\n",
++                            failed_read);
++                memset(&cpu, 0, sizeof(cpu));
++                cpu.r[4] = rd_fd; cpu.r[5] = 0u; cpu.r[6] = 1u;   /* SEEK_CUR */
++                expect(sr_hle_test_io_lseek32(&cpu) == 0u,
++                       "a failed host read leaves the position unchanged");
++                (void)sr_hle_test_io_replace_host(rd_fd, real_host);
++                memset(&cpu, 0, sizeof(cpu));
++                cpu.r[4] = rd_fd; cpu.r[5] = payload_addr + 0x40u; cpu.r[6] = 3u;
++                expect(sr_hle_test_io_read(&cpu) == 3u &&
++                           MEM_R8(payload_addr + 0x40u) == 'a' &&
++                           MEM_R8(payload_addr + 0x42u) == 'c',
++                       "the descriptor reads its bytes once the host read works again");
++            }
++            if (rd_fd < 64u) {
++                memset(&cpu, 0, sizeof(cpu));
++                cpu.r[4] = rd_fd;
++                (void)sr_hle_test_io_close(&cpu);
++            }
++            fclose(failing);
++            char rd_host[256];
++            fd_host_path(rd_host, sizeof(rd_host), "ms0:/NAKAGAWA_READ_ERROR.BIN");
++            remove(rd_host);
++        }
++    }
++#endif
++
+     /* Standard descriptor operations */
+     fd_set_write(&cpu, 1u, payload_addr, (uint32_t)(sizeof(payload) - 1u));
+     expect(sr_hle_test_io_write(&cpu) == sizeof(payload) - 1u,
+-- 
+2.43.0
+

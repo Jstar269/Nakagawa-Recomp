@@ -1,0 +1,145 @@
+From dfc93ccf0b218177d16d90922a0fd9bc5895296c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 04:51:05 +0000
+Subject: [PATCH] HLE: sceIoWrite on a PSP_O_APPEND descriptor moves its
+ position and size to the file's end
+
+A Memory Stick file opened with PSP_O_APPEND gets a host stream in append
+mode, so every sceIoWrite lands at the end of the file whatever the
+descriptor's position. The descriptor's bookkeeping did not follow: the
+position advanced from where it was (0 after the open) by the bytes
+written, and the size grew only when that position passed it. After
+appending two bytes to a five-byte file, sceIoLseek32(fd, 0, SEEK_CUR)
+answered 2 and SEEK_END answered 5 while the host file held 7 bytes, and
+sceIoRead of the appended bytes through the same RDWR|APPEND descriptor
+returned 0 because the read stops at the stale size.
+
+The descriptor now records PSP_O_APPEND at open, and sceIoWrite (and the
+sceIoWriteAsync completion, which runs it) takes the host file's end as
+the write position before the write, so the position after the write is
+the new end and the size matches the file. A refused write (bad source
+span, out-of-range position) moves nothing. PPSSPP's sceIoWrite seeks an
+append descriptor to its end before each write in the same way
+(PPSSPP-derived, not PSP-measured).
+
+The regression drives sceIoOpen(RDWR|APPEND), sceIoWrite, sceIoLseek32
+and sceIoRead through the production handlers on a host-backed ms0: file.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_data.c                  |  1 +
+ src/rt/hle_internal.h              |  1 +
+ src/rt/hle_io.c                    | 10 ++++++-
+ tests/native/hle_thread_selftest.c | 44 ++++++++++++++++++++++++++++++
+ 4 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/src/rt/hle_data.c b/src/rt/hle_data.c
+index c984bfa..1865b56 100644
+--- a/src/rt/hle_data.c
++++ b/src/rt/hle_data.c
+@@ -2498,6 +2498,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
+         s_fds[slot].used = 1; s_fds[slot].host = fp; s_fds[slot].lba = 0;
+         s_fds[slot].size = host_size; s_fds[slot].off = 0;
+         s_fds[slot].writable = writing || creating;
++        s_fds[slot].append = (writing || creating) && (flags & 0x0100u) != 0u;
+         s_fds[slot].truncated_bytes = truncated_bytes;
+         s_fds[slot].truncated_size = truncated_bytes ? truncated_size : 0u;
+         return (uint32_t)slot;
+diff --git a/src/rt/hle_internal.h b/src/rt/hle_internal.h
+index 1e43bca..b44386a 100644
+--- a/src/rt/hle_internal.h
++++ b/src/rt/hle_internal.h
+@@ -770,6 +770,7 @@ typedef struct {
+     uint32_t lba, size, off;
+     int64_t async_res;
+     int writable;
++    int append;                  /* 1 = opened with PSP_O_APPEND: every write lands at the end */
+     uint8_t *truncated_bytes;    /* what PSP_O_TRUNC cut, for a later write past them */
+     uint32_t truncated_size;
+     int flash0;                  /* 1 = served by the read-only flash0: font device */
+diff --git a/src/rt/hle_io.c b/src/rt/hle_io.c
+index b321b5a..3483158 100644
+--- a/src/rt/hle_io.c
++++ b/src/rt/hle_io.c
+@@ -377,7 +377,14 @@ uint32_t h_IoWrite(CpuState *s) {
+     if (!f->writable && strchr(f->guest_path, ':') &&
+         sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED)
+         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+-    if (count > UINT32_MAX - f->off) {
++    /* A PSP_O_APPEND write lands at the end of the file, wherever the position was (the host
++     * stream is opened to append), so the descriptor's position and size follow it there:
++     * after the write the position is the new end and the bytes read back through the
++     * descriptor. PPSSPP's sceIoWrite seeks an append descriptor to its end before each write
++     * in the same way (PPSSPP-derived, not PSP-measured). A refused write moves nothing. */
++    uint32_t write_at = f->off;
++    if (f->append && !sr_stream_size_u32(f->host, &write_at)) return 0x80010005u;
++    if (count > UINT32_MAX - write_at) {
+         /* A seek may leave the position anywhere in 32 bits; a write that would carry it
+          * past them stops at the same boundary as such a seek (#1380). */
+         static atomic_flag reported = ATOMIC_FLAG_INIT;
+@@ -391,6 +398,7 @@ uint32_t h_IoWrite(CpuState *s) {
+      * a byte past the arena reads back as zero, so the loop below would store zeros in the
+      * file and report the full count. Any view will do, because the loop reads byte by byte. */
+     if (count != 0u && !sr_inrange_n(src, count)) return 0x80010016u;
++    if (f->append) f->off = f->size = write_at;
+     if (f->truncated_bytes && !io_restore_truncated_gap(f)) return 0x80010005u;
+     if (io_host_seek(f->host, f->off) != 0) return 0x80010005u;  /* host I/O error */
+     uint8_t tmp[4096]; uint32_t done = 0;
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..17db2e9 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -5393,6 +5393,50 @@ static void test_fd_namespace(void) {
+         expect(sr_hle_test_io_close(&cpu) == 0u &&
+                    fd_host_bytes_equal(flags_host, (const uint8_t *)"abcde", 5u),
+                "APPEND without PSP_O_CREAT appends to the existing file");
++        /* The host stream of a PSP_O_APPEND descriptor writes at the end of the file whatever
++         * the position, so the descriptor's position and size must follow where the bytes went:
++         * the position is the file's end after the write (PPSSPP's sceIoWrite seeks an append
++         * descriptor to the end before each write, as POSIX O_APPEND does), and the bytes it
++         * wrote read back through it. */
++        {
++            fd_set_path(&cpu, path_addr, flags_guest);
++            cpu.r[5] = 0x0103u;   /* RDWR | APPEND */
++            uint32_t rw_append_fd = sr_hle_test_io_open(&cpu);
++            expect(rw_append_fd < 64u, "RDWR|APPEND opens the existing five-byte file");
++            fd_guest_copy(payload_addr, "fg", 2u);
++            fd_set_write(&cpu, rw_append_fd, payload_addr, 2u);
++            expect(sr_hle_test_io_write(&cpu) == 2u, "the read-write append descriptor takes bytes");
++            memset(&cpu, 0, sizeof(cpu));
++            cpu.r[4] = rw_append_fd; cpu.r[5] = 0u; cpu.r[6] = 1u;   /* SEEK_CUR */
++            uint32_t append_cur = sr_hle_test_io_lseek32(&cpu);
++            expect(append_cur == 7u,
++                   "after an append write the position is the end of the file it wrote at");
++            if (append_cur != 7u)
++                fprintf(stderr, "  append position after write: %u (want 7)\n", append_cur);
++            memset(&cpu, 0, sizeof(cpu));
++            cpu.r[4] = rw_append_fd; cpu.r[5] = 0u; cpu.r[6] = 2u;   /* SEEK_END */
++            uint32_t append_end = sr_hle_test_io_lseek32(&cpu);
++            expect(append_end == 7u, "an append write grows the size a seek to the end sees");
++            if (append_end != 7u)
++                fprintf(stderr, "  append SEEK_END after write: %u (want 7)\n", append_end);
++            memset(&cpu, 0, sizeof(cpu));
++            cpu.r[4] = rw_append_fd; cpu.r[5] = 5u; cpu.r[6] = 0u;   /* SEEK_SET 5 */
++            (void)sr_hle_test_io_lseek32(&cpu);
++            fd_guest_copy(payload_addr + 0x40u, "\0\0", 2u);
++            memset(&cpu, 0, sizeof(cpu));
++            cpu.r[4] = rw_append_fd; cpu.r[5] = payload_addr + 0x40u; cpu.r[6] = 2u;
++            uint32_t append_read = sr_hle_test_io_read(&cpu);
++            expect(append_read == 2u && MEM_R8(payload_addr + 0x40u) == 'f' &&
++                       MEM_R8(payload_addr + 0x41u) == 'g',
++                   "the bytes an append descriptor wrote read back through it");
++            if (append_read != 2u)
++                fprintf(stderr, "  append read-back: 0x%08x (want 2)\n", append_read);
++            memset(&cpu, 0, sizeof(cpu));
++            cpu.r[4] = rw_append_fd;
++            expect(sr_hle_test_io_close(&cpu) == 0u &&
++                       fd_host_bytes_equal(flags_host, (const uint8_t *)"abcdefg", 7u),
++                   "the read-write append descriptor appended at the end");
++        }
+         fd_set_path(&cpu, path_addr, flags_guest);
+         cpu.r[5] = 0x0402u;
+         uint32_t trunc_fd = sr_hle_test_io_open(&cpu);
+-- 
+2.43.0
+

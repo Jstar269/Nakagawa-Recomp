@@ -1,0 +1,183 @@
+From 5df2b0e0d7937991a83eaf488a56cdda798ac255 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 06:07:13 +0000
+Subject: [PATCH] HLE: sceKernelSendMsgPipe queues behind senders already
+ waiting
+
+A blocking send on a buffered message pipe took the free space whenever
+its message fitted, even while earlier senders were blocked on the same
+pipe, so a small later message overtook a larger one queued before it.
+pspautotests tests/threads/msgpipe/send.expected ("With interleaved send
+waits", PSP-recorded) shows the opposite: with 0x80 bytes free and one
+sender waiting, a new 0x80-byte sender also blocks (free=0x80,
+sending=2), and the queued senders complete in order.
+
+The arrival fast path and the pre-block recheck in
+msg_pipe_blocking_common now let a sender use the buffer only when no
+sender queued ahead of it still waits. A sender readied by a receive or
+a departure still transfers as before.
+
+The new selftest scales the recorded case to a four-byte pipe and
+checks Refer's free and sending counts and the byte order that the two
+queued senders deliver.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_sync.c           | 24 +++++++--
+ tests/native/hle_thread_selftest.c | 84 ++++++++++++++++++++++++++++++
+ 2 files changed, 105 insertions(+), 3 deletions(-)
+
+diff --git a/src/rt/hle_kernel_sync.c b/src/rt/hle_kernel_sync.c
+index 0c7b5d5..d48a41e 100644
+--- a/src/rt/hle_kernel_sync.c
++++ b/src/rt/hle_kernel_sync.c
+@@ -495,6 +495,18 @@ static uint32_t msg_pipe_transfer(MsgPipe *p, uint32_t buffer, uint32_t amount,
+     return 0;
+ }
+ 
++static int msg_pipe_waiter_waiting(const MsgPipeWaiter *waiter);
++
++/* Whether a sender queued ahead of `self` (every queued sender when `self` is
++ * 0) still waits. Waiters are kept in arrival order. */
++static int msg_pipe_sender_waiting_ahead(const MsgPipe *p, SrWaitHandle self) {
++    for (int i = 0; i < p->nwaiters; i++) {
++        if (self && p->waiters[i].invocation == self) return 0;
++        if (p->waiters[i].is_send && msg_pipe_waiter_waiting(&p->waiters[i])) return 1;
++    }
++    return 0;
++}
++
+ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
+     /* Public PSPSDK identifies arg6 as timeout and leaves arg5 named unk2.
+      * Preserve the current result-size model; arg5 hardware qualification is
+@@ -523,7 +535,11 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
+     if (is_send) p->send_calls++;
+     else p->receive_calls++;
+ 
+-    if (msg_pipe_transfer_ready(p, is_send, size, wait_mode, &amount)) {
++    /* pspautotests tests/threads/msgpipe/send.expected, "With interleaved send
++     * waits" (PSP-recorded): a sender that arrives while other senders wait gets
++     * in line behind them, even when the free space would fit its message. */
++    if (!(is_send && msg_pipe_sender_waiting_ahead(p, 0)) &&
++        msg_pipe_transfer_ready(p, is_send, size, wait_mode, &amount)) {
+         uint32_t transfer_rc = msg_pipe_transfer(p, buffer, amount, resultp, is_send, &direct_wake);
+         if (transfer_rc != 0u) return transfer_rc;
+         msg_pipe_wake_after_transfer(p, is_send);
+@@ -583,8 +599,10 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
+         /* Callback code may have completed a transfer while this invocation
+          * was running, when the scheduler could not wake it. Recheck the pipe
+          * before marking this scope parked so that this call cannot miss that
+-         * state change and sleep forever without another transfer edge. */
+-        if (msg_pipe_transfer_ready(p, is_send, size, wait_mode, &amount)) {
++         * state change and sleep forever without another transfer edge. A
++         * sender still stays in line behind the senders queued before it. */
++        if (!(is_send && msg_pipe_sender_waiting_ahead(p, waiter_scope)) &&
++            msg_pipe_transfer_ready(p, is_send, size, wait_mode, &amount)) {
+             uint32_t transfer_rc = msg_pipe_transfer(p, buffer, amount, resultp, is_send, &direct_wake);
+             if (transfer_rc != 0u) {
+                 result = transfer_rc;
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..046ba46 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -48072,6 +48072,89 @@ static void test_msgpipe_waiter_order(void) {
+     }
+ }
+ 
++/* pspautotests tests/threads/msgpipe/send.expected, "With interleaved send waits"
++ * (PSP-recorded): on a 0x100-byte pipe, sender 1 deposits 0x80 bytes, sender 2
++ * (0x100 bytes) blocks, and sender 3 (0x80 bytes) also blocks although 0x80
++ * bytes are free: Refer reports free=0x80 and sending=2. A new sender gets in
++ * line behind the senders already waiting instead of taking the free space.
++ * Scaled here to a four-byte pipe. */
++static void test_msgpipe_send_queues_behind_waiting_senders(void) {
++    reset_fixture();
++    sr_hle_init();
++    const uint32_t GUEST_BUF = 0x08010000u;
++    const uint32_t GUEST_NAME = 0x08030000u;
++    const uint32_t GUEST_RES = 0x08040000u;
++    const uint32_t GUEST_INFO = 0x08050000u;
++    MEM_W8(GUEST_NAME, 's'); MEM_W8(GUEST_NAME + 1u, 'q'); MEM_W8(GUEST_NAME + 2u, 0u);
++    for (uint32_t i = 0; i < 8u; i++) MEM_W8(GUEST_BUF + i, (uint8_t)(0x70u + i));
++
++    TCB *owner = fixture_thread(0x30801u, TH_RUNNING, 60);
++    owner->started = 1;
++    int owner_index = (int)(owner - s_tcb);
++    s_cur = owner_index;
++    uint32_t pipe = selftest_msgpipe_create(GUEST_NAME, 0u, 4u);
++    expect(pipe != 0u && pipe < 0x80000000u, "send-queue fixture creates a four-byte FIFO pipe");
++    if (!pipe || pipe >= 0x80000000u) return;
++
++    CpuState cpu;
++    msgpipe_setup(&cpu, pipe, GUEST_BUF, 2u, 0u, GUEST_RES);
++    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u,
++           "first sender deposits half the pipe");
++
++    SelftestMsgPipeWaiterCtx big = {0}, small = {0};
++    selftest_msgpipe_waiter_start_sized(&big, 0x30802u, 40, pipe, GUEST_BUF + 2u, 4u,
++                                        GUEST_RES + 4u, 1, 0);
++    expect(!big.returned && big.tcb->state == TH_WAIT_OBJ,
++           "a whole-pipe sender waits for room");
++    selftest_msgpipe_waiter_start_sized(&small, 0x30803u, 40, pipe, GUEST_BUF + 6u, 2u,
++                                        GUEST_RES + 8u, 1, 0);
++    expect(!small.returned && small.tcb->state == TH_WAIT_OBJ,
++           "a later sender that fits the free space still waits behind the waiting sender");
++    s_cur = owner_index;
++    MEM_W32(GUEST_INFO, MSGPIPE_SELFTEST_INFO_SIZE);
++    expect(selftest_msgpipe_refer(pipe, GUEST_INFO) == 0u &&
++           MEM_R32(GUEST_INFO + 44u) == 2u && MEM_R32(GUEST_INFO + 48u) == 2u &&
++           MEM_R32(GUEST_INFO + 52u) == 0u,
++           "Refer reports the free half and two waiting senders, as the PSP records");
++
++    /* The queued senders are then served in arrival order. */
++    const uint32_t GUEST_OUT = 0x08020000u;
++    s_cur = owner_index;
++    msgpipe_setup(&cpu, pipe, GUEST_OUT, 2u, 0u, GUEST_RES + 12u);
++    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u &&
++           MEM_R8(GUEST_OUT) == 0x70u && MEM_R8(GUEST_OUT + 1u) == 0x71u &&
++           big.tcb->state == TH_READY && small.tcb->state == TH_WAIT_OBJ,
++           "draining the pipe readies the first queued sender only");
++    if (big.tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&big);
++    expect(big.returned && big.ret == 0u && MEM_R32(GUEST_RES + 4u) == 4u,
++           "the first queued sender fills the pipe");
++    s_cur = owner_index;
++    msgpipe_setup(&cpu, pipe, GUEST_OUT, 4u, 0u, GUEST_RES + 12u);
++    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u &&
++           MEM_R8(GUEST_OUT) == 0x72u && MEM_R8(GUEST_OUT + 3u) == 0x75u &&
++           small.tcb->state == TH_READY,
++           "the first sender's bytes come out before the second sender runs");
++    if (small.tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&small);
++    expect(small.returned && small.ret == 0u && MEM_R32(GUEST_RES + 8u) == 2u,
++           "the second queued sender then sends");
++    s_cur = owner_index;
++    msgpipe_setup(&cpu, pipe, GUEST_OUT, 2u, 0u, GUEST_RES + 12u);
++    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u &&
++           MEM_R8(GUEST_OUT) == 0x76u && MEM_R8(GUEST_OUT + 1u) == 0x77u,
++           "the second sender's bytes come out last");
++
++    s_cur = owner_index;
++    cpu = (CpuState){0}; cpu.r[4] = pipe;
++    expect(sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE) == 0u,
++           "send-queue fixture deletes");
++    /* A regression can strand a sender; the delete released it, so let it return. */
++    if (!big.returned) selftest_msgpipe_waiter_resume(&big);
++    if (!small.returned) selftest_msgpipe_waiter_resume(&small);
++    if (big.tcb->coro) { sr_coro_destroy(big.tcb->coro); big.tcb->coro = NULL; }
++    if (small.tcb->coro) { sr_coro_destroy(small.tcb->coro); small.tcb->coro = NULL; }
++    s_cur = -1;
++}
++
+ static void test_msgpipe_repeated_transfer_skips_readied_waiter(int reverse_resume) {
+     const uint32_t GUEST_BUF = 0x08010000u;
+     const uint32_t GUEST_OUT = 0x08020000u;
+@@ -69950,6 +70033,7 @@ static int hle_selftest_main(int argc, char **argv) {
+     test_msgpipe_departure_reconsiders_successor();
+     test_msgpipe_invocation_lifetime();
+     test_msgpipe_waiter_order();
++    test_msgpipe_send_queues_behind_waiting_senders();
+     test_msgpipe_priority_wake_skips_ineligible_waiter();
+     test_msgpipe_repeated_transfer_skips_readied_waiter(0);
+     test_msgpipe_repeated_transfer_skips_readied_waiter(1);
+-- 
+2.43.0
+

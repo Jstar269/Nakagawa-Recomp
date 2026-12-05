@@ -1,0 +1,199 @@
+From 4aa6c3c55832d5df4b7bb558aeab7bc159f959e6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 04:50:11 +0000
+Subject: [PATCH] HLE: sceKernelSysClock2USec splits the clock into seconds and
+ microseconds
+
+sceKernelSysClock2USec(clock, &a, &b) and sceKernelSysClock2USecWide(clock, &a, &b)
+copied the clock's raw low and high words into the two outputs. Both calls split the
+64-bit microsecond count instead: the first output gets the whole seconds
+(clock / 1000000) and the second the microseconds left over (clock % 1000000), each
+cut to 32 bits. PPSSPP (Core/HLE/sceKernelTime.cpp) and JPCSP (ThreadManForUser,
+whose parameters are named secAddr and microSecAddr) agree on that split; the PSPSDK's
+low/high names are misleading, and the identity in this runtime was a synthetic model
+(PR #752, "evidence is local and synthetic only"). A game that turns
+sceKernelGetSystemTime into seconds through these calls read a microsecond count as
+its seconds and a meaningless high word as its microseconds.
+
+The conversion is now one helper shared by both handlers; the pointer checks and the
+read-before-write order are unchanged. The selftest expectations that pinned the
+identity, including the USec2SysClock round trip, now expect the split, and two new
+checks cover the 1234567890 us input the PSP-KERNEL-MISC-001 sysclock-wide probe uses
+(1234 s, 567890 us). Not PSP-measured here: the probe's recorded values are not public.
+The registry limitation text and the generated inventory block say the same.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ docs/HLE_AND_WORKAROUND_INVENTORY.md |  4 +--
+ src/rt/hle_kernel_time.c             | 39 ++++++++++++++++++----------
+ tests/native/hle_thread_selftest.c   | 36 ++++++++++++++++++++-----
+ tools/hle_registry_meta.py           |  4 +--
+ 4 files changed, 59 insertions(+), 24 deletions(-)
+
+diff --git a/docs/HLE_AND_WORKAROUND_INVENTORY.md b/docs/HLE_AND_WORKAROUND_INVENTORY.md
+index be060de..5876eef 100644
+--- a/docs/HLE_AND_WORKAROUND_INVENTORY.md
++++ b/docs/HLE_AND_WORKAROUND_INVENTORY.md
+@@ -1047,9 +1047,9 @@ Semantic handler census: **648** handlers across **30** API families, covering *
+   - Evidence: tests/native/hle_thread_selftest.c:test_suspended_waiter_keeps_wait_semantics
+   - Evidence: tests/native/sched_selftest.c:test_suspended_wait_still_completes
+ - **`h_SysClock2USec`** (`sceKernel`): `sceKernelSysClock2USec` (0xba6b92e2)
+-  - Limitation: uses the runtime's microsecond system-clock representation and splits it into low/high outputs; hardware conversion and error-precedence cells are not measured
++  - Limitation: splits the runtime's 64-bit microsecond system clock into whole seconds (first output) and the remaining microseconds (second output), each cut to 32 bits, as PPSSPP and JPCSP do; hardware conversion and error-precedence cells are not measured
+ - **`h_SysClock2USecWide`** (`sceKernel`): `sceKernelSysClock2USecWide` (0xe1619d7c)
+-  - Limitation: takes the 64-bit clock as the $a0/$a1 pair and writes its low/high words through $a2/$a3 on the same microsecond representation as h_SysClock2USec; invalid-output-pointer error code and hardware conversion are not measured
++  - Limitation: takes the 64-bit clock as the $a0/$a1 pair and writes its whole seconds through $a2 and its remaining microseconds through $a3, as h_SysClock2USec does (PPSSPP and JPCSP agree); invalid-output-pointer error code and hardware conversion are not measured
+ - **`h_TerminateDeleteThread`** (`sceKernel`): `sceKernelTerminateDeleteThread` (0x383f7bcc)
+   - Limitation: as sceKernelTerminateThread; the release of the thread's stack partition is not observed by any cell (#341)
+   - Evidence: PSPAutotests tests/threads/threads/terminate.expected (sceKernelTerminateDeleteThread: created, ready, finished, suspended and waiting threads 0; 0 and the current thread 0x80020197; the id answers 0x80020198 afterwards)
+diff --git a/src/rt/hle_kernel_time.c b/src/rt/hle_kernel_time.c
+index b7e157d..627116a 100644
+--- a/src/rt/hle_kernel_time.c
++++ b/src/rt/hle_kernel_time.c
+@@ -299,33 +299,44 @@ static uint32_t h_GetSystemTime(CpuState *s) {
+     (void)s;
+     return rtc_write_u64(A0, now_usec()) ? 0u : RTC_ILLEGAL_ADDR;
+ }
+-/* sceKernelSysClock2USec receives the low/high word pair of the same
+- * microsecond clock exposed by GetSystemTime and writes that 64-bit value as
+- * low/high output words. Read the complete input before writing either output
++/* sceKernelSysClock2USec(SceKernelSysClock *clock, u32 *sec, u32 *usec): the clock is the
++ * 64-bit microsecond count GetSystemTime writes, and the call splits it into whole seconds
++ * (first output) and the microseconds left over (second output), each cut to 32 bits.
++ * PSPSDK names the outputs low/high, but PPSSPP (Core/HLE/sceKernelTime.cpp,
++ * sceKernelSysClock2USec: time / 1000000 and time % 1000000) and JPCSP (ThreadManForUser
++ * sceKernelSysClock2USec(sysClockAddr, secAddr, microSecAddr)) agree on seconds and
++ * microseconds; not PSP-measured here. Read the complete input before writing either output
+  * so overlapping guest spans remain deterministic. */
++static void sysclock_split_usec(uint64_t clock, uint32_t *sec, uint32_t *usec) {
++    *sec = (uint32_t)(clock / 1000000u);
++    *usec = (uint32_t)(clock % 1000000u);
++}
+ static uint32_t h_SysClock2USec(CpuState *s) {
+     (void)s;
+     if (!A0 || !sr_guest_span_readable(A0, 8u) ||
+         !A1 || !A2 || !sr_guest_span_writable(A1, 4u) ||
+         !sr_guest_span_writable(A2, 4u))
+         return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+-    uint32_t low = MEM_R32(A0);
+-    uint32_t high = MEM_R32(A0 + 4u);
+-    MEM_W32(A1, low);
+-    MEM_W32(A2, high);
++    uint64_t clock = (uint64_t)MEM_R32(A0) | ((uint64_t)MEM_R32(A0 + 4u) << 32);
++    uint32_t sec, usec;
++    sysclock_split_usec(clock, &sec, &usec);
++    MEM_W32(A1, sec);
++    MEM_W32(A2, usec);
+     return 0;
+ }
+-/* sceKernelSysClock2USecWide(SceInt64 clock, unsigned *low, unsigned *high): the 64-bit
+- * clock is passed by value, so under the o32 convention its low word is $a0 and its high
+- * word is $a1, with the two output pointers in $a2 and $a3 (PSPSDK pspthreadman.h). It
+- * uses the same microsecond clock representation as h_SysClock2USec, so the split is the
+- * identity on the value. Both output spans are validated before either word is written. */
++/* sceKernelSysClock2USecWide(SceInt64 clock, u32 *sec, u32 *usec): the 64-bit clock is
++ * passed by value, so under the o32 convention its low word is $a0 and its high word is
++ * $a1, with the two output pointers in $a2 and $a3 (PSPSDK pspthreadman.h). It splits the
++ * clock as h_SysClock2USec does (PPSSPP sceKernelSysClock2USecWide and JPCSP agree). Both
++ * output spans are validated before either word is written. */
+ static uint32_t h_SysClock2USecWide(CpuState *s) {
+     (void)s;
+     if (!A2 || !A3 || !sr_guest_span_writable(A2, 4u) || !sr_guest_span_writable(A3, 4u))
+         return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+-    MEM_W32(A2, A0);
+-    MEM_W32(A3, A1);
++    uint32_t sec, usec;
++    sysclock_split_usec((uint64_t)A0 | ((uint64_t)A1 << 32), &sec, &usec);
++    MEM_W32(A2, sec);
++    MEM_W32(A3, usec);
+     return 0;
+ }
+ /* The runtime models SceKernelSysClock as a microsecond count split into low/high
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..3dd7e27 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -20526,9 +20526,23 @@ static void test_kernel_import_sweep_sysclock_conversion(void) {
+     cpu.r[4] = clock;
+     cpu.r[5] = low_out;
+     cpu.r[6] = high_out;
++    /* The two outputs are the whole seconds and the microseconds left over (PPSSPP
++     * Core/HLE/sceKernelTime.cpp and JPCSP ThreadManForUser agree; not PSP-measured here),
++     * not the clock's raw low/high words. */
++    const uint64_t wide_value = ((uint64_t)0x12345678u << 32) | 0x89abcdefu;
+     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
+-               MEM_R32(low_out) == 0x89abcdefu && MEM_R32(high_out) == 0x12345678u,
+-           "sceKernelSysClock2USec splits the modeled 64-bit microsecond value");
++               MEM_R32(low_out) == (uint32_t)(wide_value / 1000000u) &&
++               MEM_R32(high_out) == (uint32_t)(wide_value % 1000000u),
++           "sceKernelSysClock2USec splits the 64-bit microsecond clock into seconds and microseconds");
++    MEM_W32(clock, 1234567890u);
++    MEM_W32(clock + 4u, 0u);
++    memset(&cpu, 0, sizeof(cpu));
++    cpu.r[4] = clock;
++    cpu.r[5] = low_out;
++    cpu.r[6] = high_out;
++    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
++               MEM_R32(low_out) == 1234u && MEM_R32(high_out) == 567890u,
++           "sceKernelSysClock2USec turns 1234567890 us into 1234 s and 567890 us");
+ 
+     const uint32_t sentinel = 0xa57c3de1u;
+     MEM_W32(low_out, sentinel);
+@@ -20564,9 +20578,19 @@ static void test_unregistered_batch_sysclock_wide(void) {
+     cpu.r[5] = 0x12345678u;
+     cpu.r[6] = WIDE_LOW_OUT;
+     cpu.r[7] = WIDE_HIGH_OUT;
++    const uint64_t wide_value = ((uint64_t)0x12345678u << 32) | 0x89abcdefu;
++    expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0u &&
++               MEM_R32(WIDE_LOW_OUT) == (uint32_t)(wide_value / 1000000u) &&
++               MEM_R32(WIDE_HIGH_OUT) == (uint32_t)(wide_value % 1000000u),
++           "sceKernelSysClock2USecWide splits the by-value clock into seconds and microseconds");
++    memset(&cpu, 0, sizeof(cpu));
++    cpu.r[4] = 1234567890u;   /* the probe's PSP-KERNEL-MISC-001 sysclock-wide input */
++    cpu.r[5] = 0u;
++    cpu.r[6] = WIDE_LOW_OUT;
++    cpu.r[7] = WIDE_HIGH_OUT;
+     expect(sr_syscall(&cpu, NID_SYS_CLOCK_TO_USEC_WIDE) == 0u &&
+-               MEM_R32(WIDE_LOW_OUT) == 0x89abcdefu && MEM_R32(WIDE_HIGH_OUT) == 0x12345678u,
+-           "sceKernelSysClock2USecWide splits the by-value 64-bit clock into low/high outputs");
++               MEM_R32(WIDE_LOW_OUT) == 1234u && MEM_R32(WIDE_HIGH_OUT) == 567890u,
++           "sceKernelSysClock2USecWide turns 1234567890 us into 1234 s and 567890 us");
+ 
+     MEM_W32(WIDE_LOW_OUT, sentinel);
+     memset(&cpu, 0, sizeof(cpu));
+@@ -20612,8 +20636,8 @@ static void test_kernel_usec_sysclock_conversions(void) {
+         cpu.r[5] = LOW_OUT;
+         cpu.r[6] = HIGH_OUT;
+         expect(sr_syscall(&cpu, NID_SCE_KERNEL_SYS_CLOCK_TO_USEC) == 0u &&
+-                   MEM_R32(LOW_OUT) == usec && MEM_R32(HIGH_OUT) == 0u,
+-               "sceKernelUSec2SysClock round-trips through sceKernelSysClock2USec");
++                   MEM_R32(LOW_OUT) == usec / 1000000u && MEM_R32(HIGH_OUT) == usec % 1000000u,
++               "sceKernelUSec2SysClock round-trips through sceKernelSysClock2USec as seconds and microseconds");
+ 
+         memset(&cpu, 0, sizeof(cpu));
+         cpu.r[4] = usec;
+diff --git a/tools/hle_registry_meta.py b/tools/hle_registry_meta.py
+index 292a0c9..9b8e300 100644
+--- a/tools/hle_registry_meta.py
++++ b/tools/hle_registry_meta.py
+@@ -99,7 +99,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
+     },
+     "h_SysClock2USec": {
+         "status": "partial",
+-        "limitation": "uses the runtime's microsecond system-clock representation and splits it into low/high outputs; hardware conversion and error-precedence cells are not measured",
++        "limitation": "splits the runtime's 64-bit microsecond system clock into whole seconds (first output) and the remaining microseconds (second output), each cut to 32 bits, as PPSSPP and JPCSP do; hardware conversion and error-precedence cells are not measured",
+     },
+     "h_USec2SysClock": {
+         "status": "partial",
+@@ -141,7 +141,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
+     },
+     "h_SysClock2USecWide": {
+         "status": "partial",
+-        "limitation": "takes the 64-bit clock as the $a0/$a1 pair and writes its low/high words through $a2/$a3 on the same microsecond representation as h_SysClock2USec; invalid-output-pointer error code and hardware conversion are not measured",
++        "limitation": "takes the 64-bit clock as the $a0/$a1 pair and writes its whole seconds through $a2 and its remaining microseconds through $a3, as h_SysClock2USec does (PPSSPP and JPCSP agree); invalid-output-pointer error code and hardware conversion are not measured",
+     },
+     "h_ReferProfilerNull": {
+         "status": "partial",
+-- 
+2.43.0
+

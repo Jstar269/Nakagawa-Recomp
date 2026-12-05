@@ -1,0 +1,95 @@
+From 44669644333c0136793220eddbe1f9f06a065fde Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 04:56:16 +0000
+Subject: [PATCH 2/2] HLE: sceKernelCancelSema restores the initial count for
+ any negative count
+
+CancelSema restored the create-time initial count only for newCount -1
+and stored any other negative newCount as the semaphore's count, so
+CancelSema(id, -3) left a count of -3: ReferSemaStatus reported it, a
+later WaitSema of 1 blocked on it, and three signals were needed before
+the semaphore read zero.
+
+Any negative newCount now restores the initial count. pspautotests
+tests/threads/semaphores/cancel.expected (reference output) reads cur=0
+after "Negative -3: OK" on a semaphore created with init 0, and PPSSPP
+(hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+Core/HLE/sceKernelSemaphore.cpp, sceKernelCancelSema) restores initCount
+for newCount < 0; the measured -1 cell (PSP-B2-01) is unchanged.
+
+The regression cancels with -3 on semaphores created with init 0 and 2.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_sync.c           |  9 ++++++--
+ tests/native/hle_thread_selftest.c | 34 ++++++++++++++++++++++++++++++
+ 2 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/src/rt/hle_kernel_sync.c b/src/rt/hle_kernel_sync.c
+index e9f4c61..da47628 100644
+--- a/src/rt/hle_kernel_sync.c
++++ b/src/rt/hle_kernel_sync.c
+@@ -2113,8 +2113,13 @@ static uint32_t h_CancelSema(CpuState *s) {
+     if (hle_log_on())
+         fprintf(stderr, "HLE: CancelSema uid=0x%x newCount=%d (from 0x%x)\n", A0, new_count, sched_current_uid());
+     int waiters = sched_count_waiters(A0);
+-    /* Measured (PSP-B2-01): -1 restores the create-time initial count. */
+-    m->count = (new_count == -1) ? m->initc : new_count;
++    /* Measured (PSP-B2-01): -1 restores the create-time initial count. Every other
++     * negative count does too, and is never stored as the count: pspautotests
++     * tests/threads/semaphores/cancel.expected (reference output) reads cur=0 after
++     * "Negative -3" on a semaphore created with init 0, and PPSSPP (hrydgard/ppsspp
++     * 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceKernelSemaphore.cpp,
++     * sceKernelCancelSema) restores initCount for any newCount < 0. */
++    m->count = (new_count < 0) ? m->initc : new_count;
+     /* The third argument is a2 (AGENTS.md section 7: arguments 1-4 are a0-a3). */
+     uint32_t nump = A2;
+     if (nump && sr_guest_span_writable(nump, 4u)) MEM_W32(nump, (uint32_t)waiters);
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 8532476..8f9fec6 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -28722,6 +28722,40 @@ static void test_b23_second_round(void) {
+         s_cur = -1;
+     }
+ 
++    /* ---- CancelSema with a negative count other than -1 restores init -- */
++    /* pspautotests tests/threads/semaphores/cancel.expected (reference output): "Negative
++     * -3: OK" and the following refer reads cur=0 on a semaphore created with init 0, so
++     * any negative count, not only -1, restores the initial count; it is never stored as
++     * the count. The init-2 leg follows PPSSPP (hrydgard/ppsspp
++     * 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceKernelSemaphore.cpp,
++     * sceKernelCancelSema: newCount < 0 restores initCount), consistent with the measured
++     * -1 rule above. */
++    {
++        static const int inits[2] = {0, 2};
++        for (int k = 0; k < 2; k++) {
++            reset_fixture();
++            sr_hle_init();
++            TCB *main_t = fixture_thread(0x1e1u, TH_RUNNING, 32);
++            s_cur = (int)(main_t - s_tcb);
++            main_t->started = 1;
++            uint32_t sema = wsv_create(inits[k], 3);
++            memset(&cpu, 0, sizeof cpu);
++            cpu.r[4] = sema; cpu.r[5] = 1u;
++            (void)sr_syscall(&cpu, NID_WSV_SIGNAL_SEMA);
++            MEM_W32(WCR_NUMWAIT, 0xFFFFFFFFu);
++            memset(&cpu, 0, sizeof cpu);
++            cpu.r[4] = sema; cpu.r[5] = 0xFFFFFFFDu; cpu.r[6] = WCR_NUMWAIT;
++            snprintf(msg, sizeof msg, "CancelSema(-3) with init %d succeeds", inits[k]);
++            expect(sr_syscall(&cpu, NID_WCR_CANCEL_SEMA) == 0u, msg);
++            snprintf(msg, sizeof msg, "CancelSema(-3) with init %d restores the initial count "
++                                      "(count %d)", inits[k], wsv_count(sema));
++            expect(wsv_count(sema) == inits[k], msg);
++            expect(MEM_R32(WCR_NUMWAIT) == 0u, "CancelSema(-3) reports no waiter");
++            wsv_delete(sema);
++            s_cur = -1;
++        }
++    }
++
+     /* ---- DeleteSema with a waiter: delete 0, waiter WAIT_DELETE --------- */
+     {
+         reset_fixture();
+-- 
+2.43.0
+

@@ -1,0 +1,83 @@
+From 4329266510f02e1b6bfa12c2b2435ce0798494d0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 05:01:05 +0000
+Subject: [PATCH] HLE: sceKernelLockLwMutex refuses a recursive level past
+ INT_MAX
+
+A recursive LwMutex locked again by its owner added the count to the
+workarea's lock level with no overflow check, so a level near INT_MAX
+wrapped negative. The lock call reported success, ReferLwMutexStatus
+showed a negative current count, and every later Unlock answered
+UNLOCK_UNDERFLOW because the level read <= 0: the mutex stayed held for
+good.
+
+LockLwMutex and LockLwMutexCB now answer 0x800201CD (LOCK_OVERFLOW) and
+leave the level unchanged when a self-held recursive level would pass
+INT_MAX, as sceKernelTryLockLwMutex_600 already answers. pspautotests
+tests/threads/lwmutex/lock.expected (reference output) records "Lock 1 =>
+INT_MAX (recursive): Failed (800201CD)" with current=1 afterwards, "Lock 1
+=> INT_MAX - 1 (recursive): OK" and "Lock INT_MAX => INT_MAX (recursive):
+Failed (800201CD)"; PPSSPP (hrydgard/ppsspp
+3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceKernelMutex.cpp,
+__KernelLockLwMutex) returns the same code.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_sync.c           | 10 ++++++++++
+ tests/native/hle_thread_selftest.c | 19 +++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/src/rt/hle_kernel_sync.c b/src/rt/hle_kernel_sync.c
+index 0c7b5d5..2b5d265 100644
+--- a/src/rt/hle_kernel_sync.c
++++ b/src/rt/hle_kernel_sync.c
+@@ -1981,6 +1981,16 @@ static uint32_t h_lwmutex_lock_common(CpuState *s, int is_cb) {
+      * on a non-recursive mutex is ILLEGAL_COUNT and takes nothing, as TryLock_600. */
+     if (!(MEM_R32(wa + LWMUTEX_ATTR) & LWMUTEX_ATTR_RECURSIVE) && count > 1)
+         return 0x800201bdu;   /* ILLEGAL_COUNT */
++    /* lock.expected "Lock 1 => INT_MAX (recursive)" and "Lock INT_MAX => INT_MAX
++     * (recursive)": a self-held recursive level that would pass INT_MAX is 0x800201CD
++     * (LOCK_OVERFLOW) with the level unchanged, as TryLock_600 answers; the level never
++     * wraps negative, where no Unlock could release it. */
++    if ((MEM_R32(wa + LWMUTEX_ATTR) & LWMUTEX_ATTR_RECURSIVE) &&
++        sync_find(MEM_R32(wa + LWMUTEX_UID), SYNC_KIND_LWMUTEX) &&
++        MEM_R32(wa + LWMUTEX_LOCK_THREAD) == sched_current_uid()) {
++        const int level = (int)MEM_R32(wa + LWMUTEX_LOCK_LEVEL);
++        if (level > 0 && (int64_t)level + (int64_t)count > 0x7fffffffLL) return 0x800201cdu;
++    }
+     uint32_t toptr = A2;
+     if (toptr && !sr_guest_span_writable(toptr, 4)) return 0x80000103u;
+     uint32_t woken = 0;
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..67173e4 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -26923,6 +26923,25 @@ static void test_trylock600_cells(void) {
+     expect(MEM_R32(wa) == 0x7fffffffu, "T600 overflow leaves the level unchanged");
+     b1_expect(b1_call(N, wa, 0u, 0u, 0u), 0x800201bdu, "T600 recursive count 0 returns 800201BD");
+     b1_expect(b1_call(NID_B1_DELETE_LWMUTEX, wa, 0u, 0u, 0u), 0u, "T600 recursive delete");
++    /* sceKernelLockLwMutex on a self-held recursive mutex whose level would pass INT_MAX:
++     * pspautotests tests/threads/lwmutex/lock.expected (reference output) "Lock 1 => INT_MAX
++     * (recursive): Failed (800201CD)" with current=1 after it, "Lock 1 => INT_MAX - 1
++     * (recursive): OK" with current=2147483647, and "Lock INT_MAX => INT_MAX (recursive):
++     * Failed (800201CD)". A wrapped level would read negative, so no Unlock could release it. */
++    b1_expect(b1_call(NID_B1_CREATE_LWMUTEX, wa, WSV_NAMEBUF, 0x200u, 1u), 0u, "Lock overflow: create recursive held");
++    b1_expect(b1_call(NID_B1_LOCK_LWMUTEX, wa, 0x7fffffffu, 0u, 0u), 0x800201cdu,
++              "Lock 1 => INT_MAX (recursive) returns 800201CD");
++    expect(MEM_R32(wa) == 1u, "Lock 1 => INT_MAX (recursive) leaves the level at 1");
++    b1_expect(b1_call(NID_B1_LOCK_LWMUTEX, wa, 0x7ffffffeu, 0u, 0u), 0u,
++              "Lock 1 => INT_MAX - 1 (recursive) succeeds");
++    expect(MEM_R32(wa) == 0x7fffffffu, "Lock 1 => INT_MAX - 1 (recursive) reaches level INT_MAX");
++    b1_expect(b1_call(NID_B1_LOCK_LWMUTEX, wa, 0x7fffffffu, 0u, 0u), 0x800201cdu,
++              "Lock INT_MAX => INT_MAX (recursive) returns 800201CD");
++    expect(MEM_R32(wa) == 0x7fffffffu, "Lock INT_MAX => INT_MAX (recursive) leaves the level unchanged");
++    b1_expect(b1_call(NID_B1_UNLOCK_LWMUTEX, wa, 0x7fffffffu, 0u, 0u), 0u,
++              "Lock overflow: the owner unlocks its INT_MAX level");
++    expect(MEM_R32(wa) == 0u && MEM_R32(wa + 4u) == 0u, "Lock overflow: the mutex is free again");
++    b1_expect(b1_call(NID_B1_DELETE_LWMUTEX, wa, 0u, 0u, 0u), 0u, "Lock overflow: delete");
+     s_cur = -1;
+ }
+ 
+-- 
+2.43.0
+

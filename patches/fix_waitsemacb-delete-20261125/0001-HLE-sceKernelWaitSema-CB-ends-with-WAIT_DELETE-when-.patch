@@ -1,0 +1,182 @@
+From f3a6acc21d94e8a879aeb78fc173aa4527d0c2fb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 04:40:44 +0000
+Subject: [PATCH] HLE: sceKernelWaitSema[CB] ends with WAIT_DELETE when its
+ semaphore is gone
+
+A semaphore wait that found its semaphore deleted without a wake result
+returned the generic 0x80020000 (SCE_KERNEL_ERROR_ERROR). That happens in
+sceKernelWaitSemaCB whenever the delete woke nobody: a pending callback the
+wait runs before blocking deletes the semaphore, or a blocked waiter
+readied by a callback notification finds the semaphore deleted before it
+runs (DeleteSema then counts no waiter, so it latches no result). A game
+that tells a deleted semaphore apart by WAIT_DELETE (0x800201B5) saw an
+unexplained error instead.
+
+The semaphore existed when the wait began, so the wait now ends as a
+deleted one, as the event-flag, mailbox and mutex waits in this file
+already end (PPSSPP-derived, not PSP-measured: PPSSPP's WaitEndCallback
+resumes the thread with WAIT_DELETE when the object is gone). The same
+fallback in sceKernelWaitSema is changed too.
+
+The regression drives both cases through the production NIDs.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_sync.c           | 11 ++--
+ tests/native/hle_thread_selftest.c | 82 +++++++++++++++++++++++++++++-
+ 2 files changed, 89 insertions(+), 4 deletions(-)
+
+diff --git a/src/rt/hle_kernel_sync.c b/src/rt/hle_kernel_sync.c
+index 0c7b5d5..e9f4c61 100644
+--- a/src/rt/hle_kernel_sync.c
++++ b/src/rt/hle_kernel_sync.c
+@@ -1437,7 +1437,12 @@ static uint32_t h_WaitSema(CpuState *s) {
+                 return woken;
+             }
+         }
+-        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return 0x80020000;
++        /* Gone without a wake result (a callback or another thread deleted it while this
++         * thread was not blocked on it, so the delete woke nobody): the semaphore existed
++         * when the wait began, so the wait ends as a deleted one, as the event-flag, mailbox
++         * and mutex waits here end (PPSSPP-derived, not PSP-measured), never with the
++         * generic 0x80020000. The same holds for sceKernelWaitSemaCB below. */
++        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+     }
+     m->count -= need;
+     sema_write_timeout_left(toptr, wait_end_set, wait_end);
+@@ -1462,7 +1467,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
+     while (m->count < need) {
+         if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+             sr_thread_dispatch_callbacks();
+-            m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return 0x80020000;
++            m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+             sched_vtime_refresh();
+             continue;
+         }
+@@ -1508,7 +1513,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
+                 return woken;
+             }
+         }
+-        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return 0x80020000;
++        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+         sched_vtime_refresh();
+     }
+     m->count -= need;
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..8532476 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -26586,6 +26586,12 @@ static void wsv_cb_coro_body(void *arg) {
+     selftest_park_on_scheduler();
+ }
+ 
++/* A callback body for section 7 of the WaitSemaCB probe: it deletes the semaphore its
++ * thread is waiting on. */
++static void wsv_cb_delete_sema(void) {
++    wsv_delete(s_wsv_cb_sema);
++}
++
+ /* PSP-B1-01: project-authored synthetic probe run on a PSP-3000, firmware 6.61. */
+ static void b1_expect(uint32_t actual, uint32_t expected, const char *scenario) {
+     char msg[256];
+@@ -27094,6 +27100,79 @@ static void test_wait_sema_count_validation(void) {
+         s_oracle_callback_calls = 0;
+         s_cur = -1;
+     }
++
++    /* ---- 7. a CB wait whose semaphore is deleted outside a waking delete ---- */
++    /* The semaphore existed when the wait began, so a wait that finds it gone ends as a
++     * deleted one (WAIT_DELETE), as the event-flag, mailbox and mutex CB waits here do,
++     * never with the generic 0x80020000. (a) the pending callback the wait runs before it
++     * blocks deletes the semaphore; (b) a blocked waiter readied by a callback notification
++     * finds its semaphore deleted before it runs, so the delete woke nobody. */
++    {
++        TCB *self = wsv_begin();
++        s_oracle_mode = 1;
++        s_oracle_callback_calls = 0;
++        static const char cbname[] = "wsv-cb-del";
++        for (size_t k = 0; k < sizeof cbname; k++)
++            MEM_W8(WSV_NAMEBUF + (uint32_t)k, (uint8_t)cbname[k]);
++        CpuState cpu;
++        memset(&cpu, 0, sizeof cpu);
++        cpu.r[4] = WSV_NAMEBUF; cpu.r[5] = ORACLE_CALLBACK_ENTRY; cpu.r[6] = 0x55u;
++        uint32_t cb = sr_syscall(&cpu, NID_WSV_CREATE_CALLBACK);
++        expect(cb > 0 && sr_callback_is_valid(cb), "WaitSemaCB delete: callback registered");
++
++        /* (a) */
++        s_wsv_cb_sema = wsv_create(0, 1);
++        memset(&cpu, 0, sizeof cpu);
++        cpu.r[4] = cb; cpu.r[5] = 1u;
++        (void)sr_syscall(&cpu, NID_WSV_NOTIFY_CALLBACK);
++        s_kernel_nested_callback = wsv_cb_delete_sema;
++        s_wsv_cb_ret = 0xFFFFFFFFu;
++        s_wsv_cb_returned = 0;
++        self->coro = sr_coro_create(wsv_cb_coro_body, NULL, (size_t)4 << 20);
++        if (self->coro) sr_coro_switch(self->coro);
++        s_kernel_nested_callback = NULL;
++        expect(s_oracle_callback_calls == 1, "WaitSemaCB delete (a): the pending callback ran");
++        expect(wsv_count(s_wsv_cb_sema) == -1,
++               "WaitSemaCB delete (a): the callback deleted the semaphore");
++        {
++            char msg[160];
++            snprintf(msg, sizeof msg, "WaitSemaCB delete (a): a semaphore its callback deleted ends "
++                                      "the wait with WAIT_DELETE (got 0x%08x)", s_wsv_cb_ret);
++            expect(s_wsv_cb_returned == 1 && s_wsv_cb_ret == 0x800201b5u, msg);
++        }
++        if (self->coro) { sr_coro_destroy(self->coro); self->coro = NULL; }
++
++        /* (b) */
++        s_cur = (int)(self - s_tcb);
++        self->state = TH_RUNNING;
++        s_oracle_callback_calls = 0;
++        s_wsv_cb_sema = wsv_create(0, 1);
++        s_wsv_cb_ret = 0xFFFFFFFFu;
++        s_wsv_cb_returned = 0;
++        self->coro = sr_coro_create(wsv_cb_coro_body, NULL, (size_t)4 << 20);
++        if (self->coro) sr_coro_switch(self->coro);
++        expect(self->state == TH_WAIT_OBJ && self->wait_obj == s_wsv_cb_sema &&
++               s_wsv_cb_returned == 0, "WaitSemaCB delete (b): the waiter blocked on the semaphore");
++        memset(&cpu, 0, sizeof cpu);
++        cpu.r[4] = cb; cpu.r[5] = 2u;
++        (void)sr_syscall(&cpu, NID_WSV_NOTIFY_CALLBACK);
++        expect(self->state == TH_READY, "WaitSemaCB delete (b): the notification readied the waiter");
++        wsv_delete(s_wsv_cb_sema);
++        if (self->state == TH_READY && self->coro) {
++            s_cur = (int)(self - s_tcb);
++            sr_coro_switch(self->coro);
++        }
++        {
++            char msg[160];
++            snprintf(msg, sizeof msg, "WaitSemaCB delete (b): a readied waiter whose semaphore was "
++                                      "deleted ends with WAIT_DELETE (got 0x%08x)", s_wsv_cb_ret);
++            expect(s_wsv_cb_returned == 1 && s_wsv_cb_ret == 0x800201b5u, msg);
++        }
++        if (self->coro) { sr_coro_destroy(self->coro); self->coro = NULL; }
++        s_oracle_mode = 0;
++        s_oracle_callback_calls = 0;
++        s_cur = -1;
++    }
+ }
+ 
+ /* -------------------------------------------------------------------------
+@@ -54808,7 +54887,7 @@ static void check_coroutine_lifecycle(void) {
+         extern int s_vm_parks;
+         extern int s_ctrlc_parks;
+         extern int s_rv_parks;
+-        int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 6 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks;
++        int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 6 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + 2 /* WaitSemaCB delete bodies */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks;
+         char msg[1536];
+         snprintf(msg, sizeof msg,
+                  "every parking body parked exactly once (3 joiners (including #668) + 1 sema CB body "
+@@ -54827,6 +54906,7 @@ static void check_coroutine_lifecycle(void) {
+                  "+ 3 flight thread-snapshot waiters "
+                  "+ 6 semaphore service-order waiters + 1 released LwMutex waiter "
+                  "+ 4 unwritable-timeout call bodies + 2 released sleepers + 2 released delayers "
++                 "+ 2 WaitSemaCB delete bodies "
+                  "+ %d single-call bodies + %d returned conformance legs + %d mutex legs + %d pool legs + %d mailbox legs "
+                  "+ %d Message Pipe waiter/owner legs + %d volatile-memory Lock waiters "
+                  "+ %d controller read waiters = %d, observed %lu)",
+-- 
+2.43.0
+

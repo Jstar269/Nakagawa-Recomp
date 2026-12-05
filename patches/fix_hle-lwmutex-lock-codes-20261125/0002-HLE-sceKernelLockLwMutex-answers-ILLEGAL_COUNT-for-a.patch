@@ -1,0 +1,67 @@
+From 2dcb423c3b5025f4ab840bc4ca82e216342e2d59 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 05:04:24 +0000
+Subject: [PATCH 2/2] HLE: sceKernelLockLwMutex answers ILLEGAL_COUNT for a
+ count <= 0
+
+LockLwMutex and LockLwMutexCB rejected a lock count of 0 or less with
+0x800200D2 (ILLEGAL_ARGUMENT), an unmeasured leftover; the neighbouring
+count checks in the same handler and in TryLockLwMutex_600 already answer
+0x800201BD.
+
+pspautotests tests/threads/lwmutex/lock.expected (reference output)
+records "Lock 0 => 0: Failed (800201BD)", "Lock 0 => -1: Failed
+(800201BD)" and the same for a recursive mutex, each leaving the mutex
+free; PPSSPP (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+Core/HLE/sceKernelMutex.cpp, __KernelLockLwMutex) returns
+SCE_KERNEL_ERROR_ILLEGAL_COUNT for count <= 0. The lock now answers
+0x800201BD.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_sync.c           |  4 +++-
+ tests/native/hle_thread_selftest.c | 13 +++++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/rt/hle_kernel_sync.c b/src/rt/hle_kernel_sync.c
+index 2b5d265..6f9ba33 100644
+--- a/src/rt/hle_kernel_sync.c
++++ b/src/rt/hle_kernel_sync.c
+@@ -1976,7 +1976,9 @@ static uint32_t h_lwmutex_lock_common(CpuState *s, int is_cb) {
+     /* a0=workarea, a1=lockCount, a2=timeout ptr. */
+     uint32_t wa = A0;
+     if (!lwmutex_workarea_ok(wa)) return 0x80000103u;
+-    int count = (int)A1; if (count <= 0) return 0x800200d2u;  /* ILLEGAL_ARGUMENT */
++    /* pspautotests tests/threads/lwmutex/lock.expected "Lock 0 => 0" and "Lock 0 => -1":
++     * a count <= 0 is ILLEGAL_COUNT, recursive or not, and takes nothing. */
++    int count = (int)A1; if (count <= 0) return 0x800201bdu;  /* ILLEGAL_COUNT */
+     /* pspautotests tests/threads/lwmutex/lock.expected "Lock 0 => 2": a count above 1
+      * on a non-recursive mutex is ILLEGAL_COUNT and takes nothing, as TryLock_600. */
+     if (!(MEM_R32(wa + LWMUTEX_ATTR) & LWMUTEX_ATTR_RECURSIVE) && count > 1)
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 67173e4..8e3255b 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -26942,6 +26942,19 @@ static void test_trylock600_cells(void) {
+               "Lock overflow: the owner unlocks its INT_MAX level");
+     expect(MEM_R32(wa) == 0u && MEM_R32(wa + 4u) == 0u, "Lock overflow: the mutex is free again");
+     b1_expect(b1_call(NID_B1_DELETE_LWMUTEX, wa, 0u, 0u, 0u), 0u, "Lock overflow: delete");
++    /* sceKernelLockLwMutex with count 0 or -1: pspautotests tests/threads/lwmutex/lock.expected
++     * (reference output) "Lock 0 => 0: Failed (800201BD)" and "Lock 0 => -1: Failed (800201BD)",
++     * for a non-recursive and a recursive mutex alike, with the mutex left free. */
++    b1_expect(b1_call(NID_B1_CREATE_LWMUTEX, wa, WSV_NAMEBUF, 0u, 0u), 0u, "Lock count: create free");
++    b1_expect(b1_call(NID_B1_LOCK_LWMUTEX, wa, 0u, 0u, 0u), 0x800201bdu, "Lock 0 => 0 returns 800201BD");
++    b1_expect(b1_call(NID_B1_LOCK_LWMUTEX, wa, 0xffffffffu, 0u, 0u), 0x800201bdu, "Lock 0 => -1 returns 800201BD");
++    expect(MEM_R32(wa) == 0u && MEM_R32(wa + 4u) == 0u, "Lock count: rejected counts leave the mutex free");
++    b1_expect(b1_call(NID_B1_DELETE_LWMUTEX, wa, 0u, 0u, 0u), 0u, "Lock count: delete");
++    b1_expect(b1_call(NID_B1_CREATE_LWMUTEX, wa, WSV_NAMEBUF, 0x200u, 0u), 0u, "Lock count: create recursive free");
++    b1_expect(b1_call(NID_B1_LOCK_LWMUTEX, wa, 0xffffffffu, 0u, 0u), 0x800201bdu,
++              "Lock 0 => -1 (recursive) returns 800201BD");
++    expect(MEM_R32(wa) == 0u && MEM_R32(wa + 4u) == 0u, "Lock count: the recursive mutex stays free");
++    b1_expect(b1_call(NID_B1_DELETE_LWMUTEX, wa, 0u, 0u, 0u), 0u, "Lock count: recursive delete");
+     s_cur = -1;
+ }
+ 
+-- 
+2.43.0
+

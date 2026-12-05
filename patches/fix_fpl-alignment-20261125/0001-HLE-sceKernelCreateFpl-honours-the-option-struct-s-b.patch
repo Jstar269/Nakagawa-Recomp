@@ -1,0 +1,254 @@
+From 70ea668650cd934204dba6087f50184add524a91 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 06:11:08 +0000
+Subject: [PATCH] HLE: sceKernelCreateFpl honours the option struct's block
+ alignment
+
+sceKernelCreateFpl never read its sixth argument, the SceKernelFplOptParam2
+{size, alignment} option struct. Every pool laid its blocks out exactly
+blockSize apart from a 256-byte base, so a game that asked for 32- or
+64-byte (cache line) or 4096-byte aligned blocks got blocks on the
+blockSize stride, and an alignment that is not a power of two made a pool
+instead of failing.
+
+pspautotests tests/threads/fpl/allocate.expected (recorded on a PSP),
+"Different alignment": a 0x10-byte, 8-block pool created with alignment 32
+hands out its second block 32 bytes after its first.
+tests/threads/fpl/create.expected, "Alignment option": alignments -1, 3, 5,
+6, 7, 36 and 0x7FFFFFFF are SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT (0x800200D2),
+while 0, 1, 2 and the powers of two up to 4096 create a pool that still
+reports the blockSize it was given.
+
+The pool now keeps a stride, blockSize rounded up to the alignment, beside
+the reported blockSize; allocate, free and the free-block count use the
+stride, and the pool's first block is moved up to an alignment above 256
+bytes inside a partition block sized with the slack. With no option the
+stride stays blockSize (PPSSPP rounds it to 4; that is not PSP-measured).
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_internal.h              |  3 +-
+ src/rt/hle_kernel_memory.c         | 46 ++++++++++++-----
+ tests/native/hle_thread_selftest.c | 83 ++++++++++++++++++++++++++++++
+ 3 files changed, 119 insertions(+), 13 deletions(-)
+
+diff --git a/src/rt/hle_internal.h b/src/rt/hle_internal.h
+index 1e43bca..eefbe06 100644
+--- a/src/rt/hle_internal.h
++++ b/src/rt/hle_internal.h
+@@ -231,7 +231,8 @@ typedef struct {
+     uint32_t base;
+     uint32_t cur;
+     uint32_t end;
+-    uint32_t bsize;
++    uint32_t bsize;        /* the blockSize the guest asked for, as ReferFplStatus reports it */
++    uint32_t stride;       /* bsize rounded up to the pool's alignment: the distance between blocks */
+     int used;
+     uint32_t block_uid;
+     uint32_t attr;
+diff --git a/src/rt/hle_kernel_memory.c b/src/rt/hle_kernel_memory.c
+index 98a1221..cd336f2 100644
+--- a/src/rt/hle_kernel_memory.c
++++ b/src/rt/hle_kernel_memory.c
+@@ -382,17 +382,38 @@ static uint32_t h_CreateFpl(CpuState *s) {
+     if (A0) (void)guest_cstr(A0, name, sizeof(name));
+     uint32_t bsize = A3;
+     uint32_t nblocks = stack_arg(s, 0);
++    uint32_t opt = stack_arg(s, 1);
+     if (bsize == 0) return FPL_ILLEGAL_MEMSIZE;
+     if (nblocks == 0) nblocks = 1;
+-    /* The pool spans bsize * nblocks bytes, computed without wrapping. A product past 4 GB is
++    /* The option struct is SceKernelFplOptParam2 {size, alignment}. Every block starts on the
++     * alignment, so blocks lie blockSize rounded up to it apart. pspautotests
++     * tests/threads/fpl/allocate.expected (recorded on a PSP): with alignment 32 a 0x10-byte
++     * pool's second block is 32 bytes after its first; tests/threads/fpl/create.expected: an
++     * alignment that is not a power of two (-1, 3, 5, 6, 7, 36, 0x7FFFFFFF) is
++     * SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT, and 0, 1, 2 and the powers up to 4096 make a pool.
++     * UNMEASURED: which size words make the alignment count (here 4 or more, as PPSSPP reads it),
++     * and the stride with no option or an alignment below 4 (here blockSize itself; PPSSPP
++     * rounds it up to 4). */
++    uint32_t align = 1u;
++    if (opt && sr_guest_span_readable(opt, 8u) && MEM_R32(opt) >= 4u) {
++        align = MEM_R32(opt + 4u);
++        if ((align & (align - 1u)) != 0u) return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
++        if (align == 0u) align = 1u;
++    }
++    const uint64_t stride64 = ((uint64_t)bsize + align - 1u) & ~(uint64_t)(align - 1u);
++    /* The pool spans stride * nblocks bytes, computed without wrapping. A product past 4 GB is
+      * a pool no partition holds; it is refused like the measured 0x7FFFFFFF-byte block
+      * (UNMEASURED for a product that wraps 32 bits). */
+-    uint64_t total64 = (uint64_t)bsize * nblocks;
++    uint64_t total64 = stride64 * nblocks;
+     if (total64 > UINT32_MAX) return FPL_NO_MEMORY;
+     uint32_t total = (uint32_t)total64;
+-    uint32_t block_uid = alloc_block(total);
++    /* A partition block starts on 256 bytes; a stricter alignment takes the slack it may need
++     * to move the pool's first block up to it. */
++    const uint32_t slack = align > 0x100u ? align - 0x100u : 0u;
++    if (total > UINT32_MAX - slack) return FPL_NO_MEMORY;
++    uint32_t block_uid = alloc_block(total + slack);
+     if (block_uid == 0xFFFFFFFFu) return FPL_NO_MEMORY;
+-    uint32_t pool = block_addr(block_uid);
++    uint32_t pool = (block_addr(block_uid) + align - 1u) & ~(align - 1u);
+     uint32_t *free_blocks = (uint32_t *)calloc(nblocks, sizeof(uint32_t));
+     uint8_t *allocated = (uint8_t *)calloc(nblocks, sizeof(uint8_t));
+     if (!free_blocks || !allocated) {
+@@ -412,6 +433,7 @@ static uint32_t h_CreateFpl(CpuState *s) {
+     p->cur = pool;
+     p->end = pool + total;
+     p->bsize = bsize;
++    p->stride = (uint32_t)stride64;
+     p->used = 1;
+     p->block_uid = block_uid;
+     p->attr = A2;
+@@ -428,15 +450,15 @@ static uint32_t h_CreateFpl(CpuState *s) {
+ static uint32_t fpl_try_allocate_internal(FplPool *p, uint32_t *addr_out) {
+     if (p->nfree > 0) {
+         uint32_t addr = p->free_blocks[--p->nfree];
+-        uint32_t bidx = (addr - p->base) / p->bsize;
++        uint32_t bidx = (addr - p->base) / p->stride;
+         if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 1;
+         *addr_out = addr;
+         return 0;
+     }
+-    if (p->end - p->cur >= p->bsize) {
++    if (p->end - p->cur >= p->stride) {
+         uint32_t addr = p->cur;
+-        p->cur += p->bsize;
+-        uint32_t bidx = (addr - p->base) / p->bsize;
++        p->cur += p->stride;
++        uint32_t bidx = (addr - p->base) / p->stride;
+         if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 1;
+         *addr_out = addr;
+         return 0;
+@@ -613,14 +635,14 @@ static uint32_t h_FreeFpl(CpuState *s) {
+     uint32_t uid = A0, addr = A1;
+     FplPool *p = fpl_lookup(uid);
+     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_FPLID;
+-    /* Offsets, so no sum wraps: the block [addr, addr + bsize) lies wholly inside the pool. */
++    /* Offsets, so no sum wraps: the block [addr, addr + stride) lies wholly inside the pool. */
+     uint32_t span = p->end - p->base;
+     uint32_t off = addr - p->base;
+-    if (addr < p->base || off >= span || span - off < p->bsize || (off % p->bsize) != 0) {
++    if (addr < p->base || off >= span || span - off < p->stride || (off % p->stride) != 0) {
+         /* Exact bad-address error code for FreeFpl is UNMEASURED; using SCE_KERNEL_ERROR_ILLEGAL_ADDR (0x80000103u) as defined in hle.c. */
+         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+     }
+-    uint32_t bidx = off / p->bsize;
++    uint32_t bidx = off / p->stride;
+     if (p->allocated && bidx < (uint32_t)p->nblocks && !p->allocated[bidx]) {
+         /* Double-free or block not currently in use; exact error code is UNMEASURED, returning SCE_KERNEL_ERROR_ILLEGAL_ADDR */
+         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+@@ -683,7 +705,7 @@ static uint32_t h_ReferFplStatus(CpuState *s) {
+     info.attr = p->attr;
+     info.blockSize = (int32_t)p->bsize;
+     info.numBlocks = p->nblocks;
+-    info.freeBlocks = p->nfree + (int32_t)((p->end - p->cur) / p->bsize);
++    info.freeBlocks = p->nfree + (int32_t)((p->end - p->cur) / p->stride);
+     info.numWaitThreads = p->nwaiters;
+     for (uint32_t i = 0; i < write_len; i++)
+         MEM_W8(info_addr + i, ((const uint8_t *)&info)[i]);
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..9bdfe50 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -53232,6 +53232,88 @@ static void test_delete_unknown_fpl(void) {
+            "DeleteVpl of a deleted pool is 0x8002019C (control)");
+ }
+ 
++/* Audit 2026-11-25: sceKernelCreateFpl ignored its option struct and laid blocks out blockSize
++ * apart. pspautotests tests/threads/fpl/allocate.expected (recorded on a PSP), "Different
++ * alignment": a 0x10-byte, 8-block pool created with SceKernelFplOptParam2 {size 8, alignment 32}
++ * hands out its second block 32 bytes after the first. tests/threads/fpl/create.expected
++ * ("Alignment option"): alignments 0, 1, 2, 4, 8 ... 4096 create a pool, and -1, 3, 5, 6, 7, 36
++ * and 0x7FFFFFFF are 0x800200D2; the pool still reports the blockSize it was given. */
++static uint32_t selftest_fpl_create_opt(uint32_t bsize, uint32_t nblocks, uint32_t opt) {
++    CpuState cpu;
++    memset(&cpu, 0, sizeof cpu);
++    cpu.r[4] = FPL_NAMEBUF;
++    cpu.r[5] = 2u;
++    cpu.r[6] = 0u;
++    cpu.r[7] = bsize;
++    cpu.r[8] = nblocks;
++    cpu.r[9] = opt;
++    return sr_syscall(&cpu, NID_FPL_CREATE);
++}
++
++static uint32_t selftest_fpl_refer_status(uint32_t uid, uint32_t info) {
++    CpuState cpu;
++    memset(&cpu, 0, sizeof cpu);
++    cpu.r[4] = uid;
++    cpu.r[5] = info;
++    return sr_syscall(&cpu, 0xd8199e4cu); /* sceKernelReferFplStatus */
++}
++
++static void test_fpl_create_alignment_option(void) {
++    extern void sr_hle_test_partition_reset(void);
++    reset_fixture();
++    sr_hle_test_partition_reset();
++    sr_hle_init();
++    const uint32_t opt = 0x00271500u, out = 0x00271480u, info = 0x00271540u;
++    char msg[160];
++
++    MEM_W32(opt + 0u, 8u);
++    MEM_W32(opt + 4u, 32u);
++    uint32_t pool = selftest_fpl_create_opt(0x10u, 8u, opt);
++    expect(pool != 0u && pool < 0x80000000u, "FPL alignment 32: the pool is created");
++    uint32_t a1 = 0, a2 = 0;
++    expect(selftest_fpl_try_allocate(pool, out) == 0u, "FPL alignment 32: first block");
++    a1 = MEM_R32(out);
++    expect(selftest_fpl_try_allocate(pool, out) == 0u, "FPL alignment 32: second block");
++    a2 = MEM_R32(out);
++    snprintf(msg, sizeof msg, "FPL alignment 32: the second block is 32 bytes after the first "
++             "(fpl/allocate.expected), got %d", (int)(a2 - a1));
++    expect(a2 - a1 == 32u, msg);
++    expect((a1 & 31u) == 0u && (a2 & 31u) == 0u, "FPL alignment 32: both blocks are 32-byte aligned");
++    MEM_W32(info, 56u);
++    expect(selftest_fpl_refer_status(pool, info) == 0u && MEM_R32(info + 40u) == 0x10u &&
++               MEM_R32(info + 44u) == 8u && MEM_R32(info + 48u) == 6u,
++           "FPL alignment 32: ReferFplStatus keeps blockSize 0x10 and counts 6 of 8 blocks free");
++    expect(selftest_fpl_free(pool, a1) == 0u && selftest_fpl_free(pool, a2) == 0u,
++           "FPL alignment 32: both blocks free back");
++    expect(selftest_fpl_delete(pool) == 0u, "FPL alignment 32: the pool deletes");
++
++    MEM_W32(opt + 4u, 4096u);
++    pool = selftest_fpl_create_opt(0x10u, 2u, opt);
++    expect(pool != 0u && pool < 0x80000000u && selftest_fpl_try_allocate(pool, out) == 0u &&
++               (MEM_R32(out) & 4095u) == 0u && selftest_fpl_try_allocate(pool, out) == 0u &&
++               (MEM_R32(out) & 4095u) == 0u,
++           "FPL alignment 4096: both blocks are 4096-byte aligned");
++    (void)selftest_fpl_delete(pool);
++
++    static const uint32_t bad[] = {0xFFFFFFFFu, 3u, 5u, 6u, 7u, 36u, 0x7FFFFFFFu};
++    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
++        MEM_W32(opt + 4u, bad[i]);
++        pool = selftest_fpl_create_opt(0x100u, 0x10u, opt);
++        snprintf(msg, sizeof msg, "FPL alignment %d is 0x800200D2 (fpl/create.expected), got 0x%08x",
++                 (int)bad[i], pool);
++        expect(pool == 0x800200d2u, msg);
++        if ((int32_t)pool > 0) (void)selftest_fpl_delete(pool);
++    }
++    static const uint32_t good[] = {0u, 1u, 2u, 4u, 8u, 16u, 256u};
++    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
++        MEM_W32(opt + 4u, good[i]);
++        pool = selftest_fpl_create_opt(0x100u, 0x10u, opt);
++        snprintf(msg, sizeof msg, "FPL alignment %u creates a pool (fpl/create.expected)", good[i]);
++        expect(pool != 0u && pool < 0x80000000u, msg);
++        if ((int32_t)pool > 0) (void)selftest_fpl_delete(pool);
++    }
++}
++
+ /* A waiter that, once its first allocate returns, allocates from the same pool again. */
+ typedef struct {
+     TCB *tcb;
+@@ -69993,6 +70075,7 @@ static int hle_selftest_main(int argc, char **argv) {
+     test_fpl_free_bounds_do_not_wrap();
+     test_pools_past_the_old_table();
+     test_delete_unknown_fpl();
++    test_fpl_create_alignment_option();
+     test_pool_delete_tears_down_before_waking();
+     test_pool_priority_attribute_orders_waiters();
+     test_fpl_calls_are_quiet_without_trace();
+-- 
+2.43.0
+

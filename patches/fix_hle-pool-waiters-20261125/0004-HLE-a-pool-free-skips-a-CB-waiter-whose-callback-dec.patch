@@ -1,0 +1,194 @@
+From 16125aafaf509004bcfb905b879d825a13f4b1bc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 06:38:35 +0000
+Subject: [PATCH 4/4] HLE: a pool free skips a CB waiter whose callback
+ declines the wake
+
+FreeFpl and FreeVpl dequeued the waiter the pool's queue order picked and
+woke it. When that waiter is a CB waiter whose callback is itself parked on
+another object, the scheduler declines the wake. The waiter tries the pool
+again only when its callbacks end, yet the free stopped there: the next
+waiter, whose request the freed space holds, stayed blocked beside it (480
+bytes free on a 0x200-byte VPL) for as long as the callback waited.
+
+A declined wake now moves on: FreeFpl wakes the next waiter in queue order,
+and vpl_wake_next_waiter (shared by FreeVpl and vpl_wait_served) goes on to
+the next waiter while its request fits. The skipped waiter keeps its existing
+path: it takes space or requeues at the head when its callbacks end.
+
+Regression: test_pool_free_skips_waiter_parked_in_callback queues a CB waiter
+and a plain waiter on a full FPL and VPL, parks the first on another object,
+and frees the pool; before the fix the second waiter stayed in TH_WAIT_OBJ.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_memory.c         | 51 ++++++++++++++-------
+ tests/native/hle_thread_selftest.c | 73 ++++++++++++++++++++++++++++++
+ 2 files changed, 107 insertions(+), 17 deletions(-)
+
+diff --git a/src/rt/hle_kernel_memory.c b/src/rt/hle_kernel_memory.c
+index eb34912..61292c7 100644
+--- a/src/rt/hle_kernel_memory.c
++++ b/src/rt/hle_kernel_memory.c
+@@ -649,17 +649,23 @@ static uint32_t h_FreeFpl(CpuState *s) {
+     if (p->free_blocks && p->nfree < p->nblocks) {
+         p->free_blocks[p->nfree++] = addr;
+     }
+-    /* Wake one waiter, chosen by the pool's queue order (pool_pick_waiter). */
++    /* Wake one waiter, chosen by the pool's queue order (pool_pick_waiter). A CB waiter
++     * running its callbacks is parked elsewhere (or not parked at all) and declines the wake;
++     * it leaves the queue and tries the pool itself when its callbacks end
++     * (allocate_fpl_common). The block must not wait for it: wake the next waiter instead, so
++     * a waiter parked on the pool is never left blocked beside the freed block. */
+     if (p->nwaiters > 0) {
+-        uint32_t uids[FPL_MAX_WAITERS];
+-        for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
+-        const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
+-        uint32_t next_thread = p->waiters[pick].thread_uid;
+-        for (int j = pick; j + 1 < p->nwaiters; j++) {
+-            p->waiters[j] = p->waiters[j + 1];
++        while (p->nwaiters > 0) {
++            uint32_t uids[FPL_MAX_WAITERS];
++            for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
++            const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
++            uint32_t next_thread = p->waiters[pick].thread_uid;
++            for (int j = pick; j + 1 < p->nwaiters; j++) {
++                p->waiters[j] = p->waiters[j + 1];
++            }
++            p->nwaiters--;
++            if (sched_wake_one_object_waiter(uid, next_thread)) break;
+         }
+-        p->nwaiters--;
+-        sched_wake_one_object_waiter(uid, next_thread);
+         sched_preempt();
+     }
+     return 0;
+@@ -841,15 +847,26 @@ static int vpl_request_fits(const VplPool *p, uint32_t request) {
+     return 0;
+ }
+ 
+-/* Take the waiter the pool's queue order picks (pool_pick_waiter) off the queue and wake it. */
++/* Take the waiter the pool's queue order picks (pool_pick_waiter) off the queue and wake it.
++ * A CB waiter running its callbacks is parked on another object (or not parked) and declines
++ * the wake; it has left the queue and tries the pool itself when its callbacks end
++ * (allocate_vpl_common). Its wake cannot serve anyone now, so the space must not wait for it:
++ * go on to the next waiter in queue order while that waiter's request fits, or the next waiter
++ * stays blocked beside free memory for as long as the callback waits. */
+ static void vpl_wake_next_waiter(VplPool *p, uint32_t uid) {
+-    uint32_t uids[VPL_MAX_WAITERS];
+-    for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
+-    const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
+-    uint32_t next_thread = p->waiters[pick].thread_uid;
+-    for (int j = pick; j + 1 < p->nwaiters; j++) p->waiters[j] = p->waiters[j + 1];
+-    p->nwaiters--;
+-    sched_wake_one_object_waiter(uid, next_thread);
++    while (p->nwaiters > 0) {
++        uint32_t uids[VPL_MAX_WAITERS];
++        for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
++        const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
++        uint32_t next_thread = p->waiters[pick].thread_uid;
++        for (int j = pick; j + 1 < p->nwaiters; j++) p->waiters[j] = p->waiters[j + 1];
++        p->nwaiters--;
++        if (sched_wake_one_object_waiter(uid, next_thread)) return;
++        if (p->nwaiters == 0) return;
++        for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
++        if (!vpl_request_fits(p, p->waiters[pool_pick_waiter(uids, p->nwaiters, p->attr)].size))
++            return;
++    }
+ }
+ 
+ /* A woken waiter that got its block: FreeVpl woke only it, but the space that free made can
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index f8c3e4d..ca4b848 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -52907,6 +52907,78 @@ static void test_vpl_free_serves_every_waiter_that_fits(void) {
+     s_cur = -1;
+ }
+ 
++/* PR #3060 review: the waiter a FreeFpl/FreeVpl picks may be a CB waiter whose callback is
++ * itself parked on another object. The scheduler declines that wake (the thread is not parked
++ * on the pool), and the pool used to stop there: the next waiter, whose request the free has
++ * room for, stayed blocked beside the freed space (480 bytes for this VPL) for as long as the
++ * callback waited. The callback's wait is modelled by retargeting the first waiter's wait_obj
++ * to another object, the scheduler state a callback blocked on a semaphore leaves. */
++static void test_pool_free_skips_waiter_parked_in_callback(void) {
++    extern void sr_hle_test_partition_reset(void);
++    for (int vpl = 0; vpl < 2; ++vpl) {
++        const char *what = vpl ? "VPL" : "FPL";
++        char msg[192];
++        reset_fixture();
++        sr_hle_test_partition_reset();
++        sr_hle_init();
++        TCB *cur = fixture_thread(0x6a30u + (uint32_t)vpl * 4u, TH_RUNNING, 32);
++        s_cur = (int)(cur - s_tcb);
++        cur->started = 1;
++        const uint32_t held_out = 0x00271060u, out1 = 0x00271064u, out2 = 0x00271068u;
++        /* VPL: 0x200 bytes hand out 0x1e0, all to one 0x1d8-byte block (PSP-B1-01). FPL: one block. */
++        uint32_t pool = vpl ? selftest_vpl_create(0x200u) : selftest_fpl_create(64u, 1u);
++        expect(pool != 0u && pool < 0x80000000u, "pool free skips parked CB waiter: pool created");
++        uint32_t rc = vpl ? selftest_vpl_try_allocate(pool, 0x1d8u, held_out)
++                          : selftest_fpl_try_allocate(pool, held_out);
++        expect(rc == 0u, "pool free skips parked CB waiter: one block takes the whole pool");
++        const uint32_t held = MEM_R32(held_out);
++
++        SelftestPoolWaiterCtx w1; memset(&w1, 0, sizeof w1);
++        w1.uid = 0x6a31u + (uint32_t)vpl * 4u; w1.tcb = fixture_thread(w1.uid, TH_READY, 40);
++        w1.tcb->started = 1; w1.pool_uid = pool; w1.req_size = 0x40u; w1.outptr = out1; w1.is_cb = 1;
++        SelftestPoolWaiterCtx w2; memset(&w2, 0, sizeof w2);
++        w2.uid = 0x6a32u + (uint32_t)vpl * 4u; w2.tcb = fixture_thread(w2.uid, TH_READY, 40);
++        w2.tcb->started = 1; w2.pool_uid = pool; w2.req_size = 0x40u; w2.outptr = out2;
++        void (*body)(void *) = vpl ? selftest_vpl_waiter_fiber_body : selftest_fpl_waiter_fiber_body;
++        w1.tcb->coro = sr_coro_create(body, &w1, (size_t)4 << 20);
++        w2.tcb->coro = sr_coro_create(body, &w2, (size_t)4 << 20);
++        expect(w1.tcb->coro && w2.tcb->coro, "pool free skips parked CB waiter: coroutines created");
++        if (!w1.tcb->coro || !w2.tcb->coro) return;
++        MEM_W32(out1, 0xfeedfaceu);
++        MEM_W32(out2, 0xfeedfaceu);
++        s_cur = (int)(w1.tcb - s_tcb); sr_coro_switch(w1.tcb->coro);
++        s_cur = (int)(w2.tcb - s_tcb); sr_coro_switch(w2.tcb->coro);
++        snprintf(msg, sizeof msg, "pool free skips parked CB waiter: both %s waiters block", what);
++        expect(!w1.returned && !w2.returned && w1.tcb->state == TH_WAIT_OBJ &&
++                   w2.tcb->state == TH_WAIT_OBJ, msg);
++
++        /* The first waiter's callback now waits on another object. */
++        w1.tcb->wait_obj = 0x7ff0a11u;
++
++        s_cur = (int)(cur - s_tcb);
++        rc = vpl ? selftest_vpl_free(pool, held) : selftest_fpl_free(pool, held);
++        expect(rc == 0u, "pool free skips parked CB waiter: the owner frees the pool");
++        snprintf(msg, sizeof msg,
++                 "pool free skips parked CB waiter: the free wakes the second %s waiter, which fits",
++                 what);
++        expect(w2.tcb->state == TH_READY, msg);
++        if (w2.tcb->state == TH_READY) {
++            s_cur = (int)(w2.tcb - s_tcb); sr_coro_switch(w2.tcb->coro);
++        }
++        snprintf(msg, sizeof msg,
++                 "pool free skips parked CB waiter: the second %s waiter gets a block", what);
++        expect(w2.returned && w2.ret == 0u && MEM_R32(out2) != 0xfeedfaceu, msg);
++        expect(w1.tcb->state == TH_WAIT_OBJ && w1.tcb->wait_obj == 0x7ff0a11u && !w1.returned,
++               "pool free skips parked CB waiter: the parked callback's wait is untouched");
++
++        sr_coro_destroy(w1.tcb->coro); w1.tcb->coro = NULL;
++        sr_coro_destroy(w2.tcb->coro); w2.tcb->coro = NULL;
++        s_cur = (int)(cur - s_tcb);
++        (void)(vpl ? selftest_vpl_delete(pool) : selftest_fpl_delete(pool));
++        s_cur = -1;
++    }
++}
++
+ /* Audit 2026-11-17 (F-5e96c5e7): an FPL or VPL wait that ends with a latched result
+  * (sceKernelReleaseWaitThread's WAIT_RELEASE here) leaves the pool's queue. The entry used to
+  * stay, so ReferStatus counted a thread that no longer waits and a zero-timeout allocate on a
+@@ -70126,6 +70198,7 @@ static int hle_selftest_main(int argc, char **argv) {
+     test_fpl_create_size_product_does_not_wrap();
+     test_pool_released_waiter_leaves_queue();
+     test_vpl_free_serves_every_waiter_that_fits();
++    test_pool_free_skips_waiter_parked_in_callback();
+     test_pool_uids_come_from_the_shared_pool();
+     test_partition_alloc_size_zero_refused();
+     test_partition_low_refused_when_block_records_full();
+-- 
+2.43.0
+

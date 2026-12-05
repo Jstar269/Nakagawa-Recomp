@@ -1,0 +1,196 @@
+From 604d9b25a8971371bf5ee5728e1d45352536433a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 04:57:59 +0000
+Subject: [PATCH 2/4] HLE: one sceKernelFreeVpl serves every queued waiter its
+ space can hold
+
+FreeVpl woke exactly one waiter per free. A free can make room for several
+queued requests (a large block freed under two small waiters), but the
+second waiter was never woken: it stayed blocked beside free memory until
+some unrelated later free, or for ever if none came.
+
+A waiter that gets its block after a wake now wakes the next waiter in the
+pool's queue order (pool_pick_waiter) when that waiter's request fits the
+space left, so the wakes chain through every waiter the free has room for
+and stop at the first that does not fit. FreeVpl's own wake shares the
+same dequeue-and-wake helper.
+
+Regression: test_vpl_free_serves_every_waiter_that_fits queues two 0x40-byte
+waiters on a full 0x200-byte pool and frees its one block; before the fix the
+second waiter stayed in TH_WAIT_OBJ after the first was served.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_memory.c         | 54 ++++++++++++++++++++------
+ tests/native/hle_thread_selftest.c | 61 ++++++++++++++++++++++++++++++
+ 2 files changed, 103 insertions(+), 12 deletions(-)
+
+diff --git a/src/rt/hle_kernel_memory.c b/src/rt/hle_kernel_memory.c
+index 6b7f223..4e671ef 100644
+--- a/src/rt/hle_kernel_memory.c
++++ b/src/rt/hle_kernel_memory.c
+@@ -832,6 +832,43 @@ static int vpl_request_illegal(const VplPool *p, uint32_t request) {
+     return ((request + (VPL_GRANULE - 1u)) & ~(VPL_GRANULE - 1u)) + VPL_BLOCK_HEADER > vpl_pool_size(p);
+ }
+ 
++/* 1 when a free span holds a request of this many bytes now (vpl_try_allocate_internal's cost). */
++static int vpl_request_fits(const VplPool *p, uint32_t request) {
++    if (vpl_request_illegal(p, request)) return 0;
++    uint32_t need = ((request + (VPL_GRANULE - 1u)) & ~(VPL_GRANULE - 1u)) + VPL_BLOCK_HEADER;
++    for (int i = 0; i < p->nfree; ++i)
++        if (p->free[i].size >= need) return 1;
++    return 0;
++}
++
++/* Take the waiter the pool's queue order picks (pool_pick_waiter) off the queue and wake it. */
++static void vpl_wake_next_waiter(VplPool *p, uint32_t uid) {
++    uint32_t uids[VPL_MAX_WAITERS];
++    for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
++    const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
++    uint32_t next_thread = p->waiters[pick].thread_uid;
++    for (int j = pick; j + 1 < p->nwaiters; j++) p->waiters[j] = p->waiters[j + 1];
++    p->nwaiters--;
++    sched_wake_one_object_waiter(uid, next_thread);
++}
++
++/* A woken waiter that got its block: FreeVpl woke only it, but the space that free made can
++ * hold the next waiter's request too. Wake that waiter now, in queue order, while its request
++ * fits, so one free serves every waiter it has room for instead of leaving the next one
++ * blocked beside free memory until another free. */
++static uint32_t vpl_wait_served(VplPool *p, uint32_t uid) {
++    if (p->nwaiters > 0) {
++        uint32_t uids[VPL_MAX_WAITERS];
++        for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
++        const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
++        if (vpl_request_fits(p, p->waiters[pick].size)) {
++            vpl_wake_next_waiter(p, uid);
++            sched_preempt();
++        }
++    }
++    return 0;
++}
++
+ /* pspautotests tests/threads/vpl/create.expected (70e72391, recorded on a PSP): a pool the
+  * partition cannot hold (0x10000000 bytes) is SCE_KERNEL_ERROR_NO_MEMORY (0x80020190). */
+ static uint32_t h_CreateVpl(CpuState *s) {
+@@ -978,7 +1015,7 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
+                 now = sched_vtime_us();
+                 uint32_t rem = (now < end_time) ? (uint32_t)(end_time - now) : 0u;
+                 MEM_W32(toptr, rem);
+-                return 0;
++                return vpl_wait_served(p, uid);
+             }
+ 
+             if (timed_out) {
+@@ -1001,7 +1038,7 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
+ 
+             if (vpl_try_allocate_internal(p, request, &addr) == 0) {
+                 if (out) MEM_W32(out, addr);
+-                return 0;
++                return vpl_wait_served(p, uid);
+             }
+ 
+             vpl_requeue_waiter_head(p, cur_thid, request);
+@@ -1024,17 +1061,10 @@ static uint32_t h_FreeVpl(CpuState *s) {
+     for (int i = 0; i < p->nallocs; ++i) if (p->allocs[i].addr == addr) {
+         vpl_insert_free(p, addr - VPL_BLOCK_HEADER, p->allocs[i].size);
+         p->allocs[i] = p->allocs[--p->nallocs];
+-        /* Wake one waiter, chosen by the pool's queue order (pool_pick_waiter). */
++        /* Wake one waiter, chosen by the pool's queue order (pool_pick_waiter); once served
++         * it wakes the next one the space still holds (vpl_wait_served). */
+         if (p->nwaiters > 0) {
+-            uint32_t uids[VPL_MAX_WAITERS];
+-            for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
+-            const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
+-            uint32_t next_thread = p->waiters[pick].thread_uid;
+-            for (int j = pick; j + 1 < p->nwaiters; j++) {
+-                p->waiters[j] = p->waiters[j + 1];
+-            }
+-            p->nwaiters--;
+-            sched_wake_one_object_waiter(A0, next_thread);
++            vpl_wake_next_waiter(p, A0);
+             sched_preempt();
+         }
+         return 0;
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 8e9ed6b..f8c3e4d 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -52847,6 +52847,66 @@ static void test_fpl_free_bounds_do_not_wrap(void) {
+     (void)selftest_fpl_delete(pool);
+ }
+ 
++/* One FreeVpl that frees room for two queued waiters must serve both. FreeVpl wakes one waiter;
++ * once that waiter has its block, the next one whose request fits the space left must be woken
++ * too, not left blocked beside free memory until some later free. Code-derived (the space is
++ * free and the waiter is next in the queue); PPSSPP's sceKernelFreeVpl likewise serves every
++ * waiter that fits in queue order. */
++static void test_vpl_free_serves_every_waiter_that_fits(void) {
++    extern void sr_hle_test_partition_reset(void);
++    reset_fixture();
++    sr_hle_test_partition_reset();
++    sr_hle_init();
++    TCB *cur = fixture_thread(0x6a20u, TH_RUNNING, 32);
++    s_cur = (int)(cur - s_tcb);
++    cur->started = 1;
++    const uint32_t held_out = 0x00271050u, out1 = 0x00271054u, out2 = 0x00271058u;
++    /* PSP-B1-01 accounting: a 0x200-byte pool hands out 0x1e0 bytes, all of them to one
++     * 0x1d8-byte block, and two 0x40-byte blocks cost 0x48 each. */
++    uint32_t vpool = selftest_vpl_create(0x200u);
++    expect(vpool != 0u && vpool < 0x80000000u, "VPL free serves all: the pool is created");
++    expect(selftest_vpl_try_allocate(vpool, 0x1d8u, held_out) == 0u,
++           "VPL free serves all: one block takes the whole pool");
++    const uint32_t held = MEM_R32(held_out);
++
++    SelftestPoolWaiterCtx w1; memset(&w1, 0, sizeof w1);
++    w1.uid = 0x6a21u; w1.tcb = fixture_thread(w1.uid, TH_READY, 40); w1.tcb->started = 1;
++    w1.pool_uid = vpool; w1.req_size = 0x40u; w1.outptr = out1;
++    w1.tcb->coro = sr_coro_create(selftest_vpl_waiter_fiber_body, &w1, (size_t)4 << 20);
++    SelftestPoolWaiterCtx w2; memset(&w2, 0, sizeof w2);
++    w2.uid = 0x6a22u; w2.tcb = fixture_thread(w2.uid, TH_READY, 40); w2.tcb->started = 1;
++    w2.pool_uid = vpool; w2.req_size = 0x40u; w2.outptr = out2;
++    w2.tcb->coro = sr_coro_create(selftest_vpl_waiter_fiber_body, &w2, (size_t)4 << 20);
++    MEM_W32(out1, 0xfeedfaceu);
++    MEM_W32(out2, 0xfeedfaceu);
++    s_cur = (int)(w1.tcb - s_tcb); sr_coro_switch(w1.tcb->coro);
++    s_cur = (int)(w2.tcb - s_tcb); sr_coro_switch(w2.tcb->coro);
++    expect(!w1.returned && !w2.returned && w1.tcb->state == TH_WAIT_OBJ &&
++               w2.tcb->state == TH_WAIT_OBJ,
++           "VPL free serves all: both waiters block on the full pool");
++
++    s_cur = (int)(cur - s_tcb);
++    expect(selftest_vpl_free(vpool, held) == 0u, "VPL free serves all: the owner frees the pool");
++    expect(w1.tcb->state == TH_READY, "VPL free serves all: the first waiter is woken");
++    s_cur = (int)(w1.tcb - s_tcb); sr_coro_switch(w1.tcb->coro);
++    expect(w1.returned && w1.ret == 0u && MEM_R32(out1) != 0xfeedfaceu,
++           "VPL free serves all: the first waiter gets its block");
++    expect(w2.tcb->state == TH_READY,
++           "VPL free serves all: the second waiter, whose request fits what is left, is woken");
++    if (w2.tcb->state == TH_READY) {
++        s_cur = (int)(w2.tcb - s_tcb); sr_coro_switch(w2.tcb->coro);
++    }
++    expect(w2.returned && w2.ret == 0u && MEM_R32(out2) != 0xfeedfaceu &&
++               MEM_R32(out2) != MEM_R32(out1),
++           "VPL free serves all: the second waiter gets its own block from the same free");
++
++    sr_coro_destroy(w1.tcb->coro); w1.tcb->coro = NULL;
++    sr_coro_destroy(w2.tcb->coro); w2.tcb->coro = NULL;
++    s_cur = (int)(cur - s_tcb);
++    (void)selftest_vpl_delete(vpool);
++    s_cur = -1;
++}
++
+ /* Audit 2026-11-17 (F-5e96c5e7): an FPL or VPL wait that ends with a latched result
+  * (sceKernelReleaseWaitThread's WAIT_RELEASE here) leaves the pool's queue. The entry used to
+  * stay, so ReferStatus counted a thread that no longer waits and a zero-timeout allocate on a
+@@ -70065,6 +70125,7 @@ static int hle_selftest_main(int argc, char **argv) {
+     test_pool_cb_waiter_takes_block_freed_by_its_callback();
+     test_fpl_create_size_product_does_not_wrap();
+     test_pool_released_waiter_leaves_queue();
++    test_vpl_free_serves_every_waiter_that_fits();
+     test_pool_uids_come_from_the_shared_pool();
+     test_partition_alloc_size_zero_refused();
+     test_partition_low_refused_when_block_records_full();
+-- 
+2.43.0
+

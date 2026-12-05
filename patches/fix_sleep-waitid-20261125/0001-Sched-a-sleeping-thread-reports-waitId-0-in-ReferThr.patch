@@ -1,0 +1,118 @@
+From 3a62d7c50f76eecebd29ffda9eb93a27393825d5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 04:56:02 +0000
+Subject: [PATCH] Sched: a sleeping thread reports waitId 0 in
+ ReferThreadStatus
+
+sched_thread_run_status, which backs sceKernelReferThreadStatus and
+sceKernelReferThreadRunStatus, reported the scheduler's sleep marker as the waitId of a
+thread in sceKernelSleepThread[CB]: the sleeper's wait_obj is its own uid, so a guest
+read the thread's own id as the object it waits on. A PSP reports waitType 1 (sleep)
+with waitId 0 (PSPAutotests tests/threads/threads/refer.expected, recorded on a PSP,
+"slumber after start: ... wait=1 for 0" in both SDK layouts; PPSSPP sleeps with
+WAITTYPE_SLEEP and wait id 0).
+
+A sleep now reports waitId 0; delays and object waits keep their ids. The scheduler's
+wait_obj marker is unchanged, so wakeup and release matching are untouched. A new test
+reads both status calls for a sleeping thread through the production handlers, and the
+ExitThread launcher check that pinned the marker as the waitId now checks the marker on
+the TCB and waitId 0 in the reported status.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/sched.c                     |  8 ++++--
+ tests/native/hle_thread_selftest.c | 45 +++++++++++++++++++++++++++++-
+ 2 files changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/src/rt/sched.c b/src/rt/sched.c
+index 59be9ba..0b5a097 100644
+--- a/src/rt/sched.c
++++ b/src/rt/sched.c
+@@ -5361,8 +5361,12 @@ int sched_thread_run_status(uint32_t uid, SrThreadRunStatus *out) {
+      * not cleared when a thread is resumed (e.g. sched_thread_wakeup sets TH_READY
+      * without zeroing it), so reading it unconditionally would leak a stale object id
+      * into a RUNNING/READY thread's status. PSP reports 0 when the thread is not
+-     * waiting; gate it on waitType to stay consistent with that and with waitType. */
+-    out->waitId = (out->waitType == PSP_WAIT_NONE)  ? 0u
++     * waiting; gate it on waitType to stay consistent with that and with waitType.
++     * A sleep waits on no object: its wait_obj is the scheduler's own marker (the thread's
++     * uid), and a PSP reports waitId 0 for it (PSPAutotests tests/threads/threads/
++     * refer.expected, recorded on a PSP: "slumber after start: ... wait=1 for 0"). */
++    out->waitId = (out->waitType == PSP_WAIT_NONE ||
++                   out->waitType == PSP_WAIT_SLEEP) ? 0u
+                 : (t->state == TH_WAIT_DELAY)       ? uid
+                                                     : t->wait_obj;
+     out->wakeupCount = (uint32_t)t->wakeups;
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..f52a98b 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -30094,6 +30094,48 @@ static void run_worker(TCB *worker) {
+     s_cur = -1;
+ }
+ 
++/* A thread in sceKernelSleepThread reports waitType 1 (sleep) and waitId 0: PSPAutotests
++ * tests/threads/threads/refer.expected, recorded on a PSP ("slumber after start: ... wait=1 for
++ * 0", in both SDK layouts); PPSSPP sleeps with WAITTYPE_SLEEP and wait id 0. The scheduler's
++ * own sleep marker (the thread's uid as its wait object) is not the guest-visible waitId. */
++static void test_refer_thread_status_sleep_wait_id(void) {
++    extern uint32_t sr_hle_test_refer_thread_run_status(CpuState *s);
++    enum {
++        NID_REFER_THREAD_STATUS = 0x17c1684eu,
++        SLEEPER = 0x13cu,
++        INFO = 0x08302000u,
++        RUN_INFO = 0x08303000u,
++    };
++    reset_fixture();
++    sr_hle_init();
++    TCB *sleeper = fixture_thread(SLEEPER, TH_WAIT_OBJ, 32);
++    sleeper->started = 1;
++    sleeper->sleeping = 1;
++    sleeper->wait_obj = sleeper->uid;   /* what sched_thread_sleep records */
++    sleeper->wake = SCHED_WAIT_FOREVER;
++
++    MEM_W32(INFO, (uint32_t)sizeof(SrThreadInfo));
++    CpuState cpu;
++    memset(&cpu, 0, sizeof(cpu));
++    cpu.r[4] = SLEEPER;
++    cpu.r[5] = INFO;
++    expect(sr_syscall(&cpu, NID_REFER_THREAD_STATUS) == 0u &&
++               MEM_R32(INFO + 0x28u) == PSP_THREAD_WAITING &&
++               MEM_R32(INFO + 0x44u) == PSP_WAIT_SLEEP,
++           "ReferThreadStatus reports a sleeping thread as waiting in sleep");
++    expect(MEM_R32(INFO + 0x48u) == 0u,
++           "ReferThreadStatus reports waitId 0 for a sleeping thread (refer.expected)");
++
++    MEM_W32(RUN_INFO, 0x2cu);
++    memset(&cpu, 0, sizeof(cpu));
++    cpu.r[4] = SLEEPER;
++    cpu.r[5] = RUN_INFO;
++    expect(sr_hle_test_refer_thread_run_status(&cpu) == 0u &&
++               MEM_R32(RUN_INFO + 0x0cu) == PSP_WAIT_SLEEP && MEM_R32(RUN_INFO + 0x10u) == 0u,
++           "ReferThreadRunStatus reports waitId 0 for a sleeping thread");
++    reset_fixture();
++}
++
+ static void test_exit_thread_does_not_wake_launcher(int launcher_wakeups) {
+     reset_fixture();
+ 
+@@ -30132,7 +30174,7 @@ static void test_exit_thread_does_not_wake_launcher(int launcher_wakeups) {
+            "launcher status remains queryable");
+     expect(launcher_status.status == PSP_THREAD_WAITING &&
+            launcher_status.waitType == PSP_WAIT_SLEEP &&
+-           launcher_status.waitId == launcher->uid,
++           launcher->wait_obj == launcher->uid && launcher_status.waitId == 0u,
+            "unrelated sleeping launcher stays asleep on its own wait object");
+     expect(launcher_status.wakeupCount == (uint32_t)launcher_wakeups,
+            "ExitThread preserves the launcher's existing wakeup count exactly");
+@@ -69657,6 +69699,7 @@ static int hle_selftest_main(int argc, char **argv) {
+     test_utility_dialog_measured_states();
+     test_osk_nested_ranges();
+     test_utility_dialog_wrong_states_unmeasured_types();
++    test_refer_thread_status_sleep_wait_id();
+     test_exit_thread_does_not_wake_launcher(0);
+     test_exit_thread_does_not_wake_launcher(2);
+     test_explicit_exit_status_exact((int32_t)0x800201acu, 0x800200d2u);
+-- 
+2.43.0
+

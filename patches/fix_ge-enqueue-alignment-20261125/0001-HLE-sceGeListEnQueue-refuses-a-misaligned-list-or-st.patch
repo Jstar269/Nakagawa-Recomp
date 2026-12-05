@@ -1,0 +1,95 @@
+From 925080150cddc8ce5210207ec6a9d005d28a506b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 04:49:37 +0000
+Subject: [PATCH] HLE: sceGeListEnQueue refuses a misaligned list or stall
+ address
+
+sceGeListEnQueue accepted any list and stall address. The command walker
+steps a word at a time from the list address and stops where it equals the
+stall address, so a stall address that is not word-aligned was never reached:
+the list ran past the fence the guest set into words it had not released. A
+misaligned list address made the walker decode words straddling two commands;
+over zeroed memory those are NOPs, and the enqueuing call never returned.
+
+The GE driver refuses both with SCE_ERROR_INVALID_POINTER (0x80000103) before
+it takes a list slot (uofw src/kd/ge/ge.c _sceGeListEnQueue; PPSSPP
+GPUCommon::EnqueueList agrees; UNMEASURED on a PSP). Do the same, first, so a
+refused enqueue takes no slot and runs nothing.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_ge.c                    |  6 ++++++
+ tests/native/hle_thread_selftest.c | 33 ++++++++++++++++++++++++++++++
+ 2 files changed, 39 insertions(+)
+
+diff --git a/src/rt/hle_ge.c b/src/rt/hle_ge.c
+index 3b8283b..8e1a008 100644
+--- a/src/rt/hle_ge.c
++++ b/src/rt/hle_ge.c
+@@ -432,6 +432,12 @@ static uint32_t h_GeListEnQueue(CpuState *s) {
+     uint32_t stall = A1;
+     uint32_t cbid = A2;
+     uint32_t cbarg = A3;
++    /* A list or stall address that is not word-aligned is SCE_ERROR_INVALID_POINTER and
++     * queues nothing (uofw src/kd/ge/ge.c _sceGeListEnQueue; PPSSPP GPUCommon::EnqueueList
++     * agrees; UNMEASURED on a PSP). The walker steps a word at a time from the list address
++     * and stops where it equals the stall address, so a misaligned stall is never reached
++     * and the list would run past the fence the guest set. */
++    if (((list | stall) & 3u) != 0u) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+     /* The SIGNAL CALL stack (ge.c ge_signal_end): 32 entries for a title compiled before SDK
+      * 2.00, none after, unless the optional SceGeListArgs (A3, size >= 16) names numStacks,
+      * which must be below 256 (uofw src/kd/ge/ge.c _sceGeListEnQueue, behaviour only). */
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index 317a1b7..b5b32e9 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -39270,6 +39270,38 @@ static void test_ge_sync_ids_match_psp(void) {
+     sr_hle_test_ge_lists_reset();
+ }
+ 
++/* sceGeListEnQueue refuses a list or stall address that is not word-aligned with
++ * SCE_ERROR_INVALID_POINTER (0x80000103) and queues nothing (uofw src/kd/ge/ge.c
++ * _sceGeListEnQueue; PPSSPP GPUCommon::EnqueueList agrees; UNMEASURED on a PSP). A
++ * misaligned stall address is never reached by the word-stepping list walker, so a list
++ * accepted with one ran past the fence the guest set into words it had not written. */
++static void test_ge_enqueue_refuses_misaligned_addresses(void) {
++    const uint32_t dl = 0x08927000u;
++    reset_fixture();
++    sr_hle_init();
++    sr_hle_test_ge_lists_reset();
++    MEM_W32(dl, 0xcd000011u);        /* FOG1 0x11 */
++    MEM_W32(dl + 4u, 0x0f000000u);   /* FINISH */
++    MEM_W32(dl + 8u, 0x0c000000u);   /* END */
++    const uint32_t first = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
++    expect(first == 0x35000000u && gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x11u,
++           "an aligned list runs to its END and takes the first slot's id");
++
++    MEM_W32(dl + 16u, 0xcd000022u);  /* FOG1 0x22: the guest has not released this word */
++    MEM_W32(dl + 20u, 0x0f000000u);
++    MEM_W32(dl + 24u, 0x0c000000u);
++    expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl + 16u, dl + 18u, 0xffffffffu, 0u) == 0x80000103u,
++           "sceGeListEnQueue with a stall address that is not word-aligned is 0x80000103");
++    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x11u,
++           "the refused list ran no command past its misaligned stall address");
++    expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl + 18u, 0u, 0xffffffffu, 0u) == 0x80000103u,
++           "sceGeListEnQueue with a list address that is not word-aligned is 0x80000103");
++    expect(gsw_call(NID_SCE_GE_LIST_SYNC, 0x35000040u, 1u, 0u, 0u) == 0x80000100u &&
++               gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 0u,
++           "a refused enqueue takes no list slot and leaves the GE idle");
++    sr_hle_test_ge_lists_reset();
++}
++
+ /* A SIGNAL whose behaviour is JUMP (0x10), CALL (0x11), RET (0x12) or their relative (0x13,
+  * 0x14) and origin (0x15, 0x16) forms, with the END after it, moves the list: the GE driver's
+  * interrupt handler jumps, or saves the caller on the list's stack and calls, or returns
+@@ -69613,6 +69645,7 @@ static int hle_selftest_main(int argc, char **argv) {
+     test_savedata_thread_ended_inside_a_parked_save();
+     test_umd_read_parks_its_thread_for_the_drives_time();
+     test_ge_sync_ids_match_psp();
++    test_ge_enqueue_refuses_misaligned_addresses();
+     test_ge_signal_jump_call_ret();
+     test_ge_list_call_ret_faults_and_long_runs();
+     test_ge_block_transfer_unmeasured_stride_is_named();
+-- 
+2.43.0
+

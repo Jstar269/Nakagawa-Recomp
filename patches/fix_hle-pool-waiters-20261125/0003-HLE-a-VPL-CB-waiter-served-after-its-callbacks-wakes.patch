@@ -1,0 +1,32 @@
+From aecb8832ea5142dfd91a9b6f3051c4ba06c3ba09 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 05:36:00 +0000
+Subject: [PATCH 3/4] HLE: a VPL CB waiter served after its callbacks wakes the
+ next waiter that fits
+
+The callback-path allocation added for a FreeVpl made while the callbacks ran
+returned 0 directly, so it skipped vpl_wait_served and left a second waiter
+the same free has room for blocked. Return through vpl_wait_served there too,
+as the two other successful wait exits do.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_memory.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/rt/hle_kernel_memory.c b/src/rt/hle_kernel_memory.c
+index 4e671ef..eb34912 100644
+--- a/src/rt/hle_kernel_memory.c
++++ b/src/rt/hle_kernel_memory.c
+@@ -979,7 +979,7 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
+                         uint64_t now = sched_vtime_us();
+                         MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+                     }
+-                    return 0;
++                    return vpl_wait_served(p, uid);
+                 }
+                 vpl_requeue_waiter_head(p, cur_thid, request);
+             }
+-- 
+2.43.0
+

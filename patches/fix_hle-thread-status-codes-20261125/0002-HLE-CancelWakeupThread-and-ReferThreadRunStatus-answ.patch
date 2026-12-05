@@ -1,0 +1,117 @@
+From 985d7cbc9fdc5bf893857c1c56d447ece659ced1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 05:06:01 +0000
+Subject: [PATCH 2/2] HLE: CancelWakeupThread and ReferThreadRunStatus answer
+ UNKNOWN_THID
+
+sceKernelCancelWakeupThread and sceKernelReferThreadRunStatus returned 0x800201A0 for a
+UID that names no thread (unknown or deleted). That is SCE_KERNEL_ERROR_UNKNOWN_TEID,
+the thread-event-handler code; every other thread call in the runtime answers
+UNKNOWN_THID (0x80020198) for the same case, and PPSSPP gives both calls UNKNOWN_THID
+through kernelObjects.Get<PSPThread> (Core/HLE/sceKernelThread.cpp). A guest that
+checks for UNKNOWN_THID after its worker is gone saw an unrelated error instead.
+
+Both now return SCE_KERNEL_ERROR_UNKNOWN_THID. A selftest call-through for the
+production CancelWakeupThread handler (registered only in the production build, like
+the two existing Refer call-throughs) lets the new test cover an unknown and a deleted
+thread for CancelWakeupThread and an unknown thread for ReferThreadRunStatus, plus the
+banked-wakeup count it already returned. Not PSP-measured here.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ src/rt/hle_kernel_thread.c         |  5 ++--
+ tests/native/hle_thread_selftest.c | 43 ++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/src/rt/hle_kernel_thread.c b/src/rt/hle_kernel_thread.c
+index e432da4..4aef0a9 100644
+--- a/src/rt/hle_kernel_thread.c
++++ b/src/rt/hle_kernel_thread.c
+@@ -387,7 +387,7 @@ static uint32_t h_WakeupThread(CpuState *s) {
+ static uint32_t h_CancelWakeupThread(CpuState *s) {
+     int old = sched_thread_cancel_wakeup(A0);
+     if (hle_wakelog_on()) { static int n=0; if (n++<8) fprintf(stderr, "CANCEL_WAKE target=0x%x old=%d (from 0x%x)\n", A0, old, sched_current_uid()); }
+-    return old < 0 ? 0x800201a0u : (uint32_t)old;
++    return old < 0 ? SCE_KERNEL_ERROR_UNKNOWN_THID : (uint32_t)old;
+ }
+ static uint32_t h_WaitThreadEnd(CpuState *s) {
+     return h_WaitThreadEnd_impl(s, 0);
+@@ -404,7 +404,7 @@ static uint32_t h_ReferThreadRunStatus(CpuState *s) {
+         if (!sr_guest_span_writable(out, 0x2cu)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+         SrThreadRunStatus rs;
+         int rc = sched_thread_run_status(A0, &rs);
+-        if (rc < 0) return 0x800201a0u;
++        if (rc < 0) return SCE_KERNEL_ERROR_UNKNOWN_THID;
+         for (uint32_t i = 0; i < 0x2c; i++) MEM_W8(out + i, 0);
+         MEM_W32(out + 0x00, rs.size);
+         MEM_W32(out + 0x04, rs.status);
+@@ -1038,4 +1038,5 @@ void hle_register_init_kernel_thread_2(void) {
+ /* Test-build-only call-throughs to the production handlers this build leaves unregistered. */
+ uint32_t sr_hle_test_refer_thread_run_status(CpuState *s) { return h_ReferThreadRunStatus(s); }
+ uint32_t sr_hle_test_refer_callback_status(CpuState *s) { return h_ReferCallbackStatus(s); }
++uint32_t sr_hle_test_cancel_wakeup_thread(CpuState *s) { return h_CancelWakeupThread(s); }
+ #endif
+diff --git a/tests/native/hle_thread_selftest.c b/tests/native/hle_thread_selftest.c
+index f52a98b..02e920d 100644
+--- a/tests/native/hle_thread_selftest.c
++++ b/tests/native/hle_thread_selftest.c
+@@ -31142,6 +31142,48 @@ static void test_refer_run_and_callback_status_check_their_span(void) {
+     s_cur = -1;
+ }
+ 
++/* sceKernelCancelWakeupThread and sceKernelReferThreadRunStatus name a thread, so a UID that
++ * names none answers UNKNOWN_THID (0x80020198), the code every other thread call returns
++ * (sched.c) and the one PPSSPP's kernelObjects.Get<PSPThread> gives both calls
++ * (Core/HLE/sceKernelThread.cpp). 0x800201A0 is UNKNOWN_TEID, the thread-event-handler code.
++ * Not PSP-measured here. */
++extern uint32_t sr_hle_test_cancel_wakeup_thread(CpuState *s);
++static void test_cancel_wakeup_and_run_status_unknown_thread(void) {
++    enum {
++        RUN_INFO = 0x08302000u,
++        TEST_UNKNOWN_THID = 0x80020198u,
++    };
++    TCB *self = wsv_begin();
++    TCB *other = fixture_thread(0x1e1u, TH_READY, 40);
++    other->started = 1;
++    other->wakeups = 2;
++    CpuState cpu;
++
++    memset(&cpu, 0, sizeof cpu);
++    cpu.r[4] = other->uid;
++    expect(sr_hle_test_cancel_wakeup_thread(&cpu) == 2u && other->wakeups == 0,
++           "CancelWakeupThread returns and clears a thread's banked wakeups");
++    memset(&cpu, 0, sizeof cpu);
++    cpu.r[4] = 0x7fffffffu;
++    expect(sr_hle_test_cancel_wakeup_thread(&cpu) == TEST_UNKNOWN_THID,
++           "CancelWakeupThread answers UNKNOWN_THID for a UID that names no thread");
++    other->deleted = 1;
++    memset(&cpu, 0, sizeof cpu);
++    cpu.r[4] = other->uid;
++    expect(sr_hle_test_cancel_wakeup_thread(&cpu) == TEST_UNKNOWN_THID,
++           "CancelWakeupThread answers UNKNOWN_THID for a deleted thread");
++
++    MEM_W32(RUN_INFO, 0xa5a5a5a5u);
++    memset(&cpu, 0, sizeof cpu);
++    cpu.r[4] = 0x7fffffffu;
++    cpu.r[5] = RUN_INFO;
++    expect(sr_hle_test_refer_thread_run_status(&cpu) == TEST_UNKNOWN_THID &&
++               MEM_R32(RUN_INFO) == 0xa5a5a5a5u,
++           "ReferThreadRunStatus answers UNKNOWN_THID for a UID that names no thread");
++    (void)self;
++    reset_fixture();
++}
++
+ /* -------------------------------------------------------------------------
+  * sceKernelGetThreadStackFreeSize (#1388)
+  * -------------------------------------------------------------------------
+@@ -69792,6 +69834,7 @@ static int hle_selftest_main(int argc, char **argv) {
+     test_check_thread_stack_contract();
+     test_refer_thread_status();
+     test_refer_run_and_callback_status_check_their_span();
++    test_cancel_wakeup_and_run_status_unknown_thread();
+     test_change_current_thread_attr();
+     test_suspend_resume_errors_and_ready_thread();
+     test_change_thread_priority_contract();
+-- 
+2.43.0
+
