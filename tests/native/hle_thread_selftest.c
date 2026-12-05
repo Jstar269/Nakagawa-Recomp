@@ -17038,9 +17038,9 @@ static void test_utility_dialog_single_slot(void) {
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
-        /* Gamedata and sharing get no Update here (the gamedata work creates memory-stick
-         * directories; test_game_sharing_dialog_refused covers sharing's): the test reset frees
-         * their slot. */
+        /* Gamedata and sharing get no Update here (test_gamedata_install_declines_and_run_goes_on
+         * covers the gamedata install's, test_game_sharing_dialog_refused sharing's): the test
+         * reset frees their slot. */
         if (init != NID_NETCONF_DIALOG_INIT) {
             sr_hle_test_osk_slot_reset();
             continue;
@@ -17458,8 +17458,8 @@ static void test_msg_dialog_abort_without_update(void) {
  * sharing in any state are UNMEASURED. The dialog keeps the slot and moves on as before: no other
  * InitStart takes the slot, and a dialog that does its work runs to FINISHED, shuts down, and the
  * next InitStart of its type starts from INIT with a cleared result word. Gamedata and sharing get
- * no Update (the gamedata work creates memory-stick directories), so the test reset frees their
- * slot. */
+ * no Update (their own tests cover it: test_gamedata_install_declines_and_run_goes_on,
+ * test_game_sharing_dialog_refused), so the test reset frees their slot. */
 static void test_utility_dialog_refused_cancel(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilitySavedata", NID_SAVEDATA_DIALOG_INIT, NID_SAVEDATA_DIALOG_UPDATE,
@@ -17814,8 +17814,7 @@ static void test_utility_dialog_status_sequence(void) {
     sr_hle_test_osk_slot_reset();
 
     /* Update during INIT is refused and moves nothing: the next GetStatus still reports INIT,
-     * and RUNNING follows without an Update. (The test reset frees the slot afterwards; the
-     * gamedata work would create memory-stick directories.) */
+     * and RUNNING follows without an Update. (The test reset frees the slot afterwards.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -17956,7 +17955,7 @@ static void test_utility_dialog_frame_driven_status(void) {
 
     /* Start-up: INIT for every poll in the InitStart's frame, RUNNING after its vblank with no
      * poll in between, so the next Update is accepted. (The gamedata and sharing Updates are not
-     * made: the gamedata work would create memory-stick directories.) */
+     * made here: their own tests cover them.) */
     for (size_t i = 0; i < count; i++) {
         const int savedata = dialogs[i].init == NID_SAVEDATA_DIALOG_INIT;
         const uint32_t block = savedata ? UTILITY_SAVEDATA_PARAM_ADDR : UTILITY_OTHER_PARAM_ADDR;
@@ -20758,13 +20757,15 @@ static void test_osk_nested_ranges(void) {
  * and sharing have no capture of their own (PSPAutotests utility/dialog measures message and
  * savedata, #363 the OSK); each refuses Update and ShutdownStart at NONE and a repeated
  * ShutdownStart, as every measured type does. Their refusals during INIT and RUNNING are
- * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install never
- * reaches FINISHED: its first Update while RUNNING stops the run by name
- * (test_gamedata_install_update_stops_by_name, #3387). */
+ * test_utility_dialog_refused_cancel's (UNMEASURED or captured only). A gamedata install runs to
+ * FINISHED again: it declines the install it cannot perform and finishes CANCELLED, writing
+ * nothing to the Memory Stick (test_gamedata_install_declines_and_run_goes_on, #3387). */
 static void test_utility_dialog_wrong_states_unmeasured_types(void) {
     static const UtilityDialogNids dialogs[] = {
         { "sceUtilityNetconf", NID_NETCONF_DIALOG_INIT, NID_NETCONF_DIALOG_UPDATE,
           NID_NETCONF_DIALOG_STATUS, NID_NETCONF_DIALOG_SHUTDOWN },
+        { "sceUtilityGamedataInstall", NID_GAMEDATA_DIALOG_INIT, NID_GAMEDATA_DIALOG_UPDATE,
+          NID_GAMEDATA_DIALOG_STATUS, NID_GAMEDATA_DIALOG_SHUTDOWN },
         { "sceUtilityGameSharing", NID_SHARING_DIALOG_INIT, NID_SHARING_DIALOG_UPDATE,
           NID_SHARING_DIALOG_STATUS, NID_SHARING_DIALOG_SHUTDOWN },
     };
@@ -76931,12 +76932,29 @@ static void texdump_stop_probe(void) {
     fclose(f);
 }
 
-/* The gamedata route's run-end probe: the result word of the dialog's block when the run ended. */
-static void gamedata_stop_probe(void) {
-    FILE *f = fopen(s_texdump_probe, "wb");
-    if (!f) return;
-    fprintf(f, "result=0x%08x\n", (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
-    fclose(f);
+/* #3387: a gamedata install block (0x590 or 0x598 bytes) whose every word after the size holds
+ * a pattern unique to its offset, so a write the declined install makes anywhere in it shows. */
+static uint32_t gamedata_block_word(uint32_t off) { return 0xa5000000u | off; }
+static void gamedata_block_fill(uint32_t addr, uint32_t size) {
+    MEM_W32(addr, size);
+    for (uint32_t off = 4u; off < size; off += 4u) MEM_W32(addr + off, gamedata_block_word(off));
+}
+/* The words of the block other than the common result word (+0x1c) that no longer hold what
+ * gamedata_block_fill wrote (the size word included). Only +0x1c may change: InitStart clears it and FINISHED writes the result
+ * there. A PSP's cancel writes nothing else that any source records: PPSSPP's Abort writes only
+ * common.result (PSPGamedataInstallDialog::Abort, rev 22ceb12c0afa); its install writes the
+ * progress and file-count words (+0x55c, +0x560, +0x564), which a declined install must not. The
+ * first changed offset goes to *first. */
+static unsigned gamedata_block_changed(uint32_t addr, uint32_t size, uint32_t *first) {
+    unsigned changed = 0u;
+    *first = 0u;
+    for (uint32_t off = 0u; off < size; off += 4u) {
+        const uint32_t want = off ? gamedata_block_word(off) : size;
+        if (off == 0x1cu || MEM_R32(addr + off) == want) continue;
+        if (!changed) *first = off;
+        changed++;
+    }
+    return changed;
 }
 
 static int run_texdump_stop_child(const char *arg) {
@@ -77028,8 +77046,9 @@ static int run_texdump_stop_child(const char *arg) {
         (void)display_set(0x04000000u, 512, 3, 1);
         sr_vblank_tick();
     } else if (strcmp(route, "gamedata") == 0 || strcmp(route, "gamedata-update") == 0) {
-        /* #3387: let a vblank end INIT, then exercise both GetStatus-first and Update-first
-         * polling. The parent prepared the Memory Stick. */
+        /* #3387: two gamedata install dialogs, each run as a title runs it: a vblank ends INIT,
+         * then GetStatus-first or Update-first polling to FINISHED, ShutdownStart and the frames
+         * back to NONE. The parent prepared the Memory Stick and reads what the child reports. */
         char ms[MAX_PATH], events[MAX_PATH];
         const char *root = colon + 1;
         if (snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
@@ -77038,29 +77057,46 @@ static int run_texdump_stop_child(const char *arg) {
             return 96;
         hle_test_setenv("SR_MEMSTICK", ms);
         hle_test_setenv("SR_BOOT_EVENT_FILE", events);
-        sr_texdump_exit_hook(gamedata_stop_probe);
         CpuState cpu;
-        utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0x590u);
-        if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u ||
-            utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 1u)
-            return 95;
-        /* utility_status delivered the vblank. Only the GetStatus-first route polls again. */
-        if (strcmp(route, "gamedata") == 0 &&
-            utility_call(&cpu, NID_GAMEDATA_DIALOG_STATUS, 0u) != 2u)
-            return 95;
-        /* InitStart cleared the result word; any later write by the dialog replaces this. */
-        MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
-        const uint32_t update = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
-        /* Reached only when the Update came back: poll as a title does and report what it reads. */
-        uint32_t status = 2u;
-        for (int k = 0; k < 8 && status == 2u; k++) {
-            (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
-            status = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+        for (int dialog = 1; dialog <= 2; dialog++) {
+            char seen[64];
+            size_t used = 0;
+            uint32_t last = 0xffffffffu;
+            const uint32_t size = dialog == 1 ? 0x590u : 0x598u;   /* both block versions */
+            gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, size);
+            if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u)
+                return 95;
+            /* InitStart cleared the result word; any later write by the dialog replaces this. */
+            MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
+            uint32_t update = 0xffffffffu, shutdown = 0xffffffffu;
+            for (int frame = 0; frame < 16; frame++) {
+                const int update_first = strcmp(route, "gamedata-update") == 0 && frame > 0;
+                if (update_first && last == 2u) {
+                    const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+                    if (update == 0xffffffffu) update = u;
+                }
+                const uint32_t st = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+                if (st != last && used + 4u < sizeof(seen))
+                    used += (size_t)snprintf(seen + used, sizeof(seen) - used, "%s%u",
+                                             used ? "," : "", (unsigned)st);
+                last = st;
+                if (st == 2u && !update_first) {
+                    const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+                    if (update == 0xffffffffu) update = u;
+                }
+                if (st == 3u && shutdown == 0xffffffffu)
+                    shutdown = utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u);
+                if (st == 0u) break;
+            }
+            uint32_t first = 0u;
+            const unsigned changed = gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, size, &first);
+            fprintf(stderr, "GAMEDATA_DIALOG %d update=0x%08x statuses=%s result=0x%08x "
+                    "shutdown=0x%08x size=0x%03x changed=%u first=0x%03x\n", dialog,
+                    (unsigned)update, seen, (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu),
+                    (unsigned)shutdown, (unsigned)size, changed, (unsigned)first);
         }
-        fprintf(stderr, "GAMEDATA_UPDATE_RETURNED update=0x%08x status=%u result=0x%08x\n",
-                (unsigned)update, (unsigned)status,
-                (unsigned)MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu));
         fflush(stderr);
+        return 0;   /* the run goes on: no stop ended it */
     } else if (strcmp(route, "regfull") == 0) {
         /* Synthetic NIDs no table uses, past HLE_CAP: each one the registry cannot hold is
          * named as it is refused (audit 2026-11-17, F-dc2bea8c). Not a stop: returns 0. */
@@ -77224,23 +77260,26 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
     closedir(d);
 }
 
-/* #3387: sceUtilityGamedataInstall no longer reports an install it did not perform. A gamedata
- * install dialog that reached RUNNING used to finish with result 0 at its next Updates, after
- * creating PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR. Now the Update that would
- * start the install stops the run by name (status 7) on the production NID path: the guest never
- * gets an answer, the block's result word is never written, the Memory Stick is byte for byte as
- * it was, and the named line and the semantic-boundary event appear once each. */
-static void test_gamedata_install_update_stops_by_name(const char *self, const char *route) {
+/* #3387: sceUtilityGamedataInstall neither reports an install it did not perform nor stops the
+ * run. A gamedata install dialog that reached RUNNING used to finish with result 0 after creating
+ * PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR (fake success), and then stopped
+ * the run by name at that Update (GAMEDATA_INSTALL_UNMEASURED, status 7), which ended a game whose
+ * player chose to install. Now the install is declined on the production NID path, with the
+ * scheduler on: each dialog goes INIT, RUNNING, FINISHED, SHUTDOWN, NONE with result 1 (CANCEL,
+ * PPSSPP-derived, not PSP-measured) in the common result word, the child carries on to a second
+ * dialog and exits normally, each decline is named once, the emulator-derived result once per
+ * run, no stop event is written, and the Memory Stick is byte for byte as it was. */
+static void test_gamedata_install_declines_and_run_goes_on(const char *self, const char *route) {
     static char text[65536], before[8192], after[8192];
     char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
-        log[MAX_PATH], leftover[MAX_PATH];
+        log[MAX_PATH], leftover[MAX_PATH], what[256];
     if (!hle_scratch_root(root, sizeof(root)) ||
         snprintf(ms, sizeof(ms), "%s/texdump_stop_%s_ms", root, route) >= (int)sizeof(ms) ||
         snprintf(marker, sizeof(marker), "%s/MARKER.BIN", ms) >= (int)sizeof(marker) ||
         snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
             (int)sizeof(events) ||
         !texdump_stop_paths(probe, log, sizeof(probe), root, route)) {
-        expect(0, "gamedata install stop: the selftest knows its scratch root");
+        expect(0, "gamedata install decline: the selftest knows its scratch root");
         return;
     }
     /* A Memory Stick holding one file, and nothing left from an earlier run. */
@@ -77260,29 +77299,137 @@ static void test_gamedata_install_update_stops_by_name(const char *self, const c
 
     const int status = run_end_child(self, root, route, text, sizeof(text));
     gamedata_tree_snapshot(ms, "ms0:", after, sizeof(after));
-    char probed[256], logged[1024];
-    (void)run_end_read_file(probe, probed, sizeof(probed));
+    char logged[1024];
     (void)run_end_read_file(events, logged, sizeof(logged));
 
     expect(m != NULL && strstr(before, "F ms0:/MARKER.BIN") != NULL,
-           "gamedata install stop: the Memory Stick fixture holds its one file");
-    expect(status == 7,
-           "sceUtilityGamedataInstallUpdate while RUNNING stops the run (status 7) instead of "
-           "reporting an install it did not perform");
-    expect(strstr(text, "GAMEDATA_UPDATE_RETURNED") == NULL,
-           "the guest never gets an answer from the install Update: no FINISHED, no result");
-    expect(strcmp(probed, "result=0xdeadbeef\n") == 0,
-           "the gamedata block's result word is never written: no success (0) reaches the guest");
+           "gamedata install decline: the Memory Stick fixture holds its one file");
+    snprintf(what, sizeof(what), "%s: the install Update does not stop the run: the child runs "
+             "both dialogs and exits 0", route);
+    expect(status == 0, what);
+    for (int dialog = 1; dialog <= 2; dialog++) {
+        char line[200];
+        snprintf(line, sizeof(line), "GAMEDATA_DIALOG %d update=0x00000000 statuses=1,2,3,4,0 "
+                 "result=0x00000001 shutdown=0x00000000 size=0x%03x changed=0 first=0x000",
+                 dialog, dialog == 1 ? 0x590u : 0x598u);   /* stderr is text mode: no newline */
+        snprintf(what, sizeof(what), "%s dialog %d: Update returns 0, GetStatus goes INIT, "
+                 "RUNNING, FINISHED, SHUTDOWN, NONE, the result word is 1 (CANCEL), never 0, "
+                 "ShutdownStart from FINISHED is accepted, and no other word of the block changed",
+                 route, dialog);
+        expect(strstr(text, line) != NULL, what);
+    }
     expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
-                                   "would install PSP_GAME/INSDIR") == 1,
-           "the refused install is named once in the log");
-    expect(count_occurrences(logged, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                                     "boundary=gamedata-install-unmeasured issue=3387\n") == 1,
-           "the stop writes the player's semantic-boundary event line once");
+                                   "declined the install of PSP_GAME/INSDIR") == 2,
+           "each declined install is named in the log, once per dialog");
+    expect(count_occurrences(text, "CANCEL), PPSSPP-derived, not PSP-measured") == 1,
+           "the emulator-derived result is named once per run");
+    expect(strstr(text, "nobody at the window to tell, no notice shown") != NULL,
+           "with nobody at the window the log says no notice was shown");
+    expect(strstr(logged, "phase=stop") == NULL && strstr(text, "stopped the run") == NULL,
+           "no stop event and no stop line: the run is not ended by the install");
     expect(strcmp(before, after) == 0,
-           "the gamedata install stop leaves the Memory Stick byte for byte unchanged: no "
+           "the declined install leaves the Memory Stick byte for byte unchanged: no "
            "PSP/SAVEDATA directory, no PARAM.SFO, no file");
     remove(events);
+}
+
+/* #3387: with a person at the window the declined install says so there, on the message dialog
+ * the utility dialogs draw (#3389), an OK notice in plain words, and the gamedata dialog stays
+ * RUNNING until the person confirms it; it then finishes CANCELLED, writing nothing but the
+ * common result word: the whole block is compared (gamedata_block_changed). With nobody there the same dialog finishes at the next Update. */
+static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_ctrl_sample();
+    (void)utility_call(cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS);
+}
+static void test_gamedata_install_notice_in_window(void) {
+    static const char notice[] = "This game asked to install data to the Memory Stick. Installing "
+                                 "game data is not supported yet. The game was told the install was "
+                                 "cancelled.";
+    CpuState cpu;
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;                /* a person is at a window that draws the dialog */
+    uint32_t first = 0u;
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u,
+           "a gamedata install dialog starts and reaches RUNNING");
+    expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
+           "its first Update opens the notice in the window and the dialog stays RUNNING");
+    int same = view->len == (int)(sizeof(notice) - 1u) && view->yesno == 0 && view->error_mode == 0;
+    for (int i = 0; same && notice[i]; i++)
+        if (view->text[i] != (uint16_t)(unsigned char)notice[i]) same = 0;
+    expect(same, "the window shows the plain notice, as an OK dialog, not an error code");
+    int left_running = 0;
+    for (int frame = 0; frame < 120; frame++)
+        if (gamedata_ui_frame(&cpu, frame == 10 ? NK_PSP_BTN_CIRCLE_BIT : 0u) != 2u) left_running++;
+    expect(left_running == 0 && sr_msgdialog_overlay_active() &&
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u,
+           "the notice waits for the person (Circle does not close an OK notice); no result yet");
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active(),
+           "Cross confirms the notice");
+    expect(gamedata_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "the confirmed dialog is FINISHED with result 1 (CANCEL)");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x598u, &first) == 0u,
+           "confirming the notice writes no other word of the block: no button answer at +0x240, "
+           "no progress or file count");
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0u,
+           "it shuts down to NONE as every dialog does");
+
+    /* With nobody at the window: no notice, FINISHED with CANCEL at the next Update. */
+    s_test_dialog_host = 0;
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u &&
+               gamedata_ui_frame(&cpu, 0u) == 2u && !sr_msgdialog_overlay_active() &&
+               gamedata_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
+           "with nobody at the window nothing opens and the dialog finishes CANCELLED at once");
+    expect(gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "with nobody at the window no other word of the block is written either");
+    sr_hle_test_osk_slot_reset();
+
+    /* A person is at the window but another request holds the dialog there: the notice cannot
+     * open, the log says that (not "nobody at the window"), the open request is left alone, and
+     * the dialog finishes CANCELLED at the next Update. */
+    static const uint16_t busy_text[] = {'B', 'u', 's', 'y', 0};
+    static char logged[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    s_test_dialog_host = 1;
+    sr_msgdialog_overlay_set_host(1);
+    const int busy = sr_msgdialog_overlay_open_request(busy_text, 0, 0u, 0u);
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const int started = utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u;
+    const uint32_t declined = gamedata_ui_frame(&cpu, 0u);
+    const uint32_t finished = gamedata_ui_frame(&cpu, 0u);
+    logged[0] = '\0';
+    if (capturing) (void)hle_data_stderr_capture_end(capture, saved_fd, logged, sizeof(logged));
+    fputs(logged, stderr);
+    expect(busy && capturing && started, "a gamedata dialog starts while another request is open");
+    expect(declined == 2u && finished == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u &&
+               gamedata_block_changed(UTILITY_OTHER_PARAM_ADDR, 0x590u, &first) == 0u,
+           "the notice cannot open: the dialog finishes CANCELLED at once and writes nothing else");
+    expect(sr_msgdialog_overlay_active() && view->len == 4 && view->text[0] == 'B',
+           "the request already open stays as it was");
+    expect(strstr(logged, "the window could not open the notice (another dialog is open), no "
+                          "notice shown") != NULL &&
+               strstr(logged, "nobody at the window") == NULL,
+           "the log says the window could not open the notice, not that nobody is there");
+    sr_msgdialog_overlay_abandon();
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
 }
 
 static void test_texdump_finished_by_run_stops(const char *self) {
@@ -77774,6 +77921,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_older_parameter_versions();
     test_msg_dialog_answer_field();
     test_msg_dialog_in_window();
+    test_gamedata_install_notice_in_window();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
     test_io_devctl_memory_stick();
@@ -78081,8 +78229,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_registry_full_is_named(argc > 0 ? argv[0] : NULL);
     test_watchdog_stop_runs_the_run_end(argc > 0 ? argv[0] : NULL);
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
-    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata");
-    test_gamedata_install_update_stops_by_name(argc > 0 ? argv[0] : NULL, "gamedata-update");
+    test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata");
+    test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata-update");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();

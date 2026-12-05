@@ -1254,9 +1254,13 @@ class PublicFixtureTest(unittest.TestCase):
     # runs it (`_t = (s->r[N] & ~3u)`, codegen.emit_latched_target), and ctc1 drops FCR31 bits
     # 18..22 as well as 25..31 (`& ~0xfe7c0000u`, #3197); nothing else in any output differs.
     # The cosim guest also gains the jrlow cells.
+    # The cosim `ldst` cell gains 11 words (a negative-offset `sh`, then byte and halfword loads
+    # at a negative offset with sign and zero extension) and the `imm` cell 6 (`sltiu` against a
+    # negative immediate), which move every later cosim address. On that input main's codegen and
+    # this one write identical files.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "fc6910b20de5e3ba20ccab88df1b524fc40eb03cede69b0397a96344f764d2d7",
-        ("cosim", "exec"): "9347defaf5236f50382294471057c486db410a04f1e603a10782c205457981fe",
+        ("cosim", "prx"): "3e1782a95370b520883b7052db9ac1950f8bcd24df173db9ef5c8403dfc26eff",
+        ("cosim", "exec"): "83ae274cf11b0b5660faa60e4cc3b4090384715bcae1dc0b6014f373fcab3de7",
         ("display_smoke", "prx"): "9d003fad6b10ceb2246b75b9fd15a1f9da009f9da2769e69b4c117c9dfa2dce2",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "d7708c6c84d4e8bf47988cce66ebee1223435360883b268e49d2feac7333197d",
