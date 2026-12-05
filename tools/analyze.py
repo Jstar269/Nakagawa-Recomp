@@ -3385,9 +3385,11 @@ class _BodyWalk:
             return True
         return edge == _BODY_BRANCH and successor not in self.boundaries
 
-    def reach(self, starts):
+    def reach(self, starts, *, patched_fallthrough=True):
         """Every word a body of one of ``starts`` may own: the unsplit walk's, and past the
-        `b` idiom too. No form of the generated walk owns a word outside it."""
+        `b` idiom too. No form of the generated walk owns a word outside it. With
+        ``patched_fallthrough=False``, omit edges that only a guest patch can expose: those
+        possible paths protect bytes, but cannot prove that another seed is an entry."""
         seen, words, stack = set(), set(), list(starts)
         while stack:
             pc = stack.pop()
@@ -3398,7 +3400,9 @@ class _BodyWalk:
             slot, edges = self.step(pc)
             if slot is not None:
                 words.add(slot)
-            stack.extend(s for s, edge in edges if s not in seen and self._follows(s, edge, True))
+            stack.extend(s for s, edge in edges
+                         if s not in seen and self._follows(s, edge, True)
+                         and (patched_fallthrough or edge != _BODY_AFTER_B))
         return words
 
     def doomed(self, starts, evidence):
@@ -3516,11 +3520,11 @@ def _non_code_entries(d, structural, evidence_cache=None):
     candidate and each entry is judged by its body (_BodyWalk), every entry and every address
     already withdrawn ending it, as code generation's walk ends it:
 
-    - a candidate whose body holds a reserved word is withdrawn, unless a body that stays may
-      own it (it lies in that body's reach): code generation could not have translated its
-      body, so the withdrawal takes no translation away;
+    - a candidate whose body holds a reserved word is withdrawn, unless a body that stays
+      reaches it without a guest patch: code generation could not have translated its body,
+      so the withdrawal takes no translation away;
     - an entry the structure names, and every candidate or entry whose body holds no reserved
-      word, stays, and its reach is owned.
+      word, stays, and its possible reach, including guest patches, is owned.
 
     No verdict depends on another, nor on the order of the walks (_entry_order). The shadow is
     what withdrawn bodies reach and no body that stays may own: the next discovery takes no
@@ -3539,21 +3543,24 @@ def _non_code_entries(d, structural, evidence_cache=None):
     for a in _entry_order(candidates | d.functions | d.non_code):
         groups.setdefault(tuple(d.trace_ranges_for_entry(a)), []).append(a)
     walks = {ranges: _BodyWalk(d.elf, ranges, boundaries, d.jumps) for ranges in groups}
-    hits, reached = {}, set()
+    hits, reached, owned = {}, set(), set()
     for ranges, starts in groups.items():
         found_here = walks[ranges].reserved(starts, evidence)
         hits.update(found_here)
         # Every clean body stays, an entry's or not: a clean seed that a data body's trace ran
         # over first is not an entry yet, and becomes one once that body is withdrawn.
-        reached |= walks[ranges].reach(
-            [a for a in starts
-             if a not in d.non_code and (a in structural or a not in found_here)])
+        clean = [a for a in starts
+                 if a not in d.non_code and (a in structural or a not in found_here)]
+        # A possible patch past a taken branch keeps those bytes executable, but is not
+        # evidence that a reserved data seed on that path is itself a callable entry.
+        reached |= walks[ranges].reach(clean, patched_fallthrough=False)
+        owned |= walks[ranges].reach(clean)
     found = {a: hits[a] for a in sorted(candidates) if a in hits and a not in reached}
     # The void excludes the reach of every body that stays: every clean one (above), and every
     # entry not withdrawn, hits included: an entry kept because another body holds its word (as
     # a delay slot, say) still has a generated body, a stub's walk included, and that body may
     # run on into a withdrawn word.
-    void, shadow, owned = set(), set(), set(reached)
+    void, shadow = set(), set()
     for ranges, starts in groups.items():
         withdrawn = [a for a in starts if a in found or a in d.non_code]
         shadow |= walks[ranges].reach(withdrawn)
