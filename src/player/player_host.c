@@ -7,6 +7,7 @@
 
 #include "player_host.h"
 #include "player_state.h"
+#include "setup_staging.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
 #include "nk_ui_widgets.h"
@@ -185,4 +186,50 @@ bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path) {
     bool saved = SDL_SaveBMP(pixels, path);
     SDL_DestroySurface(pixels);
     return saved;
+}
+
+static ptrdiff_t player_host_sdl_io_read(void *ctx, void *buf, size_t cap) {
+    SDL_IOStream *io = (SDL_IOStream *)ctx;
+    size_t got = SDL_ReadIO(io, buf, cap);
+    if (got > 0) return (ptrdiff_t)got;
+    return SDL_GetIOStatus(io) == SDL_IO_STATUS_EOF ? 0 : -1;
+}
+
+bool player_host_import_content_uri(const char *uri,
+                                    const char *dest_dir,
+                                    const char *fallback_name,
+                                    uint64_t max_bytes,
+                                    char *out_path,
+                                    size_t out_path_size,
+                                    char *error,
+                                    size_t error_size) {
+    if (out_path && out_path_size) out_path[0] = '\0';
+    if (error && error_size) error[0] = '\0';
+    if (!uri || !uri[0]) {
+        if (error && error_size) {
+            snprintf(error, error_size, "No document URI was provided.");
+        }
+        return false;
+    }
+    SDL_IOStream *io = SDL_IOFromFile(uri, "rb");
+    if (!io) {
+        if (error && error_size) {
+            snprintf(error, error_size,
+                     "Nakagawa could not open the picked file (%s).", SDL_GetError());
+        }
+        return false;
+    }
+    char filename[256];
+    if (!player_stage_content_uri_filename(uri, fallback_name, filename, sizeof(filename))) {
+        SDL_CloseIO(io);
+        if (error && error_size) {
+            snprintf(error, error_size, "Could not derive a local file name for the picked file.");
+        }
+        return false;
+    }
+    bool ok = player_stage_import_stream_verified(player_host_sdl_io_read, io, dest_dir,
+                                                  filename, max_bytes, out_path, out_path_size,
+                                                  NULL, error, error_size);
+    SDL_CloseIO(io);
+    return ok;
 }

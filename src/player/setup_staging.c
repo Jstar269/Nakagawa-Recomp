@@ -1504,3 +1504,264 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     stage_lock_release(&lock);
     return NK_OK;
 }
+
+/* ---- Android content:// document import (#3444, stage 4) ------------------ */
+
+bool player_stage_is_content_uri(const char *path) {
+    return path != NULL && strncmp(path, "content://", 10) == 0;
+}
+
+static int stage_hex_value(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+static bool stage_import_filename_safe(const char *name) {
+    if (!name || !name[0]) return false;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool player_stage_content_uri_filename(const char *uri,
+                                       const char *fallback_name,
+                                       char *out_name,
+                                       size_t out_size) {
+    if (!out_name || out_size < 2) return false;
+    out_name[0] = '\0';
+    const char *fallback = (fallback_name && stage_import_filename_safe(fallback_name))
+                               ? fallback_name : "picked-image.iso";
+    if (!uri || !uri[0]) {
+        int n = snprintf(out_name, out_size, "%s", fallback);
+        return n > 0 && (size_t)n < out_size;
+    }
+
+    /* Strip query/fragment before decoding so parameters never become part of the filename. */
+    size_t raw_len = strcspn(uri, "?#");
+    char decoded[512];
+    size_t dec_len = 0;
+    for (size_t i = 0; i < raw_len && dec_len + 1 < sizeof(decoded); ++i) {
+        if (uri[i] == '%' && i + 2 < raw_len) {
+            int hi = stage_hex_value(uri[i + 1]);
+            int lo = stage_hex_value(uri[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned char byte = (unsigned char)((hi << 4) | lo);
+                if (byte != 0) decoded[dec_len++] = (char)byte;
+                i += 2;
+                continue;
+            }
+        }
+        decoded[dec_len++] = uri[i];
+    }
+    decoded[dec_len] = '\0';
+
+    /* Android DocumentProvider URIs encode "primary:Download/Game.iso" inside the
+     * final path segment; take the tail after the last '/', '\\', or ':'. */
+    const char *seg = decoded;
+    for (const char *p = decoded; *p; ++p) {
+        if (*p == '/' || *p == '\\' || *p == ':') seg = p + 1;
+    }
+
+    char clean[256];
+    size_t clean_len = 0;
+    for (const unsigned char *p = (const unsigned char *)seg;
+         *p && clean_len + 1 < sizeof(clean); ++p) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            continue;
+        }
+        clean[clean_len++] = (char)c;
+    }
+    while (clean_len > 0 && (clean[clean_len - 1] == ' ' || clean[clean_len - 1] == '.')) {
+        clean_len--;
+    }
+    clean[clean_len] = '\0';
+
+    const char *chosen = (clean_len > 0 && stage_import_filename_safe(clean)) ? clean : fallback;
+    int n = snprintf(out_name, out_size, "%s", chosen);
+    return n > 0 && (size_t)n < out_size;
+}
+
+static void stage_format_sha256_hex(const uint8_t digest[32], char out_hex[65]) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        out_hex[i * 2] = hex[(digest[i] >> 4) & 0x0f];
+        out_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    out_hex[64] = '\0';
+}
+
+bool player_stage_import_stream_verified(PlayerStageReadFn read_fn,
+                                         void *read_ctx,
+                                         const char *dest_dir,
+                                         const char *filename,
+                                         uint64_t max_bytes,
+                                         char *out_path,
+                                         size_t out_path_size,
+                                         char out_sha256[65],
+                                         char *error_message,
+                                         size_t error_message_size) {
+    if (out_path && out_path_size) out_path[0] = '\0';
+    if (out_sha256) out_sha256[0] = '\0';
+    if (error_message && error_message_size) error_message[0] = '\0';
+    if (!read_fn || !dest_dir || !dest_dir[0] || !stage_import_filename_safe(filename) ||
+        max_bytes == 0) {
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size,
+                     "The picked file name or destination folder is invalid.");
+        }
+        return false;
+    }
+    if (!nk_platform_mkdir_p(dest_dir)) {
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size,
+                     "Nakagawa could not create its imports folder. Check free space and try again.");
+        }
+        return false;
+    }
+
+    char final_path[NK_MAX_PATH];
+    char tmp_path[NK_MAX_PATH];
+    char sep = nk_platform_path_separator();
+    int n1 = snprintf(final_path, sizeof(final_path), "%s%c%s", dest_dir, sep, filename);
+    int n2 = snprintf(tmp_path, sizeof(tmp_path), "%s%c.%s.tmp", dest_dir, sep, filename);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(final_path) ||
+        n2 <= 0 || (size_t)n2 >= sizeof(tmp_path) ||
+        (out_path && (size_t)n1 >= out_path_size)) {
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size,
+                     "The imported file path is too long for %s.", STAGE_PATH_LIMIT_OWNER);
+        }
+        return false;
+    }
+
+    FILE *out = nk_fopen_utf8(tmp_path, "wb");
+    if (!out) {
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size,
+                     "Nakagawa could not open a temporary file for the import. Check free space and try again.");
+        }
+        return false;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(65536u);
+    if (!buf) {
+        fclose(out);
+        (void)nk_remove_utf8(tmp_path);
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size, "Out of memory while importing the file.");
+        }
+        return false;
+    }
+
+    NkSha256 write_sha;
+    nk_sha256_init(&write_sha);
+    uint64_t total_bytes = 0;
+    bool ok = true;
+    for (;;) {
+        ptrdiff_t got = read_fn(read_ctx, buf, 65536u);
+        if (got < 0) {
+            ok = false;
+            if (error_message && error_message_size) {
+                snprintf(error_message, error_message_size,
+                         "The picked file could not be read completely. Try choosing it again.");
+            }
+            break;
+        }
+        if (got == 0) break;
+        if ((uint64_t)got > max_bytes || total_bytes > max_bytes - (uint64_t)got) {
+            ok = false;
+            if (error_message && error_message_size) {
+                snprintf(error_message, error_message_size,
+                         "The picked file is larger than the supported import limit.");
+            }
+            break;
+        }
+        if (fwrite(buf, 1u, (size_t)got, out) != (size_t)got) {
+            ok = false;
+            if (error_message && error_message_size) {
+                snprintf(error_message, error_message_size,
+                         "Nakagawa ran out of space or could not write the imported file.");
+            }
+            break;
+        }
+        nk_sha256_update(&write_sha, buf, (size_t)got);
+        total_bytes += (uint64_t)got;
+    }
+    if (fclose(out) != 0 && ok) {
+        ok = false;
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size,
+                     "Nakagawa could not finish writing the imported file.");
+        }
+    }
+    if (ok && total_bytes == 0) {
+        ok = false;
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size,
+                     "The picked file is empty, so nothing was imported.");
+        }
+    }
+
+    uint8_t write_digest[32];
+    nk_sha256_finish(&write_sha, write_digest);
+
+    /* Re-read and hash the written .tmp file to verify storage integrity before promotion. */
+    if (ok) {
+        FILE *verify = nk_fopen_utf8(tmp_path, "rb");
+        if (!verify) {
+            ok = false;
+            if (error_message && error_message_size) {
+                snprintf(error_message, error_message_size,
+                         "Nakagawa could not reopen the imported file to verify it.");
+            }
+        } else {
+            NkSha256 read_sha;
+            nk_sha256_init(&read_sha);
+            uint64_t verified_bytes = 0;
+            size_t got;
+            while ((got = fread(buf, 1u, 65536u, verify)) > 0) {
+                nk_sha256_update(&read_sha, buf, got);
+                verified_bytes += (uint64_t)got;
+            }
+            bool read_err = ferror(verify) != 0;
+            fclose(verify);
+            uint8_t read_digest[32];
+            nk_sha256_finish(&read_sha, read_digest);
+            if (read_err || verified_bytes != total_bytes ||
+                memcmp(write_digest, read_digest, sizeof(write_digest)) != 0) {
+                ok = false;
+                if (error_message && error_message_size) {
+                    snprintf(error_message, error_message_size,
+                             "The copied file failed its integrity check. Try adding it again.");
+                }
+            }
+        }
+    }
+
+    free(buf);
+    if (!ok) {
+        (void)nk_remove_utf8(tmp_path);
+        return false;
+    }
+    if (nk_rename_utf8(tmp_path, final_path) != 0) {
+        (void)nk_remove_utf8(tmp_path);
+        if (error_message && error_message_size) {
+            snprintf(error_message, error_message_size,
+                     "Nakagawa could not move the imported file into place.");
+        }
+        return false;
+    }
+    if (out_path) snprintf(out_path, out_path_size, "%s", final_path);
+    if (out_sha256) stage_format_sha256_hex(write_digest, out_sha256);
+    return true;
+}
