@@ -405,7 +405,7 @@ class NativeStagingRouteTests(PreparationFailClosedCase):
         )
 
     def test_concurrent_native_preparations_do_not_collide_on_build_record(self) -> None:
-        """Two native preparations of one title must not share build.json.tmp (#3646)."""
+        """Two native preparations of one title never write build.json at once (#3646).\n\n        The per-title lock makes the second one busy while the first replaces the\n        record; the writer still gives every call its own temporary name.\n        """
         iso_file = self.temp_dir / "claphanz.iso"
         _create_mock_iso(iso_file, disc_id=CLAPHANZ_ISO)
         prepared = self.temp_dir / "user" / "games" / CLAPHANZ_ISO
@@ -437,12 +437,11 @@ class NativeStagingRouteTests(PreparationFailClosedCase):
 
         self.assertTrue(interleaved)
         self.assertEqual(len(second_results), 1)
-        self.assertTrue(second_results[0].success, second_results[0].error_message)
+        self.assertFalse(second_results[0].success)
+        self.assertEqual(second_results[0].error_code, "PREPARATION_BUSY")
         self.assertTrue(first_result.success, first_result.error_message)
-        self.assertEqual(len(seen_temps), 2)
-        self.assertNotEqual(seen_temps[0], seen_temps[1])
+        self.assertEqual(len(seen_temps), 1)
         self.assertEqual(seen_temps[0].parent, prepared)
-        self.assertEqual(seen_temps[1].parent, prepared)
         record = json.loads(build_target.read_text(encoding="utf-8"))
         self.assertEqual(record, first_result.build)
         self.assertEqual(list(prepared.glob("build.json*.tmp")), [])
@@ -461,6 +460,26 @@ class NativeStagingRouteTests(PreparationFailClosedCase):
         self.assertEqual(list(prepared.glob("build.json*.tmp")), [])
 
 
+    def test_build_record_temporaries_are_unique_per_write(self) -> None:
+        """Two overlapping writers of one directory never share a temporary (#3646)."""
+        real_replace = os.replace
+        seen: list[Path] = []
+        nested = False
+
+        def nesting_replace(src, dst) -> None:
+            nonlocal nested
+            seen.append(Path(src))
+            if not nested:
+                nested = True
+                prep_engine._write_build_record(self.temp_dir, {"status": "inner"})
+            real_replace(src, dst)
+
+        with mock.patch.object(prep_engine.os, "replace", nesting_replace):
+            prep_engine._write_build_record(self.temp_dir, {"status": "outer"})
+
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(list(self.temp_dir.glob("build.json.*.tmp")), [])
     def test_busy_title_lock_blocks_build_record_write_in_native_route(self) -> None:
         """A held per-title lock makes the native route busy, not failed (#3646)."""
         iso_file = self.temp_dir / "claphanz.iso"
