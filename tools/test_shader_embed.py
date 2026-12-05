@@ -745,5 +745,362 @@ class GePowfSharedTextTests(unittest.TestCase):
                              f" correctly rounded {want:08x}")
 
 
+class MutationPinTests(unittest.TestCase):
+    """Behaviour a mutation survey of tools/shader_embed.py found the suite did not guard."""
+
+    def _copy_ui_set(self, root: Path) -> Path:
+        """The UI set's manifest and every file it names under ``root``; the copied manifest path."""
+        (root / "shaders").mkdir(parents=True, exist_ok=True)
+        manifest_path = root / "shaders" / "shader_manifest.json"
+        shutil.copy2(shader_embed.UI_MANIFEST, manifest_path)
+        for _, source, embedded in shader_embed.UI_SHADERS:
+            shutil.copy2(shader_embed.UI_DIR / source, root / source)
+            shutil.copy2(shader_embed.UI_DIR / embedded, root / embedded)
+        return manifest_path
+
+    def test_embedding_text_is_exact_and_refuses_odd_byte_counts(self) -> None:
+        self.assertEqual(
+            shader_embed.format_embedding(bytes.fromhex("0302230700000100")),
+            "{0x07230203,0x00010000}\n",
+        )
+        self.assertEqual(
+            shader_embed.parse_embedding("\n{\n0x00000001,\n}\n"), b"\x01\x00\x00\x00"
+        )
+        with self.assertRaises(ValueError):
+            shader_embed.format_embedding(b"\x00\x00\x00")
+        with self.assertRaises(ValueError):
+            shader_embed.parse_embedding("{}")
+
+    def test_version_comparison_normalises_line_endings_and_padding(self) -> None:
+        manifest = {"compiler": {"version": "  shaderc v2026.4\r\nTarget: SPIR-V 1.0\r\n"}}
+        self.assertTrue(shader_embed.glslc_is_pinned(manifest, "  shaderc v2026.4\r\nTarget: SPIR-V 1.0  "))
+        self.assertTrue(
+            shader_embed.glslc_is_pinned(
+                {"compiler": {"version": " shaderc v2026.4\nTarget: SPIR-V 1.0 "}},
+                "shaderc v2026.4\r\nTarget: SPIR-V 1.0",
+            )
+        )
+
+    def test_the_version_summary_is_one_line_without_empty_parts(self) -> None:
+        summary = shader_embed.glslc_version_summary("shaderc v2026.4\r\n\r\nTarget: SPIR-V 1.0\r\n")
+        self.assertEqual(summary, "shaderc v2026.4; Target: SPIR-V 1.0")
+        self.assertNotIn("\n", summary)
+
+    def test_an_empty_recorded_version_is_never_pinned(self) -> None:
+        self.assertFalse(shader_embed.glslc_is_pinned({"compiler": {"version": "   "}}, ""))
+        self.assertFalse(shader_embed.glslc_is_pinned({}, "anything"))
+
+    def test_load_manifest_refuses_malformed_sections_by_name(self) -> None:
+        for section, bad_value in (("shaders", {}), ("compiler", [])):
+            with self.subTest(section=section), tempfile.TemporaryDirectory(prefix="nakagawa-manifest-") as temp:
+                manifest = json.loads(shader_embed.UI_MANIFEST.read_text(encoding="utf-8"))
+                manifest[section] = bad_value
+                path = Path(temp) / "shader_manifest.json"
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    shader_embed.load_manifest(path)
+
+    def test_a_manifest_whose_shader_set_differs_is_refused(self) -> None:
+        for change in ("dropped", "extra"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory(prefix="nakagawa-ui-set-") as temp:
+                root = Path(temp)
+                manifest_path = self._copy_ui_set(root)
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if change == "dropped":
+                    manifest["shaders"].pop()
+                else:
+                    manifest["shaders"].append(dict(manifest["shaders"][0], embedded=manifest["shaders"][1]["embedded"]))
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                errors, skipped = shader_embed.verify_glslc(root, manifest_path, None, shader_embed.UI_SHADERS)
+                self.assertIsNone(skipped)
+                self.assertIn("shader manifest file set does not match the build contract", errors)
+
+    def test_embedded_bytes_and_the_recorded_byte_count_are_checked(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nakagawa-ui-set-") as temp:
+            root = Path(temp)
+            manifest_path = self._copy_ui_set(root)
+            embedded = root / "shaders" / "ui_vert.inc"
+            text = embedded.read_text(encoding="ascii")
+            # Still a valid embedding of the same words, so only the embedded file's digest changes.
+            self.assertIn(",", text)
+            embedded.write_text(text.replace(",", ", ", 1), encoding="ascii")
+            errors, _ = shader_embed.verify_glslc(root, manifest_path, None, shader_embed.UI_SHADERS)
+            self.assertTrue(any("embedded SHA-256 mismatch" in error for error in errors), errors)
+            self.assertFalse(any("SPIR-V SHA-256 mismatch" in error for error in errors), errors)
+
+            shutil.copy2(shader_embed.UI_DIR / "shaders" / "ui_vert.inc", embedded)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["shaders"][0]["spirv_bytes"] += 4
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            errors, _ = shader_embed.verify_glslc(root, manifest_path, None, shader_embed.UI_SHADERS)
+            self.assertTrue(any("SPIR-V byte count mismatch" in error for error in errors), errors)
+
+    def test_recompile_passes_the_destination_read_define_to_the_variant(self) -> None:
+        recorded = json.loads(shader_embed.MANIFEST.read_text(encoding="utf-8"))
+        calls: list[tuple[Path, tuple[str, ...]]] = []
+
+        def fake_compile(glslc: str, source: Path, output: Path, gpu_dir: Path,
+                         defines: tuple[str, ...] = ()) -> bytes:
+            calls.append((source, tuple(defines)))
+            return bytes(4)
+
+        with mock.patch.object(
+            shader_embed, "glslc_version", return_value=recorded["compiler"]["version"]
+        ), mock.patch.object(shader_embed, "compile_shader", side_effect=fake_compile):
+            errors, skipped = shader_embed.verify_glslc(
+                shader_embed.GPU_DIR, shader_embed.MANIFEST, "glslc-under-test"
+            )
+        self.assertIsNone(skipped)
+        self.assertEqual(len(calls), len(shader_embed.SHADERS))
+        self.assertEqual([defines for source, defines in calls if source.name == "psp.frag"],
+                         [(), ("SR_DST_INTERLOCK",)])
+        self.assertEqual(len(errors), len(shader_embed.SHADERS))
+
+    def test_the_cli_requires_glslc_to_regenerate_or_reproduce(self) -> None:
+        with mock.patch.object(shutil, "which", return_value=None):
+            for argv in (["regenerate"], ["verify", "--recompile"]):
+                with self.subTest(argv=argv):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        rc = shader_embed.main(argv)
+                    self.assertEqual(rc, 2, stderr.getvalue())
+                    self.assertIn("glslc is required", stderr.getvalue())
+
+    def test_the_cli_takes_glslc_from_the_path(self) -> None:
+        with mock.patch.object(shutil, "which", return_value="fake-glslc"), mock.patch.object(
+            shader_embed, "glslc_version", side_effect=OSError("cannot execute")
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = shader_embed.main(["verify", "--shader-set", "ui", "--recompile"])
+        self.assertEqual(rc, 1, stderr.getvalue())
+        self.assertIn("version check failed", stderr.getvalue())
+
+    def test_shader_set_defaults_to_psp_and_offers_every_set(self) -> None:
+        self.assertEqual(shader_embed.parse_args(["verify"]).shader_set, "psp")
+        for name in ("psp", "ui", "fsr3", "fsr3fg"):
+            self.assertEqual(
+                shader_embed.parse_args(["verify", "--shader-set", name]).shader_set, name
+            )
+
+    def test_dxc_cli_exit_codes_and_dispatch(self) -> None:
+        pinned = "libdxcompiler.so: 1.9(5512-01b62ad4)(1.9.2609.5)"
+        not_pinned = "libdxcompiler.so: 1.8(5512-0badc0de)(1.8.2505.1)"
+        with self.subTest(case="regenerate needs --dxc"):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(shader_embed.main(["regenerate", "--shader-set", "fsr3"]), 2)
+            self.assertIn("--dxc", stderr.getvalue())
+        with self.subTest(case="recompile needs --dxc"):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(shader_embed.main(["verify", "--shader-set", "fsr3", "--recompile"]), 2)
+            self.assertIn("--dxc", stderr.getvalue())
+        with self.subTest(case="a verification error exits 1"):
+            with tempfile.TemporaryDirectory(prefix="nakagawa-dxc-manifest-") as temp:
+                bad = Path(temp) / "manifest.json"
+                bad.write_text(json.dumps({"schema_version": 1, "shaders": []}), encoding="utf-8")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = shader_embed.main(["verify", "--shader-set", "fsr3", "--manifest", str(bad)])
+                self.assertEqual(rc, 1, stderr.getvalue())
+        with self.subTest(case="a non-pinned dxc is a SKIP"):
+            with mock.patch.object(shader_embed, "dxc_version", return_value=not_pinned):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = shader_embed.main(
+                        ["verify", "--shader-set", "fsr3", "--recompile", "--dxc", "dxc"]
+                    )
+            self.assertEqual(rc, 77, stdout.getvalue())
+            self.assertIn("SKIP byte reproduction", stdout.getvalue())
+        with self.subTest(case="regenerate refuses a non-pinned dxc"):
+            with mock.patch.object(shader_embed, "dxc_version", return_value=not_pinned):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = shader_embed.main(["regenerate", "--shader-set", "fsr3", "--dxc", "dxc"])
+            self.assertEqual(rc, 2, stderr.getvalue())
+        with self.subTest(case="fsr3 verify dispatches to the dxc path"):
+            with mock.patch.object(shader_embed, "dxc_version", return_value=pinned):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = shader_embed.main(["verify", "--shader-set", "fsr3"])
+            self.assertEqual(rc, 0, stdout.getvalue())
+            self.assertIn("fsr3 shader provenance verified", stdout.getvalue())
+
+    def test_a_dxc_manifest_without_a_version_or_an_entry_is_refused(self) -> None:
+        with self.subTest(field="version"):
+            with tempfile.TemporaryDirectory(prefix="nakagawa-fsr3-set-") as temp:
+                root = Path(temp)
+                manifest_path = _fsr3_copy(root)
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["compiler"]["version"] = ""
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                errors, _ = shader_embed.verify_dxc(root, manifest_path)
+                self.assertIn("manifest does not record the compiler version", errors)
+        for change in ("dropped", "extra"):
+            with self.subTest(field="file set", change=change):
+                with tempfile.TemporaryDirectory(prefix="nakagawa-fsr3-set-") as temp:
+                    root = Path(temp)
+                    manifest_path = _fsr3_copy(root)
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if change == "dropped":
+                        manifest["shaders"].pop()
+                    else:
+                        manifest["shaders"].append(
+                            dict(manifest["shaders"][0], embedded=manifest["shaders"][1]["embedded"])
+                        )
+                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                    errors, _ = shader_embed.verify_dxc(root, manifest_path)
+                    self.assertIn("shader manifest file set does not match the build contract", errors)
+
+    def test_dxc_errors_are_never_masked_as_only_a_skip(self) -> None:
+        not_pinned = "libdxcompiler.so: 1.8(5512-0badc0de)(1.8.2505.1)"
+        with tempfile.TemporaryDirectory(prefix="nakagawa-fsr3-set-") as temp:
+            root = Path(temp)
+            manifest_path = _fsr3_copy(root)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["shaders"][0]["includes"][0]["sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with mock.patch.object(shader_embed, "dxc_version", return_value=not_pinned):
+                errors, skipped = shader_embed.verify_dxc(root, manifest_path, "dxc")
+        self.assertTrue(errors)
+        self.assertIsNone(skipped)
+
+    def test_include_closure_excludes_the_source_and_sorts(self) -> None:
+        names = [f"third_party/parts/part{i}.h" for i in range(10)]
+        with tempfile.TemporaryDirectory(prefix="nakagawa-closure-") as temp:
+            root = Path(temp) / "repo"
+            (root / "shaders").mkdir(parents=True)
+            source_rel = Path("shaders/one.comp.hlsl")
+            (root / source_rel).write_text("", encoding="utf-8")
+
+            def fake_preprocess(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+                out = Path(args[args.index("-Fi") + 1])
+                markers = ['#line 1 "one.comp.hlsl"'] + [f'#line {i} "{name}"' for i, name in enumerate(names)]
+                out.write_text("\n".join(markers) + "\n", encoding="utf-8")
+                return subprocess.CompletedProcess(args, 0)
+
+            with mock.patch.object(shader_embed.subprocess, "run", side_effect=fake_preprocess):
+                closure = shader_embed.include_closure("dxc", root, source_rel, Path(temp))
+        self.assertEqual(closure, sorted(f"shaders/{name}" for name in names))
+        self.assertNotIn(source_rel.as_posix(), closure)
+
+    def test_include_closure_reads_every_marker_line(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nakagawa-closure-") as temp:
+            root = Path(temp) / "repo"
+            (root / "shaders").mkdir(parents=True)
+            (root / "third_party").mkdir()
+            source_rel = Path("shaders/two.comp.hlsl")
+            (root / source_rel).write_text("", encoding="utf-8")
+
+            def fake_preprocess(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+                out = Path(args[args.index("-Fi") + 1])
+                out.write_text(
+                    '#line 1 "two.comp.hlsl"\n#line 2 "third_party/first.h"\n'
+                    '#line 3 "third_party/later.h"\n',
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(args, 0)
+
+            with mock.patch.object(shader_embed.subprocess, "run", side_effect=fake_preprocess):
+                closure = shader_embed.include_closure("dxc", root, source_rel, Path(temp))
+        self.assertEqual(
+            closure, ["shaders/third_party/first.h", "shaders/third_party/later.h"]
+        )
+
+    def test_compiler_invocations_carry_the_build_contract(self) -> None:
+        recorded: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            recorded.append((list(args), kwargs))
+            target = args[args.index("-Fo") + 1] if "-Fo" in args else args[args.index("-o") + 1]
+            Path(target).write_bytes(b"rebuilt")
+            return subprocess.CompletedProcess(args, 0)
+
+        with tempfile.TemporaryDirectory(prefix="nakagawa-invocation-") as temp:
+            root = Path(temp) / "repo"
+            (root / "shaders").mkdir(parents=True)
+            (root / "shaders" / "x.comp.hlsl").write_text("", encoding="utf-8")
+            output = Path(temp) / "x.spv"
+            with mock.patch.object(shader_embed.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(shader_embed.compile_dxc("dxc", root, Path("shaders/x.comp.hlsl"), output), b"rebuilt")
+            argv, kwargs = recorded[-1]
+            self.assertEqual(argv[0], "dxc")
+            self.assertEqual(kwargs["cwd"], root / "shaders")
+            self.assertEqual(argv[argv.index("-Fo") + 1], str(output))
+            self.assertEqual(len([a for a in argv if a == "-D"]), len(shader_embed.FSR3_DEFINES))
+            self.assertIn("FFX_GPU=1", argv)
+
+            gpu = Path(temp) / "gpu"
+            (gpu / "shaders").mkdir(parents=True)
+            (gpu / "shaders" / "x.vert").write_text("", encoding="utf-8")
+            with mock.patch.object(shader_embed.subprocess, "run", side_effect=fake_run):
+                data = shader_embed.compile_shader(
+                    "glslc", gpu / "shaders" / "x.vert", Path(temp) / "x.inc", gpu, ("ONE=1",)
+                )
+            self.assertEqual(data, b"rebuilt")
+            argv, kwargs = recorded[-1]
+            self.assertEqual(argv[0], "glslc")
+            self.assertEqual(argv[1], f"--target-env={shader_embed.TARGET_ENV}")
+            self.assertIn("-DONE=1", argv)
+            self.assertIn("shaders/x.vert", argv)
+            self.assertEqual(kwargs["cwd"], gpu)
+
+    def test_a_failing_recompile_is_a_named_error(self) -> None:
+        recorded = json.loads(shader_embed.UI_MANIFEST.read_text(encoding="utf-8"))
+        with mock.patch.object(
+            shader_embed, "glslc_version", return_value=recorded["compiler"]["version"]
+        ), mock.patch.object(
+            shader_embed, "compile_shader", side_effect=subprocess.CalledProcessError(1, "glslc")
+        ):
+            errors, skipped = shader_embed.verify_glslc(
+                shader_embed.UI_DIR, shader_embed.UI_MANIFEST, "glslc-under-test", shader_embed.UI_SHADERS
+            )
+        self.assertIsNone(skipped)
+        self.assertEqual(len(errors), len(shader_embed.UI_SHADERS))
+        self.assertTrue(all("reproducibility compile failed" in error for error in errors), errors)
+
+    def test_regenerate_writes_the_schema_one_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nakagawa-regenerate-") as temp:
+            gpu = Path(temp)
+            for _, source, _embedded in shader_embed.SHADERS:
+                (gpu / source).parent.mkdir(parents=True, exist_ok=True)
+                (gpu / source).write_text("// project-authored synthetic source\n", encoding="utf-8")
+            with mock.patch.object(shader_embed, "glslc_version", return_value="shaderc test"), \
+                    mock.patch.object(shader_embed, "compile_shader", return_value=bytes.fromhex("03022307")):
+                shader_embed.regenerate(gpu, gpu / "shader_manifest.json", "glslc")
+            manifest = json.loads((gpu / "shader_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["compiler"]["target_environment"], shader_embed.TARGET_ENV)
+            self.assertEqual(len(manifest["shaders"]), len(shader_embed.SHADERS))
+            entries = {entry["embedded"]: entry for entry in manifest["shaders"]}
+            self.assertEqual(entries["psp_frag_rmw.inc"]["defines"], ["SR_DST_INTERLOCK"])
+            self.assertNotIn("defines", entries["psp_frag.inc"])
+            self.assertEqual(
+                (gpu / "psp_vert.inc").read_text(encoding="ascii"),
+                shader_embed.format_embedding(bytes.fromhex("03022307")),
+            )
+
+    def test_regenerate_dxc_writes_the_schema_two_manifest(self) -> None:
+        pinned = "libdxcompiler.so: 1.9(5512-01b62ad4)(1.9.2609.5)"
+        with tempfile.TemporaryDirectory(prefix="nakagawa-regenerate-dxc-") as temp:
+            root = Path(temp)
+            for _, source, embedded in shader_embed.FSR3_SHADERS:
+                (root / source).parent.mkdir(parents=True, exist_ok=True)
+                (root / source).write_text("// project-authored synthetic source\n", encoding="utf-8")
+                (root / embedded).parent.mkdir(parents=True, exist_ok=True)
+            (root / "third_party/one.h").write_text("// project-authored\n", encoding="utf-8")
+            with mock.patch.object(shader_embed, "dxc_version", return_value=pinned), \
+                    mock.patch.object(shader_embed, "compile_dxc", return_value=bytes.fromhex("03022307")), \
+                    mock.patch.object(shader_embed, "include_closure", return_value=["third_party/one.h"]):
+                shader_embed.regenerate_dxc(root, root / "manifest.json", "dxc")
+            manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(manifest["compiler"]["release"], shader_embed.DXC_RELEASE)
+            self.assertEqual(manifest["compiler"]["options"], list(shader_embed.DXC_OPTIONS))
+            self.assertEqual(len(manifest["shaders"]), len(shader_embed.FSR3_SHADERS))
+            self.assertEqual(manifest["shaders"][0]["includes"][0]["path"], "third_party/one.h")
+
+
 if __name__ == "__main__":
     unittest.main()
