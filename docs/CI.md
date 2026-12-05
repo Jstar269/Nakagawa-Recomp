@@ -701,9 +701,9 @@ then checks each package: its `lib<game>.so` is an AArch64 shared object that ex
 `nk_android_title_main`, needs nothing outside `libSDL3`, `libvulkan`, `libm`, `liblog`,
 `libandroid`, `libc` and `libdl`, and finds every strong undefined dynamic symbol in `libSDL3.so` or
 in the NDK's API 29 stub of a library it needs; its `completion-manifest.json` lists the library and
-its image with their digests. A weak undefined symbol may stay unresolved, because the loader binds
-it to zero; the NDK's own `libclang_rt.builtins` refers to `memfd_create`, which API 29's libc lacks,
-that way. The step sets `NK_ANDROID_SHOWCASE_REQUIRED=1`, so a missing build fails instead of
+its image with their digests. Of the weak undefined symbols, only `memfd_create` may stay
+unresolved: the loader binds it to zero, and the NDK's own `libclang_rt.builtins` only tests its
+address, to tell an API 29 device from API 30. Any other unresolved weak symbol fails the check. The step sets `NK_ANDROID_SHOWCASE_REQUIRED=1`, so a missing build fails instead of
 skipping. The packages are not kept and nothing runs them: this is compile and link evidence for
 two synthetic fixtures, not a device result.
 

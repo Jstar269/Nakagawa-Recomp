@@ -1300,6 +1300,11 @@ int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 ANDROID_TITLE_NEEDED = frozenset({"libSDL3.so", "libvulkan.so", "libm.so", "liblog.so", "libandroid.so",
                                   "libc.so", "libdl.so"})
 ANDROID_TITLE_ENTRY = "nk_android_title_main"
+# Weak undefined symbols a title library may leave unresolved at its minSdk. Each is a probe
+# that only tests its own address: compiler-rt's AArch64 FMV resolver
+# (cpu_model/aarch64/fmv/android.inc) declares memfd_create weak and reads a null address as
+# "API below 30". Any other weak symbol the API 29 stubs do not provide would be a null call.
+ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED = frozenset({"memfd_create"})
 # Set by the hosted android_build job after it builds the showcase packages: there a missing
 # build or library folder fails instead of reporting NOT_RUN.
 ANDROID_SHOWCASE_REQUIRED = "NK_ANDROID_SHOWCASE_REQUIRED"
@@ -1369,9 +1374,10 @@ def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path
     It must be an AArch64 shared object exporting nk_android_title_main, need only the
     libraries in ANDROID_TITLE_NEEDED, and find each strong undefined dynamic symbol in a
     library it needs: libSDL3.so from `sdl3_dir`, every other one from the NDK stubs in
-    `stub_dir`. A weak undefined symbol may stay unresolved, because the loader binds it to
-    zero instead of refusing the library; the NDK's own runtime (libclang_rt.builtins) refers
-    to memfd_create that way, which API 29's libc does not have.
+    `stub_dir`. Only a weak undefined symbol in ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED may stay
+    unresolved: the loader binds it to zero instead of refusing the library, and the NDK's own
+    runtime (libclang_rt.builtins) tests memfd_create's address that way, which API 29's libc
+    does not have. Any other would be a call through null on an API 29 device.
     """
     try:
         info = ElfDynamicInfo(library)
@@ -1397,6 +1403,10 @@ def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path
     if missing and not any("cannot read" in problem for problem in problems):
         shown = ", ".join(missing[:20]) + (f" and {len(missing) - 20} more" if len(missing) > 20 else "")
         problems.append(f"{library.name}: no library it needs provides {shown}")
+    weak_null = sorted(info.undefined_weak - provided - ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)
+    if weak_null and not any("cannot read" in problem for problem in problems):
+        problems.append(f"{library.name}: weak {', '.join(weak_null)} would bind to null at API 29; "
+                        f"only {sorted(ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)} may stay unresolved")
     return problems
 
 
@@ -1505,6 +1515,13 @@ class AndroidTitleLibraryCheckTests(unittest.TestCase):
 
     def test_a_weak_reference_may_stay_unresolved(self) -> None:
         self.assertEqual(self._problems(weak_undefined=("memfd_create",)), [])
+
+    def test_any_other_unresolved_weak_reference_is_refused(self) -> None:
+        # A weak reference the loader leaves null is safe only where the code tests the address;
+        # a project-owned weak declaration that is called would crash on an API 29 device.
+        self.assertEqual(self._problems(weak_undefined=("memfd_create", "pthread_getname_np_x")),
+                         ["libgame.so: weak pthread_getname_np_x would bind to null at API 29; "
+                          "only ['memfd_create'] may stay unresolved"])
 
     def test_an_unreadable_provider_is_named(self) -> None:
         (self.stubs / "libm.so").unlink()
