@@ -344,7 +344,12 @@ contract:
   or `955 <= d <= 1797` the first decode drops the leading
   `(d + 69) mod 1024` samples of the first frame; for `1 <= d <= 954`
   `sceAtracDecodeData` returns `0x80630002` with no samples; `d >= 1855` is
-  refused by `sceAtracSetData`. Delays `1798 .. 1854` (the measured length
+  refused by `sceAtracSetData` on the measured stream. The HLE refuses
+  `d >= 1979` (where `d + 69` reaches two frames) and, for `1855 .. 1978`,
+  only a track whose fact samples + `d` + 69 exceed its data chunk's frames
+  (rounded up, the chunk bounded by the RIFF size) × 1024, which a retail
+  track the PSP plays (delay 1914, exactly filled) does not; that condition
+  is `INFERRED`, not measured (#3703). Delays `1798 .. 1854` (the measured length
   rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
   kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
 

@@ -557,6 +557,7 @@ typedef struct {
     uint32_t dec_codec_type;
     uint8_t dec_at3_extradata[14];
     int channels;                 /* RIFF fmt channels (1..8) */
+    int outputChannels;           /* channels DecodeData writes: 1 after a MOut call, else 2 */
     int dec_channels;             /* bridge config (channels) at create time */
     int dec_align;                /* bridge config (bytesPerFrame) at create time */
     int decodeFailureReported;    /* one boundary diagnostic per stream failure */

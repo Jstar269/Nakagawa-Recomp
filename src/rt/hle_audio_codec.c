@@ -133,6 +133,7 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
 }
 #define ATRAC_ERROR_BAD_CODEC_PARAMS 0x80630008u
 #define ATRAC3_SETDATA_DELAY_REFUSED 1855u   /* lowest refused fact delay (PSP-AT3-002) */
+#define ATRAC3_FIRST_FRAME_DECODER_DELAY 69u /* the decoder's own delay in samples (#1096) */
 static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *refusal) {
     /* Scan the RIFF for "fmt " (frame size / blockAlign), "fact" (total samples),
      * "data" (frame payload offset) and "smpl" (loop points). The input is
@@ -156,7 +157,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     if (scan_end > ATRAC_RIFF_SCAN_MAX) scan_end = ATRAC_RIFF_SCAN_MAX;
 
     uint32_t fileSize = riff_end;
-    uint32_t dataByteOffset = 0;
+    uint32_t dataByteOffset = 0, dataChunkSize = 0;
     uint32_t bytesPerFrame = 0;
     uint32_t avgBytesPerSec = 0;
     int channels = 0;
@@ -217,6 +218,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
             avgBytesPerSec = rate;
         } else if (id == 0x61746164u /* 'data' */) {
             if (!sr_size_add_ok(off, 8u, &dataByteOffset)) return 0;
+            dataChunkSize = sz;
         } else if (id == 0x6c706d73u /* 'smpl' */) {
             /* payload: manufacturer, product, samplePeriod, MIDIUnityNote,
              * MIDIPitchFraction, SMPTEFormat, SMPTEOffset, numSampleLoops(28),
@@ -253,10 +255,37 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
      * with 0x80630008, and the DecodeData that follows returns 0x80630010 because the context
      * holds no data; 1797 and every measured delay below it are accepted.  1798 .. 1854 is not
      * measured and is accepted here.  Only sceAtracSetData was measured; the other Set* calls
-     * share this track analysis and are UNMEASURED. */
+     * share this track analysis and are UNMEASURED.
+     *
+     * The delay alone is not the rule: a retail track the PSP plays (the stage music of
+     * ULUS10068) carries a fact delay of 1914, and its fact samples + delay + 69 (the decoder's
+     * own delay) fill its data chunk's frames exactly.  The measured stream is a 52964-byte file
+     * whose fact chunk sits at byte 52 with size 8 (the probe checks both), so its frames start
+     * at byte 76: 52888 data bytes, 173.97 frames of 304 bytes.  Rounded up to 174 frames, its
+     * reported end sample (176255, so 176255 or 176256 fact samples) puts the span rule's
+     * boundary at 1851 or 1852, inside the unmeasured 1798 .. 1854; rounded down to 173 frames
+     * it would refuse every delay from about 828 and contradict the measured acceptance of
+     * 955 .. 1797.  So a delay in the measured refused range is accepted only when the track's
+     * fact samples + delay + 69 fit its data chunk's frames, rounded up, x 1024, and the delay
+     * + 69 stays below two frames (d < 1979), where the measured first-frame drop
+     * (atrac3_first_frame_skip) does not wrap; d >= 1979 stays refused as measured.  The data
+     * chunk counts only up to the RIFF extent (a project-authored bound: a header claiming more
+     * data than the file holds is not trusted).  INFERRED from those two cases, not PSP-measured
+     * on a fitting high-delay track (#3703 tracks that measurement); delays below 1855 keep the
+     * measured acceptance whatever the data length. */
     if (a->codecType == ATRAC_CODEC_AT3 && at3FactSize == 8u && at3FactDelay >= ATRAC3_SETDATA_DELAY_REFUSED) {
-        if (refusal) *refusal = ATRAC_ERROR_BAD_CODEC_PARAMS;
-        return 0;
+        uint32_t data_bytes = dataChunkSize;
+        const uint32_t data_room = riff_end > dataByteOffset ? riff_end - dataByteOffset : 0u;
+        if (data_bytes > data_room) data_bytes = data_room;
+        const uint64_t frames = bytesPerFrame
+            ? (uint64_t)(data_bytes / bytesPerFrame) + (data_bytes % bytesPerFrame != 0u) : 0u;
+        const uint64_t lead = (uint64_t)at3FactDelay + ATRAC3_FIRST_FRAME_DECODER_DELAY;
+        const uint64_t span = (uint64_t)(uint32_t)endSample + lead;
+        if (lead >= 2u * (uint64_t)ATRAC3_SAMPLES_PER_FRAME ||
+            span > frames * (uint64_t)ATRAC3_SAMPLES_PER_FRAME) {
+            if (refusal) *refusal = ATRAC_ERROR_BAD_CODEC_PARAMS;
+            return 0;
+        }
     }
     a->fileSize = fileSize;
     a->dataByteOffset = dataByteOffset;
@@ -678,9 +707,18 @@ static void atrac_log_setdata(const Atrac *a, const char *call) {
             call, (int)(a - s_atrac), a->buf, a->size, a->bufferMaxSize, a->fileSize,
             a->bytesPerFrame, a->dataByteOffset, a->endSample, a->bufferState);
 }
+/* SR_ATRACLOG: a Set* call the HLE refused, with its code, so a title whose track never
+ * reaches a context shows why. */
+static uint32_t atrac_log_set_refusal(uint32_t ret, const char *call, uint32_t buf,
+                                      uint32_t readSize, uint32_t bufSize) {
+    if (ret >= 0x80000000u && atrac_log_on())
+        fprintf(stderr, "ATRAC_SETDATA_REFUSED: %s buf=0x%08x readSize=%u bufSize=%u -> 0x%08x\n",
+                call, buf, readSize, bufSize, ret);
+    return ret;
+}
 /* Shared body of the *AndGetID calls. */
-static uint32_t atrac_set_new(uint32_t buf, uint32_t readSize, uint32_t bufSize,
-                              int mono, const char *call) {
+static uint32_t atrac_set_new_body(uint32_t buf, uint32_t readSize, uint32_t bufSize,
+                                   int mono, const char *call) {
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
     if (bufSize > readSize && !sr_guest_span_readable(buf, bufSize))
         return ATRAC_ERROR_SIZE_TOO_SMALL;
@@ -694,6 +732,7 @@ static uint32_t atrac_set_new(uint32_t buf, uint32_t readSize, uint32_t bufSize,
     Atrac *a = &s_atrac[id];
     memset(a, 0, sizeof(*a));
     a->used = 1; a->codecType = codec;
+    a->outputChannels = mono ? 1 : 2;
     if (!atrac_set_track(a, buf, readSize, bufSize, &refusal)) {
         /* The ID was never handed out: do not leave a half-configured slot
          * behind that later calls could mistake for a valid context. */
@@ -709,6 +748,11 @@ static uint32_t atrac_set_new(uint32_t buf, uint32_t readSize, uint32_t bufSize,
     }
     atrac_log_setdata(a, call);
     return (uint32_t)id;
+}
+static uint32_t atrac_set_new(uint32_t buf, uint32_t readSize, uint32_t bufSize,
+                              int mono, const char *call) {
+    return atrac_log_set_refusal(atrac_set_new_body(buf, readSize, bufSize, mono, call),
+                                 call, buf, readSize, bufSize);
 }
 /* _sceAtracGetContextAddress: the guest-visible context (#322).
  *
@@ -858,8 +902,8 @@ static uint32_t h_AtracGetContextAddress(CpuState *s) {
  * track that is not mono returns NOT_MONO; the public reference keeps the
  * data in that case, but its stereo-to-mono output is not modelled here, so
  * the HLE refuses before touching the context. */
-static uint32_t atrac_set_existing(uint32_t id, uint32_t buf, uint32_t readSize,
-                                   uint32_t bufSize, int mono, const char *call) {
+static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t readSize,
+                                        uint32_t bufSize, int mono, const char *call) {
     Atrac *a = atrac_of(id);
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
@@ -876,11 +920,17 @@ static uint32_t atrac_set_existing(uint32_t id, uint32_t buf, uint32_t readSize,
      * context that already held data is UNMEASURED. */
     if (!atrac_set_track(a, buf, readSize, bufSize, &refusal))
         return refusal ? refusal : ATRAC_ERROR_UNKNOWN_FORMAT;
+    a->outputChannels = mono ? 1 : 2;
     atrac_ensure_decoder(a);
     if (a->codecType == ATRAC_CODEC_AT3 && !a->dec_at3)
         return ATRAC_ERROR_UNKNOWN_FORMAT;
     atrac_log_setdata(a, call);
     return 0;
+}
+static uint32_t atrac_set_existing(uint32_t id, uint32_t buf, uint32_t readSize,
+                                   uint32_t bufSize, int mono, const char *call) {
+    return atrac_log_set_refusal(atrac_set_existing_body(id, buf, readSize, bufSize, mono, call),
+                                 call, buf, readSize, bufSize);
 }
 /* sceAtracSetDataAndGetID(buf, bufSize) */
 static uint32_t h_AtracSetDataAndGetID(CpuState *s) {
@@ -1006,6 +1056,20 @@ int sr_hle_test_atrac_second_buffer(uint32_t id, uint32_t *addr, uint32_t *size)
  *  -1  permanent failure (no decoder, or the frame failed to decode).
  * A -1 is a visible gap: the caller returns an error code instead of
  * fabricating PCM (no fake audio). */
+/* The channels sceAtracDecodeData writes. A track set by a MOut call (mono tracks only here)
+ * is written mono; every other call's track is written as stereo, a mono track's samples on
+ * both channels. PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
+ * 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 (GPL-2.0-or-later), Core/HLE/sceAtrac.cpp: every
+ * SetData / SetHalfwayBuffer form passes 2 output channels and only the sceAtracSetMOut* forms
+ * pass 1; Core/HLE/AtracCtx2.cpp (Atrac2::SetData, Atrac2::DecodeInternal) decodes to that
+ * count, and Core/HW/Atrac3Standalone.cpp (Atrac3Audio::Decode) writes a mono frame's samples
+ * to both channels. The first such decode is logged once per run. Writing a mono track mono
+ * hands a game that plays the buffer as stereo half the samples it expects: the voice sounds
+ * an octave high at twice the speed.  Mega Man: Maverick Hunter X (ULUS10068) imports only
+ * sceAtracSetDataAndGetID and carries hundreds of mono ATRAC3plus tracks beside its stereo music. */
+static int atrac_output_channels(const Atrac *a) {
+    return a->outputChannels == 1 && a->channels == 1 ? 1 : (a->channels == 1 ? 2 : a->channels);
+}
 static unsigned s_atrac_prime_decodes;   /* frame-0 priming decodes (#1096) */
 /* How long sceAtracDecodeData keeps its caller waiting after a call that returned samples.
  * MEASURED on a PSP-3000 (6.61, probe at3-decode, two boots, 48 calls): a plain AT3 track,
@@ -1092,16 +1156,35 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
         return -1;
     }
     /* Whole-span preflight before the bulk guest write (AGENTS.md guest-memory
-     * hardening): the complete channels*kept*2 writable span must be valid, and
-     * a rejected output address must not leave partial PCM behind. */
+     * hardening): the complete outputChannels*kept*2 writable span must be valid,
+     * and a rejected output address must not leave partial PCM behind. */
     int kept = n - skip;
+    const int out_ch = atrac_output_channels(a);
     const int16_t *pcm = a->host_pcm + skip * a->channels;
-    if (out && !sr_guest_span_writable(out, (uint32_t)kept * (uint32_t)a->channels * 2u))
+    if (out && !sr_guest_span_writable(out, (uint32_t)kept * (uint32_t)out_ch * 2u))
         return -1;
-    /* host_pcm is already interleaved channels*n s16 (PR-A contract). */
-    if (out)
-        for (int i = 0; i < kept * a->channels; i++)
-            MEM_W16(out + (uint32_t)i * 2u, (uint16_t)pcm[i]);
+    /* host_pcm is already interleaved channels*n s16 (PR-A contract). A mono track set
+     * without a MOut call is written as stereo, each sample on both channels
+     * (atrac_output_channels). */
+    if (out) {
+        if (out_ch == a->channels) {
+            for (int i = 0; i < kept * a->channels; i++)
+                MEM_W16(out + (uint32_t)i * 2u, (uint16_t)pcm[i]);
+        } else {
+            static int noted;
+            if (!noted) {
+                noted = 1;
+                fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceAtracDecodeData writes "
+                                "mono ID %u as stereo, each sample on both channels (hrydgard/ppsspp "
+                                "22ceb12c0afa, Core/HLE/AtracCtx2.cpp, Core/HW/Atrac3Standalone.cpp)\n",
+                        (unsigned)(a - s_atrac));
+            }
+            for (int i = 0; i < kept; i++) {
+                MEM_W16(out + (uint32_t)i * 4u, (uint16_t)pcm[i]);
+                MEM_W16(out + (uint32_t)i * 4u + 2u, (uint16_t)pcm[i]);
+            }
+        }
+    }
     if (audio_stat_on()) {
         int pk = 0;
         for (int i = 0; i < kept * a->channels; i++) {
@@ -1127,10 +1210,12 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
  *     returns 1024 samples, identical whatever d is;
  *   1 <= d <= 954: sceAtracSetData accepts the track, but every DecodeData returns 0x80630002 with
  *     0 samples and consumes nothing;
- *   d >= 1855: refused by sceAtracSetData (atrac_parse_track).
+ *   d >= 1855: refused by sceAtracSetData when the samples then run past the data chunk, and
+ *     always from 1979, where d + 69 reaches two frames (atrac_parse_track); a 1855 .. 1978
+ *     track they fit is accepted and keeps the length rule (INFERRED, #3703), so the drop below
+ *     never wraps past one frame.
  * 1798 .. 1854 is not measured: the same length rule is applied and ATRAC3_NOT_MEASURED is reported
  * once.  A 12-byte fact chunk is not measured either and keeps the complete decoder frame. */
-#define ATRAC3_FIRST_FRAME_DECODER_DELAY 69u
 #define ATRAC3_FIRST_FRAME_MIN_DELAY 955u        /* smallest nonzero delay the first decode accepts */
 #define ATRAC3_FIRST_FRAME_MEASURED_MAX 1797u    /* largest delay measured on the accepted side */
 /* The leading samples of the first decoded frame the delay word names, whether or not the first
@@ -1381,15 +1466,14 @@ static uint32_t h_AtracGetChannel(CpuState *s) {
 }
 /* sceAtracGetOutputChannel(id, *outChannels): the channel count of the PCM DecodeData writes.
  * Public behaviour reference: the PSPSDK ATRAC3+ interface and PPSSPP Core/HLE/sceAtrac.cpp.
- * DecodeData here interleaves the track's own channels (atrac_decode_frame writes
- * a->channels samples per frame position), so that is the honest answer: 2 for a stereo track,
- * 1 for the mono track the MOut calls take. A PSP's stereo output of a mono track set without
- * the MOut calls is not modeled, and this answer and the PCM stay consistent with each other
- * (#286). Errors reuse the neighbouring Atrac codes. */
+ * The answer is what atrac_decode_frame writes (atrac_output_channels): 1 for the mono track a
+ * MOut call set, 2 otherwise, a mono track set by any other call included, so this answer and
+ * the PCM stay consistent with each other. An ID with no track yet answers 0. Errors reuse the
+ * neighbouring Atrac codes. */
 static uint32_t h_AtracGetOutputChannel(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;   /* ILLEGAL_ADDR */
-    MEM_W32(A1, (uint32_t)(a->channels < 0 ? 0 : a->channels));
+    MEM_W32(A1, (uint32_t)(a->channels <= 0 ? 0 : atrac_output_channels(a)));
     return 0;
 }
 /* sceAtracGetBitrate(id, *outBitrate): stream bitrate in kbps. Public
