@@ -538,8 +538,15 @@ gate runs in exactly one part with the command it had in the serial job:
   merge groups and manual runs skip it, so their time is unchanged.
 - `gpu`: the GPU selftests on lavapipe: the snapshot sync selftest, the lavapipe check and the
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
-  and mip chain selftests and their mutants, the FSR 3 pass selftest and frame generation's
-  refusal. It reproduces the embedded
+  and mip chain selftests and their mutants, the utility dialog renderer selftest
+  (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
+  refusal. The OpenGL presenter test (#3612) uses the pinned SDL3 offscreen driver and Mesa llvmpipe.
+  It runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
+  Changes to those test modules route the native matrix on a full pull request run. The step
+  requires both the `API desktop-gl-3.3-core` and `API gles-3.0` lines to report llvmpipe,
+  six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
+  renderer or any unittest skip fails this part and therefore `CI required`.
+  It reproduces the embedded
   SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
   GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
   (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
@@ -804,7 +811,8 @@ fixture title configurations.
 Most Linux jobs run on Ubuntu 26.04. The `native_tools` job stays on Ubuntu 24.04 because its
 translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
 archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
-SDL3 from its pinned 3.4.20 release commit with X11 and Vulkan enabled, and SDL3_ttf 3.2.2 from upstream commit
+SDL3 from its pinned 3.4.20 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
+and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
 and commits, the SDL3 pin where applicable, the gcc and cmake versions, and the workflow file
@@ -812,7 +820,8 @@ hash. A cache hit skips the build while the pkg-config and runtime feature check
 SDL3_ttf build asserts that CMake selected vendored FreeType and HarfBuzz; a runtime probe prints
 their versions and fails if either backend is unavailable. The job installs Mesa's Vulkan drivers, Vulkan tools,
 the Khronos validation layer, Xvfb, and the X11/XTest development libraries needed by the pinned
-SDL3 build. `vulkaninfo --summary` selects the lavapipe ICD and must list llvmpipe. The
+SDL3 build. It also installs the EGL, OpenGL and OpenGL ES development packages and the Mesa EGL
+and DRI runtimes. `vulkaninfo --summary` selects the lavapipe ICD and must list llvmpipe. The
 `gpu-capture-selftest` runs through Xvfb with SDL's X11 driver and the validation layer. Its
 terminal present-fault cases each get a fresh process, because the renderer must not reuse a
 device after a terminal failure; an exit 77 skip fails the gate. A separate step runs
@@ -1496,6 +1505,7 @@ whenever their jobs run; neither can change a gate's result.
     the FSR 3 and GLSL shader reproductions.
   - Sanitizer builds: the parser mutation fuzzers under ASan and UBSan (`fuzz-parsers`), whose
     harness `native-core-tests` measures.
+  - The OpenGL presenter test, whose Python harness compiles the presenter in a temporary directory.
   - End-to-end routes: the CMake player build, test and smokes, the showcase, the installed
     player smoke, the profile-zero route, and the codegen gates (run_elf, the MIPS
     microtests, their golden traces and the framebuffer parity checks).

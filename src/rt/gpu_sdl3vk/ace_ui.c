@@ -765,6 +765,12 @@ void ace_ui_viewport(const AceUiFrame *f, NkUiViewport *vp) {
     vp->min_logical_h = ACE_UI_MIN_LOGICAL_H;
 }
 
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* Omit only the confirmation panel, while the real renderer still draws the scrim. */
+static int s_test_scrim_only;
+void ace_ui_test_scrim_only(int enabled) { s_test_scrim_only = enabled; }
+#endif
+
 void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
     if (!ui || !f) return;
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -879,6 +885,9 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
             dialog_layout(ui, theme, f->dialog, NULL, scale.logical_w, f->high_contrast);
         } else if (f->save_list->status == SAVELIST_OVERLAY_CONFIRM) {
             const SaveListOverlay *l = f->save_list;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+            if (!s_test_scrim_only)
+#endif
             dialog_layout(ui, theme, &l->confirm, save_list_title(&l->rows[l->cursor]),
                           scale.logical_w, f->high_contrast);
         } else {
@@ -1112,7 +1121,35 @@ void ace_ui_destroy(AceUi *ui) {
     free(ui);
 }
 
-int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
+/* What a present must draw to count as showing the open dialog (#3507). A message dialog or a
+ * save list counts when its panel draws. A save list's Overwrite or Delete question unlocks a
+ * destructive Yes, so it counts only when the person could read it: the save it is about, every
+ * line of the question and the Yes and No labels, each drawn whole (nk_ui_vk_prepare_tracked: no
+ * character left out by a glyph that could not be rasterised). The scrim, the panel and the
+ * hint cannot answer for it. */
+#if ACE_UI_DIALOG_LINES - 1 > NK_UI_VK_TRACK_MAX || NK_UI_VK_TRACK_MAX < 4
+#error "a question's lines and labels must fit one NkUiVkTrack"
+#endif
+static void dialog_track(const AceUiFrame *f, NkUiVkTrack *track) {
+    memset(track, 0, sizeof(*track));
+    if (dialog_open(f)) {
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG;
+    } else if (save_list_open(f) && f->save_list->status == SAVELIST_OVERLAY_CONFIRM) {
+        const MsgDialogOverlay *q = &f->save_list->confirm;
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG_HEAD;
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG_TEXT;
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 1u;
+        if (q->yesno) track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 3u;
+        /* The lines after the first are drawn when the question wraps onto them. */
+        for (NkUiId line = 1; line < ACE_UI_DIALOG_LINES; line++)
+            track->optional[track->optional_count++] = ACE_UI_ID_DIALOG_TEXT + line;
+    } else if (save_list_open(f)) {
+        track->required[track->required_count++] = ACE_UI_ID_SAVE_LIST;
+    }
+}
+
+int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dialog_drawn) {
+    if (dialog_drawn) *dialog_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
     if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
     if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
@@ -1134,15 +1171,19 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
     const NkUiDrawList *list = nk_ui_end(ui->ui);
     if (!list) return 0;
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
-    if (!nk_ui_vk_prepare(ui->vk, list, cmd, t->frame_slot)) return 0;
+    NkUiVkTrack track;
+    dialog_track(f, &track);
+    if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, &track)) return 0;
     VkRenderPassBeginInfo rbi;
     memset(&rbi, 0, sizeof(rbi));
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = ui->pass;
     rbi.framebuffer = ui->fbs[t->image_index];
     rbi.renderArea.extent = t->extent;
+    NkUiVkDrawResult result;
     ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    int drew = nk_ui_vk_render(ui->vk, list, cmd, t->extent.width, t->extent.height) ? 1 : 0;
+    nk_ui_vk_render_tracked(ui->vk, list, cmd, t->extent.width, t->extent.height, &result);
     ui->CmdEndRenderPass(t->cmd);
-    return drew;
+    if (dialog_drawn) *dialog_drawn = result.tracked;
+    return result.any;
 }

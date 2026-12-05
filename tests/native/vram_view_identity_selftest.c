@@ -22,7 +22,7 @@
  * into the middle of a pixel, a byte store), draws T1 as a texture into T2, presents T2 with a
  * capture armed, then stores into T2 from the CPU. A run writes a digest of every presented
  * frame, the lists' return codes, and at the end all of guest VRAM (0x04000000-0x04200000) and
- * all of the harness's guest RAM (0x08000000-0x0C000000) as a guest read sees them (through
+ * all of the harness's guest RAM (starting at 0x08000000) as a guest read sees them (through
  * sr_guest_copy_in) and the GE state. The digest does not cover timing: there is no
  * scheduler, VBLANK counter, timer, audio or perf counter in this harness, so a viewer that
  * changed one of those would not show here.
@@ -132,7 +132,7 @@ uint32_t sr_get_ge_status(void) { return 0; }
 #define VRAM_BASE 0x04000000u
 #define VRAM_END  0x04200000u
 #define RAM_BASE  0x08000000u
-#define RAM_END   0x0C000000u
+#define RAM_END   (RAM_BASE + SR_GUEST_RAM_SIZE)
 
 /* Through-mode vertex types: colour 8888 + float position, and float UV + float position. */
 #define VT_COLOR ((7u << 2) | (3u << 7) | (1u << 23))
@@ -560,9 +560,13 @@ int main(int argc, char **argv) {
     if (snprintf(capture_path, sizeof(capture_path), "%s.frame.ppm",
                  write_path ? write_path : check_path) >= (int)sizeof(capture_path))
         goto usage;
-    uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
+    uint8_t *arena = (uint8_t *)calloc(SR_GUEST_ARENA_SIZE, 1);
     if (!arena) return 2;
-    g_mem = arena + 0x08000000u;
+#ifdef SR_LITE_COMPACT_MEMORY
+    g_mem = arena;
+#else
+    g_mem = arena + SR_RAM_BASE;
+#endif
     sr_perf_init();
     if (!sdl3vk_init("Nakagawa VRAM view identity selftest") || !gegpu_init()) {
         fprintf(stderr, "vram view identity: SKIP (Vulkan initialization unavailable)\n");

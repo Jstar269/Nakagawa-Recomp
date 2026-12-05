@@ -217,7 +217,7 @@ static const char *const SAVE_FILES[] = { "DATA.BIN", "PARAM.SFO", "ICON0.PNG" }
 
 /* The hostile cases only exist for a build that HAS a backend. The
  * force-unsupported build compiles the fail-closed contract instead. */
-#ifndef SR_CD_FORCE_UNSUPPORTED_BACKEND
+#if !defined(SR_CD_FORCE_UNSUPPORTED_BACKEND) && !defined(SR_CD_BACKEND_3DS)
 
 /* Make a directory symlink / junction. Returns 0 when the host will not create
  * one (a Windows session without the privilege); the caller then skips the
@@ -1459,7 +1459,7 @@ int main(void) {
 
     if (!make_sandbox()) { fprintf(stderr, "cannot create sandbox\n"); return 2; }
 
-#if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND)
+#if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND) || defined(SR_CD_BACKEND_3DS)
     /* Unsupported-host contract: every entry point refuses and nothing is
      * destroyed. No pathname fallback exists to fall back to. */
     {
@@ -1468,6 +1468,14 @@ int main(void) {
               "fixture t_unsup");
         sr_cd_root r;
         CHECK_ST(sr_cd_root_open(root, &r), SR_CD_UNSUPPORTED_HOST);
+#ifdef SR_CD_BACKEND_3DS
+        FILE *stream = NULL;
+        char relative[64];
+        CHECK_ST(sr_cd_ms0_guest_relpath("ms0:/PSP/test", relative, sizeof(relative)), SR_CD_UNSUPPORTED_HOST);
+        CHECK_ST(sr_cd_ms0_guest_relpath("ms0:/../test", relative, sizeof(relative)), SR_CD_INVALID_PATH);
+        CHECK_ST(sr_cd_open_file(&r, "PSP/SAVEDATA", "test", SR_CD_FILE_WRITE_TRUNCATE, &stream), SR_CD_UNSUPPORTED_HOST);
+        CHECK(stream == NULL, "3DS contained writes must return no stream");
+#endif
         CHECK_ST(sr_cd_delete_leaf(&r, "PSP/SAVEDATA/ULUS00001DATA", "DATA.BIN"),
                  SR_CD_UNSUPPORTED_HOST);
         CHECK_ST(sr_cd_delete_dir_shallow(&r, "PSP/SAVEDATA/ULUS00001DATA"),

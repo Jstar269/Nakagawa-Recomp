@@ -206,6 +206,56 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    def test_runtime_vfpu_tables_are_staged_at_the_app_working_directory(self) -> None:
+        """The default APK (no -Pnk.demos) must carry assets/vfpu: the launcher sets
+        PSP_VFPU_TABLES=assets/vfpu and TitleActivity runs from the files folder. A Gradle Sync
+        skips a missing source, so the folder, the live staging line and the require guard
+        are each pinned, and a commented or nested line does not count."""
+        gradle = (ANDROID / "app/build.gradle.kts").read_text(encoding="utf-8")
+
+        def code_lines(text: str) -> list[str]:
+            text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+            return [re.sub(r"//.*", "", line).strip() for line in text.splitlines()]
+
+        def top_level(lines: list[str], depth_at_top: int) -> list[str]:
+            """The lines that start at brace depth depth_at_top of the given lines."""
+            found, depth = [], 0
+            for line in lines:
+                if depth == depth_at_top:
+                    found.append(line)
+                depth += line.count("{") - line.count("}")
+            return found
+
+        script = code_lines(gradle)
+        self.assertIn('val vfpuTables = File(repoRoot, "assets/vfpu")', top_level(script, 0))
+        self.assertTrue(
+            any(line.startswith('require(File(vfpuTables, "PROVENANCE.json").isFile)')
+                for line in top_level(script, 0)),
+            "build.gradle.kts must fail the configuration when assets/vfpu is missing",
+        )
+        opener = 'val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {'
+        self.assertIn(opener, script)
+        body: list[str] = []
+        depth = 1
+        for line in script[script.index(opener) + 1:]:
+            if depth <= 0:
+                break
+            body.append(line)
+            depth += line.count("{") - line.count("}")
+        self.assertIn('from(vfpuTables) { into("app/assets/vfpu") }', top_level(body, 0),
+                      "the VFPU tables must be staged at the task's top level, for every build")
+
+        vfpu = ROOT / "assets" / "vfpu"
+        self.assertTrue(vfpu.is_dir(), "assets/vfpu is missing from the repository")
+        provenance = json.loads((vfpu / "PROVENANCE.json").read_text(encoding="utf-8"))
+        listed = sorted(entry["path"] for entry in provenance["files"])
+        self.assertTrue(listed, "assets/vfpu/PROVENANCE.json lists no table")
+        for name in listed:
+            self.assertTrue((vfpu / name).is_file(), f"assets/vfpu lacks {name}")
+
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('"PSP_VFPU_TABLES=assets%cvfpu"', launch)
+
     def test_sdl_pins_match_hosted_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")

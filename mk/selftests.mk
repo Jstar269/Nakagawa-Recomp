@@ -8,6 +8,64 @@
 # Split out of the root Makefile (#1531), text unchanged: the native runtime self-tests and the native-core-tests aggregate.
 # The root Makefile includes it where the text used to be, so evaluation order is unchanged.
 
+# NK_HEADLESS_SDL3=1 -- run the selftests below on a POSIX host that has no SDL3 installed (a
+# container or a cloud agent, where their results were otherwise NOT_RUN). They open no window
+# and touch no GPU or audio device; they use only SDL3's mutexes, conditions, semaphores,
+# threads, atomics and clock. tests/native/sdl3_headless.{h,c} declare and implement that part
+# on pthreads; the switch puts the header behind the <SDL3/...> names those sources include and
+# links the shim in place of -lSDL3 (its functions are weak, so a selftest's own SDL_GetTicksNS
+# still wins, as it does over the shared library), and drops -lvulkan, which none of them uses.
+# tests/native/sdl3_headless_selftest.c checks the shim's SDL3 contracts before any of them runs.
+# It is opt-in and changes nothing unless set: no other target, and no build with a real SDL3,
+# ever sees the shim. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, and
+# off POSIX, and beside a clean goal, which skips build discovery (Makefile), so the check below
+# could not see an installed SDL3. Without the switch only the two stand-in targets exist, and
+# each stops with an error naming the switch, so neither reports success having built nothing
+# (the public target catalog lists both); no other target, variable or flag changes. A Python
+# test covers the refusals and runs the stand-in's own selftest.
+# A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
+# which links the presenter) is not in the list and still needs SDL3.
+ifeq ($(NK_HEADLESS_SDL3),1)
+NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
+                            vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
+                            dispatch-isolation-selftest-one
+ifneq ($(NK_TARGET_OS),posix)
+$(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
+endif
+ifeq ($(NK_REQUIRE_SDL3),1)
+$(error NK_HEADLESS_SDL3=1 and NK_REQUIRE_SDL3=1 contradict each other: the first stands in for SDL3, the second requires it)
+endif
+ifneq ($(and $(filter clean distclean clean-preview,$(MAKECMDGOALS)),$(filter-out clean distclean clean-preview,$(MAKECMDGOALS))),)
+$(error NK_HEADLESS_SDL3=1 is refused beside a clean goal, which skips the build discovery that checks for SDL3; run the clean goal on its own first)
+endif
+ifneq ($(and $(filter-out none,$(SDL3_PROVIDER)),$(if $(strip $(SDL3_ERROR)),,yes)),)
+$(error NK_HEADLESS_SDL3=1 is refused: build discovery found SDL3 ($(SDL3_PROVIDER) $(SDL3_VERSION)), and a build with SDL3 uses it; drop NK_HEADLESS_SDL3)
+endif
+NK_HEADLESS_SDL3_DIR := $(BUILD_ROOT)/sdl3-headless
+NK_HEADLESS_SDL3_HEADERS := SDL.h SDL_atomic.h SDL_error.h SDL_mutex.h SDL_stdinc.h SDL_thread.h SDL_timer.h SDL_video.h
+$(NK_HEADLESS_SDL3_TARGETS): override CFLAGS += -I$(NK_HEADLESS_SDL3_DIR)/include
+$(NK_HEADLESS_SDL3_TARGETS): LIBS = $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread $(POSIX_RUNTIME_LIBS)
+$(NK_HEADLESS_SDL3_TARGETS): sdl3-headless-selftest
+.PHONY: sdl3-headless-shim sdl3-headless-selftest
+# Each forwarding header names the shim by its absolute path, so it resolves from any BUILD_ROOT.
+sdl3-headless-shim: tests/native/sdl3_headless.h tests/native/sdl3_headless.c
+	$(NK_REQUIRE_POSIX_SHELL)
+	@$(call nk_mkdir,$(NK_HEADLESS_SDL3_DIR)/include/SDL3)
+	@for h in $(NK_HEADLESS_SDL3_HEADERS); do \
+		printf '#include "%s"\n' "$(abspath tests/native/sdl3_headless.h)" > "$(NK_HEADLESS_SDL3_DIR)/include/SDL3/$$h" || exit 1; \
+	done
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c tests/native/sdl3_headless.c -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+	$(AR) rcs $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+# The stand-in's own contract check; each headless selftest above runs it first.
+sdl3-headless-selftest: sdl3-headless-shim tests/native/sdl3_headless_selftest.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(NK_HEADLESS_SDL3_DIR)/include -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe \
+		tests/native/sdl3_headless_selftest.c $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread
+	$(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe
+else
+sdl3-headless-shim sdl3-headless-selftest:
+	$(error $@ needs NK_HEADLESS_SDL3=1, on a POSIX host without SDL3; a build with SDL3 needs no stand-in)
+endif
+
 # One configuration of the matrix. SCHED_SELFTEST_CONFIG names the flavour; the title
 # configuration is generated fresh into build/<game>/title-config/<flavour>/.
 SCHED_SELFTEST_CONFIG ?= generic
@@ -391,7 +449,7 @@ msgdialog-overlay-selftest:
 # with no window, no SDL and no game data.
 native-core-tests: dialog-ui-selftest
 dialog-ui-selftest:
-	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -DSR_DIALOG_UI_SELFTEST -Isrc/rt \
 		-o $(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT) \
 		tests/native/dialog_ui_selftest.c src/rt/dialog_ui.c src/rt/msgdialog_overlay.c
 	$(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT)
@@ -883,13 +941,35 @@ audio-resampler-bench:
 	$(BUILD_DIR)/audio_resampler_bench$(EXE_EXT)
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 75 warnings without it (#735 item 9).
+HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_thread_selftest.exe
+
+# Exercise real SDL events, the GUI's dialog pass and present completion, and guest
+# savedata Updates in one process. Only this variant links the window and Ace UI.
+HLE_DIALOG_RENDER_SOURCES = $(filter-out src/rt/fbcap_policy.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c src/core/nk_shared_helpers.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC),$(SDL3VK_SRCS)) \
+	src/rt/gpu_sdl3vk/ace_ui.c $(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c \
+	src/rt/overlay/overlay_host.c
+
+$(BUILD_DIR)/gui_dialog_render_selftest.o: src/rt/gui.c src/rt/gpu_sdl3vk/ace_ui.h src/rt/gpu_sdl3vk/sdl3vk.h src/rt/dialog_ui.h
+	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_GUI_DIALOG_RENDER_SELFTEST \
+		-ffunction-sections -fdata-sections -Wno-unused-function -Wno-unused-variable -c $< -o $@
+
+.PHONY: hle-dialog-render-selftest
+hle-dialog-render-selftest: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
+hle-dialog-render-selftest: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
+hle-dialog-render-selftest: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
+hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread-selftest-build
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
+	done
+
 hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) \
+	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
 		$(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
-		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(BUILD_DIR)/hle_thread_selftest.exe \
-		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) \
+		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
@@ -897,15 +977,31 @@ hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HE
 hle-thread-selftest: hle-thread-selftest-build
 	$(BUILD_DIR)/hle_thread_selftest.exe
 
+# hle-thread-compact-selftest -- the same fixture in Lite's compact 32 MiB layout (#3492). It
+# builds under a build root of its own, because LITE_COMPACT_MEMORY changes every runtime object,
+# runs the whole fixture, then the two modes only that layout compiles: where the user partition
+# starts and ends (--compact-partition-bounds) and the exit dumps of the scratchpad and swizzled
+# VRAM windows (--compact-exit-dump). hle-title-selftest runs it, so hosted Linux does too.
+HLE_COMPACT_BUILD_ROOT = $(BUILD_ROOT)/lite-compact
+HLE_COMPACT_BUILD_DIR = $(HLE_COMPACT_BUILD_ROOT)/$(GAME_NAME)
+hle-thread-compact-selftest:
+	$(MAKE) --no-print-directory LITE_COMPACT_MEMORY=1 BUILD_ROOT=$(HLE_COMPACT_BUILD_ROOT) \
+		BUILD_DIR=$(HLE_COMPACT_BUILD_DIR) hle-thread-selftest-build
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-partition-bounds
+	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-exit-dump
+
 aot-return-boundary-thread-selftest:
 	$(MAKE) --no-print-directory hle-thread-selftest-build HLE_AOT_BOUNDARY_SELFTEST=1
 	$(BUILD_DIR)/hle_thread_selftest.exe --aot-return-boundary
 	$(BUILD_DIR)/hle_thread_selftest.exe --resume-describe
 
 # hle-title-selftest — run the same production-HLE executable against the generic
-# profile and both public fixture profiles. The optional configured profile is
-# invoked by tools/test_hle_title_config_behavior.py with a temporary synthetic
-# manifest; no title-specific fixture is committed merely to make this gate pass.
+# profile and both public fixture profiles, then the fixture in Lite's compact layout,
+# its other build-time configuration (hle-thread-compact-selftest). The optional
+# configured profile is invoked by tools/test_hle_title_config_behavior.py with a
+# temporary synthetic manifest; no title-specific fixture is committed merely to make
+# this gate pass.
 HLE_TITLE_SELFTEST_CONFIGS := generic fixture-a fixture-b
 HLE_TITLE_SELFTEST_MANIFEST_generic :=
 HLE_TITLE_SELFTEST_MANIFEST_fixture-a := assets/titles/pspdev-phase5.json
@@ -921,6 +1017,7 @@ hle-title-selftest:
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
+	$(MAKE) --no-print-directory hle-thread-compact-selftest
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
 hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
