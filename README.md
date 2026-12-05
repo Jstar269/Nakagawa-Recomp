@@ -74,9 +74,9 @@ adapted from or modeled on its code ([credits](CREDITS.md)). Nakagawa takes a di
 
 - **A native Windows program per game.** The game's code is translated once, before you play, so a package can
   change the game's own code when it is built.
-- **60 FPS game logic.** Ace, an opt-in mode, adds one such package: the game's own logic updates 60 times a second
-  instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It ships for Hot Shots
-  Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes are unchanged
+- **60 FPS game logic.** Ace, an opt-in mode, adds a package that targets 60 updates per second for the game's own
+  logic and adjusts selected timing values for that target. It ships for Hot Shots Tennis, short of a steady
+  60, and as Experimental for LittleBigPlanet
   ([what was measured](docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
 - **Control parts in Ace.** Two opt-in parts, both off by default: Late pad sampling can read the controller later
   in a 60 FPS update, when there is time before the next frame, so a press can reach the screen sooner, and Stick
@@ -129,13 +129,12 @@ has screenshots of Enhanced mode.
 
 v0.0.4 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
-Smooth motion and Widescreen. **Ace** mode is Enhanced plus a game's own 60 FPS game logic: it ships for Hot Shots
-Tennis, and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose
-it, and Authentic and Enhanced are unchanged by it. In the development version (`main`), *PAC-MAN Championship
-Edition* plays a game in each of its six modes and *Super Stardust Portable* reaches gameplay on its first planet;
-fifteen more games have rows of their own in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). In an automated test
-of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay, some
-of those fifteen among them, though none of them is playable yet
+Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of 60 updates per second to
+Enhanced. It ships for Hot Shots Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only).
+Ace is off until you choose it. On tested development builds, *PAC-MAN Championship Edition* played a game in
+each of its six modes and *Super Stardust Portable* reached gameplay on its first planet.
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) lists other titles and their test results. In an automated test
+of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay
 ([how they were counted](docs/COMPATIBILITY.md#a-scripted-input-test-november-2026); the
 [showcase video](https://youtu.be/mddOVOH1U6g) shows 16). Other games are untested, or have had only a first
 launch with no input: in the maintainer's whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of
@@ -236,8 +235,8 @@ which has the full detail for every game and every part of the PSP. To report ho
 Nakagawa translates the game's machine code into C ahead of time and compiles it together with a runtime that stands
 in for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
-- Every game has two play modes. **Authentic** plays it as released and is the default. **Enhanced** adds options
-  any game can turn on, such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
+- **Authentic** is the default play mode. **Enhanced** offers options
+  such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
   scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
 - When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
   always: some games end without naming a cause, and some keep running on a black screen.
