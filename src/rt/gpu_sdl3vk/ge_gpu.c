@@ -942,7 +942,8 @@ static uint32_t s_ssaa_test_dim = 0;
 /* gegpu_selftest_init_fail: gegpu_init fails at its last step that can fail. */
 static int s_selftest_init_fail = 0;
 static int s_selftest_pipeline_create_fail = 0;   /* fail the next pipeline creation */
-/* tex-make-fail: the next image memory allocation fails, as vkAllocateMemory out of memory. */
+/* tex-make-fail, target-image-fail: this many of the next image memory allocations fail, as
+ * vkAllocateMemory out of memory. */
 static int s_selftest_alloc_fail = 0;
 #endif
 static int s_twin_unavailable = 0;         /* asked for and allowed, but this GPU refused it at init */
@@ -1059,6 +1060,15 @@ static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
 static unsigned long s_cnt_target_failed = 0;      /* primitives handed to ge.c because begin_target failed */
+/* Images that could not be made (make_image_quiet): every try, counted for the exit line (#3783).
+ * Each primitive at a render target or depth surface without an image tries again, so each of
+ * those is said once, by its VRAM offset (target_image_failed), and any other image's failure
+ * once. */
+static unsigned long s_cnt_image_failed = 0;
+#define IMAGE_FAILED_SAID 32
+static uint32_t s_image_failed_said[IMAGE_FAILED_SAID];   /* surfaces said: depth << 24 | VRAM offset */
+static int s_image_failed_said_n = 0;
+static int s_image_failed_said_other = 0;                 /* an image of another kind was said */
 /* Primitives handed to ge.c because their scissor reaches past the rows a target near the end of
  * VRAM holds (target_rows_cover_scissor): a choice, not a failure, so counted apart. */
 static unsigned long s_cnt_past_vram_end = 0;
@@ -1236,31 +1246,43 @@ static int make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bu
     return 1;
 }
 
-static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat fmt,
-                             VkImageUsageFlags usage, VkImage *img, VkDeviceMemory *mem) {
+/* Why make_image_quiet failed: the call that failed and its result. */
+typedef struct { const char *call; VkResult vr; } ImageFail;
+
+/* An image with memory of its own, bound. A failure frees what was made, leaves no handle behind
+ * (a failed vkAllocateMemory's output is undefined, so it is never freed) and says nothing: its
+ * caller says it from `fail` (make_image_levels, target_image_failed) and counts it. */
+static int make_image_quiet(uint32_t w, uint32_t h, uint32_t levels, VkFormat fmt, VkImageUsageFlags usage,
+                            VkImage *img, VkDeviceMemory *mem, ImageFail *fail) {
     VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt;
     ici.extent.width = w; ici.extent.height = h; ici.extent.depth = 1;
     ici.mipLevels = levels; ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VKC(vkCreateImage(s_dev, &ici, NULL, img));
+    const VkResult vr_create = vkCreateImage(s_dev, &ici, NULL, img);
+    if (vr_create != VK_SUCCESS) {
+        *img = VK_NULL_HANDLE;
+        *mem = VK_NULL_HANDLE;
+        fail->call = "vkCreateImage";
+        fail->vr = vr_create;
+        return 0;
+    }
     VkMemoryRequirements mr; vkGetImageMemoryRequirements(s_dev, *img, &mr);
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 #ifdef SR_GPU_COHERENCE_SELFTEST
-    const VkResult vr_alloc = s_selftest_alloc_fail ? (s_selftest_alloc_fail = 0, VK_ERROR_OUT_OF_DEVICE_MEMORY)
-                                                    : vkAllocateMemory(s_dev, &mai, NULL, mem);
+    const VkResult vr_alloc = s_selftest_alloc_fail > 0 ? (s_selftest_alloc_fail--, VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                                                        : vkAllocateMemory(s_dev, &mai, NULL, mem);
 #else
     const VkResult vr_alloc = vkAllocateMemory(s_dev, &mai, NULL, mem);
 #endif
-    /* A failure after the image is made frees what was made, and leaves no handle behind (a
-     * failed vkAllocateMemory's output is undefined, so it is never freed). */
     VkResult vr = vr_alloc;
     if (vr == VK_SUCCESS) vr = vkBindImageMemory(s_dev, *img, *mem, 0);
     if (vr != VK_SUCCESS) {
-        fprintf(stderr, "gegpu: an image's memory could not be allocated or bound: %d\n", (int)vr);
+        fail->call = vr_alloc != VK_SUCCESS ? "vkAllocateMemory" : "vkBindImageMemory";
+        fail->vr = vr;
         if (vr_alloc == VK_SUCCESS) vkFreeMemory(s_dev, *mem, NULL);
         vkDestroyImage(s_dev, *img, NULL);
         *img = VK_NULL_HANDLE;
@@ -1268,6 +1290,38 @@ static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat f
         return 0;
     }
     return 1;
+}
+
+/* Any image but a render target's or a depth surface's (target_image_failed): its first failure
+ * is said, and every one is counted for the exit line (failures_line). */
+static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat fmt,
+                             VkImageUsageFlags usage, VkImage *img, VkDeviceMemory *mem) {
+    ImageFail fail;
+    if (make_image_quiet(w, h, levels, fmt, usage, img, mem, &fail)) return 1;
+    s_cnt_image_failed++;
+    if (!s_image_failed_said_other) {
+        s_image_failed_said_other = 1;
+        fprintf(stderr, "gegpu: an image could not be made (%ux%u): %s failed: %d (later failures are "
+                "counted)\n", w, h, fail.call, (int)fail.vr);
+    }
+    return 0;
+}
+
+/* The image of the render target (`depth` 0) or depth surface (`depth` 1) at VRAM offset `off`
+ * could not be made. Every primitive drawn at it tries again, up to twice (state_get, then its
+ * hook), each time it is handed to ge.c (target_failed_fallback): so each surface is said once,
+ * and every try is counted for the exit line. Past IMAGE_FAILED_SAID surfaces, new ones are
+ * counted only. */
+static void target_image_failed(int depth, uint32_t off, const ImageFail *fail) {
+    s_cnt_image_failed++;
+    const uint32_t key = (depth ? 1u << 24 : 0u) | off;
+    for (int i = 0; i < s_image_failed_said_n; i++)
+        if (s_image_failed_said[i] == key) return;
+    if (s_image_failed_said_n == IMAGE_FAILED_SAID) return;
+    s_image_failed_said[s_image_failed_said_n++] = key;
+    fprintf(stderr, "gegpu: the %s at VRAM offset 0x%06x has no %ux%u image: %s failed: %d (later tries for it "
+            "are counted)\n", depth ? "depth surface" : "render target", off, SCL_W, SCL_H, fail->call,
+            (int)fail->vr);
 }
 
 static int make_image(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
@@ -3712,17 +3766,17 @@ static void stats_emit(int final) {
 static void stats_tick(void) { stats_emit(0); }
 
 /* The exit line of the failures each said once and then counted (tex_get's full cache,
- * target_kept_unsynced, software_fallback_refused, target_failed_fallback), written to `buf`.
- * Returns 0, `buf` empty, when none happened. gegpu_shutdown prints it; gegpu_release clears
- * the counts, so a later gegpu_init says each first one again. */
+ * target_kept_unsynced, software_fallback_refused, target_failed_fallback, an image that could not
+ * be made), written to `buf`. Returns 0, `buf` empty, when none happened. gegpu_shutdown prints
+ * it; gegpu_release clears the counts, so a later gegpu_init says each first one again. */
 static int failures_line(char *buf, size_t cap) {
     buf[0] = '\0';
     if (!s_cnt_tex_evict_failed && !s_cnt_target_kept && !s_cnt_fallback_refused && !s_cnt_target_failed &&
-        !s_cnt_past_vram_end)
+        !s_cnt_past_vram_end && !s_cnt_image_failed)
         return 0;
     snprintf(buf, cap, "gegpu: failures: tex-evict=%lu target-kept=%lu fallback-refused=%lu target-failed=%lu "
-             "past-vram-end=%lu\n", s_cnt_tex_evict_failed, s_cnt_target_kept, s_cnt_fallback_refused,
-             s_cnt_target_failed, s_cnt_past_vram_end);
+             "past-vram-end=%lu image-failed=%lu\n", s_cnt_tex_evict_failed, s_cnt_target_kept,
+             s_cnt_fallback_refused, s_cnt_target_failed, s_cnt_past_vram_end, s_cnt_image_failed);
     return 1;
 }
 
@@ -4560,8 +4614,12 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         s_target_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                          (s_dst_interlock || SR_GPU_DSTREAD_MUTANT == 4 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
-        if (!make_image(SCL_W, SCL_H, VK_FORMAT_R8G8B8A8_UNORM, s_target_usage,
-                        &t->img, &t->mem)) { target_destroy(t); return NULL; }
+        ImageFail fail;
+        if (!make_image_quiet(SCL_W, SCL_H, 1u, VK_FORMAT_R8G8B8A8_UNORM, s_target_usage, &t->img, &t->mem, &fail)) {
+            target_image_failed(0, fba, &fail);
+            target_destroy(t);
+            return NULL;
+        }
         if (!make_view(t->img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &t->view)) {
             target_destroy(t); return NULL;
         }
@@ -4787,10 +4845,14 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
      * frees what was made, and no later lookup finds an unseeded image. The stride is set first,
      * as depth_from_cpu reads it. */
     d->zstride = zstride;
-    if (!make_image(SCL_W, SCL_H, s_depth_fmt,
-                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                    &d->img, &d->mem)) goto fail;
+    ImageFail made;
+    if (!make_image_quiet(SCL_W, SCL_H, 1u, s_depth_fmt,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          &d->img, &d->mem, &made)) {
+        target_image_failed(1, zba, &made);
+        goto fail;
+    }
     if (!make_view(d->img, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->view)) goto fail;
     d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (s_twin && !twin_depth_make(d)) { twin_depth_free(d); twin_off_for_run("a depth buffer's twin"); }
@@ -11684,7 +11746,8 @@ static void gegpu_release(void) {
     s_cnt_wide_present = s_cnt_wide_black = 0;
     /* gegpu_shutdown printed their exit line: a later gegpu_init says each first failure again. */
     s_cnt_tex_evict_failed = s_cnt_target_kept = s_cnt_fallback_refused = s_cnt_target_failed = 0;
-    s_cnt_past_vram_end = 0;
+    s_cnt_past_vram_end = s_cnt_image_failed = 0;
+    s_image_failed_said_n = s_image_failed_said_other = 0;
     wide_image_free(0);
     for (int i = 0; i < MAX_TGT; i++) target_destroy(&s_tgts[i]);
     depth_slots_release();

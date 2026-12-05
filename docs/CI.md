@@ -870,7 +870,10 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
-pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject. Six
+pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject.
+target-image-fail (#3783) then runs once more, under the validation layer (`--validation`): the case finds a Vulkan
+object left in a slot, but only the layer's count of objects left at device destroy finds an image a failed
+allocation did not free. Six
 mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
