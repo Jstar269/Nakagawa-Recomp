@@ -698,6 +698,22 @@ jar or scripts, as it keeps no other generated executable (#1100).
 `tools/test_public_ci_wiring.py` (`AndroidBuildWiringTests`) fails when the job's versions,
 the Gradle files and `ANDROID_DEVELOPMENT.md` disagree.
 
+The same job then compiles a real generated-C title for `aarch64-linux-android` (#3444, stage 1).
+It installs PSPDEV with the same step and lock as `native_tools`, builds the two source-owned
+showcase PRXs (`showcase.py build-prx`), and builds their packages with
+`showcase.py build --target android --prebuilt-prx-dir`, using the pinned NDK's
+`aarch64-linux-android29-clang` (the app's `minSdk`), the `libSDL3.so` from the APK it just built,
+and the SDL3 headers Gradle fetched. `python -m unittest tools.test_android_build.AndroidShowcaseBuildTests`
+then checks each package: its `lib<game>.so` is an AArch64 shared object that exports
+`nk_android_title_main`, needs nothing outside `libSDL3`, `libvulkan`, `libm`, `liblog`,
+`libandroid`, `libc` and `libdl`, and finds every strong undefined dynamic symbol in `libSDL3.so` or
+in the NDK's API 29 stub of a library it needs; its `completion-manifest.json` lists the library and
+its image with their digests. Of the weak undefined symbols, only `memfd_create` may stay
+unresolved: the loader binds it to zero, and the NDK's own `libclang_rt.builtins` only tests its
+address, to tell an API 29 device from API 30. Any other unresolved weak symbol fails the check. The step sets `NK_ANDROID_SHOWCASE_REQUIRED=1`, so a missing build fails instead of
+skipping. The packages are not kept and nothing runs them: this is compile and link evidence for
+two synthetic fixtures, not a device result.
+
 The full-tree pre-commit run retains the publication audit and the Betterleaks
 current-tree scan; the hook runs Betterleaks in directory mode over the files it
 is given (every tracked file under `--all-files`, the staged files at the commit

@@ -14,16 +14,22 @@ it shares with the desktop build are checked here, without an SDK:
 - the app asks for no permission at all (the product is offline, AGENTS.md section 5);
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
+
+`AndroidShowcaseBuildTests` checks real libraries instead: the showcase packages that hosted
+android_build compiles for aarch64-linux-android with the NDK Clang (#3444), or a local build
+named by its environment variables.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -1499,6 +1505,313 @@ int nk_shim_runtime_main(int argc, char **argv) {
 
 int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 """
+
+
+# #3444 stage 1: what a title library built by `showcase.py build --target android` must be.
+# The libraries it may need are the ones the Makefile links (-lSDL3 -lvulkan -lm -llog
+# -landroid) and the two the NDK Clang adds itself.
+ANDROID_TITLE_NEEDED = frozenset({"libSDL3.so", "libvulkan.so", "libm.so", "liblog.so", "libandroid.so",
+                                  "libc.so", "libdl.so"})
+ANDROID_TITLE_ENTRY = "nk_android_title_main"
+# Weak undefined symbols a title library may leave unresolved at its minSdk. Each is a probe
+# that only tests its own address: compiler-rt's AArch64 FMV resolver
+# (cpu_model/aarch64/fmv/android.inc) declares memfd_create weak and reads a null address as
+# "API below 30". Any other weak symbol the API 29 stubs do not provide would be a null call.
+ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED = frozenset({"memfd_create"})
+# Set by the hosted android_build job after it builds the showcase packages: there a missing
+# build or library folder fails instead of reporting NOT_RUN.
+ANDROID_SHOWCASE_REQUIRED = "NK_ANDROID_SHOWCASE_REQUIRED"
+# The `showcase.py build --target android` demos folder, the folder holding the libSDL3.so the
+# packages linked against (the Makefile's ANDROID_SDL3_LIBDIR), and the NDK's stub libraries for
+# the API level the packages target (<sysroot>/usr/lib/aarch64-linux-android/<api>).
+ANDROID_SHOWCASE_DEMO_ROOT = "NK_ANDROID_SHOWCASE_DEMO_ROOT"
+ANDROID_SDL3_LIBDIR = "ANDROID_SDL3_LIBDIR"
+ANDROID_NDK_STUB_DIR = "NK_ANDROID_NDK_STUB_DIR"
+
+_EM_AARCH64 = 183
+_ET_DYN = 3
+_SHT_DYNSYM, _SHT_DYNAMIC = 11, 6
+_DT_NEEDED = 1
+_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE = 1, 2, 10
+_STV_HIDDEN, _STV_INTERNAL = 2, 1
+
+
+class ElfDynamicInfo:
+    """The dynamic linking facts of one little-endian ELF64 shared object, read from its sections."""
+
+    def __init__(self, path: Path) -> None:
+        data = path.read_bytes()
+        if len(data) < 64 or data[:4] != b"\x7fELF":
+            raise ValueError(f"{path.name}: not an ELF file")
+        if data[4] != 2 or data[5] != 1:
+            raise ValueError(f"{path.name}: not a little-endian ELF64 object")
+        self.elf_type, self.machine = struct.unpack_from("<HH", data, 16)
+        shoff, = struct.unpack_from("<Q", data, 0x28)
+        shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+        sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize) for index in range(shnum)]
+
+        def string(table: int, offset: int) -> str:
+            start = sections[table][4] + offset
+            return data[start:data.index(b"\0", start)].decode("utf-8", errors="replace")
+
+        self.needed: list[str] = []
+        self.exports: set[str] = set()
+        self.undefined_strong: set[str] = set()
+        self.undefined_weak: set[str] = set()
+        dynsym = [s for s in sections if s[1] == _SHT_DYNSYM]
+        if len(dynsym) != 1:
+            raise ValueError(f"{path.name}: expected one .dynsym section, found {len(dynsym)}")
+        for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
+            if kind == _SHT_DYNAMIC:
+                for position in range(offset, offset + size, entsize or 16):
+                    tag, value = struct.unpack_from("<qQ", data, position)
+                    if tag == 0:
+                        break
+                    if tag == _DT_NEEDED:
+                        self.needed.append(string(link, value))
+            elif kind == _SHT_DYNSYM:
+                for position in range(offset + (entsize or 24), offset + size, entsize or 24):
+                    name_offset, info, other, shndx = struct.unpack_from("<IBBH", data, position)
+                    binding, name = info >> 4, string(link, name_offset)
+                    if binding not in (_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE) or not name:
+                        continue
+                    if shndx == 0:
+                        (self.undefined_weak if binding == _STB_WEAK else self.undefined_strong).add(name)
+                    elif other & 3 not in (_STV_HIDDEN, _STV_INTERNAL):
+                        self.exports.add(name)
+
+
+def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path) -> list[str]:
+    """What keeps `library` from loading as an arm64 title library on a device, one line each.
+
+    It must be an AArch64 shared object exporting nk_android_title_main, need only the
+    libraries in ANDROID_TITLE_NEEDED, and find each strong undefined dynamic symbol in a
+    library it needs: libSDL3.so from `sdl3_dir`, every other one from the NDK stubs in
+    `stub_dir`. Only a weak undefined symbol in ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED may stay
+    unresolved: the loader binds it to zero instead of refusing the library, and the NDK's own
+    runtime (libclang_rt.builtins) tests memfd_create's address that way, which API 29's libc
+    does not have. Any other would be a call through null on an API 29 device.
+    """
+    try:
+        info = ElfDynamicInfo(library)
+    except ValueError as exc:
+        return [str(exc)]
+    problems = []
+    if info.machine != _EM_AARCH64 or info.elf_type != _ET_DYN:
+        problems.append(f"{library.name}: ELF machine {info.machine}, type {info.elf_type}; "
+                        f"an arm64 title library is machine {_EM_AARCH64}, type {_ET_DYN}")
+    if ANDROID_TITLE_ENTRY not in info.exports:
+        problems.append(f"{library.name}: does not export {ANDROID_TITLE_ENTRY}")
+    extra = sorted(set(info.needed) - ANDROID_TITLE_NEEDED)
+    if extra:
+        problems.append(f"{library.name}: needs {', '.join(extra)}, outside {sorted(ANDROID_TITLE_NEEDED)}")
+    provided: set[str] = set()
+    for name in sorted(set(info.needed) & ANDROID_TITLE_NEEDED):
+        provider = (sdl3_dir if name == "libSDL3.so" else stub_dir) / name
+        try:
+            provided |= ElfDynamicInfo(provider).exports
+        except (OSError, ValueError) as exc:
+            problems.append(f"{library.name}: cannot read {name} at {provider}: {exc}")
+    missing = sorted(info.undefined_strong - provided)
+    if missing and not any("cannot read" in problem for problem in problems):
+        shown = ", ".join(missing[:20]) + (f" and {len(missing) - 20} more" if len(missing) > 20 else "")
+        problems.append(f"{library.name}: no library it needs provides {shown}")
+    weak_null = sorted(info.undefined_weak - provided - ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)
+    if weak_null and not any("cannot read" in problem for problem in problems):
+        problems.append(f"{library.name}: weak {', '.join(weak_null)} would bind to null at API 29; "
+                        f"only {sorted(ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)} may stay unresolved")
+    return problems
+
+
+def android_package_manifest_problems(package_dir: Path) -> list[str]:
+    """What the package's completion manifest fails to record about its library and its image.
+
+    The library is the executable package.json names; the image is `<library stem>_image.bin`
+    (title_codegen_plan.py, nk_title_manifest.c). Each must be listed with its file's SHA-256.
+    """
+    try:
+        package = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+        completion = json.loads((package_dir / "completion-manifest.json").read_text(encoding="utf-8"))
+        library = str(package["executable"]["path"])
+        listed = {str(item["path"]): str(item["sha256"]) for item in completion["artifacts"]}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"{package_dir.name}: unreadable package metadata: {exc}"]
+    problems = []
+    for name in (library, f"{Path(library).stem}_image.bin"):
+        path = package_dir / name
+        if name not in listed:
+            problems.append(f"{package_dir.name}: completion-manifest.json does not list {name}")
+        elif not path.is_file():
+            problems.append(f"{package_dir.name}: {name} is listed but missing")
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != listed[name]:
+            problems.append(f"{package_dir.name}: {name} does not match its listed SHA-256")
+    return problems
+
+
+def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _ET_DYN,
+                   needed: tuple[str, ...] = (), exports: tuple[str, ...] = (),
+                   undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = ()) -> Path:
+    """A section-only ELF64 shared object with the given dynamic records, for the checker's cases."""
+    strtab = bytearray(b"\0")
+
+    def intern(text: str) -> int:
+        strtab.extend(text.encode() + b"\0")
+        return len(strtab) - len(text) - 1
+
+    symbols = bytearray(24)
+    for names, binding, shndx in ((exports, _STB_GLOBAL, 1), (undefined, _STB_GLOBAL, 0),
+                                  (weak_undefined, _STB_WEAK, 0)):
+        for name in names:
+            symbols += struct.pack("<IBBHQQ", intern(name), (binding << 4) | 2, 0, shndx, 0, 0)
+    dynamic = b"".join(struct.pack("<qQ", _DT_NEEDED, intern(name)) for name in needed) + bytes(16)
+    strtab_off = 64
+    dynsym_off = strtab_off + len(strtab)
+    dynamic_off = dynsym_off + len(symbols)
+    shoff = dynamic_off + len(dynamic)
+    header = bytearray(64)
+    header[:8] = b"\x7fELF\x02\x01\x01\x00"
+    struct.pack_into("<HHIQQQIHHHHHH", header, 16, elf_type, machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 4, 0)
+    sections = bytes(64)
+    sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+    sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNSYM, 0, 0, dynsym_off, len(symbols), 1, 1, 8, 24)
+    sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNAMIC, 0, 0, dynamic_off, len(dynamic), 1, 0, 8, 16)
+    path.write_bytes(bytes(header) + bytes(strtab) + bytes(symbols) + dynamic + sections)
+    return path
+
+
+class AndroidTitleLibraryCheckTests(unittest.TestCase):
+    """The checks android_build applies to each showcase library, on synthetic ELF objects: each
+    case the check must refuse is refused, and what it must accept is accepted."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-elf-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        self.sdl3 = self.work / "sdl3"
+        self.stubs = self.work / "stubs"
+        self.sdl3.mkdir()
+        self.stubs.mkdir()
+        _synthetic_elf(self.sdl3 / "libSDL3.so", exports=("SDL_Init",))
+        _synthetic_elf(self.stubs / "libc.so", exports=("malloc", "free"))
+        _synthetic_elf(self.stubs / "libm.so", exports=("sinf",))
+
+    def _problems(self, **records: object) -> list[str]:
+        fields = {"needed": ("libSDL3.so", "libc.so", "libm.so"), "exports": (ANDROID_TITLE_ENTRY,),
+                  "undefined": ("SDL_Init", "malloc", "sinf")}
+        fields.update(records)  # type: ignore[arg-type]
+        library = _synthetic_elf(self.work / "libgame.so", **fields)  # type: ignore[arg-type]
+        return android_title_library_problems(library, self.sdl3, self.stubs)
+
+    def test_a_library_that_loads_is_accepted(self) -> None:
+        self.assertEqual(self._problems(), [])
+
+    def test_another_machine_or_a_program_is_refused(self) -> None:
+        self.assertIn("ELF machine 62", self._problems(machine=62)[0])  # x86_64
+        self.assertIn("type 2", self._problems(elf_type=2)[0])  # ET_EXEC
+
+    def test_a_library_without_the_title_entry_is_refused(self) -> None:
+        self.assertEqual(self._problems(exports=("main",)),
+                         [f"libgame.so: does not export {ANDROID_TITLE_ENTRY}"])
+
+    def test_a_library_outside_the_set_is_refused(self) -> None:
+        problems = self._problems(needed=("libSDL3.so", "libc.so", "libm.so", "libc++_shared.so"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs libc++_shared.so", problems[0])
+
+    def test_a_symbol_no_needed_library_provides_is_refused(self) -> None:
+        # memfd_create is in API 30's libc and not in API 29's: a strong reference fails to load.
+        problems = self._problems(undefined=("SDL_Init", "malloc", "memfd_create"))
+        self.assertEqual(problems, ["libgame.so: no library it needs provides memfd_create"])
+        # A symbol is provided only by a library the title needs, not by any stub in the folder.
+        problems = self._problems(needed=("libSDL3.so", "libc.so"))
+        self.assertEqual(problems, ["libgame.so: no library it needs provides sinf"])
+
+    def test_a_weak_reference_may_stay_unresolved(self) -> None:
+        self.assertEqual(self._problems(weak_undefined=("memfd_create",)), [])
+
+    def test_any_other_unresolved_weak_reference_is_refused(self) -> None:
+        # A weak reference the loader leaves null is safe only where the code tests the address;
+        # a project-owned weak declaration that is called would crash on an API 29 device.
+        self.assertEqual(self._problems(weak_undefined=("memfd_create", "pthread_getname_np_x")),
+                         ["libgame.so: weak pthread_getname_np_x would bind to null at API 29; "
+                          "only ['memfd_create'] may stay unresolved"])
+
+    def test_an_unreadable_provider_is_named(self) -> None:
+        (self.stubs / "libm.so").unlink()
+        problems = self._problems()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("cannot read libm.so", problems[0])
+
+    def test_the_manifest_must_list_the_library_and_its_image(self) -> None:
+        package = self.work / "TEST00099"
+        package.mkdir()
+        (package / "libgame.so").write_bytes(b"library")
+        (package / "libgame_image.bin").write_bytes(b"image")
+        (package / "package.json").write_text(json.dumps({"executable": {"path": "libgame.so"}}),
+                                              encoding="utf-8")
+
+        def write_manifest(*names: str, digest: str | None = None) -> list[str]:
+            artifacts = [{"path": name, "sha256": digest or hashlib.sha256((package / name).read_bytes()).hexdigest()}
+                         for name in names]
+            (package / "completion-manifest.json").write_text(json.dumps({"artifacts": artifacts}),
+                                                              encoding="utf-8")
+            return android_package_manifest_problems(package)
+
+        self.assertEqual(write_manifest("libgame.so", "libgame_image.bin"), [])
+        self.assertEqual(write_manifest("libgame.so"),
+                         ["TEST00099: completion-manifest.json does not list libgame_image.bin"])
+        self.assertEqual(write_manifest("libgame_image.bin"),
+                         ["TEST00099: completion-manifest.json does not list libgame.so"])
+        self.assertIn("does not match its listed SHA-256",
+                      write_manifest("libgame.so", "libgame_image.bin", digest="0" * 64)[0])
+
+
+class AndroidShowcaseBuildTests(unittest.TestCase):
+    """#3444 stage 1: the showcase packages `showcase.py build --target android` built with the NDK
+    Clang, checked as a device would load them. Hosted android_build builds them and sets the
+    variables below; locally, build them as docs/ANDROID_DEVELOPMENT.md says and set the same."""
+
+    demo_root: Path
+    sdl3_dir: Path
+    stub_dir: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        values = {name: os.environ.get(name, "") for name in
+                  (ANDROID_SHOWCASE_DEMO_ROOT, ANDROID_SDL3_LIBDIR, ANDROID_NDK_STUB_DIR)}
+        missing = [f"{name} is not set" if not value else f"{name} ({value}) is not a folder"
+                   for name, value in values.items() if not value or not Path(value).is_dir()]
+        if missing:
+            reason = "NOT_RUN: no Android showcase build to check: " + "; ".join(missing)
+            if os.environ.get(ANDROID_SHOWCASE_REQUIRED) == "1":
+                raise AssertionError(f"{ANDROID_SHOWCASE_REQUIRED}=1: {reason}")
+            raise unittest.SkipTest(reason)
+        cls.demo_root = Path(values[ANDROID_SHOWCASE_DEMO_ROOT])
+        cls.sdl3_dir = Path(values[ANDROID_SDL3_LIBDIR])
+        cls.stub_dir = Path(values[ANDROID_NDK_STUB_DIR])
+
+    def _packages(self) -> list[Path]:
+        sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
+        try:
+            import showcase  # noqa: PLC0415
+        finally:
+            sys.path.remove(str(ROOT / "tests" / "fixtures" / "showcase"))
+        packages = [self.demo_root / "packages" / str(demo["disc_id"]) for demo in showcase.DEMOS]
+        for package in packages:
+            self.assertTrue((package / "package.json").is_file(), f"{package} holds no package")
+        return packages
+
+    def test_each_library_loads_as_an_arm64_title(self) -> None:
+        for package in self._packages():
+            library = package / json.loads((package / "package.json").read_text(encoding="utf-8"))["executable"]["path"]
+            with self.subTest(package=package.name):
+                self.assertRegex(library.name, r"^lib[^/]+\.so$")
+                self.assertEqual(android_title_library_problems(library, self.sdl3_dir, self.stub_dir), [])
+
+    def test_each_manifest_lists_the_library_and_its_image(self) -> None:
+        for package in self._packages():
+            with self.subTest(package=package.name):
+                self.assertEqual(android_package_manifest_problems(package), [])
 
 
 if __name__ == "__main__":

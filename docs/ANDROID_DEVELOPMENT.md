@@ -125,7 +125,20 @@ Hosted CI's Android launcher build job builds that launcher-only APK for arm64-v
 clean checkout, with the versions listed under [Prerequisites](#prerequisites), on every change
 that runs the native gates ([`CI.md`](CI.md#android-launcher-build)). It builds and packages;
 it does not run the APK. It keeps the APK for 14 days as the artifact
-`nakagawa-android-arm64-debug`, for [testing on a phone](#test-on-a-phone).
+`nakagawa-android-arm64-debug`, for [testing on a phone](#test-on-a-phone). The same job then
+builds the showcase packages of step 2 against that APK's `libSDL3.so`, with PSPDEV for the PRXs,
+and checks each `lib<game>.so` as a device would load it
+([#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444)). The check runs locally
+against a demos folder from step 2:
+
+```bash
+NK_ANDROID_SHOWCASE_DEMO_ROOT=<scratch>/showcase-demo \
+ANDROID_SDL3_LIBDIR=<scratch>/sdl3/lib/arm64-v8a \
+NK_ANDROID_NDK_STUB_DIR=<ndk>/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/29 \
+python -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
+```
+
+Without the three variables it reports `NOT_RUN` as a skip.
 
 ### A title library from the package route
 
