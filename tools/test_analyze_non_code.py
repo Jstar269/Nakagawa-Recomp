@@ -1306,11 +1306,15 @@ class PublicFixtureTest(unittest.TestCase):
     # runs it (`_t = (s->r[N] & ~3u)`, codegen.emit_latched_target), and ctc1 drops FCR31 bits
     # 18..22 as well as 25..31 (`& ~0xfe7c0000u`, #3197); nothing else in any output differs.
     # The cosim guest also gains the jrlow cells.
-    # #3629 omits the three unreachable words at 0x08804ae0..0x08804ae8 after BEQ v0,v0;
+    # The cosim `ldst` cell gains 11 words (a negative-offset `sh`, then byte and halfword loads
+    # at a negative offset with sign and zero extension) and the `imm` cell 6 (`sltiu` against a
+    # negative immediate), which move every later cosim address. On that input main's codegen and
+    # this one write identical files.
+    # #3629 omits the three unreachable words at 0x08804b0c..0x08804b14 after BEQ v0,v0;
     # only the cosim guests' generated body and coverage change on otherwise identical input.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "d1a770b81755d8de3680109a9e68595984c63b13b29c51a0c56a159fdc7a1bb2",
-        ("cosim", "exec"): "d52169df90bcb465aa9637452b18e3f46dd68c9594710008bf8d6d5f74f60526",
+        ("cosim", "prx"): "f1ead8ff2b413d546f25c0ed94d920331fbb3ce95081ba3e2d81d7b17e72ed92",
+        ("cosim", "exec"): "e0ef18558e361d65e820b4ecd5aadbaa3907febe613c60e60f98855bf72eae26",
         ("display_smoke", "prx"): "9d003fad6b10ceb2246b75b9fd15a1f9da009f9da2769e69b4c117c9dfa2dce2",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "d7708c6c84d4e8bf47988cce66ebee1223435360883b268e49d2feac7333197d",
