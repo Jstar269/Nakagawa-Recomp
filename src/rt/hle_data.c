@@ -11,6 +11,7 @@
  * the /DATA/FONT list. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 
 /* The SR_IOLOG and SR_FONTLOG switches, read once (hle_env_switch): sceIoOpen and sceIoIoctl
@@ -770,6 +771,15 @@ static int data_walk(const wchar_t *root, const char *mount,
     }
     free(stack);
     return ok;
+}
+#elif defined(SR_CD_BACKEND_3DS)
+static int data_walk(const wchar_t *root, const char *mount, const wchar_t *skip_top_name,
+                     const char exclude_paths[][241], size_t exclude_count,
+                     SrAssetIndex *index, uint32_t precedence) {
+    (void)root; (void)mount; (void)skip_top_name; (void)exclude_paths;
+    (void)exclude_count; (void)index; (void)precedence;
+    fputs("LITE_HOST_DATA_CENSUS_UNAVAILABLE: descriptor-relative scan unavailable\n", stderr);
+    return 0;
 }
 #else /* !_WIN32: the same index census over the POSIX directory primitives ---
  * The walk below is the identical algorithm -- iterative heap stack, same
@@ -1648,6 +1658,15 @@ static int data_loose_file_open_at(const char *root_utf8, const char *key,
     if (size_out) *size_out = size;
     return 1;
 }
+#elif defined(SR_CD_BACKEND_3DS)
+static int data_loose_file_open_at(const char *root_utf8, const char *key,
+                                   FILE **file_out, uint32_t *size_out) {
+    (void)root_utf8; (void)key;
+    if (file_out) *file_out = NULL;
+    if (size_out) *size_out = 0;
+    fputs("LITE_LOOSE_DATA_OPEN_UNAVAILABLE: contained host open unavailable\n", stderr);
+    return -1;
+}
 #else /* !_WIN32: the same open, refusing directories and symlinks ------------- */
 static int data_loose_file_open_at(const char *root_utf8, const char *key,
                                    FILE **file_out, uint32_t *size_out) {
@@ -1750,6 +1769,14 @@ int sr_host_data_prepare(void) {
                         "to disc/VFS\n");
         return SR_DATA_STATE_DISABLED;
     }
+#ifdef SR_CD_BACKEND_3DS
+    /* A directory census needs descriptor-relative probes. Reject the
+     * configured census before inspecting any names on the SD card. */
+    free(configured_root);
+    atomic_store_explicit(&s_data_state, SR_DATA_STATE_FAILED, memory_order_release);
+    fputs("LITE_HOST_DATA_CENSUS_UNAVAILABLE: descriptor-relative scan unavailable\n", stderr);
+    return SR_DATA_STATE_FAILED;
+#endif
     SrAssetIndex temporary;
     sr_asset_index_init(&temporary);
     sr_archive_vfs_destroy(&s_archive_vfs);
@@ -2659,6 +2686,9 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
 }
 
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
+    /* Write access, append, create or truncate (PSP_O_WRONLY 0x2, PSP_O_APPEND 0x100,
+     * PSP_O_CREAT 0x200, PSP_O_TRUNC 0x400) can change a user file (save states, #2146). */
+    if (flags & 0x0702u) sr_savestate_user_write("sceIoOpen-write");
     uint32_t rc = h_io_open_path_stock(path, flags, forced_slot);
     if (rc < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) && s_fds[rc].used &&
         hle_enhancement_attach((int)rc, path, flags) < 0) {

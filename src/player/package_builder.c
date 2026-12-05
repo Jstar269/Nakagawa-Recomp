@@ -254,9 +254,19 @@ done:
     return ok;
 }
 
+/* An MSYS2 package archive (.pkg.tar.*) must carry a "package" object in
+ * installed.json (#3457, #3480), written by prereq_fetcher.py so the notices
+ * step can identify copied LGPL/GPL DLLs without a pacman database. */
+static bool prerequisite_needs_package_record(const PackagePrerequisite *item) {
+    return item && strstr(item->filename, ".pkg.tar.") != NULL;
+}
+
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root) {
     if (!list || !prerequisites_root || !prerequisites_root[0]) return;
+    for (size_t i = 0; i < list->count; i++) {
+        list->items[i].installed = false;
+    }
     char path[NK_MAX_PATH];
     int n = snprintf(path, sizeof(path), "%s%cinstalled.json",
                      prerequisites_root, nk_platform_path_separator());
@@ -289,6 +299,10 @@ void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *li
         PackagePrerequisite *item = &list->items[i];
         NkJsonNode *record = nk_json_obj_get(installed, item->id);
         if (!record || !nk_json_is_object(record)) continue;
+        if (prerequisite_needs_package_record(item)) {
+            NkJsonNode *pkg = nk_json_obj_get(record, "package");
+            if (!pkg || !nk_json_is_object(pkg)) continue;
+        }
         item->installed = true;
         NkJsonNode *version = nk_json_obj_get(record, "version");
         NkJsonNode *license = nk_json_obj_get(record, "license");
@@ -315,6 +329,25 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                      data_root, nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(prerequisites_root)) return;
     package_builder_mark_prerequisites_installed_at(list, prerequisites_root);
+}
+
+bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
+                                                       const char *data_root) {
+    if (!cli_path || !cli_path[0] || !data_root || !data_root[0]) return false;
+    char installed_path[NK_MAX_PATH];
+    char sep = nk_platform_path_separator();
+    int n = snprintf(installed_path, sizeof(installed_path), "%s%cprerequisites%cinstalled.json",
+                     data_root, sep, sep);
+    if (n < 0 || (size_t)n >= sizeof(installed_path) || !nk_platform_file_exists(installed_path)) {
+        return false;
+    }
+    PackagePrerequisiteList list;
+    if (!package_builder_load_prerequisites(cli_path, &list, NULL, 0)) return false;
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    for (size_t i = 0; i < list.count; i++) {
+        if (!list.items[i].installed) return true;
+    }
+    return false;
 }
 
 /* ---- Bundled prerequisites (#1285) ---------------------------------------
@@ -1516,7 +1549,7 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
     if (!bootstrap_remove_tree(path)) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Some downloaded tools could not be removed. Close applications using them, then retry.");
+            "Some downloaded tools could not be removed. Close any program that is using them, then try again.");
         return false;
     }
     return true;
@@ -2226,13 +2259,32 @@ static bool accept_python_path_candidate(const char *candidate, void *context) {
  * unusable entry (including the Windows Store alias). */
 static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size) {
 #if defined(_WIN32) || defined(_WIN64)
-    static const char *const kPathNames[] = { "python3.exe", "python.exe" };
+    static const char *const kNames315[] = { "python3.exe", "python.exe" };
+    static const char *const kNamesAny[] = { "python3.exe", "python.exe" };
 #else
-    static const char *const kPathNames[] = { "python3", "python" };
+    /* Linux distributions install each CPython beside the others under its versioned
+     * name (deadsnakes on Ubuntu, Fedora, Arch, Debian), and python3 is often an
+     * older one, so each pass also looks for the name of the version it accepts. */
+    static const char *const kNames315[] = { "python3.15", "python3", "python" };
+    static const char *const kNamesAny[] = { "python3.14", "python3", "python" };
 #endif
     PathScanOutput out = { out_path, out_size, only_315 };
-    return walk_path_candidates(kPathNames, sizeof(kPathNames) / sizeof(kPathNames[0]),
+    return walk_path_candidates(only_315 ? kNames315 : kNamesAny,
+                                only_315 ? sizeof(kNames315) / sizeof(kNames315[0])
+                                         : sizeof(kNamesAny) / sizeof(kNamesAny[0]),
                                 accept_python_path_candidate, &out);
+}
+
+/* The PYTHON value. On a host whose paths use '/' (POSIX), a bare name (no '/')
+ * is looked up on PATH, as a shell would run it; a value with a '/' is a path.
+ * Windows reads the value as a path, as before. Both are version-probed. */
+static bool accept_python_env_value(const char *value, char *out_path, size_t out_size) {
+    if (nk_platform_path_separator() == '/' && !strchr(value, '/')) {
+        const char *const names[] = { value };
+        PathScanOutput out = { out_path, out_size, false };
+        return walk_path_candidates(names, 1, accept_python_path_candidate, &out);
+    }
+    return accept_python_candidate(value, false, out_path, out_size);
 }
 
 /* One search over PYTHON, the MSYS2 locations, PATH and the POSIX fallbacks,
@@ -2249,7 +2301,7 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
      * 3.15-first search, so it accepts 3.14 as well. */
     const char *env_py = ignore_external_python ? NULL : getenv("PYTHON");
     if (env_py && env_py[0] &&
-        accept_python_candidate(env_py, false, out_path, out_size)) return true;
+        accept_python_env_value(env_py, out_path, out_size)) return true;
 
 #if defined(_WIN32) || defined(_WIN64)
     /* 2. Check standard MSYS2 UCRT64 toolchain locations */
@@ -2265,17 +2317,29 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
     }
 #endif
 
-    /* 3. Scan PATH for python3 / python */
+    /* 3. Scan PATH (POSIX: the pass's versioned name, then python3 / python) */
     if (scan_path_for_python(only_315, out_path, out_size)) return true;
 
 #if !defined(_WIN32) && !defined(_WIN64)
-    static const char *kPosixCandidates[] = {
+    /* The same names as the PATH scan, in the usual system folders. */
+    static const char *kPosix315[] = {
+        "/usr/bin/python3.15",
+        "/usr/local/bin/python3.15",
         "/usr/bin/python3",
         "/usr/local/bin/python3",
         "/usr/bin/python"
     };
-    for (size_t i = 0; !ignore_external_python &&
-                        i < sizeof(kPosixCandidates) / sizeof(kPosixCandidates[0]); i++) {
+    static const char *kPosixAny[] = {
+        "/usr/bin/python3.14",
+        "/usr/local/bin/python3.14",
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python"
+    };
+    const char *const *kPosixCandidates = only_315 ? kPosix315 : kPosixAny;
+    const size_t posix_count = only_315 ? sizeof(kPosix315) / sizeof(kPosix315[0])
+                                        : sizeof(kPosixAny) / sizeof(kPosixAny[0]);
+    for (size_t i = 0; !ignore_external_python && i < posix_count; i++) {
         if (accept_python_candidate(kPosixCandidates[i], only_315, out_path, out_size)) {
             return true;
         }
@@ -2570,7 +2634,9 @@ bool package_builder_toolchain_missing(
         "its bin directory on PATH.";
     const char *source =
         "Use the player's build tools download prompt to install the Windows build tools.";
+    const char *python_path_where = where;
 #else
+    const char *python_path_where = "on PATH (as python3.15, python3.14, python3 or python)";
     const char *python_fix =
         "Install CPython 3.15 or 3.14 (on Ubuntu 24.04, python3.15 from the deadsnakes PPA; "
         "see docs/LINUX_DEVELOPMENT.md) or set the PYTHON environment variable to the "
@@ -2586,7 +2652,7 @@ bool package_builder_toolchain_missing(
         "provides.";
 #endif
     /* Android text is chosen at run time (nk_platform_host_kind), so it compiles on every host. */
-    const char *python_where = where;
+    const char *python_where = python_path_where;
     if (nk_platform_host_kind() == NK_HOST_ANDROID) {
         /* package_builder_find_python looks only for the app's own libnk_python.so in the
            native library folder here (PYTHON and PATH are not searched), and the app ships

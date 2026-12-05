@@ -44,6 +44,46 @@ bool sdl3vk_raise_window(void);
  * count == 0. */
 int sdl3vk_pick_present_mode(int vsync, const int *available, int count);
 
+/* Swapchain pre-transform and extent for a surface (pure, Vulkan-free like the picker above).
+ * `supported` and `current` are VkSurfaceTransformFlagsKHR bit masks as plain ints (1 =
+ * identity, 2 = rotate 90, 8 = rotate 270, and the mirrored rotations 0x20 and 0x80), and
+ * cur_w x cur_h is the surface's current extent. The presenter draws its picture upright
+ * and letterboxed in the swapchain image and does not pre-rotate it, so it asks for the
+ * identity transform whenever the surface offers it: the compositor then rotates the image
+ * to the display, as Android needs once a phone is turned to landscape. The extent is the
+ * window's own orientation, win_w x win_h being the window's size in pixels (0 when unknown):
+ * some Android drivers report a rotated surface's current extent in the display's native
+ * orientation (a portrait extent for a landscape window) and others in the window's, so a 90
+ * or 270 degree transform swaps the extent only when its orientation differs from the
+ * window's (or, with no window size, always). When the surface does not offer the identity
+ * transform the current transform and extent are kept. Returns the transform to create the
+ * swapchain with. */
+int sdl3vk_pick_swap_transform(int supported, int current, unsigned cur_w, unsigned cur_h,
+                               unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h);
+
+/* The swapchain's transform and extent as create_swapchain makes them (pure): the transform and
+ * extent of sdl3vk_pick_swap_transform, with a surface that lets the swapchain choose
+ * (cur_w == 0xFFFFFFFF) taking the window's pixel size, and the extent clamped to the surface's
+ * minimum and maximum image extent. A later comparison against the swapchain's own (clamped)
+ * extent must use this same result, so a surface whose largest image is smaller than its current
+ * extent does not look changed. Returns the transform. */
+int sdl3vk_swap_extent(int supported, int current, unsigned cur_w, unsigned cur_h,
+                       unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                       unsigned max_w, unsigned max_h, unsigned *out_w, unsigned *out_h);
+
+/* Whether a VK_SUBOPTIMAL_KHR present asks for a new swapchain (pure). Android reports a swapchain
+ * whose transform differs from the display's as suboptimal on every frame; when the compositor
+ * rotates it by design (rotated_by_compositor), only a change of the extent it would be made
+ * with (want, from sdl3vk_swap_extent) against the one it has (have) needs a rebuild. Everywhere
+ * else a suboptimal result rebuilds. */
+int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, unsigned want_h,
+                                    unsigned have_w, unsigned have_h);
+
+/* Whether a window size change SDL reported (pending) is rebuilt now (pure): there is a swapchain
+ * to replace, the app is in the foreground and the surface is not lost. */
+int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
+                              int surface_lost);
+
 /* The stderr line the presenter prints when it creates the first swapchain and when a
  * recreation changes the mode (sdl3vk_present_mode_log_due); pure and Vulkan-free like the
  * picker. It names the present mode in use, why it was chosen (the SR_VSYNC setting and
@@ -145,6 +185,10 @@ void sdl3vk_set_audio_active_cb(int (*cb)(void));
  * pass (below), else in a box of its own at the top left. A HUD that is on but does not fit the
  * window counts as not showing. The box needs a window of at least 240x22 pixels. */
 void sdl3vk_set_logic_slowed_cb(int (*cb)(unsigned *rate));
+/* What F2 does: the runtime's save-state key (sr_savestate_request, replay_checkpoint.h). Called on
+ * the window's thread, once per press, not while the on-screen keyboard has the keys. NULL (the
+ * default) leaves F2 doing nothing. */
+void sdl3vk_set_savestate_key_cb(void (*cb)(void));
 /* That notice's words for a rate in updates/s ("60 FPS logic: 52/s - SLOWED"), as the HUD and
  * the UI pass show them; returns `out`. */
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate);
@@ -173,6 +217,9 @@ typedef struct {
     unsigned logic_rate;          /* its rate in updates/s */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
+/* Whether the frame reached the presentation engine, and whether the renderer stopped.
+ * Called after a present with a UI pass, or when a present encounters a terminal renderer. */
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal));
 
 /* Ace Mode's smooth motion (src/rt/gpu_sdl3vk/ace_smooth.h). Called on every present, before the
  * frame blit, with `src` in TRANSFER_SRC_OPTIMAL, or VK_NULL_HANDLE when the present is
@@ -361,7 +408,8 @@ uint32_t sdl3vk_take_pad_pulses(void);
 enum {
     SDL3VK_PAUSE_REQUEST_NONE = 0,
     SDL3VK_PAUSE_REQUEST_USER = 1,      /* Esc, F1 or Guide */
-    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2   /* the open gamepad was disconnected */
+    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the open gamepad was disconnected */
+    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
 

@@ -513,7 +513,7 @@ FONTS FROM MY PSP opens **Settings > PSP fonts** and looks for a connected PSP t
 page), and Hide hides the card for that game for good (`settings.json` `"font_note_hidden"`). It never blocks PLAY,
 and Enhanced and Ace pages have no such card; then one action row on the column's left edge with every button 52 px (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, then SAVES (the
-[Saves](#saves-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
 when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
@@ -580,8 +580,8 @@ under them says what the last action did, in `ready` when it worked. A `LABEL_S`
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
 
-RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your saves now are
-backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
+RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
+are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
 (`PRIMARY`). ADD A SAVE opens the system's folder picker; the folder picked is a save's own folder, the one holding
 its `PARAM.SFO` inside a `SAVEDATA` folder, and it is copied into the game's `PSP/SAVEDATA`. A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
@@ -628,6 +628,26 @@ and collections stay), already there (nothing changed), Steam running (nothing c
 Add to Steam again; no restart follows), the list unreadable (left as it was), or no verified backup (nothing
 changed). With no Steam, no signed-in account, or a system where Nakagawa cannot find Steam itself, the card shows
 only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE, SELECT, BACK.
+
+### Cheats (built)
+
+CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
+there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
+and a start would apply cheats. The eyebrow is CHEATS with an `accent_dark` diamond, then the game's name in `TITLE`
+and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
+database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
+instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says
+what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
+cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
+Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
+refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PREVIOUS and NEXT, small buttons that change
+the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
+the cheat's name in `paper`, its state in `DATA` (On, Off, Cannot run, or On, cannot run; `warning` for the last
+two, so colour is not the only sign) and a small TURN ON or TURN OFF. A cheat that cannot run has its reason
+under its name in `BODY_S` `warning`, with the file's line, and its TURN ON is disabled; one that is on and cannot
+run keeps TURN OFF. At the 960 x 540 minimum window a page whose four rows all carry reasons is taller than the card,
+which then scrolls; the buttons and every row's switch stay on screen before any scroll. Back closes the card. Prompt
+bar: MOVE, SELECT, BACK.
 
 ### About (built)
 
@@ -1039,7 +1059,12 @@ could not be written or Python is missing, and the warning names what to run ins
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action
 on its button; say what is sent and what is not; describe what the build does, never what it may do later
-([Principles](#principles)); never ask for or name a key file. A rule against blaming the user, and a check on
+([Principles](#principles)); never ask for or name a key file. A setting's sentence says what changes on screen
+or in the sound and what it costs, in the words a player would use, not how it works inside. An Enhanced part
+that changes the frame the game itself keeps
+([guest-visible](ENHANCEMENT_CONTRACT.md#111-what-makes-an-item-guest-visible)) says so with the effect a player
+can see ("Save pictures show it too."). One thing has one name on every screen: build tools, never prerequisites;
+copying a game's files, never staging or extracting assets. A rule against blaming the user, and a check on
 wording, do not exist yet.
 
 ## Accessibility

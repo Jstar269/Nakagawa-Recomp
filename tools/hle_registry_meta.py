@@ -100,10 +100,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SysClock2USec": {
         "status": "partial",
         "evidence": [
+            "PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other. Boot 292 measured NULL seconds at 2^32, 0x8000000000000001 and all-ones us, writing the clock's low 32 bits; the unsigned split at 2^32, 0x8000000000000001 and all-ones us; one input alias arrangement at 1234567890 us (seconds into clock.low and microseconds into clock.hi)",
             "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USec, unsigned split with 32-bit outputs",
             "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_sysclock_conversion",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured. Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. Both output spans are required by the runtime safety policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.",
+        "limitation": "Splits the unsigned 64-bit clock bit pattern into 32-bit seconds and remaining microseconds. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 1234567890, 2^32, 0x8000000000000001 and all-ones us; one input alias arrangement at 1234567890 us (seconds into clock.low and microseconds into clock.hi). Other clocks are PPSSPP-derived, not PSP-measured. Both outputs NULL hung the PSP in boot 292 and stops the run by name. A NULL or unreadable clock pointer and an unwritable output are refused by runtime policy.",
     },
     "h_USec2SysClock": {
         "status": "partial",
@@ -147,10 +148,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSP-KERNEL-MISC-001 sysclock-wide, public confirmation in PR #3078: by-value 1234567890 us returned 0 and wrote 1234 and 567890 to valid outputs",
-            "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured value",
+            "PSP-3000 measured, case sysclock-null (#3429): one NULL output returns 0 and writes the other. Boot 292 measured NULL seconds at 2^32, 0x8000000000000001 and all-ones us, writing the clock's low 32 bits; the split at 2^32, 0x8000000000000001 and all-ones us matches the pointer form",
+            "PPSSPP 3bc60270eae3069f13dfbfdb7292a7e1375de6f6 Core/HLE/sceKernelTime.cpp sceKernelSysClock2USecWide, unsigned arithmetic outside the measured values",
             "tests/native/hle_thread_selftest.c:test_unregistered_batch_sysclock_wide",
         ],
-        "limitation": "PSP-KERNEL-MISC-001 measures only by-value 1234567890 us with valid outputs. It returns 0 and writes seconds 1234 and remaining microseconds 567890. Other clock arithmetic is PPSSPP-derived, not PSP-measured. Required output spans and ordered alias writes are runtime policy. Null, alias, signed-input and error behavior on PSP remain unmeasured.",
+        "limitation": "PSP-KERNEL-MISC-001 measures by-value 1234567890 us with valid outputs: it returns 0 and writes seconds 1234 and remaining microseconds 567890. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 2^32, 0x8000000000000001 and all-ones us. Other clocks are PPSSPP-derived, not PSP-measured. The Wide both-NULL case was not run after the pointer form hung the PSP. Both outputs NULL stops the run by name. Unwritable outputs are refused by runtime policy. Ordered alias writes are runtime policy.",
     },
     # sceMp3 low-level pair (#2640): the second tier of AGENTS.md section 7.
     "h_Mp3LowLevelInit": {
@@ -2404,9 +2406,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeUnsetCallback of the ID that sceGeSetCallback returned gave 0)",
+            "uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): an ID below 0 or at 16 or above is refused with 0x80000100 before the table is touched",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
+            "tests/native/hle_thread_selftest.c:test_ge_unset_callback_refuses_out_of_range_ids",
         ],
-        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); this runtime also returns 0 for an unregistered or out-of-range ID, which no PSP cell records (#341)",
+        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); an ID outside the 16-entry table is refused with 0x80000100 and an unregistered ID inside it returns 0, both following uOFW and recorded by no PSP cell (#341)",
     },
     "h_LockLwMutex": {
         "status": "partial",
@@ -3260,6 +3264,22 @@ for _kind, _oracle_cell, _selftest_cell, *_kind_handlers in _UTILITY_NONE_KINDS:
             ),
         }
 
+# The gamedata install's first Update while RUNNING declines the install (#3387): nothing is copied
+# from PSP_GAME/INSDIR and nothing is created on the Memory Stick, and the dialog finishes with the
+# common result 1 (CANCEL) instead of the result 0 it once gave after copying nothing.
+HANDLER_METADATA["h_GamedataDialogUpdate"]["limitation"] += (
+    "; after an InitStart, the first Update while RUNNING declines the install (#3387): nothing is "
+    "copied from PSP_GAME/INSDIR and no folder or PARAM.SFO is created, the decline is named on "
+    "stderr (GAMEDATA_INSTALL_UNMEASURED), a person at the window is told in a notice, and the "
+    "dialog finishes with the common result 1 (CANCEL); result 1 for a gamedata install that "
+    "stopped without installing is PPSSPP-derived, not PSP-measured (derived-translated from "
+    "hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, "
+    "Core/Dialog/PSPGamedataInstallDialog.cpp PSPGamedataInstallDialog::Abort), and the status "
+    "sequence to it (RUNNING, then FINISHED at the next Update) is the runtime's shared dialog "
+    "model, UNMEASURED for this dialog (selftest: "
+    "test_gamedata_install_declines_and_run_goes_on, test_gamedata_install_notice_in_window)"
+)
+
 # Opt-in online ad hoc handlers (#1139): PPSSPP-derived, not PSP-measured; fail closed with
 # 0x80010086 unless SR_ADHOC_ENABLED=1.
 _ADHOC_ONLINE_HANDLERS = (
@@ -3512,7 +3532,7 @@ WAIVERS: tuple[FindingWaiver, ...] = ()
 #     whose handler is no longer `unreviewed` (graduating a handler retires its
 #     entries in the same change);
 #   - `tools/hle_manifest.py --imports <guest> --check-profile-zero-imports`, run
-#     by the hosted public_export job on the digest-checked build, fails
+#     by the hosted guest_fixtures job on the digest-checked build, fails
 #     on an imported unreviewed NID that is missing here and on an entry the
 #     guest no longer imports.
 # Never add an entry to make that gate pass: review the handler instead.

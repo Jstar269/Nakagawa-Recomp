@@ -20,6 +20,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import analyze
+import entry_frame_balance
 
 ELF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                    "place_game_here", "EBOOT.elf")
@@ -53,6 +54,30 @@ class TestHardTerminator(unittest.TestCase):
         self.assertFalse(analyze._is_hard_terminator(0x10220005))  # beq $at,$v0 (conditional)
         self.assertFalse(analyze._is_hard_terminator(0xac650004))  # sw (plain store)
         self.assertFalse(analyze._is_hard_terminator(0x27bdffe8))  # addiu $sp (prologue)
+
+    def test_static_branch_truth_is_shared_by_trace_and_frame_walk(self):
+        for branch in (0x10000002, 0x10840002, 0x50840002, 0x18000002, 0x58000002):
+            with self.subTest(branch=hex(branch)):
+                # Skipped addiu would unbalance the frame if the walker invented a
+                # fall-through edge. The taken path executes only its delay slot.
+                elf = FakeElf({0x1000: branch, 0x1004: 0,
+                               0x1008: 0x27BDFFF0, 0x100C: 0x03E00008, 0x1010: 0})
+                ranges = [(0x1000, 0x1014)]
+                self.assertEqual(analyze.branch_kind(branch), analyze.BRANCH_UNCOND)
+                self.assertTrue(analyze.is_hard_terminator(branch))
+                covered = set()
+                analyze.trace_function(elf, 0x1000, ranges, covered, set(), set())
+                self.assertEqual(covered, {0x1000, 0x1004, 0x100C, 0x1010})
+                frame = entry_frame_balance.profile_entry(elf, 0x1000, ranges)
+                self.assertEqual(frame.return_deltas, frozenset({0}))
+
+    def test_conditional_and_reserved_branches_gain_no_static_truth(self):
+        for branch in (0x10850002, 0x50850002, 0x18800002, 0x58800002,
+                       0x18010002, 0x58010002):
+            with self.subTest(branch=hex(branch)):
+                self.assertEqual(analyze.branch_kind(branch), analyze.BRANCH_COND)
+                self.assertFalse(analyze.is_hard_terminator(branch))
+        self.assertEqual(analyze.branch_kind(0x04110002), analyze.BRANCH_LINK)
 
 
 @unittest.skipUnless(
@@ -362,6 +387,66 @@ class TestBoundedComputedGoto(unittest.TestCase):
         targets = analyze.bounded_computed_goto_targets(FakeElf(words), self.RANGES)
         self.assertEqual(set(targets), self.PADS)
 
+    def test_low_mask_bits_are_applied_before_word_alignment(self):
+        for mask in (1, 2, 3):
+            for combine, expected in ((0x00230823, {0x102C, 0x1030}),
+                                      (0x00230821, {0x1030})):
+                with self.subTest(mask=mask, combine=hex(combine)):
+                    words = _computed_goto_words(0x30C30000 | mask)
+                    words[0x100C] = combine
+                    elf = FakeElf(words)
+                    targets = analyze.bounded_computed_goto_targets(elf, self.RANGES)
+                    self.assertEqual(set(targets), expected)
+                    starts, _ = analyze.analyze(elf)
+                    self.assertTrue(expected.issubset(starts))
+
+    def test_zero_register_cannot_define_a_mask_or_materialized_base(self):
+        # andi $zero, $a2, 4; subu $at, $at, $zero can reach only the base.
+        words = _computed_goto_words(0x30C00004)
+        words[0x100C] = 0x00200823
+        self.assertEqual(analyze.bounded_computed_goto_targets(FakeElf(words), self.RANGES),
+                         frozenset({0x1030}))
+        # Nor may a discarded lui $zero fabricate the high half of a base.
+        words = _computed_goto_words(la_low=0x24011030)
+        words[0x1004] = 0x3C000000
+        self.assertEqual(analyze.bounded_computed_goto_targets(FakeElf(words), self.RANGES),
+                         frozenset())
+
+    def test_masking_zero_cannot_invent_computed_goto_targets(self):
+        for inserted in ((), (0x00031880,)):  # optional sll $v1, $v1, 2
+            with self.subTest(inserted=inserted):
+                words = _computed_goto_words(0x30030004, inserted=inserted)  # andi $v1, $zero, 4
+                elf = FakeElf(words)
+                self.assertEqual(analyze.bounded_computed_goto_targets(elf, self.RANGES),
+                                 frozenset({0x1030}))
+                starts, _ = analyze.analyze(elf)
+                self.assertNotIn(0x102C if not inserted else 0x1020, starts)
+        # A nonzero source remains variable, and a constant OR is not a mask.
+        control = FakeElf(_computed_goto_words(0x30C30004))  # andi $v1, $a2, 4
+        self.assertEqual(analyze.bounded_computed_goto_targets(control, self.RANGES),
+                         frozenset({0x102C, 0x1030}))
+        control = FakeElf(_computed_goto_words(0x34030004))  # ori $v1, $zero, 4
+        self.assertEqual(analyze.bounded_computed_goto_targets(control, self.RANGES), frozenset())
+
+    def test_unaligned_bases_name_the_aligned_executed_pads(self):
+        for low in (0x24211031, 0x34211032, 0x24211033):
+            with self.subTest(low=hex(low)):
+                targets = analyze.bounded_computed_goto_targets(
+                    FakeElf(_computed_goto_words(la_low=low)), self.RANGES)
+                self.assertEqual(set(targets), self.PADS)
+
+    def test_target_limit_counts_distinct_aligned_pads(self):
+        # 256 raw offsets collapse to 64 word addresses on addition. Subtraction
+        # from an aligned base reaches one extra word through the low-bit borrow.
+        words = _computed_goto_words(0x30C300FF)
+        words[0x100C] = 0x00230821
+        ranges = [(0x1000, 0x1130)]
+        targets = analyze.bounded_computed_goto_targets(FakeElf(words), ranges)
+        self.assertEqual(targets, frozenset(range(0x1030, 0x1130, 4)))
+        words[0x100C] = 0x00230823
+        self.assertEqual(analyze.bounded_computed_goto_targets(FakeElf(words), [(0xF00, 0x1130)]),
+                         frozenset())
+
     def test_a_trap_in_the_window_keeps_the_ladder_unresolved(self):
         # teqi $a0, 7 between the index definition and the jump: the ladder stays unresolved and
         # the analysis gains no entries, as before the REGIMM decoder classified traps.
@@ -376,8 +461,8 @@ class TestBoundedComputedGoto(unittest.TestCase):
         self.assertEqual(set(targets), self.PADS)
 
     def test_aligned_ori_and_addu_ladders_keep_their_pads(self):
-        # The alignment check refuses only an unaligned base: an `ori` base and a base the
-        # index is added to (addu at, at, v1) still name the same four aligned pads.
+        # An `ori` base and a base the index is added to (addu at, at, v1)
+        # name the same four aligned pads.
         cases = {
             "ori base": _computed_goto_words(la_low=0x34211030),  # ori $at, $at, 0x1030
             "addu base": {**_computed_goto_words(la_low=0x24211024),  # addiu $at, $at, 0x1024
@@ -401,9 +486,6 @@ class TestBoundedComputedGoto(unittest.TestCase):
                 inserted=(0x10400002, 0x00000000)),  # beqz $v0, +2; nop
             # The index is not a masked value at all.
             "unmasked index": _computed_goto_words(0x00C01821),  # addu $v1, $a2, $zero
-            # The base is not word-aligned: every pad would be an address error, not code.
-            "unaligned base": _computed_goto_words(la_low=0x24211031),  # addiu $at, $at, 0x1031
-            "unaligned ori base": _computed_goto_words(la_low=0x34211032),  # ori $at, $at, 0x1032
         }
         for name, words in cases.items():
             with self.subTest(name):

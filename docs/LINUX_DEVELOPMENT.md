@@ -123,6 +123,21 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
   psmf-media-selftest atrac3p-selftest atrac3p-bridge-selftest cosim-selftest
 ```
 
+On a Linux host with no SDL3 installed, `NK_HEADLESS_SDL3=1` builds the selftests that open no
+window and touch no GPU or audio device against a test-only stand-in for the SDL3 thread, timer and
+atomic calls (`tests/native/sdl3_headless.h`). It covers `sched-selftest`, `hle-thread-selftest`,
+`heap-selftest`, `profiler-selftest`, `vfpu-tables-selftest`, `vfpu-interp-selftest`,
+`watchpoints-file-selftest` and `dispatch-isolation-selftest`; `native-core-tests` and
+`psmf-media-selftest` still need SDL3. Make refuses the switch when it finds SDL3, when
+`NK_REQUIRE_SDL3=1` is set, and beside a clean goal (which skips the search for SDL3; run it on its
+own first), so a build with SDL3 is unchanged. `python -m unittest tools.test_sdl3_headless` checks
+those refusals and builds and runs the stand-in's own selftest, on a host with or without SDL3.
+
+```bash
+make CC=gcc GAME_NAME=ci BUILD_DIR=build/headless NK_HEADLESS_SDL3=1 \
+  sched-selftest hle-thread-selftest heap-selftest profiler-selftest
+```
+
 `psmf-media-selftest` builds the vendored FFmpeg H.264 subset by default on Linux
 (`H264_FFMPEG=1`). When a change routes the native jobs, hosted `native_tools` runs it with that
 backend and the Windows job runs it on Media Foundation ([CI](CI.md)).
@@ -133,8 +148,10 @@ The player builds with the CMake route above or `make CC=gcc player`. Its launch
 (`sdl3-ttf` through `pkg-config`); a player built without it says so when it starts and asks for a
 rebuild with SDL3_ttf installed.
 
-- **BUILD PACKAGE** runs the system's own `python` (CPython 3.15 first, 3.14 when no 3.15 is runnable), `gcc` and `make` from
-  `PATH`. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
+- **BUILD PACKAGE** runs the system's own CPython, `gcc` and `make` from `PATH`. For CPython it
+  looks for a 3.15 as `python3.15`, `python3` or `python`, and only when no 3.15 is runnable for a
+  3.14 as `python3.14`, `python3` or `python`; each is version-checked. `PYTHON` picks the
+  interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
   tool is missing, the card names it and the Ubuntu package that provides it
   (`BUILD_TOOLCHAIN_MISSING`). The player's checks are tested on Linux; a whole game package
   built and launched on Linux has not been tested.

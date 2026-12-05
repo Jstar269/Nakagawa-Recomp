@@ -2069,9 +2069,65 @@ def _recorded_present_images(video: Path, vcounts: list[int], capture_dir: Path,
     return seen
 
 
-# The fake encoder sleeps this long after each frame it reads, so the recorder's pipe writes
-# block: a stall at least as long as a 4K-frame FFV1 encode on a slow host.
+# The fake encoder stalls this long inside each frame it takes, once the frame's first byte has
+# arrived, so every stall meets the recorder's write of that frame (videorec_selftest.c, #3481):
+# a stall at least as long as a 4K-frame FFV1 encode on a slow host.
 VIDEOREC_STALL_MS = 40
+
+
+def _new_pipe_bytes() -> int:
+    """How many bytes a new pipe holds on this host (Linux), or 0 where that cannot be read."""
+    try:
+        import fcntl
+    except ImportError:
+        return 0
+    query = getattr(fcntl, "F_GETPIPE_SZ", None)
+    if query is None:
+        return 0
+    read_end, write_end = os.pipe()
+    try:
+        return int(fcntl.fcntl(write_end, query))
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+
+
+def _videorec_stalls(report: Path, frames: int, frame_bytes: int, write_ms: int) -> tuple[int, int, int]:
+    """The fake encoder's stall report, checked: one stall inside every frame, each as long as asked.
+
+    The encoder counts and times its own stalls, so the check no longer depends on how fast the
+    host made the frames (#3481): with a stall between frames, a recorder that produced each
+    frame slower than the stall never waited, and the write time could fall under any bound. A
+    stall held the recorder when the rest of its frame was more than the recorder's pipe holds
+    (a Linux pipe is smaller than a frame), and then the recorder's write took at least as long
+    as the stall, so encoder_write_ms covers the stalls' time. A pipe that holds the frame (the
+    Windows recorder sizes its pipe to about two frames) leaves held at 0. Returns (stalls,
+    held, stalled_ms).
+    """
+    try:
+        text = report.read_text(encoding="ascii")
+    except OSError as error:
+        raise RuntimeError(f"the fake encoder wrote no stall report ({error}): the stall did not happen") from None
+    match = re.fullmatch(r"stalls=(\d+) held=(\d+) stalled_us=(\d+)\n", text)
+    if match is None:
+        raise RuntimeError(f"the fake encoder's stall report is not 'stalls=N held=N stalled_us=N': {text!r}")
+    stalls, held, stalled_us = (int(group) for group in match.groups())
+    stalled_ms = stalled_us // 1000
+    if stalls != frames or stalled_us < frames * VIDEOREC_STALL_MS * 1000:
+        raise RuntimeError(
+            f"the fake encoder stalled {stalls} times for {stalled_ms} ms over {frames} frames, not once "
+            f"inside each for {VIDEOREC_STALL_MS} ms: the stall did not happen")
+    pipe_bytes = _new_pipe_bytes()
+    want_held = frames if pipe_bytes and frame_bytes - 1 > pipe_bytes else 0
+    if held != want_held:
+        raise RuntimeError(
+            f"{held} of the fake encoder's {stalls} stalls held the recorder in its write; a "
+            f"{frame_bytes}-byte frame through a {pipe_bytes or 'unknown'}-byte pipe makes it {want_held}")
+    if held and write_ms < stalled_ms:
+        raise RuntimeError(
+            f"encoder writes took {write_ms} ms, though the encoder held them for {stalled_ms} ms: the "
+            "recorder's encoder_write_ms is not the time it waited")
+    return stalls, held, stalled_ms
 # Deterministic clock, not paced: recording refuses to start on the paced clock (#2080 review).
 _DETERMINISTIC = {"SR_DETERMINISTIC_CLOCK": "1", "SR_NOVBPACE": None}
 
@@ -2121,12 +2177,14 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
         rec_dir.mkdir()
         plain_path = plain_dir / "flight.json"
         rec_path = rec_dir / "flight.json"
+        stall_report = temp / "encoder-stalls.txt"
         run(build_dir, gui=True, offscreen=not mapped, sched=mapped, flight_output=plain_path,
             extra_env={**extra_env, **capture_env} if mapped else extra_env)
         run(build_dir, gui=True, offscreen=not mapped, sched=mapped, flight_output=rec_path,
             extra_env={**extra_env, **capture_env, "SR_VIDEOREC_DIR": str(out_dir),
                        "SR_VIDEOREC_CODEC": "ffv1", "SR_VIDEOREC_FFMPEG": str(fake_ffmpeg),
-                       "NK_VIDEOREC_FAKE_FFMPEG": f"enc=slow:{VIDEOREC_STALL_MS};mux=ok"})
+                       "NK_VIDEOREC_FAKE_FFMPEG": f"enc=slow:{VIDEOREC_STALL_MS};mux=ok",
+                       "NK_VIDEOREC_FAKE_STALLS": str(stall_report)})
         log_mode = "gui" if mapped else "gui-offscreen"
         log = (build_dir / f"{ARTIFACT_STEM}.{log_mode}.stderr.log").read_text(
             encoding="utf-8", errors="replace")
@@ -2188,12 +2246,9 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
         if (record["width"], record["height"]) != (DISPLAY_WIDTH, DISPLAY_HEIGHT):
             raise RuntimeError("the offscreen recording is not at the presenter's 480x272")
         count = int(record["frames"])
-        stall_ms = int(record["encoder_write_ms"])
-        # The encoder pipe holds about two frames on Windows (videorec.c sizes it) and the
-        # 64 KiB default on POSIX, so once it fills each write waits out most of a stall.
-        if stall_ms < count * VIDEOREC_STALL_MS // 2:
-            raise RuntimeError(
-                f"encoder writes took {stall_ms} ms for {count} frames: the stall did not happen")
+        write_ms = int(record["encoder_write_ms"])
+        stalls, held, stalled_ms = _videorec_stalls(stall_report, count, DISPLAY_WIDTH * DISPLAY_HEIGHT * 4,
+                                                    write_ms)
         rows = (out_dir / "frames.csv").read_text(encoding="utf-8").splitlines()[1:]
         if count < 2 or len(rows) != count:
             raise RuntimeError(f"record.json counts {count} frames, frames.csv {len(rows)}")
@@ -2222,7 +2277,8 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
     print(
         f"DISPLAY_SMOKE_VIDEOREC status=PASS mode={mode} frames={count} new={new} guest_flips={flips} "
         f"pictures={shown[0]}..{shown[-1]} audio_samples={samples} "
-        f"encoder_write_ms={stall_ms} stall_ms_per_frame={VIDEOREC_STALL_MS} "
+        f"encoder_stalls={stalls} held={held} stalled_ms={stalled_ms} encoder_write_ms={write_ms} "
+        f"stall_ms_per_frame={VIDEOREC_STALL_MS} "
         "clock=deterministic guest=MATCH vblank_counts=MATCH pixels=EXACT"
     )
     return 0
@@ -2539,6 +2595,134 @@ def run_player(build_dir: Path) -> int:
     return 0
 
 
+def _savestate_env(**values: str | None) -> dict[str, str | None]:
+    """A save-state route's environment (#2146): the deterministic clock, checkpoints every 8
+    VBLANKs, and nothing inherited that would record, replay, save, load or rename the disc."""
+    env: dict[str, str | None] = {
+        "SR_DETERMINISTIC_CLOCK": "1",
+        "SR_NOVBPACE": None,
+        "SR_REPLAY_CHECKPOINT_EVERY": "8",
+        "SR_DISC_ID": None,
+        "SR_RECORD": None,
+        "SR_REPLAY": None,
+        "SR_REPLAY_CHECKPOINTS": None,
+        "SR_SAVESTATE_DIR": None,
+        "SR_SAVESTATE_AT": None,
+        "SR_LOADSTATE": None,
+    }
+    env.update(values)
+    return env
+
+
+def _savestate_run(build_dir: Path, env: dict[str, str | None]) -> tuple[int, str]:
+    """Run the guest offscreen with this environment; its exit code and output, kept in its log."""
+    executable = (build_dir / f"{ARTIFACT_STEM}.exe").resolve()
+    if not executable.exists():
+        executable = (build_dir / ARTIFACT_STEM).resolve()
+    manifest = _read_manifest(build_dir / "fixture")
+    frames = int(manifest["frames"])
+    final_buffer = BACK_BUFFER if "back_buffer" in manifest and frames % 2 == 0 else FRAMEBUFFER
+    command = [
+        str(executable), "--image", str((build_dir / f"{ARTIFACT_STEM}_image.bin").resolve()),
+        f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none", "--sched", "--gui",
+        f"--expect-u32=0x{final_buffer:08x}:0x{final_frame_first_pixel(frames):08x}",
+    ]
+    run_env = os.environ.copy()
+    run_env.update({
+        "SDL_VIDEO_DRIVER": "dummy", "SDL_VIDEODRIVER": "dummy",
+        "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
+        "SR_VIDEO": "offscreen",
+    })
+    for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
+                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK"):
+        run_env.pop(key, None)
+    for key, value in env.items():
+        if value is None:
+            run_env.pop(key, None)
+        else:
+            run_env[key] = value
+    completed = subprocess.run(command, cwd=ROOT, env=run_env, capture_output=True, text=True,
+                               timeout=300, check=False)
+    output = completed.stdout + completed.stderr
+    write_if_changed(build_dir / f"{ARTIFACT_STEM}.savestate.log", output.encode("utf-8"))
+    return completed.returncode, output
+
+
+def savestate_smoke(build_dir: Path) -> int:
+    """Save states, stage 1 (#2146), on the display-smoke guest in the full runtime.
+
+    Three runs on the deterministic clock, each with a checkpoint stream: the uninterrupted run;
+    one that saves at the middle VBLANK and plays on; and a fresh process that loads that state,
+    replays it, is checked at the save VBLANK (every thread's registers, the scheduler, all of RAM
+    and VRAM) and plays on to the guest's end. All three streams must be identical and every run
+    must end in the guest's exact last frame. Then two load refusals a player can meet, a damaged
+    file and the host clock, each named before anything is replayed.
+    """
+    build_dir = build_dir.resolve()
+    manifest = _read_manifest(build_dir / "fixture")
+    frames = int(manifest["frames"])
+    save_at = max(1, frames // 2)
+    expect_marker = "status=PASS"
+    with tempfile.TemporaryDirectory(prefix="display-smoke-savestate-") as temp_dir:
+        temp = Path(temp_dir)
+        streams = {name: temp / f"{name}.ckpt" for name in ("plain", "saved", "loaded")}
+        state = temp / "NODISC.nkstate"
+
+        code, out = _savestate_run(build_dir, _savestate_env(SR_REPLAY_CHECKPOINTS=str(streams["plain"])))
+        if code != 0 or expect_marker not in out:
+            sys.stderr.write(out)
+            raise RuntimeError(f"the uninterrupted run exited {code}")
+
+        code, out = _savestate_run(build_dir, _savestate_env(
+            SR_REPLAY_CHECKPOINTS=str(streams["saved"]), SR_SAVESTATE_DIR=str(temp),
+            SR_SAVESTATE_AT=str(save_at)))
+        saved = re.search(r"^SAVESTATE_SAVED frame=(\d+) bytes=(\d+) path=", out, re.MULTILINE)
+        if code != 0 or expect_marker not in out or not saved or "SAVESTATE_REFUSED" in out:
+            sys.stderr.write(out)
+            raise RuntimeError(f"the saving run exited {code} or saved nothing")
+        frame = int(saved.group(1))
+        if frame < save_at or not state.is_file() or state.stat().st_size != int(saved.group(2)):
+            raise RuntimeError(f"the state was saved at frame {frame} or is not the file it names")
+
+        code, out = _savestate_run(build_dir, _savestate_env(
+            SR_REPLAY_CHECKPOINTS=str(streams["loaded"]), SR_LOADSTATE=str(state)))
+        if (code != 0 or expect_marker not in out or
+                f"LOADSTATE_COMPLETE frame={frame} checkpoints=1 " not in out or
+                "LOADSTATE_MISMATCH" in out or "LOADSTATE_NOT_RUN" in out):
+            sys.stderr.write(out)
+            raise RuntimeError(f"the loading run exited {code} without LOADSTATE_COMPLETE at frame {frame}")
+
+        plain = streams["plain"].read_text(encoding="utf-8")
+        checkpoints = plain.count("NKCKPT v=1 frame=")
+        if checkpoints < 2:
+            raise RuntimeError(f"the uninterrupted stream holds {checkpoints} checkpoints")
+        for name in ("saved", "loaded"):
+            if streams[name].read_text(encoding="utf-8") != plain:
+                diff = subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "nkstate.py"), "ckpt-diff", str(streams["plain"]),
+                     str(streams[name])], capture_output=True, text=True, check=False)
+                raise RuntimeError(f"the {name} run's checkpoints differ: {diff.stdout.strip()}")
+
+        data = bytearray(state.read_bytes())
+        refusals = []
+        damaged = temp / "damaged.nkstate"
+        data[len(data) // 2] ^= 0x01
+        damaged.write_bytes(bytes(data))
+        refusals.append(("a damaged file", _savestate_env(SR_LOADSTATE=str(damaged)), "reason=segment-hash"))
+        refusals.append(("the host clock", _savestate_env(SR_LOADSTATE=str(state), SR_DETERMINISTIC_CLOCK=None),
+                         "reason=clock-not-deterministic"))
+        for what, env, reason in refusals:
+            code, out = _savestate_run(build_dir, env)
+            if code != 1 or f"LOADSTATE_REFUSED {reason} " not in out or "LOADSTATE: replaying" in out:
+                sys.stderr.write(out)
+                raise RuntimeError(f"a load with {what} was not refused as {reason} (exit {code})")
+    print(
+        f"DISPLAY_SMOKE_SAVESTATE status=PASS frames={frames} saved={frame} checkpoints={checkpoints} "
+        f"refusals={len(refusals)}"
+    )
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2586,6 +2770,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the guest at its manifest's 0x08810000 with cheats on: every cheat is refused",
     )
     cheats_relocated_parser.add_argument("--build-dir", type=Path, required=True)
+    savestate_parser = subparsers.add_parser(
+        "savestate",
+        help="save a state mid-run, load it in a fresh run, and compare both with an uninterrupted run",
+    )
+    savestate_parser.add_argument("--build-dir", type=Path, required=True)
     cheats_windowed_parser = subparsers.add_parser(
         "cheats-windowed",
         help="run the base-0 guest with cheats on in windows that cannot show the cheats marker",
@@ -2625,6 +2814,8 @@ def main(argv: list[str] | None = None) -> int:
             return cheats_base0(args.build_dir)
         if args.command == "cheats-relocated":
             return cheats_relocated(args.build_dir)
+        if args.command == "savestate":
+            return savestate_smoke(args.build_dir)
         if args.command == "cheats-windowed":
             return cheats_windowed(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")

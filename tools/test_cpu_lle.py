@@ -54,6 +54,7 @@ _MAKE_ASSIGN = re.compile(
     r"^(?:override\s+|export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*(?::{1,3}|\?|\+|!)?=(.*)$")
 _MAKE_REF = re.compile(r"\$[({]([A-Za-z_][A-Za-z0-9_.-]*)[)}]")
 _MAKE_OUTPUT = re.compile(r"(?:^|\s)-o(?:\s|$)")
+_MAKE_OUTPUT_OPERAND = re.compile(r"(^|\s)-o\s+(\S+)")
 _C_SOURCE = re.compile(r"[\w./-]+\.c\b")
 _C_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]+"([^"]+\.c)"', re.MULTILINE)
 
@@ -107,6 +108,8 @@ def makefile_link_recipes(makefile, source):
     ``$(VAR)`` references expanded (all of a name's assignments, ``+=`` and conditional
     ones included), so a source listed through a variable such as RT_SRCS counts; a
     ``.c`` file a linked source ``#include``s (a white-box selftest) counts as linked.
+    The command keeps its own text except the ``-o`` operand, which is expanded the same
+    way, so an output named through a variable (HLE_THREAD_SELFTEST_BIN) is seen by name.
     """
     lines = _make_logical_lines(makefile)
     values = {}
@@ -123,7 +126,10 @@ def makefile_link_recipes(makefile, source):
             continue
         sources = set(_C_SOURCE.findall(_expand_make(line, variables)))
         if source in sources:
-            recipes.append((number, " ".join(line.split()), _with_included_sources(sources)))
+            command = _MAKE_OUTPUT_OPERAND.sub(
+                lambda m: f"{m.group(1)}-o {_expand_make(m.group(2), variables)}",
+                " ".join(line.split()))
+            recipes.append((number, command, _with_included_sources(sources)))
     return recipes
 
 
@@ -814,9 +820,6 @@ int sr_title_config_vblank_counters(uint32_t *frame_addr, uint32_t *vsync_addr) 
 }
 int sr_title_config_is_worker_entry(uint32_t entry) { (void)entry; return 0; }
 int sr_title_config_is_launcher_entry(uint32_t entry) { (void)entry; return 0; }
-int sr_title_config_dispatch_alias(uint32_t from, uint32_t *to_addr) {
-    (void)from; (void)to_addr; return 0;
-}
 const SrTitleRuntimeConfig *sr_title_config(void) {
     static const SrTitleRuntimeConfig unconfigured;
     return &unconfigured;
@@ -1472,10 +1475,15 @@ class MakefileWiringTests(unittest.TestCase):
             "\t\tsrc/rt/guest_interp.c",
             "compile-only:",
             "\t$(CC) -c src/rt/guest_interp.c",
+            "NAMED_BIN = $(BUILD_DIR)/named_output.exe",
+            "named-output:",
+            "\t$(CC) -o $(NAMED_BIN) $(SRCS)",
         ))
         recipes = makefile_link_recipes(makefile, "src/rt/guest_interp.c")
-        self.assertEqual([number for number, _command, _linked in recipes], [5, 8, 10])
-        joined, variable, white_box = (linked for _number, _command, linked in recipes)
+        self.assertEqual([number for number, _command, _linked in recipes], [5, 8, 10, 16])
+        # An output named through a variable is reported by its expanded name.
+        self.assertEqual(recipes[3][1], "$(CC) -o $(BUILD_DIR)/named_output.exe $(SRCS)")
+        joined, variable, white_box = (linked for _number, _command, linked in recipes[:3])
         self.assertNotIn("src/rt/cpu_lle.c", joined)
         self.assertIn("src/rt/cpu_lle.c", variable)
         # tests/native/domain_mode_selftest.c #includes recomp.c, cpu_lle.c, domain_mode.c.

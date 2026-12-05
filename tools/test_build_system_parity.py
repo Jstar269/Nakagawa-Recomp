@@ -12,11 +12,13 @@ that selects code.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from typing import ClassVar
 import unittest
 import sys
 
@@ -234,6 +236,61 @@ class BuildSystemParityTests(unittest.TestCase):
                 inside.add(number)
         return inside
 
+    #: mk fragments that link only with one fixed cross linker, never the host's, keyed to that
+    #: linker's driver: a --wrap there needs no host conditional, only that driver's command.
+    FIXED_LINKER_FRAGMENTS = {
+        "mk/lite_3ds.mk": "$(LITE_ARM)-gcc",  # devkitARM's GNU ld, the New 3DS build (#3492)
+    }
+
+    @classmethod
+    def _wrap_problems(cls, relative: str, text: str) -> list[str]:
+        """Each --wrap in *text* that a host whose linker lacks the option could be asked to take."""
+        lines = text.splitlines()
+        inside = cls._make_lines_inside_conditionals(text)
+        driver = cls.FIXED_LINKER_FRAGMENTS.get(relative)
+        problems = []
+        for number, line in enumerate(lines, 1):
+            if "--wrap" not in line.split("#", 1)[0]:
+                continue
+            if driver is not None:
+                start = number
+                while start > 1 and lines[start - 2].rstrip().endswith("\\"):
+                    start -= 1
+                # The command the option belongs to: the logical line up to the option, after its
+                # last shell separator, so a host command chained onto the driver is not covered.
+                pieces = [text.rstrip().removesuffix("\\") for text in lines[start - 1:number - 1]]
+                pieces.append(line.split("--wrap", 1)[0])
+                command = re.split(r";|&&|\|", " ".join(pieces))[-1]
+                if not command.lstrip().startswith(driver + " "):
+                    problems.append(f"{relative}:{number} passes --wrap outside a {driver} command: "
+                                    f"{line.strip()}")
+            elif number not in inside:
+                problems.append(f"{relative}:{number} passes --wrap outside a host conditional: "
+                                f"{line.strip()}")
+        return problems
+
+    def test_a_fixed_linker_fragment_keeps_its_wraps_in_its_linker_command(self) -> None:
+        """mk/lite_3ds.mk links only with devkitARM's GNU ld, so its wraps need no host
+        conditional, but only that linker's own command may pass one."""
+        continued = " \\"  # a Make line continuation
+        linked = "\n".join(("app.elf: a.o", "\t$(LITE_ARM)-gcc -specs=x.specs" + continued,
+                            "\t\t-Wl,--wrap=exit" + continued, "\t\ta.o -o $@", ""))
+        self.assertEqual(self._wrap_problems("mk/lite_3ds.mk", linked), [])
+        for refused in (
+            "app.elf: a.o\n\t$(CC) -Wl,--wrap=exit a.o -o $@\n",
+            "LITE_WRAPS := -Wl,--wrap=exit\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc a.o -o $@\n\t$(CC) -Wl,--wrap=exit a.o\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc-ar rcs x.a -Wl,--wrap=exit\n",
+            "\n".join(("app.elf: a.o", "\t$(LITE_ARM)-gcc a.o -o $@ &&" + continued,
+                       "\t\t$(CC) -Wl,--wrap=exit b.o -o host", "")),
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc a.o -o $@; $(CC) -Wl,--wrap=exit b.o\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc -E a.c | $(CC) -Wl,--wrap=exit -x c -\n",
+        ):
+            with self.subTest(text=refused):
+                self.assertEqual(len(self._wrap_problems("mk/lite_3ds.mk", refused)), 1)
+        # Any other fragment still needs a host conditional for the same command.
+        self.assertEqual(len(self._wrap_problems("mk/selftests.mk", linked)), 1)
+
     def test_ge_patch_tess_malloc_wrap_is_conditional_in_the_makefile(self) -> None:
         """ge-patch-tess-selftest's failing-allocator case links with -Wl,--wrap=malloc, which
         Apple's ld64 and MSVC's linker lack: the Makefile adds it only off a Mac
@@ -255,17 +312,15 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc",
                       choice.group(2))
         # Every --wrap option in the Makefile and the mk fragments sits inside a conditional, so
-        # no host whose linker lacks the option is asked to take one.
+        # no host whose linker lacks the option is asked to take one. A fragment that links only
+        # with one fixed cross linker keeps its wraps in that linker's command instead.
         for path in (ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))):
-            text = path.read_text(encoding="utf-8")
-            inside = self._make_lines_inside_conditionals(text)
-            for number, line in enumerate(text.splitlines(), 1):
-                if "--wrap" not in line.split("#", 1)[0]:
-                    continue
-                with self.subTest(file=path.relative_to(ROOT).as_posix(), line=number):
-                    self.assertIn(number, inside,
-                                  f"{path.relative_to(ROOT).as_posix()}:{number} passes --wrap "
-                                  f"outside a host conditional: {line.strip()}")
+            relative = path.relative_to(ROOT).as_posix()
+            with self.subTest(file=relative):
+                self.assertEqual(self._wrap_problems(relative, path.read_text(encoding="utf-8")), [])
+        for relative in self.FIXED_LINKER_FRAGMENTS:
+            with self.subTest(fixed_linker_fragment=relative):
+                self.assertTrue((ROOT / relative).is_file(), f"{relative} no longer exists")
         # CMake builds no GE patch-tessellation selftest. A future target there must guard its
         # wrap like test_disc_expand's, and this test must learn to read that guard.
         self.assertNotIn("ge_patch_tess_selftest.c", self.cmake_text,
@@ -869,6 +924,237 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertTrue(target in self.prerequisites, f"REVIEW.md names a target that does not exist: {target}")
                 self.assertTrue(target in self.hosted, f"REVIEW.md names {target}, which no hosted gate runs")
+
+
+_COUNT_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+
+
+class GpuCoherenceMutantWiringTests(unittest.TestCase):
+    """gpu-coherence-selftest runs every mutant target docs/CI.md says follows it (#3328).
+
+    Failing-before (review of #3310): dropping gpu-line-mutants or gpu-logic-op-mutants from the
+    recipe survived every unit test, since the catalog check only asks that each target exists.
+    """
+
+    def _recipe_make_targets(self) -> list[str]:
+        """The targets the gpu-coherence-selftest recipe runs through a recursive $(MAKE)."""
+        lines = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8").splitlines()
+        starts = [index for index, line in enumerate(lines) if line.startswith("gpu-coherence-selftest:")]
+        if len(starts) != 1:
+            raise AssertionError(f"mk/selftests.mk has {len(starts)} gpu-coherence-selftest rules, not one")
+        targets = []
+        for line in lines[starts[0] + 1:]:
+            if not line.startswith("\t"):
+                break
+            match = re.match(r"\t@?\$\(MAKE\)(?:\s+-\S+)*\s+([a-z0-9-]+)", line)
+            if match is not None:
+                self.assertNotIn("||", line, f"gpu-coherence-selftest must propagate failures: {line.strip()}")
+                targets.append(match.group(1))
+        return targets
+
+    @staticmethod
+    def _documented_mutant_targets() -> tuple[int, list[str]]:
+        """The count and the names in docs/CI.md's "N mutant targets follow" passage."""
+        text = (ROOT / "docs/CI.md").read_text(encoding="utf-8")
+        match = re.search(r"(?s)\b([A-Za-z]+)\s+mutant\s+targets\s+follow\b(.*?)"
+                          r"\sA\s+mutant\s+target\s+that\s+gets\s+exit\s+77", text)
+        if match is None:
+            raise AssertionError('docs/CI.md has no "<count> mutant targets follow" passage for gpu-coherence-selftest')
+        word = match.group(1).lower()
+        if word not in _COUNT_WORDS:
+            raise AssertionError(f'docs/CI.md counts the mutant targets as "{match.group(1)}", not a number word')
+        names = re.findall(r"`([a-z0-9-]+-mutants?)`", match.group(2))
+        return _COUNT_WORDS[word], names
+
+    def test_recipe_runs_every_mutant_target_ci_md_lists(self) -> None:
+        count, documented = self._documented_mutant_targets()
+        run = [target for target in self._recipe_make_targets() if target.endswith(("-mutant", "-mutants"))]
+        self.assertEqual(len(documented), len(set(documented)), f"docs/CI.md names a mutant target twice: {documented}")
+        self.assertEqual(len(documented), count,
+                         f"docs/CI.md says {count} mutant targets follow but names {len(documented)}: {documented}")
+        for target in documented:
+            with self.subTest(target=target):
+                self.assertIn(target, run, f"docs/CI.md lists {target}, which gpu-coherence-selftest does not run")
+        for target in run:
+            with self.subTest(target=target):
+                self.assertIn(target, documented, f"gpu-coherence-selftest runs {target}, which docs/CI.md does not list")
+        self.assertEqual(len(run), len(set(run)), f"gpu-coherence-selftest runs a mutant target twice: {run}")
+
+
+# The gpu-coherence mutant families that build one binary per mutant, each with the macro it switches on.
+_GPU_MUTANT_FAMILIES = {
+    "gpu-coherence-selftest-snapbar-mutants": "SR_GPU_SNAPBAR_MUTANT",
+    "gpu-dst-read-mutants": "SR_GPU_DSTREAD_MUTANT",
+    "gpu-stencil-once-mutants": "SR_GPU_STENCIL_ONCE_MUTANT",
+    "gpu-logic-op-mutants": "SR_GPU_LOGIC_MUTANT",
+    "gpu-line-mutants": "SR_GPU_LINE_MUTANT",
+}
+
+# A stand-in for gcc: logs each call, one line of arguments, and creates the file it names with -o.
+_LOGGING_CC = (
+    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$NK_TEST_CC_LOG"\nout=\n'
+    'while [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; fi; shift; done\n'
+    '[ -z "$out" ] || : > "$out"\n'
+)
+# Windows' own sort.exe, which a default Git for Windows PATH finds before the POSIX one: it ends each
+# line with CRLF. The recipe must not depend on which sort it finds.
+_CRLF_SORT = '#!/bin/sh\nwhile IFS= read -r line; do printf "%s\\r\\n" "$line"; done\n'
+
+
+class GpuMutantSharedObjectTests(unittest.TestCase):
+    """A gpu-coherence mutant family compiles the binary's unchanged sources once, not per mutant.
+
+    Every family's macro is read by src/rt/gpu_sdl3vk/ge_gpu.c alone, yet each of the 44 mutants
+    compiled every source of the selftest again, about half of each build. The family's recipe, as
+    make prints it, runs here against a logging compiler.
+    """
+
+    TU = "src/rt/gpu_sdl3vk/ge_gpu.c"
+    make: ClassVar[str | None]
+    shell: ClassVar[str | None]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.make = shutil.which("mingw32-make") or shutil.which("make")
+        cls.shell = shutil.which("sh")
+
+    def setUp(self) -> None:
+        if not self.make or not self.shell:
+            self.skipTest("GNU Make and a POSIX sh are required to print and run the recipe")
+        holder = tempfile.TemporaryDirectory(prefix="nk-gpu-mutant-objects-")
+        self.addCleanup(holder.cleanup)
+        self.scratch = Path(holder.name)
+        self.build_root = (self.scratch / "build").as_posix()
+        self.build_dir = f"{self.build_root}/gpu"
+
+    def _printed(self, *goals: str) -> str:
+        assert self.make is not None
+        done = subprocess.run(
+            [self.make, "-n", "-B", "--no-print-directory", "CC=gcc", f"BUILD_ROOT={self.build_root}",
+             f"BUILD_DIR={self.build_dir}", *goals],
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout
+
+    def _bin_command(self) -> tuple[list[str], list[str]]:
+        """GPU_COHERENCE_BIN's own rule: the flags before its -o, and what it links, in its order."""
+        binary = f"{self.build_dir}/gpu_coherence_selftest.exe"
+        text = self._printed(binary).replace("\\\n", " ")
+        command = next(line for line in text.splitlines() if f"-o {binary} " in line)
+        flags, inputs = command.split(f"-o {binary} ", 1)
+        return flags.split(), [word for word in inputs.split() if word.endswith((".c", ".o"))]
+
+    def _run(self, functions: str, script: str,
+             cwd: Path = ROOT) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        assert self.shell is not None
+        stubs = self.scratch / "bin"
+        stubs.mkdir(exist_ok=True)
+        for name, body in (("gcc", _LOGGING_CC), ("sort", _CRLF_SORT)):
+            (stubs / name).write_text(body, encoding="utf-8", newline="\n")
+            (stubs / name).chmod(0o755)
+        log = self.scratch / "cc.log"
+        log.write_text("", encoding="utf-8")
+        env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+               "NK_TEST_CC_LOG": str(log)}
+        done = subprocess.run([self.shell, "-c", f"{functions}\n{script}"], cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=120)
+        return done, [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
+
+    def _functions(self, family: str) -> str:
+        """The recipe's shell functions, as make passes them to the shell."""
+        recipe = self._printed(family)
+        self.assertIn("nk_mutant_object() {", recipe, f"{family} builds no mutant from shared objects")
+        start = recipe.index("nk_mutant_object() {")
+        return recipe[start:recipe.index("nk_objdir=", start)]
+
+    def test_each_family_names_its_own_macro_to_both_steps(self) -> None:
+        makefile = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        for family, macro in _GPU_MUTANT_FAMILIES.items():
+            with self.subTest(family=family):
+                start = makefile.index(f"\n{family}: ")
+                recipe = makefile[start:makefile.index("\n\n", start)]
+                self.assertEqual(re.findall(r"nk_mutant_objects (\S+) ", recipe), [macro])
+                self.assertEqual(re.findall(r'nk_mutant_link "\$\$bin" "\$\$nk_objdir" (\w+)=', recipe), [macro])
+                self.assertNotIn("$(GEGPU_SRCS)", recipe, f"{family} still compiles every source per mutant")
+                self.assertLess(recipe.index("nk_mutant_objects "), recipe.index("for m in "))
+
+    def test_a_family_compiles_the_other_sources_once_and_the_mutant_file_per_mutant(self) -> None:
+        bin_flags, inputs = self._bin_command()
+        self.assertIn(self.TU, inputs)
+        for flag in ("-ffunction-sections", "-fdata-sections"):
+            self.assertIn(flag, bin_flags)
+        gc_sections = [flag for flag in bin_flags if flag.endswith(("--gc-sections", "-dead_strip"))]
+        self.assertEqual(len(gc_sections), 1, bin_flags)
+        sources = [word for word in inputs if word.endswith(".c") and word != self.TU]
+        objdir = (self.scratch / "family_mutant_objects").as_posix()
+        binaries = [(self.scratch / f"family_mutant{m}.exe").as_posix() for m in (1, 2)]
+        done, calls = self._run(
+            self._functions("gpu-stencil-once-mutants"),
+            f'nk_mutant_objects SR_GPU_STENCIL_ONCE_MUTANT "{objdir}" || exit 1\n'
+            + "".join(f'nk_mutant_link "{binary}" "{objdir}" SR_GPU_STENCIL_ONCE_MUTANT={m} || exit 1\n'
+                      for m, binary in zip((1, 2), binaries, strict=True)),
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        compiles = [call for call in calls if "-c" in call]
+        compiled = [call[call.index("-c") + 1] for call in compiles]
+        self.assertEqual(compiled, sources + [self.TU, self.TU])
+        for call in compiles:
+            for flag in ("-DSR_GPU_COHERENCE_SELFTEST", "-ffunction-sections", "-fdata-sections"):
+                self.assertIn(flag, call, "a mutant compiles with GPU_COHERENCE_BIN's flags")
+        for call in compiles[:len(sources)]:
+            self.assertFalse(any("MUTANT" in word for word in call), call)
+            self.assertTrue(call[call.index("-o") + 1].startswith(objdir + "/"), call)
+        for m, (call, binary) in enumerate(zip(compiles[len(sources):], binaries, strict=True), start=1):
+            self.assertIn(f"-DSR_GPU_STENCIL_ONCE_MUTANT={m}", call)
+            self.assertEqual(call[call.index("-o") + 1], f"{binary}.o")
+        links = [call for call in calls if "-c" not in call]
+        self.assertEqual(len(links), 2, links)
+        for link, binary in zip(links, binaries, strict=True):
+            self.assertEqual(link[link.index("-o") + 1], binary)
+            self.assertIn(gc_sections[0], link, "a mutant links with GPU_COHERENCE_BIN's flags")
+            linked = [word for word in link if word.endswith(".o")]
+            objects = {source: f"{objdir}/{source.replace('/', '_')}.o" for source in sources}
+            expected = [f"{binary}.o" if word == self.TU else objects.get(word, word) for word in inputs]
+            self.assertEqual(linked, expected, "a mutant links what GPU_COHERENCE_BIN links, in its order")
+
+    def test_a_macro_another_file_reads_is_refused_before_anything_compiles(self) -> None:
+        """The selftest itself reads SR_GPU_MIPS_SELFTEST: shared objects would build it without."""
+        objdir = (self.scratch / "refused_mutant_objects").as_posix()
+        done, calls = self._run(self._functions("gpu-line-mutants"),
+                                f'nk_mutant_objects SR_GPU_MIPS_SELFTEST "{objdir}"')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("SR_GPU_MIPS_SELFTEST is named in ", done.stderr)
+        for reader in (self.TU, "tests/native/gpu_coherence_selftest.c"):
+            self.assertIn(f" {reader} ", done.stderr)
+        self.assertIn(f"and not in {self.TU} alone", done.stderr)
+        self.assertEqual(calls, [])
+        self.assertFalse(Path(objdir).exists())
+
+    def test_a_header_inc_or_third_party_reader_is_refused(self) -> None:
+        """A shared source also compiles the headers, .inc files and third_party sources it reads."""
+        functions = self._functions("gpu-line-mutants")
+        for number, reader in enumerate(("", "src/rt/gpu_sdl3vk/ge_gpu.h", "src/rt/gpu_sdl3vk/sdl3vk_selftest.inc",
+                                         "third_party/xbrz/xbrz.c")):
+            with self.subTest(reader=reader or "the mutant file alone"):
+                tree = self.scratch / f"tree{number}"
+                for directory in ("src/rt/gpu_sdl3vk", "tests/native", "third_party/xbrz"):
+                    (tree / directory).mkdir(parents=True, exist_ok=True)
+                for path in (self.TU, reader):
+                    if path:
+                        (tree / path).write_text("#ifdef SR_GPU_LINE_MUTANT\n#endif\n", encoding="utf-8")
+                objdir = (tree / "line_mutant_objects").as_posix()
+                done, calls = self._run(functions, f'nk_mutant_objects SR_GPU_LINE_MUTANT "{objdir}"', cwd=tree)
+                if not reader:
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertTrue(calls)
+                    continue
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(reader, done.stderr)
+                self.assertIn(f"and not in {self.TU} alone", done.stderr)
+                self.assertEqual(calls, [])
+                self.assertFalse(Path(objdir).exists())
 
 
 if __name__ == "__main__":

@@ -585,6 +585,8 @@ void sr_flight_set_present_upscale(const char *mode) {
     s_flight_upscale[n] = '\0';
 }
 
+const char *sr_flight_build_id(void) { return s_flight_build_id; }
+
 void sr_flight_init(void) {
     sr_watch_configure();
     if (s_flight_init_state == 2) return;

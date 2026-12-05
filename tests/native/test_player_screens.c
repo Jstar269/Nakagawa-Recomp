@@ -404,6 +404,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_STEAM, FLOW_PAGE_STEAM, FLOW_PAGE_STEAM_ACCOUNTS,
                FLOW_PAGE_STEAM_BLOCKED, FLOW_PAGE_TITLE_TALL,
                FLOW_PAGE_QUEUE, FLOW_PAGE_QUEUE_PAUSED, FLOW_PAGE_QUEUE_HELD,
+               FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
                FLOW_PAGE_TITLE_LONGEST_ACE,
                FLOW_CONSENT_FULL, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
@@ -695,8 +696,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         }
     }
     settings.pacing = "PSP timing";
-    settings.pacing_sentence = "Sets whether every game, in every play mode, follows PSP timing "
-                               "or adds no frame cap.";
+    settings.pacing_sentence = "PSP timing matches original frame rate. No extra cap "
+                               "shows every frame.";
     settings.scaling = "Sharp";
     settings.preset = "Medium";
     if (g_enhanced_preset_note != NULL) {
@@ -801,7 +802,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_SETTINGS_BUILD_CACHE) {
         settings.notice = "Shared library cache cleared. The next build compiles its libraries again.";
     }
-    settings.current_version = "0.1.0-dev";
+    settings.current_version = "0.0.4";
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
@@ -1393,6 +1394,54 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         saves.logical_width = g_flow_width;
         saves.logical_height = g_flow_height;
         return player_ui_screen_saves(ui, &saves);
+    }
+    if (which == FLOW_PAGE_CHEATS || which == FLOW_PAGE_CHEATS_OFF ||
+        which == FLOW_PAGE_CHEATS_NONE) {
+        /* #2639: a full page of made-up cheats in every state a row has, with Previous and
+           Next, the note of what a launch applies and a refused change; the same list with
+           the Cheats setting off; and a game with no cheat file. */
+        static const PlayerUiCheatsRow rows[PLAYER_UI_CHEATS_ROW_CAP] = {
+            {"Synthetic counter stays full", "On", NULL, true, true},
+            {"Synthetic timer stops", "Off", NULL, false, true},
+            {"Synthetic patch", "Cannot run",
+             "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is "
+             "not supported.", false, false},
+            {"Synthetic table fill", "On, cannot run",
+             "Line 22 of the file would bring what the file's cheats do in one frame past the limit "
+             "(16384 writes, 1048576 bytes, 16384 codes); turn another cheat off to use this one.",
+             true, false}
+        };
+        PlayerUiCheatsModel cheats;
+        memset(&cheats, 0, sizeof(cheats));
+        cheats.title = "Synthetic Untested Fixture";
+        cheats.title_index = 0u;
+        cheats.switch_on = which != FLOW_PAGE_CHEATS_OFF;
+        if (which == FLOW_PAGE_CHEATS_NONE) {
+            cheats.lead = "No cheats for this game yet. Put your own CWCheat file at cheats/TEST00001.ini "
+                          "in the user data folder, or get a cheat database in Settings > Online and "
+                          "developer options.";
+            cheats.note = "Cheats are on, and no cheat is turned on for this game.";
+        } else {
+            cheats.lead = "From your file cheats/TEST00001.ini. A change applies the next time the game "
+                          "starts.";
+            cheats.rows = rows;
+            cheats.row_count = PLAYER_UI_CHEATS_ROW_CAP;
+            cheats.first_row = 4u;
+            cheats.total = 12u;
+            if (which == FLOW_PAGE_CHEATS) {
+                cheats.note = "Cheats on for this game: 1, and 1 more that cannot run. The game shows a "
+                              "marker while they apply.";
+                cheats.note_kind = PLAYER_UI_NOTE_WARNING;
+                cheats.status = "This cheat cannot run: line 14 is code type 0xA (PPSSPP's vibration "
+                                "and shader codes), which is not supported.";
+                cheats.status_kind = PLAYER_UI_NOTE_WARNING;
+            } else {
+                cheats.note = "Cheats are off. Nothing here applies until you turn Cheats on.";
+            }
+        }
+        cheats.logical_width = g_flow_width;
+        cheats.logical_height = g_flow_height;
+        return player_ui_screen_cheats(ui, &cheats);
     }
     if (which == FLOW_PAGE_TITLE_STEAM) {
         /* #2152: a disc's title page with all three of Add to Steam, Report a problem
@@ -2815,7 +2864,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_LOVE_ALL + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_CHEATS + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -3546,6 +3595,61 @@ static bool flow_case_shows(FlowCase which, int width, int height, const char *n
     bool shows = draw_shows(flow_case_layout(which, width, height, &ui), needle);
     nk_ui_destroy(ui);
     return shows;
+}
+
+/* Whether `needle` is a whole text run in `draw`: on screen, unclipped, inside the window. */
+static bool draw_shows_whole(const NkUiDrawList *draw, const char *needle, int width, int height) {
+    const size_t needle_length = strlen(needle);
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || run->length != needle_length ||
+            memcmp(run->text, needle, needle_length) != 0) {
+            continue;
+        }
+        if (command_shows(cmd) && cmd->clip[0] == cmd->bounds[0] && cmd->clip[1] == cmd->bounds[1] &&
+            cmd->clip[2] == cmd->bounds[2] && cmd->clip[3] == cmd->bounds[3] && cmd->bounds[0] >= 0 &&
+            cmd->bounds[1] >= 0 && cmd->bounds[2] <= width && cmd->bounds[3] <= height) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether `needle` is a whole run on screen in `which`, as first laid out. */
+static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle) {
+    NkUi *ui = NULL;
+    const bool whole = draw_shows_whole(flow_case_layout(which, width, height, &ui), needle, width, height);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
+}
+
+/* `which` laid out, then scrolled with wheel notches over the middle of the window until its
+   card has reached its end: whether `needle` is then a whole run on screen. */
+static bool flow_case_scrolled_shows_whole(FlowCase which, int width, int height, const char *needle) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+    double clock_s = 0.0;
+    bool whole;
+    for (int notch = 0; ui != NULL && notch < 16; ++notch) {
+        NkUiEvent wheel;
+        memset(&wheel, 0, sizeof(wheel));
+        wheel.type = NK_UI_EV_WHEEL;
+        wheel.x = g_flow_width * 0.5f;
+        wheel.y = g_flow_height * 0.5f;
+        wheel.dir = NK_UI_DIR_DOWN;
+        wheel.down = true;
+        nk_ui_push_event(ui, &wheel);
+        for (int frame = 0; frame < 4; ++frame) {
+            clock_s += 1.0 / 60.0;
+            nk_ui_begin(ui, clock_s);
+            (void)draw_flow_case(ui, which);
+            draw = end_frame(ui);
+        }
+    }
+    whole = draw_shows_whole(draw, needle, width, height);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
 }
 
 /* The developer log's box at 1280 x 800 is 479 px, about 30 of its 16 px
@@ -4474,8 +4578,8 @@ static void test_settings_pages(void) {
                            "%d%% text", views[v].w, views[v].h, views[v].text);
             CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, views[v].w, views[v].h,
                                        "Graphics preset", "Ultra",
-                                       "Library-wide for Enhanced and Ace; Authentic ignores "
-                                       "it, and each game's part choices win.",
+                                       "Applies to every game in Enhanced and Ace, not in "
+                                       "Authentic. A game's own part choices come first.",
                                        g_enhanced_preset_note, true),
                   message);
         }
@@ -4801,8 +4905,8 @@ static void test_settings_pages(void) {
               "Frame pacing, on the Motion tab, switches in every play mode");
         g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_PACING;
         CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 1280, 720, "Frame pacing", "PSP timing",
-                                   "Sets whether every game, in every play mode, follows PSP "
-                                   "timing or adds no frame cap.", NULL, true),
+                                   "PSP timing matches original frame rate. No extra cap "
+                                   "shows every frame.", NULL, true),
               "focusing Frame pacing shows its value and what it changes");
         g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
@@ -9082,6 +9186,67 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
+static void test_wizard_summary_fits_the_card(void) {
+    static const int widths[] = {960, 1280};
+    static const int text_sizes[] = {90, 100, 125, 150};
+    static char dump[CASE_DUMP_CAP];
+    const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x000010u);
+    const NkUiId summary_id = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001002u);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    PlayerUiWizardModel wizard = {0};
+    char summary[128];
+    text.measure = screen_test_wide_measure;
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the wizard summary layout");
+    if (ui == NULL) return;
+    set_still_prefs(ui, nk_ui_prompt_style(ui));
+    wizard.step = WIZARD_STEP_READY_LAUNCH;
+    wizard.logical_width = 1280.0f;
+    wizard.logical_height = 720.0f;
+    wizard.title_name = "Synthetic Showcase Scene";
+    wizard.disc_id = "TEST00007";
+    wizard.summary_line = summary;
+    for (int ready = 0; ready < 2; ++ready) {
+        wizard.runtime_ready = ready != 0;
+        snprintf(summary, sizeof(summary), NK_UI_EN_ADAPTER_DISC_SUMMARY,
+                 NK_UI_EN_ADAPTER_RESOLUTION_NATIVE, NK_UI_EN_ADAPTER_WINDOWED, 80,
+                 wizard.runtime_ready ? NK_UI_EN_ADAPTER_PACKAGE_READY
+                                      : NK_UI_EN_ADAPTER_PACKAGE_NOT_BUILT);
+        for (size_t w = 0u; w < sizeof(widths) / sizeof(widths[0]); ++w) {
+            for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                NkUiViewport viewport = launcher_viewport(widths[w], widths[w] * 9 / 16, 1.0f);
+                viewport.text_size_pct = text_sizes[t];
+                nk_ui_set_viewport(ui, &viewport);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_wizard(ui, &wizard);
+                const NkUiDrawList *draw = end_frame(ui);
+                const NkUiDrawCmd *card = find_command(draw, card_id, NK_UI_DRAW_RECTANGLE, 0u);
+                int inset = (int)floorf(16.0f * nk_ui_scale_for_viewport(&viewport).density);
+                bool whole = card != NULL && find_command(draw, summary_id, NK_UI_DRAW_TEXT, 0u) != NULL &&
+                             nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                             dump_says(dump, summary);
+                for (uint32_t i = 0u; whole && i < draw->ncmd; ++i) {
+                    const NkUiDrawCmd *line = &draw->cmd[i];
+                    if (line->element_id != summary_id || line->kind != NK_UI_DRAW_TEXT) continue;
+                    whole = line->bounds[0] >= card->bounds[0] + inset - 1 &&
+                            line->bounds[2] <= card->bounds[2] - inset + 1 &&
+                            line->bounds[1] >= card->bounds[1] && line->bounds[3] <= card->bounds[3] &&
+                            memcmp(line->bounds, line->clip, sizeof(line->bounds)) == 0;
+                }
+                if (!whole) {
+                    fprintf(stderr, "  wizard summary at %d x %d with %d%% text: %s\n",
+                            viewport.pixel_w, viewport.pixel_h, viewport.text_size_pct, summary);
+                }
+                CHECK(whole, "the final wizard step draws the whole summary inside its card");
+            }
+        }
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_design_system_layout(void) {
     NkUiConfig config;
     NkUi *ui;
@@ -9751,7 +9916,11 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_ACE, "settings-enhanced-texture-scaling",
              ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
             {FLOW_SETTINGS_ACE_TITLE, "settings-enhanced-title-texture-scaling",
-             ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)}
+             ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
+            /* #2639: the Cheats panel with every row state, with the setting off, and empty. */
+            {FLOW_PAGE_CHEATS, "flow-cheats", PLAYER_UI_ID_CHEATS_SWITCH},
+            {FLOW_PAGE_CHEATS_OFF, "flow-cheats-off", PLAYER_UI_ID_CHEATS_SWITCH},
+            {FLOW_PAGE_CHEATS_NONE, "flow-cheats-none", PLAYER_UI_ID_CHEATS_SWITCH}
         };
         g_enhanced_value[PLAYER_PART_TEXSCALE] = "4x";
         g_enhanced_value[PLAYER_PART_SMART2D] = "On";
@@ -10869,6 +11038,241 @@ static void test_add_to_steam_dialog(void) {
     }
 }
 
+static PlayerUiAction activate_cheats_button(NkUiId id, const PlayerUiCheatsModel *model) {
+    NkUiConfig config;
+    NkUiEvent activate;
+    NkUi *ui;
+    PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return result;
+    set_test_viewport(ui, 1280, 800);
+    nk_ui_focus(ui, id);
+    memset(&activate, 0, sizeof(activate));
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    result = player_ui_screen_cheats(ui, model);
+    (void)end_frame(ui);
+    nk_ui_destroy(ui);
+    return result;
+}
+
+static unsigned cheats_op(PlayerUiAction action) {
+    return action.kind == PLAYER_UI_ACTION_CHEATS ? (unsigned)action.primary : 0u;
+}
+
+/* #2639: the Cheats panel lists a game's cheats with each one's state in words, its switches
+   say what they ask for, a cheat that cannot run gives its reason and cannot be turned on,
+   and the note says what a launch applies. The cheats are made up. */
+static void test_cheats_panel(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const PlayerUiCheatsRow rows[] = {
+        {"Synthetic counter stays full", "On", NULL, true, true},
+        {"Synthetic timer stops", "Off", NULL, false, true},
+        {"Synthetic patch", "Cannot run",
+         "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is not "
+         "supported.", false, false},
+        {"Synthetic table fill", "On, cannot run", "Line 22 of the file has no code lines.", true, false}
+    };
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiCheatsModel cheats;
+    PlayerUiAction action;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the Cheats UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    memset(&cheats, 0, sizeof(cheats));
+    cheats.title = "Synthetic Untested Fixture";
+    cheats.title_index = 2u;
+    cheats.switch_on = true;
+    cheats.lead = "From your file cheats/TEST00001.ini.";
+    cheats.note = "Cheats on for this game: 1, and 1 more that cannot run.";
+    cheats.note_kind = PLAYER_UI_NOTE_WARNING;
+    cheats.rows = rows;
+    cheats.row_count = 4u;
+    cheats.total = 4u;
+    cheats.logical_width = 1280.0f;
+    cheats.logical_height = 800.0f;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL && strstr(dump, "CHEATS: ON") != NULL &&
+              strstr(dump, "TEST00001.ini") != NULL,
+          "the panel names the game, the file and the Cheats setting");
+    CHECK(strstr(dump, "Synthetic counter stays full") != NULL && strstr(dump, "Synthetic timer stops") != NULL &&
+              strstr(dump, "TURN OFF") != NULL && strstr(dump, "TURN ON") != NULL &&
+              strstr(dump, "CHEATS 1-4 OF 4") != NULL,
+          "the panel lists each cheat with a switch for it");
+    CHECK(strstr(dump, "Cannot run") != NULL && strstr(dump, "On, cannot run") != NULL &&
+              strstr(dump, "Line 14 of the file is code type 0xA") != NULL &&
+              strstr(dump, "Line 22 of the file has no code lines.") != NULL,
+          "a cheat that cannot run says so in words, with the file's line and the reason");
+    CHECK(strstr(dump, "Cheats on for this game: 1, and 1 more that cannot run.") != NULL,
+          "the note says what a launch applies while a cheat is on");
+    CHECK(strstr(dump, "\"PREVIOUS\"") == NULL && strstr(dump, "\"NEXT\"") == NULL,
+          "one page of cheats offers no Previous or Next");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_SWITCH, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_SWITCH && action.title_index == 2u,
+          "the Cheats switch asks for the setting, for this game's panel");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 0u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 0u, "Turn off asks for its row");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 1u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 1u, "Turn on asks for its row");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 2u, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a cheat that cannot run has no Turn on to press");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 3u, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_ROW_BASE + 3u,
+          "a cheat that is on and cannot run can still be turned off");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_BACK, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the panel");
+
+    /* A middle page of a longer list: both page buttons, each asking for its page. */
+    cheats.first_row = 4u;
+    cheats.total = 12u;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHEATS 5-8 OF 12") != NULL && strstr(dump, "\"PREVIOUS\"") != NULL &&
+              strstr(dump, "\"NEXT\"") != NULL,
+          "a middle page says which cheats it shows and offers both pages");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_PREVIOUS, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_PREVIOUS, "Previous asks for the page before");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_NEXT, &cheats);
+    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_NEXT, "Next asks for the page after");
+
+    /* The setting off: the switch says so, and so does the note. No file: no list. */
+    cheats.switch_on = false;
+    cheats.note = "Cheats are off. Nothing here applies until you turn Cheats on.";
+    cheats.note_kind = PLAYER_UI_NOTE_NEUTRAL;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHEATS: OFF") != NULL && strstr(dump, "Nothing here applies") != NULL,
+          "with the setting off the panel says nothing here applies");
+    cheats.rows = NULL;
+    cheats.row_count = 0u;
+    cheats.first_row = 0u;
+    cheats.total = 0u;
+    cheats.lead = "No cheats for this game yet.";
+    cheats.problem = "The saved choices for this game cannot be used.";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "No cheats for this game yet.") != NULL && strstr(dump, "TURN O") == NULL &&
+              strstr(dump, "CHEATS 1-") == NULL &&
+              strstr(dump, "The saved choices for this game cannot be used.") != NULL,
+          "a game with no cheats shows where they go, a warning when there is one, and no list");
+    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 0u, &cheats);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "an empty list has no row to press");
+    nk_ui_destroy(ui);
+
+    {
+        static const FlowCase cases[] = {FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE};
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
+                  "the Cheats panel, full, off and empty, fits the 960 x 540 minimum window");
+        }
+        /* At the minimum window a page of four rows, each in a different state, with a refused
+           change above them, is taller than the card: PREVIOUS and NEXT sit beside the count,
+           above the list, and every row's switch is on screen before any scroll; the last
+           row's three-line reason is reached by scrolling the card. */
+        CHECK(flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "PREVIOUS") &&
+                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "NEXT") &&
+                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "On, cannot run"),
+              "at 960 x 540 the page buttons and the last row's state and switch are on screen");
+        CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_CHEATS, 960, 540,
+                                             "turn another cheat off to use this one."),
+              "at 960 x 540 the longest reason is shown whole once the card is scrolled");
+    }
+}
+
+/* The text of a lead format after its file name, the sentence a shortened name must not cut. */
+static const char *lead_after_name(const char *format) {
+    const char *at = strstr(format, "%s");
+    return at != NULL ? at + 2 : "";
+}
+
+static bool ends_with(const char *text, const char *end) {
+    size_t text_length = strlen(text);
+    size_t end_length = strlen(end);
+    return end_length <= text_length && strcmp(text + text_length - end_length, end) == 0;
+}
+
+/* #3508: the Cheats panel's lead names the cheat file, whose path holds up to NK_MAX_PATH - 1
+   bytes. A 511-byte name is shortened around an ellipsis, keeping its start and its ".ini",
+   with no character cut, and the sentence after it stays whole in the panel's lead buffer. */
+static void test_cheats_lead_bounds_the_file_name(void) {
+    static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
+    static const char *const formats[2] = {NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT),
+                                           NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT)};
+    static const char kana[] = "\xE3\x81\x82"; /* a three-byte character */
+    char path[8u + 511u + 1u];
+    char lead[PLAYER_UI_CHEATS_LEAD_SIZE];
+    char expected[PLAYER_UI_CHEATS_LEAD_SIZE];
+    char small[41]; /* the cut for its ellipsis lands inside the name's third character */
+    size_t used;
+    /* "UL", 168 three-byte characters, then "1.ini": 511 bytes, laid out so that both cuts, the
+       start's and the end's, land inside a character and move to its edge. */
+    memcpy(path, "/cheats/UL", 10u);
+    used = 10u;
+    for (size_t i = 0u; i < 168u; ++i) {
+        memcpy(path + used, kana, 3u);
+        used += 3u;
+    }
+    memcpy(path + used, "1.ini", 6u);
+    CHECK(strlen(path) - 8u == 511u, "the long cheat file name is 511 bytes");
+    for (size_t has_file = 0u; has_file < 2u; ++has_file) {
+        const char *at = strstr(formats[has_file], "%s");
+        const char *after = lead_after_name(formats[has_file]);
+        const char *name = lead + (at != NULL ? (size_t)(at - formats[has_file]) : 0u);
+        const char *mark;
+        memset(lead, 'x', sizeof(lead));
+        CHECK(!player_ui_cheats_lead(lead, sizeof(lead), path, has_file != 0u),
+              "a 511-byte cheat file name is reported as shortened");
+        CHECK(at != NULL && strlen(lead) < sizeof(lead) && after[0] != '\0' && ends_with(lead, after),
+              "a 511-byte cheat file name leaves the lead's sentence after it whole");
+        CHECK(strncmp(name, "UL", 2u) == 0 && strncmp(name + 2u, kana, 3u) == 0,
+              "the shortened name keeps its start");
+        mark = strstr(name, ellipsis);
+        CHECK(mark != NULL && (size_t)(mark - name) < PLAYER_UI_CHEATS_NAME_SHOWN,
+              "the shortened name shows an ellipsis where it was cut");
+        CHECK(mark != NULL && strncmp(mark + strlen(ellipsis), kana, 3u) == 0 &&
+                  strlen(lead) - strlen(after) - (size_t)(name - lead) < PLAYER_UI_CHEATS_NAME_SHOWN,
+              "the shortened name is shorter than the room for a name and starts its end whole");
+        CHECK(strlen(lead) > strlen(after) + 4u &&
+                  strncmp(lead + strlen(lead) - strlen(after) - 4u, ".ini", 4u) == 0,
+              "the shortened name keeps its extension");
+        CHECK(utf8_whole(lead), "the shortened name cuts no character");
+    }
+
+    /* A launch's own name is shown whole, exactly as the format places it. */
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "/data/cheats/ULUS10001.ini", true),
+          "a disc's own cheat file name is whole");
+    CHECK(snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), "ULUS10001.ini") <
+              (int)sizeof(expected),
+          "the expected lead fits its buffer");
+    CHECK(strcmp(lead, expected) == 0, "a disc's own cheat file name is in the lead unchanged");
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "", false) && lead[0] == '\0',
+          "no cheat file path gives no lead");
+
+    /* A buffer too small for the sentence: it ends in an ellipsis, on a character boundary. */
+    CHECK(!player_ui_cheats_lead(small, sizeof(small), path, true) && strlen(small) < sizeof(small) &&
+              ends_with(small, ellipsis) && utf8_whole(small),
+          "a lead that does not fit ends in an ellipsis and cuts no character");
+}
+
 static PlayerUiAction activate_stop_button(NkUiId id, const PlayerUiStopModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -11754,7 +12158,7 @@ static void test_host_words_on_android(void) {
                   strstr(dump, "this window") == NULL && strstr(dump, "drop an") == NULL,
               "on Android the wizard never says this PC, a PC or this window");
         if (step == 0) {
-            CHECK(strstr(dump, "stages its files on this device") != NULL &&
+            CHECK(strstr(dump, "copies its files to this device") != NULL &&
                       strstr(dump, "Your games stay on this device.") != NULL &&
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
                       strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,
@@ -12498,27 +12902,6 @@ static bool dump_text_says(const char *dump, const char *sentence) {
 
 /* Whether a text run containing `needle` is drawn whole in the window on the page's first,
    unscrolled frame: not clipped at all, by a scroll container or by the window's edge. */
-static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle) {
-    NkUi *ui = NULL;
-    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
-    const size_t needle_length = strlen(needle);
-    bool whole = false;
-    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd && !whole; ++i) {
-        const NkUiDrawCmd *cmd = &draw->cmd[i];
-        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
-        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || run->length != needle_length ||
-            memcmp(run->text, needle, needle_length) != 0) {
-            continue;
-        }
-        whole = command_shows(cmd) && cmd->clip[0] == cmd->bounds[0] &&
-                cmd->clip[1] == cmd->bounds[1] && cmd->clip[2] == cmd->bounds[2] &&
-                cmd->clip[3] == cmd->bounds[3] && cmd->bounds[0] >= 0 && cmd->bounds[1] >= 0 &&
-                cmd->bounds[2] <= width && cmd->bounds[3] <= height;
-    }
-    if (ui != NULL) nk_ui_destroy(ui);
-    return whole;
-}
-
 static void test_achievements_card_and_sign_in(void) {
     static char dump[CASE_DUMP_CAP];
     /* The Windows message box this card replaces was wider than the screen, its buttons and even
@@ -12733,6 +13116,7 @@ int main(int argc, char **argv) {
     test_online_page_on_state_and_lead();
     test_psp_fonts_page();
     test_wizard_actions();
+    test_wizard_summary_fits_the_card();
     test_flow_dumps_fail_closed();
     test_plain_cards();
     test_disc_cards();
@@ -12754,6 +13138,8 @@ int main(int argc, char **argv) {
     test_setting_label_holds_a_long_value();
     test_remove_from_library();
     test_saves_dialog();
+    test_cheats_panel();
+    test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_wizard_refused_pick_is_not_chosen();

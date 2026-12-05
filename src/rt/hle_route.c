@@ -11,6 +11,9 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+#include "../platform/n3ds/lite_log.h"
+#endif
 #include "../core/nk_shared_helpers.h"
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
@@ -244,6 +247,9 @@ void hle_exit_close_audio_dump(void) {
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+    nk_lite_exit_reason(label, status != 0);
+#endif
     sr_trace_close();
     hle_exit_audio_stats();
     hle_exit_close_audio_dump();
@@ -1100,7 +1106,19 @@ int sr_route_load(const char *path) {
     }
     if (trace_route) sr_perf_window_route_loaded(NULL, 0u);
     if (s_route_nlegacy > 0) {
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* The parser accepts at most ROUTE_MAX_LEGACY rows. Keep this
+         * temporary conversion off the native coroutine stack. */
+        size_t n = (size_t)s_route_nlegacy;
+        uint32_t *rf = malloc(4u * n * sizeof *rf);
+        if (!rf) {
+            route_fail("LITE_ROUTE_ALLOCATION_FAILED: %d rows in '%s'", s_route_nlegacy, path);
+            return 0;
+        }
+        uint32_t *rm = rf + n, *rw = rm + n, *rs = rw + n;
+#else
         uint32_t rf[ROUTE_MAX_LEGACY], rm[ROUTE_MAX_LEGACY], rw[ROUTE_MAX_LEGACY], rs[ROUTE_MAX_LEGACY];
+#endif
         int stick_rows = 0;
         for (int i = 0; i < s_route_nlegacy; i++) {
             rf[i] = s_route_legacy[i].f;
@@ -1112,6 +1130,9 @@ int sr_route_load(const char *path) {
         s_route_legacy_nseg = sr_input_from_rows(
             rf, rm, rw, rs, s_route_nlegacy, s_input_budget, s_route_legacy_seg,
             (int)(sizeof s_route_legacy_seg / sizeof s_route_legacy_seg[0]));
+#ifdef SR_LITE_COMPACT_MEMORY
+        free(rf);
+#endif
         if (s_route_legacy_nseg < 0) {
             s_route_legacy_nseg = 0;
             route_fail("pad script '%s' does not fit the segment table", path);
@@ -1644,13 +1665,20 @@ void sr_ctrl_sample(void) {
      * so a headless run cannot confirm a name it did not type. The held state is tracked
      * whether or not the keyboard is open, so a button already down does not act on it. */
     uint32_t pulses = gui_pad_pulses_take();
+    const uint32_t scripted_keys = s_route_state != ROUTE_OFF ? s_route_keys : 0u;
     int keyboard_took_sample = sr_osk_overlay_active();   /* open before this sample's press */
-    sr_osk_overlay_pad(s_route_state != ROUTE_OFF ? s_route_keys : 0u, pulses);
+    sr_osk_overlay_pad(scripted_keys, pulses);
+    /* The message dialog and the savedata list in the window (#3389, dialog_ui.h) are system
+     * dialogs too and take the pad the same way (the flow is pataport's). The utility slot
+     * lets one dialog run at a time, so one press cannot answer two. */
+    const int dialog_took_sample = sr_dialog_ui_active();
+    sr_dialog_ui_pad(scripted_keys, pulses);
     /* The keyboard owns every sample taken while it is open, including the one whose press
      * confirms or cancels it: that press closed the dialog and must not reach the title as a
      * START or CIRCLE in the same frame. Masking the pad while the keyboard is open is a
      * project choice, not yet measured on hardware. */
-    keyboard_took_sample = keyboard_took_sample || sr_osk_overlay_active();
+    keyboard_took_sample = keyboard_took_sample || dialog_took_sample || sr_osk_overlay_active() ||
+                           sr_dialog_ui_active();
     if (keyboard_took_sample) buttons = 0u;
     /* Late pad sampling (ace.h): a button pulse a refresh consumed into the previous sample, which
      * no guest call was handed, would without the part still be pending here, so this sample
@@ -2013,7 +2041,8 @@ static uint32_t s_pad_update_speed;    /* sched_fast_forward_speed() at that bou
 static int pad_refresh_possible(void) {
     route_load_once();
     return s_route_state == ROUTE_OFF && gui_on() && gui_interactive() && sr_replay_pad_live() &&
-           !sr_osk_overlay_active() && !sched_pause_pending() && ctrl_refresh_allowed() &&
+           !sr_osk_overlay_active() && !sr_dialog_ui_active() && !sched_pause_pending() &&
+           ctrl_refresh_allowed() &&
            ctrl_pulse_would_be_suppressed(gui_buttons());
 }
 

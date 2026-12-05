@@ -133,6 +133,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/fbcap.c \
               src/rt/videorec.c \
               src/rt/replay_checkpoint.c \
+              src/rt/nkstate.c \
               src/rt/cheats.c \
               src/core/nk_cheats.c \
               src/rt/ge_capture.c \
@@ -160,6 +161,8 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/osk_text_entry.c \
               src/rt/osk_overlay.c \
               src/rt/osk_overlay_paint.c \
+              src/rt/msgdialog_overlay.c \
+              src/rt/dialog_ui.c \
               src/rt/driver.c \
               src/rt/gpu_sdl3vk/sdl3vk.c \
               src/rt/gpu_sdl3vk/ge_gpu.c \
@@ -181,6 +184,12 @@ RT_SRCS    := src/rt/recomp.c \
               $(RT_NK_UI_SRCS) \
               $(PLAYER_PLATFORM_SRC)
 
+ifeq ($(GE_RENDERER_SEAM),1)
+override CFLAGS += -DSR_GE_RENDERER_SEAM
+GE_RENDERER_ADAPTER := src/rt/gpu_sdl3vk/ge_renderer_vk.c
+RT_SRCS += $(GE_RENDERER_ADAPTER)
+endif
+
 # Verify build (#1843): `make VERIFY=1 ...` compiles the sampled in-play checker (src/rt/verify.c)
 # and its hooks into the runtime and the generated code, and links the reference interpreter
 # (src/ref) beside it. It is off by default and the default objects do not change. Run the
@@ -196,6 +205,14 @@ $(BUILD_DIR)/verify_ref_interp.o: src/ref/interp.cpp
 	$(CXX) -std=c++17 -O1 -Isrc/ref -Isrc/rt -fno-exceptions -c $< -o $@
 $(BUILD_DIR)/verify_ref.o: src/ref/snapshot_ref.cpp src/ref/snapshot_ref.h
 	$(CXX) -std=c++17 -O1 -Isrc/ref -Isrc/rt -fno-exceptions -c $< -o $@
+endif
+
+# Nakagawa Lite (#3492): `make LITE_PROFILE=1 ...` builds a runtime whose settings are fixed at
+# build time (src/rt/ace.h, ace_lite_profile_apply): Authentic play at native resolution, offline.
+# Off by default; the default objects do not change. Use its own BUILD_ROOT.
+LITE_PROFILE ?= 0
+ifeq ($(LITE_PROFILE),1)
+override CFLAGS += -DSR_LITE_PROFILE
 endif
 
 RT_OBJS   := $(addprefix $(BUILD_DIR)/,$(notdir $(RT_SRCS:.c=.o)))
@@ -218,7 +235,7 @@ HLE_INCLUDES := -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec -Isrc/rt/atrac3p/li
 # game text (glyph_recon.c, #2110). Every build that compiles ge_gpu.c takes all of them.
 # tex_scale.c names soft-shadow textures by an HMAC over the runtime's SHA-256 (vfpu_tables.c),
 # which the runtime's own RT_SRCS already carry.
-GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c src/rt/gpu_sdl3vk/ace_hud.c src/rt/gpu_sdl3vk/tex_scale.c \
+GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3vk/ace_hud.c src/rt/gpu_sdl3vk/tex_scale.c \
               src/rt/gpu_sdl3vk/glyph_recon.c third_party/xbrz/xbrz.c src/rt/texrepl.c \
               src/core/nk_zip.c src/core/nk_psp_inflate.c src/rt/vfpu_tables.c
 

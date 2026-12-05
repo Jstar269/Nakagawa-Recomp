@@ -362,6 +362,11 @@ static uint32_t h_NetResolverTerm(CpuState *s) {
 #define ADHOC_PUMP_INTERVAL_US 2000u
 #define ADHOC_POLL_WAIT_STEP_US 1000u
 
+/* The id type a game passes to sceNetAdhocctlInit before it shares its Game Sharing version with
+ * another console, with the product "000000001": PPSSPP rev 3bc60270 Core/HLE/proAdhoc.h names
+ * type 2 PSP_ADHOCCTL_TYPE_SYSTEM ("Used for GameSharing?", seen in Air Conflicts), and Hot Shots
+ * Tennis's Game Sharing path makes this call before its network dialog (#3365). */
+#define ADHOCCTL_ID_TYPE_GAME_SHARING 2u
 #define ADHOCCTL_STACK_MIN       0xc00u
 #define ADHOCCTL_HANDLERS        4      /* adhocctl.expected:34-36: ids 0 and 1, two more, then full */
 #define ADHOCCTL_CREATE_US       1116728u
@@ -398,11 +403,18 @@ typedef struct AdhocScanEntry {
     int mode;
 } AdhocScanEntry;
 
+#ifndef __3DS__
 static NkAdhocTransport *s_adhoc_test_transport;
 static NkAdhocRelayClient *s_adhoc_relay_client;
+#endif
 static NkAdhocTransport *s_adhoc_active_transport;
 static int s_adhoc_exit_hooked;
 
+/* Lite has no relay host or transport injection. Route every guest call through
+ * its normal offline path, even if a desktop launch environment is present. */
+#ifdef __3DS__
+#define adhoc_online_mode() 0
+#else
 void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t) {
     s_adhoc_test_transport = t;
 }
@@ -464,6 +476,8 @@ static int adhoc_online_mode(void) {
     if (!en || strcmp(en, "1") != 0) return 0;
     return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL) ? 1 : 0;
 }
+
+#endif
 
 static uint32_t hle_adhoc_refuse_offline(CpuState *s) {
     return hle_controlled_refusal(s, 0x80010086u);
@@ -585,6 +599,9 @@ static void adhoc_detach_transport_slots(void);
  * lost lobby (#1139). The lobby pump, the socket pump and each socket open call this. Once it has
  * run, the relay client opens nothing again (its opens and login answer NK_NET_DEAD) and every
  * socket the game holds answers DISCONNECTED. */
+#ifdef __3DS__
+#define adhoc_apply_turn_off() ((void)0)
+#else
 static void adhoc_apply_turn_off(void) {
     if (!s_adhoc_relay_client || nk_relay_client_is_shut_down(s_adhoc_relay_client)) return;
     if (!adhoc_turned_off()) return;
@@ -595,16 +612,20 @@ static void adhoc_apply_turn_off(void) {
                     "the game's sockets answer DISCONNECTED and no new one is opened\n");
 }
 
+#endif
+
 static void adhoc_release_transport(void) {
     adhoc_detach_transport_slots();
     if (s_adhoc_active_transport && s_adhoc_active_transport->ops &&
         s_adhoc_active_transport->ops->logout) {
         (void)s_adhoc_active_transport->ops->logout(s_adhoc_active_transport);
     }
+#ifndef __3DS__
     if (s_adhoc_relay_client) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
     }
+#endif
     s_adhoc_active_transport = NULL;
     memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
     memset(s_adhoc_scans, 0, sizeof(s_adhoc_scans));
@@ -771,6 +792,7 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
     }
 }
 
+#ifndef __3DS__
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
@@ -936,6 +958,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
 /* The library's thread: shows a scan's state, delivers each event when it is due, and otherwise
  * waits. Handlers registered when an event is delivered receive it, in handler-id order (with
  * more than one handler the order is UNMEASURED). */
+#endif
 static void adhocctl_thread_body(CpuState *s, void *arg) {
     const uint32_t gen = (uint32_t)(uintptr_t)arg;
     const uint32_t sp = s->r[29], gp = s->r[28];
@@ -952,6 +975,7 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
             s_adhocctl.scan_shown = 1;
             s_adhocctl.state = 2;
         }
+#ifndef __3DS__
         if (s_adhocctl.online_active) {
             if (s_adhocctl.request == ADHOCCTL_REQ_DISCONNECT &&
                 sched_vtime_us() >= s_adhocctl.request_due) {
@@ -970,6 +994,7 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
             }
             continue;
         }
+#endif
         if (s_adhocctl.request != ADHOCCTL_REQ_NONE && sched_vtime_us() >= s_adhocctl.request_due) {
             int event;
             switch (s_adhocctl.request) {
@@ -1019,6 +1044,7 @@ static void adhoc_log_ppsspp_tier_once(void) {
 }
 
 /* PPSSPP-derived, not PSP-measured: attach NkAdhocTransport and log in using profile MAC/nick. */
+#ifndef __3DS__
 static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *out_err) {
     adhoc_log_ppsspp_tier_once();
     if (out_err) *out_err = SCE_NET_ERROR_INTERNAL;
@@ -1095,6 +1121,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
 }
 
 /* sceNetAdhocctlInit(int stacksize, int priority, const SceNetAdhocctlAdhocId *id). */
+#endif
 static uint32_t h_NetAdhocctlInit(CpuState *s) {
     const uint32_t stack = A0, id = A2;
     const int priority = (int)A1;
@@ -1123,15 +1150,24 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
         return hle_unmodelled_stop("sceNetAdhocctlInit", "with an unreadable id 0x%08x (UNMEASURED)", id);
     const uint32_t type = MEM_R32(id);
     if (type == 3u) return ADHOCCTL_ERROR_INVALID_ARG;                     /* adhocctl.expected:17 */
+    /* Game Sharing's id (ADHOCCTL_ID_TYPE_GAME_SHARING). What a PSP answers is UNMEASURED, and
+     * Game Sharing sends a program from the game disc to another console, which Nakagawa never
+     * does (AGENTS.md section 5), so the run stops by that name. */
+    if (type == ADHOCCTL_ID_TYPE_GAME_SHARING)
+        return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type 2 (UNMEASURED), the system "
+                                   "id games pass for Game Sharing, which sends a program from the "
+                                   "game disc to another console; Nakagawa never shares one");
     if (type != 0u)
         return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type %u (UNMEASURED: 0 is accepted "
                                    "and 3 refused)", type);
     const int online = adhoc_online_mode();
     uint8_t id_bytes[13];
     for (uint32_t i = 0; i < 13u; i++) id_bytes[i] = MEM_R8(id + i);
+#ifndef __3DS__
     uint32_t attach_err = SCE_NET_ERROR_INTERNAL;
     if (online && !adhocctl_attach_online_transport(id_bytes, &attach_err)) return attach_err;
 
+#endif
     /* The product is not checked: an upper-case and a lower-case first letter are both accepted
      * (adhocctl.expected:13, 18); other spellings are UNMEASURED and accepted the same way. */
     const uint32_t gen = s_adhocctl.gen + 1u;
@@ -1310,6 +1346,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
         memcpy(s_adhocctl.group, group, sizeof(group));
         s_adhocctl.group_null = group_addr == 0u;
     }
+#ifndef __3DS__
     if (s_adhocctl.online_active && s_adhoc_active_transport && s_adhoc_active_transport->ops) {
         NkAdhocTransport *t = s_adhoc_active_transport;
         int trc = NK_NET_OK;
@@ -1338,6 +1375,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
         sched_service_kick(s_adhocctl.thread_uid);
         return 0u;
     }
+#endif
     const uint32_t delay = request == ADHOCCTL_REQ_CREATE  ? ADHOCCTL_CREATE_US
                          : request == ADHOCCTL_REQ_CONNECT ? ADHOCCTL_CONNECT_US
                                                            : ADHOCCTL_SCAN_US;
@@ -1404,6 +1442,85 @@ static uint32_t h_NetAdhocctlJoin(CpuState *s) {
     if (!A0 || !sr_guest_span_readable(A0, ADHOCCTL_SCAN_INFO_SIZE))
         return ADHOCCTL_ERROR_INVALID_ARG;
     return adhocctl_start("sceNetAdhocctlJoin", ADHOCCTL_REQ_CONNECT, A0 + 8u, 1);
+}
+
+/* ---- sceUtilityNetconf's ad hoc actions (hle_utility.c, #3365) -----------------------------
+ * Given an ad hoc action, a PSP's network dialog runs this library itself and stays RUNNING
+ * until the console is in the group its ad hoc parameter names: Connect (action 2) and Create
+ * (4) ask for that group; Join (5) scans until the group is listed, then joins it. The game's
+ * own handlers get the library's events, as for calls the game made. PPSSPP-derived, not
+ * PSP-measured: PPSSPP rev 3bc60270, Core/Dialog/PSPNetconfDialog.cpp, PSPNetconfDialog::Update
+ * (lines 217-353), which calls sceNetAdhocctlConnect, Create, or Scan, GetScanInfo and Join, and
+ * finishes once the state is CONNECTED. It runs only on the online tier: hle_utility.c refuses an
+ * ad hoc action by name while Online play is off. Where PPSSPP keeps a dialog whose request
+ * failed on screen until a person presses Back, nobody can press anything here, so a failure
+ * ends the step (HLE_NETCONF_ADHOC_FAILED) and hle_utility.c finishes the dialog the way a person
+ * backing out does; that ending is this project's model, UNMEASURED on a PSP. */
+enum { NETCONF_PHASE_START = 0, NETCONF_PHASE_SCANNING, NETCONF_PHASE_JOINING };
+
+int hle_net_online_play(void) { return adhoc_online_mode(); }
+
+static int adhocctl_scan_lists(const uint8_t group[8]) {
+    for (int i = 0; i < s_adhoc_scan_count; i++)
+        if (memcmp(s_adhoc_scans[i].group, group, 8u) == 0) return 1;
+    return 0;
+}
+
+int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint32_t *error) {
+    static const char name[] = "sceUtilityNetconfUpdate";
+    *error = 0u;
+    if (!s_adhocctl.inited || !s_adhocctl.online_active) {
+        /* PPSSPP asks again on every Update and shows its error after 15 s for a person to
+         * dismiss; with nobody to dismiss it, the dialog ends now. */
+        *error = SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED;
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    if (s_adhocctl.state == 1 && s_adhocctl.request == ADHOCCTL_REQ_NONE)
+        return HLE_NETCONF_ADHOC_IN_GROUP;
+    if (*phase == NETCONF_PHASE_JOINING) {
+        if (s_adhocctl.request == ADHOCCTL_REQ_CREATE || s_adhocctl.request == ADHOCCTL_REQ_CONNECT)
+            return HLE_NETCONF_ADHOC_WAITING;
+        /* The request ended without the console in the group: it timed out or the lobby was
+         * lost, and the game's handlers were told (adhoc_pump_lobby). *error stays 0. */
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    uint8_t group[8];
+    const int bad = adhocctl_check_group(name, group_addr, group);
+    if (bad) {
+        *error = bad < 0 ? HLE_KERNEL_ERROR_NOT_IMPLEMENTED : ADHOCCTL_ERROR_INVALID_ARG;
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    int request = action == HLE_NETCONF_ADHOC_CREATE ? ADHOCCTL_REQ_CREATE : ADHOCCTL_REQ_CONNECT;
+    if (action == HLE_NETCONF_ADHOC_JOIN) {
+        if (*phase == NETCONF_PHASE_SCANNING) {
+            if (s_adhocctl.request == ADHOCCTL_REQ_SCAN) return HLE_NETCONF_ADHOC_WAITING;
+            /* The scan ended. A group it did not list is looked for again by a new scan
+             * (PPSSPP's scanStep goes back to 0), on the next Update; the log says so once. */
+            *phase = NETCONF_PHASE_START;
+            if (!adhocctl_scan_lists(group)) {
+                static int unlisted_logged;
+                if (!unlisted_logged) {
+                    unlisted_logged = 1;
+                    fprintf(stderr, "HLE: %s: the ad hoc join's group is not listed yet; the dialog "
+                                    "scans again until it is\n", name);
+                }
+                return HLE_NETCONF_ADHOC_WAITING;
+            }
+        } else {
+            request = ADHOCCTL_REQ_SCAN;
+        }
+    }
+    const uint32_t rc = request == ADHOCCTL_REQ_SCAN ? adhocctl_start(name, request, 0u, 0)
+                                                     : adhocctl_start(name, request, group_addr, 1);
+    /* BUSY: another request is in flight; PPSSPP asks again on the next Update (connResult
+     * stays negative until a call is accepted). */
+    if (rc == ADHOCCTL_ERROR_BUSY) return HLE_NETCONF_ADHOC_WAITING;
+    if (rc != 0u) {
+        *error = rc;
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+    *phase = request == ADHOCCTL_REQ_SCAN ? NETCONF_PHASE_SCANNING : NETCONF_PHASE_JOINING;
+    return HLE_NETCONF_ADHOC_WAITING;
 }
 
 /* sceNetAdhocctlGetAdhocId(SceNetAdhocctlAdhocId *id): the type and product Init received
@@ -3919,12 +4036,14 @@ void hle_net_reset(void) {
     const uint32_t gen = s_adhocctl.gen + 1u;
     memset(&s_adhocctl, 0, sizeof(s_adhocctl));
     s_adhocctl.gen = gen;
+#ifndef __3DS__
     /* A run reads SR_ADHOC_OFF_FILE again (the selftests change it between cases). */
     free(s_adhoc_off_path);
     s_adhoc_off_path = NULL;
     s_adhoc_off_state = 0;
     s_adhoc_turned_off = 0;
     s_adhoc_off_next_ms = 0u;
+#endif
 }
 int sr_hle_test_adhocctl_state(void) { return s_adhocctl.inited ? s_adhocctl.state : -1; }
 uint32_t sr_hle_test_adhocctl_thread(void) { return s_adhocctl.thread_uid; }
@@ -3965,7 +4084,12 @@ void hle_register_unregistered_import_network_1(void) {
      * FUNCTION_NOT_SUPPORTED): their answers with no network are not modelled yet. */
     sr_hle_register_unsupported(0x50647530u, "sceNetFreeThreadinfo", 0x80010086u);
     sr_hle_register_unsupported(0xcc393e48u, "sceNetGetMallocStat", 0x80010086u);
+    sr_hle_register_unsupported(0x941b3877u, "sceNetAdhocDiscoverInitStart", 0x80010086u);
+    sr_hle_register_unsupported(0x52de1b97u, "sceNetAdhocDiscoverUpdate", 0x80010086u);
+    sr_hle_register_unsupported(0x944ddbc6u, "sceNetAdhocDiscoverGetStatus", 0x80010086u);
+    sr_hle_register_unsupported(0xa423a21bu, "sceNetAdhocDiscoverRequestSuspend", 0x80010086u);
     sr_hle_register_unsupported(0xf7d13214u, "sceNetAdhocDiscoverStop", 0x80010086u);
+    sr_hle_register_unsupported(0xa2246614u, "sceNetAdhocDiscoverTerm", 0x80010086u);
     /* sceHttpsEnd follows the offline HTTP policy of sceHttpEnd and sceHttpInit: no network stack. */
     sr_hle_register_unsupported(0xf9d8eb63u, "sceHttpsEnd", 0x80010086u);
     /* The SSL library has no handler in this runtime, which has no network stack. sceSslEnd follows

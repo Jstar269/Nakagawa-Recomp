@@ -189,7 +189,15 @@ static int s_ssaa = 1;
 #define MAX_BATCH  4096
 #define PIPE_CACHE_INITIAL 192   /* growable: the state key space is not bounded by a constant */
 #define MAX_TEX    1024
-#define MAX_TGT    8
+/* Colour targets held at once. A title that draws to more distinct buffers in a frame than this
+ * evicts one per switch, round robin, and each eviction writes the target back, drains the GPU
+ * and makes and seeds a new image: LittleBigPlanet's levels draw a chain of eight 128x128 tiles
+ * (four at 0x158000-0x158600, four at 0x198000-0x198600) besides its two display buffers, ten
+ * in all, which a cache of eight turned into four evictions a frame. Slots are made only when a
+ * title uses them, so the cost is only the memory of the targets a title really draws to. */
+#define MAX_TGT    16
+/* Ace smooth motion keeps its HUD boxes per target slot (ace_hud_note, ace_hud_forget). */
+_Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list");
 #define MAX_DEP    4
 #define READBACK_FRAMES 3
 #define SUBMIT_FRAMES 8
@@ -1045,10 +1053,16 @@ static uint64_t s_write_seq = 0;
 static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_depth_commit = 0;   /* depth_readback_to_guest copies (rtt-1x-reads) */
+static unsigned long s_cnt_target_made = 0;    /* target images made (target_color_acquire) */
+static unsigned long s_cnt_target_rekeyed = 0; /* targets that took another stride or format in place */
 static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could not evict for */
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
 static unsigned long s_cnt_target_failed = 0;      /* primitives handed to ge.c because begin_target failed */
+/* Primitives handed to ge.c because their scissor reaches past the rows a target near the end of
+ * VRAM holds (target_rows_cover_scissor): a choice, not a failure, so counted apart. */
+static unsigned long s_cnt_past_vram_end = 0;
+static int s_begin_past_vram_end;                  /* the last begin_target refused for that reason */
 /* Movie pictures (#2111): texture uploads that were one, and presents handed to the movie
  * upscaler because a drawn (tex) or decoded-into (target) picture covered the frame. */
 static unsigned long s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target;
@@ -1345,12 +1359,13 @@ static void to_layout(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspec
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* What snapshot copies left behind, read by the coherence selftest's submit-batch case: image
- * barriers weaker than to_layout's (source access, destination access, stages, mip range), and
- * copy ops that did not leave the target as the next render op's colour attachment and the
- * snapshot samplable. */
+ * barriers weaker than to_layout's (source access, destination access, stages, mip range), copy
+ * ops that did not leave the target as the next render op's colour attachment and the snapshot
+ * samplable, and copies (the twin's included) of a region narrower than the image (#3552). */
 typedef struct {
     unsigned long long image_barriers, weak_barriers;
     unsigned long long op_copies, op_target_not_attachment, op_snapshot_not_sampled;
+    unsigned long long part_row_copies;
 } SnapbarProbe;
 static SnapbarProbe s_snapbar_probe;
 #endif
@@ -1930,14 +1945,64 @@ int gegpu_validate_guest_fb_descriptor(const GeGpuFbDescriptor *desc,
     return 1;
 }
 
+/* The guest rows of a colour target: FB_H, or, for a base too near the end of VRAM for FB_H rows
+ * of `stride`, the whole rows that lie inside VRAM (0 when not one does). The GE has no buffer
+ * height, and a title may draw a small surface there: LittleBigPlanet draws its tile atlas at
+ * VRAM offsets 0x198000-0x198600 with a 512-pixel 8888 stride, 208 rows from the end. The target
+ * holds those rows only; a draw whose scissor reaches a row past them stays on ge.c
+ * (target_rows_cover_scissor), so the GPU never draws a pixel that has no place in guest VRAM, and
+ * where ge.c puts such a pixel is unchanged. */
+static uint32_t target_rows(uint32_t fba, uint32_t stride, uint32_t fmt) {
+    const uint64_t row = (uint64_t)(stride ? stride : 512u) * ((fmt & 3u) == 3u ? 4u : 2u);
+    if (fba >= GEGPU_VRAM_BYTES || !row) return 0u;
+    const uint64_t fit = (GEGPU_VRAM_BYTES - fba) / row;
+    return fit < FB_H ? (uint32_t)fit : FB_H;
+}
+
+static uint32_t tgt_rows(const Target *t) { return target_rows(t->fba, t->stride, t->fmt); }
+
+/* Bytes of guest VRAM a target holds from its base: its rows times its stride. */
+static uint64_t tgt_span_bytes(const Target *t) {
+    return (uint64_t)t->stride * tgt_rows(t) * (t->fmt == 3u ? 4u : 2u);
+}
+
 static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     GeGpuFbDescriptor d;
     d.addr = 0x04000000u | fba;
     d.format = fmt;
     d.stride = stride;
     d.width = stride < FB_W ? stride : FB_W;
-    d.height = FB_H;
+    d.height = target_rows(fba, stride, fmt);
     return d;
+}
+
+/* Whether the GE's current scissor keeps every pixel the next primitive may draw inside the rows
+ * of the colour target at `fba` (ge.c clips each pixel to the scissor and to row 271). */
+static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt) {
+    const uint32_t rows = target_rows(fba, stride, fmt);
+    if (rows >= FB_H) return 1;
+    const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
+    return last < (int)rows;
+}
+
+static Target *target_containing(uint32_t a);
+
+/* Whether the GE's current texture, when it starts in a target near the end of VRAM, keeps its
+ * rows inside the rows that target holds. A direct bind of the target's image would sample its
+ * zero rows below them, where ge.c reads the texels from guest memory (through the VRAM mirror,
+ * past the end of VRAM), and the VRAM decoder refuses a span into the mirror: ge.c draws such a
+ * primitive. Only a base past VRAM's last 272 rows of 512 8888 pixels can lie in such a target. */
+static int texture_rows_held(void) {
+    /* A read through a reordering view of VRAM (address bit 21) never binds a target directly. */
+    if (!s_ge->tex_enable || s_ge->clear || !s_ge->tex_addr || !is_vram(s_ge->tex_addr) ||
+        (s_ge->tex_addr & 0x00200000u))
+        return 1;
+    const uint32_t off = vram_off(s_ge->tex_addr);
+    if (off < GEGPU_VRAM_BYTES - FB_H * FB_W * 4u) return 1;
+    const Target *src = target_containing(off);
+    if (!src || !src->gpu_valid || tgt_rows(src) >= FB_H) return 1;
+    const uint32_t bpp = src->fmt == 3u ? 4u : 2u;
+    return (off - src->fba) / bpp / src->stride + (uint32_t)s_ge->tex_h <= tgt_rows(src);
 }
 
 /* Guest memory keeps the top-left device pixel of each scale x scale cell, so a readback takes
@@ -1984,6 +2049,8 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
     }
     uint32_t wb = desc.width;
     uint32_t rba = span.base;
+    if (y1 > (int)desc.height) y1 = (int)desc.height;   /* the target's rows inside VRAM */
+    if (y1 < y0) y1 = y0;
     for (uint32_t y = (uint32_t)y0; y < (uint32_t)y1; y++) {
         const uint32_t *sl = src + y * readback_row_step() * srow;
         if ((fmt & 3) == 3) {
@@ -2860,11 +2927,18 @@ static int op_rmw(const Target *t, const Batch *arr, uint32_t n) {
  * snapshot_refresh and submit_pending.
  *
  * When the snapshot already holds `t` and the dirty box accounts for everything drawn into it
- * since (s_snap_dirty_gen is t's current render_gen), only that box is copied: outside it the
- * snapshot already equals the target, so the result is the same image a full copy gives. Any
- * other state copies the whole target. A full copy moves scale^2 times the guest frame; a
+ * since (s_snap_dirty_gen is t's current render_gen), only the box's rows are copied: outside the
+ * box the snapshot already equals the target, so the result is the same image a full copy gives.
+ * Any other state copies the whole target. A full copy moves scale^2 times the guest frame; a
  * title that blends against the destination a hundred times a frame spent its frame time on
  * those copies at 3x and 4x.
+ *
+ * The box's rows are copied whole (#3552). The validation layer's synchronization validation
+ * tracks a region narrower than the image as one range per row, which a later whole-image access
+ * does not merge, and carries every range into each later render pass of the command buffer. The
+ * points case's stencil list at 4x, 466 copies of boxes with 240 different left and right edges,
+ * grew past 10 GB under it; with whole rows the run peaks at about 240 MB. Whole rows moved 1.5
+ * times the box's pixels there, and 0.7 times what full copies move.
  *
  * The copy records two barrier commands: one moves the target and the snapshot to their transfer
  * layouts, one moves them on. The snapshot goes back to SHADER_READ_ONLY. The target goes to
@@ -2882,6 +2956,8 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
         if (r.x1 > FB_W) r.x1 = FB_W;
         if (r.y1 > FB_H) r.y1 = FB_H;
         if (snap_rect_empty(&r)) r = (SnapRect){ 0, 0, FB_W, FB_H };
+        r.x0 = 0;
+        r.x1 = FB_W;
     }
     s_replay_stats.snapshot_barriers +=
         to_layout_pair(s_cmd, t->img, &t->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2898,6 +2974,10 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
     vkCmdCopyImage(s_cmd, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    s_snapimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
     s_replay_stats.snapshot_copy_px += (unsigned long long)ic.extent.width * ic.extent.height;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (ic.srcOffset.x != 0 || ic.extent.width != (uint32_t)(FB_W * s_scale))
+        s_snapbar_probe.part_row_copies++;
+#endif
     s_replay_stats.snapshot_barriers +=
         to_layout_pair(s_cmd, s_snapimg, &s_snap_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        t->img, &t->layout, t_after);
@@ -2922,6 +3002,10 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyImage(s_cmd, t->timg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        s_tsnapimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &tic);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (tic.srcOffset.x != 0 || tic.extent.width != (uint32_t)(FB_W * s_tscale))
+            s_snapbar_probe.part_row_copies++;
+#endif
         to_layout(s_cmd, s_tsnapimg, VK_IMAGE_ASPECT_COLOR_BIT, &s_tsnap_layout,
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         to_layout(s_cmd, t->timg, VK_IMAGE_ASPECT_COLOR_BIT, &t->tlayout,
@@ -3127,6 +3211,10 @@ typedef struct {
     unsigned dst_set_binds, dst_read_draws;
 } GegpuSelftestRecordCommands;
 static GegpuSelftestRecordCommands s_selftest_record_commands;
+/* Sampled render targets (Batch.tsrc), counted over the whole run: the transitions
+ * batch_source_readable recorded, and the draws recorded while the image they sample was tracked in
+ * another layout than the one their set names (the coherence selftest wants none, in every case). */
+static unsigned long long s_selftest_src_transitions, s_selftest_src_unreadable_draws;
 #endif
 
 static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkDescriptorSet descriptor,
@@ -3148,6 +3236,36 @@ static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkD
     return emit;
 }
 
+/* The image batch `b` samples when its texture is another render target's (Batch.tsrc): that
+ * target's image, or in the twin's pass its twin where it has one (twin_dset); NULL for any other
+ * batch. `layout` gets the image's tracked layout. `t` is the target the pass draws: a batch never
+ * samples it directly (build_state gives a feedback read the snapshot). */
+static VkImage batch_source_image(const Target *t, const Batch *b, int twin, VkImageLayout **layout) {
+    Target *s = b->tsrc;
+    if (!s || !s->used || s == t) return VK_NULL_HANDLE;
+    if (twin && s->tset[b->tvar]) { *layout = &s->tlayout; return s->timg; }
+    *layout = &s->layout;
+    return s->img;
+}
+
+/* A batch that samples another render target binds a set that names the image SHADER_READ_ONLY.
+ * build_state leaves the image so when it queues the batch, but the batch is recorded later, and
+ * until then the image may move: a readback of that target (a texture read through another view of
+ * VRAM, a depth read, a CPU read) or its present leaves it TRANSFER_SRC, and neither submits the
+ * batches queued for another target, because the pixels they sample do not change (#3479). The
+ * layout is this pass's requirement, so the transition back is recorded here, ahead of the pass and
+ * in the command buffer that holds it: from the tracked layout, which keeps the pixels, and nothing
+ * at all while the image is still readable. */
+static void batch_source_readable(const Target *t, const Batch *b, int twin) {
+    VkImageLayout *layout = NULL;
+    const VkImage img = batch_source_image(t, b, twin, &layout);
+    if (!img || *layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_src_transitions++;
+#endif
+}
+
 static void record_range(Target *t, const RangeRec *r, int twin) {
 #if SR_GPU_DSTREAD_MUTANT == 9
     if (!twin)
@@ -3166,6 +3284,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         to_layout(s_cmd, t->dep->img, VK_IMAGE_ASPECT_DEPTH_BIT, &t->dep->layout,
                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
+    for (uint32_t i = r->b0; i < r->b1; i++) batch_source_readable(t, &r->arr[i], twin);
 
     /* each chain draws at its own scale */
     const int scale = twin ? s_tscale : s_scale;
@@ -3277,6 +3396,11 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             vkCmdDraw(s_cmd, b->count, 1, b->first - v0, 0);
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
+        {
+            VkImageLayout *src_layout = NULL;
+            if (batch_source_image(t, b, twin, &src_layout) && *src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                s_selftest_src_unreadable_draws++;
+        }
 #endif
     }
     vkCmdEndRenderPass(s_cmd);
@@ -3567,7 +3691,8 @@ static void stats_emit(int final) {
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
             "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
-            "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d "
+            "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu "
+            "targets[made=%lu rekeyed=%lu] pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
             "movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
@@ -3575,7 +3700,7 @@ static void stats_emit(int final) {
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
             s_cnt_rtt, s_cnt_snap,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
-            s_cnt_dirty, s_cnt_xferblit, s_pipe_n, s_tex_n,
+            s_cnt_dirty, s_cnt_xferblit, s_cnt_target_made, s_cnt_target_rekeyed, s_pipe_n, s_tex_n,
             (unsigned long long)s_cnt_tex_invalidations,
             (unsigned long long)s_cnt_shadow_checks, (unsigned long long)s_cnt_shadow_hits,
             (unsigned long long)s_cnt_shadow_misses, (unsigned long long)s_cnt_shadow_bytes,
@@ -3592,10 +3717,12 @@ static void stats_tick(void) { stats_emit(0); }
  * the counts, so a later gegpu_init says each first one again. */
 static int failures_line(char *buf, size_t cap) {
     buf[0] = '\0';
-    if (!s_cnt_tex_evict_failed && !s_cnt_target_kept && !s_cnt_fallback_refused && !s_cnt_target_failed)
+    if (!s_cnt_tex_evict_failed && !s_cnt_target_kept && !s_cnt_fallback_refused && !s_cnt_target_failed &&
+        !s_cnt_past_vram_end)
         return 0;
-    snprintf(buf, cap, "gegpu: failures: tex-evict=%lu target-kept=%lu fallback-refused=%lu target-failed=%lu\n",
-             s_cnt_tex_evict_failed, s_cnt_target_kept, s_cnt_fallback_refused, s_cnt_target_failed);
+    snprintf(buf, cap, "gegpu: failures: tex-evict=%lu target-kept=%lu fallback-refused=%lu target-failed=%lu "
+             "past-vram-end=%lu\n", s_cnt_tex_evict_failed, s_cnt_target_kept, s_cnt_fallback_refused,
+             s_cnt_target_failed, s_cnt_past_vram_end);
     return 1;
 }
 
@@ -3770,7 +3897,10 @@ static int target_upload(Target *t) {
     uint32_t *dst = (uint32_t *)upload.map;
     uint32_t drow = SCL_W;
     for (uint32_t y = 0; y < FB_H; y++) {
-        if (t->fmt == 3) {
+        if (y >= desc.height) {
+            /* below the rows inside VRAM (target_rows): no guest pixel, and nothing draws there */
+            memset(row, 0, FB_W * sizeof(*row));
+        } else if (t->fmt == 3) {
             memcpy(row, (const uint32_t *)SR_HOST(base + y * guest_span.row_pitch),
                    t->stride * 4);
         } else {
@@ -3863,7 +3993,7 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     if (!gegpu_validate_guest_fb_descriptor(&desc, &guest_span, &why)) return 0;
     uint32_t bpp = t->fmt == 3 ? 4u : 2u;
     uint64_t target0 = t->fba;
-    uint64_t target1 = target0 + (uint64_t)t->stride * FB_H * bpp;
+    uint64_t target1 = target0 + tgt_span_bytes(t);
     uint64_t dirty0 = dirty_addr;
     uint64_t dirty1 = dirty0 + dirty_bytes;
     uint64_t overlap0 = dirty0 > target0 ? dirty0 : target0;
@@ -4161,11 +4291,13 @@ static int twin_target_make(Target *t) {
 static int twin_depth_make(DepthEnt *d) {
     d->wgen = 1; d->tgen = 0;
     if (TWIN_INJECTED_FAIL()) return 0;
-    /* TRANSFER_SRC on the interlock path only: a shader-depth run copies the twin's depth out
-     * (zrun_copy). */
+    /* TRANSFER_SRC on every path, as the depth image itself has it (depth_acquire): a shader-depth
+     * run copies the twin's depth out on the interlock path (zrun_copy), and on both paths the
+     * coherence selftest reads it to compare the twin with its image (twin_identity_check). A copy
+     * out of an image made without the usage is not valid, whatever a driver does with it (#3479). */
     if (!make_image(TSCL_W, TSCL_H, s_depth_fmt,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    (s_dst_interlock ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     &d->timg, &d->tmem)) return 0;
     if (!make_view(d->timg, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->tview)) return 0;
     d->tlayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4372,6 +4504,33 @@ static Target *target_slot_acquire(void) {
     return old;
 }
 
+/* The GE draws at `t`'s address with another stride or format (#3288): one buffer drawn two ways in a
+ * frame, as a glow pass draws its smaller 8888 copies over the 5650 back buffer before the frame. The
+ * caller has brought guest VRAM up to date with `t`'s pixels and recorded the batches that sample it.
+ * Every target image is the same size and format, so the slot keeps its image, views, descriptor sets,
+ * framebuffers and twin, and only what describes its pixels starts again, as for a new target: it is
+ * seeded from guest VRAM in the new format by the caller (target_upload). Freeing it and making
+ * another drained the device and made every one of those Vulkan objects again, several times a frame. */
+static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
+    /* Ace smooth motion's HUD boxes are per slot: the re-keyed target starts with none. */
+    ace_hud_forget((int)(t - s_tgts));
+    /* A presentation copy still in flight holds pixels of the old format: it must not commit. */
+    readback_discard_target(t);
+    if (s_snap_src == t) s_snap_src = NULL;
+    if (s_tsnap_src == t) s_tsnap_src = NULL;
+    t->stride = stride;
+    t->fmt = fmt;
+    t->gpu_valid = 0;
+    t->cpu_n = 0;
+    t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
+    t->tshow = 0;
+    t->mv_x0 = t->mv_y0 = t->mv_x1 = t->mv_y1 = 0;
+    t->mv_pixels = 0;
+    t->mv_clock = 0;
+    t->mv_closed = 0;
+    s_cnt_target_rekeyed++;
+}
+
 static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt, int seed_from_vram) {
     if (stride == 0) stride = 512;
     /* A stride beyond the image width cannot be represented by these fixed-size
@@ -4387,14 +4546,14 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         if (!target_readback(t)) return target_kept_unsynced(t, "it was re-made at another stride or format");
         if (t == s_cur) { submit_pending(); s_cur = NULL; }
         else target_submit_before_destroy(t);
-        target_destroy(t);
-        t = NULL;
+        target_rekey(t, stride, fmt);
     }
 
     if (!t) {
         t = target_slot_acquire();
         if (!t) return NULL;
         memset(t, 0, sizeof(*t));
+        s_cnt_target_made++;
         t->fba = fba; t->stride = stride; t->fmt = fmt; t->used = 1;
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /* STORAGE_BIT only on the interlock path (#2109): the RMW batches store into the image. */
@@ -4723,9 +4882,17 @@ static Target *target_acquire(void) {
 /* Ensure s_cur points at the GE's current target, submitting pending work on a switch. */
 static int begin_target(void) {
     if (s_cpu_profile) s_cpu_profile_stats.target_calls++;
+    s_begin_past_vram_end = 0;
     if (!is_vram(s_ge->fbp)) return 0;       /* render-to-RAM: software path owns it */
     uint32_t fba = vram_off(s_ge->fbp);
     uint32_t stride = s_ge->fbw ? s_ge->fbw : 512;
+    /* A target near the end of VRAM holds only its rows inside VRAM: a draw whose scissor reaches
+     * past them, or whose texture's rows do in a target there (texture_rows_held), stays on ge.c,
+     * which places and reads those pixels as it always has. */
+    if (!target_rows_cover_scissor(fba, stride, s_ge->fbfmt & 3u) || !texture_rows_held()) {
+        s_begin_past_vram_end = 1;
+        return 0;
+    }
     /* The depth surface is part of the key: a title may move zbp (or zbw) and keep the colour
      * target, and its next draws then test and write the other depth buffer. */
     uint32_t zba = vram_off(s_ge->zbp);
@@ -6964,7 +7131,7 @@ static int tex_vram_meets_target(uint32_t addr, uint32_t bytes) {
     for (int t = 0; t < MAX_TGT; t++) {
         const Target *tg = &s_tgts[t];
         if (!tg->used) continue;
-        const uint64_t t0 = tg->fba, t1 = t0 + (uint64_t)tg->stride * FB_H * (tg->fmt == 3u ? 4u : 2u);
+        const uint64_t t0 = tg->fba, t1 = t0 + tgt_span_bytes(tg);
         if (a0 < t1 && t0 < a1) return 1;
     }
     return 0;
@@ -7929,16 +8096,15 @@ _Static_assert(VK_COMPARE_OP_NEVER + VK_COMPARE_OP_ALWAYS == 7 && VK_COMPARE_OP_
 static uint8_t zfunc_inverse(uint8_t op) { return (uint8_t)(7u - (op & 7u)); }
 
 /* Find the target that holds VRAM offset `a` (gpu_valid not required). The GE has no buffer height
- * register, so a target's span below is its widest case, 272 rows: a title that stacks short
- * targets puts the next target's base inside that span. The nearest base at or below `a` owns the
- * address. */
+ * register, so a target's span below is its widest case, 272 rows (or the rows inside VRAM,
+ * target_rows): a title that stacks short targets puts the next target's base inside that span.
+ * The nearest base at or below `a` owns the address. */
 static Target *target_containing(uint32_t a) {
     Target *best = NULL;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
         if (!t->used) continue;
-        uint32_t bpp_t = t->fmt == 3 ? 4 : 2;
-        if (a < t->fba || a >= t->fba + t->stride * FB_H * bpp_t) continue;
+        if (a < t->fba || a >= t->fba + tgt_span_bytes(t)) continue;
         if (!best || t->fba > best->fba || (t->fba == best->fba && t->gpu_valid && !best->gpu_valid))
             best = t;
     }
@@ -8949,18 +9115,19 @@ static int gpu_state_unsupported_reason(void) {
  * key turns a colour 1 away into a pixel kept or dropped, so those draws stay on ge.c.
  * `interp`: the primitive's vertex colours differ, so Gouraud shading interpolates them (a
  * triangle: tri_colours_vary; T&L, whose colours the vertex shader computes: always);
- * `persp`: transform mode. */
+ * `persp`: transform mode. Returns the first cause that applies (GEGPU_CTEST_*, in their order),
+ * or -1 when psp.frag draws the colour exactly. */
 static int color_test_colour_inexact(int interp, int persp) {
     const GeState *g = s_ge;
-    if (!color_test_active(g)) return 0;
-    if (interp && g->shade_gouraud) return 1;
-    if (persp && g->fog_enable) return 1;
+    if (!color_test_active(g)) return -1;
+    if (interp && g->shade_gouraud) return GEGPU_CTEST_GOURAUD;
+    if (persp && g->fog_enable) return GEGPU_CTEST_FOG;
     if (g->tex_enable && g->tex_addr) {
-        if (ge_tex_mip_active(g)) return 1;
+        if (ge_tex_mip_active(g)) return GEGPU_CTEST_MIPS;
         const unsigned filter = tex_filter_variant(g->tex_filter);
-        if (filter == 1u || filter == 2u) return 1;
+        if (filter == 1u || filter == 2u) return GEGPU_CTEST_FILTER;
     }
-    return 0;
+    return -1;
 }
 
 /* Whether a primitive under the color test goes to ge.c: one whose colour psp.frag cannot
@@ -8969,11 +9136,13 @@ static int color_test_colour_inexact(int interp, int persp) {
  * the GPU for it would cost a readback at the next inexact one: a mesh whose flat triangles
  * (exact) and Gouraud ones (not) alternate, or exact sprites between inexact draws, would
  * otherwise hand the target back and forth, one readback per switch. A primitive the GPU draws
- * ends the run, so a run of exact draws stays on the GPU. */
+ * ends the run, so a run of exact draws stays on the GPU. Returns the cause (GEGPU_CTEST_*, RUN
+ * for the run), or -1 when the GPU draws the primitive. */
 static int color_test_soft(int interp, int persp) {
-    if (!color_test_active(s_ge)) return 0;
-    if (color_test_colour_inexact(interp, persp)) return 1;
-    return s_soft_last.on && s_soft_last.fbp == s_ge->fbp;
+    if (!color_test_active(s_ge)) return -1;
+    const int cause = color_test_colour_inexact(interp, persp);
+    if (cause >= 0) return cause;
+    return s_soft_last.on && s_soft_last.fbp == s_ge->fbp ? GEGPU_CTEST_RUN : -1;
 }
 
 /* Do a triangle's vertex colours differ? One whose three vertices carry one colour is flat under
@@ -8986,8 +9155,10 @@ static int tri_colours_vary(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
            A->b != C->b || B->b != C->b || A->a != C->a || B->a != C->a;
 }
 
-/* Software primitives by reason, always counted (gegpu_fallback_counts, #2151). */
+/* Software primitives by reason, always counted (gegpu_fallback_counts, #2151), and the
+ * color-test ones by cause (gegpu_color_test_counts, #3283). */
 static unsigned long long s_fallback_sw_prims[GEGPU_FALLBACK_REASONS];
+static unsigned long long s_ctest_sw_prims[GEGPU_CTEST_CAUSES];
 
 /* `forced` is the reason a primitive falls back whatever its fragment state (a textured line, a
  * clear-mode or mip-textured point, a colour test the GPU cannot match), or -1 for one that falls
@@ -9011,15 +9182,18 @@ static int software_fallback_refused(const char *why) {
  * names now (zbp, and zbw or the colour stride, as ge.c's zbuf_stride) is read into ge.c's depth
  * buffer when the GPU holds it. The target's last depth surface is that one only when its key
  * matches: after a zbp or zbw change it is another surface, which stays GPU-resident as it is.
- * `reason` (GEGPU_FALLBACK_*, or -1 for none) counts the readback. Returns 1, or -1 as
+ * `reason` (GEGPU_FALLBACK_*, or -1 for none) counts the readback, and for
+ * GEGPU_FALLBACK_COLOR_TEST `cause` (GEGPU_CTEST_*) too. Returns 1, or -1 as
  * software_fallback_begin_counted does. */
-static int software_fallback_handover(int reason) {
+static int software_fallback_handover(int reason, int cause) {
     if (s_nbatch && !submit_pending()) return software_fallback_refused("the queued GPU batches did not submit");
 
     Target *t=is_vram(s_ge->fbp)?target_find_by_fba(vram_off(s_ge->fbp)):NULL;
     movie_note_write(t, 0, 1, 0.0f, 0.0f, 0.0f, 0.0f);   /* a GE write the GPU does not draw (#2111) */
     if (t&&t->gpu_valid) {
         if (reason >= 0) s_replay_stats.fallback_readbacks[reason]++;
+        if (reason == GEGPU_FALLBACK_COLOR_TEST && cause >= 0 && cause < GEGPU_CTEST_CAUSES)
+            s_replay_stats.color_test_readbacks[cause]++;
         if (!target_readback(t))
             return software_fallback_refused("the target's GPU pixels could not be written back to guest VRAM");
         readback_discard_target(t);
@@ -9043,23 +9217,35 @@ static int software_fallback_handover(int reason) {
     return 1;
 }
 
-static int software_fallback_begin_counted(int forced, int counted) {
+/* `cause` is the GEGPU_CTEST_* cause when `forced` is GEGPU_FALLBACK_COLOR_TEST (each caller that
+ * forces it passes one), else -1. */
+static int software_fallback_begin_counted(int forced, int cause, int counted) {
     const int reason = forced >= 0 ? forced : gpu_state_unsupported_reason();
     if (reason < 0) return 0;
+    if (reason != GEGPU_FALLBACK_COLOR_TEST) cause = -1;
     s_replay_stats.fallback_prims++;
-    if (counted) s_fallback_sw_prims[reason]++;
-    return software_fallback_handover(reason);
+    if (counted) {
+        s_fallback_sw_prims[reason]++;
+        if (cause >= 0 && cause < GEGPU_CTEST_CAUSES) s_ctest_sw_prims[cause]++;
+    }
+    return software_fallback_handover(reason, cause);
 }
 
 /* A primitive the GPU would draw but has no target for: begin_target failed (a colour target or
  * depth surface could not be made, or a depth stride above 512). It is handed to ge.c through
  * the software fallback's handover, so ge.c draws it over current guest VRAM; said once, then
- * counted. The hook's result, as fallback_hook_result gives it (0, or 1 when refused). */
+ * counted. A draw past the rows of a target near the end of VRAM takes the same path, counted
+ * apart (s_cnt_past_vram_end). The hook's result, as fallback_hook_result gives it (0, or 1 when
+ * refused). */
 static int target_failed_fallback(void) {
-    if (!s_cnt_target_failed++)
+    if (s_begin_past_vram_end) {
+        if (!s_cnt_past_vram_end++)
+            fprintf(stderr, "gegpu: a primitive's scissor reaches past the end of VRAM; ge.c draws it "
+                    "(later ones are counted)\n");
+    } else if (!s_cnt_target_failed++)
         fprintf(stderr, "gegpu: a primitive has no GPU target (its colour target or depth surface could "
                 "not be made); ge.c draws it (later ones are counted)\n");
-    return software_fallback_handover(-1) > 0 ? 0 : 1;
+    return software_fallback_handover(-1, -1) > 0 ? 0 : 1;
 }
 
 /* A primitive hook's result for software_fallback_begin's: 0 hands the primitive to ge.c, 1 drops
@@ -9069,7 +9255,13 @@ static int fallback_hook_result(int fallback) {
 }
 
 static int software_fallback_begin(int forced) {
-    return software_fallback_begin_counted(forced, 1);
+    return software_fallback_begin_counted(forced, -1, 1);
+}
+
+/* A primitive under the color test: `cause` (GEGPU_CTEST_*) sends it to ge.c, and -1 leaves it
+ * to the GPU unless its state is one the GPU path cannot draw. */
+static int software_fallback_begin_ctest(int cause) {
+    return software_fallback_begin_counted(cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, cause, 1);
 }
 
 /* ---- primitive hooks ---------------------------------------------------------------------- */
@@ -9303,8 +9495,9 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
      * it is judged by exactness alone. */
     const int ctest_on = __builtin_expect(s_ge->color_test_enable != 0, 0);
     const int vary = ctest_on && tri_colours_vary(A, B, C);
-    const int soft_ctest = ctest_on && (s_wing_dst ? color_test_colour_inexact(vary, persp)
-                                                   : color_test_soft(vary, persp));
+    const int ctest_cause = !ctest_on ? -1 : s_wing_dst ? color_test_colour_inexact(vary, persp)
+                                                        : color_test_soft(vary, persp);
+    const int soft_ctest = ctest_cause >= 0;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest, &b)) return cpu_profile_hook_leave(1);
     } else if (!soft_ctest && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
@@ -9313,7 +9506,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         b = s_tri_state.batch;
     } else {
         s_tri_state.valid = 0;
-        const int fb = fallback_hook_result(software_fallback_begin(soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : -1));
+        const int fb = fallback_hook_result(software_fallback_begin_ctest(ctest_cause));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         static int nocull = -1;
         if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
@@ -9435,8 +9628,9 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
         return 0;
     }
     cpu_profile_hook_enter();
+    const int ctest_cause = color_test_soft(1, 1);
     const int fb = fallback_hook_result(software_fallback_begin_counted(
-        color_test_soft(1, 1) ? GEGPU_FALLBACK_COLOR_TEST : -1, 0));
+        ctest_cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, ctest_cause, 0));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     static int nocull = -1;
     if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
@@ -9489,10 +9683,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp), &b)) return cpu_profile_hook_leave(1);
+        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0, &b)) return cpu_profile_hook_leave(1);
     } else {
-        const int fb = fallback_hook_result(software_fallback_begin(color_test_soft(0, persp)
-                                                                    ? GEGPU_FALLBACK_COLOR_TEST : -1));
+        const int fb = fallback_hook_result(software_fallback_begin_ctest(color_test_soft(0, persp)));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         state_get(persp, 1, &b);
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
@@ -9616,7 +9809,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
  * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
- * exactly (color_test_colour_inexact).
+ * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too
+ * (line_forced).
  *
  * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
@@ -9727,6 +9921,20 @@ static int line_tex_reads_own_fb(void) {
 #endif
 }
 
+/* The color-test cause (GEGPU_CTEST_*) that keeps a textured line on ge.c, or -1. Under the color
+ * test a textured line keeps the texture functions whose texel reaches the test unchanged, REPLACE
+ * and DECAL without texture alpha: the line lists test no other function under it, so the integer
+ * texture functions psp.frag runs for triangles and sprites (#3283) wait for a line cell of their
+ * own (LINE_FUNC). */
+static int line_ctest_cause(int persp) {
+    const GeState *g = s_ge;
+    if (color_test_active(g)) {
+        const uint32_t tf = g->tex_func & 7u;
+        if (!(tf == 3u || (tf == 1u && !(g->tex_func & 0x100u)))) return GEGPU_CTEST_LINE_FUNC;
+    }
+    return color_test_colour_inexact(0, persp);
+}
+
 /* Why a textured line stays on ge.c, or -1 when the GPU draws it exactly: mip levels, a texture
  * that overlaps the line's own framebuffer, a filter pick that is linear on any of its pixels, or a
  * colour test psp.frag cannot match. Each depends on the GE state and the line alone, so the same
@@ -9757,15 +9965,18 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
             if (minified ? min_lin : mag_lin) return GEGPU_FALLBACK_LINE;
         }
     }
-    /* Under the color test a textured line keeps the texture functions whose texel reaches the
-     * test unchanged, REPLACE and DECAL without texture alpha: the line lists test no other
-     * function under it, so the integer texture functions psp.frag runs for triangles and
-     * sprites (#3283) wait for a line cell of their own. */
-    if (color_test_active(g)) {
-        const uint32_t tf = g->tex_func & 7u;
-        if (!(tf == 3u || (tf == 1u && !(g->tex_func & 0x100u)))) return GEGPU_FALLBACK_COLOR_TEST;
-    }
-    return color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
+    return line_ctest_cause(persp) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
+}
+
+/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. An antialiased line
+ * (ANTIALIASENABLE outside clear mode, ge.c line_aa_on) replaces its alpha with its coverage and
+ * samples a texel point of its own (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
+static int line_forced(const GeVtx *A, const GeVtx *B, int persp) {
+#if SR_GPU_LINE_MUTANT != 13
+    if (s_ge->line_aa && !s_ge->clear) return GEGPU_FALLBACK_LINE;
+#endif
+    const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+    return textured ? line_tex_forced(A, B, persp) : -1;
 }
 
 static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
@@ -9774,7 +9985,14 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int fb = fallback_hook_result(software_fallback_begin(textured ? line_tex_forced(A, B, persp) : -1));
+#if SR_GPU_LINE_MUTANT == 14
+    /* the hook asks the textured rule alone, as before line_forced */
+    const int forced = textured ? line_tex_forced(A, B, persp) : -1;
+#else
+    const int forced = line_forced(A, B, persp);
+#endif
+    const int fb = fallback_hook_result(software_fallback_begin_counted(
+        forced, forced == GEGPU_FALLBACK_COLOR_TEST ? line_ctest_cause(persp) : -1, 1));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
@@ -9958,9 +10176,10 @@ static int hook_point(const GeVtx *A, int persp) {
     /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
     if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
+    const int ctest_cause = color_test_colour_inexact(0, persp);
     const int forced = s_ge->clear || (textured && ge_tex_mip_active(s_ge)) ? GEGPU_FALLBACK_POINT
-                     : color_test_colour_inexact(0, persp) ? GEGPU_FALLBACK_COLOR_TEST : -1;
-    const int fb = fallback_hook_result(software_fallback_begin(forced));
+                     : ctest_cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
+    const int fb = fallback_hook_result(software_fallback_begin_counted(forced, ctest_cause, 1));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
@@ -10058,8 +10277,7 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
         if (!t->used || !t->gpu_valid) continue;
-        uint32_t bpp_t = t->fmt == 3 ? 4 : 2;
-        uint32_t flen = t->stride * FB_H * bpp_t;
+        uint32_t flen = (uint32_t)tgt_span_bytes(t);
         if (a0 < t->fba + flen && t->fba < a0 + bytes) {
             /* Held until the GE next uses the target (target_sync_cpu_writes). A readback
              * already in flight holds the image from before this write: it must not copy
@@ -10177,7 +10395,7 @@ static int hook_xfer(uint32_t startdata) {
     /* A row past either stride wraps into the next guest row (ge.c's copy, as the GE allows a
      * width above the stride), which the images do not hold beside it: the CPU path copies it. */
     if (sx + w > src->stride || dx + w > dst->stride || sx + w > FB_W || dx + w > FB_W ||
-        sy + h > FB_H || dy + h > FB_H) return 0;
+        sy + h > tgt_rows(src) || dy + h > tgt_rows(dst)) return 0;
     /* The transfer is the GE's next use of both targets: the CPU writes held for them come first,
      * so the copy reads the source's newer bytes and no held span is later patched from guest VRAM
      * over what it wrote. A failure leaves the target invalid: the CPU path copies guest VRAM. */
@@ -10289,6 +10507,16 @@ void gegpu_fallback_counts(GeGpuFallbackCounts *out) {
     for (int i = 0; i < GEGPU_FALLBACK_REASONS; i++) {
         out->sw_prims[i] = s_fallback_sw_prims[i];
         out->readbacks[i] = s_replay_stats.fallback_readbacks[i];
+    }
+}
+
+void gegpu_color_test_counts(GeGpuColorTestCounts *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s_ready) return;
+    for (int i = 0; i < GEGPU_CTEST_CAUSES; i++) {
+        out->sw_prims[i] = s_ctest_sw_prims[i];
+        out->readbacks[i] = s_replay_stats.color_test_readbacks[i];
     }
 }
 
@@ -10533,6 +10761,15 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
      * GPU-resident; folding them into the VRAM window could alias a real target. */
     if (!is_vram(fbaddr)) { s_cnt_present_cpu++; return GEGPU_PRESENT_NOT_RESIDENT; }
     uint32_t fba = vram_off(fbaddr);
+    /* A display buffer too near the end of VRAM for 272 rows shows rows the target does not hold
+     * (target_rows): the CPU presents it from guest VRAM, as before targets there were made, once
+     * what the GPU drew there is written back. */
+    if (target_rows(fba, stride ? stride : 512u, (uint32_t)fmt) < FB_H) {
+        Target *near_end = target_find_by_fba(fba);
+        if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;
+        s_cnt_present_cpu++;
+        return GEGPU_PRESENT_NOT_RESIDENT;
+    }
     Target *t = target_color_acquire(fba, stride ? stride : 512u, (uint32_t)fmt, 1);
     if (!t || !t->gpu_valid || (int)t->fmt != (fmt & 3)) {
         { static int n = 0; if (n < 3 || getenv("SR_GPU_PRESENT_DBG"))
@@ -11056,6 +11293,16 @@ static int gegpu_init_parts(void) {
     VkRenderPassCreateInfo rpc = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
     rpc.attachmentCount = 2; rpc.pAttachments = at;
     rpc.subpassCount = 1; rpc.pSubpasses = &sub;
+    /* The final colour layout transition must be visible to a later pass sampling
+     * this target, even when it already has the descriptor's read-only layout. */
+    VkSubpassDependency sampled = {
+        .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+    };
+    rpc.dependencyCount = 1; rpc.pDependencies = &sampled;
     VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
     /* The interlock path (#2109, sdl3vk.h): the depth-only pass of the RMW runs, the same depth
      * attachment and no colour. The snapshot path creates nothing here. */
@@ -11066,6 +11313,7 @@ static int gegpu_init_parts(void) {
         zsub.colorAttachmentCount = 0; zsub.pColorAttachments = NULL;
         zsub.pDepthStencilAttachment = &zref0;
         VkRenderPassCreateInfo zrpc = rpc;
+        zrpc.dependencyCount = 0; zrpc.pDependencies = NULL;
         zrpc.attachmentCount = 1; zrpc.pAttachments = &at[1]; zrpc.pSubpasses = &zsub;
         VKC(vkCreateRenderPass(s_dev, &zrpc, NULL, &s_rp_rmw));
     }
@@ -11436,6 +11684,7 @@ static void gegpu_release(void) {
     s_cnt_wide_present = s_cnt_wide_black = 0;
     /* gegpu_shutdown printed their exit line: a later gegpu_init says each first failure again. */
     s_cnt_tex_evict_failed = s_cnt_target_kept = s_cnt_fallback_refused = s_cnt_target_failed = 0;
+    s_cnt_past_vram_end = 0;
     wide_image_free(0);
     for (int i = 0; i < MAX_TGT; i++) target_destroy(&s_tgts[i]);
     depth_slots_release();

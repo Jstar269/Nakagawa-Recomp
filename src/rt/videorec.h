@@ -44,6 +44,21 @@
 
 #include "fbcap.h" /* sr_cap_order */
 
+#ifdef __3DS__
+/* Lite does not produce host recordings. The HLE audio and VBLANK notifications
+ * compile away; they must not buffer frames or change guest timing. */
+void sr_videorec_set_clock(int (*deterministic)(void));
+int sr_videorec_active(void);
+int sr_videorec_finish_status(const char *run_end, int exit_status);
+static inline void sr_videorec_guest_flip(void) {}
+static inline void sr_videorec_vblank(uint32_t vcount, uint64_t guest_us) {
+    (void)vcount; (void)guest_us;
+}
+static inline void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int volR,
+                                     uint64_t guest_us) {
+    (void)ch; (void)lr; (void)nframes; (void)volL; (void)volR; (void)guest_us;
+}
+#else
 #define SR_VIDEOREC_AUDIO_RATE 44100u
 #define SR_VIDEOREC_FPS_NUM 60000u
 #define SR_VIDEOREC_FPS_DEN 1001u
@@ -175,4 +190,5 @@ void sr_videorec_test_fail_clear_at(const char *name);
 void sr_videorec_test_plant_after_clear(const char *name);
 #endif
 
+#endif /* host recording */
 #endif /* SR_VIDEOREC_H */

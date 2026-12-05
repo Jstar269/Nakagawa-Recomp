@@ -238,6 +238,13 @@ void sdl3vk_present_fault_inject(int vk_result) {
     s_present_fault_result = (VkResult)vk_result;
 }
 
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+void sdl3vk_dialog_test_fail_submit(void) {
+    s_pstep_fault = PSTEP_SUBMIT;
+    s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+}
+#endif
+
 void sdl3vk_present_fault_clear(void) {
     s_present_fault_armed = 0;
     s_present_fault_result = VK_SUCCESS;
@@ -263,6 +270,8 @@ static int s_hud_enabled = 0;    /* SDL3VK_HUD_*: 0 off */
 static int s_developer = 0;      /* SR_DEVELOPER_MODE: the profile HUD is offered */
 static int (*s_audio_active_cb)(void) = NULL;
 static int (*s_logic_slowed_cb)(unsigned *rate) = NULL;
+/* The save key's action (F2, sdl3vk_set_savestate_key_cb); NULL: the key does nothing. */
+static void (*s_savestate_key_cb)(void) = NULL;
 static SDL_Surface  *s_hud_surf = NULL;
 static SDL_Renderer *s_hud_ren = NULL;
 static VkFormat      s_hud_fmt = VK_FORMAT_UNDEFINED;
@@ -310,12 +319,17 @@ void sdl3vk_set_logic_slowed_cb(int (*cb)(unsigned *rate)) {
     s_logic_slowed_cb = cb;
 }
 
+void sdl3vk_set_savestate_key_cb(void (*cb)(void)) {
+    s_savestate_key_cb = cb;
+}
+
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
     if (out && cap) snprintf(out, cap, "60 FPS logic: %u/s - SLOWED", rate);
     return out;
 }
 
 static int (*s_ui_pass)(const Sdl3VkUiPass *frame);
+static void (*s_ui_done)(int presented, int terminal);
 static Sdl3VkShowPass s_show_pass;
 static Sdl3VkShowDone s_show_done;
 static uint64_t s_present_submitted;  /* present submissions made, the newest one's serial */
@@ -371,6 +385,10 @@ void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass) {
 
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame)) {
     s_ui_pass = pass;
+}
+
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal)) {
+    s_ui_done = done;
 }
 
 static uint32_t s_buttons;
@@ -545,6 +563,57 @@ static int init_step_fails(void);
  * steps, as it was when the semaphores were per frame, so the init unwind reaches every one. */
 static int s_swapchain_in_init = 0;
 
+/* Set when the swapchain was made with a transform other than the surface's current one (the
+ * identity transform on a rotated surface): the compositor rotates its images. */
+static int s_swap_rotated_by_compositor = 0;
+
+/* Surface seam for the lifecycle selftest: the next look at the surface in
+ * swap_suboptimal_needs_rebuild finds it asking for a wider swapchain than the one made, as a
+ * window resized under a rotated swapchain does. One-shot; 0 in production. */
+static int s_swap_want_wider_fault = 0;
+
+/* Whether a suboptimal result asks for a rebuild. Android reports a swapchain whose transform
+ * differs from the display's as suboptimal on every frame; when the compositor rotates it by
+ * design, only a change of the window's own size needs a new swapchain, so a rebuild per frame
+ * is not made. Everywhere else a suboptimal result rebuilds. */
+static int swap_suboptimal_needs_rebuild(void) {
+    if (!s_swap_rotated_by_compositor) return 1;
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 1;
+    unsigned w = 0, h = 0;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    /* The extent create_swapchain would pick now, clamped as it clamps, against the clamped
+     * extent the swapchain has: a surface whose largest image is smaller than its current extent
+     * must not look changed on every frame. */
+    (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
+                             caps.currentExtent.width, caps.currentExtent.height,
+                             (unsigned)win_w, (unsigned)win_h,
+                             caps.minImageExtent.width, caps.minImageExtent.height,
+                             caps.maxImageExtent.width, caps.maxImageExtent.height, &w, &h);
+    if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; w += 1u; }
+    return sdl3vk_suboptimal_needs_rebuild(1, w, h, s_swap_ext.width, s_swap_ext.height);
+}
+
+/* Set (Android only) when SDL reports a new pixel size or display orientation for the window: the
+ * Android driver does not report a rotated or resized window as suboptimal or out of date on every
+ * device (the emulator never does), so the swapchain it made for the old size would go on showing
+ * the picture stretched into the new window. The next present or overlay query rebuilds it. */
+static int s_swapchain_resize_pending = 0;
+
+/* Rebuilds the swapchain for a window size change SDL reported. 0 when the renderer can go on
+ * (rebuilt, kept as it was because the window is minimized, or the surface was lost and the
+ * present replaces it); -1 when the rebuild made the renderer terminal. */
+static int create_swapchain(void);
+static int apply_pending_resize(void) {
+    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
+                                   s_app_background, s_surface_lost)) return 0;
+    s_swapchain_resize_pending = 0;
+    fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
+    if (!create_swapchain() && s_renderer_terminal) return -1;
+    return 0;
+}
+
 /* Creates the swapchain, or replaces the current one: the old swapchain is retired into the new
  * one and destroyed once its images are no longer in use, and its present semaphores with it. */
 static int create_swapchain(void) {
@@ -566,16 +635,25 @@ static int create_swapchain(void) {
         return 0;
     }
 
+    /* The picture is drawn upright and letterboxed in the swapchain image, never pre-rotated, so
+     * the swapchain asks for the identity transform and the window's own orientation and the
+     * compositor rotates it to the display. Creating it with the surface's current transform (as
+     * a rotated Android window reports) left the image unrotated on a rotated display: the
+     * picture lay on its side and filled the whole screen. */
     VkExtent2D ext = caps.currentExtent;
-    if (ext.width == UINT32_MAX) {   /* surface lets us choose: use the window pixel size */
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(s_win, &w, &h);
-        ext.width  = (uint32_t)w;  ext.height = (uint32_t)h;
-    }
-    if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
-    if (ext.width  > caps.maxImageExtent.width)  ext.width  = caps.maxImageExtent.width;
-    if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
-    if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+    const int cur_xform = (int)caps.currentTransform;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    unsigned xw = 0, xh = 0;
+    const int pre_xform = sdl3vk_swap_extent((int)caps.supportedTransforms, cur_xform,
+                                             ext.width, ext.height, (unsigned)win_w,
+                                             (unsigned)win_h, caps.minImageExtent.width,
+                                             caps.minImageExtent.height,
+                                             caps.maxImageExtent.width,
+                                             caps.maxImageExtent.height, &xw, &xh);
+    ext.width = xw;
+    ext.height = xh;
+    s_swap_rotated_by_compositor = pre_xform != cur_xform;
     if (s_swap_extent_zero_fault) { s_swap_extent_zero_fault = 0; ext.width = ext.height = 0; }
     /* Minimized: the old swapchain is kept, so nothing waits for its frames or the queue. A
      * present to a minimized window comes back here every frame. */
@@ -617,7 +695,7 @@ static int create_swapchain(void) {
     sci.imageArrayLayers = 1;
     sci.imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform     = caps.currentTransform;
+    sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     /* Game speed is paced by the scheduler's vblank clock (sched.c vblank_pace), not by
      * presentation. MAILBOX (no tearing, never blocks) avoids beating against the monitor
@@ -667,6 +745,20 @@ static int create_swapchain(void) {
         return 0;
     }
     s_swap = made;
+#if defined(__ANDROID__)
+    /* What the surface reported and what the swapchain was made with: the facts a rotated
+     * display turns on. Desktop output stays as it was unless the surface is turned. */
+    fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+            (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+            (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+            old ? ", replacing the previous one" : "");
+#else
+    if (cur_xform != 1 || pre_xform != cur_xform)
+        fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+                (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+                (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+                old ? ", replacing the previous one" : "");
+#endif
     if (sdl3vk_present_mode_log_due(&s_present_logged_mode, &s_present_logged_vsync,
                                     (int)sci.presentMode, vsync_on))
         fprintf(stderr, "%s\n", present_line);
@@ -908,6 +1000,64 @@ int sdl3vk_pick_present_mode(int vsync, const int *available, int count) {
     for (int i = 0; i < count; i++)
         if (available[i] == immediate) return immediate;
     return fifo;
+}
+
+/* Guard the Vulkan surface transform bits sdl3vk_pick_swap_transform compares against. */
+typedef char sdl3vk_xform_identity_is_1[(int)VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR == 1 ? 1 : -1];
+typedef char sdl3vk_xform_rot90_is_2[(int)VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR == 2 ? 1 : -1];
+typedef char sdl3vk_xform_rot270_is_8[(int)VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR == 8 ? 1 : -1];
+typedef char sdl3vk_xform_mrot90_is_32[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR == 32 ? 1 : -1];
+typedef char sdl3vk_xform_mrot270_is_128[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR == 128 ? 1 : -1];
+
+int sdl3vk_pick_swap_transform(int supported, int current, unsigned cur_w, unsigned cur_h,
+                               unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h) {
+    const int identity = 1;
+    const int turned = 2 | 8 | 32 | 128;   /* the 90 and 270 degree transforms, mirrored or not */
+    unsigned w = cur_w, h = cur_h;
+    int pre = current;
+    if (supported & identity) {
+        pre = identity;
+        /* A turned surface may report its extent in the display's native orientation: the window's
+         * own orientation is the one the picture is drawn in. */
+        if ((current & turned) && cur_w != cur_h &&
+            (win_w == 0u || win_h == 0u || (cur_w > cur_h) != (win_w > win_h))) {
+            w = cur_h;
+            h = cur_w;
+        }
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_swap_extent(int supported, int current, unsigned cur_w, unsigned cur_h,
+                       unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                       unsigned max_w, unsigned max_h, unsigned *out_w, unsigned *out_h) {
+    unsigned w = cur_w, h = cur_h;
+    const int pre = sdl3vk_pick_swap_transform(supported, current, cur_w, cur_h, win_w, win_h,
+                                               &w, &h);
+    if (cur_w == UINT32_MAX) {   /* the surface lets the swapchain choose: the window's pixel size */
+        w = win_w;
+        h = win_h;
+    }
+    if (w < min_w) w = min_w;
+    if (w > max_w) w = max_w;
+    if (h < min_h) h = min_h;
+    if (h > max_h) h = max_h;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, unsigned want_h,
+                                    unsigned have_w, unsigned have_h) {
+    if (!rotated_by_compositor) return 1;
+    return want_w != have_w || want_h != have_h;
+}
+
+int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
+                              int surface_lost) {
+    return pending && have_swapchain && !in_background && !surface_lost;
 }
 
 /* Guard the Vulkan values sdl3vk_pick_surface_format compares against (passed as plain
@@ -1808,8 +1958,11 @@ static bool aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
 
 static void pause_request_latch(int request) {
     if (s_claim_sink) return;
-    /* The person's own request wins over the pad-lost one if both arrive together. */
-    if (s_pause_request != SDL3VK_PAUSE_REQUEST_USER) s_pause_request = request;
+    /* Priority: the person's own request > pad-lost > background. */
+    if (s_pause_request == SDL3VK_PAUSE_REQUEST_USER) return;
+    if (s_pause_request == SDL3VK_PAUSE_REQUEST_PAD_LOST &&
+        request == SDL3VK_PAUSE_REQUEST_BACKGROUND) return;
+    s_pause_request = request;
 }
 
 /* The profile key of an SDL mouse button, or NK_HOST_KEY_NONE for a button with none. */
@@ -1844,6 +1997,55 @@ static void back_key_as_escape(SDL_Event *ev) {
     }
 }
 
+/* Touch controls (#3444 stage 5, #360; nk_input_profile.h). Fingers press PSP buttons and move
+ * the stick on Android only. On a desktop a touchscreen or a pen does what it did before
+ * (nothing the game reads), since no overlay shows where the zones are; the selftests turn
+ * the routing on there to test it. Every finger is let go when the window stops getting the
+ * touches: a focus loss, the background, the overlay or the on-screen keyboard taking the
+ * input. */
+#if defined(__ANDROID__)
+#define SDL3VK_TOUCH_ROUTED_DEFAULT 1
+#else
+#define SDL3VK_TOUCH_ROUTED_DEFAULT 0
+#endif
+static int             s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
+static NkTouchControls s_touch;
+
+/* The window's width over its height, which the touch layout keeps its shape by; 0 (the PSP
+ * screen's shape) with no window. */
+static float touch_view_aspect(void) {
+    int w = 0, h = 0;
+    if (!s_win || !SDL_GetWindowSizeInPixels(s_win, &w, &h) || w <= 0 || h <= 0) return 0.0f;
+    return (float)w / (float)h;
+}
+
+/* One finger event for the touch controls. A touch SDL makes up from a mouse or a pen is not
+ * a finger. A finger going down under SR_PADSCRIPT or while the on-screen keyboard has the
+ * input is not tracked, so it is neither a press now nor held later; one that goes down for
+ * the game is a press too, so a tap shorter than one poll still reaches the game. */
+static void touch_route(const SDL_TouchFingerEvent *t) {
+    if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
+    switch (t->type) {
+    case SDL_EVENT_FINGER_DOWN: {
+        if (s_text_claim || padscript_active()) return;
+        uint32_t before = 0, after = 0;
+        nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
+        nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, t->x, t->y,
+                                      touch_view_aspect());
+        nk_touch_controls_sample(&s_touch, &after, NULL, NULL);
+        s_button_pulse |= after & ~before;
+        break;
+    }
+    case SDL_EVENT_FINGER_MOTION:
+        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, t->x, t->y,
+                                        touch_view_aspect());
+        break;
+    default:   /* SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED */
+        nk_touch_controls_finger_up(&s_touch, (int64_t)t->fingerID);
+        break;
+    }
+}
+
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
@@ -1852,15 +2054,27 @@ static void poll_input_on_this_stack(void *arg) {
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
-        /* Android destroys the window's surface in the background (#360): nothing is shown
-         * until the app is back, and the surface is replaced then. */
+        /* Android destroys the window's surface in the background (#360, #3444): pause the
+         * guest, audio and clock so nothing keeps running invisibly, and replace the surface
+         * once the app returns to the foreground. */
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
+            nk_touch_controls_init(&s_touch);
+            if (!s_app_background) pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
             s_app_background = 1;
             s_surface_lost = 1;
             s_surface_proven = 1;
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND: s_app_background = 0; break;
+#if defined(__ANDROID__)
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            if (s_win && ev.window.windowID == SDL_GetWindowID(s_win)) s_swapchain_resize_pending = 1;
+            break;
+        case SDL_EVENT_DISPLAY_ORIENTATION:
+            if (s_win && ev.display.displayID == SDL_GetDisplayForWindow(s_win))
+                s_swapchain_resize_pending = 1;
+            break;
+#endif
         case SDL_EVENT_GAMEPAD_ADDED:
             if (!s_pad) s_pad = SDL_OpenGamepad(ev.gdevice.which);
             break;
@@ -1880,6 +2094,7 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             aim_reset();
+            nk_touch_controls_init(&s_touch);
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -1912,6 +2127,9 @@ static void poll_input_on_this_stack(void *arg) {
             /* F9 turns fast forward on or off (ace.h); the scheduler ignores it outside an
              * Enhanced or Ace run on the paced clock. */
             if (ev.key.key == SDLK_F9 && !ev.key.repeat && !s_text_claim) ace_ff_toggle();
+            /* F2 saves a state at the next VBLANK (#2146, replay_checkpoint.h). */
+            if (ev.key.key == SDLK_F2 && !ev.key.repeat && !s_text_claim && s_savestate_key_cb)
+                s_savestate_key_cb();
             /* F12 saves the next presented picture as a PNG (fbcap.h, screenshot key). */
             if (ev.key.key == SDLK_F12 && !ev.key.repeat) sr_screenshot_request();
             /* While the keyboard is claimed its keys go to the keyboard only: a keyboard Enter that
@@ -1933,6 +2151,9 @@ static void poll_input_on_this_stack(void *arg) {
             if (s_text_claim) queue_text_utf8(ev.text.text);
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            /* Where fingers are touch controls, the mouse SDL also makes of a finger is not
+             * the aim: a stick finger would take the nub from the touch stick. */
+            if (s_touch_routed && ev.motion.which == SDL_TOUCH_MOUSEID) break;
             s_mouse_fx += ev.motion.xrel;
             s_mouse_fy += ev.motion.yrel;
             break;
@@ -1959,6 +2180,12 @@ static void poll_input_on_this_stack(void *arg) {
             s_pad_pulse |= bit;
             break;
         }
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED:
+            if (s_touch_routed) touch_route(&ev.tfinger);
+            break;
         default: break;
         }
     }
@@ -2022,6 +2249,19 @@ static void poll_input_on_this_stack(void *arg) {
             (void)aim_poll(&aim_prof->aim, &lx, &ly);
         } else {
             aim_reset();
+        }
+    }
+    /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick
+     * when the controller, the stick keys and the aim all leave the nub centred. Never under
+     * SR_PADSCRIPT. */
+    if (!padscript_active()) {
+        uint32_t touch_buttons = 0;
+        uint8_t touch_lx = 128, touch_ly = 128;
+        nk_touch_controls_sample(&s_touch, &touch_buttons, &touch_lx, &touch_ly);
+        b |= touch_buttons;
+        if (lx == 128 && ly == 128) {
+            lx = touch_lx;
+            ly = touch_ly;
         }
     }
     s_raw_buttons = b;
@@ -2100,6 +2340,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
         }
         s_claim_sink = sink;
         s_claim_user = user;
+        nk_touch_controls_init(&s_touch);
         s_buttons = 0;
         s_lx = 128; s_ly = 128;
         return;
@@ -2130,6 +2371,9 @@ void sdl3vk_set_text_claim(int on) {
     if (on) {
         s_key_head = 0;
         s_key_count = 0;
+        /* A finger holding a button lets go: the game keeps none of it while the keyboard is
+         * open, nor after, as with a key held then. */
+        nk_touch_controls_init(&s_touch);
         if (s_win) SDL_StartTextInput(s_win);
     } else if (s_win) {
         SDL_StopTextInput(s_win);
@@ -2928,17 +3172,23 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload) {
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
-    if (s_renderer_terminal) { sr_capture_fail("renderer is terminal"); return -1; }
+    if (s_renderer_terminal) {
+        if (s_ui_done) s_ui_done(0, 1);
+        sr_capture_fail("renderer is terminal");
+        return -1;
+    }
     const char *why = NULL;
     int quit = 0;
     int presented = 0;
     int pass_ran = 0;                /* the show pass recorded into this present (Sdl3VkShowDone) */
+    int ui_ran = 0;                  /* the UI pass ran during this present (sdl3vk_set_ui_done) */
     uint64_t pass_submission = 0;
     poll_input(&quit);
     if (quit) { why = "window closed during present"; goto fail_quit; }
     /* A lost window surface is replaced first; while there is none (the app is in the
      * background, or the platform has no window surface) the frame is not shown and nothing
      * failed (#360). */
+    if (apply_pending_resize() < 0) { why = "swapchain rebuild after a window size change failed"; goto fail; }
     if (s_app_background || s_surface_lost || !s_swap) {
         const int ready = surface_ready();
         if (ready < 0) { why = "the window's surface could not be replaced"; goto fail; }
@@ -3183,6 +3433,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.swapchain_gen = s_swapchain_gen;
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
+            ui_ran = 1;
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
         if (slowed && !hud_drawn && !slowed_shown && f->hud_staging_map) {
@@ -3295,6 +3546,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
 
         case PRESENT_ENQUEUED_REBUILD:
             presented = 1;
+            if (!swap_suboptimal_needs_rebuild()) break;
             /* create_swapchain makes the renderer terminal itself whenever a failure loses the
              * swapchain. A window minimized to a 0x0 extent, or a surface query that failed,
              * keeps the old one, which the next acquire reports again and rebuilds then: this
@@ -3392,6 +3644,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             sr_capture_publish_recorded(s_cap.map, s_cap_w * 4u, s_cap_order);
     }
     if (pass_ran && s_show_done) s_show_done(1, pass_submission);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(1, s_renderer_terminal);
     return 1;
 
 display_busy:
@@ -3415,6 +3668,7 @@ fail:
         terminal_line("sdl3vk: %s; the renderer is terminal\n", why ? why : "present failed");
     sr_capture_fail(why);
     if (pass_ran && s_show_done) s_show_done(-1, pass_submission);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(0, s_renderer_terminal);
     return -1;
 fail_quit:
     sr_capture_fail(why);
@@ -3531,7 +3785,7 @@ int sdl3vk_window_minimized(void) {
 #ifdef SR_VIDEOREC_SELFTEST
     if (s_window_minimized_fault) return 1;
 #endif
-    return s_win && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED) != 0;
+    return s_app_background || (s_win && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED) != 0);
 }
 
 int sdl3vk_fullscreen(void) {
@@ -3594,6 +3848,7 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
     /* A lost window surface is replaced first, as a game present does (#360). A replacement
      * that turns the renderer terminal is told to the pause caller, as a failed overlay present
      * is, so the pause ends instead of waiting on a window it can no longer draw. */
+    if (s_dev && !s_renderer_terminal) (void)apply_pending_resize();
     if (s_dev && !s_renderer_terminal && (s_app_background || s_surface_lost || !s_swap))
         (void)surface_ready();
     if (s_renderer_terminal) return -1;
@@ -3818,6 +4073,7 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     case PRESENT_ENQUEUED_REBUILD:
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
+        if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
         if (!create_swapchain()) {
             /* The rebuild found the surface lost: it is replaced here (#360). */
             if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
@@ -3964,7 +4220,9 @@ void sdl3vk_shutdown(void) {
     s_terminal_reported = 0;
     s_terminal_lines = 0;
     s_swap_extent_zero_fault = 0;
+    s_swap_want_wider_fault = 0;
     s_surface_lost = 0;
+    s_swapchain_resize_pending = 0;
     s_app_background = 0;
     s_surface_proven = 1;
 #ifdef SR_VIDEOREC_SELFTEST

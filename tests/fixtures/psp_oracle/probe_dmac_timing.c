@@ -26,6 +26,16 @@
 // line. Steps are never written inside a timed cell. Every loop is bounded; a worker thread
 // that does not end within its bound is recorded and terminated. The probe writes only its
 // own RAM blocks, the 2 MiB of VRAM and host0 logs.
+//
+// Context (#3343): the 2 MiB of VRAM hold the XMB's display buffers and live XMB data (a
+// 2026-11-30 launch of another probe faulted the XMB's graphics thread on a fill of
+// 0x110000..0x13ffff, and the console froze later). The probe therefore runs only when
+// sceDisplayGetFrameBuf reports no framebuffer scanned out (result >= 0 and a null address:
+// standalone PSPLink after a soft reset, this project's game context, where every measured
+// run took place). Any scanout, the XMB's included, or an unreadable display refuses the
+// launch before it allocates or touches anything: every record is then SKIP with its usual
+// word count (all 0) and, as its result, the scanned-out address or the call's failed
+// result. No record is added, so a launch that runs writes the stream it always wrote.
 
 #include <pspkernel.h>
 #include <pspthreadman.h>
@@ -34,6 +44,7 @@
 #include <pspsysmem.h>
 #include <psputils.h>
 #include <pspdmac.h>
+#include <pspdisplay.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -300,6 +311,35 @@ static void dt_release(void)
     }
 }
 
+/* #3343: nonzero when the launch refused (the file header): the scanned-out display
+   address, or sceDisplayGetFrameBuf's result when the call failed. */
+static uint32_t s_dt_refusal;
+
+static uint32_t dt_scanout_refusal(void)
+{
+    hle_step("display-check");
+    void *top = NULL;
+    int width = 0;
+    int format = -1;
+    const int fb_rc = sceDisplayGetFrameBuf(&top, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE);
+    if (fb_rc < 0) {
+        return (uint32_t)fb_rc;
+    }
+    return (uint32_t)(uintptr_t)top;
+}
+
+/* A refused launch records `case_id` as SKIP with its usual word count (all 0) and the
+   refusal as its result; the cell then does nothing else. */
+static int dt_refused(const char *case_id, uint32_t count)
+{
+    static const uint32_t zero[17];
+    if (s_dt_refusal == 0u) {
+        return 0;
+    }
+    hle_record(case_id, "SKIP", s_dt_refusal, zero, count);
+    return 1;
+}
+
 /* ---- t-* and a-*: one caller, no contention -------------------------------------------
    out0 size, out1 api, out2 trials, out3 full copies, out4 min us, out5 max us, out6 sum us,
    out7 us for DT_BATCH back-to-back calls, out8 batch copy full (1/0), out9 stray bytes,
@@ -307,6 +347,9 @@ static void dt_release(void)
 static void dt_time_cell(const char *case_id, uint32_t src, uint32_t dst, uint32_t dst_cap,
                          uint32_t api, uint32_t n, uint32_t src_off, uint32_t dst_off, uint32_t seed)
 {
+    if (dt_refused(case_id, 13u)) {
+        return;
+    }
     uint32_t full = 0, min_us = UINT32_MAX, max_us = 0, sum_us = 0, stray = 0, nonzero = 0;
     uint32_t last = 0;
     const uint32_t extent = dt_extent(dst_off, n, dst_cap);
@@ -401,6 +444,9 @@ static uint32_t dt_pending(const DtJob *job)
    out8 first-call results not 0, out9 unjoined workers, out10 setup error. */
 static void dt_b1(void)
 {
+    if (dt_refused("b1-try-dest", 11u)) {
+        return;
+    }
     uint32_t pend = 0, busy = 0, changed_trials = 0, changed_max = 0, min_us = UINT32_MAX, max_us = 0;
     uint32_t other = 0, first_bad = 0, unjoined = 0, setup = 0, last = 0;
     const uint32_t n = 0x10000u;
@@ -441,6 +487,9 @@ static void dt_b1(void)
    out8 unjoined workers, out9 setup error, out10 api, out11 size. */
 static void dt_b2_cell(const char *case_id, uint32_t api, uint32_t null_dst, uint32_t n)
 {
+    if (dt_refused(case_id, 12u)) {
+        return;
+    }
     uint32_t pend = 0, first_result = 0, same = 0, min_us = UINT32_MAX, max_us = 0, after = 0;
     uint32_t first_bad = 0, unjoined = 0, setup = 0;
     for (uint32_t t = 0; t < DT_TRIALS; t++) {
@@ -480,6 +529,9 @@ static void dt_b2_cell(const char *case_id, uint32_t api, uint32_t null_dst, uin
    setup error. */
 static void dt_b3_cell(const char *case_id, int q1_priority, int q2_priority)
 {
+    if (dt_refused(case_id, 17u)) {
+        return;
+    }
     uint32_t q1_first = 0, q2_first = 0, tie = 0, q1_zero = 0, q2_zero = 0, q1_full = 0, q2_full = 0;
     uint32_t queued = 0, lead_min = UINT32_MAX, lead_max = 0, gap_min = UINT32_MAX, gap_max = 0;
     uint32_t unjoined = 0, setup = 0, stray = 0;
@@ -540,6 +592,9 @@ static void dt_b3_cell(const char *case_id, int q1_priority, int q2_priority)
    workers, out13 setup error, out14 1 = VRAM pair. */
 static void dt_b4_cell(const char *case_id, uint32_t vram, uint32_t n)
 {
+    if (dt_refused(case_id, 15u)) {
+        return;
+    }
     uint32_t pend = 0, polls_min = UINT32_MAX, polls_max = 0, win_min = UINT32_MAX, win_max = 0;
     uint32_t call_min = UINT32_MAX, call_max = 0, last = 0, capped = 0, first_bad = 0;
     uint32_t unjoined = 0, setup = 0;
@@ -591,6 +646,9 @@ static void dt_b4_cell(const char *case_id, uint32_t vram, uint32_t n)
    changed at all, out11 unjoined workers, out12 setup error. */
 static void dt_c_cell(const char *case_id, uint32_t api, uint32_t n)
 {
+    if (dt_refused(case_id, 13u)) {
+        return;
+    }
     uint32_t pend = 0, busy = 0, zero = 0, other = 0, min_us = UINT32_MAX, max_us = 0, after = 0;
     uint32_t full = 0, changed = 0, unjoined = 0, setup = 0, stray = 0, last = 0;
     const uint32_t seed = 0x500u + n / 16u;
@@ -635,6 +693,9 @@ static void dt_c_cell(const char *case_id, uint32_t api, uint32_t n)
    workers, out14 setup error, out15 1 = VRAM pair. */
 static void dt_b5_cell(const char *case_id, uint32_t vram, uint32_t n)
 {
+    if (dt_refused(case_id, 16u)) {
+        return;
+    }
     uint32_t pend = 0, polls_min = UINT32_MAX, polls_max = 0, win_min = UINT32_MAX, win_max = 0;
     uint32_t call_min = UINT32_MAX, call_max = 0, last = 0, capped = 0, unjoined = 0, setup = 0;
     int32_t tail_min = INT32_MAX, tail_max = INT32_MIN;
@@ -693,6 +754,9 @@ static void dt_b5_cell(const char *case_id, uint32_t vram, uint32_t n)
    offset, out12 min us, out13 max us, out14 unjoined workers, out15 setup error. */
 static void dt_c4_cell(const char *case_id, uint32_t n, uint32_t src_off, uint32_t dst_off)
 {
+    if (dt_refused(case_id, 16u)) {
+        return;
+    }
     uint32_t busy = 0, zero = 0, other = 0, ch_min = UINT32_MAX, ch_max = 0, matched = 0;
     uint32_t lo_abs = UINT32_MAX, hi = 0, min_us = UINT32_MAX, max_us = 0, unjoined = 0, setup = 0;
     uint32_t last = 0;
@@ -809,11 +873,15 @@ static void dt_followup_cells(void)
 
 static void dt_busy_cells(void)
 {
-    dt_fill(DT_VRAM_SRC, DT_VRAM_BYTES, 0x300u);
+    if (s_dt_refusal == 0u) {
+        dt_fill(DT_VRAM_SRC, DT_VRAM_BYTES, 0x300u);
+    }
     hle_step("b1");
     dt_b1();
     hle_step("b2");
-    dt_fill(s_dt_a, 0x100u, 0x302u);
+    if (s_dt_refusal == 0u) {
+        dt_fill(s_dt_a, 0x100u, 0x302u);
+    }
     dt_b2_cell("b2-try-null", DT_API_TRY, 1u, 0x100u);
     dt_b2_cell("b2-try-zero", DT_API_TRY, 0u, 0u);
     dt_b2_cell("b2-memcpy-null", DT_API_MEMCPY, 1u, 0x100u);
@@ -833,6 +901,14 @@ static void dt_busy_cells(void)
 
 static int hle_run(void)
 {
+    s_dt_refusal = dt_scanout_refusal();
+    if (s_dt_refusal != 0u) {
+        /* Refused (#3343): every cell records SKIP; nothing is allocated, filled or copied. */
+        dt_timing_cells();
+        dt_busy_cells();
+        dt_followup_cells();
+        return 1;
+    }
     s_dt_a = dt_alloc(0, "dt-a");
     s_dt_b = dt_alloc(1, "dt-b");
     s_dt_c = dt_alloc(2, "dt-c");

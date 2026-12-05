@@ -237,8 +237,8 @@ static void test_manifest_numbers_and_addresses(void) {
     assert(entry.executable_base == 0x08800000U);
     assert(entry.executable_entry == 0x08804000U);
 
-    /* 3c. Address strings are refused everywhere an address is read: a module load address, a
-       runtime binding and a dispatch alias. */
+    /* 3c. Address strings are refused everywhere an address is read: a module load address and
+       a runtime binding. */
     const char *hex_load_address =
         "{\"schema_version\": 1, \"id\": \"hex-load-test\", \"display_name\": \"T\", \"kind\": \"synthetic\", "
         "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
@@ -255,14 +255,25 @@ static void test_manifest_numbers_and_addresses(void) {
         "\"runtime_bindings\": {\"schema_version\": 1, \"fallback_entry\": \"0x08801000\"}}";
     assert(!nk_title_manifest_parse_buffer(hex_binding, strlen(hex_binding), false, &entry, err, sizeof(err)));
     assert(strstr(err, "fallback_entry") != NULL);
-    const char *hex_alias =
-        "{\"schema_version\": 1, \"id\": \"hex-alias-test\", \"display_name\": \"T\", \"kind\": \"synthetic\", "
-        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
-        "\"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
-        "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\", "
-        "\"runtime_bindings\": {\"schema_version\": 1, \"dispatch_aliases\": [{\"from\": \"0x08802000\", \"to\": 142610432}]}}";
-    assert(!nk_title_manifest_parse_buffer(hex_alias, strlen(hex_alias), false, &entry, err, sizeof(err)));
-    assert(strstr(err, ".from") != NULL);
+
+    /* 3d. The retired dispatch-alias collection (#363) is refused by name, whatever it holds:
+       well formed, empty, or not an array at all. */
+    static const char *const retired_alias_values[] = {
+        "[{\"from\": 142614528, \"to\": 142610432}]", "[]", "7",
+    };
+    for (size_t i = 0; i < sizeof retired_alias_values / sizeof retired_alias_values[0]; i++) {
+        char retired_alias[1024];
+        snprintf(retired_alias, sizeof retired_alias,
+            "{\"schema_version\": 1, \"id\": \"retired-alias-test\", \"display_name\": \"T\", \"kind\": \"synthetic\", "
+            "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+            "\"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+            "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\", "
+            "\"runtime_bindings\": {\"schema_version\": 1, \"fallback_entry\": 142610432, \"dispatch_aliases\": %s}}",
+            retired_alias_values[i]);
+        assert(!nk_title_manifest_parse_buffer(retired_alias, strlen(retired_alias), false, &entry, err, sizeof(err)));
+        assert(strstr(err, "$.runtime_bindings.dispatch_aliases") != NULL);
+        assert(strstr(err, "DISPATCH_ALIAS_RETIRED") != NULL);
+    }
 
     /* 4. Overlong address string ("0x088000000" -> 9 hex digits) -> MUST REJECT */
     const char *overlong_hex =
@@ -463,11 +474,6 @@ static void test_manifest_mutations(void) {
     const char *deep_nest = "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}";
     assert(!nk_title_manifest_parse_buffer(deep_nest, strlen(deep_nest), false, &entry, err, sizeof(err)));
     assert(strstr(err, "nesting exceeds") != NULL);
-
-    /* 13. Reserved VFPU target range rejection */
-    const char *vfpu_target = "{\"schema_version\": 1, \"id\": \"test\", \"display_name\": \"T\", \"kind\": \"synthetic\", \"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, \"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, \"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\", \"runtime_bindings\": {\"schema_version\": 1, \"dispatch_aliases\": [{\"from\": 1073745920, \"to\": 142610432}]}}";
-    assert(!nk_title_manifest_parse_buffer(vfpu_target, strlen(vfpu_target), false, &entry, err, sizeof(err)));
-    assert(strstr(err, "core VFPU dispatch-target range") != NULL);
 
     /* 14. Non-retail kind with disc object -> REJECT */
     const char *synth_with_disc = "{\"schema_version\": 1, \"id\": \"test\", \"display_name\": \"T\", \"kind\": \"synthetic\", \"disc\": {\"id\": \"UCUS98701\", \"region\": \"NA\", \"revision_policy\": \"exact-disc-id\"}, \"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, \"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, \"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}";

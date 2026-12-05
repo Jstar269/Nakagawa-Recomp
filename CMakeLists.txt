@@ -268,8 +268,8 @@ target_include_directories(test_pgf_public PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/rt
 )
 # This target compiles src/rt/pgf_public.c itself instead of linking nakagawa_core, so it
-# carries the public-safe define directly.
-target_compile_definitions(test_pgf_public PRIVATE SR_PUBLIC_SAFE)
+# carries the public-safe define directly, and the range-step counter one of its cells reads.
+target_compile_definitions(test_pgf_public PRIVATE SR_PUBLIC_SAFE PGF_COUNT_RANGE_STEPS)
 add_test(NAME pgf_public_test COMMAND test_pgf_public)
 
 add_executable(test_disc_expand
@@ -1238,6 +1238,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/fbcap.c
     src/rt/videorec.c
     src/rt/replay_checkpoint.c
+    src/rt/nkstate.c
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
@@ -1295,6 +1296,8 @@ set(NK_RUNTIME_SOURCES
     src/rt/osk_text_entry.c
     src/rt/osk_overlay.c
     src/rt/osk_overlay_paint.c
+    src/rt/msgdialog_overlay.c
+    src/rt/dialog_ui.c
     src/rt/driver.c
     src/rt/gpu_sdl3vk/sdl3vk.c
     src/rt/gpu_sdl3vk/ge_gpu.c
@@ -1315,6 +1318,10 @@ set(NK_RUNTIME_SOURCES
     src/core/nk_platform_posix.c
     src/core/nk_shared_helpers.c
 )
+option(NK_GE_RENDERER_SEAM "Build with renderer operation table dispatch" OFF)
+if(NK_GE_RENDERER_SEAM)
+    list(APPEND NK_RUNTIME_SOURCES src/rt/gpu_sdl3vk/ge_renderer_vk.c)
+endif()
 set(NK_RUNTIME_GE_SOURCE src/rt/ge.c)
 set(NK_RUNTIME_ATRAC3P_BRIDGE_SOURCE src/rt/atrac3p_bridge.c)
 set(NK_RUNTIME_H264_SUB_SOURCES
@@ -1423,6 +1430,9 @@ function(nk_add_title_runtime target package_dir title_id)
     list(TRANSFORM NK_RUNTIME_H264_SUB_SOURCES PREPEND "${root}/" OUTPUT_VARIABLE h264sub)
     set(rt_defs SR_SDL3VK SR_FLIGHT_RECORDER_LINKED PERF_AOT_INSTRUCTIONS=0 SR_PUBLIC_SAFE
         SR_H264_FFMPEG)
+    if(NK_GE_RENDERER_SEAM)
+        list(APPEND rt_defs SR_GE_RENDERER_SEAM)
+    endif()
 
     # The runtime proper: the Makefile's CFLAGS, with RT_NK_UI_FLAGS and HLE_INCLUDES, which add
     # only include paths and the NK_UI_WITH_* switches the UI files read. The top-level -Werror

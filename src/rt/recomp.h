@@ -299,6 +299,30 @@ extern uint8_t *g_mem;
 #define SR_VRAM_CPU_BASE 0x04000000u
 #define SR_VRAM_CPU_END  0x04800000u
 #define SR_VRAM_CPU_MASK 0xFF800000u
+#ifdef SR_LITE_COMPACT_MEMORY
+#ifdef SR_VERIFY
+#error "SR_VERIFY requires the flat guest arena"
+#endif
+#define SR_GUEST_RAM_SIZE    0x02000000u
+#define SR_LITE_VRAM_SIZE    0x00200000u
+#define SR_LITE_SCRATCH_BASE 0x00010000u
+#define SR_LITE_SCRATCH_SIZE 0x00004000u
+
+/* A guest span may cross CPU VRAM views, but never a gap between windows. */
+static inline uint32_t sr_lite_window_remaining(uint32_t address) {
+    uint32_t phys = SR_PHYS(address);
+    if (phys - SR_RAM_BASE < SR_GUEST_RAM_SIZE)
+        return SR_RAM_BASE + SR_GUEST_RAM_SIZE - phys;
+    if (phys >= SR_VRAM_CPU_BASE && phys < SR_VRAM_CPU_END)
+        return SR_VRAM_CPU_END - phys;
+    if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
+        return SR_LITE_SCRATCH_BASE + SR_LITE_SCRATCH_SIZE - phys;
+    return 0u;
+}
+#else
+#define SR_GUEST_RAM_SIZE 0x04000000u
+#endif
+#define SR_GUEST_RAM_END (SR_RAM_BASE + SR_GUEST_RAM_SIZE)
 
 /* CPU addresses in the 2 MiB VRAM mirror window share the same physical eDRAM.
  * The 0x042 and 0x046 views are swizzled; scalar accesses can translate each byte,
@@ -369,16 +393,36 @@ static inline void sr_guest_span_report_vram_mirror_boundary(const char *caller)
 /* Signed offset so addresses below SR_RAM_BASE map below g_mem.
  * With SR_RAM_BASE=0x08000000, RAM starts at g_mem and VRAM/eDRAM at 0x04000000 is at g_mem - 0x04000000. */
 static inline uint8_t *sr_host_address(uint32_t address) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    uint32_t phys = SR_PHYS(address);
+    if (phys - SR_RAM_BASE < SR_GUEST_RAM_SIZE)
+        return g_mem + (phys - SR_RAM_BASE);
+    if (sr_vram_cpu_aperture(phys))
+        return g_mem + SR_GUEST_RAM_SIZE + (sr_vram_cpu_address(phys) - SR_VRAM_CPU_BASE);
+    if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
+        return g_mem + SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + (phys - SR_LITE_SCRATCH_BASE);
+    fprintf(stderr, "LITE_GUEST_ADDRESS_OUT_OF_RANGE addr=0x%08" PRIx32 "\n", address);
+    exit(EXIT_FAILURE);
+#else
     return g_mem + (int32_t)(sr_vram_cpu_address(address) - SR_RAM_BASE);
+#endif
 }
 #define SR_HOST(a)  sr_host_address((uint32_t)(a))
 /* Scalar accessors use this only after proving a normal-RAM/non-mirror span, keeping
  * the common path to one VRAM-range test rather than repeating alias translation. */
+#ifdef SR_LITE_COMPACT_MEMORY
+#define SR_HOST_LINEAR(a) SR_HOST(a)
+#else
 #define SR_HOST_LINEAR(a) (g_mem + (int32_t)(SR_PHYS(a) - SR_RAM_BASE))
+#endif
 
 /* The arena covers guest physical [0, 0x0c000000). */
 static inline int sr_inrange(uint32_t a) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    return sr_lite_window_remaining(a) != 0u;
+#else
     return (uint32_t)SR_PHYS(a) < 0x0c000000u;
+#endif
 }
 /* Width-aware variant for multi-byte accesses. sr_inrange(a) alone only checks the
  * FIRST byte, so e.g. a 4-byte read starting at phys 0x0bfffffe would pass it while
@@ -386,8 +430,13 @@ static inline int sr_inrange(uint32_t a) {
  * Used by the r16/r32/w16/w32 accessors below; sr_inrange(a) (width 1) is unchanged
  * for sr_r8/sr_w8_pc and the arena/texture-bounds checks elsewhere in the runtime. */
 static inline int sr_inrange_n(uint32_t a, uint32_t width) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    uint32_t remaining = sr_lite_window_remaining(a);
+    return remaining != 0u && width <= remaining;
+#else
     uint32_t phys = (uint32_t)SR_PHYS(a);
     return phys < 0x0c000000u && (0x0c000000u - phys) >= width;
+#endif
 }
 extern volatile int g_sr_vram_read_pending;
 void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width);
@@ -473,9 +522,13 @@ static inline int sr_guest_span_readable_current_at(uint32_t addr, uint32_t size
  * pointer. */
 static inline uint32_t sr_guest_span_prefix(uint32_t addr, uint32_t size) {
     if (size == 0u) return 0u;
+#ifdef SR_LITE_COMPACT_MEMORY
+    const uint32_t available = sr_lite_window_remaining(addr);
+#else
     const uint32_t phys = (uint32_t)SR_PHYS(addr);
     if (phys >= 0x0c000000u) return 0u;
     const uint32_t available = 0x0c000000u - phys;
+#endif
     return available < size ? available : size;
 }
 
@@ -1033,32 +1086,32 @@ static inline int sr_store_plain(void) {
 }
 static inline uint8_t sr_r8(uint32_t a) {
     const uint32_t o = sr_ram_offset(a);
-    if (__builtin_expect(o < 0x04000000u, 1)) return g_mem[o];
+    if (__builtin_expect(o < SR_GUEST_RAM_SIZE, 1)) return g_mem[o];
     return sr_r8_slow(a);
 }
 static inline uint16_t sr_r16(uint32_t a) {
     const uint32_t o = sr_ram_offset(a);
-    if (__builtin_expect(o <= 0x04000000u - 2u, 1)) { uint16_t v; memcpy(&v, g_mem + o, 2); return v; }
+    if (__builtin_expect(o <= SR_GUEST_RAM_SIZE - 2u, 1)) { uint16_t v; memcpy(&v, g_mem + o, 2); return v; }
     return sr_r16_slow(a);
 }
 static inline uint32_t sr_r32(uint32_t a) {
     const uint32_t o = sr_ram_offset(a);
-    if (__builtin_expect(o <= 0x04000000u - 4u, 1)) { uint32_t v; memcpy(&v, g_mem + o, 4); return v; }
+    if (__builtin_expect(o <= SR_GUEST_RAM_SIZE - 4u, 1)) { uint32_t v; memcpy(&v, g_mem + o, 4); return v; }
     return sr_r32_slow(a);
 }
 static inline void sr_w8_pc(uint32_t a, uint8_t v, uint32_t pc) {
     const uint32_t o = sr_ram_offset(a);
-    if (__builtin_expect(o < 0x04000000u && sr_store_plain(), 1)) { g_mem[o] = v; return; }
+    if (__builtin_expect(o < SR_GUEST_RAM_SIZE && sr_store_plain(), 1)) { g_mem[o] = v; return; }
     sr_w8_pc_slow(a, v, pc);
 }
 static inline void sr_w16_pc(uint32_t a, uint16_t v, uint32_t pc) {
     const uint32_t o = sr_ram_offset(a);
-    if (__builtin_expect(o <= 0x04000000u - 2u && sr_store_plain(), 1)) { memcpy(g_mem + o, &v, 2); return; }
+    if (__builtin_expect(o <= SR_GUEST_RAM_SIZE - 2u && sr_store_plain(), 1)) { memcpy(g_mem + o, &v, 2); return; }
     sr_w16_pc_slow(a, v, pc);
 }
 static inline void sr_w32_pc(uint32_t a, uint32_t v, uint32_t pc) {
     const uint32_t o = sr_ram_offset(a);
-    if (__builtin_expect(o <= 0x04000000u - 4u && sr_store_plain(), 1)) { memcpy(g_mem + o, &v, 4); return; }
+    if (__builtin_expect(o <= SR_GUEST_RAM_SIZE - 4u && sr_store_plain(), 1)) { memcpy(g_mem + o, &v, 4); return; }
     sr_w32_pc_slow(a, v, pc);
 }
 static inline void sr_w8 (uint32_t a, uint8_t v) { sr_w8_pc(a, v, 0); }
@@ -1165,7 +1218,12 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
  * program may hand over the arena to use: size zeroed bytes, size equal to SR_GUEST_ARENA_SIZE,
  * that stay valid for the life of the process. False, and private memory as always, when memory
  * is already set up or the arena does not fit. recomp.c neither knows nor asks where it is from. */
+#ifdef SR_LITE_COMPACT_MEMORY
+/* Packed host backing, in RAM / eDRAM / scratchpad order. */
+#define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE)
+#else
 #define SR_GUEST_ARENA_SIZE 0x0c000000u
+#endif
 bool  sr_mem_adopt_arena(uint8_t *arena, size_t size);
 void  sr_load_segment(uint32_t vaddr, const void *data, uint32_t len);
 uint32_t sr_loaded_end(void);   /* highest guest address the loader wrote (module end incl. BSS) */
@@ -2490,6 +2548,11 @@ void     gui_init(const char *title);
 int      gui_guest_memory_channel_install(void);
 int      gui_on(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
+/* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
+ * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
+ * hidden, headless or automated run, which keeps the answer given at once. Makes the in-game UI
+ * on first use. */
+int      gui_dialog_host(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2549,12 +2612,14 @@ typedef enum {
     SR_PAUSE_REFUSED_NO_PRESENTER,
     SR_PAUSE_REFUSED_AUTOMATION,
     SR_PAUSE_REFUSED_KEYBOARD,
+    SR_PAUSE_REFUSED_DIALOG,      /* the message dialog or the save list is open in the window */
     SR_PAUSE_REFUSED_STOPPING
 } SrPauseVerdict;
 typedef enum {
     SR_PAUSE_SRC_USER = 1,
     SR_PAUSE_SRC_PAD_LOST,
-    SR_PAUSE_SRC_SCRIPT
+    SR_PAUSE_SRC_SCRIPT,
+    SR_PAUSE_SRC_BACKGROUND
 } SrPauseSource;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
@@ -3201,8 +3266,11 @@ static inline SrResumeStatus sched_resume_describe(uint32_t uid, SrResumeFrame *
     return sr_resume_describe(stack, s_cpu, frames, capacity, count, detail, detail_cap);
 }
 /* Run from the entry thread. 0 when the scheduler loop ends; SCHED_RUN_NO_ENTRY_THREAD when the
- * entry (module_start) thread could not be created and no guest thread ran. */
+ * entry (module_start) thread could not be created and no guest thread ran;
+ * SCHED_RUN_GUEST_DEADLOCK when it ended because a guest thread waits and nothing the runtime
+ * runs can wake one (GUEST_DEADLOCK, #3382), which the driver ends with a failure status. */
 #define SCHED_RUN_NO_ENTRY_THREAD 1
+#define SCHED_RUN_GUEST_DEADLOCK  2
 int      sched_run(uint32_t entry, uint32_t arglen, uint32_t argp);
 
 /* PSP callback ABI: SceKernelCallbackFunction(int count, int arg, void *common).

@@ -127,6 +127,13 @@ def write_elf_with_called_code_outside_text(path: Path) -> int:
         0x00000000,
         0x00000000,
     ]
+    write_elf_with_narrow_text(path, words, text_size=16)
+    return target
+
+
+def write_elf_with_narrow_text(path: Path, words: list[int], *, text_size: int) -> None:
+    """Keep the section's code extent narrower than its executable file-backed segment."""
+    base = PRIMARY_BASE
     payload_off = 52 + 32
     filesz = len(words) * 4
     shstr = b"\x00.text\x00.shstrtab\x00"
@@ -145,13 +152,12 @@ def write_elf_with_called_code_outside_text(path: Path) -> int:
     for index, word in enumerate(words):
         struct.pack_into("<I", blob, payload_off + index * 4, word)
     blob[shstr_off:shstr_off + len(shstr)] = shstr
-    struct.pack_into("<10I", blob, shoff + 40, 1, 1, 6, base, payload_off, 16, 0, 0, 4, 0)
+    struct.pack_into("<10I", blob, shoff + 40, 1, 1, 6, base, payload_off, text_size, 0, 0, 4, 0)
     struct.pack_into(
         "<10I", blob, shoff + 80,
         7, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0,
     )
     path.write_bytes(blob)
-    return target
 
 
 def write_elf_with_entry_outside_text(path: Path) -> int:
@@ -468,6 +474,83 @@ class AnalyzerSpanScopeTests(unittest.TestCase):
         self.assertIn(target, starts)
         self.assertIn((target, target + 8), ranges)
         self.assertFalse(analyze.in_ranges(target + 8, ranges))
+
+    def test_gap_seed_discovers_the_full_call_chain(self) -> None:
+        # Only the entry and the indirect-only function belong to named .text. Its
+        # nested callees need reached-call evidence, not a sweep of the larger segment.
+        words = [0] * 40
+        words[:2] = [0x00800008, 0]  # jr $a0; nop
+        for address, target in ((0x1008, 0x1040), (0x1040, 0x1080)):
+            offset = (address - PRIMARY_BASE) // 4
+            words[offset:offset + 7] = [
+                0x27BDFFF0, 0xAFBF000C,  # allocate; save $ra
+                0x0C000000 | (target >> 2), 0,  # jal target; nop
+                0x8FBF000C, 0x03E00008, 0x27BD0010,  # restore; return; free
+            ]
+        words[32:35] = [0x24020007, 0x03E00008, 0]  # leaf returns 7
+        elf_path = self.root / "gap-call-chain.elf"
+        write_elf_with_narrow_text(elf_path, words, text_size=0x24)
+
+        for memo in (False, True):
+            with self.subTest(trace_memo=memo):
+                image = analyze.Elf(str(elf_path), base=0)
+                starts, ranges = analyze.analyze(image, trace_memo=memo)
+                self.assertTrue({0x1008, 0x1040, 0x1080}.issubset(starts))
+                self.assertIn((0x1040, 0x105C), ranges)
+                self.assertIn((0x1080, 0x108C), ranges)
+                for gap in (0x1024, 0x103C, 0x105C, 0x107C, 0x108C):
+                    self.assertFalse(analyze.in_ranges(gap, ranges), hex(gap))
+                report = analyze.canonical_cfg_report(image, ranges=ranges, entries=starts)
+                self.assertEqual(analyze.canonical_cfg_gate(report), [])
+
+    def test_reached_direct_jump_owns_unnamed_executable_target(self) -> None:
+        elf_path = self.root / "jump-outside-text.elf"
+        words = [0x08000404, 0, 0, 0, 0x24020007, 0x03E00008, 0, 0]
+        write_elf_with_narrow_text(elf_path, words, text_size=8)
+        image = analyze.Elf(str(elf_path), base=0)
+
+        starts, ranges = analyze.analyze(image)
+
+        self.assertIn(0x1010, starts)
+        self.assertEqual(ranges, [(0x1000, 0x1008), (0x1010, 0x101C)])
+        flow, _labels, _continuations = codegen.function_flow(image, 0x1010, ranges, set(starts))
+        self.assertEqual(set(flow), {0x1010, 0x1014, 0x1018})
+        report = analyze.canonical_cfg_report(image, ranges=ranges, entries=starts)
+        self.assertEqual(analyze.canonical_cfg_gate(report), [])
+
+    def test_direct_jump_does_not_own_nonexecuting_or_zero_fill_bytes(self) -> None:
+        for target, flags, memsz in ((0x1010, 4, 32), (0x1020, 5, 48)):
+            with self.subTest(target=hex(target), flags=flags):
+                elf_path = self.root / "jump-without-executable-bytes.elf"
+                words = [0x08000000 | (target >> 2), 0, 0, 0,
+                         0x24020007, 0x03E00008, 0, 0]
+                write_elf_with_narrow_text(elf_path, words, text_size=8)
+                blob = bytearray(elf_path.read_bytes())
+                struct.pack_into("<II", blob, 52 + 20, memsz, flags)
+                elf_path.write_bytes(blob)
+                image = analyze.Elf(str(elf_path), base=0)
+
+                starts, ranges = analyze.analyze(image)
+
+                self.assertNotIn(target, starts)
+                self.assertFalse(analyze.in_ranges(target, ranges))
+
+    def test_eret_does_not_discover_a_call_from_the_next_word(self) -> None:
+        elf_path = self.root / "eret-then-call-data.elf"
+        write_elf_with_narrow_text(
+            elf_path, [0x42000018, 0x0C000404, 0, 0, 0x03E00008, 0, 0, 0], text_size=8,
+        )
+        image = analyze.Elf(str(elf_path), base=0)
+        covered: set[int] = set()
+        calls: set[int] = set()
+        analyze.trace_function(image, PRIMARY_BASE, [(0x1000, 0x1008)], covered, calls, set())
+        self.assertEqual(covered, {PRIMARY_BASE})
+        self.assertEqual(calls, set())
+
+        starts, ranges = analyze.analyze(image)
+
+        self.assertNotIn(0x1010, starts)
+        self.assertFalse(analyze.in_ranges(0x1010, ranges))
 
     def test_entry_outside_named_text_owns_only_its_reachable_instructions(self) -> None:
         entry_elf = self.root / "entry-outside-text.elf"
