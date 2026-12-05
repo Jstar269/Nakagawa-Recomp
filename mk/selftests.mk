@@ -2453,6 +2453,12 @@ ge-replay: shader-verify $(RT_GE_O)
 # words), name the list as still stalled, log nothing from the stale words and write the frame
 # the live GE drew: twice in separate processes and once as the third pass of --repeat 3. The
 # same capture must then compare as NO_DIFFERENCE with its 4 draws.
+# Four edited copies of the stall and synthetic captures pin each part of the run records
+# (#3563), also with no Vulkan device: a run the scheduler stopped short of a later stall address
+# stops where it stopped and is named run-stopped-at-capture-end; a run that reached its END
+# stays off the stalled list; a run with nothing recorded that does not reach END fails as did
+# not terminate; and a run resumed inside a CALLed list returns through the call stack the
+# earlier run left, so a replay that started it afresh would stop at an empty-stack RET.
 # Exit 77 (no Vulkan device) is a SKIP, as for gpu-coherence-selftest (GE_FBD_SKIP_STATUS).
 GE_FBD_DIR = $(BUILD_DIR)/ge_first_bad_draw
 # The exit status of a skip: 77 run alone, which fails the target. gpu-coherence-selftest passes
@@ -2494,6 +2500,55 @@ ge-first-bad-draw-selftest: ge-replay
 	   ! grep -Eq '^GE_REPLAY_RUN list=0 .* end=0x00000000 commands=[1-9][0-9]*$$' $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the version 2 capture must replay to END" >&2; exit 1; fi; \
 	echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"
+	@# Run records (#3563): the header gives the GE state size and the list count; the 16-byte
+	@# records (stall, end, commands, flags) follow the list addresses.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<I', data, h + 2 * state + 4 * lists + 16, 0x08800048); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-end.ngef
+	@log=$(GE_FBD_DIR)/stall-end.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-end.ngef --runs --output $(GE_FBD_DIR)/stall-end.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800048 end=0x08800040 commands=2" $$log || \
+	   test "$$(grep -c '^GE_REPLAY_STALLED ' $$log)" -ne 1 || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 stall=0x08800048 reason=run-stopped-at-capture-end" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-end.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run stopped short of its later stall address must stop where the capture stopped and be named run-stopped-at-capture-end" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run stopped short of its stall address stops there and is named run-stopped-at-capture-end"
+	@log=$(GE_FBD_DIR)/synthetic-runs.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --runs --output $(GE_FBD_DIR)/synthetic-runs.ppm > $$log 2>&1 || result=$$?; \
+	commands=$$(sed -n 's/^GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=\([1-9][0-9]*\)$$/\1/p' $$log); \
+	if test $$result -ne 0 || test -z "$$commands"; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the synthetic capture must replay to END" >&2; exit 1; fi; \
+	"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:3]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<IIII', data, h + 2 * state + 4 * lists, 0, 0, int(sys.argv[3]), 2); output.write_bytes(data)" \
+		$(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-ended.ngef $$commands || exit 1; \
+	log=$(GE_FBD_DIR)/synthetic-ended.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic-ended.ngef --runs --output $(GE_FBD_DIR)/synthetic-ended.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=$$commands" $$log || \
+	   grep -q '^GE_REPLAY_STALLED' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run recorded as reaching its END must replay to END and stay off the stalled list" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run recorded as reaching its END ($$commands commands) is not named as stalled"
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<III', data, h + 2 * state + 4 * lists + 20, 0, 0, 1); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-unrecorded.ngef
+	@log=$(GE_FBD_DIR)/stall-unrecorded.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-unrecorded.ngef --runs --output $(GE_FBD_DIR)/stall-unrecorded.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 3 || ! grep -Fq "ge_replay: list 1 did not terminate" $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END must exit 3 as did not terminate" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END exits 3"
+	@# The stall capture with sprite 1 moved into a CALLed list at 0x08800100 (sprites 1-3, then
+	@# RET): run 0 stops after sprite 1 there, and run 1 resumes inside the CALLed list and returns
+	@# through the earlier run's stack to the second stall address, the word after the CALL.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state, page = struct.unpack_from('<III', data, 12); lists, zbuf, _, vram, pages = struct.unpack_from('<IIIII', data, 28); runs = h + 2 * state + 4 * lists; struct.pack_into('<I', data, runs - 4, 0x08800104); struct.pack_into('<8I', data, runs, 0x08800104, 0x08800104, 15, 2, 0x08800038, 0x08800038, 3, 3); at = runs + 16 * lists + zbuf + vram; at = next(at + i * (4 + page) for i in range(pages) if struct.unpack_from('<I', data, at + i * (4 + page))[0] == 0x08800000) + 4; sprite, = struct.unpack_from('<I', data, at + 0x34); struct.pack_into('<I', data, at + 0x34, 0x0A800100); struct.pack_into('<4I', data, at + 0x100, sprite, sprite, sprite, 0x0B000000); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-call.ngef
+	@log=$(GE_FBD_DIR)/stall-call.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-call.ngef --runs --output $(GE_FBD_DIR)/stall-call.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x08800104 end=0x08800104 commands=15" $$log || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800104 resume=1 stall=0x08800038 end=0x08800038 commands=3" $$log || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800104 addr=0x08800038 stall=0x08800038 reason=stall-address-not-moved" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-call.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run resumed inside a CALLed list must return through the earlier run's call stack" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run resumed inside a CALLed list returns through the earlier run's call stack"
 	@for mode in linear bisect; do \
 		log=$(GE_FBD_DIR)/clean-$$mode.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --first-bad-draw --mode $$mode \
