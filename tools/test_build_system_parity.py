@@ -927,7 +927,38 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
 
 
 _COUNT_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
-                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+                "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+                "twenty": 20, "thirty": 30}
+
+
+def _help_counts(description: str) -> list[int]:
+    """The variant counts a ``make help`` line states: ``fourteen broken``, ``builds thirteen binaries``,
+    ``twenty-eight broken`` (28, not the ``eight`` inside it).  A word before ``broken`` or ``binaries``
+    that is not a count (``linked binaries``) is no count; a hyphenated word only part of which is a
+    count word (``ninety-four``) raises, so a count this table cannot read never passes unchecked."""
+    counts = []
+    for phrase in re.findall(r"(?<![\w-])([a-z]+(?:-[a-z]+)*) (?:broken|binaries)\b", description):
+        parts = phrase.split("-")
+        known = [part in _COUNT_WORDS for part in parts]
+        if not any(known):
+            continue
+        if not all(known):
+            raise ValueError(f"cannot read the count {phrase!r}; add its words to _COUNT_WORDS")
+        counts.append(sum(_COUNT_WORDS[part] for part in parts))
+    return counts
+
+
+def _recipe_variant_count(makefile: str, target: str) -> int | None:
+    """How many variants the ``for m in ...; do`` list of *target*'s recipe runs, or None when the
+    makefile has no recipe for *target* or the recipe has no such list."""
+    start = re.search(rf"(?m)^{re.escape(target)}:", makefile)
+    if start is None:
+        return None
+    end = makefile.find("\n\n", start.start())
+    recipe = makefile[start.start():end if end != -1 else len(makefile)]
+    loop = re.search(r"for [mn] in ((?:[^;\\]|\\\n)+); do", recipe)
+    return None if loop is None else len(loop.group(1).replace("\\", " ").split())
 
 
 class GpuCoherenceMutantWiringTests(unittest.TestCase):
@@ -980,6 +1011,44 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertIn(target, documented, f"gpu-coherence-selftest runs {target}, which docs/CI.md does not list")
         self.assertEqual(len(run), len(set(run)), f"gpu-coherence-selftest runs a mutant target twice: {run}")
+
+    def test_make_help_counts_match_the_variants_each_mutant_recipe_runs(self) -> None:
+        """``make help`` says how many broken variants a mutant target kills; the recipe's
+        ``for m in ...`` list is the number it runs (#3602: the lines target said twelve, ran 14)."""
+        makefile = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8")
+        public = (ROOT / "mk/public_targets.mk").read_text(encoding="utf-8")
+        checked = []
+        for target, description in re.findall(r"(?m)^HELP_DESCRIPTION_(\S+) := (.+)$", public):
+            said = _help_counts(description)
+            if not said:
+                continue
+            with self.subTest(target=target):
+                variants = _recipe_variant_count(makefile, target)
+                self.assertIsNotNone(
+                    variants, f"make help counts {target}'s variants, but mk/selftests.mk has no recipe for "
+                    "it with a `for m in ...; do` variant list")
+                for count in said:
+                    self.assertEqual(
+                        count, variants, f"make help says {target} runs {count} variants; its recipe runs {variants}")
+                checked.append(target)
+        self.assertGreaterEqual(len(checked), 5, f"expected the counted mutant targets, found {checked}")
+
+    def test_help_counts_read_whole_count_words(self) -> None:
+        """A hyphenated count is the whole number, not its last word (review of #3706: ``twenty-eight
+        broken`` read as eight), and a count this table cannot read fails instead of passing."""
+        self.assertEqual(_help_counts("kills fourteen broken variants (builds fourteen binaries)"), [14, 14])
+        self.assertEqual(_help_counts("kills twenty-eight broken variants"), [28])
+        self.assertEqual(_help_counts("remove intermediates while preserving linked binaries"), [])
+        with self.assertRaisesRegex(ValueError, "ninety-four"):
+            _help_counts("kills ninety-four broken variants")
+
+    def test_recipe_variant_count_names_a_missing_recipe(self) -> None:
+        """A counted target with no recipe is None (a named failure above), not a bare ``str.index`` error."""
+        continued = "\\" + "\n"  # a backslash continuation, as the twin target's list has
+        makefile = f"a-mutants:\n\t@for m in 1 2 {continued}\t\t3; do echo $$m; done\n\nb-mutants:\n\t@echo none\n"
+        self.assertEqual(_recipe_variant_count(makefile, "a-mutants"), 3)
+        self.assertIsNone(_recipe_variant_count(makefile, "b-mutants"))
+        self.assertIsNone(_recipe_variant_count(makefile, "c-mutants"))
 
 
 # The gpu-coherence mutant families that build one binary per mutant, each with the macro it switches on.
