@@ -9,7 +9,8 @@
  * changes. An Ace run makes one; an authentic run makes one only when the render notice is due
  * (host_notice below; docs/ENHANCEMENT_CONTRACT.md, section 10.24) or the run applies cheats
  * (cheats_marker below), so an authentic run with nothing to say registers no UI pass and draws
- * exactly what it drew before.
+ * exactly what it drew before. The console's own message dialog and savedata list (dialog,
+ * save_list below; #3389) are drawn here in any mode too, while one is open.
  *
  * It loads every Vulkan function through the instance's vkGetInstanceProcAddr and calls nothing
  * of the runtime: ace-ui-selftest's first link has it with nk_ui, its Vulkan backend and the C
@@ -20,6 +21,7 @@
 
 #include "nk_ui.h"
 #include "../osk_overlay.h"
+#include "../dialog_ui.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -64,6 +66,14 @@ typedef struct {
      * be hidden: it shows for as long as the run applies cheats. */
     const char *cheats_marker;
     const OskOverlay *keyboard;          /* an open keyboard, or NULL */
+    /* The message dialog (sceUtilityMsgDialog) and the savedata list a person answers in the
+     * window (#3389), in any mode: a panel in the middle of the window over a scrim, with the
+     * message or the rows, the buttons with the cursor's highlighted, and the controls. An
+     * open list whose overwrite or delete question is up shows that question. NULL, or a
+     * request that is not open, shows nothing. Only their fields are read: the pad and the
+     * keys reach them through the session API, as they reach the keyboard. */
+    const MsgDialogOverlay *dialog;
+    const SaveListOverlay *save_list;
     /* The render notice (gui.c, #2151), in any mode: a heading, what happened in words and how
      * to hide it, in one chip at the bottom left that does not fade. It steps aside while the
      * keyboard is open. NULL or empty words show nothing. */
@@ -105,8 +115,9 @@ void ace_ui_destroy(AceUi *ui);
 int ace_ui_frame_wants(const AceUiFrame *frame);
 /* Records the frame into target->cmd: the backend's uploads, then one render pass that loads
  * the image and draws over it. Returns 1 when it drew, 0 when there was nothing to draw or it
- * could not (then nothing that draws was recorded). */
-int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame);
+ * could not. If supplied, dialog_drawn reports whether this frame's dialog drew. */
+int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
+                  int *dialog_drawn);
 
 /* The frame's viewport: its window at its display scale, with a smallest layout of
  * ACE_UI_MIN_LOGICAL_W x ACE_UI_MIN_LOGICAL_H, so in a small window (a 480 x 272 game window)
@@ -166,5 +177,23 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
  * smallest layout (ace-ui-selftest), and for the render notice under them. */
 #define ACE_UI_NOTICE_LINES 11
 #define ACE_UI_ID_KEYBOARD_KEYS ACE_UI_ID(0x100u)  /* + 2 * cell, + 1 its label */
+/* The message dialog and the save list (#3389). */
+#define ACE_UI_ID_DIALOG_FILL_TOP ACE_UI_ID(0x400u)
+#define ACE_UI_ID_DIALOG_FILL_BOTTOM ACE_UI_ID(0x401u)
+#define ACE_UI_ID_DIALOG ACE_UI_ID(0x402u)          /* the panel */
+#define ACE_UI_ID_DIALOG_HEAD ACE_UI_ID(0x403u)
+#define ACE_UI_ID_DIALOG_BUTTONS ACE_UI_ID(0x404u)
+#define ACE_UI_ID_DIALOG_BUTTON ACE_UI_ID(0x406u)   /* + 2 * button (0 Yes or OK, 1 No), + 1 its label */
+#define ACE_UI_ID_DIALOG_HINT ACE_UI_ID(0x40Au)
+#define ACE_UI_ID_DIALOG_TEXT ACE_UI_ID(0x410u)     /* + line, below ACE_UI_DIALOG_LINES */
+#define ACE_UI_ID_SAVE_LIST ACE_UI_ID(0x500u)       /* the panel */
+#define ACE_UI_ID_SAVE_LIST_HEAD ACE_UI_ID(0x501u)
+#define ACE_UI_ID_SAVE_LIST_COUNT ACE_UI_ID(0x502u) /* "3 of 12" */
+#define ACE_UI_ID_SAVE_LIST_HINT ACE_UI_ID(0x503u)
+#define ACE_UI_ID_SAVE_LIST_ROWS ACE_UI_ID(0x510u)  /* + 4 * shown row: the row, its title, its date */
+/* The message wraps to at most this many lines; more ends in an ellipsis. */
+#define ACE_UI_DIALOG_LINES 10
+/* The list shows at most this many rows at once and scrolls to keep the cursor in view. */
+#define ACE_UI_SAVE_LIST_ROWS 6
 
 #endif /* SR_ACE_UI_H */

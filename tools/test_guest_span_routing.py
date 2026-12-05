@@ -184,8 +184,8 @@ class TestGuestSpanRouting(unittest.TestCase):
     def test_ge_block_transfer_preflights_both_rectangles_before_side_effects(self) -> None:
         text = (ROOT / "src" / "rt" / "ge.c").read_text(encoding="utf-8")
         body = _body(text, "ge_block_transfer")
-        readable = body.find("sr_guest_rect_readable")
-        writable = body.find("sr_guest_rect_writable")
+        readable = body.find("ge_transfer_rect(srcBase")
+        writable = body.find("ge_transfer_rect(dstBase")
         gpu_hook = body.find("s_gpu->xfer")
         flush = body.find("s_gpu->flush")
         copy = body.find("memmove")
@@ -193,6 +193,26 @@ class TestGuestSpanRouting(unittest.TestCase):
         self.assertTrue(0 <= readable < gpu_hook < copy)
         self.assertTrue(0 <= writable < flush < copy < dirty)
         self.assertNotIn("if (!sr_inrange(so0)", body)
+        # Both rectangles: checked arithmetic, then the whole span inside the arena (#3474).
+        rect = _body(text, "ge_transfer_rect")
+        self.assertTrue(0 <= rect.find("sr_guest_rect_geometry")
+                        < rect.find("sr_guest_span_writable_any_view(out->first, out->total_bytes)"))
+        # A row through a swizzled VRAM mirror is copied piecewise, before the plain row's host
+        # pointers, and never by the GPU-side blit.
+        any_view = body.find("ge_transfer_row_any_view(dofs, so, src.row_bytes)")
+        plain = body.find("sr_guest_span_readable_current(so, src.row_bytes)")
+        self.assertTrue(0 <= gpu_hook < any_view < plain < copy)
+        self.assertIn("if (!any_view && s_gpu && s_gpu->xfer", body)
+        # The blit is kept from any transfer that touches a swizzled view, even inside one block.
+        self.assertIn("ge_span_touches_swizzled_view(src.first, src.total_bytes)", body)
+        self.assertIn("ge_span_touches_swizzled_view(dst.first, dst.total_bytes)", body)
+        touches = _body(text, "ge_span_touches_swizzled_view")
+        self.assertIn("end > 0x04200000ull", touches)
+        self.assertIn("end > 0x04600000ull", touches)
+        row = _body(text, "ge_transfer_row_any_view")
+        self.assertIn("sr_guest_copy_in(row, so, bytes)", row)
+        self.assertIn("sr_guest_copy_out(dofs, row, bytes)", row)
+        self.assertNotRegex(row, _GUEST_HOST_POINTER)
 
     def test_vram_dump_preflights_the_span_before_its_host_pointer(self) -> None:
         body = _body((ROOT / "src" / "rt" / "ge.c").read_text(encoding="utf-8"), "ge_vramdump_write")
@@ -205,7 +225,11 @@ class TestGuestSpanRouting(unittest.TestCase):
         cases: dict[Path, dict[str, tuple[str, ...]]] = {
             ROOT / "src" / "rt" / "ge.c": {
                 "ge_decode_tex_rgba": ("sr_guest_rect_readable",),
-                "ge_block_transfer": ("sr_guest_rect_readable", "sr_guest_rect_writable"),
+                # The plain rows' host pointers are formed only for rows that run through no
+                # swizzled VRAM mirror, inside the rectangles ge_transfer_rect proved whole.
+                "ge_block_transfer": ("ge_transfer_rect(srcBase", "ge_transfer_rect(dstBase",
+                                      "sr_guest_span_hits_swizzled_vram_mirror(dofs, dst.row_bytes)",
+                                      "sr_guest_span_readable_current(so, src.row_bytes)"),
                 "ge_vramdump_write": ("sr_guest_span_readable",),
                 "ge_tr_hash_span": ("sr_guest_span_readable",),
                 "sr_movie_rows_hash": ("sr_guest_span_readable",),
@@ -228,12 +252,17 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "ge_list_word": ("addr >= w->lo && addr <= w->hi - 4u",),
                 "ge_zbuf_materialize_current": ("sr_inrange_n(addr, 2u)",),
                 "ge_zbuf_prepare_current": ("sr_inrange_n(addr, 2u)",),
-                "ge_ram_span": ("phys < SR_RAM_BASE", "bytes > 0x0c000000u - phys"),
+                "ge_ram_span": ("phys < SR_RAM_BASE", "phys >= SR_GUEST_RAM_END", "bytes > SR_GUEST_RAM_END - phys"),
                 # The vertex readers load host bytes only from the span vtx_linear_begin
                 # proved whole through ge_ram_span or ge_vram_quiet_span.
                 "vtx_linear_begin": ("ge_ram_span(addr, (uint32_t)v->stride)",
                                      "ge_vram_quiet_span(addr, (uint32_t)v->stride)"),
-                "ge_fb_host": ("phys < SR_VRAM_CPU_BASE", "phys > 0x04200000u - width"),
+                "ge_fb_direct_span": ("phys >= SR_VRAM_CPU_BASE", "phys <= vram_end",
+                                      "width <= vram_end - phys"),
+                "ge_fb_host": ("ge_fb_direct_span(phys, width)",),
+                # The RGB-only clear writes rows in place only after one ge_fb_direct_span
+                # check of the whole span from its first pixel to its last.
+                "fill_rect_clear_rgb8888": ("ge_fb_direct_span(first, end - first)",),
             },
             ROOT / "src" / "rt" / "ge_capture.c": {
                 "ge_capture_begin": ("sr_guest_span_readable",),

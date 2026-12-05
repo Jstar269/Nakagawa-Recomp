@@ -700,6 +700,10 @@ static int stack_range_alloc(uint32_t size, uint32_t *base_out) {
         StackRange *range = &s_stack_free[i];
         if (range->size < size) continue;
         uint32_t base = range->base + range->size - size;
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* The ELF can fill the stack arena before the HLE partition exists. */
+        if ((base & ~0xfffu) < sr_loaded_end()) return 0;
+#endif
         range->size -= size;
         if (range->size == 0u) {
             for (int j = i + 1; j < s_stack_free_count; j++)
@@ -810,6 +814,9 @@ int sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_o
         if (end > ceiling) end = ceiling;
         if (end <= range->base || end - range->base < size) continue;
         uint32_t base = end - size;
+#ifdef SR_LITE_COMPACT_MEMORY
+        if ((base & ~0xfffu) < sr_loaded_end()) return 0;
+#endif
         if (s_stack_range_refusal && s_stack_range_refusal(base, base + size)) return 0;
         uint32_t range_end = range->base + range->size;
         if (base + size < range_end) {
@@ -1925,6 +1932,33 @@ static uint64_t scheduler_deadline_after(uint64_t delta) {
     return delta > UINT64_MAX - s_vtime_us ? UINT64_MAX : s_vtime_us + delta;
 }
 
+#if defined(__3DS__) || defined(SR_SCHED_TEST_DISPLAY_MATH)
+/* Three periods are exactly 50050 us. Split the phase before multiplication so
+ * even UINT64_MAX periods advance the remainder correctly at a saturated clock. */
+static uint64_t scheduler_vblank_delta_64(uint64_t count, uint32_t rem,
+                                         uint32_t *new_rem) {
+    uint64_t phase = (uint64_t)rem + (count % 3u) * 20000u;
+    uint64_t carry = count / 3u + phase / 60000u;
+    if (new_rem) *new_rem = (uint32_t)(phase % 60000u);
+    if (count > (UINT64_MAX - carry) / SR_DISPLAY_PERIOD_US) return UINT64_MAX;
+    return count * SR_DISPLAY_PERIOD_US + carry;
+}
+
+/* For a normalized phase, delta(n) = floor((50050*n + rem/20000)/3).
+ * Count the edges through distance by solving delta(n) > distance for the
+ * first n. Divide distance first so 3*distance never overflows. */
+static uint64_t scheduler_vblank_count_64(uint64_t distance, uint32_t rem) {
+    const uint32_t three_periods = 3u * SR_DISPLAY_PERIOD_US + 1u;
+    uint32_t tail = (uint32_t)(distance % three_periods) * 3u + 2u - rem / 20000u;
+    return (distance / three_periods) * 3u + tail / three_periods + 1u;
+}
+#endif
+
+#ifdef __3DS__
+typedef uint64_t SchedulerVblankDelta;
+#define scheduler_vblank_delta scheduler_vblank_delta_64
+#else
+typedef __uint128_t SchedulerVblankDelta;
 /* Return the exact rational 59.94-Hz guest-time increment for `count` source
  * periods, preserving the carry phase used by the one-period path.  The 128-bit
  * intermediate is available in the supported GCC/Clang builds and keeps a
@@ -1936,12 +1970,13 @@ static __uint128_t scheduler_vblank_delta(uint64_t count, uint32_t rem,
     if (new_rem) *new_rem = (uint32_t)(phase % 60000u);
     return (__uint128_t)count * SR_DISPLAY_PERIOD_US + phase / 60000u;
 }
+#endif
 
 static void scheduler_advance_vblank_deadlines(uint64_t count) {
     if (!count || s_vbl_next_us == UINT64_MAX) return;
     uint32_t new_rem;
-    __uint128_t delta = scheduler_vblank_delta(count, s_vbl_event_period_rem, &new_rem);
-    if (delta >= (__uint128_t)(UINT64_MAX - s_vbl_next_us))
+    SchedulerVblankDelta delta = scheduler_vblank_delta(count, s_vbl_event_period_rem, &new_rem);
+    if (delta >= (UINT64_MAX - s_vbl_next_us))
         s_vbl_next_us = UINT64_MAX;
     else
         s_vbl_next_us += (uint64_t)delta;
@@ -1961,6 +1996,9 @@ static void scheduler_latch_due_events(void) {
     while (s_vtime_us >= s_vbl_next_us && s_vbl_next_us != UINT64_MAX) {
         sched_raise_interrupt(SCHED_INTR_VBLANK);
         uint64_t distance = s_vtime_us - s_vbl_next_us;
+#ifdef __3DS__
+        uint64_t count = scheduler_vblank_count_64(distance, s_vbl_event_period_rem);
+#else
         const __uint128_t period_numerator = (__uint128_t)1001000000u;
         __uint128_t numerator = ((__uint128_t)distance + 1u) * 60000u;
         uint64_t count = (uint64_t)((numerator + period_numerator - 1u) /
@@ -1974,6 +2012,7 @@ static void scheduler_latch_due_events(void) {
         while (count > 1u &&
                scheduler_vblank_delta(count - 1u, s_vbl_event_period_rem, NULL) > distance)
             count--;
+#endif
         /* Separate the two concepts the source owns: the elapsed display period
          * count (guest-visible VCOUNT, advanced at source-latch boundaries)
          * advances by `count`, and the serviced VBLANK event is a COUNT of
@@ -1997,10 +2036,10 @@ static void scheduler_latch_due_events(void) {
          * a quarter of a display period up to three.  No N-period catch-up is
          * applied, and no increment at all when no period became pending. */
         if (s_interrupts_enabled) {
-            __uint128_t last_edge_offset = scheduler_vblank_delta(
+            SchedulerVblankDelta last_edge_offset = scheduler_vblank_delta(
                 count - 1u, s_vbl_event_period_rem, NULL);
             s_vbl_edge_us = last_edge_offset >
-                                    (__uint128_t)(UINT64_MAX - s_vbl_next_us)
+                                    (UINT64_MAX - s_vbl_next_us)
                                 ? UINT64_MAX
                                 : s_vbl_next_us + (uint64_t)last_edge_offset;
             s_vbl_edge_valid = 1;
@@ -2259,6 +2298,46 @@ static int sched_cbsnap_on(void) {
     return sched_env_switch(&enabled, "SR_CBSNAP");
 }
 
+/* Save states (#2146 stage 1, replay_checkpoint.h): a run that keeps a save-state recording plays
+ * on the deterministic clock, which runs as fast as the host can. While it is live, each delivered
+ * VBLANK waits until the host has spent a PSP display period (60000/1001 Hz) on every VBLANK the
+ * count advanced by, so the game plays at its own speed; the replay that loads a state does not
+ * wait. It is a host wait and nothing else: under SR_DETERMINISTIC_CLOCK=1 no value the guest reads
+ * comes from the host clock. A host more than four periods behind (a pause, a slow stretch) starts
+ * the grid again from now rather than hurrying to catch up. */
+static int s_savestate_host_paced; /* set by replay_checkpoint.c (sched_set_savestate_host_paced) */
+static uint64_t s_det_pace_next_ns;
+static uint32_t s_det_pace_rem;
+static uint32_t s_det_pace_vcount;
+
+void sched_set_savestate_host_paced(int on) { s_savestate_host_paced = on != 0; }
+
+static void det_host_pace(void) {
+    const uint32_t vcount = sr_display_vcount();
+    uint32_t periods = vcount - s_det_pace_vcount;
+    const uint64_t now = host_now_ns();
+    s_det_pace_vcount = vcount;
+    if (!s_det_pace_next_ns || periods > 4u || now > s_det_pace_next_ns + 4u * 16683333u) {
+        s_det_pace_next_ns = now;
+        s_det_pace_rem = 0u;
+        periods = 1u;
+    } else if (s_det_pace_next_ns > now) {
+        const uint64_t wait_started = sr_perf_now_ns();
+        sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
+        SDL_DelayPrecise(s_det_pace_next_ns - now);
+        sr_perf_guest_idle_wait(wait_started);
+        sr_rt_phase = SR_RT_PHASE_SCHED;
+    }
+    for (; periods; periods--) {
+        s_det_pace_next_ns += 16683333u;
+        s_det_pace_rem += 20000u;
+        if (s_det_pace_rem >= 60000u) {
+            s_det_pace_next_ns++;
+            s_det_pace_rem -= 60000u;
+        }
+    }
+}
+
 static void deliver_vblank(void) {
     sched_pause_assert_no_guest("deliver_vblank");
     /* Reset the host-clock quantum so the OOB source check in sr_yield won't double-fire. */
@@ -2383,6 +2462,7 @@ static void deliver_vblank(void) {
      * pad sample. Check the pause script after that work so a same-VBLANK press
      * can be deferred until the guest reads it and queues its audio stimulus. */
     sr_vblank_tick();
+    if (s_det_clock && s_savestate_host_paced) det_host_pace();
     if (s_vblank_host) s_vblank_host();
     sched_pause_script_maybe_request();
 }
@@ -2732,6 +2812,58 @@ static SchedIdleState sched_classify_idle(void) {
     st.vblank_can_wake = st.waiting_on_vblank && vblank_event_producible();
     st.unwakeable = (st.soonest == SCHED_WAIT_FOREVER) && !st.vblank_can_wake;
     return st;
+}
+
+/* How a run ends once nothing can be woken (#3382), as a pure read of the thread table, the
+ * same threads sched_classify_idle counts as waiting:
+ *   - every guest thread has ended: nothing is left to run;
+ *   - every waiting thread sleeps (sceKernelSleepThread[CB]), which only an explicit wakeup
+ *     ends: the PSP idiom for a thread whose work is done, such as a callback thread waiting
+ *     for an exit request that no one will send in this run;
+ *   - otherwise a thread waits on a kernel object, another thread's end, the pad or the
+ *     VBLANK, and nothing left can deliver it: a deadlock, which ends the run as a failure.
+ * The first two end the run as before, with status 0, under their own names. */
+typedef enum {
+    SCHED_END_THREADS_ENDED,
+    SCHED_END_THREADS_ASLEEP,
+    SCHED_END_DEADLOCK,
+} SchedEndKind;
+
+typedef struct {
+    SchedEndKind kind;
+    int waiting;   /* threads in a wait */
+    int asleep;    /* ...of them, asleep in sceKernelSleepThread[CB] */
+} SchedEndState;
+
+/* The player names a run's stop from the semantic-boundary line in its boot-event file
+ * (player_read_semantic_stop), as it does the dispatcher's boundaries. The path comes from the
+ * player in a Unicode environment, so on Windows it is read and opened wide. */
+#define SCHED_GUEST_DEADLOCK_BOUNDARY "guest-deadlock"
+static void sched_record_deadlock_stop(void) {
+#if defined(_WIN32)
+    const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
+    FILE *events = path && *path ? _wfopen(path, L"ab") : NULL;
+#else
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+    FILE *events = path && *path ? fopen(path, "ab") : NULL;
+#endif
+    if (!events) return;
+    fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+            SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
+    fclose(events);
+}
+
+static SchedEndState sched_classify_end(void) {
+    SchedEndState end = { SCHED_END_THREADS_ENDED, 0, 0 };
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ) continue;
+        end.waiting++;
+        if (t->state == TH_WAIT_OBJ && t->sleeping && t->wait_obj == t->uid) end.asleep++;
+    }
+    if (end.waiting > 0)
+        end.kind = end.asleep == end.waiting ? SCHED_END_THREADS_ASLEEP : SCHED_END_DEADLOCK;
+    return end;
 }
 
 /* Deliver every VBLANK episode the display source has raised.
@@ -3361,16 +3493,24 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
     if (arglen != 0u) {
         uint32_t rounded = (arglen + 15u) & ~15u;
         uint32_t stack_base = t->stack_base;
+#ifndef SR_LITE_COMPACT_MEMORY
         uint32_t src_phys = SR_PHYS(argp);
+#endif
         /* The block sits directly under the k0 block: argv = stack + size - 0x100 - round16(len)
          * (the "Argument length" cells: stack+0x6f0 for 1..8 bytes on a 0x800 stack, +0x6b0 for 80,
          * +0x100 for 0x600). */
         uint32_t dst = t->k0_init - rounded;
+#ifdef SR_LITE_COMPACT_MEMORY
+        int size_ok = rounded >= arglen && rounded <= t->sp_init;
+        int src_ok = size_ok && sr_inrange_n(argp, arglen);
+        int dst_ok = size_ok && dst >= stack_base && sr_inrange_n(dst, rounded);
+#else
         uint32_t dst_phys = SR_PHYS(dst);
         int size_ok = arglen <= 0x0c000000u && rounded >= arglen && rounded <= t->sp_init;
         int src_ok = size_ok && src_phys < 0x0c000000u && arglen <= 0x0c000000u - src_phys;
         int dst_ok = size_ok && dst >= stack_base && dst_phys < 0x0c000000u &&
                      rounded <= 0x0c000000u - dst_phys;
+#endif
         /* sr_guest_memmove copies the bytes scalar loads at argp return, through a swizzled
          * VRAM view as well, after a pending GE write to VRAM lands, and handles the uncommon
          * case where a restarted thread passes an argument block already on its own stack. */
@@ -5079,11 +5219,24 @@ void sched_vtime_refresh(void) {
  * measured band. See sched_display_is_vblank(). */
 #define SCHED_DISPLAY_VBLANK_WINDOW_US 729u
 
+#if defined(__3DS__) || defined(SR_SCHED_TEST_DISPLAY_MATH)
+static uint64_t scheduler_hcount_total_64(uint64_t time_us) {
+    const uint32_t scale = 60u * SCHED_DISPLAY_HCOUNT_PER_FRAME;
+    /* scale < denominator, so the full result fits, as does the scaled remainder. */
+    return (time_us / SCHED_DISPLAY_FRAME_NUMERATOR) * scale +
+           (time_us % SCHED_DISPLAY_FRAME_NUMERATOR) * scale / SCHED_DISPLAY_FRAME_NUMERATOR;
+}
+#endif
+
 static uint64_t scheduler_display_hcount_total(void) {
+#ifdef __3DS__
+    return scheduler_hcount_total_64(s_vtime_us);
+#else
     __uint128_t numerator = (__uint128_t)s_vtime_us * 60u *
                             SCHED_DISPLAY_HCOUNT_PER_FRAME;
     __uint128_t total = numerator / SCHED_DISPLAY_FRAME_NUMERATOR;
     return total > UINT64_MAX ? UINT64_MAX : (uint64_t)total;
+#endif
 }
 
 uint32_t sched_display_current_hcount(void) {
@@ -5834,6 +5987,7 @@ static const char *sched_pause_source_name(SrPauseSource source) {
         case SR_PAUSE_SRC_USER: return "user";
         case SR_PAUSE_SRC_PAD_LOST: return "pad_lost";
         case SR_PAUSE_SRC_SCRIPT: return "script";
+        case SR_PAUSE_SRC_BACKGROUND: return "background";
         default: return "unknown";
     }
 }
@@ -5843,6 +5997,7 @@ static const char *sched_pause_reason_name(SrPauseVerdict verdict) {
         case SR_PAUSE_REFUSED_NO_PRESENTER: return "no_presenter";
         case SR_PAUSE_REFUSED_AUTOMATION: return "automation";
         case SR_PAUSE_REFUSED_KEYBOARD: return "keyboard";
+        case SR_PAUSE_REFUSED_DIALOG: return "dialog";
         case SR_PAUSE_REFUSED_STOPPING: return "stopping";
         case SR_PAUSE_ALREADY: return "already";
         default: return "none";
@@ -5882,6 +6037,7 @@ static SrPauseVerdict sched_pause_check(SrPauseSource source) {
     if (sr_sched_pause_host && sr_sched_pause_host->busy_reason) {
         int reason = sr_sched_pause_host->busy_reason();
         if (reason == SR_PAUSE_REFUSED_KEYBOARD) return SR_PAUSE_REFUSED_KEYBOARD;
+        if (reason == SR_PAUSE_REFUSED_DIALOG) return SR_PAUSE_REFUSED_DIALOG;
         if (reason == SR_PAUSE_REFUSED_STOPPING) return SR_PAUSE_REFUSED_STOPPING;
         if (reason != 0) return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -5906,7 +6062,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 int log_request) {
     if (s_pause_requested || s_pause_active) return SR_PAUSE_ALREADY;
     if (source != SR_PAUSE_SRC_USER && source != SR_PAUSE_SRC_PAD_LOST &&
-        source != SR_PAUSE_SRC_SCRIPT) {
+        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_BACKGROUND) {
         sched_pause_log_refusal(source, SR_PAUSE_REFUSED_STOPPING);
         return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -6208,9 +6364,16 @@ static int sched_pause_run(void) {
 
 /* The scheduler loop. Runs on the main (converted) fiber. Creates the entry thread, then keeps
  * resuming the highest-priority ready thread until none remain runnable. Returns 0 once the
- * loop ends, and SCHED_RUN_NO_ENTRY_THREAD when the entry thread could not be created, so the
- * driver ends that run with a failure status instead of a clean exit. */
+ * loop ends, SCHED_RUN_NO_ENTRY_THREAD when the entry thread could not be created, and
+ * SCHED_RUN_GUEST_DEADLOCK when it ended in a GUEST_DEADLOCK (sched_classify_end), so the
+ * driver ends those runs with a failure status instead of a clean exit. */
 int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
+#ifdef __3DS__
+    if (!s_sched_coro) {
+        fprintf(stderr, "LITE_SCHEDULER_STACK_UNAVAILABLE\n");
+        return SCHED_RUN_NO_ENTRY_THREAD;
+    }
+#endif
     sched_pause_script_load();
     uint32_t uid = sched_create_thread_ex(entry, s_module_start_priority,
                                           s_module_start_stack_size, s_module_start_attr,
@@ -6237,6 +6400,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
 
     static const char *stn[] = {"DORMANT", "READY", "RUNNING", "WAIT_DELAY", "WAIT_OBJ"};
     unsigned long long iters = 0;
+    int run_status = 0;   /* SCHED_RUN_GUEST_DEADLOCK when the run ends in a deadlock (#3382) */
     const int sched_dump = getenv("SCHED_DUMP") != NULL;   /* once, not per pass (#1296) */
     /* Idle no-progress accounting; see the guard in the idle path below. */
     uint64_t idle_vbl_mark = s_vbl_count;
@@ -6271,15 +6435,32 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             const uint64_t soonest = idle.soonest;
 
             if (idle.unwakeable) {
-                if (idle.waiting_on_vblank)
-                    fprintf(stderr, "SCHED: threads wait on VBLANK but the source cannot fire "
-                                    "(interrupts_enabled=%d vbl_next_us=%s). Dumping thread states:\n",
-                            s_interrupts_enabled,
+                /* Nothing the runtime can still wake: name how the run ends (#3382), then
+                 * the thread table. Only a deadlock ends it as a failure. */
+                const SchedEndState end = sched_classify_end();
+                if (end.kind == SCHED_END_THREADS_ENDED)
+                    fprintf(stderr, "GUEST_THREADS_ENDED: every guest thread has ended; nothing "
+                                    "is left to run\n");
+                else if (end.kind == SCHED_END_THREADS_ASLEEP)
+                    fprintf(stderr, "GUEST_THREADS_ASLEEP: %d guest thread(s) sleep and nothing "
+                                    "left can wake one; nothing is left to run\n", end.asleep);
+                else if (idle.waiting_on_vblank)
+                    fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
+                                    "runtime runs can wake one (a wait on VBLANK, whose source "
+                                    "cannot fire: interrupts_enabled=%d vbl_next_us=%s); the "
+                                    "run stops here (#3382)\n",
+                            end.waiting, s_interrupts_enabled,
                             s_vbl_next_us == UINT64_MAX ? "saturated" : "live");
                 else
-                    fprintf(stderr, "SCHED: no runnable threads left (deadlock/infinite wait). Dumping thread states:\n");
+                    fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
+                                    "runtime runs can wake one; the run stops here (#3382)\n",
+                            end.waiting);
                 sched_dump_threads();
                 if (s_t111_on && s_t111_n) sr_t111_dump();
+                if (end.kind == SCHED_END_DEADLOCK) {
+                    sched_record_deadlock_stop();
+                    run_status = SCHED_RUN_GUEST_DEADLOCK;
+                }
                 break;   /* nothing the runtime can still wake */
             }
 
@@ -6366,7 +6547,13 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                         "-- cannot continue\n",
                         t->uid, t->entry);
                 fflush(stderr);
+#ifdef __3DS__
+                fprintf(stderr, "LITE_GUEST_STACK_UNAVAILABLE uid=0x%x bytes=%zu\n",
+                        t->uid, SR_GUEST_CORO_STACK_SIZE);
+                exit(EXIT_FAILURE);
+#else
                 abort();
+#endif
             }
             /* The new stack may reuse the range of one released earlier, which a cached
              * direct-call host-stack window could still describe (#855, recomp.h). */
@@ -6404,5 +6591,5 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         s_tick++;
         sr_rt_phase = SR_RT_PHASE_SCHED;
     }
-    return 0;
+    return run_status;
 }

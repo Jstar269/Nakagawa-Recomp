@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import title_codegen_plan
 import title_manifest
 import test_public_title_isolation
+from test_codegen_runtime_modules import OVERLAY_LINK, basic_code_overlay
 from test_import_name_safety import build_synthetic_import_prx
 from import_fixtures import build_module_elf
 import nk_cli
@@ -853,6 +855,46 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 "--nan-trap --record-timing-identity=TEST30340:1.00", "--nan-trap",
             ])
 
+    def test_make_runs_the_python_command_it_was_given(self) -> None:
+        """The planner hands Make its python_command as PYTHON, over the caller's own (#3505)."""
+        class StopAtMake(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(self.synthetic), encoding="utf-8")
+            elf = root / "fixture.elf"
+            elf.write_bytes(b"synthetic ELF identity")
+            interpreter = (root / "interpreters" / "python3.15").as_posix()
+            seen = []
+            run = title_codegen_plan.subprocess.run
+
+            def inspect_make(argv, **kwargs):
+                if Path(argv[0]).name == "fixture-make":
+                    seen.append(kwargs["env"]["PYTHON"])
+                    raise StopAtMake
+                return run(argv, **kwargs)
+
+            with mock.patch.dict(os.environ, {"PYTHON": "python"}), \
+                    mock.patch.object(title_codegen_plan.shutil, "which",
+                                      side_effect=lambda name, **_kwargs: f"/fixture/{name}"), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      return_value=("tool", "tool 1")), \
+                    mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=inspect_make), \
+                    self.assertRaises(StopAtMake):
+                title_codegen_plan.build_package(
+                    self.synthetic,
+                    manifest_path=manifest,
+                    game_elf=elf,
+                    output_dir=root / "package",
+                    game_name="synthetic",
+                    make_command="fixture-make",
+                    python_command=interpreter,
+                    aot_stage=True,
+                )
+            self.assertEqual(seen, [interpreter])
+
     def test_package_inputs_with_the_same_name_keep_distinct_staged_bytes(self) -> None:
         class StopAfterStaging(Exception):
             pass
@@ -1054,6 +1096,49 @@ class TitleCodegenPlanTests(unittest.TestCase):
             self.assertIsNone(title_codegen_plan._analysis_base(runtime, image))
             self.assertEqual(title_codegen_plan._analysis_base(
                 {"name": "fixed.prx", "load_address": 0x08C00000}, prx), 0x08C00000)
+
+    def test_package_refuses_a_required_overlay_and_records_an_optional_refusal(self) -> None:
+        manifest = copy.deepcopy(self.synthetic)
+        manifest["modules"] = [
+            {"name": name, "required": True, "role": "guest-prx", "placement": "runtime"}
+            for name in ("Bad.ovl", "Good.ovl")
+        ]
+        base = manifest["executable"]["base"]
+        executable, _ = build_synthetic_import_prx(b"sceUntrackedSynthetic", base)
+        overlay, _, ctor, _ = basic_code_overlay(constructors_after_data=True)
+        slot = ctor + 24
+        refused = bytearray(overlay)
+        struct.pack_into("<I", refused, slot - OVERLAY_LINK, 0x09000000)
+        reason = f"code overlay cannot be translated: MWo3 invalid init-array target 0x09000000 at 0x{slot:08x}"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "EBOOT.elf"
+            main.write_bytes(executable)
+            (root / "Bad.ovl").write_bytes(refused)
+            (root / "Good.ovl").write_bytes(overlay)
+
+            output = root / "package"
+            with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+                title_codegen_plan.build_package(
+                    manifest, manifest_path=self.synthetic_path, game_elf=main, output_dir=output,
+                    module_dir=root,
+                )
+            self.assertEqual(caught.exception.code, "PACKAGE_OVERLAY_REFUSED")
+            self.assertEqual(str(caught.exception), f"Bad.ovl: {reason}")
+            self.assertFalse((output / "package.json").exists())
+
+            manifest["modules"][0].update(required=False, role="optional-guest-prx")
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                sources, _summary, _imports, diagnostics = title_codegen_plan._make_input_images(
+                    manifest, main, root, None, {"Bad.ovl"}
+                )
+
+        self.assertEqual([source["name"] for source in sources], ["executable", "Good.ovl"])
+        self.assertIn((ctor, slot), sources[1]["ranges"])
+        self.assertIn({"module": "Bad.ovl", "message": reason}, diagnostics)
+        self.assertIn(f"Bad.ovl: {reason}", log.getvalue())
 
     def test_runtime_module_fallbacks_are_attributed_by_name(self) -> None:
         class FakeElf:

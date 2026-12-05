@@ -43,7 +43,8 @@ Rules (finding codes)
 ``.github/workflows/`` or ``.github/actions/``, the CI tools named in
 ``PROTECTED_EXTRA``, every gate configuration file named in ``GATE_CONFIG_NAMES``
 wherever it stands, and every ``tools/`` file a default-branch workflow names
-outside a comment. A head whose copy differs from the default branch's is
+outside a comment, except a test module (``_is_test_module``: a ``test_*.py``
+file under ``tools/``). A head whose copy differs from the default branch's is
 
 ``CI_CHANGE_UNAPPROVED``
     when the candidate changed it and the PR does not carry a current
@@ -938,6 +939,23 @@ def _shadows_stdlib(path: str) -> bool:
     return name in sys.stdlib_module_names
 
 
+def _is_test_module(path: str) -> bool:
+    """Whether ``path`` is a test module: a ``test_*.py`` file under ``tools/``.
+
+    A workflow that names a test module (a path filter, a comment-like argument, a unittest run) does not make
+    it gate code. A test is candidate code like every other test, which review judges and which no gate runs as
+    its decision; a test module that a gate tool imports is still protected, by ``PROTECTED_EXTRA`` and
+    ``GateCodeTests``, and one named like a standard-library module by ``_shadows_stdlib``.
+    """
+    name = path.rsplit("/", 1)[-1]
+    return path.startswith("tools/") and name.startswith("test_") and name.endswith(".py")
+
+
+def _workflow_named_tools(text: str, tree: dict[str, str]) -> set[str]:
+    """The ``tools/`` files of ``tree`` that ``text`` names outside a comment, test modules left out."""
+    return {path for path in referenced_tools(text) if path in tree and not _is_test_module(path)}
+
+
 def protected_paths(trusted: dict[str, str], candidate: dict[str, str], workflow_texts: list[str]) -> set[str]:
     """Paths whose bytes define or decide the CI gates."""
     paths = {path for path in set(trusted) | set(candidate) if path.startswith(PROTECTED_PREFIXES)}
@@ -945,7 +963,7 @@ def protected_paths(trusted: dict[str, str], candidate: dict[str, str], workflow
     paths |= {path for path in set(trusted) | set(candidate) if _shadows_stdlib(path)}
     paths |= {path for path in set(trusted) | set(candidate) if path.rsplit("/", 1)[-1] in GATE_CONFIG_NAMES}
     for text in workflow_texts:
-        paths |= {path for path in referenced_tools(text) if path in trusted}
+        paths |= _workflow_named_tools(text, trusted)
     return paths
 
 
@@ -1069,7 +1087,8 @@ def approval_digest(repo: Path, head_sha: str,
     """SHA-256 over the mode and bytes of every protected path in ``head_sha``'s tree.
 
     The path set is ``protected_paths`` with the trusted checkout's workflows, exactly as the verdict's own
-    classification, plus every ``tools/`` path that a workflow or action of ``head_sha`` itself names. A protected path absent from the candidate contributes nothing, so a path added to
+    classification, plus every ``tools/`` path other than a test module that a workflow or action of ``head_sha``
+    itself names. A protected path absent from the candidate contributes nothing, so a path added to
     or removed from the candidate changes the digest, and a rename is a removal plus an addition. The candidate's
     copy of this tool is itself a protected path. The path is NUL-terminated and the rest of a record has a fixed
     shape, so no two different trees give the same preimage. ``view`` is ``protected_view(repo, head_sha)`` when
@@ -1084,7 +1103,7 @@ def approval_digest(repo: Path, head_sha: str,
     for named, blob in candidate.items():
         if named.startswith(PROTECTED_PREFIXES) and named.endswith((".yml", ".yaml")):
             text = _git(repo, "cat-file", "blob", blob.split(":", 1)[1]).decode("utf-8", "replace")
-            paths |= {tool for tool in referenced_tools(text) if tool in candidate}
+            paths |= _workflow_named_tools(text, candidate)
     digest = hashlib.sha256(DIGEST_VERSION.encode("ascii") + b"\n")
     for path in sorted(paths):
         entry = candidate.get(path)

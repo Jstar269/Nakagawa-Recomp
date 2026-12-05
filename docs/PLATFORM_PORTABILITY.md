@@ -25,12 +25,14 @@ Host behaviour goes through one seam, so a new host (Android
 [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)) changes the backends and not every
 caller:
 
-- `src/core/nk_platform.h`, with `nk_platform_win32.c` and `nk_platform_posix.c`, owns paths and
-  the per-user folders, file primitives, process spawn and window fronting, the executable path,
-  UTF-8 `main` arguments, the GUI program's standard streams, the system UI font, the SDL3_ttf
-  library names, path-name comparison, and `nk_platform_host_kind()`.
+- `src/core/nk_platform.h`, with `nk_platform_win32.c`, `nk_platform_posix.c` and, on the New 3DS,
+  `nk_platform_n3ds.c`, owns paths and the per-user folders, file primitives, process spawn and
+  window fronting, the executable path, UTF-8 `main` arguments, the GUI program's standard streams,
+  the system UI font, the SDL3_ttf library names, path-name comparison, and `nk_platform_host_kind()`.
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
-  pickers and their filters, showing a folder in the file manager, and the window icon.
+  pickers and their filters, showing a folder in the file manager, the window icon, and every
+  message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
+  (`tools/test_platform_seam.py` refuses a message box opened anywhere else).
 - Feature capabilities are asked, not inferred from the host: `package_builder_toolchain_download_available()`
   and `nk_update_install_supported()`.
 - User-facing text that names a host's own tools or folders takes an `NkHostKind`
@@ -98,6 +100,306 @@ to supply platform graphics, input, audio, storage, timing, and coroutine backen
 changing guest semantics. Vulkan cannot be assumed. Any port must follow the target platform's
 SDK, distribution, and homebrew or licensed-development rules; do not place proprietary SDK
 material in this repository.
+
+The opt-in Lite guest-memory layout (`SR_LITE_COMPACT_MEMORY`) packs 32 MiB of RAM, 2 MiB of
+physical VRAM and 16 KiB of scratchpad into one host allocation. The CPU can address VRAM
+through all four PSP views. To exercise this layout on a Linux PC, use a separate build root
+for the compact objects. The guest-memory suite builds its fixture for both layouts.
+
+```bash
+python3 -m unittest -v tools.test_guestmem_c tools.test_native_driver_hardening
+compact=(CC=gcc LITE_COMPACT_MEMORY=1 GAME_NAME=ci BUILD_ROOT=build/lite-memory-pc)
+make -j4 "${compact[@]}" videocodec-selftest hle-thread-selftest-build
+build/lite-memory-pc/ci/hle_thread_selftest.exe --display-static-scanout
+build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-exit-dump
+build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-partition-bounds
+```
+
+The display case uses the HLE harness's in-memory presenter. For the Vulkan VRAM viewer
+identity check, the following runs on Mesa's software Vulkan driver with an Xvfb display.
+Set the driver path to the location of the installed Lavapipe manifest on your system.
+
+```bash
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SR_WINDOW_HIDDEN=1 \
+    xvfb-run -a make -j4 "${compact[@]}" vram-view-identity-selftest
+```
+
+A driver built with this option accepts a standalone ELF or a relocated flat image.
+Run the driver compiled for that guest program. For an image, use its actual base and entry
+addresses in place of the example values. The two `none` arguments disable trace input and output.
+
+```bash
+./driver program.elf none none
+./driver --image program.bin 0x08800000 0x08800000 none none
+```
+
+Leave `PSP_ISO` unset. Place the original `PARAM.SFO` beside a flat image so the loader
+can check its memory declaration. A standalone ELF may omit the sidecar. When a sidecar
+is present, an absent or zero integer `MEMSIZE` allows the loader to continue. A nonzero
+`MEMSIZE`, or a program span or entry requiring the upper 32 MiB of PSP RAM, stops with
+`LITE_64M_RAM_REQUIRED`. A malformed memory declaration or a missing required sidecar stops
+with `LITE_METADATA_UNREADABLE`.
+
+### Building the New 3DS homebrew cube
+
+The Lite bring-up target compiles the pinned PSPSDK `gu-cube` sample to native ARMv6K and
+uses the software GE for the top screen. The sample source and its lock are described in
+[Homebrew corpus](COMPATIBILITY.md#homebrew-corpus). Build from the repository root in a
+POSIX shell with devkitARM, 3dstools and the pinned PSPDEV installed. The Make variables
+`LITE_CTRU` and `LITE_SDL_PREFIX` select the target SDK libraries. This build uses libctru
+2.7.1 and the 3DS build of SDL 3.4.20. Both prefixes need their `include` and `lib`
+directories. The libctru prefix also supplies the SMDH icon.
+
+```sh
+make -j4 -f mk/lite_3ds.mk lite-3ds
+```
+
+The PC scaler, button mapping and frame-log tests run with `python3 -m unittest tools.test_lite_3ds`.
+The target checks the application memory budget before creating `gu-cube.3dsx`. Copy that
+file and `gu-cube.smdh` from `build/lite-3ds/cube/` to `sdmc:/3ds/gu-cube/` and
+start the application in Homebrew Launcher on a New 3DS. START+SELECT requests exit.
+The physical B/A/Y/X buttons map to PSP Cross/Circle/Square/Triangle. The circle pad
+drives the PSP analog stick. Audio uses the existing null output.
+
+The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
+available memory and records interval and presentation times every 60 presented frames.
+The exit record includes the frame total, reason and observed stack use. Return the log
+to qualify the device run.
+
+## Renderer seam (#3493)
+
+**Status: design.** This section describes the Vulkan implementation at `69362fdc2` and the
+sequence for adding a second renderer. The Vulkan route is the compatibility reference for
+the refactor. The software GE and measured PSP fixtures define the guest-visible contract.
+OpenGL support and fixed-function support have their own acceptance gates.
+
+### Existing boundaries
+
+- **GE to rasterizer.** `ge.c` owns display-list execution, state, vertex decode, software
+  transformation and rasterization. `GeGpuHooks` passes prepared triangles, sprites, lines
+  and points to the selected GPU. The opt-in `tnl_prim` hook passes a separately admitted
+  transform-mode PRIM. The Vulkan hooks read live `GeState` and use its serial to key cached
+  state. `ge.c` supplies the texture and mip-level decoders for swizzled, indexed and compressed
+  guest textures. See `src/rt/ge_shared.h:312-371` and `src/rt/ge.c:833,3182,8526`.
+- **Runtime to GE renderer.** The display HLE, GUI and replay call `gegpu_*` directly for
+  guest flip accounting, image presentation, snapshot synchronization, capture and replay
+  reset. The Vulkan implementation installs its hooks after initialization succeeds and
+  unregisters them on teardown. Replay already drives software and GPU through the same GE
+  list reader but names the Vulkan lifecycle and materialization functions. See
+  `src/rt/gpu_sdl3vk/ge_gpu.h:35-112`, `src/rt/gpu_sdl3vk/ge_gpu.c:10737,11402-11434`,
+  `src/rt/hle_display.c:148,371,425` and `src/rt/ge_replay.c:451-478,1179-1193`.
+- **Window host and presenter.** `sdl3vk.c` owns the SDL window, input and event pumping,
+  the Vulkan surface/device/swapchain, CPU-image upload, GPU-image blits, capture and recording
+  readbacks, and callbacks for Vulkan-specific UI and presentation effects. The window is
+  created with graphics API-specific flags and the presenter owns surface and swapchain
+  recovery. The window and renderer can have different lifetimes. The GUI also uses held
+  frames, pause overlay, completion serials and a separate offscreen path. See
+  `src/rt/gpu_sdl3vk/sdl3vk.c:1064,2070-2172,3081-3223,3860-3960`,
+  `src/rt/gpu_sdl3vk/sdl3vk.h:179-205,243-292` and `src/rt/gui.c:2271,2364-2423,2995-3116`.
+
+### R0. Dispatch through the selected GE renderer
+
+Introduce a narrow runtime-facing renderer table (`GeRendererOps`), with `ge_renderer_get()`
+selecting the Vulkan adapter in R0. The adapter forwards GE start/stop and hook access,
+flush, guest flip, resident-frame present, target-scoped guest framebuffer sync, capture
+materialization and replay reset to the existing entry points.
+Share the existing framebuffer geometry validation through `GeRendererFbDescriptor`. Its
+address, format, visible width and height, and distinct stride keep their current meanings.
+Surface diagnostics and fallback counts through their
+existing token contract. Keep Vulkan replay profiling, device information, GPU timing,
+texture dumping and UI/effect callbacks in their existing feature-specific paths until
+another consumer needs a portable contract.
+
+Select the renderer during startup. Keep the existing default and software-only path,
+including CPU-frame presentation through Vulkan when that host is active. Keep the existing
+`GeGpuHooks` layout and dispatch semantics. A no-GPU renderer registers no hooks.
+Initialization failure unwinds ownership without leaving hooks installed. Close and clear
+the GE hooks and drain or cancel outstanding renderer work before tearing down its presenter
+and host. Replay resets and materializes the renderer actually selected for the test.
+
+| Boundary | Required result and caller behavior |
+| --- | --- |
+| Resident-frame present | Preserve shown, window closed, not resident, target failed and display busy as distinct results. The CPU path can take a non-resident frame. A failed owned target requires successful sync before CPU conversion. Busy leaves the frame unshown. |
+| Explicit guest framebuffer sync | Preserve current data, verified no owning target, and failed synchronization as distinct outcomes. Check the complete guest span before CPU access. A failed sync declines the operation or frame. |
+| Guest flip and capture | Count each guest flip before host drop/busy decisions. Keep ordinary presentation asynchronous and preserve explicit target-scoped sync for snapshots. Materialize all required colour/depth state for a capture or replay comparison. |
+| Test and replay | Expose selected renderer reset, hooks and materialization, plus a way to tell whether the tested draw ran on hardware, fell back or stopped. Keep driver-internal counters and injected failure mechanisms in their existing harness. |
+
+R0 can switch these callers without changing `ge_gpu.c` draw, texture or submission behavior.
+It does not add runtime hot-switching or change player process boundaries. Audit direct call
+sites in `gui.c`, `hle_display.c` and `ge_replay.c` together so snapshot, flip and recovery
+accounting cannot drift.
+
+`tools/test_ge_renderer_table.py` holds the R0 table to that: it links the Vulkan adapter
+against stand-ins with the `ge_gpu.h` prototypes and checks that each member is, and calls,
+its own function. It also checks that `GE_RENDERER_SEAM=1` alone adds the adapter, and that the
+HLE selftest's fixture table fills every member the display HLE calls. It needs no Vulkan device.
+
+### R1. Separate the SDL window and input host
+
+Move window operations and platform input to the SDL host. Keep main-thread creation,
+destruction and event handling. The selected presenter supplies its creation flags and
+native surface/context setup. Host operations include window sizes in pixels and logical
+points, fullscreen, scale and refresh queries, hide/raise/minimize, text claim, key queue,
+pad mapping, and held/pulsed button state. Until all callers move, the existing `sdl3vk_*`
+host entry points can forward to the moved code.
+
+Preserve event pump order. Both the GUI poll and the present path pump events. A button
+sample, an overlay claim and a held-frame presentation sequence must retain their distinct
+latches. Keep resize and lifecycle events routed to the presenter that owns its device.
+A Vulkan surface loss still asks Vulkan to recreate and revalidate its surface; the host
+retains its SDL window. Keep SDL video/gamepad subsystem accounting separate from audio.
+Vulkan fault/validation checks, frame-slot completion semantics, image selection, capture
+submission and Vulkan UI callbacks remain in the presenter. The pure presentation plan
+can move independently, with existing tests for label/geometry, margins and scale policy.
+
+### R2. Share proven GE decisions above driver commands
+
+Split small, testable decisions before moving resource ownership. Start with checked image
+geometry and packed pixel conversion, blend/stencil/write-mask/logic and colour-test
+classification, then primitive preparation and block-transfer representability. Share the
+front end's established coordinate, decode and raster helpers where the signatures preserve
+the existing meaning. Current Vulkan templates and batch records are useful sources for
+the required draw state, but contain Vulkan enum values, descriptor sets and ordering flags.
+Keep those private to the Vulkan adapter. Share batching/snapshot dependencies only after
+their state and boundaries are explicit. Move the texture and colour/depth target ownership
+code last. A temporary local cache in a second driver is acceptable while its semantics and
+the existing Vulkan cache are proved against identical tests. If a collision temporarily
+leaves a pure rule in two places, compare both implementations over the same enums and
+boundary inputs. Remove the old copy when the Vulkan call site switches and repeat the
+same-device gates.
+
+The proposed driver interface accepts operation-specific capabilities and neutral, immutable
+requests. A draw request names primitive vertices and bounds, scissor, target and depth
+format, texture/filtering and feedback, and the fragment operations in GE order. A
+per-primitive decision selects exact drawing, a named opt-in approximation or named coherent
+software fallback. The decision also specifies destination access (none, snapshot of a
+named generation/rectangle or ordered read-modify-write) and depth-order guarantees. Use
+prepared triangles for supported sprite, line and point paths. For example, the current
+GE/Vulkan interface routes antialiased non-clear lines through software. Retain that behavior
+while any hardware equivalent remains unproved. See `src/rt/gpu_sdl3vk/ge_gpu.c:2777,8743,8954,9046`
+and `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc:7532-7539`.
+
+The driver supplies opaque images, upload/copy/blit, submission, and poll/wait for reads.
+Inputs and outputs use explicit dimensions, rectangles and row pitch. Authentic colour
+transfer uses RGBA8 with top-left row order and native GE-format conversion in the core.
+Depth transfer uses linear D16 samples. Drivers may choose their own attachment layout,
+orientation and internal format, provided the conversion, tests and guest readback qualify.
+No guest addresses or host API enums need to enter this layer. Capability reporting describes
+candidate operations and limits. Attachment format, geometry, discard and precision also
+affect admission for each draw.
+
+### Guest ownership and failure rules
+
+- Check complete guest spans, pitch and arithmetic. Preserve VRAM aliases and independent
+  colour/depth identities. GE depth uses the canonical ZBP and effective stride, and the
+  guest address XOR is applied after adding the byte offset. A hardware rectangle needs
+  proof for a stride smaller than the draw extent. Only writes that can affect depth may
+  give the renderer a newer depth surface. See `src/rt/ge.c:1170-1318,1468-1593`.
+- Core owns the latest usable guest or device copy, dirty spans, generation and readback
+  obligations. A CPU partial store cannot replace unrelated newer GPU pixels. A delayed
+  completion may commit only to the original image/generation and may not overwrite the
+  later CPU write. Keep the only newer copy on failed readback, failed handover or eviction.
+  Preserve the Vulkan rules across a stride or format change. Above 1x, authoritative guest
+  colour and depth use the top-left device sample of the guest pixel. See
+  `src/rt/gpu_sdl3vk/ge_gpu.c:1947-2057,3607-3657,4346-4388,10001-10146`.
+- Submit preceding writes and synchronize destination colour and the current depth surface
+  before handing a declined draw to software. Separate an admission decision from execution:
+  a command refused before any write can use coherent fallback. A failed submission that
+  might have written cannot safely replay the same primitive in software. Keep a named
+  failure rather than show stale content or draw a blended primitive twice. Preserve the
+  current hook/result translation. See `src/rt/gpu_sdl3vk/ge_gpu.c:9046-9092`.
+- Snapshot sampling follows ordered earlier writes. Split overlapping destination-reading
+  primitives as required and let mutually exclusive passes of one primitive share its
+  pre-primitive snapshot. Preserve texture feedback, stencil-in-alpha and depth alias rules.
+  A GPU-authoritative D16 attachment needs exact upload and readback before admitting a
+  depth-using draw. A later fallback, guest load/store, eviction or capture may need it before
+  the next present. Start colour-only if depth transfer has yet to qualify. See
+  `src/rt/gpu_sdl3vk/ge_gpu.c:2947,3448-3511,4477-4544,8743,8828-8843`.
+
+### OpenGL and fixed-function stages
+
+Use one project-authored desktop GL 3.3 core and ES 3.0 implementation, with version-specific
+shader preambles and runtime-loaded GL declarations. The first local route is Windows core
+GL, then Linux with Mesa software GL and a separately requested ES context. Require explicit
+renderer selection until parity is measured. No bundled ANGLE or PPSSPP imports are needed
+for these stages. Android and applicable boards need their own EGL/device results. Switch
+and web need separate host work. Vita is outside this GLES route. The New 3DS fixed-function
+renderer follows separately, after the neutral seam. Its software SDL presentation and
+emulated software cube exercise a different rendering path.
+
+| Order | Scope and gating dependency |
+| --- | --- |
+| 1. Presenter | Upload a software GE image and present it through the shared plan. Compare the final drawn framebuffer with a row- and corner-asymmetric reference and compare the separately published capture bytes. R1 supplies actual SDL input and window lifecycle. |
+| 2. Initial GPU primitives | Admit only qualified 8888 clear, untextured/textured triangles and sprites, nearest/linear filtering, alpha test and selected blends. Support ordered coherent handoff before admitting GPU drawing. Add hardware depth only with the qualified D16 round trip and alternating GPU/CPU depth fixtures. |
+| 3. Packed colour and destination access | Add 5650/5551/4444 lattice conversion, GE dither, shader blends, stencil-in-alpha and logic through snapshots. Prove overlap ordering and every claimed operation against the software and PSP cells. |
+| 4. Transfer and scale | Add admitted RTT, block transfers, aliased targets and scales above 1x. Verify top-left readback and retain a bounded capability/refusal reason for each unproved state. Add optional ordered fetch only after destination/depth/discard cases qualify. |
+| 5. Enhancements and platforms | Certify each Ace part separately. Texture scaling, packs and host mip chains have reusable CPU parts and cache integration work. AF needs measured API capability. Twin/SSAA, depth32, wings, GPU T&L, upscalers, UI and motion smoothing have independent render, format, memory or synchronization gates. Reuse front-end software features where they already apply. Report unavailable requested parts without changing the authentic guest contract. |
+
+The initial GL destination-read route copies an immutable rectangle into a separate texture.
+This costs a copy and may split a batch. Sampling an image level while rendering to that level
+requires explicit feedback handling. An extension for ordered colour fetch does not by itself
+prove the needed depth, discard or ordering semantics. Non-coherent fetch additionally
+requires the applicable barriers. Use project-authored integer operations for PSP colour tests
+and logic in their native sequence. Desktop host logic and ordinary stencil storage have
+different operation placement or storage semantics. Prove blend precision per driver using
+exact or explicitly bounded classes and use a shader route for unsupported fixed-function
+cases. See [OpenGL ES 3.0.6, sections 4.1 and 4.4][es-spec] and
+[EXT_shader_framebuffer_fetch][fetch-spec].
+
+Give the offscreen GE image one declared row convention. Translate viewport/scissor and
+front face according to that convention, and account once for the window orientation. Turn
+off OpenGL's default dithering and apply the PSP's matrix at guest-pixel coordinates before
+packed-colour quantization. Use explicit fragment precision suitable for the integer and
+coordinate operations, and check precision admission with both a context check and pixel
+tests. Convert normalized GE depth to the GL clip-depth convention, and gate half-step
+boundaries empirically. For ES D16 download, sample a depth texture with comparison disabled
+and pack the sampled 16-bit value into two bytes of a colour attachment before `glReadPixels`.
+That adds a pass on the synchronization path. A synchronous transfer is sufficient for the
+first proof. A later asynchronous transfer must preserve the same generations. See
+[OpenGL ES 3.0.6, sections 2.12, 4.1.9 and 4.3][es-spec] and
+[GLSL ES 3.00, section 4.5][glsl-spec].
+
+### Collision and admission boundaries
+
+Keep R0, R1 and the R2 extraction slices independently reviewable from fresh `origin/main`.
+Check open pull requests by exact files and hunks before scheduling each move. Display/replay
+and presenter work can collide with state save/resume, pause, utility UI, application identity
+and capture/replay changes. GE classification and coherency slices can collide with raster,
+readback and validation changes. Wait for the affected hunk to settle or select a disjoint
+slice. Recompute the source inventory and before/after control from the actual base after a
+collision settles. Preserve existing Make/CMake and software-only linking. New implementation
+or documentation paths use the repository's maintainer admission process. Keep implementation
+source project-authored and derived evidence in local ignored storage.
+
+### Evidence and acceptance
+
+| Check | Required evidence |
+| --- | --- |
+| Vulkan seam parity | On an unchanged base and the candidate use the same host, SDL build, device/ICD, settings and synthetic inputs. Run `gpu-coherence-selftest`, `gpu-capture-selftest`, `gpu-texscale-selftest`, `ge-first-bad-draw-selftest` and display smoke. Record per-leg outcomes and compare deterministic P6 RGB bytes or hashes with dimensions and row order. Include unchanged replay colour/depth, present source, and snapshot/VRAM view cases where touched. Compare each host to itself. |
+| Scope of capture goldens | Vulkan capture selftest compares CPU/GPU source images byte for byte, including pitch/format, at 480×272 and 960×544. It captures the original source, so the new presenter needs a final host-framebuffer test too. Display-smoke's logged generated image SHA identifies the guest image. The separate offscreen frame check compares exact synthetic RGB pixels and the VRAM sidecar. These three observations have different boundaries. |
+| Portable raster | Reset synthetic guest state between a hook-free `ge.c` run and each backend run. Require list termination, successful sync and proof the intended hardware or named fallback path ran. Compare exact bytes or the declared native-field tolerance. The current Vulkan `psp-raster` cell compares its actual 1x output with an embedded mirror of 189 measured PSP digests. It requires 166 exact GPU rows, permits up to two native units per field on 20 enumerated GPU rows against separately digest-verified `ge.c`, and requires exact expected fallback on three rows. Reuse the fixture/digests, and qualify a new backend's own classes. |
+| Guest coherence and depth | Exercise hardware → software → hardware on the same surfaces. Check colour and D16 bytes, changed ZBP/stride, partial CPU store, aliased read, delayed readback and failed handoff. Keep Vulkan's resource faults and slot/barrier assertions. Prove a missing destination snapshot, stale commit, skipped depth handover and swapped packed depth bytes fail their intended cells. |
+| Final present and new GL routes | Check actual GL profile, renderer and pixel results in the test process. Mutants should independently fail row orientation, winding, host dithering/guest quantization, clip-depth mapping, top-left scale sampling, logic operation and precision admission. A desktop context run proves the desktop route. ES requires its own draw, read and present. Physical qualification of the fixed-function target requires its own run and measurements. |
+
+The Vulkan GPU job uses explicit lavapipe selection, Xvfb/X11 and the Khronos validation layer.
+It checks interlock availability and rejects skipped destination-read mutant kills. Read
+the coherence skip inventory as well as Make's exit result. Some optional legs log a skip
+with exit zero. Capture and a missing default Vulkan test device fail the raw Make recipe.
+The status wrapper classifies binary exit 77 as SKIP, but covers only default coherence and
+the capture legs. First-bad-draw defaults to a nonzero device skip when run separately and
+accepts it under the aggregate. Hosted texture scaling checks also reject its logged skips.
+See `mk/selftests.mk:1193-1414,1995-2013,2136-2199,2225-2315` and
+`.github/workflows/ci.yml:1298-1398`.
+
+The pinned SDL 3.4.20 Windows and Linux SDK probes established hidden Vulkan, desktop GL and
+GLES context creation on the development hosts. They establish context feasibility.
+The local Vulkan control is revision-bound. Compare each seam candidate with its own unchanged base.
+A context, host-suite pass or emulator frame does not establish another backend's raster
+correctness, physical performance, or hosted acceptance.
+
+[es-spec]: https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf
+[glsl-spec]: https://registry.khronos.org/OpenGL/specs/es/3.0/GLSL_ES_Specification_3.00.pdf
+[fetch-spec]: https://registry.khronos.org/OpenGL/extensions/EXT/EXT_shader_framebuffer_fetch.txt
 
 ## H.264 backend decision record
 

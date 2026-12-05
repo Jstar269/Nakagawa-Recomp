@@ -109,6 +109,56 @@ class TierRuleTests(unittest.TestCase):
                                                 "source_commit": COMMIT[:12], "decrypt": None,
                                                 "discs": 5}])
 
+    def test_a_clean_end_after_frames_is_named_not_none(self) -> None:
+        """#3382: a launch that drew frames and then ended cleanly names how, in plain words,
+        where an older run printed 'none named'."""
+        sample = manifest([
+            record("TEST71021", "Paper Kite", "BUILT", frames=5, failure="GUEST_EXIT_REQUESTED"),
+            record("TEST71022", "Paper Kite Two", "BUILT", frames=5, failure="GUEST_THREADS_ENDED"),
+            record("TEST71023", "Paper Kite Three", "BUILT", frames=5,
+                   failure="GUEST_THREADS_ASLEEP"),
+        ])
+        summary = compat_table.summarize(sample)
+        causes = {row["cause"]: row["discs"] for row in summary["causes"]}
+        self.assertEqual(causes, {"GUEST_EXIT_REQUESTED": 1, "GUEST_THREADS_ENDED": 1,
+                                  "GUEST_THREADS_ASLEEP": 1})
+        text = compat_table.render_markdown(summary, "2026-11-30")
+        self.assertIn("`GUEST_EXIT_REQUESTED` (the game asked to exit after presenting frames) | 1 |",
+                      text)
+        self.assertIn("`GUEST_THREADS_ENDED` (every game thread ended after presenting frames) | 1 |",
+                      text)
+        self.assertIn("`GUEST_THREADS_ASLEEP` (every remaining game thread went to sleep with nothing "
+                      "left to wake it) | 1 |", text)
+        self.assertNotIn("none named", text)
+        compat_table.check_public(text, sample)
+
+    def test_a_time_limit_end_says_whether_the_game_was_still_presenting(self) -> None:
+        """#3382: a game still presenting at the limit and one that stopped are separate rows,
+        each in plain words, never one 'still running' bucket."""
+        sample = manifest([
+            record("TEST71011", "Amber Gate", "BUILT", frames=40,
+                   failure="LAUNCH_TIMEOUT_PRESENTING"),
+            record("TEST71012", "Amber Gate Two", "BUILT", frames=40,
+                   failure="LAUNCH_TIMEOUT_PRESENTING"),
+            record("TEST71013", "Still Pond", "BUILT", frames=2,
+                   failure="LAUNCH_TIMEOUT_NO_NEW_FRAMES"),
+            record("TEST71014", "Still Pond Two", "BUILT", frames=0,
+                   failure="LAUNCH_TIMEOUT_NO_NEW_FRAMES"),
+        ])
+        summary = compat_table.summarize(sample)
+        causes = {(row["tier"], row["cause"]): row["discs"] for row in summary["causes"]}
+        self.assertEqual(causes, {
+            (compat_table.DRAWS_FRAMES, "LAUNCH_TIMEOUT_PRESENTING"): 2,
+            (compat_table.DRAWS_FRAMES, "LAUNCH_TIMEOUT_NO_NEW_FRAMES"): 1,
+            (compat_table.NO_FRAME, "LAUNCH_TIMEOUT_NO_NEW_FRAMES"): 1,
+        })
+        text = compat_table.render_markdown(summary, "2026-11-30")
+        self.assertIn("`LAUNCH_TIMEOUT_PRESENTING` (still presenting new frames when its first "
+                      "launch's time limit ended it) | 2 |", text)
+        self.assertIn("`LAUNCH_TIMEOUT_NO_NEW_FRAMES` (no new frame in the last 10 s of its first "
+                      "launch; the report names what the game's threads were waiting on) | 1 |", text)
+        compat_table.check_public(text, sample)
+
     def test_higher_tiers_say_not_measured_and_settings_are_named(self) -> None:
         block = compat_table.render_markdown(compat_table.summarize(SAMPLE), "2026-10-31")
         self.assertIn("| Reaches menus | not measured |", block)

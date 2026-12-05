@@ -39,7 +39,6 @@
 #include "nested_frames.h"
 #include "dispatch_table.h"   /* guest code-address table + primitives (issue #45) */
 #include "guest_interp.h"     /* executable-span interpreter floor (issue #116) */
-#include "title_config.h"     /* generic title-binding accessors; no title identity here */
 #include "strbuf.h"
 #include "flight_recorder.h"
 
@@ -214,6 +213,11 @@ static void dump_dispatch_trace(void) {
  * found (a masked divergence). Reads are counted only. */
 unsigned long g_oor_reads = 0, g_oor_writes = 0;
 void sr_oor(uint32_t a, uint32_t v, int store) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    fprintf(stderr, "LITE_GUEST_ADDRESS_OUT_OF_RANGE %s addr=0x%08" PRIx32 "\n",
+            store ? "store" : "load", a);
+    exit(EXIT_FAILURE);
+#endif
     static int logging = -1;
     if (logging < 0) logging = getenv("SR_OORLOG") ? 1 : 0;
     if (store) {
@@ -278,9 +282,17 @@ void sr_mem_init(void) {
                                          : (uint8_t *)calloc(SR_GUEST_ARENA_SIZE, 1);
         if (!arena) {
             fprintf(stderr, "sr_mem_init: out of memory\n");
+#ifdef SR_LITE_COMPACT_MEMORY
+            exit(EXIT_FAILURE);
+#else
             abort();
+#endif
         }
+#ifdef SR_LITE_COMPACT_MEMORY
+        g_mem = arena;
+#else
         g_mem = arena + SR_RAM_BASE;
+#endif
         g_sr_heap_watch = getenv("SR_HEAP_WATCH") ? 1 : 0;
         if (g_sr_heap_watch) {
             fprintf(stderr,
@@ -290,9 +302,16 @@ void sr_mem_init(void) {
 }
 
 bool sr_mem_adopt_arena(uint8_t *arena, size_t size) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* Shared launcher arenas use the flat physical layout. */
+    (void)arena;
+    (void)size;
+    return false;
+#else
     if (g_mem || !arena || size != SR_GUEST_ARENA_SIZE) return false;
     s_adopted_arena = arena;
     return true;
+#endif
 }
 
 static uint32_t g_loaded_end = 0;   /* highest guest address written by the loader */
@@ -316,7 +335,11 @@ static void sr_heap_reset(void);
 void sr_mem_reset(void) {
     sr_mem_init();
     /* g_mem points at guest RAM 0x08000000 inside the full physical arena. */
+#ifdef SR_LITE_COMPACT_MEMORY
+    memset(g_mem, 0, SR_GUEST_ARENA_SIZE);
+#else
     memset(g_mem - SR_RAM_BASE, 0, SR_GUEST_ARENA_SIZE);
+#endif
     /* The memset zeroed the newlib heap arena too, so its allocator metadata (bump
      * pointer, free list, header bits) now describes bytes that no longer exist. */
     sr_heap_reset();
@@ -335,6 +358,13 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
      * 0x0C000000. Reject anything that would write outside that space. */
     uint32_t end_vaddr = vaddr + len;
     if (len == 0u) return;
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (end_vaddr < vaddr || !sr_guest_span_writable(vaddr, len)) {
+        fprintf(stderr, "LITE_LOAD_SEGMENT_OUT_OF_RANGE addr=0x%08" PRIx32 " size=%" PRIu32 "\n",
+                vaddr, len);
+        exit(EXIT_FAILURE);
+    }
+#else
     /* u32 arithmetic overflow guard: vaddr + len must be >= vaddr for a well-formed seg */
     if (end_vaddr < vaddr) {
         fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " wraps the u32 range — refusing\n",
@@ -350,6 +380,7 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
                 vaddr, len, end_vaddr);
         abort();
     }
+#endif
     fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " SR_HOST=0x%p\n", vaddr, len, SR_HOST(vaddr));
     memcpy(SR_HOST(vaddr), data, len);
     if (vaddr + len > g_loaded_end) g_loaded_end = vaddr + len;
@@ -937,6 +968,12 @@ static void sr_heap_link_free_block(uint32_t hdr, uint32_t size, int clear_paylo
 }
 
 uint32_t sr_newlib_malloc(uint32_t size, uint32_t guest_ra) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* The retired host allocator's entire guest extent is above 32 MiB. */
+    fprintf(stderr, "LITE_HOST_HEAP_UNAVAILABLE size=%" PRIu32 " ra=0x%08" PRIx32 "\n",
+            size, guest_ra);
+    exit(EXIT_FAILURE);
+#endif
     static int trace_on = -1;
     if (trace_on < 0) trace_on = getenv("SR_ALLOC_TRACE") ? 1 : 0;
     if (size == 0u) size = 1u;
@@ -2998,36 +3035,6 @@ static int dispatch_try_with_boundary(
     if (s_displog < 0) s_displog = getenv("SR_DISPLOG") ? 1 : 0;
     if (s_displog)
         fprintf(stderr, "DISPATCH 0x%08" PRIx32 " from 0x%08" PRIx32 " (ra=0x%08" PRIx32 ")\n", target, s->pc, s->r[31]);
-
-    /* Configured dispatch aliases.
-     *
-     * A computed call can land on an address codegen never registered separately -- a
-     * tail call entering a callee past its prologue, for instance -- while the callee's
-     * real entry IS registered. Where a title's configuration names that pair, enter the
-     * registered body instead of falling through to a miss.
-     *
-     * This invents no behavior: it runs an ordinary registered function, and if the
-     * aliased body is not registered either, the call falls through to the normal miss
-     * path unchanged. An unconfigured build has no aliases, so every such address stays
-     * an ordinary miss. Placed after the exact-hook loop so runtime policy hooks keep
-     * before the lookup fixups so an aliased target reaches the same code the direct
-     * target would. */
-    {
-        uint32_t alias_target = 0u;
-        if (sr_title_config_dispatch_alias(target, &alias_target)) {
-            RecompFn aliased = sr_lookup(alias_target);
-            if (aliased) {
-                /* The aliased body is a registered body like any other: when the guest
-                 * has overwritten its bytes, run the live ones (TD-27, as below). */
-                if (sr_stale_block_is_stale(alias_target)) {
-                    sr_perf_interp_set_reason(SR_PERF_INTERP_STALE_BLOCK);
-                    return dispatch_run_interp(s, alias_target, call_boundary, drain);
-                }
-                dispatch_call_aot(aliased, s, alias_target, call_boundary, drain);
-                return dispatch_after_aot(s, call_boundary, drain);
-            }
-        }
-    }
 
     RecompFn fn = sr_lookup(target);
     /* PSP relocation base fallback: game vtable/data contain absolute code addresses

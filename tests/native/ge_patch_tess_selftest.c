@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
+
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 //
 // ge-patch-tess-selftest: finer Bezier and spline patches (#2053, ENHANCEMENT_CONTRACT.md 10.14)
 // on the production GE object's software renderer. Source-owned display lists run through

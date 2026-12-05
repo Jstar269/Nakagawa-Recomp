@@ -2368,7 +2368,12 @@ static uint32_t h_SynthReal(CpuState *s) {
                 # The net stack's thread and pool bookkeeping and adhoc discovery stop (offline).
                 "0x50647530": ("sceNetFreeThreadinfo", "0x80010086"),
                 "0xcc393e48": ("sceNetGetMallocStat", "0x80010086"),
+                "0x941b3877": ("sceNetAdhocDiscoverInitStart", "0x80010086"),
+                "0x52de1b97": ("sceNetAdhocDiscoverUpdate", "0x80010086"),
+                "0x944ddbc6": ("sceNetAdhocDiscoverGetStatus", "0x80010086"),
+                "0xa423a21b": ("sceNetAdhocDiscoverRequestSuspend", "0x80010086"),
                 "0xf7d13214": ("sceNetAdhocDiscoverStop", "0x80010086"),
+                "0xa2246614": ("sceNetAdhocDiscoverTerm", "0x80010086"),
                 "0x011f03c1": ("sceRtcGetAccumulativeTime", "0x80020002"),
                 "0x191cdeff": ("sceSslEnd", "0x80010086"),
                 "0x5963991b": ("sceNetApctlDelHandler", "0x80010086"),
@@ -4021,6 +4026,111 @@ class CensusTests(unittest.TestCase):
                 self.assertIn("PSP-HLE-IO-SEEK-002", limitation)
                 self.assertIn("flash0:/font/ltn0.pgf", limitation)
                 self.assertIn("async", limitation.lower())
+
+
+class _AnchorScanGuard:
+    """``re`` for the evidence-anchor check: records each anchored attempt, refuses any scan."""
+
+    escape = staticmethod(re.escape)
+    MULTILINE = re.MULTILINE
+
+    def __init__(self) -> None:
+        self.attempts: list[int] = []
+
+    def compile(self, source: str, flags: int = 0) -> _AnchorScanGuard._Pattern:
+        return self._Pattern(re.compile(source, flags), self.attempts)
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"the anchor check called re.{name}, which tries every position of the file")
+
+    class _Pattern:
+        def __init__(self, pattern: re.Pattern[str], attempts: list[int]) -> None:
+            self.pattern = pattern
+            self.attempts = attempts
+
+        def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
+            self.attempts.append(pos)
+            return self.pattern.match(text, pos)
+
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"the anchor check called Pattern.{name}, which tries every position")
+
+
+class EvidenceAnchorScanTests(unittest.TestCase):
+    """The evidence-anchor check answers as a search of the whole file would, without that search.
+
+    ``validate_meta`` checks about 500 cited anchors against the Makefile and the cited tests on
+    every ``build_manifest`` call. One ``re.search`` per name over the whole file, with a pattern
+    that opens with ``\\b`` or a multiline ``^``, tried every position: about 6 s of each call,
+    paid by every tool and test that builds the manifest.
+    """
+
+    # (file name, text, anchor, whether the file defines the anchor)
+    CASES = (
+        ("evidence.py", "def test_alpha(self):\n", "test_alpha", True),
+        ("evidence.py", "test_alpha", "test_alpha", True),
+        ("evidence.py", "def test_alphabet(self):\n", "test_alpha", False),
+        ("evidence.py", "def xtest_alpha(self):\n", "test_alpha", False),
+        ("evidence.py", "def _test_alpha(self):\n", "test_alpha", False),
+        ("evidence.py", "def étest_alpha(self):\n", "test_alpha", False),
+        ("evidence.py", "xtest_alpha test_alphas\ntest_alpha()\n", "test_alpha", True),
+        ("evidence.py", "xa-a-a\n", "a-a", True),
+        ("evidence.py", "class Cells:\n    def test_one(self): ...\n", "Cells.test_one", True),
+        ("evidence.py", "class Cells:\n    def test_two(self): ...\n", "Cells.test_one", False),
+        ("Makefile", "display-smoke-run: display-smoke\n", "display-smoke-run", True),
+        ("Makefile", "x := 1\ndisplay-smoke-run :\n", "display-smoke-run", True),
+        ("Makefile", "all: display-smoke-run\n", "display-smoke-run", False),
+        ("Makefile", "\tdisplay-smoke-run: x\n", "display-smoke-run", False),
+        ("Makefile", "display-smoke-run-renamed: x\n", "display-smoke-run", False),
+        ("Makefile", "# display-smoke-run: x\ndisplay-smoke-run:\n", "display-smoke-run", True),
+    )
+
+    def _cited(self, index: int, name: str, text: str) -> Path:
+        holder = tempfile.TemporaryDirectory(prefix="nk-anchor-scan-")
+        self.addCleanup(holder.cleanup)
+        path = Path(holder.name) / str(index) / name
+        path.parent.mkdir()
+        path.write_bytes(text.encode("utf-8"))
+        self.addCleanup(hle_manifest._EVIDENCE_FILE_CACHE.pop, path.resolve(), None)
+        return path
+
+    @staticmethod
+    def _searched(name: str, text: str, anchor: str) -> bool:
+        """The answer of one whole-file search per name, as the check gave it before."""
+        if name == "Makefile":
+            return re.search(rf"^{re.escape(anchor)}\s*:", text, re.MULTILINE) is not None
+        return all(re.search(rf"\b{re.escape(part)}\b", text) for part in anchor.split(".") if part)
+
+    def test_the_check_answers_as_a_whole_file_search(self) -> None:
+        for index, (name, text, anchor, defined) in enumerate(self.CASES):
+            with self.subTest(name=name, text=text, anchor=anchor):
+                self.assertEqual(self._searched(name, text, anchor), defined)
+                path = self._cited(index, name, text)
+                self.assertEqual(hle_manifest._evidence_anchor_present(path, anchor), defined)
+
+    def test_each_attempt_starts_where_the_cited_name_does(self) -> None:
+        """No whole-file scan: the pattern is tried only where the name starts, in file order."""
+        for index, (name, text, anchor, defined) in enumerate(self.CASES):
+            with self.subTest(name=name, text=text, anchor=anchor):
+                path = self._cited(index, name, text)
+                guard = _AnchorScanGuard()
+                with mock.patch.object(hle_manifest, "re", guard):
+                    self.assertEqual(hle_manifest._evidence_anchor_present(path, anchor), defined)
+                parts = [anchor] if name == "Makefile" else [part for part in anchor.split(".") if part]
+                starts = sorted({index for part in parts for index in _occurrences(text, part)})
+                self.assertTrue(set(guard.attempts) <= set(starts), guard.attempts)
+                self.assertEqual(len(guard.attempts), len(set(guard.attempts)), guard.attempts)
+        # The name's third occurrence is the first whole word: three attempts, at each start.
+        path = self._cited(len(self.CASES), "evidence.py", "xtest_alpha test_alphas\ntest_alpha()\n")
+        guard = _AnchorScanGuard()
+        with mock.patch.object(hle_manifest, "re", guard):
+            self.assertTrue(hle_manifest._evidence_anchor_present(path, "test_alpha"))
+        self.assertEqual(guard.attempts, [1, 12, 24])
+
+
+def _occurrences(text: str, literal: str) -> list[int]:
+    """Every index where ``literal`` starts in ``text``, overlapping ones included."""
+    return [index for index in range(len(text)) if text.startswith(literal, index)]
 
 
 if __name__ == "__main__":

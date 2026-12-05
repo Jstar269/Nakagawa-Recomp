@@ -971,6 +971,37 @@ admission) and builds the batch again with the others; when the refusal names no
 pull request and the rest wait for a later batch. A composed record that was pushed stays on private `main`
 if the batch later fails; it grants nothing a component did not already grant.
 
+### Pushing before admission
+
+A branch that adds a public path can be committed and pushed before the maintainer admits the path, so its pull
+request can open first. This is the maintainer's decision of 2026-12-01. The commit and push hooks run
+`tools/policy_sync.py` and `tools/publish_audit.py` with `--admission-pending-base origin/main`. A path is new when
+`merge-base(HEAD, origin/main)` does not carry it. For a new path, the findings that only say it is not admitted
+yet print as an `ADMISSION_PENDING` warning that names the path, and the hook passes. pre-commit shows a passing
+hook's output only when the hook sets `verbose: true`, so both hooks set it: the warning, and each hook's OK line,
+print on every `git commit`, `git push` and `python -m pre_commit run`. Those findings are:
+
+* `POLICY_UNCLASSIFIED`, and the `UNRESOLVED_PUBLIC` it causes: the profile does not list the path yet;
+* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet.
+
+Everything else still fails the hook:
+
+* any other finding of the path, such as a forbidden name, extension or format magic, a key, or a private local
+  path; the path's admission findings then fail with it;
+* `UNRESOLVED_PUBLIC` without `POLICY_UNCLASSIFIED`;
+* a name that `tools/policy_sync.py --apply` never adds on its own: fonts, binary and game formats, PGF/PGD, key,
+  secret and token names, and the oracle and private-input names;
+* a path the base already carries;
+* every finding, when the base cannot be read (no `origin/main`, or no history shared with it);
+* every finding, on a hosted runner (`GITHUB_ACTIONS=true`).
+
+Only local runs get the relief. Both tools ignore the option when `GITHUB_ACTIONS` is `true`, which GitHub Actions
+sets in every job, and print that every finding stays fatal. The hosted **Hygiene and security** job, a required
+check, runs the same hooks (`pre-commit run --all-files`), so it still fails a pull request that adds an unadmitted
+path until the admission. The hosted **Trusted provenance attestation** audits with `--committed-tree`, and a
+release audit with `--candidate-root`; both refuse the option, so the attestation stays red too and an unadmitted
+path cannot land. `make readiness` and `contrib-check` run both tools without it.
+
 ### V4 policy deltas
 
 A V4 policy-delta authority records only what a pull request changes in the profile. It binds each added path to

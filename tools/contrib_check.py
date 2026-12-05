@@ -159,6 +159,10 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         # intr_conformance.h IcProbe rows omit the trailing `skip` field on purpose.
         warnings=("-Wno-missing-field-initializers",),
     ),
+    "tests/native/nkstate_selftest.c": StrictUnit(
+        recipes=("nkstate-selftest",),
+        defines=("NK_NKSTATE_TEST_SEAMS",),
+    ),
     "tests/native/sched_selftest.c": StrictUnit(
         recipes=("sched-selftest-one",),
         defines=("SR_SCHED_LIVENESS_TEST",),
@@ -380,6 +384,10 @@ _SDK_HEADER_PREFIXES = {
 #: root with no directory.  A letter or digit must follow `psp`, so the
 #: project's own `psp_*` headers are never mistaken for the SDK.
 _PSPSDK_HEADER = re.compile(r"psp[a-z0-9]+(?:_[a-z0-9]+)*\.h")
+#: libctru's `3ds.h` and the headers under its `3ds/` folder.  Only the New 3DS
+#: units (`src/platform/n3ds/`) include them, and only devkitARM builds those
+#: (`make -f mk/lite_3ds.mk lite-3ds`), so the host compile never finds them.
+_LIBCTRU_HEADER = re.compile(r"3ds(?:/[a-z0-9_]+)*\.h")
 
 #: A shared tool is exercised by more than the module named after it.  These
 #: extra modules are the ones whose failures the hosted Python gate attributes
@@ -868,12 +876,40 @@ def _tools_data_tests_for_paths(paths: list[str], root: Path | None = None) -> s
     return modules
 
 
+def _doc_reader_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
+    """Select ``tools/test_*.py`` modules that name a changed document's file name (#3361).
+
+    Hosted CI runs the Python suite for a document (``ci_paths._is_docs``) whose file name a
+    tools module names (``ci_paths._is_test_read_doc``).  This selects the test modules among
+    those readers with the same whole-name match (``ci_paths._names_file``) over the same
+    readers (``ci_paths._DOCS_READER_EXCLUDED`` left out), so like hosted routing it errs
+    toward selecting.  A ``tools/`` data file and a file under ``SOURCE_TEST_ROOTS`` are left
+    to the path-exact reader scans of ``_tools_data_tests_for_paths`` and
+    ``_source_tests_for_paths``, whose exclusions hold for them."""
+    active_root = ROOT if root is None else root
+    names = {
+        PurePosixPath(path).name
+        for path in (_normalise_repo_path(raw) for raw in paths)
+        if ci_paths._is_docs(path) and not _is_tools_data(path)
+        and not path.startswith(SOURCE_TEST_ROOTS)
+    }
+    if not names:
+        return set()
+    return {
+        module_name
+        for module_name, module_path, text in _test_module_texts(active_root)
+        if f"tools/{module_path.name}" not in ci_paths._DOCS_READER_EXCLUDED
+        and any(ci_paths._names_file(text, name) for name in names)
+    }
+
+
 def python_test_modules(paths: list[str]) -> list[str]:
     """Map changed ``tools/``, ``src/``, and ``tests/native/`` paths onto covering test modules.
 
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
-    that name it, as hosted CI runs the Python job for it.  ``README.md`` and ``docs/images/``
-    route as documentation, so ``DOC_TESTS`` selects their test module (#3351)."""
+    that name it, as hosted CI runs the Python job for it.  A changed document selects the
+    test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
+    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351)."""
     modules: set[str] = set()
     for raw_path in paths:
         path = _normalise_repo_path(raw_path)
@@ -894,6 +930,7 @@ def python_test_modules(paths: list[str]) -> list[str]:
             modules.add(f"tools.test_{name[:-3]}")
     modules.update(_source_tests_for_paths(paths, ROOT))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
+    modules.update(_doc_reader_tests_for_paths(paths, ROOT))
     return sorted(modules)
 
 
@@ -1004,7 +1041,15 @@ def _unit_jobs() -> int:
 
 
 def _module_weight(module: str, data: ci_test_shards.WeightData) -> float:
-    return data.weights.get(module.rsplit(".", 1)[-1], data.default_seconds)
+    """A module's measured seconds.  A module the data lists under ``split`` has no module-level
+    weight, only ``MODULE.CLASS`` weights, and a local run runs it whole in one process, so it
+    weighs the sum of its class weights (#3374)."""
+    name = module.rsplit(".", 1)[-1]
+    if name in data.split:
+        classes = [seconds for unit, seconds in data.weights.items()
+                   if unit != name and ci_test_shards.unit_module(unit) == name]
+        return sum(classes) if classes else data.default_seconds
+    return data.weights.get(name, data.default_seconds)
 
 
 def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs: int) -> tuple[
@@ -1032,7 +1077,9 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
             parallel.append(batch(shared))
         else:
             by_name = {module.rsplit(".", 1)[-1]: module for module in shared}
-            unseparated = ci_test_shards.WeightData(data.default_seconds, data.weights, ())
+            # Whole modules, each at its own weight (a split module's is the sum of its classes).
+            whole = {name: _module_weight(module, data) for name, module in by_name.items()}
+            unseparated = ci_test_shards.WeightData(data.default_seconds, whole, ())
             plan = ci_test_shards.plan_shards(list(by_name), unseparated, count)
             parallel.extend(batch([by_name[name] for name in shard]) for shard in plan.shards if shard)
     alone = (batch(exclusive),) if exclusive else ()
@@ -1467,6 +1514,8 @@ def _missing_sdk(output: str) -> str | None:
             return f"{sdk} ({header}) is not installed"
     if _PSPSDK_HEADER.fullmatch(header):
         return f"the PSPSDK ({header}) is not installed"
+    if _LIBCTRU_HEADER.fullmatch(header):
+        return f"libctru ({header}) is not installed"
     return None
 
 

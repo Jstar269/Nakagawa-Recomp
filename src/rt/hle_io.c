@@ -11,6 +11,7 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
 
 typedef struct HleDevctlRefusal {
@@ -109,7 +110,9 @@ char *sr_utf8_join_alloc(const char *left, const char *right, char separator) {
 static char *host_dir_path_alloc(const char *guest) {
     if (!guest) return NULL;
     const char *root = sr_ms0_root();
+#ifndef SR_CD_BACKEND_3DS
     if (!sr_ensure_directory_utf8(root)) return NULL;
+#endif
     size_t root_len = strlen(root), guest_len = strlen(guest);
     if (root_len > SIZE_MAX - 2u || guest_len > SIZE_MAX - root_len - 2u) return NULL;
     size_t cap = root_len + guest_len + 2u;
@@ -529,9 +532,17 @@ static uint32_t io_read_payload(CpuState *s) {
     if (f->pgd) {
         /* Decrypt-on-read: f->off/f->size are the logical (decrypted) view; the
          * ciphertext is read from f->host at physical block offsets by pgd.c. */
-        if (f->off >= f->size) return 0;
-        if (f->off + count > f->size) count = f->size - f->off;
+        if (f->off >= f->size || count == 0u) return 0u;
+        /* #3428: the clamp subtracts so a large count cannot wrap past it, the whole guest
+         * destination is checked before any byte is written, and a backend that reports
+         * block size 0 is a named I/O error, never a division by zero. */
+        if (count > f->size - f->off) count = f->size - f->off;
+        if (!sr_guest_span_writable_any_view(dst, count)) return 0x80010016u;
         uint32_t bs = sr_pgd_block_size(f->pgd), done = 0;
+        if (bs == 0u) {
+            fprintf(stderr, "sceIoRead: PGD backend reports block size 0 for fd=%u\n", fd);
+            return 0x80010005u;
+        }
         while (done < count) {
             uint32_t L = f->off + done, bidx = L / bs, boff = L % bs;
             const uint8_t *blk = sr_pgd_block(f->pgd, f->host, bidx);
@@ -954,7 +965,7 @@ static uint32_t vfs_overlay_initial_find_error(unsigned long error, int *found) 
     }
     return 0x80010005u; /* SCE_KERNEL_ERROR_ERRNO_IO */
 }
-#else
+#elif defined(SR_CD_BACKEND_POSIX_AT)
 /* The POSIX overlay listing. The directory is reached through the contained seam's
  * descriptor walk from the bound Memory Stick root, the walk every POSIX ms0: open
  * already takes: each component is opened with O_NOFOLLOW, so a link on the way is
@@ -1172,8 +1183,11 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                 free(configured_fs);
             }
         }
-#else
+#elif defined(SR_CD_BACKEND_POSIX_AT)
         rc = vfs_overlay_merge_dir_posix(guest_path, list, found);
+#else
+        fprintf(stderr, "sceIoDopen: %s\n", sr_cd_backend_name());
+        rc = sr_cd_psp_error(SR_CD_UNSUPPORTED_HOST);
 #endif
     }
     free(pattern);
@@ -2059,6 +2073,7 @@ static uint32_t ms0_parent_contained_check(const char *hp, const wchar_t *canoni
  * with EINVAL (0x80010016). */
 #ifdef _WIN32
 static uint32_t h_IoRename(CpuState *s) {
+    sr_savestate_user_write("sceIoRename");
     char oldpath[256], newpath[256];
     uint32_t path_rc = io_guest_path(A0, oldpath, sizeof(oldpath));
     if (path_rc == 0u) path_rc = io_guest_path(A1, newpath, sizeof(newpath));
@@ -2133,6 +2148,7 @@ static uint32_t h_IoRename(CpuState *s) {
  * created (PSP mkdir does not create parents). */
 #ifdef _WIN32
 static uint32_t h_IoMkdir(CpuState *s) {
+    sr_savestate_user_write("sceIoMkdir");
     char path[256];
     uint32_t path_rc = io_guest_path(A0, path, sizeof(path));
     if (path_rc != 0u)
@@ -2174,6 +2190,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
 
 #ifndef _WIN32
 static uint32_t h_IoRename(CpuState *s) {
+    sr_savestate_user_write("sceIoRename");
     char old_guest[256], new_guest[256];
     char old_rel[SR_CD_REL_MAX], new_rel[SR_CD_REL_MAX];
     uint32_t path_rc = io_guest_path(A0, old_guest, sizeof(old_guest));
@@ -2198,6 +2215,7 @@ static uint32_t h_IoRename(CpuState *s) {
 }
 
 static uint32_t h_IoMkdir(CpuState *s) {
+    sr_savestate_user_write("sceIoMkdir");
     char guest[256], rel[SR_CD_REL_MAX];
     uint32_t path_rc = io_guest_path(A0, guest, sizeof(guest));
     if (path_rc != 0u)
@@ -2221,6 +2239,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
  * missing -> ENOENT; directory -> EISDIR; delete failure -> EIO. */
 #ifdef _WIN32
 static uint32_t h_IoRemove(CpuState *s) {
+    sr_savestate_user_write("sceIoRemove");
     char path[256];
     uint32_t path_rc = io_guest_path(A0, path, sizeof(path));
     if (path_rc != 0u)
@@ -2258,6 +2277,7 @@ static uint32_t h_IoRemove(CpuState *s) {
 
 #ifndef _WIN32
 static uint32_t h_IoRemove(CpuState *s) {
+    sr_savestate_user_write("sceIoRemove");
     char guest[256], rel[SR_CD_REL_MAX];
     uint32_t path_rc = io_guest_path(A0, guest, sizeof(guest));
     if (path_rc != 0u)
@@ -2277,6 +2297,7 @@ static uint32_t h_IoRemove(CpuState *s) {
 #endif /* !_WIN32 */
 
 static uint32_t h_IoRmdir(CpuState *s) {
+    sr_savestate_user_write("sceIoRmdir");
     char guest[512], rel[SR_CD_REL_MAX];
     uint32_t rc = io_guest_path(A0, guest, sizeof(guest));
     if (rc != 0u) return rc;
@@ -2315,6 +2336,7 @@ static uint32_t h_IoChdir(CpuState *s) {
 #define IO_MODE_DIRECTORY 0x00001000u
 
 static uint32_t h_IoChstat(CpuState *s) {
+    sr_savestate_user_write("sceIoChstat");
     char guest[512], rel[SR_CD_REL_MAX];
     uint32_t rc = io_guest_path(A0, guest, sizeof(guest));
     if (rc != 0u) return rc;
@@ -2394,6 +2416,25 @@ uint32_t sr_hle_test_io_set_async_callback(CpuState *s) {
 uint32_t sr_hle_test_io_rename(CpuState *s) { return h_IoRename(s); }
 uint32_t sr_hle_test_io_mkdir(CpuState *s) { return h_IoMkdir(s); }
 uint32_t sr_hle_test_io_remove(CpuState *s) { return h_IoRemove(s); }
+/* #3428: give an open file a PGD view so sceIoRead takes the decrypt-on-read branch. The
+ * handle is a sentinel, valid only with the fail-closed backend (pgd_unavailable.c), which
+ * never dereferences it and reports block size 0; the seam refuses under any other backend.
+ * Detach (attach = 0) before the descriptor closes. Returns 1 when the view changed. */
+int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off) {
+    static unsigned char sentinel;
+    uint32_t fd = hle_io_guest_fd(guest_fd);
+    if (!hle_fd_is_file(fd)) return 0;
+    Fd *f = &s_fds[fd];
+    if (!attach) {
+        f->pgd = NULL;
+        return 1;
+    }
+    if (strcmp(sr_pgd_keys_path(), "PGD backend excluded") != 0) return 0;
+    f->pgd = (SrPgd *)(void *)&sentinel;
+    f->size = size;
+    f->off = off;
+    return 1;
+}
 #endif
 /* A regular file in the data-file shape: mode 0x2124 (regular, r-x), attr 0x0005, the size, and
  * st_private[0] (+0x40) the physical UMD start LBN of a disc file, 0 for a host-backed one. */
@@ -2464,7 +2505,7 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     free(wh);
     free(hp);
     return found;
-#else
+#elif defined(SR_CD_BACKEND_POSIX_AT)
     /* Descriptor-relative, as sceIoDopen: every directory on the way is opened with
      * O_NOFOLLOW from the bound root, and the leaf is read with AT_SYMLINK_NOFOLLOW. */
     char trimmed[SR_CD_REL_MAX + 16u], rel[SR_CD_REL_MAX], parent[SR_CD_REL_MAX];
@@ -2507,6 +2548,13 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     *is_dir = S_ISDIR(info.st_mode);
     *size = S_ISREG(info.st_mode) ? (uint64_t)info.st_size : 0u;
     return 1;
+#else
+    (void)is_dir;
+    (void)size;
+    if (sr_ms0_classify(path, NULL) != SR_MS0_OWNED) return 0;
+    fprintf(stderr, "sceIoGetstat: %s\n", sr_cd_backend_name());
+    *error = sr_cd_psp_error(SR_CD_UNSUPPORTED_HOST);
+    return -1;
 #endif
 }
 

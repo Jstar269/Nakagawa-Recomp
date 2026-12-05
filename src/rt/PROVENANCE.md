@@ -172,7 +172,7 @@ Each header carries the sal063 derivation line, the Nakagawa modification line a
 | `rt/hle_rtc.c` | sal063 `da17b0e`, via `hle.c` | derived-translated | unknown (inherited via sal063 `da17b0e`) | not in the sal063 tree. sceRtc domain. Extracted from hle.c in fe07df165 (#307); its body names no PPSSPP source file; the PPSSPP lines are hle.c's. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-11; PPSSPP derivation line; PPSSPP copyright line | 1 |
 | `rt/hle_system.c` | sal063 `da17b0e`, via `hle.c` | derived-translated | unknown (inherited via sal063 `da17b0e`) | not in the sal063 tree. sceReg and sceOpenPSID domain. Extracted from hle.c in fe07df165 (#307); its body names no PPSSPP source file; the PPSSPP lines are hle.c's. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-11; PPSSPP derivation line; PPSSPP copyright line | 1 |
 | `rt/hle_umd.c` | sal063 `da17b0e`, via `hle.c` | derived-translated | unknown (inherited via sal063 `da17b0e`) | not in the sal063 tree. sceUmd domain. Extracted from hle.c in fe07df165 (#307); body cites PPSSPP `Core/HLE/sceUmd.cpp`. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-11; PPSSPP derivation line; PPSSPP copyright line | 1 |
-| `rt/hle_utility.c` | sal063 `da17b0e`, via `hle.c` | derived-translated | unknown (inherited via sal063 `da17b0e`) | not in the sal063 tree. sceUtility and sceImpose domain. Extracted from hle.c in fe07df165 (#307); body cites PPSSPP `Core/HLE/sceImpose.cpp`, `Core/HLE/sceUtility.cpp`. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-11; PPSSPP derivation line; PPSSPP copyright line | 1 |
+| `rt/hle_utility.c` | sal063 `da17b0e`, via `hle.c` | derived-translated | unknown (inherited via sal063 `da17b0e`) | not in the sal063 tree. sceUtility and sceImpose domain. Extracted from hle.c in fe07df165 (#307); body cites PPSSPP `Core/HLE/sceImpose.cpp`, `Core/HLE/sceUtility.cpp`, and, for the network dialog's ad hoc actions (#3365, PPSSPP-derived, not PSP-measured), `Core/Dialog/PSPNetconfDialog.cpp` at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6`. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-11; PPSSPP derivation line; PPSSPP copyright line | 1 |
 | `rt/mpeg.c` | sal063 `da17b0e` | derived-translated | `Core/HLE/sceMpeg.cpp` at `4e109dd6ae34cbcb39751bb7647d345569700161` per sal063 (see Pins); other inputs unknown | vs sal063 base blob `573cc4e76387`: +755/-83 lines (532 -> 1204). sceMpeg/PSMF port. Header: a faithful port of PPSSPP's sceMpeg control flow. Source `Core/HLE/sceMpeg.cpp`. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-10; PPSSPP derivation line; PPSSPP copyright line | 14 |
 | `rt/recomp.c` | sal063 `da17b0e` | derived-translated | unknown (inherited via sal063 `da17b0e`) | vs sal063 base blob `3e4420d0a211`: +2307/-271 lines (503 -> 2539). CPU core runtime and VFPU prefix/transcendental kernels. SAL063_CREDITS names `Core/MIPS/MIPS.cpp` and PPSSPP's VFPU kernels. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-10; PPSSPP derivation line; PPSSPP copyright line | 32 |
 | `rt/recomp.h` | sal063 `da17b0e` | derived-translated | unknown (inherited via sal063 `da17b0e`) | vs sal063 base blob `c13d993dfa94`: +1466/-51 lines (211 -> 1626). `CpuState` layout and semantics. SAL063_CREDITS names `Core/MIPS/MIPS*`. | SPDX GPL-2.0-or-later; psp-recomp authors copyright; Nakagawa Recomp authors copyright; sal063 derivation line; Nakagawa modification line 2026-08-11; PPSSPP derivation line; PPSSPP copyright line | 51 |
@@ -315,3 +315,76 @@ Created in this repository. The code moved out of a sal063-lineage file, so the 
   any file. No similarity analysis was run.
 - Regenerate the per-file numbers by repeating the steps above; the narrative
   columns need a person to re-read the headers.
+
+## pataport: the in-window message dialog and what is adapted from it (#3389)
+
+[pataport](https://github.com/AlessioGiacobbe/pataport) is a port built on Nakagawa Recomp, licensed
+GPL-3.0-or-later (its `LICENSE`, its README badge and the SPDX line of each file below). Nothing here has sal063
+or PPSSPP lineage. Authors, from pataport's history at the pin: Danilo Civati (CDanilo25) alone wrote the three
+imported files and the changes to `gui.c`, `hle_route.c`, `recomp.h`, `sched.c` and the `Makefile` (commit
+`ca70c962263fb37ad25649112a7a5fa1e0c0d3c8`, 2026-11-04, "msgdialog: draw the PSP message dialog in the game
+window", whose message carries `Assisted-by: ZCode (GLM-5.3-Flash)`, the only commit that touches those three
+files); in `hle_utility.c` the dialog flow is his and the 512-byte bound on the message is Alessio Giacobbe's
+(AlessioGiacobbe; commit `8c47d59a93d52e25e4611635311ae8b0e7428bd5`, "msgdialog: read the message only within its
+512-byte field"). pataport is Alessio Giacobbe's repository. The pin for everything below is `8c47d59a`. The imported files' headers read "Copyright (C) 2026 the Nakagawa Recomp authors", as
+upstream wrote them; the notices are kept unchanged, and this manifest and `CREDITS.md` record that the files are
+pataport's work.
+
+### Files
+
+| File | Kind | Upstream file | Upstream blob | SHA-256 in this tree |
+| --- | --- | --- | --- | --- |
+| `msgdialog_overlay.c` | imported byte-identical | `src/rt/msgdialog_overlay.c` | `7ec30b125f1064d09ed608a8f0bcd1974d09ae37` | `786f1d2772fd4fe33ce06668785890beca6ebda088e7b1e34c287353ae378cce` |
+| `msgdialog_overlay.h` | imported byte-identical | `src/rt/msgdialog_overlay.h` | `1ffeae84e38e74e252f3bf7ae5dd6304ef0788a4` | `92b813023cd02c9a97e41978f92c2cc47401ab29ddf8c4215dd621b803b7a8fd` |
+| `../../tests/native/msgdialog_overlay_selftest.c` | imported byte-identical | `tests/native/msgdialog_overlay_selftest.c` | `bd468542d78560ff465bf743c8dc9922dcbc8b6f` | `767f5967ba99fbc0c51556e4d7ce5b26cd3f6bdf6285bf8b8b915e887f4c6745` |
+| `dialog_ui.c` | adapted + LOCAL DELTA: a new file. From upstream: the instance and session structure (reset, open, press, pad; a session returned to idle with its held pad state kept) and `savelist_overlay_pad`'s button table and rising-edge line, which follow `msgdialog_overlay_pad`. New here: the save list's rows, cursor and questions, one press per pad sample and the cancel rule. Its header carries the modification note. | `src/rt/msgdialog_overlay.c` | `7ec30b125f1064d09ed608a8f0bcd1974d09ae37` | not pinned: the file changes with the project |
+| `dialog_ui.h` | adapted + LOCAL DELTA: a new file. From upstream: the shape and names of the instance API and the session API (open request, poll, abandon, active, view) and the held-pad rule. New here: every save-list type and rule, and the policy (`dialog_ui_wanted`). Its header carries the modification note. | `src/rt/msgdialog_overlay.h` | `1ffeae84e38e74e252f3bf7ae5dd6304ef0788a4` | not pinned: the file changes with the project |
+| `../../tests/native/dialog_ui_selftest.c` | adapted + LOCAL DELTA: a new file. From upstream: the `CHECK` macro, the check and failure counters and the `units()` helper. New here: every case. Its header carries the modification note. | `tests/native/msgdialog_overlay_selftest.c` | `bd468542d78560ff465bf743c8dc9922dcbc8b6f` | not pinned: the file changes with the project |
+
+### Hunks adapted into existing files
+
+Each file keeps the record it already has. The hunks in `hle_utility.c`, `hle_route.c`, `gui.c` and
+`mk/selftests.mk` name pataport in a comment where they stand; the lines in `recomp.h` and `sched.c` are recorded
+here only.
+
+| File | Kind | Upstream file | What is adapted |
+| --- | --- | --- | --- |
+| `hle_utility.c` | copied and adapted hunks | `src/rt/hle_utility.c` | Copied, calls renamed (Danilo Civati): in `utility_dialog_update`, the `msg_poll` branch and the poll block under it, by which a message dialog the window shows stays RUNNING and each Update polls the answer. Adapted (Danilo Civati): closing an open request on Abort and ShutdownStart, and the shape of `msg_dialog_open_session`. Adapted (Alessio Giacobbe): the message's bound to its field `[+0x3c, +0x23c)`. Not taken: upstream's UTF-16 message reader and its scripted answers (`SR_MSGDIALOG_SCRIPT`, `SR_MSGDIALOG_TEXT`); the reader here is new. |
+| `hle_route.c` | adapted hunk | `src/rt/hle_route.c` | Danilo Civati: in `sr_ctrl_sample`, the open dialog takes the pad beside the keyboard, and a sample it took counts as read. |
+| `gui.c` | copied and adapted hunks | `src/rt/gui.c` | Copied, calls renamed (Danilo Civati): in `sr_gui_feed_keyboard`, the dialog's key-routing switch (arrows, Enter, Esc, typed X and Z). Adapted (Danilo Civati): the text claim, and the refusal line in `gui_pause_busy_reason`. Not taken: upstream's CPU-path painting. |
+| `recomp.h` | copied line | `src/rt/recomp.h` | Danilo Civati: `SR_PAUSE_REFUSED_DIALOG` in `SrPauseVerdict`. |
+| `sched.c` | copied lines | `src/rt/sched.c` | Danilo Civati: the `"dialog"` reason name and the pass-through of `SR_PAUSE_REFUSED_DIALOG`. |
+| `../../mk/selftests.mk` | adapted hunk | `Makefile` | Danilo Civati: the `msgdialog-overlay-selftest` target, its recipe and its comment. |
+
+Not imported: pataport's painter (`src/rt/msgdialog_overlay_paint.c`, `.h`) and its selftest, which were not read
+for this work. The dialog is drawn by the in-game UI pass instead (`gpu_sdl3vk/ace_ui.c`, written against this
+tree's own keyboard and notice layouts), so `msgdialog_overlay.h`'s sentence about a painter that marks non-Latin
+text with `?` describes pataport, not this tree. The savedata list's rows and choice in `savedata.c` and the
+drawing in `gpu_sdl3vk/ace_ui.c` have no pataport source. The overwrite and delete questions follow an idea named in
+issue #3389 from another port, whose code was not read.
+
+### What backs each behaviour
+
+Statements about a PSP in the imported header ("as on a PSP") are pataport's and are not measurements of this
+project.
+
+| Behaviour | Backed by |
+| --- | --- |
+| Block layout: mode `+0x34` (error is 0), errorValue `+0x38`, `char message[512]` at `+0x3c`, options `+0x23c` (Yes/No `0x10`, default No `0x100`), buttonPressed `+0x240` (Yes 1, No 2) | Public SDK header: PSPSDK `psputility_msgdialog.h` |
+| The 572, 580 and 708-byte block versions; a visible dialog reports status 2 until it ends; Abort | Recorded on a PSP by pspautotests (`tests/utility/dialog/sizes.expected`, `tests/utility/msgdialog/abort.expected`), as `hle_utility.c` already cites |
+| The dialog waits for a person instead of answering at once | A project choice for an interactive window; the answer given at once stays for every run nobody watches |
+| The message bytes are read as UTF-8 | A project choice, UNMEASURED: the SDK says only `char` |
+| A list whose parameter block or `saveNameList` the game rewrites while it is open finishes cancelled; a list dialog with no `saveNameList` shows `saveName`'s save as its one row | A project choice, UNMEASURED: what a PSP does in either case is not known |
+| Circle answers No on a yes/no dialog and does nothing on an OK dialog; an error dialog shows `Game error 0x...` | A project choice taken with the pataport import, UNMEASURED; the SDK also names a BACK answer (3) that is never written |
+| Option bit `0x80` on a 708-byte block takes Circle away | PPSSPP alone: a second-tier cell, PPSSPP-derived, not PSP-measured (below) |
+| The savedata list's rows and focus row | Unchanged: as `savedata.c` already documents (PPSSPP as the behaviour reference, UNMEASURED) |
+
+The second-tier cell (`docs/ARCHITECTURE.md`, "Current execution contract"): PPSSPP
+`https://github.com/hrydgard/ppsspp`, revision `9e430c9729d2c0db6aeb0563d662a6f2c5a7a209`, `Core/Dialog/PSPMsgDialog.cpp`
+(blob `faeec5d1f1875cf14c1119cff23f2e3fa357ca2c`), `PSPMsgDialog::Init`, and `Core/Dialog/PSPMsgDialog.h` (blob
+`374116a42ab238baf4d3315764da89d1eeb3119a`), `SCE_UTILITY_MSGDIALOG_OPTION_NOCANCEL` and
+`SCE_UTILITY_MSGDIALOG_SIZE_V3`. Only the bit's meaning and its 708-byte condition are taken; no PPSSPP code is
+copied. It is labelled `PPSSPP-derived, not PSP-measured` in `hle_utility.c` (`msg_dialog_open_session`), logs its
+first use once per run, and has a production-path regression in `tests/native/hle_thread_selftest.c`
+(`test_msg_dialog_in_window`, case 3). No PSP measurement covers it; the PSP-HLE-UTILITY-DIALOG-001 captures
+(issue #1386) concern dialog status and timing, not this option. A PSP measurement of the same scope supersedes it.

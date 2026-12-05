@@ -102,7 +102,9 @@ class TestRouting(unittest.TestCase):
     def test_a_deleted_file_is_not_handed_to_a_gate_that_opens_it(self) -> None:
         """Failing-before: a file the branch deleted went to ruff (E902), unittest (an import error) and
         markdownlint, so a valid deletion failed contrib-check."""
-        deleted = ["docs/no_such_page.md", "tools/no_such_tool.py", "tools/test_no_such_tool.py"]
+        # The page name is split so that no test module names it: a module naming a changed
+        # document is one of its readers and is selected (#3361).
+        deleted = ["docs/no_such_page" + ".md", "tools/no_such_tool.py", "tools/test_no_such_tool.py"]
         gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
         with mock.patch.object(contrib_check, "changed_paths", return_value=deleted), \
                 mock.patch.object(contrib_check, "ruff_gate", return_value=gate) as ruff, \
@@ -162,10 +164,51 @@ class TestRouting(unittest.TestCase):
         for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card-2.png"):
             with self.subTest(path=path):
                 self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
-        # The match has edges: other READMEs, other docs and a sibling directory do not select it.
-        for path in ("docs/SETUP.md", "tools/README.md", "docs/README.md", "docs/images-old/x.png"):
+        # The match has edges: tools/README.md, other docs and a sibling directory do not select it.
+        # (docs/README.md does: the module names the file name README.md, see #3361.)
+        for path in ("docs/SETUP.md", "tools/README.md", "docs/images-old/x.png"):
             with self.subTest(refused=path):
                 self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
+
+    def test_a_document_change_selects_the_tests_that_read_it(self) -> None:
+        """Failing-before (#3361): hosted CI runs the Python suite for a document a tools
+        module names (``ci_paths._is_test_read_doc``), but ``python_test_modules`` selected
+        nothing for these, so an edit that broke their readers passed contrib-check."""
+        readers = {
+            "docs/COMPATIBILITY.md": "tools.test_compat_table",
+            "docs/ANDROID_DEVELOPMENT.md": "tools.test_android_build",
+            "docs/SETUP.md": "tools.test_build_truth",
+            "docs/STATUS.md": "tools.test_audit_public_issue_links",
+        }
+        for path, module in readers.items():
+            with self.subTest(path=path):
+                self.assertEqual(contrib_check.ci_paths.classify([path])["run_python"], "true")
+                self.assertIn(module, contrib_check.python_test_modules([path]))
+
+    def test_synthetic_root_selects_the_tests_that_name_a_document(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / "tools").mkdir(parents=True)
+            (fake_root / "tools" / "test_guide_reader.py").write_text(
+                'from pathlib import Path\n'
+                'GUIDE = Path(__file__).resolve().parents[1] / "docs" / "GUIDE.md"\n',
+                encoding="utf-8",
+            )
+            # Names OLD_GUIDE.md and GUIDE.mdx only: neither is the file name GUIDE.md.
+            (fake_root / "tools" / "test_other_reader.py").write_text(
+                'NAMES = ("docs/OLD_GUIDE.md", "GUIDE.mdx")\n', encoding="utf-8",
+            )
+            # The hosted classifier's own tests name documents as synthetic inputs only.
+            (fake_root / "tools" / "test_ci_paths.py").write_text(
+                'PATHS = ("docs/GUIDE.md",)\n', encoding="utf-8",
+            )
+            with mock.patch.object(contrib_check, "ROOT", fake_root):
+                for path in ("docs/GUIDE.md", "GUIDE.md", ".\\docs\\GUIDE.md"):
+                    with self.subTest(path=path):
+                        self.assertEqual(contrib_check.python_test_modules([path]), ["tools.test_guide_reader"])
+                # A document no module names, and a non-document of the same name, select nothing.
+                self.assertEqual(contrib_check.python_test_modules(["docs/UNREAD.md"]), [])
+                self.assertEqual(contrib_check.python_test_modules(["mk/GUIDE.md.in"]), [])
 
     def test_synthetic_root_selects_the_readers_of_a_tools_data_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,7 +247,9 @@ class TestRouting(unittest.TestCase):
 
     def test_documentation_and_build_files_select_no_python_module(self) -> None:
         self.assertEqual(
-            contrib_check.python_test_modules(["CONTRIBUTING.md", "Makefile", "mk/build_common.mk"]),
+            # A document no tools module names; its name is split so that this module does
+            # not name it either (#3361 selects the readers of a named one).
+            contrib_check.python_test_modules(["ACCESSIBILITY" + ".md", "Makefile", "mk/build_common.mk"]),
             [],
         )
 
@@ -1276,6 +1321,38 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         separated = {f"tools.{name}" for group in data.separate for name in group}
         self.assertEqual(set(alone[0].modules), separated & set(modules))
 
+    def test_a_split_module_weighs_the_sum_of_its_class_weights(self) -> None:
+        """#3374 review: ``test_production_smoke`` is listed under ``split`` and has only
+        ``MODULE.CLASS`` weights.  Failing before: the gate looked up a module-level weight, found
+        none and used the 0.5 s default, so the module's limit fell from 6 times its measured
+        seconds to the 1800 s floor, and the lane planner packed it as a 0.5 s module."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        self.assertIn("test_production_smoke", data.split)
+        measured = sum(seconds for unit, seconds in data.weights.items()
+                       if unit.startswith("test_production_smoke."))
+        self.assertGreater(6 * measured, contrib_check.UNIT_MIN_TIMEOUT)
+        module = "tools.test_production_smoke"
+        self.assertAlmostEqual(contrib_check._module_weight(module, data), measured, places=2)
+        parallel, alone = contrib_check.plan_unit_batches([module], data, 1)
+        self.assertEqual(alone, ())
+        self.assertGreaterEqual(parallel[0].limits[0], 6 * measured,
+                                f"local limit {parallel[0].limits[0]} s for {measured} measured s")
+        # Beside two unmeasured modules it is the heavy one and takes a lane of its own.
+        light = ["tools.test_unmeasured_a", "tools.test_unmeasured_b"]
+        parallel, _alone = contrib_check.plan_unit_batches([module, *light], data, 2)
+        self.assertIn((module,), [lane.modules for lane in parallel], parallel)
+
+    def test_every_split_module_has_class_weights(self) -> None:
+        """A split module has no module-level weight, so with no ``MODULE.CLASS`` weight either the
+        gate would give it the default seconds and the floor limit, whatever it costs (#3374)."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        for name in data.split:
+            with self.subTest(module=name):
+                self.assertNotIn(name, data.weights)
+                classes = [unit for unit in data.weights
+                           if unit != name and contrib_check.ci_test_shards.unit_module(unit) == name]
+                self.assertTrue(classes, f"{name} is listed under split but has no MODULE.CLASS weight")
+
 
 class TestStrictCompileIncludePath(unittest.TestCase):
     """A `tests/native` unit may include a `src/player` header by bare name.
@@ -1906,8 +1983,30 @@ class TestStrictCompileUnavailableInputs(unittest.TestCase):
         )
         self.assertEqual(gate.status, contrib_check.FAIL)
 
+    def test_a_missing_libctru_header_is_a_skip_with_its_reason_never_a_fail(self) -> None:
+        for header in ("3ds.h", "3ds/types.h", "3ds/services/hid.h"):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(
+                    "src/platform/n3ds/lite_present.c",
+                    f"src/platform/n3ds/lite_present.c:3:10: fatal error: {header}: "
+                    "No such file or directory\ncompilation terminated.",
+                )
+                self.assertEqual(gate.status, contrib_check.SKIP)
+                self.assertIn("libctru", gate.detail)
+                self.assertIn(header, gate.detail)
+
+    def test_a_missing_project_header_named_like_libctru_still_fails(self) -> None:
+        for header in ("3ds_frame.h", "3dsx.h", "n3ds.h", "lite_3ds.h", "3ds.hpp", "3ds/Types.h"):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(
+                    "src/platform/n3ds/lite_present.c",
+                    f"src/platform/n3ds/lite_present.c:3:10: fatal error: {header}: "
+                    "No such file or directory\ncompilation terminated.",
+                )
+                self.assertEqual(gate.status, contrib_check.FAIL)
+
     def test_a_real_error_beside_a_missing_sdk_header_still_fails(self) -> None:
-        for header in ("pspkernel.h", "vulkan/vulkan.h"):
+        for header in ("pspkernel.h", "vulkan/vulkan.h", "3ds.h"):
             with self.subTest(header=header):
                 gate = self._gate_for_output(
                     "tests/fixtures/psp_oracle/probe_ge_sample.c",
@@ -1974,6 +2073,13 @@ class TestStrictCompileOnUnchangedMain(unittest.TestCase):
     """
 
     SOURCES = (
+        "tests/fixtures/audio_resampler_bench/audio_resampler_bench.c",
+        "tests/native/code_capture_selftest.c",
+        "tests/native/dispatch_isolation_selftest.c",
+        "tests/native/domain_mode_selftest.c",
+        "tests/native/ge_patch_tess_selftest.c",
+        "tests/native/nkstate_selftest.c",
+        "tests/native/videocodec_selftest.c",
         "tests/native/hle_thread_selftest.c",
         "tests/native/sched_selftest.c",
         "src/player/ui/player_ui_nk.c",

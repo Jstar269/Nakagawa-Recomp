@@ -454,6 +454,84 @@ def _has_probe_completion_sentinel(text: str) -> bool:
     return parse_probe_completion_sentinel(text) is not None
 
 
+# PSPLink's `exprint` reply when no exception was caught on this boot (psplinkusb,
+# exception.c). Any other reply is a frame: "Exception - <cause>", then "Thread ID",
+# "Th Name", "Module ID", "Mod Name", "EPC", "Cause", "BadVAddr", "Status" lines and the
+# registers. PSPLink keeps the first exception of a boot, so a later `exprint` on the same
+# boot repeats it.
+PSPLINK_NO_EXCEPTION_REPLY = "No exception occurred"
+_EXPRINT_FIELD_RE = re.compile(
+    r"^(Exception|Thread ID|Th Name|Module ID|Mod Name|EPC|Cause|BadVAddr|Status)\s*- (.*?)\s*$"
+)
+
+
+def parse_psplink_exception_report(reply: str) -> tuple[str, dict[str, str]]:
+    """Classify PSPLink's `exprint` reply as `CLEAN`, `EXCEPTION` or `EMPTY`.
+
+    `CLEAN` is exactly one non-blank line, "No exception occurred". `EMPTY` has no
+    non-blank line. Every other reply is `EXCEPTION`, whatever its shape, with the
+    named frame lines it carries (the first of each name), so an unrecognised reply
+    still counts as an exception report.
+    """
+
+    lines = [line.strip() for line in reply.splitlines() if line.strip()]
+    if not lines:
+        return "EMPTY", {}
+    if lines == [PSPLINK_NO_EXCEPTION_REPLY]:
+        return "CLEAN", {}
+    fields: dict[str, str] = {}
+    for line in lines:
+        match = _EXPRINT_FIELD_RE.fullmatch(line)
+        if match is not None and match.group(1) not in fields:
+            fields[match.group(1)] = match.group(2)
+    return "EXCEPTION", fields
+
+
+def _exception_report_summary(fields: dict[str, str]) -> str:
+    """Name the exception, thread and module of an `exprint` frame, as far as it says."""
+
+    if not any(key in fields for key in ("Exception", "Th Name", "Mod Name")):
+        return (f"the reply is not \"{PSPLINK_NO_EXCEPTION_REPLY}\" and names no exception, "
+                "thread or module; it is kept in exprint_reply")
+    thread = fields.get("Th Name", "an unnamed thread")
+    if "Thread ID" in fields:
+        thread += f" ({fields['Thread ID']})"
+    module = fields.get("Mod Name", "an unnamed module")
+    if "Module ID" in fields:
+        module += f" ({fields['Module ID']})"
+    return f"{fields.get('Exception', 'an exception')} in thread {thread}, module {module}"
+
+
+def evaluate_exception_report(command_status: str, reply: str) -> tuple[str, str | None, dict[str, str]]:
+    """Return the teardown's `exprint` verdict, its issue text and the frame's fields.
+
+    `PASS`: the command exited and replied "No exception occurred". `FAIL`: any other
+    non-blank reply, even from a command that did not exit cleanly: an exception was
+    caught on this boot, in the probe or in any other thread (#3343: the XMB's own
+    graphics thread), and the console may hang later. `BLOCKED`: no reply, or a clean
+    reply from a command that did not exit, so an exception cannot be ruled out.
+    """
+
+    kind, fields = parse_psplink_exception_report(reply)
+    if kind == "EXCEPTION":
+        return "FAIL", (
+            f"PSPLink exprint reports an exception after the case: {_exception_report_summary(fields)}; "
+            "no further launch on this boot: a soft reset has requalified the PSP after a probe's "
+            "deliberate exception, and a console that hangs needs a power cycle"
+        ), fields
+    if command_status == "NOT_RUN":
+        return "BLOCKED", (
+            "PSPLink exprint was not issued after the case; an exception in another thread "
+            "cannot be ruled out"
+        ), fields
+    if kind == "EMPTY" or command_status != "PROCESS_EXITED":
+        return "BLOCKED", (
+            f"PSPLink exprint gave no complete report after the case (command status {command_status}); "
+            "an exception in another thread cannot be ruled out"
+        ), fields
+    return "PASS", None, fields
+
+
 def evaluate_teardown_snapshots(
     before: PsplinkSnapshot,
     after_probe: PsplinkSnapshot | None,
@@ -475,8 +553,10 @@ def evaluate_teardown_snapshots(
 
     Global PSP free-memory counters can move independently of this probe. The
     probe's tracked-resource cleanup and PASS sentinel, plus thread/module
-    inventories and the unload handshake, are the teardown contract; meminfo
-    values are preserved here for observation but do not gate that contract.
+    inventories, the unload handshake and PSPLink's `exprint` exception report,
+    are the teardown contract; meminfo values are preserved here for observation
+    but do not gate that contract. An exception report fails the teardown and is
+    never recovery-eligible: the console needs a new boot (#3343).
     """
 
     uid = module_uid.lower()
@@ -591,12 +671,20 @@ def evaluate_teardown_snapshots(
         blocked = True
     elif not host0_roundtrip:
         issues.append("host0 round-trip failed after unload")
+    exprint_status, exprint_issue, exprint_fields = evaluate_exception_report(
+        exprint_command_status, exprint_reply
+    )
+    if exprint_issue is not None:
+        issues.append(exprint_issue)
+    if exprint_status == "BLOCKED":
+        blocked = True
 
     status = "BLOCKED" if blocked else "FAIL" if issues else "PASS"
     recovery_eligible = (
         status == "FAIL"
         and case_succeeded
         and confirmed_teardown_failure
+        and exprint_status != "FAIL"
         and shell_qualified is True
         and host0_roundtrip is True
         and sentinel_status in {"PASS", "FAIL"}
@@ -618,9 +706,10 @@ def evaluate_teardown_snapshots(
         "module_uid": uid,
         "memory_free_deltas_bytes": memory_deltas,
         "memory_free_deltas_diagnostic_only": True,
-        "exprint_status": exprint_command_status or "NOT_RUN",
+        "exprint_status": exprint_status,
         "exprint_command_status": exprint_command_status,
         "exprint_reply": exprint_reply,
+        "exprint_exception": exprint_fields if exprint_status == "FAIL" else None,
     }
 
 
@@ -2897,7 +2986,20 @@ class PsplinkCampaignRunner:
                 f"module thread snapshot unavailable: {module_thread_problem}"
             )
         cleanup_ok = unload_status == "PASS" and teardown_report["status"] == "PASS"
-        if (
+        if teardown_report.get("exprint_status") == "FAIL":
+            # #3343: an exception PSPLink caught during the case, in any thread, can
+            # hang the console later; no reset or further launch on this boot.
+            fields = cast(dict[str, str], teardown_report["exprint_exception"])
+            self._physical_intervention(
+                f"PSPLink exprint reported an exception after case {case.case_id} "
+                f"({_exception_report_summary(fields)}); a newer qualified device boot is "
+                "required before continuing (a soft reset after a probe's deliberate exception, "
+                "a power cycle if the console hangs)"
+            )
+            self.intervention_case_id = case.case_id
+            self.resume_case_index = case_index + 1
+            teardown_report["recovery_status"] = "NOT_RUN"
+        elif (
             not stop_on_incomplete
             and progress.launched
             and (not module_uid or unload_status != "PASS")

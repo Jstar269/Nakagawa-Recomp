@@ -6,7 +6,7 @@
 Tests fail-closed boundaries:
 - Valid synthetic package passes.
 - Unknown category is rejected (including obsolete duplicate guest_hook).
-- Incompatible schema version is rejected.
+- A schema version this build does not know is rejected.
 - Address-literal rejection across hook symbols and capability names (0x-hex,
   decompiler-style sub_/loc_/func_ stems, bare 6-8 digit hex strings including
   all-letter ones like 'deadbeef', and numeric addresses).
@@ -76,6 +76,13 @@ from enhancement_package import (
 from nk_core import package_cache
 
 SCHEMA_PATH = ROOT / "assets" / "enhancement_package.schema.json"
+
+
+def schema_aid(version: int = 1) -> dict[str, Any]:
+    """The part of the checked-in schema aid that describes one format version."""
+    document: dict[str, Any] = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    part: dict[str, Any] = document["$defs"][f"version_{version}"]
+    return part
 GCC = shutil.which("gcc") or shutil.which("cc")
 SUBPROCESS_TIMEOUT_S = 120
 
@@ -140,6 +147,13 @@ class TestSubprocessBound(unittest.TestCase):
 class TestEnhancementPackageSchema(unittest.TestCase):
     """Test enhancement package schema validation and fail-closed rules."""
 
+    def test_non_utf8_package_has_a_named_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "malformed.json"
+            path.write_bytes(b'{"id":"\xff"}')
+            with self.assertRaisesRegex(EnhancementPackageError, "Package JSON is not valid UTF-8"):
+                load_package(path)
+
     def setUp(self) -> None:
         self.valid_presentation_pkg: dict[str, Any] = {
             "schema_version": 1,
@@ -182,9 +196,19 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         self.assertEqual(SUPPORTED_SCHEMA_VERSION, 1)
         self.assertTrue(SCHEMA_PATH.is_file(), f"Schema file missing: {SCHEMA_PATH}")
         with SCHEMA_PATH.open("r", encoding="utf-8") as f:
-            schema = json.load(f)
+            document = json.load(f)
 
-        self.assertEqual(schema.get("$schema"), "https://json-schema.org/draft/2020-12/schema")
+        self.assertEqual(document.get("$schema"), "https://json-schema.org/draft/2020-12/schema")
+        # One file describes both format versions: schema_version chooses the part, and a file
+        # that is not version 2 is read by the version 1 part, whose own rule refuses any other.
+        self.assertEqual(document["properties"]["schema_version"]["enum"],
+                         list(enhancement_package.SUPPORTED_SCHEMA_VERSIONS))
+        self.assertEqual(document["if"], {"required": ["schema_version"],
+                                          "properties": {"schema_version": {"const": 2}}})
+        self.assertEqual(document["then"], {"$ref": "#/$defs/version_2"})
+        self.assertEqual(document["else"], {"$ref": "#/$defs/version_1"})
+        self.assertEqual(set(document["$defs"]), {"version_1", "version_2"})
+        schema = schema_aid(1)
         self.assertFalse(schema.get("additionalProperties"))
         self.assertEqual(schema.get("properties", {}).get("schema_version", {}).get("const"), 1)
         self.assertEqual(set(schema.get("required", [])), REQUIRED_ROOT_KEYS)
@@ -293,27 +317,27 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         self.assertIn("Unknown enhancement category", str(ctx.exception))
 
     def test_incompatible_version_rejected(self) -> None:
-        """Schema versions other than 1 must be rejected."""
+        """Schema versions this build does not know must be rejected (version 2: TestFormatVersion2)."""
         # Future version
         pkg_future = copy.deepcopy(self.valid_presentation_pkg)
-        pkg_future["schema_version"] = 2
+        pkg_future["schema_version"] = 3
         with self.assertRaises(EnhancementPackageError) as ctx:
             validate_package(pkg_future)
-        self.assertIn("Incompatible schema version", str(ctx.exception))
+        self.assertIn("schema_version 3 is not known to this build (it reads 1 and 2)", str(ctx.exception))
 
         # Obsolete / zero version
         pkg_zero = copy.deepcopy(self.valid_presentation_pkg)
         pkg_zero["schema_version"] = 0
         with self.assertRaises(EnhancementPackageError) as ctx:
             validate_package(pkg_zero)
-        self.assertIn("Incompatible schema version", str(ctx.exception))
+        self.assertIn("is not known to this build (it reads 1 and 2)", str(ctx.exception))
 
         # Boolean schema version
         pkg_bool = copy.deepcopy(self.valid_presentation_pkg)
         pkg_bool["schema_version"] = True
         with self.assertRaises(EnhancementPackageError) as ctx:
             validate_package(pkg_bool)
-        self.assertIn("Incompatible schema version", str(ctx.exception))
+        self.assertIn("is not known to this build (it reads 1 and 2)", str(ctx.exception))
 
         # Missing schema version
         pkg_missing = copy.deepcopy(self.valid_presentation_pkg)
@@ -438,6 +462,281 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     validate_package(pkg)
                 self.assertIn("experimental must be true or false", str(ctx.exception))
 
+    def _experimental_package(self) -> dict[str, Any]:
+        return dict(
+            self.valid_hook_pkg,
+            status="experimental",
+            experimental_reason="Camera state has no symbolic site yet.",
+            executable_sha256="a" * 64,
+            guest_addresses=[
+                {"address": "0x08801004", "width": 1, "access": "read", "purpose": "Read camera mode"},
+            ],
+            frame_input_writes=[
+                {"address": "0x08801000", "width": 4, "access": "write", "purpose": "Set camera yaw"},
+            ],
+        )
+
+    def test_experimental_package_is_accepted(self) -> None:
+        package = self._experimental_package()
+        for category in ("guest_memory_code_hook", "camera_projection_override"):
+            with self.subTest(category=category):
+                package["category"] = category
+                self.assertEqual(validate_package(package), package)
+
+    def test_experimental_file_is_declaration_only(self) -> None:
+        package = self._experimental_package()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experimental.json"
+            path.write_text(json.dumps(package), encoding="utf-8")
+            result = _run([sys.executable, str(ROOT / "tools" / "enhancement_package.py"), str(path)],
+                          capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(": OK", result.stdout)
+            with self.assertRaisesRegex(EnhancementPackageError, r"^status: Experimental package .* no runtime"):
+                enhancement_package.load_and_validate_package(path)
+        with self.assertRaisesRegex(EnhancementPackageError, r"^published_package:.*Experimental status"):
+            validate_package(dict(package, published_package=1))
+
+    def test_experimental_reason_is_required(self) -> None:
+        package = self._experimental_package()
+        del package["experimental_reason"]
+        with self.assertRaisesRegex(EnhancementPackageError, r"^experimental_reason:.*non-empty"):
+            validate_package(package)
+        for reason in ("", " \n ", "Bad\x1btext", None, 1):
+            with self.subTest(reason=reason):
+                package["experimental_reason"] = reason
+                with self.assertRaisesRegex(EnhancementPackageError, r"^experimental_reason:.*non-empty"):
+                    validate_package(package)
+
+    def test_experimental_requires_executable_sha256(self) -> None:
+        package = self._experimental_package()
+        del package["executable_sha256"]
+        with self.assertRaisesRegex(EnhancementPackageError, r"^executable_sha256:.*SHA-256"):
+            validate_package(package)
+        for digest in (None, "a" * 63, "A" * 64, "a" * 64 + "\n"):
+            with self.subTest(digest=digest):
+                package["executable_sha256"] = digest
+                with self.assertRaisesRegex(EnhancementPackageError, r"^executable_sha256:.*SHA-256"):
+                    validate_package(package)
+
+    def test_experimental_cannot_resolve_as_an_aot_package(self) -> None:
+        package = self._experimental_package()
+
+        def unexpected_read(address: int, count: int) -> None:
+            self.fail(f"Experimental package tried to read {count} words at {address:#x}")
+
+        for digest, refusal in (
+            ("b" * 64, r"^executable_sha256: Executable SHA-256 mismatch"),
+            (package["executable_sha256"], r"^status: Experimental package .* has no runtime support"),
+        ):
+            with self.subTest(digest=digest), self.assertRaisesRegex(EnhancementPackageError, refusal):
+                verify_and_resolve_sites(package, executable_sha256=digest, symbol_to_addr={},
+                                         read_words_fn=unexpected_read)
+
+    def test_experimental_with_sites_cannot_resolve_as_an_aot_package(self) -> None:
+        word = _jal(0x08802000)
+        package = dict(
+            self._experimental_package(),
+            game_version="1.00",
+            sites=[{"id": "camera_clip", "function": "update_camera", "insn_offset": 0,
+                    "stock_digest": compute_stock_words_digest([word]), "transform": "clip_x_widen",
+                    "clip_register": "v0", "clip_offsets": [640, 448]}],
+        )
+        stock = {key: value for key, value in package.items()
+                 if key not in ("status", "experimental_reason", "guest_addresses", "frame_input_writes")}
+        site = 0x08801000
+        symbols = {"update_camera": site}
+
+        def read_words(address: int, count: int) -> list[int] | None:
+            return [word] if (address, count) == (site, 1) else None
+
+        digest = package["executable_sha256"]
+        self.assertIn(site, verify_and_resolve_sites(stock, executable_sha256=digest,
+                                                   symbol_to_addr=symbols, read_words_fn=read_words))
+        with self.assertRaisesRegex(EnhancementPackageError,
+                                    r"^status: Experimental package .* has no runtime support"):
+            verify_and_resolve_sites(package, executable_sha256=digest, symbol_to_addr=symbols,
+                                     read_words_fn=read_words)
+
+    def test_experimental_write_requires_a_declared_write_address(self) -> None:
+        for address in ("0x08801002", "0x08801004"):
+            with self.subTest(address=address):
+                package = self._experimental_package()
+                package["frame_input_writes"] = [address]
+                with self.assertRaisesRegex(EnhancementPackageError, r"^frame_input_writes\[0\]:.*undeclared guest"):
+                    validate_package(package)
+        package = self._experimental_package()
+        package["frame_input_writes"][0]["access"] = "read"
+        with self.assertRaisesRegex(EnhancementPackageError, r"^frame_input_writes\[0\]\.access:.*write"):
+            validate_package(package)
+
+    def test_experimental_address_declaration_refusals(self) -> None:
+        for key, value in (
+            ("address", "0x8801000"), ("address", 0x08801000), ("address", "0x08801000\n"),
+            ("address", "0xffffffff"), ("width", True), ("width", 3),
+            ("access", "read_write"), ("access", []), ("purpose", "  "), ("purpose", "first\nsecond"),
+            ("machine_code", "00000000"),
+        ):
+            with self.subTest(key=key, value=value):
+                package = self._experimental_package()
+                package["frame_input_writes"][0][key] = value
+                path = rf"^frame_input_writes\[0\]\.{key}:" if key != "machine_code" else r"^frame_input_writes\[0\]:"
+                with self.assertRaisesRegex(EnhancementPackageError, path):
+                    validate_package(package)
+        package = self._experimental_package()
+        package["guest_addresses"].append(dict(package["frame_input_writes"][0], width=2))
+        with self.assertRaisesRegex(EnhancementPackageError, r"^frame_input_writes\[0\]\.address:.*duplicate"):
+            validate_package(package)
+
+    def test_experimental_addresses_must_fit_in_canonical_psp_memory(self) -> None:
+        for address in ("0x00000000", "0xfffffffc", "0x041ffffe", "0x0a000000", "0x48801000", "0x04200000"):
+            with self.subTest(address=address):
+                package = self._experimental_package()
+                package["frame_input_writes"][0]["address"] = address
+                with self.assertRaisesRegex(
+                    EnhancementPackageError, rf"^frame_input_writes\[0\]\.address: {address} .*outside",
+                ):
+                    validate_package(package)
+
+    def test_experimental_addresses_accept_each_canonical_region_boundary(self) -> None:
+        for first, end in ((0x00010000, 0x00014000), (0x04000000, 0x04200000), (0x08000000, 0x0A000000)):
+            for width in (1, 2, 4):
+                for address in (first, end - width):
+                    with self.subTest(address=f"{address:#010x}", width=width):
+                        package = self._experimental_package()
+                        package["guest_addresses"][0].update(address=f"{address:#010x}", width=width)
+                        self.assertEqual(validate_package(package), package)
+
+    def test_experimental_addresses_must_be_naturally_aligned(self) -> None:
+        package = self._experimental_package()
+        package["frame_input_writes"][0]["address"] = "0x08801001"
+        with self.assertRaisesRegex(
+            EnhancementPackageError, r"^frame_input_writes\[0\]\.address: 0x08801001 .*naturally aligned",
+        ):
+            validate_package(package)
+
+    def test_experimental_memory_fields_are_category_specific(self) -> None:
+        package = self._experimental_package()
+        package["category"] = "presentation_only"
+        with self.assertRaisesRegex(EnhancementPackageError, r"^category:.*guest_memory_code_hook"):
+            validate_package(package)
+
+    def test_experimental_sites_refuse_stock_values(self) -> None:
+        package = dict(
+            self.valid_hook_pkg,
+            category="timing_frame_presentation",
+            game_version="1.00",
+            executable_sha256="a" * 64,
+            rng_policy={"mode": "subtick_30hz", "reason": "Synthetic fixture"},
+            sites=[{"id": "yaw_step", "function": "update_yaw", "insn_offset": 0, "stock_digest": "b" * 64,
+                    "transform": "step_x0.5", "stock_values": [1.0]}],
+        )
+        self.assertEqual(validate_package(package), package)
+        experimental = dict(package, status="experimental", experimental_reason="Still under review.")
+        with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.stock_values:.*stock game values"):
+            validate_package(experimental)
+
+    def test_normal_package_refuses_experimental_fields_by_name(self) -> None:
+        experimental = self._experimental_package()
+        for field in ("guest_addresses", "frame_input_writes", "experimental_reason"):
+            with self.subTest(field=field):
+                package = dict(self.valid_hook_pkg, experimental=True, **{field: experimental[field]})
+                with self.assertRaisesRegex(EnhancementPackageError, rf"^{field}:.*requires status"):
+                    validate_package(package)
+        with self.assertRaisesRegex(EnhancementPackageError, r"^status:.*experimental"):
+            validate_package(dict(self.valid_hook_pkg, status="normal"))
+
+    def test_schema_aid_states_the_experimental_lane(self) -> None:
+        """The version 1 part of the schema aid holds the Experimental lane's names and rules (section
+        5.2), and the version 2 part none of them (section 9.11)."""
+        ep = enhancement_package
+        aid = schema_aid(1)
+        lane_keys = {"status", "experimental_reason", "guest_addresses", "frame_input_writes"}
+        self.assertLessEqual(lane_keys, set(aid["properties"]))
+        self.assertFalse(lane_keys & set(schema_aid(2)["properties"]))
+        self.assertEqual(aid["properties"]["status"]["const"], "experimental")
+        access = aid["$defs"]["guest_access"]
+        self.assertIs(access["additionalProperties"], False)
+        self.assertEqual(set(access["required"]), ep.EXPERIMENTAL_ADDRESS_KEYS)
+        self.assertEqual(set(access["properties"]), ep.EXPERIMENTAL_ADDRESS_KEYS)
+        self.assertEqual(access["properties"]["width"]["enum"], [1, 2, 4])
+        self.assertEqual(access["properties"]["access"]["enum"], ["read", "write"])
+        for field in ("guest_addresses", "frame_input_writes"):
+            self.assertEqual(aid["properties"][field]["items"]["$ref"], "#/$defs/version_1/$defs/guest_access")
+        self.assertEqual(aid["properties"]["frame_input_writes"]["items"]["properties"]["access"], {"const": "write"})
+        lane = [rule for rule in aid["allOf"] if rule.get("if") == {"required": ["status"]}]
+        self.assertEqual(len(lane), 1)
+        self.assertEqual(set(lane[0]["then"]["required"]), {"experimental_reason", "executable_sha256"})
+        self.assertIs(lane[0]["then"]["properties"]["published_package"], False)
+        self.assertIs(lane[0]["then"]["properties"]["sites"]["items"]["properties"]["stock_values"], False)
+        self.assertEqual(lane[0]["else"]["properties"], dict.fromkeys(lane_keys - {"status"}, False))
+        memory = [rule for rule in aid["allOf"] if rule.get("if") == {
+            "anyOf": [{"required": ["guest_addresses"]}, {"required": ["frame_input_writes"]}]}]
+        self.assertEqual(len(memory), 1)
+        self.assertEqual(set(memory[0]["then"]["properties"]["category"]["enum"]), ep.EXPERIMENTAL_MEMORY_CATEGORIES)
+
+    def test_schema_aid_agrees_on_the_experimental_lane(self) -> None:
+        """Checked with a JSON Schema validator: the aid accepts the Experimental packages the validator
+        accepts, and refuses each Experimental form the validator refuses that a schema can state."""
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("NOT_RUN: the jsonschema package is not installed")
+        checker = jsonschema.Draft202012Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+
+        def errors(doc: Any) -> list[str]:
+            return [f"{list(error.absolute_path)}: {error.message}" for error in checker.iter_errors(doc)]
+
+        def changed(change: Any) -> dict[str, Any]:
+            package = copy.deepcopy(self._experimental_package())
+            change(package)
+            return package
+
+        def without(*keys: str) -> dict[str, Any]:
+            return {key: value for key, value in copy.deepcopy(self._experimental_package()).items()
+                    if key not in keys}
+
+        timing = dict(
+            self.valid_hook_pkg, category="timing_frame_presentation", game_version="1.00",
+            executable_sha256="a" * 64, rng_policy={"mode": "subtick_30hz", "reason": "Synthetic fixture"},
+            sites=[{"id": "yaw_step", "function": "update_yaw", "insn_offset": 0, "stock_digest": "b" * 64,
+                    "transform": "step_x0.5", "stock_values": [1.0]}],
+        )
+        accepted = {
+            "code hook": self._experimental_package(),
+            "camera": changed(lambda p: p.update(category="camera_projection_override")),
+            "last word of each region": changed(lambda p: p.update(guest_addresses=[
+                {"address": address, "width": 4, "access": "read", "purpose": "Last word"}
+                for address in ("0x00013ffc", "0x041ffffc", "0x09fffffc")])),
+            "status alone": without("guest_addresses", "frame_input_writes"),
+            "stock values in a normal package": timing,
+        }
+        write = "frame_input_writes"
+        refused = {
+            "another status": changed(lambda p: p.update(status="normal")),
+            "no reason": without("experimental_reason"),
+            "blank reason": changed(lambda p: p.update(experimental_reason=" \n ")),
+            "no executable": without("executable_sha256"),
+            "published": changed(lambda p: p.update(published_package=1)),
+            "other category": changed(lambda p: p.update(category="presentation_only")),
+            "read among the frame input writes": changed(lambda p: p[write][0].update(access="read")),
+            "short address": changed(lambda p: p[write][0].update(address="0x8801000")),
+            "width 3": changed(lambda p: p[write][0].update(width=3)),
+            "two-line purpose": changed(lambda p: p[write][0].update(purpose="first\nsecond")),
+            "machine code": changed(lambda p: p[write][0].update(machine_code="00000000")),
+            "addresses without status": without("status", "experimental_reason"),
+            "stock values": dict(timing, status="experimental", experimental_reason="Still under review."),
+        }
+        for name, doc in accepted.items():
+            with self.subTest(name):
+                validate_package(copy.deepcopy(doc))
+                self.assertEqual(errors(doc), [])
+        for name, doc in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(EnhancementPackageError):
+                    validate_package(copy.deepcopy(doc))
+                self.assertNotEqual(errors(doc), [])
+
     def test_capabilities_validation(self) -> None:
         """Capabilities list must be non-empty array of unique valid identifiers."""
         # Empty array
@@ -555,8 +854,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         self.assertEqual(validated["rng_policy"]["mode"], "rescale_probability")
 
         # Schema must match SITE_TRANSFORMS and RNG_POLICY_MODES
-        with SCHEMA_PATH.open("r", encoding="utf-8") as f:
-            schema = json.load(f)
+        schema = schema_aid(1)
         site_schema = schema["properties"]["sites"]["items"]
         self.assertEqual(set(site_schema["properties"]["transform"]["enum"]), SITE_TRANSFORMS)
         rng_schema = schema["properties"]["rng_policy"]
@@ -2393,6 +2691,16 @@ class TestEnhancementDataTransforms(unittest.TestCase):
     def _csv_entry(self, csv: bytes, cells: list[dict[str, Any]]) -> dict[str, Any]:
         return {"id": "F1", "path": "data/p/t.csv", "sha256": hashlib.sha256(csv).hexdigest(),
                 "format": "csv", "header_row": 0, "first_data_row": 1, "cells": cells}
+
+    def test_csv_rescales_small_float32_values_to_plain_decimals(self) -> None:
+        for value in (1e-20, 2**-148, -(2**-148)):
+            with self.subTest(value=value):
+                csv = f"V\n{value:.60f}\n".encode("ascii")
+                entry = self._csv_entry(csv, [{"column": "V", "type": "f32", "transform": "step_x0.5"}])
+                _, cell = transform_data_file(entry, csv).splitlines()
+                self.assertRegex(cell, rb"^-?0\.[0-9]+$")
+                stock = struct.unpack("<f", struct.pack("<f", value))[0]
+                self.assertEqual(struct.pack("<f", float(cell)), struct.pack("<f", stock / 2))
 
     def test_csv_cells(self) -> None:
         csv = b"Key,A,B\nx,3,0.1\ny,10,2.50\n\n"
@@ -8246,7 +8554,7 @@ class TestAcePartsLoad(_AcePartsFixture):
                 self.assertIn(why, str(ctx.exception))
 
     def test_schema_describes_ace_parts(self) -> None:
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = schema_aid(1)
         parts = schema["properties"]["ace_parts"]
         self.assertFalse(parts["additionalProperties"])
         self.assertEqual(set(parts["properties"]), enhancement_package.ACE_PART_NAMES)
@@ -8676,7 +8984,7 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
                 self.assertIn(why, str(ctx.exception))
 
     def test_schema_describes_soft_shadows(self) -> None:
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = schema_aid(1)
         part = schema["properties"]["ace_parts"]["properties"]["soft_shadows"]
         self.assertFalse(part["additionalProperties"])
         self.assertEqual(set(part["properties"]), enhancement_package.ACE_SOFT_SHADOW_PART_KEYS)
@@ -9207,6 +9515,1048 @@ class TestExecutableReaderBounds(_SynthTimingElfFixture):
                 self.assertIn("publish: FAIL:", err_pub.getvalue())
                 self.assertFalse(pub_over.exists())
             self.assertEqual(requested, [pub_exact])
+
+
+class TestFormatVersion2(unittest.TestCase):
+    """Format version 2 (#3291, contract section 9.11): rescale packages for any stock rate.
+
+    The format only: what a version 2 declaration may say, and its published form. Every package,
+    word, address and digest here is synthetic and project-authored; no executable is read.
+    """
+
+    EXECUTABLE = b"synthetic executable for format version 2 tests"
+    DISC = "ULUS99999"
+    VERSION = "1.00"
+
+    def setUp(self) -> None:
+        self.words: dict[int, int] = {}
+        self.data: dict[int, bytes] = {}
+        self.site_map = {
+            "syn_main_loop": 0x08804100, "syn_wait_frame": 0x08804400, "syn_unit_move": 0x08805000,
+            "syn_spawn_timer": 0x08805200, "syn_wave_countdown": 0x08805300, "syn_camera_ease": 0x08805400,
+            "syn_cursor_blink": 0x08805500, "syn_crit_roll": 0x08805600, "syn_projectile": 0x08805700,
+            "syn_enemy_ai": 0x08805800, "syn_cooldown_table": 0x08A20000, "syn_set_interval": 0x08806000,
+            "syn_frame_interval": 0x08A30000, "syn_menu_loop": 0x08806400,
+        }
+
+    # -- synthetic stock words and the packages built on them ---------------------------------
+
+    def _loc(self, function: str, offset: int, *words: int) -> dict[str, Any]:
+        for i, word in enumerate(words):
+            self.words[self.site_map[function] + offset + 4 * i] = word
+        return {"function": function, "insn_offset": offset,
+                "stock_digest": enhancement_package.compute_stock_words_digest(words)}
+
+    def _site(self, sid: str, function: str, offset: int, words: tuple[int, ...], transform: str,
+              **extra: Any) -> dict[str, Any]:
+        site = {"id": sid, **self._loc(function, offset, *words), "transform": transform, **extra}
+        if len(words) > 1:
+            site["word_count"] = len(words)
+        return site
+
+    def _read_words(self, vaddr: int, count: int) -> list[int] | None:
+        out = [self.words.get(vaddr + 4 * i) for i in range(count)]
+        return None if None in out else cast(list[int], out)
+
+    def _read_data(self, vaddr: int, size: int) -> bytes | None:
+        stock = self.data.get(vaddr)
+        return stock if stock is not None and len(stock) == size else None
+
+    def _towers(self) -> dict[str, Any]:
+        """The design's k = 4 example: a synthetic title at 15 logic updates a second."""
+        table = struct.pack("<12H", *range(30, 42))
+        self.data[self.site_map["syn_cooldown_table"]] = table
+        return {
+            "schema_version": 2,
+            "id": "syn.towers.native_60",
+            "display_name": "Synthetic Towers 60 FPS logic",
+            "version": "0.1.0",
+            "experimental": True,
+            "category": "timing_frame_presentation",
+            "target_title_id": "synthetic-towers-v1",
+            "capabilities": ["logic_rescale"],
+            "game_version": "1.00",
+            "executable_sha256": hashlib.sha256(self.EXECUTABLE).hexdigest(),
+            "description": "Synthetic example: a tower defence brought from its stock rate to one logic update "
+                           "per VBLANK. Covers unit motion, timers, the camera, the cursor and the enemy AI.",
+            "logic": {
+                "target_interval": 1,
+                "intervals": [{"id": "game", "stock_interval": 4,
+                               "boundary": self._loc("syn_main_loop", 16, 0x8FBF0010)}],
+            },
+            "rng_policy": {"mode": "rescale_probability",
+                           "reason": "The critical-hit roll is one roll per update; the AI think is gated."},
+            "sites": [
+                self._site("W1", "syn_wait_frame", 20, (0x28420004,), "wait_interval",
+                           note="Frame pacing wait on the VBLANK counter."),
+                self._site("S1", "syn_unit_move", 32, (0x3C013F80,), "step", note="Unit speed per update."),
+                self._site("C1", "syn_spawn_timer", 8, (0x2404002D,), "count", bound="first_at", field_type="u16",
+                           note="Spawn delay in updates; the countdown ends on zero."),
+                self._site("C2", "syn_wave_countdown", 48, (0x2442FFFF,), "count",
+                           note="Wave timer countdown by one, gated."),
+                self._site("D1", "syn_camera_ease", 12, (0x3C013E80,), "decay", note="Camera ease toward its target."),
+                self._site("M1", "syn_cursor_blink", 20, (0x30420007,), "count", note="Cursor blink period mask."),
+                self._site("P1", "syn_crit_roll", 24, (0x28420008,), "probability",
+                           note="Critical-hit roll, one per update."),
+                self._site("G1", "syn_projectile", 40, (0x3C01C11C, 0x3421CCCD), "euler_accel",
+                           note="Projectile gravity per update; every velocity store is L1."),
+                self._site("L1", "syn_projectile", 16, (0x3C014120, 0x34210000), "euler_launch",
+                           order="semi_implicit", acceleration_site="G1",
+                           note="Projectile launch speed; the arc matches stock at every block end."),
+                self._site("A1", "syn_enemy_ai", 64, (0x0E201700,), "gate", gate_phase=3,
+                           note="AI think call, several rolls; runs after the unit mover, so the last phase."),
+            ],
+            "data_sites": [
+                {"id": "T1", "symbol": "syn_cooldown_table", "offset": 0, "type": "u16", "count": 12,
+                 "transform": "count", "bound": "first_at", "stock_digest": hashlib.sha256(table).hexdigest(),
+                 "note": "Tower cooldowns in updates."},
+            ],
+        }
+
+    def _racer(self) -> dict[str, Any]:
+        """The design's k = 3 example: a synthetic title that scales itself."""
+        return {
+            "schema_version": 2,
+            "id": "syn.racer.native_60",
+            "display_name": "Synthetic Racer 60 FPS logic",
+            "version": "0.1.0",
+            "category": "timing_frame_presentation",
+            "target_title_id": "synthetic-racer-v1",
+            "capabilities": ["logic_rescale"],
+            "game_version": "1.00",
+            "executable_sha256": hashlib.sha256(self.EXECUTABLE).hexdigest(),
+            "timing_model": "frame_counted",
+            "logic": {"target_interval": 1,
+                      "intervals": [{"id": "race", "stock_interval": 3,
+                                     "boundary": self._loc("syn_main_loop", 0, 0x27BDFFE0)}]},
+            "rng_policy": {"mode": "unmodified", "reason": "The title scales its random events by its frame time."},
+            "site_map": {"syn_main_loop": "0x08804100", "syn_set_interval": "0x08806000",
+                         "syn_unit_move": "0x08805000", "syn_cursor_blink": "0x08805500"},
+            "sites": [
+                self._site("R1", "syn_set_interval", 4, (0x24020003,), "rate_setting", role="vblanks_per_update",
+                           note="The interval variable's only store."),
+                self._site("R2", "syn_unit_move", 28, (0x3C013D08, 0x34218889), "rate_setting",
+                           role="step_clamp_min", unit="s", note="Lower clamp of the frame time."),
+                self._site("B1", "syn_cursor_blink", 12, (0x2842001E,), "count",
+                           note="Menu blink counted in updates, not in frame time."),
+            ],
+        }
+
+    def _selector(self) -> dict[str, Any]:
+        """Three intervals chosen by a variable: the selector fragment, with its store site."""
+        pkg = self._towers()
+        del pkg["data_sites"]
+        pkg["logic"] = {
+            "target_interval": 1,
+            "boundary": self._loc("syn_main_loop", 28, 0x00000000),
+            "selector": {"variable": "syn_frame_interval", "offset": 0, "type": "u32"},
+            "intervals": [
+                {"id": "title", "stock_interval": 1},
+                {"id": "select", "stock_interval": 2, "rescale": False,
+                 "note": "Stage select stays at its stock pace."},
+                {"id": "battle", "stock_interval": 4},
+            ],
+        }
+        for site in pkg["sites"]:
+            site["intervals"] = ["battle"]
+        pkg["sites"].append(self._site("I1", "syn_set_interval", 8, (0xAC820000,), "interval_select",
+                                       stock_values=[1, 2, 4]))
+        return pkg
+
+    def _two_loops(self) -> dict[str, Any]:
+        """Two intervals, each with its own boundary (the design's two-interval fragment)."""
+        pkg = self._towers()
+        pkg["logic"]["intervals"] = [
+            {"id": "menu", "stock_interval": 1, "boundary": self._loc("syn_menu_loop", 24, 0x00000000),
+             "note": "The menus already run at 60."},
+            {"id": "game", "stock_interval": 2, "boundary": self._loc("syn_main_loop", 40, 0x00000000)},
+        ]
+        for site in pkg["sites"]:
+            site["intervals"] = ["game"]
+        pkg["sites"][-1]["gate_phase"] = 1
+        pkg["data_sites"][0]["intervals"] = ["game"]
+        return pkg
+
+    def _refused(self, pkg: dict[str, Any], message: str) -> None:
+        with self.assertRaisesRegex(EnhancementPackageError, message):
+            validate_package(pkg)
+
+    def _publish(self, pkg: dict[str, Any], **symbols: int) -> dict[str, Any]:
+        published: dict[str, Any] = enhancement_package.publish_package(
+            pkg, {**self.site_map, **symbols}, executable=self.EXECUTABLE, disc_id=self.DISC,
+            disc_version=self.VERSION, read_words_fn=self._read_words, read_data_fn=self._read_data)
+        return published
+
+    # -- what the validator accepts -----------------------------------------------------------
+
+    def test_the_design_examples_validate(self) -> None:
+        for name in ("_towers", "_racer", "_selector", "_two_loops"):
+            with self.subTest(name):
+                pkg = getattr(self, name)()
+                validated = validate_package(copy.deepcopy(pkg))
+                self.assertEqual(validated["schema_version"], 2)
+                # Defaults are filled in as version 1 fills them, and nothing else is added.
+                self.assertTrue(all(site["word_count"] >= 1 for site in validated["sites"]))
+                stripped = copy.deepcopy(validated)
+                for site in stripped["sites"]:
+                    if site["word_count"] == 1:
+                        del site["word_count"]
+                self.assertEqual(stripped, pkg)
+        self.assertEqual(enhancement_package.interval_ratios(validate_package(self._selector())),
+                         {"title": 1, "select": 1, "battle": 4})
+        self.assertEqual([path for path, _b in enhancement_package.logic_boundaries(self._two_loops())],
+                         ["logic.intervals[0](menu).boundary", "logic.intervals[1](game).boundary"])
+        # A package without gates may leave its one interval's boundary out, and a scaffold is a
+        # private authoring tier.
+        racer = self._racer()
+        del racer["logic"]["intervals"][0]["boundary"]
+        racer["tier"] = "scaffold"
+        validate_package(racer)
+
+    def test_a_version_this_build_does_not_know_is_refused_with_the_sentence(self) -> None:
+        for version in (3, 0, -1, True, "2", 2.0, None):
+            with self.subTest(version=version):
+                pkg = self._towers()
+                pkg["schema_version"] = version
+                with self.assertRaises(EnhancementPackageError) as ctx:
+                    validate_package(pkg)
+                self.assertEqual(
+                    str(ctx.exception),
+                    f"schema_version: schema_version {version!r} is not known to this build (it reads 1 and 2): "
+                    "update Nakagawa Recomp, or ask the package's author for a version 2 file")
+        self.assertEqual(enhancement_package.SUPPORTED_SCHEMA_VERSIONS, (1, 2))
+
+    def test_version_1_and_version_2_names_never_mix(self) -> None:
+        for v2_name, v1_name in enhancement_package.V2_RENAMED_TRANSFORMS.items():
+            with self.subTest(v1_name):
+                pkg = self._towers()
+                pkg["sites"][0]["transform"] = v1_name
+                self._refused(pkg, rf"sites\[0\]\.transform: '{re.escape(v1_name)}' is a version 1 transform name; "
+                                   rf"a version 2 package says {v2_name}\Z")
+        pkg = self._towers()
+        pkg["data_sites"][0]["transform"] = "f32_x3"
+        self._refused(pkg, r"data_sites\[0\]\.transform: 'f32_x3' is a version 1 transform name")
+        pkg = self._towers()
+        pkg["rng_policy"]["mode"] = "subtick_30hz"
+        self._refused(pkg, "version 1's 'subtick_30hz' is 'subtick'")
+        # The reverse: a version 1 package takes no version 2 name and no version 2 field.
+        v1: dict[str, Any] = {
+            "schema_version": 1, "id": "syn.v1", "display_name": "Synthetic", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-v1", "capabilities": ["count_x2"],
+            "game_version": "1.00", "executable_sha256": "1" * 64,
+            "rng_policy": {"mode": "rescale_probability", "reason": "Synthetic."},
+            "sites": [{"id": "C1", "function": "syn_fn", "insn_offset": 0, "stock_digest": "2" * 64,
+                       "transform": "count_x2"}],
+        }
+        validate_package(copy.deepcopy(v1))
+        for v2_name in sorted(set(enhancement_package.V2_SITE_TRANSFORMS) - {"value_reference"}):
+            with self.subTest(v2_name):
+                named = copy.deepcopy(v1)
+                named["sites"][0]["transform"] = v2_name
+                self._refused(named, "Unknown site transform")
+        for key, value in (("logic", self._towers()["logic"]), ("description", "Text."), ("tier", "scaffold"),
+                           ("timing_model", "frame_counted"), ("site_map", {"syn_fn": "0x08804000"})):
+            with self.subTest(key):
+                self._refused({**copy.deepcopy(v1), key: value}, rf"Unknown properties forbidden: \['{key}'\]")
+        noted = copy.deepcopy(v1)
+        noted["sites"][0]["note"] = "A label."
+        self._refused(noted, r"Unknown properties forbidden in site: \['note'\]")
+
+    # -- what the validator refuses, each by name ---------------------------------------------
+
+    def test_malformed_and_unsupported_forms_are_refused_by_name(self) -> None:
+        def site(pkg: dict[str, Any], sid: str) -> dict[str, Any]:
+            return cast(dict[str, Any], next(s for s in pkg["sites"] if s["id"] == sid))
+
+        def interval(pkg: dict[str, Any]) -> dict[str, Any]:
+            return cast(dict[str, Any], pkg["logic"]["intervals"][0])
+
+        def to_arguments(pkg: dict[str, Any]) -> None:
+            entry = site(pkg, "C1")
+            entry.update(transform="count_arguments", insn_offset=0, arguments=["a0"])
+            del entry["field_type"], entry["bound"]
+
+        cases: dict[str, tuple[str, Any, str]] = {
+            "unknown root field": ("_towers", lambda p: p.update(extra=1),
+                                   r"Unknown properties forbidden in a version 2 package: \['extra'\]"),
+            "version 1 boundary": ("_towers", lambda p: p.update(update_boundary=interval(p)["boundary"]),
+                                   "declares each interval's boundary under logic"),
+            "hooks": ("_towers", lambda p: p.update(hooks=[]), r"version 2 package: \['hooks'\]"),
+            # The Experimental lane (section 5.2) is a version 1 format: its fields are version 1 names.
+            "Experimental lane": ("_towers", lambda p: p.update(
+                status="experimental", experimental_reason="No symbolic site yet.",
+                guest_addresses=[{"address": "0x08801004", "width": 1, "access": "read", "purpose": "Read mode"}],
+                frame_input_writes=[{"address": "0x08801000", "width": 4, "access": "write", "purpose": "Set yaw"}]),
+                r"version 2 package: \['experimental_reason', 'frame_input_writes', 'guest_addresses', 'status'\]"),
+            "missing logic": ("_towers", lambda p: p.pop("logic"), "Missing required property 'logic'"),
+            "missing rng_policy": ("_towers", lambda p: p.pop("rng_policy"), "Missing required property 'rng_policy'"),
+            "missing executable": ("_towers", lambda p: p.pop("executable_sha256"),
+                                   "Missing required property 'executable_sha256'"),
+            "bad id (a version 1 rule)": ("_towers", lambda p: p.update(id="Bad Id"), "does not match required pattern"),
+            "other category": ("_towers", lambda p: p.update(category="presentation_only"),
+                               "schema_version 2 is the frame-rate rescale format"),
+            "wildcard title": ("_towers", lambda p: p.update(target_title_id="*"), "must target a specific title id"),
+            "no logic_rescale": ("_towers", lambda p: p.update(capabilities=["launch_velocity_write"]),
+                                 "names the capability 'logic_rescale'"),
+            "per-transform capability": ("_towers", lambda p: p["capabilities"].append("count_x2"),
+                                         r"Unknown capability \['count_x2'\] in a version 2 package"),
+            "timing_model": ("_towers", lambda p: p.update(timing_model="fixed"), "timing_model must be one of"),
+            "tier": ("_towers", lambda p: p.update(tier="full"), r"tier must be one of \['scaffold'\]"),
+            # A value of another JSON type is a named refusal, not a failed set lookup.
+            "timing_model list": ("_towers", lambda p: p.update(timing_model=["frame_counted"]),
+                                  "timing_model must be one of"),
+            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]), r"tier must be one of \['scaffold'\]"),
+            "tier object": ("_towers", lambda p: p.update(tier={}), r"tier must be one of \['scaffold'\]"),
+            "long description": ("_towers", lambda p: p.update(description="d" * 1025),
+                                 "description must be plain text of 1 to 1024 characters"),
+            "description with a line break": ("_towers", lambda p: p.update(description="one\ntwo"),
+                                              "no control character"),
+            "site_map address": ("_racer", lambda p: p["site_map"].update(syn_main_loop="08804100"),
+                                 "must be a 0x%08x hex string"),
+            "logic field": ("_towers", lambda p: p["logic"].update(rate=4), r"forbidden in logic: \['rate'\]"),
+            "target_interval": ("_towers", lambda p: p["logic"].update(target_interval=2),
+                                "target_interval must be 1"),
+            "no intervals": ("_towers", lambda p: p["logic"].update(intervals=[]), "1 to 8 intervals"),
+            "nine intervals": ("_two_loops", lambda p: p["logic"].update(intervals=[
+                {"id": f"i{n}", "stock_interval": 2, "boundary": self._loc("syn_menu_loop", 4 * n, n)}
+                for n in range(9)]), "1 to 8 intervals"),
+            "interval field": ("_towers", lambda p: interval(p).update(k=4), r"forbidden in interval: \['k'\]"),
+            "stock_interval 0": ("_towers", lambda p: interval(p).update(stock_interval=0), "from 1 to 8"),
+            "stock_interval 9": ("_towers", lambda p: interval(p).update(stock_interval=9), "from 1 to 8"),
+            "stock_interval true": ("_towers", lambda p: interval(p).update(stock_interval=True), "from 1 to 8"),
+            "stock_interval 1 alone": ("_racer", lambda p: interval(p).update(stock_interval=1),
+                                       "stock_interval 1 is allowed only beside another interval"),
+            "nothing rescaled": ("_racer", lambda p: interval(p).update(rescale=False), "no interval is rescaled"),
+            "rescale type": ("_towers", lambda p: interval(p).update(rescale=1), "rescale must be true or false"),
+            "long interval note": ("_towers", lambda p: interval(p).update(note="n" * 161), "1 to 160 characters"),
+            "selector with one interval": ("_towers", lambda p: p["logic"].update(selector="wait_argument"),
+                                           "only to a package with more than one interval"),
+            "selector type": ("_selector", lambda p: p["logic"]["selector"].update(type="f32"),
+                              "selector type must be one of"),
+            "selector offset": ("_selector", lambda p: p["logic"]["selector"].update(offset=2), "not aligned"),
+            "selector address literal": ("_selector", lambda p: p["logic"]["selector"].update(variable="0x08a30000"),
+                                         "Address-literal selector variable rejected"),
+            "selector, same interval twice": ("_selector", lambda p: p["logic"]["intervals"][0].update(stock_interval=4),
+                                              "distinct stock_interval values; 4 is declared twice"),
+            "selector without logic.boundary": ("_selector", lambda p: p["logic"].pop("boundary"),
+                                                "a package with a selector declares logic.boundary"),
+            "interval boundary beside logic.boundary": (
+                "_selector", lambda p: p["logic"]["intervals"][2].update(boundary=p["logic"]["boundary"]),
+                "has no boundary of its own"),
+            "logic.boundary without a selector": (
+                "_two_loops", lambda p: p["logic"].update(boundary=p["logic"]["intervals"][0]["boundary"]),
+                "logic.boundary is the one boundary a selector's intervals share"),
+            "two loops, one boundary missing": ("_two_loops", lambda p: p["logic"]["intervals"][0].pop("boundary"),
+                                                "without a selector each interval declares its own boundary"),
+            "two loops, one boundary word": (
+                "_two_loops", lambda p: p["logic"]["intervals"][1].update(boundary=p["logic"]["intervals"][0]["boundary"]),
+                "two intervals may not share a boundary word"),
+            "boundary on a site": ("_towers", lambda p: interval(p)["boundary"].update(
+                {k: site(p, "W1")[k] for k in ("function", "insn_offset", "stock_digest")}),
+                "a boundary must not be a rewritten site"),
+            "rng mode": ("_towers", lambda p: p["rng_policy"].update(mode="none"), "Unknown rng_policy mode"),
+            "rng reason": ("_towers", lambda p: p["rng_policy"].update(reason=" "), "non-empty string"),
+            "unmodified with a gate": ("_towers", lambda p: p["rng_policy"].update(mode="unmodified"),
+                                       "'unmodified' says the package changes no roll: a probability site"),
+            "site field": ("_towers", lambda p: site(p, "S1").update(scale=4), r"forbidden in site: \['scale'\]"),
+            "code-hook field": ("_towers", lambda p: site(p, "S1").update(clip_register="v0"),
+                                r"forbidden in site: \['clip_register'\]"),
+            "unknown transform": ("_towers", lambda p: site(p, "S1").update(transform="wait_call_drop"),
+                                  "Unknown site transform: 'wait_call_drop'"),
+            "long note": ("_towers", lambda p: site(p, "S1").update(note="n" * 161), "1 to 160 characters"),
+            "empty note": ("_towers", lambda p: site(p, "S1").update(note=""), "1 to 160 characters"),
+            "intervals with one interval": ("_towers", lambda p: site(p, "S1").update(intervals=["game"]),
+                                            "intervals belongs only to a package with several intervals"),
+            "site without intervals": ("_two_loops", lambda p: site(p, "S1").pop("intervals"),
+                                       "lists, for each site, the distinct ids"),
+            "unknown interval": ("_two_loops", lambda p: site(p, "S1").update(intervals=["battle"]),
+                                 "intervals names 'battle', which is not an interval of this package"),
+            "stock_intervals unrescaled": ("_two_loops", lambda p: site(p, "S1").update(stock_intervals=["menu"]),
+                                           "interval 'menu' is not rescaled"),
+            "stock_intervals listed twice": ("_two_loops", lambda p: site(p, "S1").update(stock_intervals=["game"]),
+                                             "is in intervals and in stock_intervals"),
+            "data site with two intervals": (
+                "_two_loops", lambda p: p["data_sites"][0].update(intervals=["menu", "game"]),
+                "names exactly one interval"),
+            "gate_phase range": ("_towers", lambda p: site(p, "A1").update(gate_phase=4),
+                                 r"gate_phase must be an integer from 0 to R - 1 \(3 for this site's intervals\)"),
+            "gate_phase range, per interval": ("_two_loops", lambda p: site(p, "A1").update(gate_phase=2),
+                                               r"0 to R - 1 \(1 for this site's intervals\)"),
+            "gate_phase without a note": ("_towers", lambda p: site(p, "A1").pop("note"),
+                                          "a gate_phase other than 0 needs a note"),
+            "gate_phase elsewhere": ("_towers", lambda p: site(p, "D1").update(gate_phase=0),
+                                     "gate_phase belongs only to"),
+            "gate without a boundary": ("_towers", lambda p: interval(p).pop("boundary"),
+                                        "site 'A1' runs on one update in R: the interval must declare its boundary"),
+            "split elsewhere": ("_towers", lambda p: site(p, "C1").update(split=True),
+                                "split belongs only to step and rate_setting"),
+            "split type": ("_towers", lambda p: site(p, "S1").update(split="yes"), "split must be true or false"),
+            "bound elsewhere": ("_towers", lambda p: site(p, "S1").update(bound="after"),
+                                "bound belongs only to count and count_arguments"),
+            "bound value": ("_towers", lambda p: site(p, "C1").update(bound="before"), "bound must be one of"),
+            "count_arguments without bound": ("_towers", to_arguments, "this count_arguments site needs bound"),
+            "store count without bound": (
+                "_towers", lambda p: site(p, "C2").update(stock_values=[30]), "this count site needs bound"),
+            "data count without bound": ("_towers", lambda p: p["data_sites"][0].pop("bound"),
+                                         "a count data site needs bound"),
+            "data bound elsewhere": ("_towers", lambda p: p["data_sites"][0].update(transform="step"),
+                                     "no other data transform takes it"),
+            "field_type elsewhere": ("_towers", lambda p: site(p, "S1").update(field_type="u8"),
+                                     "field_type belongs only to count and rate_setting"),
+            "field_type value": ("_towers", lambda p: site(p, "C1").update(field_type="f32"),
+                                 "field_type must be one of"),
+            "euler_launch without order": ("_towers", lambda p: site(p, "L1").pop("order"),
+                                           "euler_launch needs order"),
+            "order elsewhere": ("_towers", lambda p: site(p, "G1").update(order="explicit"),
+                                "order belongs only to euler_launch"),
+            "launch names no euler_accel": ("_towers", lambda p: site(p, "L1").update(acceleration_site="S1"),
+                                            "must name another site of this package, a euler_accel site"),
+            "damped_launch without its capability": (
+                "_towers", lambda p: site(p, "S1").update(
+                    transform="damped_launch", velocity_offset=8, gravity_axis=1, gravity_site="G1",
+                    damping_site="D1", damping_step_site="P1", step_site="C1"),
+                "damped_launch writes guest memory: the package must name the capability 'launch_velocity_write'"),
+            "rate_setting without role": ("_racer", lambda p: site(p, "R1").pop("role"), "rate_setting needs role"),
+            "rate_setting role": ("_racer", lambda p: site(p, "R1").update(role="frames_per_second"),
+                                  "rate_setting needs role"),
+            "unit on a role without one": ("_racer", lambda p: site(p, "R1").update(unit="ms"),
+                                           "role vblanks_per_update has no unit"),
+            "time role without unit": ("_racer", lambda p: site(p, "R2").pop("unit"),
+                                       "role step_clamp_min needs unit"),
+            "role elsewhere": ("_racer", lambda p: site(p, "B1").update(role="updates_per_second"),
+                               "role belongs only to rate_setting"),
+            "rounding value": ("_racer", lambda p: site(p, "R2").update(unit="ms", rounding="down"),
+                               "rounding must be one of"),
+            "rounding on a float time": ("_racer", lambda p: site(p, "R2").update(rounding="nearest"),
+                                         "rounding belongs only to a rate_setting time in ms or us"),
+            "split and rounding": ("_racer", lambda p: site(p, "R2").update(unit="ms", rounding="nearest", split=True),
+                                   "declares split or rounding, not both"),
+            "rate split without an integer time": ("_racer", lambda p: site(p, "R1").update(split=True),
+                                                   "split on a rate_setting belongs only"),
+            "interval_select without a selector": (
+                "_towers", lambda p: site(p, "C2").update(transform="interval_select", stock_values=[4]),
+                "the package must declare logic.selector with a variable"),
+            "interval_select under wait_argument": (
+                "_selector", lambda p: p["logic"].update(selector="wait_argument"),
+                "the package must declare logic.selector with a variable"),
+            "interval_select without stock_values": (
+                "_selector", lambda p: site(p, "I1").pop("stock_values"), "declares stock_values"),
+            "interval_select, undeclared interval": (
+                "_selector", lambda p: site(p, "I1").update(stock_values=[1, 3]),
+                "stock value 3 is not the stock_interval of any interval"),
+            "interval_select with intervals": (
+                "_selector", lambda p: site(p, "I1").update(intervals=["battle"]),
+                "intervals does not belong to an interval_select site"),
+            "data_files with several intervals": (
+                "_two_loops", lambda p: p.update(data_files=[]), "data_files are not defined for a package with several"),
+            "ace_parts with several intervals": (
+                "_two_loops", lambda p: p.update(ace_parts={}), "ace_parts are not defined for a package with several"),
+        }
+        for label, (base, change, message) in cases.items():
+            with self.subTest(label):
+                pkg = getattr(self, base)()
+                change(pkg)
+                self._refused(pkg, message)
+
+    def test_fields_kept_from_version_1_keep_its_rules_in_version_2_words(self) -> None:
+        def changed(sid: str, **fields: Any) -> dict[str, Any]:
+            pkg = self._towers()
+            next(s for s in pkg["sites"] if s["id"] == sid).update(fields)
+            return pkg
+
+        cases = {
+            "count_arguments": (changed("C1", transform="count_arguments"),
+                                r"sites\[2\]\.arguments: count_arguments needs a list of distinct argument registers"),
+            "euler_launch pair": (changed("L1", word_count=1),
+                                  r"euler_launch rewrites a lui/ori float pair \(word_count 2\)"),
+            "acceleration_site owner": (changed("S1", acceleration_site="G1"),
+                                        "acceleration_site belongs only to euler_launch"),
+            "gate_alt": (changed("A1", transform="gate_alt"), "gate_alt needs alternates"),
+            "gate_state_phase": (changed("M1", transform="gate_state_phase", step_site="S1", off_phase_condition=1,
+                                         phase_time={"register": "s0", "offset": 8}),
+                                 "off_phase_condition must be true or false"),
+            "stock_values owner": (changed("W1", stock_values=[4]),
+                                   "stock_values belongs only to a store site under a scaling transform "
+                                   r"\(count, probability, step, damped_source\)"),
+            "requires": (changed("S1", requires=["C1"]),
+                         "requires names sites that declare stock_values or stock_value_digests"),
+            "reference role": (changed("M1", transform="gate_state_phase", step_site="D1",
+                                       phase_time={"register": "s0", "offset": 8}),
+                               "step_site 'D1' names a decay site; it must name a value_reference or step site"),
+            "word_count": (changed("S1", word_count=17), r"must be an integer in \[1, 16\]"),
+            "duplicate id": (changed("S1", id="W1"), "duplicate site id 'W1'"),
+        }
+        for label, (pkg, message) in cases.items():
+            with self.subTest(label):
+                self._refused(pkg, message)
+        pkg = self._towers()
+        pkg["ace_parts"] = {"load": {"sites": [
+            {"id": "X1", **self._loc("syn_menu_loop", 0, 0x0C000000), "transform": "vblank_wait_skip"}]}}
+        validate_package(copy.deepcopy(pkg))
+        del pkg["sites"][-1]
+        del pkg["logic"]["intervals"][0]["boundary"]
+        self._refused(pkg, "A package with ace_parts.load must declare boundary")
+
+    def test_data_files_take_a_binary_format_and_version_2_cells(self) -> None:
+        def binary(**cell: Any) -> dict[str, Any]:
+            pkg = self._towers()
+            pkg["data_files"] = [
+                {"id": "stage", "path": "USRDIR/STAGE/S01.BIN", "sha256": "3" * 64, "format": "binary",
+                 "cells": [{"offset": 16, "type": "u16", "count": 4, "transform": "count", "bound": "after"},
+                           {"offset": 64, "type": "f32", "transform": "step", **cell}]},
+                {"id": "waves", "path": "USRDIR/WAVES.CSV", "sha256": "4" * 64, "format": "csv",
+                 "header_row": 0, "first_data_row": 1,
+                 "cells": [{"column": "delay", "transform": "count", "bound": "first_at"},
+                           {"column_index": 3, "transform": "retention"}]},
+            ]
+            return pkg
+
+        validated = validate_package(binary())
+        self.assertEqual(validated["data_files"][0]["cells"][1]["count"], 1)
+        self.assertEqual(validated["data_files"][1]["cells"][0], {"column": "delay", "transform": "count",
+                                                                  "bound": "first_at"})
+        cases: dict[str, tuple[Any, str]] = {
+            "misaligned": (lambda p: p["data_files"][0]["cells"][1].update(offset=66), "not aligned to its 4-byte"),
+            "overlap": (lambda p: p["data_files"][0]["cells"][1].update(offset=20), "overlaps another cell"),
+            "cell field": (lambda p: p["data_files"][0]["cells"][1].update(rows=[1]), r"binary cell: \['rows'\]"),
+            "cell type": (lambda p: p["data_files"][0]["cells"][1].update(type="f64"), "Unknown data type 'f64'"),
+            "binary count without bound": (lambda p: p["data_files"][0]["cells"][0].pop("bound"),
+                                           "a count cell needs bound"),
+            "bound on a step": (lambda p: p["data_files"][0]["cells"][1].update(bound="after"),
+                                "no other cell transform takes it"),
+            "version 1 cell name": (lambda p: p["data_files"][0]["cells"][1].update(transform="step_x0.5"),
+                                    "is a version 1 transform name; a version 2 package says step"),
+            "rate cell": (lambda p: p["data_files"][0]["cells"][1].update(transform="rate_setting"),
+                          "Unknown data cell transform: 'rate_setting'"),
+            "binary header_row": (lambda p: p["data_files"][0].update(header_row=0),
+                                  r"binary data file: \['header_row'\]"),
+            "format": (lambda p: p["data_files"][0].update(format="gzip"),
+                       r"Unknown data file format 'gzip'; must be one of \['binary', 'csv'\]"),
+            "csv count without bound": (lambda p: p["data_files"][1]["cells"][0].pop("bound"),
+                                        r"data_files\[1\]\.cells\[0\]\.bound: a count cell needs bound"),
+            "csv rule, own index": (lambda p: p["data_files"][1].update(first_data_row=0),
+                                    r"data_files\[1\]\.first_data_row: must be an integer in \[1, 256\]"),
+            "duplicate id": (lambda p: p["data_files"][1].update(id="stage"), "duplicate data file id 'stage'"),
+            "probability, unmodified": (
+                lambda p: (p["data_files"][0]["cells"][1].update(transform="probability"),
+                           p["rng_policy"].update(mode="unmodified"), p["sites"].__delitem__(slice(6, 10))),
+                "probability rescaling requires an RNG policy other than 'unmodified'"),
+        }
+        for label, (change, message) in cases.items():
+            with self.subTest(label):
+                pkg = binary()
+                change(pkg)
+                self._refused(pkg, message)
+
+    # -- the published form -------------------------------------------------------------------
+
+    def test_published_form_keys_every_boundary_and_site_and_resolves_back(self) -> None:
+        key = enhancement_package.published_digest_key(self.EXECUTABLE)
+        for name in ("_towers", "_two_loops", "_selector"):
+            with self.subTest(name):
+                private = getattr(self, name)()
+                # Publishing a version 2 package calls no planner, store sites included.
+                with mock.patch.object(enhancement_package, "plan_site_rewrite", side_effect=AssertionError("planner")):
+                    published = self._publish(private)
+                self.assertEqual(enhancement_package.published_package_findings(published), [])
+                self.assertEqual(published["schema_version"], 2)
+                plain = validate_package(copy.deepcopy(private))
+                for (path, keyed), (_p, stock) in zip(enhancement_package.logic_boundaries(published),
+                                                      enhancement_package.logic_boundaries(plain), strict=True):
+                    word = self.words[self.site_map[stock["function"]] + stock["insn_offset"]]
+                    self.assertEqual(keyed["stock_digest"],
+                                     enhancement_package.keyed_stock_digest(key, struct.pack("<I", word)), path)
+                    self.assertNotEqual(keyed["stock_digest"], stock["stock_digest"])
+                self.assertTrue(enhancement_package.logic_boundaries(published))
+                for keyed, stock in zip(published["sites"], plain["sites"], strict=True):
+                    self.assertNotEqual(keyed["stock_digest"], stock["stock_digest"])
+                    self.assertNotIn("stock_values", keyed)
+                used = {s["function"] for s in plain["sites"]} | {
+                    b["function"] for _p, b in enhancement_package.logic_boundaries(plain)}
+                used |= {s["symbol"] for s in plain.get("data_sites", ())}
+                if name == "_selector":
+                    used.add("syn_frame_interval")
+                    store = published["sites"][-1]
+                    self.assertEqual(store["stock_value_digests"], [
+                        enhancement_package.keyed_stock_value_digest(key, "I1", value) for value in (1, 2, 4)])
+                self.assertEqual(set(published["site_map"]), used)
+                resolved, symbols = enhancement_package.resolve_published_package(
+                    published, executable=self.EXECUTABLE, read_words_fn=self._read_words,
+                    read_data_fn=self._read_data)
+                expected = copy.deepcopy(plain)
+                if name == "_selector":
+                    del expected["sites"][-1]["stock_values"]
+                    expected["sites"][-1]["stock_value_digests"] = store["stock_value_digests"]
+                self.assertEqual(enhancement_package.compute_package_digest(resolved),
+                                 enhancement_package.compute_package_digest(expected))
+                self.assertEqual(symbols, {n: self.site_map[n] for n in used})
+                # One changed boundary word is a site mismatch, by name.
+                boundary = enhancement_package.logic_boundaries(plain)[-1][1]
+                self.words[self.site_map[boundary["function"]] + boundary["insn_offset"]] ^= 1
+                with self.assertRaisesRegex(enhancement_package.PublishedPackageRefusal, "site_mismatch"):
+                    enhancement_package.resolve_published_package(
+                        published, executable=self.EXECUTABLE, read_words_fn=self._read_words,
+                        read_data_fn=self._read_data)
+
+    def test_published_form_aligns_the_selector_and_takes_inline_names(self) -> None:
+        with self.assertRaisesRegex(EnhancementPackageError, "site_map.syn_frame_interval: address '0x08a30002' "
+                                                             "must be a 4-byte-aligned"):
+            self._publish(self._selector(), syn_frame_interval=0x08A30002)
+        narrow = self._selector()
+        narrow["logic"]["selector"]["type"] = "u8"
+        self.assertEqual(self._publish(narrow, syn_frame_interval=0x08A30001)["site_map"]["syn_frame_interval"],
+                         "0x08a30001")
+        towers = self._towers()
+        self.words[0x08804102 + 16] = 0x8FBF0010   # the boundary's word, where a misaligned name puts it
+        with self.assertRaisesRegex(EnhancementPackageError, "site_map.syn_main_loop: address '0x08804102'"):
+            self._publish(towers, syn_main_loop=0x08804102)
+        # A private version 2 package may carry its names inline; they are not published beyond use.
+        racer = self._racer()
+        published = enhancement_package.publish_package(
+            racer, {}, executable=self.EXECUTABLE, disc_id=self.DISC, disc_version=self.VERSION,
+            read_words_fn=self._read_words)
+        self.assertEqual(published["site_map"], racer["site_map"])
+        with self.assertRaisesRegex(EnhancementPackageError, r"give \['syn_main_loop'\] different addresses"):
+            enhancement_package.publish_package(
+                racer, {"syn_main_loop": 0x08804200}, executable=self.EXECUTABLE, disc_id=self.DISC,
+                disc_version=self.VERSION, read_words_fn=self._read_words)
+        self.assertIn("sites[0](R1).note: The interval variable's only store.",
+                      enhancement_package.published_review_text(published))
+        # A store site whose word is not a store has no stock bits to digest.
+        towers = self._towers()
+        towers["sites"][2]["stock_values"] = [45]
+        with self.assertRaisesRegex(EnhancementPackageError, "stock_values belong to a store"):
+            self._publish(towers)
+
+    def test_published_text_is_a_label_never_a_value(self) -> None:
+        published = self._publish(self._towers())
+        cases = {
+            "four digits": ("Spawn delay of 1350 updates.", "a number of four or more digits"),
+            "drive path": ("See Q:\\synthetic-notes for the route.", "a drive path"),
+            "rooted path": ("See /synthetic-notes for the route.", "a rooted path"),
+            "URL": ("See https://example.invalid for the route.", "a URL"),
+            "literal": ("The wait compares with 0x4.", "an address or immediate literal"),
+            "instruction": ("The wait is slti v0 on the counter.", "MIPS instruction text"),
+        }
+        places: tuple[tuple[str, Any, str], ...] = (
+            ("$.sites[1].note", lambda doc: doc["sites"][1], "note"),
+            ("$.data_sites[0].note", lambda doc: doc["data_sites"][0], "note"),
+            ("$.logic.intervals[0].note", lambda doc: doc["logic"]["intervals"][0], "note"),
+            ("$.description", lambda doc: doc, "description"),
+        )
+        for label, (text, what) in cases.items():
+            for where, owner, field in places:
+                with self.subTest(label, where=where):
+                    changed = copy.deepcopy(published)
+                    owner(changed)[field] = text
+                    findings = enhancement_package.published_package_findings(changed)
+                    self.assertTrue(any(f.startswith(f"{where} contains {what}") for f in findings), findings)
+        self.assertEqual(enhancement_package.published_package_findings(published), [])
+        # "and/or", a ratio and a short count are labels.
+        fine = copy.deepcopy(published)
+        fine["sites"][1]["note"] = "Unit and/or cursor speed, one step per update: 60 a second."
+        self.assertEqual(enhancement_package.published_package_findings(fine), [])
+        # The publish command knows each site's stock word: a note may not state it or its image.
+        for sid, text in (("C1", "Spawn delay of 45 updates."), ("C1", "Becomes 180 updates."),
+                          ("S1", "Unit speed 1.0 per update."), ("S1", "Unit speed becomes 0.25."),
+                          ("W1", "4 VBLANKs per update become one."), ("T1", "The first cooldown is 30 updates.")):
+            with self.subTest(sid, text=text):
+                private = self._towers()
+                next(s for s in private["sites"] + private["data_sites"] if s["id"] == sid)["note"] = text
+                validate_package(copy.deepcopy(private))
+                with self.assertRaisesRegex(EnhancementPackageError, "the note states its own site's stock value"):
+                    self._publish(private)
+        # A published package carries no stock values and is never a scaffold.
+        valued = copy.deepcopy(published)
+        valued["sites"][2]["stock_values"] = [45]
+        self.assertIn("carries no values read from the game",
+                      enhancement_package.published_package_findings(valued)[0])
+        scaffold = self._towers()
+        scaffold["tier"] = "scaffold"
+        with self.assertRaisesRegex(EnhancementPackageError, "tier: a scaffold package is an authoring start"):
+            self._publish(scaffold)
+        self.assertIn("never published",
+                      enhancement_package.published_package_findings({**published, "tier": "scaffold"})[0])
+
+    def test_publication_audit_refuses_private_files_and_unpublishable_packages(self) -> None:
+        import publish_audit
+
+        published = self._publish(self._towers())
+        good = "assets/enhancements/ulus99999-60hz.json"
+
+        def encode(doc: Any) -> tuple[bytes, None]:
+            return (json.dumps(doc).encode("utf-8"), None)
+
+        self.assertEqual(publish_audit.check_enhancement_packages({good: encode(published)}), [])
+        noted = copy.deepcopy(published)
+        noted["sites"][0]["note"] = "See /synthetic-notes for the route."
+        cases = {
+            "candidates file in the folder": ({"assets/enhancements/ulus99999-60hz.candidates.json": encode({})},
+                                              "ENHANCEMENT_CANDIDATES_FILE"),
+            "candidates file elsewhere": ({"docs/ULUS99999-60hz.Candidates.JSON": encode({"candidates": []})},
+                                          "ENHANCEMENT_CANDIDATES_FILE"),
+            "evidence sidecar": ({"tools/ulus99999-60hz.evidence.json": (None, "unreadable")},
+                                 "ENHANCEMENT_EVIDENCE_SIDECAR"),
+            "scaffold": ({good: encode({**published, "tier": "scaffold"})}, "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            "private version 2 declaration": ({good: encode(self._towers())}, "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+            "version 2 package elsewhere": ({"docs/towers.json": encode(published)},
+                                            "ENHANCEMENT_PACKAGE_OUTSIDE_DIR"),
+            "note with a path": ({good: encode(noted)}, "ENHANCEMENT_PACKAGE_GAME_BYTES"),
+        }
+        for label, (content, code) in cases.items():
+            with self.subTest(label):
+                self.assertEqual([f.code for f in publish_audit.check_enhancement_packages(content)], [code])
+        # The same names are refused as packages, by name.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for name, kind in (("ulus99999-60hz.candidates.json", "a candidates file"),
+                               ("ulus99999-60hz.evidence.json", "an evidence sidecar"),
+                               ("ULUS99999-Ace.Evidence.JSON", "an evidence sidecar")):
+                path = Path(tmp_dir) / name
+                path.write_text(json.dumps(self._towers()), encoding="utf-8")
+                with self.assertRaisesRegex(EnhancementPackageError, f"{name} is {kind}, not a package"):
+                    load_package(path)
+                with mock.patch("sys.stderr", new=StringIO()) as stderr:
+                    self.assertEqual(enhancement_package.main([str(path)]), 1)
+                self.assertIn("not a package", stderr.getvalue())
+            # A file that only ends in the same words is not a package's private file: the loader
+            # reads it as the package it is.
+            for name in ("notes.evidence.json", "synth-60hz.candidates.json"):
+                path = Path(tmp_dir) / name
+                path.write_text(json.dumps(self._towers()), encoding="utf-8")
+                self.assertEqual(validate_package(load_package(path))["schema_version"], 2)
+
+    def test_a_private_file_is_known_by_its_package_name_and_nothing_else(self) -> None:
+        import publish_audit
+
+        kind = enhancement_package.private_sidecar_kind
+        # The name is the published package's own, before the ending: one rule, held in one place.
+        self.assertEqual(publish_audit._PUBLISHED_PACKAGE_NAME.pattern,
+                         rf"^{enhancement_package.PACKAGE_FILE_STEM}\.json$")
+        self.assertEqual(set(publish_audit._PACKAGE_PRIVATE_FILES), set(enhancement_package.PRIVATE_SIDECAR_KINDS))
+        for name, expected in {
+            "ulus99999-60hz.candidates.json": "candidates",
+            "ulus99999-60hz.evidence.json": "evidence",
+            "ucus12345-ace-mode.evidence.json": "evidence",
+            "ULUS99999-60HZ.EVIDENCE.JSON": "evidence",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(kind(name), expected)
+        not_private = (
+            "pspdev.evidence.json",                 # another tool's evidence file
+            "notes.candidates.json",
+            "ulus99999.evidence.json",              # a disc ID with no kind
+            "ulus9999-60hz.evidence.json",          # four digits: not a disc ID
+            "x-ulus99999-60hz.evidence.json",
+            "ulus99999-60hz.evidence.json.txt",
+            "ulus99999-60hz.evidence.json\n",
+            "ulus99999-60hz.evidence",
+            "ulus99999-60hz.symbols.json",          # the symbol map has its own rule
+            "ulus99999-60hz.json",                  # the package itself
+            "ulus99999-60hz.proof.json",
+        )
+        for name in not_private:
+            with self.subTest(name):
+                self.assertIsNone(kind(name))
+
+        def audit(path: str, document: Any) -> list[str]:
+            content = {path: (json.dumps(document).encode("utf-8"), None)}
+            return [finding.code for finding in publish_audit.check_enhancement_packages(content)]
+
+        # The audit refuses a package's private file wherever it is and whatever it holds.
+        for folder in ("", "docs/", "assets/upstream/", "assets/enhancements/", "a/b/c/"):
+            with self.subTest(folder=folder):
+                self.assertEqual(audit(folder + "ulus99999-60hz.evidence.json", {"archive": {}}),
+                                 ["ENHANCEMENT_EVIDENCE_SIDECAR"])
+                self.assertEqual(audit(folder + "Ulus99999-60hz.Candidates.json", []),
+                                 ["ENHANCEMENT_CANDIDATES_FILE"])
+        # It does not judge another file by its ending: the tracked evidence of the toolchain image
+        # is one, with its real bytes.
+        tracked = sorted((ROOT / "assets").rglob("*.evidence.json")) + sorted((ROOT / "assets").rglob(
+            "*.candidates.json"))
+        for file in tracked:
+            with self.subTest(file=file.name):
+                content = {file.relative_to(ROOT).as_posix(): (file.read_bytes(), None)}
+                self.assertEqual(publish_audit.check_enhancement_packages(content), [])
+        for other in ("assets/upstream/pspdev.evidence.json", "docs/notes.candidates.json",
+                      "tools/ulus99999.evidence.json"):
+            with self.subTest(other=other):
+                self.assertEqual(audit(other, {"archive": {"verified": True}}), [])
+        # The package folder still holds published packages only, and a package under another name
+        # is still a package outside the folder.
+        self.assertEqual(audit("assets/enhancements/notes.evidence.json", {}), ["ENHANCEMENT_PACKAGE_NAME"])
+        self.assertEqual(audit("docs/notes.evidence.json", self._publish(self._towers())),
+                         ["ENHANCEMENT_PACKAGE_OUTSIDE_DIR"])
+
+    # -- the schema aid -----------------------------------------------------------------------
+
+    def test_schema_aid_names_what_the_validator_takes(self) -> None:
+        """The version 2 part of the schema aid holds the validator's own names and limits."""
+        ep = enhancement_package
+        document = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        aid = schema_aid(2)
+        defs = aid["$defs"]
+
+        def nodes(node: Any) -> list[Any]:
+            children = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+            return [node] + [found for child in children for found in nodes(child)]
+
+        def resolve(pointer: str) -> Any:
+            self.assertTrue(pointer.startswith("#/"), pointer)
+            node: Any = document
+            for part in pointer[2:].split("/"):
+                self.assertIn(part, node, pointer)
+                node = node[part]
+            return node
+
+        # Every reference stays inside the file and names something that is there.
+        pointers = [node["$ref"] for node in nodes(document) if isinstance(node, dict) and "$ref" in node]
+        self.assertGreater(len(pointers), 40)
+        for pointer in pointers:
+            self.assertIsInstance(resolve(pointer), dict)
+
+        # The root: every key the validator takes and no other, in both the private and published form.
+        self.assertIs(aid["additionalProperties"], False)
+        self.assertEqual(aid["properties"]["schema_version"]["const"], ep.SCHEMA_VERSION_2)
+        self.assertEqual(set(aid["properties"]), ep.V2_ROOT_KEYS | ep.PUBLISHED_KEYS)
+        self.assertEqual(set(aid["required"]), {"schema_version", *ep._V2_REQUIRED_ROOT_KEYS})
+        self.assertEqual(aid["properties"]["category"]["const"], "timing_frame_presentation")
+        capabilities = aid["properties"]["capabilities"]
+        self.assertEqual(set(capabilities["items"]["enum"]), {ep.V2_CAPABILITY, *ep.V2_WRITE_CAPABILITIES.values()})
+        self.assertEqual(capabilities["contains"], {"const": ep.V2_CAPABILITY})
+        self.assertEqual(set(aid["properties"]["timing_model"]["enum"]), ep.V2_TIMING_MODELS)
+        self.assertEqual(set(aid["properties"]["tier"]["enum"]), ep.V2_TIERS)
+        self.assertEqual(set(aid["properties"]["rng_policy"]["properties"]), ep.RNG_POLICY_KEYS)
+        self.assertEqual(set(aid["properties"]["rng_policy"]["properties"]["mode"]["enum"]), ep.V2_RNG_POLICY_MODES)
+        self.assertEqual(aid["properties"]["description"]["maxLength"], ep.V2_DESCRIPTION_MAX)
+        self.assertEqual(set(aid["dependentRequired"]["published_package"]),
+                         (ep.PUBLISHED_KEYS - {"published_package"}) | {"executable_sha256"})
+        # A private version 2 package may carry its own site map, so site_map does not imply the published form.
+        self.assertEqual(set(aid["dependentRequired"]), ep.PUBLISHED_KEYS - {"site_map"})
+
+        # logic, its intervals and the selector.
+        logic = defs["logic"]
+        self.assertIs(logic["additionalProperties"], False)
+        self.assertEqual(set(logic["properties"]), ep.V2_LOGIC_KEYS)
+        self.assertEqual(logic["properties"]["target_interval"]["const"], ep.V2_TARGET_INTERVAL)
+        self.assertEqual((logic["properties"]["intervals"]["minItems"], logic["properties"]["intervals"]["maxItems"]),
+                         (1, ep.V2_INTERVALS_MAX))
+        interval = defs["interval"]
+        self.assertIs(interval["additionalProperties"], False)
+        self.assertEqual(set(interval["properties"]), ep.V2_INTERVAL_KEYS)
+        stock = interval["properties"]["stock_interval"]
+        self.assertEqual((stock["minimum"], stock["maximum"]), (1, ep.V2_STOCK_INTERVAL_MAX))
+        by_name, by_variable = defs["selector"]["oneOf"]
+        self.assertEqual(by_name["const"], ep.V2_SELECTOR_WAIT_ARGUMENT)
+        self.assertIs(by_variable["additionalProperties"], False)
+        self.assertEqual(set(by_variable["properties"]), ep.V2_SELECTOR_KEYS)
+        self.assertEqual(by_variable["properties"]["type"]["enum"], list(ep.V2_SELECTOR_TYPES))
+        self.assertEqual(resolve(defs["boundary"]["$ref"]), schema_aid(1)["properties"]["update_boundary"])
+
+        # A site: the version 2 names only, and each kept field defined where version 1 defines it.
+        site = defs["site"]
+        self.assertIs(site["additionalProperties"], False)
+        self.assertEqual(set(site["properties"]), ep.V2_SITE_KEYS)
+        self.assertEqual(site["properties"]["transform"]["enum"], list(ep.V2_SITE_TRANSFORMS))
+        self.assertFalse(set(site["properties"]["transform"]["enum"]) & set(ep.V2_RENAMED_TRANSFORMS.values()))
+        v1_site = "#/$defs/version_1/properties/sites/items/properties/"
+        for key in sorted((ep.SITE_KEYS & ep.V2_SITE_KEYS) - {"transform"}):
+            self.assertEqual(site["properties"][key], {"$ref": v1_site + key}, key)
+        self.assertEqual(site["properties"]["off_phase_condition"], {"$ref": v1_site + "odd_phase_condition"})
+        for key, values in (("bound", ep.V2_COUNT_BOUNDS), ("field_type", ep.V2_FIELD_TYPES),
+                            ("order", ep.V2_EULER_ORDERS), ("role", tuple(ep.V2_RATE_ROLES)),
+                            ("unit", ep.V2_RATE_UNITS), ("rounding", ep.V2_RATE_ROUNDINGS)):
+            self.assertEqual(site["properties"][key]["enum"], list(values), key)
+        self.assertEqual(site["properties"]["gate_phase"]["maximum"], ep.V2_STOCK_INTERVAL_MAX - 1)
+        gate_phase_rule = next(rule for rule in site["allOf"] if rule.get("if") == {"required": ["gate_phase"]})
+        self.assertEqual(set(gate_phase_rule["then"]["properties"]["transform"]["enum"]), ep.V2_GATE_PHASE_TRANSFORMS)
+
+        # Data: a data site, and the two data file forms.
+        data_site = defs["data_site"]
+        self.assertIs(data_site["additionalProperties"], False)
+        self.assertEqual(set(data_site["properties"]), ep.V2_DATA_SITE_KEYS)
+        self.assertEqual(data_site["properties"]["transform"]["enum"], list(ep.V2_DATA_SITE_TRANSFORMS))
+        binary = defs["binary_file"]
+        self.assertEqual(set(binary["properties"]), ep.V2_BINARY_FILE_KEYS)
+        cell = binary["properties"]["cells"]["items"]
+        self.assertIs(cell["additionalProperties"], False)
+        self.assertEqual(set(cell["properties"]), ep.V2_BINARY_CELL_KEYS)
+        self.assertEqual(cell["properties"]["transform"]["enum"], list(ep.V2_CELL_TRANSFORMS))
+        self.assertEqual(set(cell["properties"]["type"]["enum"]), set(enhancement_package.DATA_TYPES))
+        self.assertEqual(cell["properties"]["offset"]["maximum"], ep.V2_BINARY_OFFSET_MAX)
+        csv_file = copy.deepcopy(defs["csv_file"])
+        csv_cell = csv_file["properties"]["cells"]["items"]
+        self.assertEqual(set(csv_cell["properties"]), enhancement_package.CSV_CELL_KEYS | {"bound"})
+        self.assertEqual(csv_cell["properties"]["transform"]["enum"], list(ep.V2_CELL_TRANSFORMS))
+        # Apart from the cell's transform names and its bound, a csv file is version 1's, word for word.
+        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"])
+        for file_schema in (csv_file, v1_file):
+            file_schema.pop("description", None)
+            cell_schema = file_schema["properties"]["cells"]["items"]
+            cell_schema.pop("allOf", None)
+            cell_schema["properties"].pop("bound", None)
+            del cell_schema["properties"]["transform"]
+        self.assertEqual(csv_file, v1_file)
+
+        # Check numeric limits without an optional JSON Schema engine.
+        csv_props = defs["csv_file"]["properties"]
+        csv_cells = csv_props["cells"]["items"]["properties"]
+        for field, keyword, limit in (
+            (by_variable["properties"]["offset"], "maximum", ep.V2_SELECTOR_OFFSET_MAX),
+            (binary["properties"]["path"], "maxLength", ep.DATA_FILE_PATH_MAX),
+            (cell["properties"]["count"], "maximum", ep.V2_BINARY_COUNT_MAX),
+            (csv_props["path"], "maxLength", ep.DATA_FILE_PATH_MAX),
+            (csv_props["header_row"], "maximum", ep.CSV_HEADER_ROW_MAX),
+            (csv_props["first_data_row"], "maximum", ep.CSV_FIRST_DATA_ROW_MAX),
+            (csv_cells["column_index"], "maximum", ep.CSV_COLUMN_INDEX_MAX),
+            (csv_cells["rows"]["items"], "maximum", ep.CSV_ROW_INDEX_MAX),
+        ):
+            self.assertEqual(field[keyword], limit)
+        stock_rule = next(rule for rule in site["allOf"]
+                          if "stock_values" in rule.get("then", {}).get("properties", {}))
+        self.assertEqual(stock_rule["then"]["properties"]["stock_values"]["items"]["maximum"],
+                         ep.V2_STOCK_INTERVAL_MAX)
+
+        # A note and the description: the same text rule as the validator's, on both sides of each limit.
+        note = defs["note"]
+        self.assertEqual((note["minLength"], note["maxLength"]), (1, ep.V2_NOTE_MAX))
+        self.assertEqual(aid["properties"]["description"]["pattern"], note["pattern"])
+        # A JSON Schema pattern is an ECMA-262 one, where "$" is the end of the text and nothing
+        # else; Python's "$" also matches before a final newline, so it is read here as "\Z".
+        self.assertTrue(note["pattern"].endswith("$"))
+        self.assertNotIn(r"\s", note["pattern"])  # ECMA-262 and Python disagree on this shorthand.
+        pattern = re.compile(note["pattern"][:-1] + r"\Z")
+        for text in ("A label.", "x", "two words", "café label", "x" * 160, "x" * 161, "", " padded",
+                     "padded ", "tab\there", "line\nbreak", "ends\n", "\x7f", "a\x7fb", " nbsp", "nbsp ",
+                     "a b", "\x00", " ", "\ufeffnote", "note\ufeff", "a\ufeffb", "\ufeff", "\u0085note"):
+            with self.subTest(text=text):
+                towers = self._towers()
+                towers["sites"][0]["note"] = text
+                try:
+                    validate_package(towers)
+                    accepted = True
+                except EnhancementPackageError:
+                    accepted = False
+                in_aid = bool(pattern.search(text)) and note["minLength"] <= len(text) <= note["maxLength"]
+                self.assertEqual(in_aid, accepted)
+
+    def test_v2_description_text_matches_the_aid(self) -> None:
+        description = schema_aid(2)["properties"]["description"]
+        pattern = re.compile(description["pattern"].removesuffix("$") + r"\Z")
+        for text in ("\ufeffdescription", "description\ufeff", "\u0085description",
+                     "description ", "line\nbreak", "", "d" * 1024, "d" * 1025):
+            with self.subTest(text=text):
+                package = self._towers()
+                package["description"] = text
+                accepted = True
+                try:
+                    validate_package(package)
+                except EnhancementPackageError:
+                    accepted = False
+                self.assertEqual(accepted, bool(pattern.fullmatch(text))
+                                 and description["minLength"] <= len(text) <= description["maxLength"])
+
+    def test_schema_aid_accepts_what_the_validator_accepts(self) -> None:
+        """Checked with a JSON Schema validator: the aid is never stricter than the validator, and
+        it states the rules a schema can state."""
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("NOT_RUN: the jsonschema package is not installed")
+        document = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator.check_schema(document)
+        checker = jsonschema.Draft202012Validator(document)
+
+        def errors(doc: Any) -> list[str]:
+            return [f"{list(error.absolute_path)}: {error.message}" for error in checker.iter_errors(doc)]
+
+        accepted: dict[str, dict[str, Any]] = {name: getattr(self, name)()
+                                               for name in ("_towers", "_racer", "_selector", "_two_loops")}
+        for name in ("_towers", "_selector", "_two_loops"):
+            accepted[name + " published"] = self._publish(getattr(self, name)())
+        scaffold = self._racer()
+        del scaffold["logic"]["intervals"][0]["boundary"]
+        scaffold["tier"] = "scaffold"
+        accepted["scaffold"] = scaffold
+        for path in sorted((ROOT / "assets" / "enhancements").glob("*.json")):
+            accepted[path.name] = json.loads(path.read_text(encoding="utf-8"))  # the shipped version 1 packages
+        self.assertGreaterEqual(len(accepted), 10)
+        for name, doc in accepted.items():
+            with self.subTest(name):
+                validate_package(copy.deepcopy(doc))
+                self.assertEqual(errors(doc), [])
+
+        def changed(name: str, change: Any) -> dict[str, Any]:
+            doc: dict[str, Any] = getattr(self, name)()
+            change(doc)
+            return doc
+
+        refused = {
+            "another version": changed("_towers", lambda p: p.update(schema_version=3)),
+            "version 1 transform name": changed("_towers", lambda p: p["sites"][2].update(transform="count_x2")),
+            "version 1 root field": changed("_towers", lambda p: p.update(
+                update_boundary=p["logic"]["intervals"][0]["boundary"])),
+            "version 2 field in version 1": changed("_towers", lambda p: p.update(schema_version=1)),
+            "no logic": changed("_towers", lambda p: p.pop("logic")),
+            "target interval": changed("_towers", lambda p: p["logic"].update(target_interval=2)),
+            "stock interval": changed("_towers", lambda p: p["logic"]["intervals"][0].update(stock_interval=9)),
+            "selector with one interval": changed("_towers", lambda p: p["logic"].update(selector="wait_argument")),
+            "selector without logic.boundary": changed("_selector", lambda p: p["logic"].pop("boundary")),
+            "interval boundary under a selector": changed("_selector", lambda p: p["logic"]["intervals"][0].update(
+                boundary=p["logic"]["boundary"])),
+            "interval of several without a boundary": changed(
+                "_two_loops", lambda p: p["logic"]["intervals"][0].pop("boundary")),
+            "site without intervals": changed("_two_loops", lambda p: p["sites"][0].pop("intervals")),
+            "intervals in a one-interval package": changed("_towers", lambda p: p["sites"][0].update(intervals=["game"])),
+            "unknown site field": changed("_towers", lambda p: p["sites"][0].update(odd_phase_condition=True)),
+            "bound on a step": changed("_towers", lambda p: p["sites"][1].update(bound="after")),
+            "launch without order": changed("_towers", lambda p: p["sites"][8].pop("order")),
+            "order on a count": changed("_towers", lambda p: p["sites"][2].update(order="explicit")),
+            "rate without role": changed("_racer", lambda p: p["sites"][0].pop("role")),
+            "time role without unit": changed("_racer", lambda p: p["sites"][1].pop("unit")),
+            "unit on a count of VBLANKs": changed("_racer", lambda p: p["sites"][0].update(unit="ms")),
+            "gate phase without a note": changed("_towers", lambda p: p["sites"][9].pop("note")),
+            "long note": changed("_towers", lambda p: p["sites"][0].update(note="n" * 161)),
+            "padded note": changed("_towers", lambda p: p["sites"][0].update(note=" padded")),
+            "count data site without bound": changed("_towers", lambda p: p["data_sites"][0].pop("bound")),
+            "per-transform capability": changed("_towers", lambda p: p["capabilities"].append("count_x2")),
+            "no rescale capability": changed("_towers", lambda p: p.update(capabilities=["launch_velocity_write"])),
+            "gate with unmodified rolls": changed("_towers", lambda p: p["rng_policy"].update(mode="unmodified")),
+            "version 1 rng mode": changed("_towers", lambda p: p["rng_policy"].update(mode="subtick_30hz")),
+            "tier of another kind": changed("_towers", lambda p: p.update(tier="full")),
+            "any title": changed("_towers", lambda p: p.update(target_title_id="*")),
+            "published scaffold": {**self._publish(self._towers()), "tier": "scaffold"},
+            "Experimental status": changed("_towers", lambda p: p.update(
+                status="experimental", experimental_reason="No symbolic site yet.")),
+        }
+        for name, doc in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(EnhancementPackageError):
+                    validate_package(copy.deepcopy(doc))
+                self.assertNotEqual(errors(doc), [])
+
+    # -- building is a later change -----------------------------------------------------------
+
+    def test_a_build_refuses_a_version_2_package_by_name(self) -> None:
+        private = self._towers()
+        published = self._publish(private)
+        resolved, symbols = enhancement_package.resolve_published_package(
+            published, executable=self.EXECUTABLE, read_words_fn=self._read_words, read_data_fn=self._read_data)
+        sha = hashlib.sha256(self.EXECUTABLE).hexdigest()
+        calls = {
+            "sites": lambda pkg: enhancement_package.verify_and_resolve_sites(
+                pkg, executable_sha256=sha, symbol_to_addr=symbols, read_words_fn=self._read_words),
+            "boundary": lambda pkg: enhancement_package.verify_and_resolve_update_boundary(
+                pkg, symbol_to_addr=symbols, read_words_fn=self._read_words),
+            "ace parts": lambda pkg: enhancement_package.verify_and_resolve_ace_parts(
+                pkg, symbol_to_addr=symbols, read_words_fn=self._read_words),
+            "data sites": lambda pkg: enhancement_package.verify_and_resolve_data_sites(
+                pkg, symbol_to_addr=symbols, read_data_fn=self._read_data),
+        }
+        for label, call in calls.items():
+            for form, pkg in (("private", private), ("resolved", resolved)):
+                with self.subTest(label, form=form):
+                    with self.assertRaisesRegex(EnhancementPackageError, r"^schema_version: version_2_not_built: "):
+                        call(pkg)
 
 
 if __name__ == "__main__":

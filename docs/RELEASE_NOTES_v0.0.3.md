@@ -1,7 +1,7 @@
 # Nakagawa Recomp v0.0.3 Release Notes
 
-Status: CURRENT. These are the notes of the v0.0.3 release, **v0.0.3 - Service Ace!**; its release page names the
-exact commit.
+Status: HISTORICAL. These are the notes of the v0.0.3 release, **v0.0.3 - Service Ace!**, kept as released; its
+release page names the exact commit. The current release is v0.0.4 ([notes](RELEASE_NOTES_v0.0.4.md)).
 Release scope: what landed on `main` after v0.0.2, listed below.
 Audience: players and contributors updating from v0.0.2 or v0.0.1, or trying Nakagawa for the first time.
 

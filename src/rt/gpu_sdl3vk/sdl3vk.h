@@ -145,6 +145,10 @@ void sdl3vk_set_audio_active_cb(int (*cb)(void));
  * pass (below), else in a box of its own at the top left. A HUD that is on but does not fit the
  * window counts as not showing. The box needs a window of at least 240x22 pixels. */
 void sdl3vk_set_logic_slowed_cb(int (*cb)(unsigned *rate));
+/* What F2 does: the runtime's save-state key (sr_savestate_request, replay_checkpoint.h). Called on
+ * the window's thread, once per press, not while the on-screen keyboard has the keys. NULL (the
+ * default) leaves F2 doing nothing. */
+void sdl3vk_set_savestate_key_cb(void (*cb)(void));
 /* That notice's words for a rate in updates/s ("60 FPS logic: 52/s - SLOWED"), as the HUD and
  * the UI pass show them; returns `out`. */
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate);
@@ -173,6 +177,9 @@ typedef struct {
     unsigned logic_rate;          /* its rate in updates/s */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
+/* Whether the frame reached the presentation engine, and whether the renderer stopped.
+ * Called after a present with a UI pass, or when a present encounters a terminal renderer. */
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal));
 
 /* Ace Mode's smooth motion (src/rt/gpu_sdl3vk/ace_smooth.h). Called on every present, before the
  * frame blit, with `src` in TRANSFER_SRC_OPTIMAL, or VK_NULL_HANDLE when the present is
@@ -361,7 +368,8 @@ uint32_t sdl3vk_take_pad_pulses(void);
 enum {
     SDL3VK_PAUSE_REQUEST_NONE = 0,
     SDL3VK_PAUSE_REQUEST_USER = 1,      /* Esc, F1 or Guide */
-    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2   /* the open gamepad was disconnected */
+    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the open gamepad was disconnected */
+    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
 
