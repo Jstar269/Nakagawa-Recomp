@@ -2048,6 +2048,36 @@ class ApprovalDiagnosticTests(unittest.TestCase):
         self.assertIn("records read=0", message)
         self.assertNotIn("dispatch runs:", message)
 
+    def test_normalise_keeps_only_known_non_negative_integer_diagnostics(self) -> None:
+        """A snapshot's diagnostics are candidate-shaped data: normalise keeps known non-negative integer counts and
+        integer run IDs only, so nothing else can reach the refusal reason, the log or the step summary."""
+        injected = "1\n::error::forged [link](https://evil.example)"
+        scenario = _carried(records=())
+        scenario.raw["approval_diagnostics"] = {
+            "dispatch": {
+                "runs_listed": 3,
+                "runs_read": True,
+                "dropped_title": 2.0,
+                "dropped_event": -1,
+                "jobs_ignored": injected,
+                "dropped_branch": [1],
+                "not_a_count": 5,
+                "trusted_run_ids": [7, "8", True, -2, 9.0, [10], injected],
+            },
+            "head": {"runs_listed": "[link](https://evil.example)", "runs_read": 1},
+            "unknown_section": {"runs_listed": 4},
+        }
+        normalised = ctv.normalise(scenario.raw)
+        self.assertEqual(normalised["approval_diagnostics"],
+                         {"dispatch": {"runs_listed": 3, "trusted_run_ids": [7]}, "head": {"runs_read": 1}})
+        message = self._unapproved_message(ctv.evaluate(normalised))
+        for forbidden in ("::error::", "\n", "evil.example", "[link]", "forged"):
+            self.assertNotIn(forbidden, message)
+        for shape in (injected, ["dispatch"], 3, None):
+            scenario.raw["approval_diagnostics"] = shape
+            with self.subTest(shape=shape):
+                self.assertIsNone(ctv.normalise(scenario.raw)["approval_diagnostics"])
+
 
 class CarriedApprovalCollectorTests(unittest.TestCase):
     def collect(self, scenario: Scenario, digest: str = D1, **errors) -> dict:
