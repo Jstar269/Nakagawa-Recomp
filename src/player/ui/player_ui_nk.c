@@ -3805,7 +3805,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     } else {
         out->package_state = PLAYER_UI_PACKAGE_MISSING;
     }
-    build_blocker = (package_ready || checking || check_failed || starting || running)
+    bool android_import_ready = package_status == NK_RUNTIME_PACKAGE_MISSING &&
+        !checking && !check_failed && !starting && !running &&
+        (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE) &&
+        index == app->selected_game_index && player_app_android_package_available(app, game);
+    build_blocker = (package_ready || checking || check_failed || starting || running || android_import_ready)
         ? NULL : player_app_package_build_preflight_blocker(app, index);
     out->build_preflight_message = build_blocker
         ? player_preflight_plain_message(build_blocker) : "";
@@ -3819,7 +3823,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        disc (#295). The title screen shows this only while the package still
        needs it. */
     out->input_note =
-        game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
+        !android_import_ready && game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
             ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
@@ -3985,7 +3989,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         }
     } else if (package_status == NK_RUNTIME_PACKAGE_MISSING) {
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE);
-        if (!build_blocker) {
+        if (android_import_ready) {
+            out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY);
+            out->primary_action_enabled = true;
+            primary = PLAYER_UI_PRIMARY_PLAY;
+        } else if (!build_blocker) {
             out->primary_action_enabled = true;
             primary = PLAYER_UI_PRIMARY_BUILD;
         }

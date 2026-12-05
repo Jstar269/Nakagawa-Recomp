@@ -31,6 +31,7 @@
     X("NK_ANDROID_APP_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the folder the app unpacked its bundled files to; host startup makes it the working directory.") \
     X("NK_ANDROID_DATA_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the app's private files folder, under which the per-user settings, data, saves, cache and logs are laid out.") \
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
+    X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \
     X("NK_INPUT_PROFILE", "path", "unset: SR_INPUT_PROFILE, then input_profile.json in the config folder", "core/nk_input_profile.c", "Input profile the runtime loads; the launcher sets it to a disc's own mapping.") \
     X("NK_VIDEOREC_FAKE_FFMPEG", "string", "unset (the self-test sets it per case)", "videorec_selftest.c", "How the videorec self-test, run as a fake FFmpeg, ends: enc= and mux= each ok, slow:MS, fail, dead or crash.") \
     X("NK_VIDEOREC_FAKE_STALLS", "path", "unset (the self-test and the display smoke set it)", "videorec_selftest.c", "Test only: file the stalling fake FFmpeg (the videorec self-test) writes its stall count, the stalls that held the recorder and their time to.") \

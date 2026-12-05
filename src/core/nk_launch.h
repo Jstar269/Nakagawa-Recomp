@@ -256,6 +256,10 @@ bool nk_launch_runtime_package_available(const char *root, const char *title_id)
  * (nk_title_manifest_enhancement_variant_valid), so no path is ever formed from it. */
 bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_size);
 
+/* Install a stock arm64 PC package for an existing library entry. */
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size);
+
 /* Validate the v1 package discovered for a concrete player library entry: the
  * authentic package, or the enhanced build game->enhancement_package_id names.
  * The root is the per-user data root (or an explicit test/user override). */

@@ -2454,6 +2454,7 @@ typedef struct {
     char ui_root[MAX_PATH_LEN];
     int launcher_display_bounds[4];
     /* Results, written by player_launch_work_run. */
+    bool installed_android_package;
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
@@ -2465,6 +2466,7 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
+bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 

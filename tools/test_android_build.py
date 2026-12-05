@@ -199,6 +199,19 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    def test_package_import_is_requested_from_the_title_card_and_checked_before_launch(self) -> None:
+        java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+        self.assertIn('getExternalFilesDir("package-import")', java.read_text(encoding="utf-8"))
+        ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
+        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", ui)
+        state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
+        availability = state.split("bool player_app_android_package_available(", 1)[1]
+        availability = availability.split("void player_launch_work_run(", 1)[0]
+        self.assertIn("player_app_data_root(app, root, sizeof(root))", availability)
+        launch = state.split("void player_launch_work_run(", 1)[1]
+        self.assertLess(launch.index("nk_launch_import_android_package("),
+                        launch.index("nk_launch_validate_runtime_package_for_launch("))
+
     def test_sdl_pins_match_hosted_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
