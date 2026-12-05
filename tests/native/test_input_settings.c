@@ -1938,6 +1938,76 @@ static void test_touch_controls(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 14 PASSED!\n");
 }
 
+static void test_coded_arms_menu_preset(void) {
+    printf("[INPUT_SETTINGS_TEST] Coded Arms Plugin Selection and pause keys...\n");
+    static NkInputProfileFile file;
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    assert(nk_input_profile_file_load(&file, "assets/input_profiles/coded-arms-keyboard-mouse.json",
+                                      diag, sizeof(diag)) == NK_OK);
+    const NkInputProfile *profile = nk_input_profile_file_resolve(&file, "ULUS10019", diag, sizeof(diag));
+    assert(profile);
+    assert(profile != &file.global);
+    /* Gameplay steering stays on W/A/S/D; Q/E are the menu's own page keys. */
+    assert(nk_input_profile_key_buttons(profile, nk_host_key_from_name("e")) == 0);
+    assert(nk_input_profile_key_buttons(profile, nk_host_key_from_name("q")) == 0);
+    bool keys[NK_HOST_KEY_LIMIT] = {false};
+    uint8_t lx = 128, ly = 128;
+    keys[nk_host_key_from_name("d")] = true;
+    assert(nk_input_profile_eval_key_analog(profile, keys, NK_HOST_KEY_LIMIT, &lx, &ly));
+    assert(lx > 128 && ly == 128);
+    assert(!profile->aim.mouse && !profile->aim.coded_arms_mouse && !profile->aim.coded_arms_widen_fov &&
+           !profile->aim.coded_arms_reduce_recoil && !profile->aim.coded_arms_weapon_keys &&
+           !profile->aim.coded_arms_disable_lock_on);
+    assert(profile->aim.coded_arms_recoil_reduction == 100);
+
+    /* Each option survives a file handoff without activating the others. */
+    char path[NK_MAX_PATH];
+    const int path_len = snprintf(path, sizeof(path), "%s%ccoded-arms-profile.json",
+                                  native_test_get_root(), nk_platform_path_separator());
+    assert(path_len > 0 && (size_t)path_len < sizeof(path));
+    NkInputProfile saved = *profile;
+    NkInputProfile loaded = *profile;
+    bool *const settings[] = {
+        &saved.aim.coded_arms_mouse, &saved.aim.coded_arms_widen_fov,
+        &saved.aim.coded_arms_reduce_recoil, &saved.aim.coded_arms_weapon_keys,
+        &saved.aim.coded_arms_disable_lock_on,
+    };
+    const bool *const persisted[] = {
+        &loaded.aim.coded_arms_mouse, &loaded.aim.coded_arms_widen_fov,
+        &loaded.aim.coded_arms_reduce_recoil, &loaded.aim.coded_arms_weapon_keys,
+        &loaded.aim.coded_arms_disable_lock_on,
+    };
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        *settings[i] = true;
+        assert(nk_input_profile_save(&saved, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_load(&loaded, path, diag, sizeof(diag)) == NK_OK);
+        assert(!loaded.aim.mouse);
+        for (size_t j = 0; j < sizeof(persisted) / sizeof(persisted[0]); ++j)
+            assert(*persisted[j] == (i == j));
+        *settings[i] = false;
+    }
+    static const struct {
+        const char *key;
+        uint32_t buttons;
+    } cases[] = {
+        {"leftbracket", NK_PSP_BTN_LTRIGGER_BIT},
+        {"rightbracket", NK_PSP_BTN_RTRIGGER_BIT},
+        {"i", NK_PSP_BTN_SQUARE_BIT},
+        {"j", NK_PSP_BTN_SQUARE_BIT},
+        {"t", NK_PSP_BTN_TRIANGLE_BIT},
+        {"p", NK_PSP_BTN_START_BIT},
+        {"return", NK_PSP_BTN_START_BIT},
+        {"space", NK_PSP_BTN_LTRIGGER_BIT},
+        {"mouse:left", NK_PSP_BTN_RTRIGGER_BIT},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const int key = nk_host_key_from_name(cases[i].key);
+        assert(key != NK_HOST_KEY_NONE);
+        assert(nk_input_profile_key_buttons(profile, key) == cases[i].buttons);
+    }
+    assert(!(nk_input_profile_key_buttons(&file.global, nk_host_key_from_name("p")) & NK_PSP_BTN_START_BIT));
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -1974,6 +2044,7 @@ int main(void) {
     test_stick_keys_and_saving();
     test_per_title_rebind_persists();
     test_binding_glyphs();
+    test_coded_arms_menu_preset();
     test_touch_controls();
 
     native_test_assert_real_config_untouched();
