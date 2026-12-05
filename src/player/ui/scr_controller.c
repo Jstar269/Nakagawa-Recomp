@@ -495,7 +495,9 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
     NkUiLayout row;
     if (card > 720.0f) card = 720.0f;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    const float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card, model->coded_arms ? height - 176.0f : 0.0f))
+        return;
     (void)snprintf(eyebrow, sizeof(eyebrow), NK_UI_STR(CONTROLLER_MOUSE_AIM_SCOPE_FORMAT),
                    safe_text(model->scope, NK_UI_STR(CONTROLLER_GLOBAL_MAPPING)));
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, eyebrow,
@@ -505,16 +507,45 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, theme->muted);
         nk_ui_text(ui, FLOW_ID_LEAD,
                    nk_ui_text_clamp(ui,
-                                    NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD),
+                                    model->coded_arms ? NK_UI_STR(CONTROLLER_CODED_ARMS_AIM_LEAD)
+                                                      : NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD),
                                     &text, inner, 3),
                    &text);
     }
     if (scr_wizard_box_begin(ui, 0u)) {
         float rows = inner - 32.0f;
         float cell = controller_aim_cell_width(ui);
-        controller_aim_switch(ui, 0u, NK_UI_STR(CONTROLLER_MOUSE_AIM), model->aim_on,
+        controller_aim_switch(ui, 0u, model->coded_arms ? NK_UI_STR(CONTROLLER_CODED_ARMS_MOUSE)
+                                                       : NK_UI_STR(CONTROLLER_MOUSE_AIM),
+                              model->coded_arms ? model->coded_arms_mouse : model->aim_on,
                               PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE,
-                              PLAYER_UI_CONTROLLER_AIM_TOGGLE, cell, rows, result);
+                              model->coded_arms ? PLAYER_UI_CONTROLLER_CA_MOUSE : PLAYER_UI_CONTROLLER_AIM_TOGGLE,
+                              cell, rows, result);
+        if (model->coded_arms) {
+            char fov[96], recoil[96];
+            snprintf(fov, sizeof fov, NK_UI_STR(CONTROLLER_CODED_ARMS_FOV_FORMAT), model->coded_arms_fov);
+            snprintf(recoil, sizeof recoil, NK_UI_STR(CONTROLLER_CODED_ARMS_RECOIL_FORMAT), model->coded_arms_recoil);
+            controller_aim_switch(ui, 8u, NK_UI_STR(CONTROLLER_CODED_ARMS_WIDEN_FOV), model->coded_arms_widen_fov,
+                                  PLAYER_UI_ID_CONTROLLER_CA_FOV, PLAYER_UI_CONTROLLER_CA_FOV_TOGGLE,
+                                  cell, rows, result);
+            controller_aim_stepper(ui, 5u, fov,
+                                   PLAYER_UI_ID_CONTROLLER_CA_FOV_DOWN, PLAYER_UI_ID_CONTROLLER_CA_FOV_UP,
+                                   PLAYER_UI_CONTROLLER_CA_FOV_DOWN, PLAYER_UI_CONTROLLER_CA_FOV_UP,
+                                   cell, rows, result);
+            controller_aim_switch(ui, 9u, NK_UI_STR(CONTROLLER_CODED_ARMS_REDUCE_RECOIL), model->coded_arms_reduce_recoil,
+                                  PLAYER_UI_ID_CONTROLLER_CA_RECOIL, PLAYER_UI_CONTROLLER_CA_RECOIL_TOGGLE,
+                                  cell, rows, result);
+            controller_aim_stepper(ui, 6u, recoil,
+                                   PLAYER_UI_ID_CONTROLLER_CA_RECOIL_DOWN, PLAYER_UI_ID_CONTROLLER_CA_RECOIL_UP,
+                                   PLAYER_UI_CONTROLLER_CA_RECOIL_DOWN, PLAYER_UI_CONTROLLER_CA_RECOIL_UP,
+                                   cell, rows, result);
+            controller_aim_switch(ui, 10u, NK_UI_STR(CONTROLLER_CODED_ARMS_WEAPON_KEYS), model->coded_arms_weapon_keys,
+                                  PLAYER_UI_ID_CONTROLLER_CA_WEAPON_KEYS, PLAYER_UI_CONTROLLER_CA_WEAPON_KEYS,
+                                  cell, rows, result);
+            controller_aim_switch(ui, 7u, NK_UI_STR(CONTROLLER_CODED_ARMS_LOCK_ON), model->coded_arms_disable_lock_on,
+                                  PLAYER_UI_ID_CONTROLLER_CA_LOCK_ON, PLAYER_UI_CONTROLLER_CA_LOCK_ON,
+                                  cell, rows, result);
+        }
         controller_aim_stepper(ui, 1u, safe_text(model->aim_speed, NK_UI_STR(CONTROLLER_DEFAULT_AIM_SPEED_LABEL)),
                                PLAYER_UI_ID_CONTROLLER_AIM_SPEED_DOWN,
                                PLAYER_UI_ID_CONTROLLER_AIM_SPEED_UP,

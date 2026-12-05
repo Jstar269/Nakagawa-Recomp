@@ -1721,10 +1721,17 @@ void sdl3vk_init_input_profile(void) {
 
     if (target_path && target_path[0] && nk_platform_file_exists(target_path)) {
         char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
-        NkResult res = nk_input_profile_load(&s_input_profile, target_path, diag, sizeof(diag));
+        NkInputProfileFile doc;
+        NkResult res = nk_input_profile_file_load(&doc, target_path, diag, sizeof(diag));
         if (res != NK_OK) {
             fprintf(stderr, "input_profile: %s\n", diag[0] ? diag : "unknown error");
             nk_input_profile_init_default(&s_input_profile);
+        } else {
+            const char *disc_id = getenv("SR_DISC_ID");
+            const NkInputProfile *mapping = nk_input_profile_file_resolve(
+                &doc, disc_id, diag, sizeof(diag));
+            s_input_profile = mapping ? *mapping : doc.global;
+            if (diag[0]) fprintf(stderr, "input_profile: %s\n", diag);
         }
     }
 }
@@ -1902,6 +1909,108 @@ static bool aim_relative_mode_default(bool want) {
     return SDL_SetWindowRelativeMouseMode(s_win, want);
 }
 static bool (*s_aim_relative_mode)(bool) = aim_relative_mode_default;
+static Sdl3VkMouseLookTarget s_native_mouse_target;
+static Sdl3VkMouseLookApply s_native_mouse_apply;
+static float s_native_pending_x, s_native_pending_y;
+static uint64_t s_native_aim_last_ns;
+
+enum { WEAPON_REQUEST_CAP = 16, WEAPON_NUMBER_KEYS = 5 };
+static struct {
+    int requests[WEAPON_REQUEST_CAP];
+    unsigned count;
+    float wheel_fraction;
+} s_weapon_requests;
+
+static void weapon_requests_reset(void) {
+    memset(&s_weapon_requests, 0, sizeof s_weapon_requests);
+}
+
+static void weapon_request_push(int request) {
+    if (s_weapon_requests.count == WEAPON_REQUEST_CAP) return;
+    s_weapon_requests.requests[s_weapon_requests.count++] = request;
+}
+
+int sdl3vk_weapon_request_at(unsigned index) {
+    if (index >= s_weapon_requests.count) return 0;
+    return s_weapon_requests.requests[index];
+}
+
+void sdl3vk_clear_weapon_requests(void) {
+    s_weapon_requests.count = 0;
+}
+
+static void weapon_wheel_scroll(float y) {
+    if (!isfinite(y)) return;
+    const float whole = truncf(y);
+    const float total = s_weapon_requests.wheel_fraction + (y - whole);
+    const float carry = truncf(total);
+    s_weapon_requests.wheel_fraction = total - carry;
+    const float detents = whole + carry;
+    const int request = detents > 0.0f ? SDL3VK_WEAPON_NEXT : SDL3VK_WEAPON_PREVIOUS;
+    const unsigned count = (unsigned)fminf(fabsf(detents), WEAPON_REQUEST_CAP - s_weapon_requests.count);
+    for (unsigned i = 0; i < count; ++i) weapon_request_push(request);
+}
+
+static int weapon_number_key(SDL_Scancode scancode) {
+    if (scancode >= SDL_SCANCODE_1 && scancode < SDL_SCANCODE_1 + WEAPON_NUMBER_KEYS)
+        return scancode - SDL_SCANCODE_1 + 1;
+    if (scancode >= SDL_SCANCODE_KP_1 && scancode < SDL_SCANCODE_KP_1 + WEAPON_NUMBER_KEYS)
+        return scancode - SDL_SCANCODE_KP_1 + 1;
+    return 0;
+}
+
+typedef struct {
+    int scancode;
+    uint32_t menu_button;
+    uint32_t held_button;
+} Sdl3VkMenuKey;
+
+static Sdl3VkMenuKey s_menu_keys[2];
+
+void sdl3vk_set_menu_keys(int back_scancode, int confirm_scancode) {
+    s_menu_keys[0] = (Sdl3VkMenuKey){ back_scancode, NK_PSP_BTN_CIRCLE_BIT, 0 };
+    s_menu_keys[1] = (Sdl3VkMenuKey){ confirm_scancode, NK_PSP_BTN_CROSS_BIT, 0 };
+}
+
+static Sdl3VkMenuKey *menu_key(SDL_Scancode scancode) {
+    if (!s_native_mouse_target || (int)scancode <= 0 || (int)scancode >= NK_HOST_KEY_MOUSE_FIRST)
+        return NULL;
+    for (size_t i = 0; i < sizeof s_menu_keys / sizeof s_menu_keys[0]; ++i) {
+        if (s_menu_keys[i].scancode == (int)scancode) return &s_menu_keys[i];
+    }
+    return NULL;
+}
+
+static uint32_t contextual_key_down(SDL_Scancode scancode) {
+    Sdl3VkMenuKey *key = menu_key(scancode);
+    if (key) {
+        /* Keep the choice for the entire press, including a transition into gameplay. */
+        key->held_button = !padscript_active() && !s_native_mouse_target() ? key->menu_button : 0;
+        if (key->held_button) return key->held_button;
+    }
+    return keyboard_button(scancode);
+}
+
+static uint32_t contextual_held_buttons(bool *keys) {
+    uint32_t buttons = 0;
+    for (size_t i = 0; i < sizeof s_menu_keys / sizeof s_menu_keys[0]; ++i) {
+        Sdl3VkMenuKey *key = &s_menu_keys[i];
+        if (!key->held_button) continue;
+        if (!keys[key->scancode]) {
+            key->held_button = 0;
+            continue;
+        }
+        keys[key->scancode] = false;
+        buttons |= key->held_button;
+    }
+    return buttons;
+}
+
+void sdl3vk_set_mouse_look_handler(Sdl3VkMouseLookTarget target, Sdl3VkMouseLookApply apply) {
+    s_native_mouse_target = target;
+    s_native_mouse_apply = apply;
+}
+
 static uint64_t s_aim_last_ns;                    /* 0 = no previous aim poll */
 static float    s_aim_rem_x, s_aim_rem_y;         /* scaled fractions kept for the next poll */
 
@@ -1923,6 +2032,8 @@ static void aim_reset(void) {
     s_mouse_fx = s_mouse_fy = 0.0f;
     s_aim_rem_x = s_aim_rem_y = 0.0f;
     s_aim_last_ns = 0;
+    s_native_pending_x = s_native_pending_y = 0.0f;
+    s_native_aim_last_ns = 0;
     nk_aim_state_reset(&s_aim_state);
 }
 
@@ -1954,6 +2065,56 @@ static bool aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
     const float scale = (float)AIM_REFERENCE_POLL_NS / (float)dt;
     return nk_aim_apply(cfg, &s_aim_state, aim_take_counts(&s_mouse_fx, &s_aim_rem_x, scale),
                         aim_take_counts(&s_mouse_fy, &s_aim_rem_y, scale), lx, ly);
+}
+
+static uint32_t coded_arms_input_target(void) {
+    if (!s_native_mouse_target || !g_ace_on || !s_win || s_window_hidden ||
+        s_claim_sink || s_text_claim || s_app_background || s_pause_request ||
+        !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS) ||
+        getenv("SR_RECORD") || getenv("SR_REPLAY")) return 0;
+    return s_native_mouse_target();
+}
+
+static void coded_arms_mouse_poll(const NkAimConfig *cfg) {
+    const uint32_t camera = coded_arms_input_target();
+    const bool was_captured = s_mouse_captured;
+    aim_set_capture(camera != 0);
+    if (!camera || !s_mouse_captured || !was_captured) {
+        aim_reset();
+        return;
+    }
+
+    const uint64_t now = s_aim_clock_ns();
+    const uint64_t elapsed = s_native_aim_last_ns && now >= s_native_aim_last_ns ?
+                             now - s_native_aim_last_ns : AIM_REFERENCE_POLL_NS;
+    s_native_aim_last_ns = now;
+    if (elapsed > AIM_STALL_NS) {
+        aim_reset();
+        return;
+    }
+
+    /* The mouse supplies distance. Smoothing defers part of it while preserving
+     * the total rotation. Its decay is in seconds, independent of input polls. */
+    const float share = cfg->smoothing ?
+        1.0f - powf(cfg->smoothing / 100.0f, (float)elapsed / AIM_REFERENCE_POLL_NS) : 1.0f;
+    s_native_pending_x += s_mouse_fx;
+    s_native_pending_y += s_mouse_fy;
+    s_mouse_fx = s_mouse_fy = 0.0f;
+    const float x = fabsf(s_native_pending_x) < 0.01f ?
+                    s_native_pending_x : s_native_pending_x * share;
+    const float y = fabsf(s_native_pending_y) < 0.01f ?
+                    s_native_pending_y : s_native_pending_y * share;
+    s_native_pending_x -= x;
+    s_native_pending_y -= y;
+
+    if (s_native_mouse_apply(camera, x, y, cfg->sensitivity, cfg->invert_x, cfg->invert_y,
+                             cfg->coded_arms_widen_fov ? cfg->coded_arms_fov : 0)) {
+        static bool reported;
+        if (!reported && getenv("SR_INLOG")) {
+            reported = true;
+            fprintf(stderr, "Coded Arms mouse look: camera updated\n");
+        }
+    }
 }
 
 static void pause_request_latch(int request) {
@@ -2048,6 +2209,9 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
+    const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
+    const bool weapon_input = key_prof && key_prof->aim.coded_arms_weapon_keys && coded_arms_input_target();
+    if (s_native_mouse_target && !weapon_input) weapon_requests_reset();
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
@@ -2095,6 +2259,7 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             aim_reset();
             nk_touch_controls_init(&s_touch);
+            weapon_requests_reset();
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -2109,11 +2274,19 @@ static void poll_input_on_this_stack(void *arg) {
         }
         /* While the overlay has the input every event is its own; nothing reaches the game. */
         if (s_claim_sink) {
+            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
+                const Sdl3VkMenuKey *key = menu_key(ev.key.scancode);
+                if (key) {
+                    const bool back = key->menu_button == NK_PSP_BTN_CIRCLE_BIT;
+                    ev.key.key = back ? SDLK_ESCAPE : SDLK_RETURN;
+                    ev.key.scancode = back ? SDL_SCANCODE_ESCAPE : SDL_SCANCODE_RETURN;
+                }
+            }
             s_claim_sink(&ev, s_claim_user);
             continue;
         }
         switch (ev.type) {
-        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_DOWN: {
             /* Esc and F1 ask for the pause and are consumed. While the on-screen keyboard is
              * open Esc cancels it instead; F1 still asks, and the scheduler refuses with the
              * keyboard reason. */
@@ -2134,8 +2307,18 @@ static void poll_input_on_this_stack(void *arg) {
             if (ev.key.key == SDLK_F12 && !ev.key.repeat) sr_screenshot_request();
             /* While the keyboard is claimed its keys go to the keyboard only: a keyboard Enter that
              * confirms the field must not leave a START pulse behind for the title to see. */
+            const int weapon_slot = weapon_input && !s_pause_request && !s_text_claim &&
+                                    ev.key.windowID == SDL_GetWindowID(s_win) ?
+                                    weapon_number_key(ev.key.scancode) : 0;
+            if (weapon_slot) {
+                if (!ev.key.repeat) {
+                    sdl3vk_clear_weapon_requests();
+                    weapon_request_push(weapon_slot);
+                }
+                break;
+            }
             if (!ev.key.repeat && !s_text_claim) {
-                s_button_pulse |= keyboard_button(ev.key.scancode);
+                s_button_pulse |= contextual_key_down(ev.key.scancode);
                 /* Pressed anew after the keyboard closed: the game's own key again. */
                 if ((int)ev.key.scancode >= 0 && (int)ev.key.scancode < NK_HOST_KEY_MOUSE_FIRST)
                     s_text_keys[ev.key.scancode] = false;
@@ -2147,6 +2330,7 @@ static void poll_input_on_this_stack(void *arg) {
                     key_queue_push(key, 0);
             }
             break;
+        }
         case SDL_EVENT_TEXT_INPUT:
             if (s_text_claim) queue_text_utf8(ev.text.text);
             break;
@@ -2154,8 +2338,17 @@ static void poll_input_on_this_stack(void *arg) {
             /* Where fingers are touch controls, the mouse SDL also makes of a finger is not
              * the aim: a stick finger would take the nub from the touch stick. */
             if (s_touch_routed && ev.motion.which == SDL_TOUCH_MOUSEID) break;
+            if (s_native_mouse_target && (ev.motion.which == SDL_TOUCH_MOUSEID ||
+                                        ev.motion.which == SDL_PEN_MOUSEID)) break;
             s_mouse_fx += ev.motion.xrel;
             s_mouse_fy += ev.motion.yrel;
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            if (weapon_input && !s_pause_request && !s_text_claim &&
+                ev.wheel.windowID == SDL_GetWindowID(s_win) &&
+                ev.wheel.which != SDL_TOUCH_MOUSEID && ev.wheel.which != SDL_PEN_MOUSEID) {
+                weapon_wheel_scroll(ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev.wheel.y : ev.wheel.y);
+            }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN: {
             /* A click is a key of the profile (#1791): held until its release, and a pulse
@@ -2194,7 +2387,6 @@ static void poll_input_on_this_stack(void *arg) {
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
     /* The profile's keyboard keys (#1299). Its defaults are the GDI front-end's map
      * (gui.c read_keys); SR_PADSCRIPT keeps the defaults, as it does for the gamepad. */
-    const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     bool keys[NK_HOST_KEY_LIMIT];
     host_key_state(k, key_count, s_mouse_held, keys);
     /* The on-screen keyboard's keys are its own (s_text_keys): neither its buttons nor its
@@ -2204,7 +2396,14 @@ static void poll_input_on_this_stack(void *arg) {
         else if (!keys[i]) s_text_keys[i] = false;
         if (s_text_keys[i]) keys[i] = false;
     }
-    uint32_t b = sdl3vk_map_keyboard(key_prof, keys, NK_HOST_KEY_LIMIT);
+    if (weapon_input) {
+        for (int i = 0; i < WEAPON_NUMBER_KEYS; ++i) {
+            keys[SDL_SCANCODE_1 + i] = false;
+            keys[SDL_SCANCODE_KP_1 + i] = false;
+        }
+    }
+    uint32_t b = contextual_held_buttons(keys);
+    b |= sdl3vk_map_keyboard(key_prof, keys, NK_HOST_KEY_LIMIT);
     /* Tab held is fast forward (ace.h), unless the profile binds Tab to a PSP button or the
      * on-screen keyboard has the keys. */
     ace_ff_hold(!s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
@@ -2243,12 +2442,16 @@ static void poll_input_on_this_stack(void *arg) {
      * or while the overlay has the input. */
     {
         const NkInputProfile *aim_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
-        const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink;
-        aim_set_capture(aim_on);
-        if (aim_on) {
-            (void)aim_poll(&aim_prof->aim, &lx, &ly);
+        if (s_native_mouse_target && g_ace_on && aim_prof && aim_prof->aim.coded_arms_mouse) {
+            coded_arms_mouse_poll(&aim_prof->aim);
         } else {
-            aim_reset();
+            const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink;
+            aim_set_capture(aim_on);
+            if (aim_on) {
+                (void)aim_poll(&aim_prof->aim, &lx, &ly);
+            } else {
+                aim_reset();
+            }
         }
     }
     /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick
@@ -2332,6 +2535,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     if (sink) {
         if (!s_claim_sink) {
             nk_input_gate_claim(&s_gate);
+            weapon_requests_reset();
             s_claim_saved_pulse = s_button_pulse;
             s_claim_saved_pad_pulse = s_pad_pulse;
             s_button_pulse = 0;
@@ -2369,6 +2573,7 @@ void sdl3vk_set_text_claim(int on) {
     if (on == s_text_claim) return;
     s_text_claim = on;
     if (on) {
+        weapon_requests_reset();
         s_key_head = 0;
         s_key_count = 0;
         /* A finger holding a button lets go: the game keeps none of it while the keyboard is

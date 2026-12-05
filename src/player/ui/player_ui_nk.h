@@ -650,6 +650,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_CYCLE_REDUCE_MOTION,   /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN,
     PLAYER_UI_SETTINGS_OPEN_CONTROLLER,
+    PLAYER_UI_SETTINGS_OPEN_CODED_ARMS_CONTROLS,
     PLAYER_UI_SETTINGS_OPEN_ONLINE,
     PLAYER_UI_SETTINGS_OPEN_NOTICES,
     PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS,
@@ -1065,6 +1066,15 @@ typedef enum {
        settings, which replace the cards until Done. */
     PLAYER_UI_CONTROLLER_AIM_OPEN,
     PLAYER_UI_CONTROLLER_AIM_DONE,           /* back to the keyboard keys */
+    PLAYER_UI_CONTROLLER_CA_FOV_DOWN,
+    PLAYER_UI_CONTROLLER_CA_FOV_UP,
+    PLAYER_UI_CONTROLLER_CA_RECOIL_DOWN,
+    PLAYER_UI_CONTROLLER_CA_RECOIL_UP,
+    PLAYER_UI_CONTROLLER_CA_MOUSE,
+    PLAYER_UI_CONTROLLER_CA_FOV_TOGGLE,
+    PLAYER_UI_CONTROLLER_CA_RECOIL_TOGGLE,
+    PLAYER_UI_CONTROLLER_CA_WEAPON_KEYS,
+    PLAYER_UI_CONTROLLER_CA_LOCK_ON,
     PLAYER_UI_CONTROLLER_AIM_TOGGLE,         /* mouse movement drives the PSP stick, or not */
     PLAYER_UI_CONTROLLER_AIM_SPEED_DOWN,
     PLAYER_UI_CONTROLLER_AIM_SPEED_UP,
@@ -1121,6 +1131,14 @@ typedef struct {
     bool aim_on;                    /* mouse movement drives the PSP stick */
     const char *aim_speed;          /* "Speed 100%" */
     const char *aim_smoothing;      /* "Smoothing 0%" */
+    bool coded_arms;
+    bool coded_arms_mouse;
+    bool coded_arms_widen_fov;
+    bool coded_arms_reduce_recoil;
+    bool coded_arms_weapon_keys;
+    bool coded_arms_disable_lock_on;
+    unsigned coded_arms_fov;
+    unsigned coded_arms_recoil;
     bool aim_invert_x;              /* left and right are swapped */
     bool aim_invert_y;              /* up and down are swapped */
     /* The live input, and on a calibration page its numbers */
@@ -1370,6 +1388,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_REDUCE_MOTION = 0x4509u,
     PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN = 0x450Au,
     PLAYER_UI_ID_SETTINGS_CONTROLLER = 0x450Bu,
+    PLAYER_UI_ID_SETTINGS_CODED_ARMS_CONTROLS = 0x45f0u,
     PLAYER_UI_ID_SETTINGS_DONE = 0x450Cu,
     PLAYER_UI_ID_SETTINGS_ONLINE = 0x450Du,
     PLAYER_UI_ID_SETTINGS_NOTICES = 0x450Eu,
@@ -1496,6 +1515,14 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_X = 0x4634u,
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
+    PLAYER_UI_ID_CONTROLLER_CA_FOV_DOWN = 0x4637u,
+    PLAYER_UI_ID_CONTROLLER_CA_FOV_UP = 0x4638u,
+    PLAYER_UI_ID_CONTROLLER_CA_RECOIL_DOWN = 0x4639u,
+    PLAYER_UI_ID_CONTROLLER_CA_RECOIL_UP = 0x463au,
+    PLAYER_UI_ID_CONTROLLER_CA_LOCK_ON = 0x463bu,
+    PLAYER_UI_ID_CONTROLLER_CA_FOV = 0x463cu,
+    PLAYER_UI_ID_CONTROLLER_CA_RECOIL = 0x463du,
+    PLAYER_UI_ID_CONTROLLER_CA_WEAPON_KEYS = 0x463eu,
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,

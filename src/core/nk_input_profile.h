@@ -279,6 +279,10 @@ typedef enum {
 #define NK_AIM_SENSITIVITY_DEFAULT 100 /* percent */
 #define NK_AIM_SMOOTHING_MAX 95        /* percent of the last poll's movement kept */
 #define NK_AIM_FULL_DEFLECTION_COUNTS 16
+#define NK_CA_FOV_MIN 85      /* horizontal degrees; 85 is the stock 4:3 view */
+#define NK_CA_FOV_MAX 120
+#define NK_CA_FOV_DEFAULT 100
+#define NK_CA_RECOIL_DEFAULT 100
 
 typedef struct {
     bool mouse;            /* mouse movement drives the nub (default off) */
@@ -286,6 +290,13 @@ typedef struct {
     bool invert_x;
     bool invert_y;         /* mouse up pushes the nub up unless inverted */
     uint8_t smoothing;     /* 0 = raw, up to NK_AIM_SMOOTHING_MAX: share of the last poll kept */
+    uint8_t coded_arms_fov;
+    uint8_t coded_arms_recoil_reduction;
+    bool coded_arms_mouse;
+    bool coded_arms_widen_fov;
+    bool coded_arms_reduce_recoil;
+    bool coded_arms_weapon_keys;
+    bool coded_arms_disable_lock_on;
 } NkAimConfig;
 
 /* The smoothing carried from one poll to the next, in 1/256 mouse counts. */

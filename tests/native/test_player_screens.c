@@ -4417,6 +4417,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN, "the launcher fullscreen button toggles it"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_CONTROLLER, PLAYER_UI_SETTINGS_OPEN_CONTROLLER,
          "Controller settings opens the controller screen"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_CODED_ARMS_CONTROLS,
+         PLAYER_UI_SETTINGS_OPEN_CODED_ARMS_CONTROLS, "Coded Arms controls opens the title settings"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_DONE, PLAYER_UI_SETTINGS_DONE,
          "Done saves and closes Settings"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_UPDATES, PLAYER_UI_SETTINGS_CHECK_UPDATES,

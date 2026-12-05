@@ -34,6 +34,11 @@
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#ifdef SR_SDL3VK
+#include "gpu_sdl3vk/sdl3vk.h"
+#include "vfpu_tables.h"
+#include "coded_arms_mouse_look.h"
+#endif
 
 #include <errno.h>
 #include <stdarg.h>
@@ -43,6 +48,168 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+#ifdef SR_SDL3VK
+static bool s_coded_arms_compiled;
+static bool s_coded_arms_verified;
+static void coded_arms_widen_projection(float proj[16]);
+#endif
+
+void sr_coded_arms_register(void) {
+#ifdef SR_SDL3VK
+    s_coded_arms_compiled = true;
+#endif
+}
+
+#ifdef SR_SDL3VK
+static void driver_coded_arms_verify_image(const uint8_t *image, size_t size,
+                                      uint32_t base, uint32_t entry) {
+    /* An inherited fingerprint does not opt an Authentic session in.
+     * Recorded and scripted runs carry PSP input samples, not native writes. */
+    if (!image || !s_coded_arms_compiled || !g_ace_on ||
+        nk_input_profile_padscript_active() || getenv("SR_RECORD") ||
+        getenv("SR_REPLAY")) return;
+    if (base != 0x08804000u || entry != 0x089e4840u) return;
+
+    /* The package builder only emits sr_coded_arms_register() after pinning the
+     * exact selected ELF. The loaded image is therefore already tied to that
+     * build. An optional image digest remains available for a hand-started
+     * diagnostic run, but a launcher must not need to preserve a shell variable
+     * for the controls to work. */
+    s_coded_arms_verified = true;
+    const char *expected = getenv("NK_CODED_ARMS_IMAGE_SHA256");
+    if (expected && expected[0]) {
+        if (strlen(expected) != 64) {
+            s_coded_arms_verified = false;
+        } else {
+            uint8_t digest[32];
+            sr_vfpu_sha256(image, size, digest);
+            static const char hex[] = "0123456789abcdef";
+            char observed[sizeof digest * 2 + 1];
+            for (size_t i = 0; i < sizeof digest; ++i) {
+                observed[2 * i] = hex[digest[i] >> 4];
+                observed[2 * i + 1] = hex[digest[i] & 15u];
+            }
+            observed[sizeof observed - 1] = '\0';
+            s_coded_arms_verified = strcmp(observed, expected) == 0;
+        }
+    }
+    if (s_coded_arms_verified) {
+        ge_set_projection_override(coded_arms_widen_projection);
+        sdl3vk_set_mouse_look_handler(ca_active_camera, ca_apply_mouse_look);
+        sdl3vk_set_menu_keys(nk_host_key_from_name("q"), nk_host_key_from_name("e"));
+    }
+    if (getenv("SR_INLOG")) {
+        fprintf(stderr, "Coded Arms enhancements: image %s\n",
+                s_coded_arms_verified ? "verified" : "unrecognized");
+    }
+}
+
+static const NkAimConfig *coded_arms_config(void) {
+    return s_coded_arms_verified && g_ace_on ? &sdl3vk_get_input_profile()->aim : NULL;
+}
+
+static void coded_arms_widen_projection(float proj[16]) {
+    const NkAimConfig *cfg = coded_arms_config();
+    if (cfg && cfg->coded_arms_widen_fov && ca_active_camera())
+        ca_widen_projection(proj, cfg->coded_arms_fov);
+}
+
+static uint32_t coded_arms_weapon_camera(void) {
+    const NkAimConfig *cfg = coded_arms_config();
+    return cfg && cfg->coded_arms_weapon_keys ? ca_active_camera() : 0;
+}
+#endif
+
+uint32_t sr_coded_arms_shot_spread(uint32_t player, uint32_t value) {
+#ifdef SR_SDL3VK
+    const NkAimConfig *cfg = coded_arms_config();
+    if (cfg && cfg->coded_arms_reduce_recoil && player && player == ca_active_camera())
+        return ca_reduce_shot_spread(value, cfg->coded_arms_recoil_reduction);
+#else
+    (void)player;
+#endif
+    return value;
+}
+
+uint32_t sr_coded_arms_lock_on(uint32_t address, uint32_t mode) {
+#ifdef SR_SDL3VK
+    const NkAimConfig *cfg = coded_arms_config();
+    if (cfg && cfg->coded_arms_disable_lock_on && address == CA_LOCAL_LOCK_ON) return 0;
+#else
+    (void)address;
+#endif
+    return mode;
+}
+
+#ifdef SR_SDL3VK
+/* Carry the item from the game's input composition to its switch commit.
+ * The guest decides when it can start switching and keeps its own animation. */
+static struct {
+    uint32_t player, inventory;
+    unsigned slot;
+    int item;
+} s_coded_arms_switch;
+#endif
+
+uint32_t sr_coded_arms_weapon_input(uint32_t player, uint32_t mode, uint32_t buttons) {
+#ifdef SR_SDL3VK
+    if (!sdl3vk_weapon_request_at(0) && !s_coded_arms_switch.player) return mode;
+    if (!player || player != coded_arms_weapon_camera()) return mode;
+    s_coded_arms_switch.player = 0;
+    /* A stock direct request or live Q/E/controller input takes priority. */
+    if (mode <= 127u || (buttons & 0x60u)) {
+        sdl3vk_clear_weapon_requests();
+        return mode;
+    }
+    const uint32_t inv = ca_weapon_inventory_ready(player);
+    if (!inv) return mode;
+
+    int slots[CA_WEAPON_SLOTS + 1];
+    ca_weapon_slots(inv, slots);
+    const unsigned current = MEM_R16(inv + CA_INVENTORY_CURRENT);
+    unsigned slot = current < CA_WEAPON_COUNT ? MEM_R8(inv + current * 3u + 1u) : 0;
+    if (slot > CA_WEAPON_SLOTS) slot = 0;
+    for (unsigned i = 0; ; ++i) {
+        const int request = sdl3vk_weapon_request_at(i);
+        if (!request) break;
+        slot = ca_weapon_slot(slot, request, request == SDL3VK_WEAPON_NEXT, slots);
+    }
+    if (!slot || slots[slot] < 0 || (unsigned)slots[slot] == current) {
+        sdl3vk_clear_weapon_requests();
+        return mode;
+    }
+    s_coded_arms_switch.player = player;
+    s_coded_arms_switch.inventory = inv;
+    s_coded_arms_switch.slot = slot;
+    s_coded_arms_switch.item = slots[slot];
+    /* A nonnegative mode makes the game compose its own direct-switch command. */
+    return 0;
+#else
+    (void)player;
+    (void)buttons;
+    return mode;
+#endif
+}
+
+uint32_t sr_coded_arms_weapon_commit(uint32_t player, uint32_t mode) {
+#ifdef SR_SDL3VK
+    if (!player || player != s_coded_arms_switch.player) return mode;
+    s_coded_arms_switch.player = 0;
+    if (mode <= 127u || player != coded_arms_weapon_camera() ||
+        !sdl3vk_weapon_request_at(0) ||
+        MEM_R32(player + CA_INVENTORY) != s_coded_arms_switch.inventory) return mode;
+    sdl3vk_clear_weapon_requests();
+    MEM_W16(s_coded_arms_switch.inventory + CA_INVENTORY_NEXT, (uint16_t)s_coded_arms_switch.item);
+    if (getenv("SR_INLOG"))
+        fprintf(stderr, "Coded Arms weapon switch: vblank=%u slot=%u item=%d\n",
+                sr_display_vcount(), s_coded_arms_switch.slot, s_coded_arms_switch.item);
+    return 0;
+#else
+    (void)player;
+#endif
+    return mode;
+}
 
 void sr_register_all(void);
 extern void sr_audio_pause_enter(void);
@@ -782,6 +949,10 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    uint8_t *flat_image = NULL;
+    size_t flat_size = 0;
+    uint32_t flat_base = 0;
+
     /* Image mode: a pre-relocated flat image (e.g. a rebased PRX from tools/prxload.py) is
      * loaded at <base> and run from <entry>. Required for relocatable PRXs, which must be
      * rebased + relocated before they have concrete addresses.
@@ -815,6 +986,11 @@ int main(int argc, char **argv) {
 #endif
         sr_mem_init();
         sr_load_segment(base, img, (uint32_t)len);
+#ifndef SR_LITE_COMPACT_MEMORY
+        flat_image = img;
+        flat_size = len;
+        flat_base = base;
+#endif
 #ifdef SR_LITE_COMPACT_MEMORY
         free(img);
 #endif
@@ -855,6 +1031,10 @@ have_image:;
 
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
+#ifdef SR_SDL3VK
+    driver_coded_arms_verify_image(flat_image, flat_size, flat_base, entry);
+#endif
+    free(flat_image);
     fprintf(stderr, "sr_register_all() returned\n");
     sr_driver_boot_event("BOOT_EVENT phase=runtime_registered entry=0x%08x", entry);
     /* "none" as the out path disables tracing -- much faster for HLE bring-up, where the goal

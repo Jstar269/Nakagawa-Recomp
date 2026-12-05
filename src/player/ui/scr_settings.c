@@ -244,6 +244,11 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              model->enhanced_library_on, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACE);
             }
+            if (settings_row(ui, 17u, PLAYER_UI_ID_SETTINGS_CODED_ARMS_CONTROLS,
+                             NK_UI_STR(SETTINGS_CODED_ARMS_CONTROLS),
+                             NK_UI_STR(SETTINGS_CODED_ARMS_CONTROLS_DETAIL), false, name_width)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_CODED_ARMS_CONTROLS);
+            }
             nk_ui_end_container(ui);
         }
         if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),

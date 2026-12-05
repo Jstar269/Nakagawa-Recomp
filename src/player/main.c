@@ -2365,6 +2365,13 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
+        case PLAYER_UI_SETTINGS_OPEN_CODED_ARMS_CONTROLS:
+            if (input_settings_set_scope(&app->input_settings, "ULUS10019")) {
+                input_settings_set_device(&app->input_settings, INPUT_DEVICE_KEYBOARD);
+                input_settings_open_aim(&app->input_settings);
+                player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
+            }
+            break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE: player_app_set_view(app, VIEW_ONLINE_SETTINGS); break;
         case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
@@ -2497,7 +2504,16 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
             input_settings_set_device(input, INPUT_DEVICE_KEYBOARD);
             break;
         /* Mouse aiming (#1791): each change is written with the mapping, as a binding is. */
-        case PLAYER_UI_CONTROLLER_AIM_OPEN: input_settings_open_aim(input); break;
+        case PLAYER_UI_CONTROLLER_AIM_OPEN: {
+            const char *disc_id = player_app_selected_disc_id(app);
+            if (disc_id && strcmp(disc_id, "ULUS10019") == 0 &&
+                !input_settings_is_title_scope(input) &&
+                input_settings_has_title_mapping(input, disc_id)) {
+                (void)input_settings_set_scope(input, disc_id);
+            }
+            input_settings_open_aim(input);
+            break;
+        }
         case PLAYER_UI_CONTROLLER_AIM_DONE: input_settings_close_aim(input); break;
         case PLAYER_UI_CONTROLLER_AIM_TOGGLE:
             (void)input_settings_set_aim_mouse(input, !input->profile.aim.mouse);
@@ -2519,6 +2535,43 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
             break;
         case PLAYER_UI_CONTROLLER_AIM_INVERT_Y:
             (void)input_settings_toggle_aim_invert(input, NK_PSP_AXIS_ANALOG_Y);
+            break;
+        case PLAYER_UI_CONTROLLER_CA_MOUSE:
+            input->profile.aim.coded_arms_mouse = !input->profile.aim.coded_arms_mouse;
+            input->dirty = true;
+            break;
+        case PLAYER_UI_CONTROLLER_CA_FOV_TOGGLE:
+            input->profile.aim.coded_arms_widen_fov = !input->profile.aim.coded_arms_widen_fov;
+            input->dirty = true;
+            break;
+        case PLAYER_UI_CONTROLLER_CA_RECOIL_TOGGLE:
+            input->profile.aim.coded_arms_reduce_recoil = !input->profile.aim.coded_arms_reduce_recoil;
+            input->dirty = true;
+            break;
+        case PLAYER_UI_CONTROLLER_CA_WEAPON_KEYS:
+            input->profile.aim.coded_arms_weapon_keys = !input->profile.aim.coded_arms_weapon_keys;
+            input->dirty = true;
+            break;
+        case PLAYER_UI_CONTROLLER_CA_FOV_DOWN:
+        case PLAYER_UI_CONTROLLER_CA_FOV_UP: {
+            const int next = input->profile.aim.coded_arms_fov +
+                             (op == PLAYER_UI_CONTROLLER_CA_FOV_UP ? 5 : -5);
+            input->profile.aim.coded_arms_fov = next < NK_CA_FOV_MIN ? NK_CA_FOV_MIN :
+                                               next > NK_CA_FOV_MAX ? NK_CA_FOV_MAX : next;
+            input->dirty = true;
+            break;
+        }
+        case PLAYER_UI_CONTROLLER_CA_RECOIL_DOWN:
+        case PLAYER_UI_CONTROLLER_CA_RECOIL_UP: {
+            const int next = input->profile.aim.coded_arms_recoil_reduction +
+                             (op == PLAYER_UI_CONTROLLER_CA_RECOIL_UP ? 10 : -10);
+            input->profile.aim.coded_arms_recoil_reduction = next < 0 ? 0 : next > 100 ? 100 : next;
+            input->dirty = true;
+            break;
+        }
+        case PLAYER_UI_CONTROLLER_CA_LOCK_ON:
+            input->profile.aim.coded_arms_disable_lock_on = !input->profile.aim.coded_arms_disable_lock_on;
+            input->dirty = true;
             break;
         case PLAYER_UI_CONTROLLER_BACK:
         case PLAYER_UI_CONTROLLER_CLOSE:

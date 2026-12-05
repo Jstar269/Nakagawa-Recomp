@@ -1239,6 +1239,60 @@ class TitleCodegenPlanTests(unittest.TestCase):
         for call in captured:
             self.assertEqual(call["codegen_options"].get("planner_sha256"), expected)
 
+    def test_coded_arms_feature_pins_the_selected_executable(self) -> None:
+        digest = "1" * 64
+        feature_manifest = {"feature_requirements": ["coded-arms-controls"]}
+        self.assertEqual(
+            nk_cli._title_codegen_user_args(feature_manifest, digest, {}),
+            f"--coded-arms-elf-sha256={digest}",
+        )
+        self.assertEqual(
+            nk_cli._title_codegen_user_args(
+                feature_manifest,
+                digest,
+                {"CODEGEN_USER_ARGS": "--stack-census"},
+            ),
+            f"--stack-census --coded-arms-elf-sha256={digest}",
+        )
+        self.assertEqual(
+            nk_cli._title_codegen_user_args({"feature_requirements": []}, digest, {}),
+            "",
+        )
+        with self.assertRaisesRegex(nk_cli.PackageBuildError, "different executable"):
+            nk_cli._title_codegen_user_args(
+                feature_manifest,
+                digest,
+                {"CODEGEN_USER_ARGS": f"--coded-arms-elf-sha256={'2' * 64}"},
+            )
+        self.assertEqual(
+            nk_cli._without_automatic_codegen_args(
+                feature_manifest,
+                f"--stack-census --coded-arms-elf-sha256 {digest} --omit-aot=0x1",
+            ),
+            "--stack-census --omit-aot=0x1",
+        )
+
+    def test_coded_arms_pin_mismatch_is_rejected_before_staging(self) -> None:
+        manifest = copy.deepcopy(self.synthetic)
+        manifest["feature_requirements"] = ["coded-arms-controls"]
+        with tempfile.TemporaryDirectory() as directory:
+            elf = Path(directory) / "game.elf"
+            elf.write_bytes(b"synthetic executable")
+            with mock.patch.dict(
+                os.environ,
+                {"CODEGEN_USER_ARGS": f"--coded-arms-elf-sha256={'2' * 64}"},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(
+                    title_codegen_plan.PackageRouteError, "different executable"
+                ):
+                    title_codegen_plan.build_package(
+                        manifest,
+                        manifest_path=self.synthetic_path,
+                        game_elf=elf,
+                        output_dir=Path(directory) / "output",
+                    )
+
     def test_planner_cache_key_returns_reusable_options_and_tool_digests(self) -> None:
         def file_digest(path) -> str:
             name = Path(path).name

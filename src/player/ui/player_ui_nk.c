@@ -1958,6 +1958,14 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.aim = player->pad_aim;
     model.aim_speed = player->pad_aim_speed;
     model.aim_smoothing = player->pad_aim_smoothing;
+    model.coded_arms = model.scope_title && strcmp(input_settings_scope_label(input), "ULUS10019") == 0;
+    model.coded_arms_fov = input->profile.aim.coded_arms_fov;
+    model.coded_arms_recoil = input->profile.aim.coded_arms_recoil_reduction;
+    model.coded_arms_mouse = input->profile.aim.coded_arms_mouse;
+    model.coded_arms_widen_fov = input->profile.aim.coded_arms_widen_fov;
+    model.coded_arms_reduce_recoil = input->profile.aim.coded_arms_reduce_recoil;
+    model.coded_arms_weapon_keys = input->profile.aim.coded_arms_weapon_keys;
+    model.coded_arms_disable_lock_on = input->profile.aim.coded_arms_disable_lock_on;
     if (!input_settings_is_calibrating(input) && input_settings_aim_is_open(input)) {
         model.page = PLAYER_UI_CONTROLLER_PAGE_AIM;
         model.logical_width = scale.logical_w;

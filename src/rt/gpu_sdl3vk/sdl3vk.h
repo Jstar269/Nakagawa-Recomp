@@ -30,6 +30,18 @@ extern "C" {
  * failure (caller falls back to the GDI path). */
 int  sdl3vk_init(const char *title);
 
+/* A title-specific handler takes raw motion in place of analog-stick emulation.
+ * Target returns zero whenever the guest cannot accept camera input. */
+typedef uint32_t (*Sdl3VkMouseLookTarget)(void);
+typedef bool (*Sdl3VkMouseLookApply)(uint32_t target, float x, float y, int sensitivity,
+                                   bool invert_x, bool invert_y, unsigned fov);
+void sdl3vk_set_mouse_look_handler(Sdl3VkMouseLookTarget target, Sdl3VkMouseLookApply apply);
+/* Set shortcuts for a title whose mouse-look target also signals gameplay. */
+void sdl3vk_set_menu_keys(int back_scancode, int confirm_scancode);
+enum { SDL3VK_WEAPON_PREVIOUS = -1, SDL3VK_WEAPON_NEXT = -2 };
+int sdl3vk_weapon_request_at(unsigned index);
+void sdl3vk_clear_weapon_requests(void);
+
 /* Whether the running Vulkan presenter selected a CPU device. */
 bool sdl3vk_uses_cpu(void);
 

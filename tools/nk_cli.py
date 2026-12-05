@@ -143,6 +143,15 @@ _VRAM_FORMATS = {
     "DXT1": 8, "DXT3": 9, "DXT5": 10, "DEPTH16": 11,
 }
 
+#: Title features that select a code generator argument automatically. The
+#: executable digest is supplied by the package build after it has extracted and
+#: hashed the selected program, so the UI build and a command-line build emit the
+#: same pinned hooks. A manifest still has to record the exact executable under
+#: ``disc.builds``; an unlisted build loses the feature before this runs.
+AUTOMATIC_TITLE_CODEGEN_ARGS = {
+    "coded-arms-controls": "--coded-arms-elf-sha256",
+}
+
 
 def _vram_address(value: str) -> int:
     try:
@@ -1404,6 +1413,10 @@ def _apply_executable_build(iso_path: Path, executable_name: str, manifest: dict
         key: value for key, value in manifest.items()
         if key not in ("runtime_bindings", "required_runtime_bindings")
     }
+    unbound["feature_requirements"] = [
+        feature for feature in unbound.get("feature_requirements", [])
+        if feature not in AUTOMATIC_TITLE_CODEGEN_ARGS
+    ]
     return dict(title_manifest.validate_manifest(unbound))
 
 
@@ -1747,6 +1760,102 @@ def _runtime_build_environment(*, instruction_trace: bool = False) -> dict[str, 
     return env
 
 
+def _title_codegen_user_args(
+    manifest: Mapping[str, Any],
+    executable_sha256: str,
+    environment: Mapping[str, str],
+) -> str:
+    """Merge title-selected codegen options into CODEGEN_USER_ARGS.
+
+    The manifest selects behavior by a stable feature name; the exact executable
+    remains a local build input. A caller-supplied pin must agree with the
+    executable just hashed, so a stale environment cannot silently select one
+    program's hook sites for another program.
+    """
+    features = set(manifest.get("feature_requirements") or [])
+    if not any(feature in features for feature in AUTOMATIC_TITLE_CODEGEN_ARGS):
+        return package_cache.package_codegen_user_args(dict(environment)).strip()
+    arguments = package_cache.package_codegen_user_args(dict(environment)).strip()
+    digest = executable_sha256.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise PackageBuildError("the selected executable does not have a SHA-256 digest")
+    for feature, option in AUTOMATIC_TITLE_CODEGEN_ARGS.items():
+        if feature not in features:
+            continue
+        existing = package_cache._package_option_value(arguments, option)
+        if existing is not None:
+            if existing.lower() != digest:
+                raise PackageBuildError(
+                    f"{option} names a different executable; remove the inherited value "
+                    "and rebuild"
+                )
+            continue
+        arguments = f"{arguments} {option}={digest}".strip()
+    return arguments
+
+
+def _without_automatic_codegen_args(
+    manifest: Mapping[str, Any], arguments: str
+) -> str:
+    """Remove title-derived pins from a spelling intended for cache metadata."""
+    features = set(manifest.get("feature_requirements") or [])
+    for feature, option in AUTOMATIC_TITLE_CODEGEN_ARGS.items():
+        if feature not in features:
+            continue
+        prefix = f"{option}="
+        tokens = []
+        skip_value = False
+        for token in arguments.split():
+            if skip_value:
+                skip_value = False
+                continue
+            if token == option:
+                skip_value = True
+                continue
+            if not token.startswith(prefix):
+                tokens.append(token)
+        arguments = " ".join(tokens)
+    return arguments
+
+
+def _environment_with_title_codegen_args(
+    manifest: Mapping[str, Any],
+    executable_sha256: str,
+    environment: Mapping[str, str],
+) -> dict[str, str]:
+    """A build environment carrying the title's automatic codegen arguments."""
+    result = dict(environment)
+    arguments = _title_codegen_user_args(manifest, executable_sha256, environment)
+    if arguments:
+        result["CODEGEN_USER_ARGS"] = arguments
+    return result
+
+
+def _planner_environment_for_cache(
+    manifest: Mapping[str, Any],
+    executable_sha256: str,
+    environment: Mapping[str, str],
+) -> dict[str, str]:
+    """The planner strips these before recording its final codegen options.
+
+    The title planner merges an automatic title pin into CODEGEN_USER_ARGS for
+    codegen, then records ``codegen_user_args`` from the environment it received.
+    A reused entry is cache metadata for the same selected ELF, so presenting the
+    derived argument there does not change which program it describes. The
+    package-plan step adds the argument again for Make; stripping it here avoids
+    spelling the same argument twice.
+    """
+    result = _environment_with_title_codegen_args(manifest, executable_sha256, environment)
+    arguments = _without_automatic_codegen_args(
+        manifest, result.get("CODEGEN_USER_ARGS", "")
+    )
+    if arguments:
+        result["CODEGEN_USER_ARGS"] = arguments
+    else:
+        result.pop("CODEGEN_USER_ARGS", None)
+    return result
+
+
 def _bringup_child_environment(user_root: Path) -> dict[str, str]:
     """The environment of the bring-up's own runtime launch.
 
@@ -2076,6 +2185,7 @@ def _current_package_cache_key(
         ),
     }
     environment = _runtime_build_environment(instruction_trace=instruction_trace)
+    environment = _planner_environment_for_cache(manifest, executable_sha256, environment)
     # The planner compiles with these when the environment sets none; the key must agree.
     environment.update(package_cache.package_optimization(environment))
     environment.update(_package_environment(enhancement_package_path, code_hook_package_path))
@@ -3688,6 +3798,9 @@ def _package_codegen(st):
 
     build_environment = _runtime_build_environment(
         instruction_trace=bool(getattr(args, "instruction_trace", False))
+    )
+    build_environment = _environment_with_title_codegen_args(
+        st.manifest, st.actual_hash, build_environment
     )
     speed = getattr(args, "build_speed", None) or _BUILD_SPEED_DEFAULT
     build_environment[_BUILD_SPEED_ENV] = speed

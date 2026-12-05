@@ -11,6 +11,7 @@ Nakagawa has since substantially extended and modified that codebase. This repos
 
 ## Other upstreams
 
+- **Mouse Injector — Carnivorous and contributors** — GPL-2.0-or-later for the Coded Arms source file. Nakagawa Recomp's camera detection and native aiming adapt the PSP backend, pinned at Clippy95/MouseInjectorEmulators `5a4511c4c7abb5f242fdcb8a0e6796547c410065`. [Pinned source](https://github.com/Clippy95/MouseInjectorEmulators/blob/5a4511c4c7abb5f242fdcb8a0e6796547c410065/games/psp_codedarms.c).
 - **Yakumo — TeamGDB** — MIT. Yakumo's automatic fast loading and presentation pacing inspired Nakagawa's
   project-written detector for silent disc loads. [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
 - **FFmpeg n4.4 — the FFmpeg developers** — LGPL-2.1-or-later. The ATRAC3 and ATRAC3+ decoder subsets in [`src/rt/atrac3p/`](src/rt/atrac3p/) and the H.264 video decoder subset in [`src/rt/h264_ffmpeg_sub/`](src/rt/h264_ffmpeg_sub/); two imported ATRAC files also carry a MIPS Technologies, Inc. BSD-3-Clause notice.

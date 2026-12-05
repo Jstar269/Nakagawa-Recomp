@@ -312,6 +312,15 @@ class DisabledProfileTests(unittest.TestCase):
 class MutationTests(unittest.TestCase):
     """Mutations must be caught."""
 
+    def test_coded_arms_installs_from_its_build_pin_only_in_enhanced_mode(self) -> None:
+        driver = (ROOT / "src" / "rt" / "driver.c").read_text(encoding="utf-8")
+        start = driver.index("static void driver_coded_arms_verify_image")
+        end = driver.index("static const NkAimConfig *coded_arms_config", start)
+        verify = driver[start:end]
+        self.assertIn("if (!image || !s_coded_arms_compiled || !g_ace_on ||", verify)
+        self.assertIn("s_coded_arms_verified = true;", verify)
+        self.assertNotIn("if (!expected || strlen(expected) != 64) return;", verify)
+
     def test_new_hardcoded_hst_address_in_hle_fails(self):
         # Simulate a developer re-adding a hardcoded HST address to hle.c
         mutated = hle_sources.text() + "\n    MEM_W32(0x002d132cu, 1u);\n"

@@ -12,6 +12,7 @@ Start here if you want to play or try the project rather than change it:
 
 - [`../README.md`](../README.md): what the project is, the download and the quick start.
 - [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md): playing a game you own.
+- [Coded Arms development build](CODED_ARMS.md): title-specific setup, controls and projection notes.
 - [`COMPATIBILITY.md`](COMPATIBILITY.md): which games work.
 - [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md): what the current release does, and how to check the download.
 - [`SETUP.md`](SETUP.md#windows-host-pitfalls): troubleshooting on Windows.
@@ -225,6 +226,7 @@ Every substantial document carries one status.
 | `STATUS.md` | CURRENT | Project status summary: live work areas, execution-contract state and evidence boundary; live GitHub Issues win |
 | `SMOKE_TEST.md` | CURRENT | Numbered pass/fail release smoke test for the native player |
 | `TITLE_TESTING.md` | CURRENT | Public title qualification: manifest and input-profile validation, sandboxed native-player smoke, bring-up-schema report and sweep vocabulary (#699) |
+| `CODED_ARMS.md` | CURRENT | Coded Arms development build: exact-image setup, controls, provenance and the projection-only FOV rule |
 | `SHOWCASE.md` | CURRENT | Source-owned showcase demos: sources, packaging, player discovery and notices (#309) |
 | `CI.md` | CURRENT | Hosted-check routing and evidence limits |
 | `FORKING.md` | CURRENT | Fork path: what a fork inherits, becoming its provenance authority, bringing up a game, sending fixes upstream |
