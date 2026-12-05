@@ -505,7 +505,7 @@ class SgdStreamTests(ValidatorCliBase):
 
         with tempfile.TemporaryDirectory() as tmp:
             sgd = Path(tmp) / "bgm.sgd"
-            sgd.write_bytes(b"SYNTHETIC\0PSP_GAME\\USRDIR\\music\\jingle.at3\0")
+            sgd.write_bytes(b"SYNTHETIC\0PSP_GAME\\USRDIR\\music\\jingle.at3" + b"\0")
             ok, msg = va.check_sgd_stream_links(
                 str(sgd), {"jingle.at3"}, {"music/jingle.at3"}
             )
