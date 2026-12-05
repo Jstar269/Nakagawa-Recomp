@@ -5318,6 +5318,12 @@ hardware truth would produce something that looks like tier-1 evidence and is no
 
 ## 6. Physical setup
 
+> [!NOTE]
+> This is the maintainer's measurement rig. You don't need it to play games, and players should not follow these
+> steps. It needs custom firmware on the PSP and a USB driver change on the PC (Zadig, for the PSPLink device only),
+> both at your own risk; this project never installs either. The oracle tools never write the PSP's system storage
+> (`flash0`).
+
 Requires a PSP that can run PSPLink homebrew (1000/2000/3000 use **mini-USB Type B**; the Go uses a
 proprietary connector), a **Memory Stick PRO Duo**, a data-capable cable, and mains power.
 
