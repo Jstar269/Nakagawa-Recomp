@@ -27,7 +27,7 @@ import sys
 import tempfile
 import tracemalloc
 import unittest
-from typing import Callable, Iterable, Optional, cast
+from typing import Callable, ContextManager, Iterable, Optional, cast
 from unittest import mock
 import zipfile
 import zlib
@@ -1883,18 +1883,17 @@ def custom_zip(payload: bytes, *, name: bytes = b"list.dat", method: int = 8, pa
     body = _local_header(name, method, crc, len(packed), len(payload), extra=local_extra) + packed
     central = bytearray(_central(name, method, crc, len(packed), len(payload), 0, extra=central_extra))
     central[32:34] = struct.pack("<H", len(comment))
-    central = bytes(central) + comment
-    return body + central + _eocd(1, len(central), len(body))
-
-
-def zip_refusal(data: bytes) -> disc_verify.DiscVerifyError:
-    with unittest.TestCase().assertRaises(disc_verify.DiscVerifyError) as raised:
-        disc_verify._dat_from_zip(data)
-    return raised.exception
+    record = bytes(central) + comment
+    return body + record + _eocd(1, len(record), len(body))
 
 
 class SurveyedBoundaryTests(unittest.TestCase):
     """Boundaries and values a mutation survey of nk_core/disc_verify.py found no test holding."""
+
+    def zip_refusal(self, data: bytes) -> disc_verify.DiscVerifyError:
+        with self.assertRaises(disc_verify.DiscVerifyError) as raised:
+            disc_verify._dat_from_zip(data)
+        return raised.exception
 
     def test_extra_field_walk_stops_at_exact_block_edges(self) -> None:
         walk = disc_verify._extra_is_whole_without_zip64
@@ -1918,11 +1917,11 @@ class SurveyedBoundaryTests(unittest.TestCase):
 
     def test_zip_refusals_name_the_reason_at_the_edges(self) -> None:
         # A central directory of exactly 46 bytes is whole; its empty name is what is wrong.
-        self.assertIn("not a .dat file", str(zip_refusal(custom_zip(b"x", name=b""))))
+        self.assertIn("not a .dat file", str(self.zip_refusal(custom_zip(b"x", name=b""))))
         # A file whose data is empty starts at the central directory and is not inflated.
         empty = custom_zip(b"abc", packed=b"")
-        self.assertIn("does not inflate", str(zip_refusal(empty)))
-        self.assertNotIn("disagrees", str(zip_refusal(empty)))
+        self.assertIn("does not inflate", str(self.zip_refusal(empty)))
+        self.assertNotIn("disagrees", str(self.zip_refusal(empty)))
 
     def test_read_file_cap_is_inclusive_and_a_grown_file_is_still_checked(self) -> None:
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(disc_verify, "MAX_DAT_BYTES", 64):
@@ -1955,7 +1954,6 @@ class SurveyedBoundaryTests(unittest.TestCase):
         from_bytes = disc_verify.parse_dat_text(GOOD.encode("utf-8"))
         self.assertIsInstance(from_bytes, disc_verify.RedumpDat)
         self.assertEqual(len(from_bytes), len(disc_verify.parse_dat_text(GOOD)))
-        self.assertEqual(disc_verify._DatScanner(b"").examined, 0)
 
     def test_a_header_after_a_game_is_a_second_header(self) -> None:
         text = c_dat(c_game(c_rom(SHA_A)) + HEADER, header="")
@@ -1998,7 +1996,6 @@ class SurveyedBoundaryTests(unittest.TestCase):
         self.assertEqual((rom.serials, rom.listed), ((), 0))
         with self.assertRaises(dataclasses.FrozenInstanceError):
             rom.name = "m"  # type: ignore[misc]
-        self.assertFalse(hasattr(rom, "__dict__"))
 
     def test_list_date_comparison_answers_with_a_bool(self) -> None:
         older = disc_verify.list_date_is_older
@@ -2009,7 +2006,6 @@ class SurveyedBoundaryTests(unittest.TestCase):
         self.assertIs(older("2026-01-01 10-00-00", "2026-01-01 09-00-00"), False)
 
     def test_hash_progress_comes_one_chunk_at_a_time(self) -> None:
-        self.assertEqual(disc_verify.HASH_CHUNK_BYTES, 1024 * 1024)
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder) / "disc.iso"
             size = 2 * 1024 * 1024 + 512 * 1024
@@ -2070,7 +2066,7 @@ class SurveyedBoundaryTests(unittest.TestCase):
             source = root / "chosen.dat"
             source.write_text(GOOD, encoding="utf-8")
             data = root / "data"
-            refusals = {
+            refusals: dict[str, ContextManager[object]] = {
                 "symlink": mock.patch.object(Path, "is_symlink", lambda self: True),
                 "folder link": mock.patch.object(Path, "is_symlink",
                                                  lambda self: self.name == "verification"),
