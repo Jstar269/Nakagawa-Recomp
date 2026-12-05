@@ -2020,7 +2020,7 @@ class SurveyedBoundaryTests(unittest.TestCase):
 
         def stamp(total: int, junk: int = 500) -> str:
             data = head + b" " * (total - len(head) - len(tail)) + tail + b"X" * junk
-            return disc_verify._read_header_stamp(io.BytesIO(data))
+            return str(disc_verify._read_header_stamp(io.BytesIO(data)))
 
         # The closing tag starts a few bytes before the 4096-byte read ends.
         self.assertEqual(stamp(4096 + 6), "2026-01-02 03-04-05")
