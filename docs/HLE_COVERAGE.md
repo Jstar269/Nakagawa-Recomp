@@ -249,7 +249,7 @@ a title that translates none has generated code unchanged.
 | `0x37295ed8` | `sceMpegRingbufferConstruct` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x37431849` | `sceKernelTryLockLwMutex_600` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0x37fb5c42` | `sceKernelGetGPI` | kernel_utils | `synthetic` | HLE selftest dispatch |
-| `0x383f7bcc` | `sceKernelTerminateDeleteThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
+| `0x383f7bcc` | `sceKernelTerminateDeleteThread` | kernel_thread | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x38553111` | `sceAudioSRCChReserve` | audio | `hardware-measured` | PSP oracle PSP-HLE-AUDIO-SRC-001 |
 | `0x39461b4d` | `sceRegFlushRegistry` | system | `synthetic` | HLE selftest dispatch |
 | `0x39810265` | `sceKernelReferVplStatus` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |

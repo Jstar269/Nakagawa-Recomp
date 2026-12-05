@@ -273,19 +273,51 @@ static uint32_t h_RotateThreadReadyQueue(CpuState *s) {
     return sched_rotate_thread_ready_queue((int)A0);
 }
 
-/* TerminateThread from an interrupt handler (VBLANK, alarm, VTimer, GE finish): PPSSPP-derived,
- * not PSP-measured: hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
- * Core/HLE/sceKernelThread.cpp, sceKernelTerminateThread answers ILLEGAL_CONTEXT (0x80020064)
- * there when the compiled SDK version is 3.08 or later; logged once per run. With an earlier SDK
- * PPSSPP goes on to terminate the target, and TerminateDeleteThread has no interrupt check at
- * all; neither is measured, and the interrupt handler here runs on the interrupted thread's own
- * coroutine, so both stop by name. */
+/* TerminateThread and TerminateDeleteThread from an interrupt handler (VBLANK, alarm, VTimer,
+ * GE finish). No PSP measurement covers either: PSPAutotests calls TerminateThread only from a
+ * thread. PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
+ * 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceKernelThread.cpp:
+ * - sceKernelTerminateThread answers ILLEGAL_CONTEXT (0x80020064) there when the compiled SDK
+ *   version is 3.08 or later. With an earlier SDK it refuses thread 0 with ILLEGAL_THID and a
+ *   stopped thread with DORMANT, and otherwise stops the target and returns 0.
+ * - sceKernelTerminateDeleteThread has no interrupt check: it refuses thread 0 with ILLEGAL_THID,
+ *   answers CAN_NOT_WAIT with dispatch disabled and SDK 3.08 or later, and otherwise stops and
+ *   deletes the target.
+ * Each answer is logged once per run. Two cells stay named stops. The handler runs on the
+ * interrupted thread's own host coroutine, so that thread cannot be torn down from inside it:
+ * the scheduler refuses it (sched_terminate_thread answers ILLEGAL_CONTEXT for exactly that
+ * target in interrupt context), and PPSSPP, which switches the thread off the CPU before a
+ * handler runs, is no reference for it. TerminateDeleteThread with SDK 3.08 or later and
+ * dispatch disabled stops too: the thread-context handlers do not model that check either. */
 #define TERMINATE_IN_INTERRUPT_MIN_SDK 0x03080000u
 static int s_terminate_intr_noted;
+static int s_terminate_intr_target_noted;
+static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, int delete_after) {
+    if (uid == 0u) return SCE_KERNEL_ERROR_ILLEGAL_THID;
+    if (delete_after && g_sdk_version >= TERMINATE_IN_INTERRUPT_MIN_SDK &&
+        !sched_dispatch_enabled())
+        return hle_unmodelled_stop(import_name, "of thread 0x%x from an interrupt handler with "
+                                   "dispatch disabled is not modelled", uid);
+    if (!delete_after && sched_is_dormant(uid)) return SCE_KERNEL_ERROR_DORMANT;
+    uint32_t result = sched_terminate_thread(uid);
+    if (result == SCE_KERNEL_ERROR_ILLEGAL_CONTEXT)
+        return hle_unmodelled_stop(import_name, "of thread 0x%x from the interrupt handler that "
+                                   "interrupted it is not modelled", uid);
+    if (result != 0u) return result;
+    if (delete_after) result = sched_delete_thread(uid);
+    if (!s_terminate_intr_target_noted) {
+        s_terminate_intr_target_noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelTerminateThread "
+                        "(SDK before 3.08) and sceKernelTerminateDeleteThread from an interrupt "
+                        "handler stop (and delete) a thread the handler did not interrupt\n");
+    }
+    /* No dispatch here: the interrupted thread resumes when the handler returns, and the
+     * scheduler boundary after the episode picks any thread the termination readied. */
+    return result;
+}
 static uint32_t h_TerminateDeleteThread(CpuState *s) {
     if (sched_servicing_interrupts())
-        return hle_unmodelled_stop("sceKernelTerminateDeleteThread",
-                                   "of thread 0x%x from an interrupt handler is not measured", A0);
+        return terminate_from_interrupt("sceKernelTerminateDeleteThread", A0, 1);
     uint32_t result = sched_terminate_thread(A0);
     if (result != 0) return result;
     result = sched_delete_thread(A0);
@@ -297,10 +329,7 @@ static uint32_t h_TerminateDeleteThread(CpuState *s) {
 static uint32_t h_TerminateThread(CpuState *s) {
     if (sched_servicing_interrupts()) {
         if (g_sdk_version < TERMINATE_IN_INTERRUPT_MIN_SDK)
-            return hle_unmodelled_stop("sceKernelTerminateThread",
-                                       "of thread 0x%x from an interrupt handler with compiled SDK "
-                                       "version 0x%08x (before 3.08) is not measured",
-                                       A0, g_sdk_version);
+            return terminate_from_interrupt("sceKernelTerminateThread", A0, 0);
         if (!s_terminate_intr_noted) {
             s_terminate_intr_noted = 1;
             fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelTerminateThread "
@@ -733,6 +762,7 @@ static uint32_t h_DeleteNotifyCallback(CpuState *s) {
 
 
 static int s_release_delay_noted;
+static int s_release_not_wait_noted;
 static uint32_t h_ReleaseWaitThread(CpuState *s) {
     /* a0=thid. Measured on a PSP-3000, firmware 6.61 (PSP-B3-01,
      * docs/HARDWARE_ORACLE.md): a waiter is released with WAIT_RELEASE;
@@ -743,9 +773,14 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
      * hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceKernelThread.cpp,
      * sceKernelReleaseWaitThread (a WAITTYPE_DELAY wait resumes with
      * SCE_KERNEL_ERROR_RELEASE_WAIT); logged once per run.
-     * A live thread in no such wait (ready, dormant, or in a delay the runtime takes inside
-     * another call) is not measured: it is not the deleted-thread case, so it stops the run by
-     * name rather than answering UNKNOWN_THID for a thread that exists. */
+     * A live thread that is not waiting answers NOT_WAIT (0x800201A6) and is left as it was:
+     * - dormant (never started, or exited): PSPAutotests e614d1e058b931a2a728923e71456ddf37449516
+     *   tests/threads/threads/release.expected ("Not waiting", "Not started"), recorded on a PSP;
+     * - ready (suspended or not), or in a delay the runtime takes inside another call:
+     *   PPSSPP-derived, not PSP-measured: the same PPSSPP revision answers NOT_WAIT for a thread
+     *   that is not waiting and for its own HLE-internal delays; logged once per run.
+     * Any other live state (the thread an interrupt handler interrupted) stops the run by name
+     * rather than answering UNKNOWN_THID for a thread that exists. */
     uint32_t uid = A0;
     uint32_t self = sched_current_uid();
     if (uid == 0u || uid == self) return 0x80020197u;
@@ -762,6 +797,19 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
         }
         SrThreadInfo info;
         if (sched_thread_info(uid, &info) != 0) return SCE_KERNEL_ERROR_UNKNOWN_THID;
+        /* ReferThreadStatus bits: READY 2, WAITING 4, SUSPEND 8, DORMANT 16; wait type DELAY 2.
+         * A guest delay was released above, so a delay left here is the runtime's own. */
+        const uint32_t base = info.status & ~0x08u;
+        if (info.status == 0x10u) return SCE_KERNEL_ERROR_NOT_WAIT;
+        if (base == 0x02u || (base == 0x04u && info.waitType == 2u)) {
+            if (!s_release_not_wait_noted) {
+                s_release_not_wait_noted = 1;
+                fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelReleaseWaitThread "
+                                "(NID 0x2c34e053) of a ready thread, or of one in a runtime-internal "
+                                "delay, answers NOT_WAIT (0x800201a6)\n");
+            }
+            return SCE_KERNEL_ERROR_NOT_WAIT;
+        }
         return hle_unmodelled_stop("ThreadManForUser_2C34E053",
                                    "of live thread 0x%x that is not waiting (status 0x%x) "
                                    "is not measured", uid, info.status);

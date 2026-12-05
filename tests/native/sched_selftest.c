@@ -2389,8 +2389,10 @@ static void test_terminate_thread_excluded_after(void) {
 
 /* An interrupt handler runs on the interrupted thread's coroutine with s_cur forced
  * to -1 (deliver_vblank, the alarm/VTimer services).  TerminateThread from there
- * must not destroy that live coroutine: it answers ILLEGAL_CONTEXT, and the
- * running coroutine's own thread is refused as the caller in any context. */
+ * must not destroy that live coroutine: it answers ILLEGAL_CONTEXT for that one
+ * thread, and the running coroutine's own thread is refused as the caller in any
+ * context.  A thread parked off the CPU is stopped from interrupt context as from a
+ * thread (the HLE handlers decide which guest calls get there). */
 static SrCoro  *g_term_intr_main;
 static uint32_t g_term_intr_uid;
 static uint32_t g_term_intr_rc;
@@ -2410,11 +2412,12 @@ static void test_terminate_thread_refused_in_interrupt_context(void) {
     reset_sched();
     int other = mk(0x3b0u, TH_READY, 30);
     s_servicing_interrupts = 1;
-    expect(sched_terminate_thread(s_tcb[other].uid) == 0x80020064u,
-           "TerminateThread inside an interrupt episode answers ILLEGAL_CONTEXT");
+    expect(sched_terminate_thread(s_tcb[other].uid) == 0u,
+           "TerminateThread inside an interrupt episode stops a thread it did not interrupt");
     s_servicing_interrupts = 0;
-    expect(s_tcb[other].state == TH_READY,
-           "a refused interrupt-context TerminateThread leaves its target READY");
+    expect(s_tcb[other].state == TH_DORMANT &&
+               (uint32_t)s_tcb[other].exit_status == 0x800201acu,
+           "the stopped thread is DORMANT with THREAD_TERMINATED");
 
     int idx = mk(0x3a0u, TH_RUNNING, 20);
     TCB *t = &s_tcb[idx];
