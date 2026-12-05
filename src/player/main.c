@@ -65,7 +65,7 @@ static void player_achievements_release_channel(PlayerRun *run);
 static void player_cheat_db_close(PlayerApp *app);
 
 static const char k_invalid_disc_message[] = "This file isn't a PSP disc image.";
-static const char k_ach_credential_target[] = "NakagawaRecomp/RetroAchievements";
+static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
    (PLAYER_ACH_BADGE_SLOTS, player_state.h), and their files in <data>/achievements-badges, at
@@ -7812,7 +7812,7 @@ static int player_open_window(PlayerRun *run) {
         win_flags |= SDL_WINDOW_HIDDEN;
     }
 
-    run->window = SDL_CreateWindow("Nakagawa Recomp", run->startup_window.width,
+    run->window = SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
                                           run->startup_window.height, win_flags);
     if (!run->window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());

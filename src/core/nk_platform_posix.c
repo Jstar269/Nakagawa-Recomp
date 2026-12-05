@@ -709,22 +709,22 @@ static bool resolve_old_layout_path(NkPathType type, char *out_path, size_t max_
     int written = 0;
     switch (type) {
         case NK_PATH_CONFIG:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp/config", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID "/config", home);
             break;
         case NK_PATH_DATA:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp/data", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID "/data", home);
             break;
         case NK_PATH_CACHE:
-            written = snprintf(out_path, max_len, "%s/Library/Caches/NakagawaRecomp", home);
+            written = snprintf(out_path, max_len, "%s/Library/Caches/" NK_APP_COMPACT_ID, home);
             break;
         case NK_PATH_LOGS:
-            written = snprintf(out_path, max_len, "%s/Library/Logs/NakagawaRecomp", home);
+            written = snprintf(out_path, max_len, "%s/Library/Logs/" NK_APP_COMPACT_ID, home);
             break;
         case NK_PATH_SAVES:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp/saves", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID "/saves", home);
             break;
         default:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID, home);
             break;
     }
 #else
@@ -736,41 +736,41 @@ static bool resolve_old_layout_path(NkPathType type, char *out_path, size_t max_
         case NK_PATH_CONFIG:
             env_val = getenv("XDG_CONFIG_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID, env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.config/nakagawa-recomp", home);
+                written = snprintf(out_path, max_len, "%s/.config/" NK_APP_DESKTOP_ID, home);
             }
             break;
         case NK_PATH_DATA:
             env_val = getenv("XDG_DATA_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID, env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.local/share/nakagawa-recomp", home);
+                written = snprintf(out_path, max_len, "%s/.local/share/" NK_APP_DESKTOP_ID, home);
             }
             break;
         case NK_PATH_CACHE:
             env_val = getenv("XDG_CACHE_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID, env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.cache/nakagawa-recomp", home);
+                written = snprintf(out_path, max_len, "%s/.cache/" NK_APP_DESKTOP_ID, home);
             }
             break;
         case NK_PATH_LOGS:
             env_val = getenv("XDG_STATE_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp/logs", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID "/logs", env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.local/state/nakagawa-recomp/logs", home);
+                written = snprintf(out_path, max_len, "%s/.local/state/" NK_APP_DESKTOP_ID "/logs", home);
             }
             break;
         case NK_PATH_SAVES:
             env_val = getenv("XDG_DATA_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp/saves", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID "/saves", env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.local/share/nakagawa-recomp/saves", home);
+                written = snprintf(out_path, max_len, "%s/.local/share/" NK_APP_DESKTOP_ID "/saves", home);
             }
             break;
         default:
@@ -815,11 +815,11 @@ static bool resolve_new_layout_path(NkPathType type, char *out_path, size_t max_
     if (!home || !home[0]) return false;
     const char *rest = NULL;
     switch (type) {
-        case NK_PATH_CONFIG: rest = "/Library/Application Support/Nakagawa/config"; break;
-        case NK_PATH_DATA:   rest = "/Library/Application Support/Nakagawa/data"; break;
-        case NK_PATH_SAVES:  rest = "/Library/Application Support/Nakagawa/saves"; break;
-        case NK_PATH_CACHE:  rest = "/Library/Application Support/Nakagawa/cache"; break;
-        case NK_PATH_LOGS:   rest = "/Library/Application Support/Nakagawa/logs"; break;
+        case NK_PATH_CONFIG: rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/config"; break;
+        case NK_PATH_DATA:   rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/data"; break;
+        case NK_PATH_SAVES:  rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/saves"; break;
+        case NK_PATH_CACHE:  rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/cache"; break;
+        case NK_PATH_LOGS:   rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/logs"; break;
         default: return false;
     }
     return join_path(out_path, max_len, home, rest);
@@ -828,19 +828,19 @@ static bool resolve_new_layout_path(NkPathType type, char *out_path, size_t max_
     switch (type) {
         case NK_PATH_CACHE:
             return xdg_base("XDG_CACHE_HOME", "/.cache", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/nakagawa-recomp");
+                   join_path(out_path, max_len, base, "/" NK_APP_DESKTOP_ID);
         case NK_PATH_LOGS:
             return xdg_base("XDG_STATE_HOME", "/.local/state", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/nakagawa-recomp/logs");
+                   join_path(out_path, max_len, base, "/" NK_APP_DESKTOP_ID "/logs");
         case NK_PATH_CONFIG:
             return xdg_base("XDG_DATA_HOME", "/.local/share", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/Nakagawa/config");
+                   join_path(out_path, max_len, base, "/" NK_APP_DATA_FOLDER "/config");
         case NK_PATH_DATA:
             return xdg_base("XDG_DATA_HOME", "/.local/share", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/Nakagawa/data");
+                   join_path(out_path, max_len, base, "/" NK_APP_DATA_FOLDER "/data");
         case NK_PATH_SAVES:
             return xdg_base("XDG_DATA_HOME", "/.local/share", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/Nakagawa/saves");
+                   join_path(out_path, max_len, base, "/" NK_APP_DATA_FOLDER "/saves");
         default:
             return false;
     }

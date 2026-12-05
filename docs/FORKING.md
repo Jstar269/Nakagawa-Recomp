@@ -72,6 +72,83 @@ hosted rows come from reading each workflow, because a clone that is never pushe
    binary, a VFPU table, any other binary or a publication rule, which only your own push may change.
    Then follow [After your own push](#after-your-own-push).
 
+## Give your build its own name
+
+A build is Nakagawa Recomp unless you name it. Two build settings rename it, and you set both:
+
+- `APP_NAME` is the display name, such as `Example Port`.
+- `APP_ID` is the application ID, such as `Example.Port` or `io.github.example.Port`.
+
+```powershell
+mingw32-make APP_NAME="Example Port" APP_ID=Example.Port player
+cmake -S . -B build/cmake -DAPP_NAME="Example Port" -DAPP_ID=Example.Port
+```
+
+On Linux, use `make CC=gcc` in place of `mingw32-make`. Pass the same two settings to every `make`
+command of that build. You edit no source file and no test, so merging `upstream/main` does not
+conflict with your name.
+
+A renamed build is a separate application. It installs and runs beside a Nakagawa Recomp install,
+and neither one reads or writes the other's shortcut, taskbar group, settings, games or saves:
+
+| What | Nakagawa Recomp | A build with `APP_NAME="Example Port"`, `APP_ID=Example.Port` |
+| --- | --- | --- |
+| Launcher and game window captions; the Vulkan and OpenXR application names | `Nakagawa Recomp` (Vulkan: `psp_recomp`) | `Example Port` |
+| Product name in the executables' version resource (Task Manager, Properties) | `Nakagawa Recomp` | `Example Port` |
+| Windows application user model ID (taskbar group, shortcuts) | `Nakagawa.Recomp` | `Example.Port` |
+| Linux desktop ID: the `.desktop` entry, its icon, the window's app ID and class | `nakagawa-recomp` | `example-port` |
+| Shortcut name; the installer's name, default folder and uninstall entry | `Nakagawa Recomp` | `Example Port` |
+| Installer identity (Inno Setup `AppId`), which decides what an installer upgrades | fixed | its own, derived from `APP_ID` |
+| Per-user data folder (Windows `%LOCALAPPDATA%`, Linux `$XDG_DATA_HOME`, macOS `Application Support`) | `Nakagawa` | `Example.Port` |
+| Linux cache and state folders | `nakagawa-recomp` | `example-port` |
+| Name the RetroAchievements login is stored under | `NakagawaRecomp/RetroAchievements` | `ExamplePort/RetroAchievements` |
+
+Because the data folder is its own, a renamed build starts with an empty library. It never opens a
+Nakagawa Recomp data folder, and its uninstaller never offers to delete one.
+
+**What keeps the name Nakagawa Recomp.** The About page's credits, the licence notice, the
+copyright line in the version resource and the OpenXR engine name name the upstream in every build.
+Those are credit and licence text, not your application's identity, and the licence asks you to keep
+them. The sentences inside the launcher, the executable and release file names, the update source
+and the Android package are not changed by the two settings either.
+
+**Values that are refused.** The build stops and names the reason; it never falls back to the
+default identity. `APP_NAME` holds ASCII letters, digits, single spaces and `. _ + -`, starts and ends
+with a letter or digit, and is at most 64 characters. `APP_ID` is two or more parts joined by dots,
+each part ASCII letters and digits starting with a letter, at most 64 characters in all.
+
+| Reason | Meaning |
+| --- | --- |
+| `APP_IDENTITY_INCOMPLETE` | Only one of the two settings is set. |
+| `APP_IDENTITY_INVALID_CHARACTER`, `APP_NAME_INVALID_CHARACTER`, `APP_ID_INVALID_CHARACTER` | A character a file name, a registry key or a desktop ID cannot hold. |
+| `APP_NAME_INVALID_SHAPE`, `APP_ID_INVALID_SHAPE` | A leading, trailing or doubled space; an ID with one part, an empty part or a part that starts with a digit. |
+| `APP_NAME_TOO_LONG`, `APP_ID_TOO_LONG` | More than 64 characters. |
+| `APP_NAME_RESERVED`, `APP_ID_RESERVED` | A Windows device name such as `NUL` or `COM1`. |
+| `APP_NAME_IS_UPSTREAM`, `APP_ID_IS_UPSTREAM` | The name or an ID that Nakagawa Recomp itself uses, with a different other half. |
+| `APP_IDENTITY_UNSUPPORTED_TARGET` | An Android build, whose identity is the Gradle project's `applicationId`. |
+| `APP_IDENTITY_UNRESOLVED` | Python could not run the check. |
+
+**Release tools.** `tools/stage_install.py`, `tools/build_installer.py`, `tools/verify_installer.py`
+and `tools/make_app_icon.py` read the same two values from the environment variables `NK_APP_NAME`
+and `NK_APP_ID`. `make` sets them for the commands it runs. When you run a tool yourself, set them
+first, or the tool stages Nakagawa Recomp's shortcut and installer for your program:
+
+```powershell
+$env:NK_APP_NAME = "Example Port"; $env:NK_APP_ID = "Example.Port"
+python tools/stage_install.py --dest "<install folder>" --start-menu-shortcut
+```
+
+`make` reads `APP_NAME` and `APP_ID` from its command line, or from a line you add to the
+`Makefile`, and otherwise `NK_APP_NAME` and `NK_APP_ID` from the environment. It ignores
+environment variables named `APP_NAME` and `APP_ID`, because CI systems set unrelated values under
+those names. The games a renamed player builds on a user's PC get the player's own two values, so a
+game's window joins your application's taskbar group.
+
+The defaults are one block in [`src/core/nk_platform.h`](../src/core/nk_platform.h)
+("The application's identity"), and `python tools/build_profile.py app-identity --name "Example Port"
+--id Example.Port` prints every value a pair gives. A build with neither setting is byte for byte
+the build it was before the settings existed.
+
 ## Become your fork's provenance authority
 
 Every public file has a provenance entry in `assets/public_provenance_ledger.json`, and every new
