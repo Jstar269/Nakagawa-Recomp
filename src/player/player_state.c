@@ -5968,6 +5968,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"HOMEBREW_KEPT_COPY_NOT_DELETED", "Not deleted"},
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
+    {"FACTORY_RESET_FOREIGN_ENTRY", "Reset refused"},
     /* A defect in the player (docs/FAILURE_CODES.md), such as a full per-game play
        table: whichever operation raised it, the badge does not guess its subject. */
     {"INTERNAL_ERROR", "Player problem"},
@@ -8682,6 +8683,81 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
     return kept < cap ? kept : cap;
 }
 
+/* The names the player itself makes at the top of a rooted data folder (a data-root
+   override, portable mode, Android's NK_ANDROID_DATA_DIR). None takes user input. */
+static bool player_factory_reset_own_entry(const char *name) {
+    static const char *const own[] = {
+        "packages", "experimental", "titles", "games", "discs", "prerequisites",
+        "downloads", "locks", "cache", "title-input-identities", "fonts", "cheats",
+        "verification", "ace", "achievements", "achievements-badges", "registry",
+        "screenshots", "texdump", "reports", "manifests", "enhancements", "config",
+        "logs", "saves", "report-output.json", ".nk-portable-write-test"
+    };
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); ++i) {
+        if (strcmp(name, own[i]) == 0) return true;
+    }
+    /* library.json and its temporary and backup copies. */
+    return strncmp(name, "library.json", 12) == 0 || strncmp(name, ".library.json.", 14) == 0;
+}
+
+typedef struct {
+    char foreign[NK_MAX_PATH];
+} PlayerFactoryResetScan;
+
+static bool player_factory_reset_scan_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    PlayerFactoryResetScan *scan = (PlayerFactoryResetScan *)ctx;
+    if (player_factory_reset_own_entry(name)) return true;
+    snprintf(scan->foreign, sizeof(scan->foreign), "%s", name);
+    return false;
+}
+
+/* A link, a cloud placeholder or another entry the walk does not open: the player
+   never makes one, so it is not the player's to move. */
+static bool player_factory_reset_scan_skipped(const char *name, void *ctx) {
+    PlayerFactoryResetScan *scan = (PlayerFactoryResetScan *)ctx;
+    snprintf(scan->foreign, sizeof(scan->foreign), "%s", name);
+    return false;
+}
+
+/* #3742: in a rooted layout the data folder is the root itself, and the root can be
+   any folder the user named with --user-data-root. A reset moves it aside only when
+   every entry in it is the player's own; otherwise it refuses, names the entry and
+   moves nothing. Returns false after raising the error. */
+static bool player_factory_reset_root_is_own(PlayerApp *app) {
+    char data[NK_MAX_PATH];
+    char config[NK_MAX_PATH];
+    if (!nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) ||
+        !nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) ||
+        !player_path_within(config, data) || player_path_within(data, config) ||
+        !nk_platform_dir_exists(data)) {
+        return true; /* Default layout: config is beside data, never inside it. */
+    }
+    PlayerFactoryResetScan scan;
+    memset(&scan, 0, sizeof(scan));
+    bool listed = nk_platform_list_dir_report_skipped(data, player_factory_reset_scan_entry,
+                                                      player_factory_reset_scan_skipped, &scan);
+    if (!scan.foreign[0] && listed) return true;
+    char message[PLAYER_ERROR_DETAILS_MAX];
+    if (scan.foreign[0]) {
+        snprintf(message, sizeof(message),
+                 "%s holds \"%s\", which Nakagawa did not create, so a reset would move it "
+                 "too. Move your own files out of that folder, or start Nakagawa with a "
+                 "folder that holds only its data, then reset again. Nothing was moved.",
+                 data, scan.foreign);
+        player_dev_log_add(app, "settings", "factory reset refused: %s is not the player's (%s)",
+                           scan.foreign, data);
+    } else {
+        snprintf(message, sizeof(message),
+                 "The contents of %s could not be read, so Nakagawa cannot tell whether "
+                 "everything in it is its own. Nothing was moved.", data);
+        player_dev_log_add(app, "settings", "factory reset refused: could not list %s", data);
+    }
+    player_app_set_error(app, "FACTORY_RESET_FOREIGN_ENTRY", "Factory reset can't move this folder",
+                         message, "Back to settings", VIEW_SETTINGS);
+    return false;
+}
+
 bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
     if (!app || !stamp || !stamp[0]) return false;
     /* A problem report reads and writes in the user data, and a package age scan reads
@@ -8699,6 +8775,7 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
                              "Back to settings", VIEW_SETTINGS);
         return false;
     }
+    if (!player_factory_reset_root_is_own(app)) return false;
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
     size_t count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);

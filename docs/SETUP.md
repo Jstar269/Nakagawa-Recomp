@@ -387,6 +387,9 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+In portable mode or with `--user-data-root`, the reset moves that whole folder aside, so it does so only when the
+folder holds nothing but Nakagawa's own files and folders. When it holds anything else, the reset names the entry,
+moves nothing and stops with `FACTORY_RESET_FOREIGN_ENTRY`: move your own files out first, then reset again.
 
 **Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
 real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
