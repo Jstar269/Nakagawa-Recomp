@@ -2761,8 +2761,13 @@ class TestPlayerPackageRoute(unittest.TestCase):
         short_output = short.stdout + short.stderr
         self.assertEqual(short.returncode, 8,
                          short_output[-4000:])
-        self.assertIn("HEADLESS_ACCEPTANCE status=FAIL", short_output)
-        self.assertIn("reason=checkpoint_not_reached", short_output)
+        # The line names the count the caller asked for as requested, never as
+        # frames the child presented (#3357). Exit 44 is the runtime's
+        # NK_LAUNCH_EXIT_ACCEPTANCE_NOT_REACHED (src/core/nk_launch.h).
+        self.assertIn(
+            "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
+            f"child_exit=44 requested_presented_frames={FRAMES + 1}\n",
+            short.stderr)
         self.assertNotIn("HEADLESS_ACCEPTANCE status=PASS", short_output)
         self.assertEqual(tracked_status(), before)
 
