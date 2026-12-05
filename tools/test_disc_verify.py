@@ -15,6 +15,7 @@ with ``python tools/test_disc_verify.py --write-corpus`` after a deliberate chan
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -1871,6 +1872,223 @@ def generate_corpus() -> str:
         lines.append(" ".join(prefixes[at:at + 8]))
     lines.append("end")
     return "\n".join(lines) + "\n"
+
+
+def custom_zip(payload: bytes, *, name: bytes = b"list.dat", method: int = 8, packed: bytes | None = None,
+               local_extra: bytes = b"", central_extra: bytes = b"", comment: bytes = b"") -> bytes:
+    """A one-entry zip with the extra fields and central comment the caller gives."""
+    if packed is None:
+        packed = fixed_deflate(payload) if method == 8 else payload
+    crc = zlib.crc32(payload)
+    body = _local_header(name, method, crc, len(packed), len(payload), extra=local_extra) + packed
+    central = bytearray(_central(name, method, crc, len(packed), len(payload), 0, extra=central_extra))
+    central[32:34] = struct.pack("<H", len(comment))
+    central = bytes(central) + comment
+    return body + central + _eocd(1, len(central), len(body))
+
+
+def zip_refusal(data: bytes) -> disc_verify.DiscVerifyError:
+    with unittest.TestCase().assertRaises(disc_verify.DiscVerifyError) as raised:
+        disc_verify._dat_from_zip(data)
+    return raised.exception
+
+
+class SurveyedBoundaryTests(unittest.TestCase):
+    """Boundaries and values a mutation survey of nk_core/disc_verify.py found no test holding."""
+
+    def test_extra_field_walk_stops_at_exact_block_edges(self) -> None:
+        walk = disc_verify._extra_is_whole_without_zip64
+        self.assertEqual(walk(b""), (True, False))
+        self.assertEqual(walk(b"\x55\x54\x00\x00"), (True, False))
+        self.assertEqual(walk(b"\x55\x54\x03\x00abc"), (True, False))
+        self.assertEqual(walk(b"\x55\x54\x00"), (False, False))
+        self.assertEqual(walk(b"\x55\x54\x04\x00abc"), (False, False))
+        self.assertEqual(walk(b"\x55\x54\x01\x00a\x01\x00\x00\x00"), (True, True))
+        self.assertEqual(walk(b"\x01\x00\x00\x00\x55\x54\x09\x00"), (True, True))
+        self.assertEqual(walk(b"\x55\x54\x01\x00a\x55\x54\x04\x00"), (False, False))
+
+    def test_zip_with_extra_fields_and_a_central_comment_is_read(self) -> None:
+        payload = b"<datafile></datafile>"
+        extra = b"\x55\x54\x01\x00\x00"
+        self.assertEqual(disc_verify._dat_from_zip(custom_zip(payload, local_extra=extra)), payload)
+        self.assertEqual(disc_verify._dat_from_zip(custom_zip(payload, central_extra=extra)), payload)
+        self.assertEqual(disc_verify._dat_from_zip(custom_zip(payload, comment=b"note")), payload)
+        self.assertEqual(disc_verify._dat_from_zip(
+            custom_zip(payload, local_extra=extra, central_extra=extra * 2, comment=b"n")), payload)
+
+    def test_zip_refusals_name_the_reason_at_the_edges(self) -> None:
+        # A central directory of exactly 46 bytes is whole; its empty name is what is wrong.
+        self.assertIn("not a .dat file", str(zip_refusal(custom_zip(b"x", name=b""))))
+        # A file whose data is empty starts at the central directory and is not inflated.
+        empty = custom_zip(b"abc", packed=b"")
+        self.assertIn("does not inflate", str(zip_refusal(empty)))
+        self.assertNotIn("disagrees", str(zip_refusal(empty)))
+
+    def test_read_file_cap_is_inclusive_and_a_grown_file_is_still_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(disc_verify, "MAX_DAT_BYTES", 64):
+            path = Path(folder) / "list.dat"
+            path.write_bytes(b"a" * 64)
+            self.assertEqual(disc_verify._read_file(path), b"a" * 64)
+            path.write_bytes(b"a" * 65)
+            with self.assertRaises(disc_verify.DiscVerifyError) as raised:
+                disc_verify._read_file(path)
+            self.assertEqual(raised.exception.boundary_code, "DISC_DAT_TOO_LARGE")
+            # The size read first is smaller than the file: it grew after the stat.
+            stale = mock.Mock(st_size=10)
+            path.write_bytes(b"b" * 64)
+            with mock.patch.object(disc_verify.os, "fstat", return_value=stale):
+                self.assertEqual(disc_verify._read_file(path), b"b" * 64)
+            path.write_bytes(b"b" * 65)
+            with mock.patch.object(disc_verify.os, "fstat", return_value=stale), \
+                    self.assertRaises(disc_verify.DiscVerifyError) as raised:
+                disc_verify._read_file(path)
+            self.assertEqual(raised.exception.boundary_code, "DISC_DAT_TOO_LARGE")
+
+    def test_control_byte_offset_counts_from_after_the_bom(self) -> None:
+        bom = b"\xef\xbb\xbf"
+        with self.assertRaises(disc_verify.DiscVerifyError) as raised:
+            disc_verify.parse_dat_bytes(bom + b"abc\x01")
+        self.assertIn("(byte 0x01) at offset 3.", str(raised.exception))
+        self.assertEqual(disc_verify._check_text(b"abcd", 1), 6)
+
+    def test_parse_dat_text_takes_bytes_and_text(self) -> None:
+        from_bytes = disc_verify.parse_dat_text(GOOD.encode("utf-8"))
+        self.assertIsInstance(from_bytes, disc_verify.RedumpDat)
+        self.assertEqual(len(from_bytes), len(disc_verify.parse_dat_text(GOOD)))
+        self.assertEqual(disc_verify._DatScanner(b"").examined, 0)
+
+    def test_a_header_after_a_game_is_a_second_header(self) -> None:
+        text = c_dat(c_game(c_rom(SHA_A)) + HEADER, header="")
+        with self.assertRaises(disc_verify.DiscVerifyError) as raised:
+            disc_verify.parse_dat_text(text)
+        self.assertEqual(raised.exception.boundary_code, "DISC_DAT_NOT_DATAFILE")
+        self.assertIn("second <header>", str(raised.exception))
+
+    def test_the_disc_id_total_limit_is_inclusive(self) -> None:
+        # GOOD names three disc IDs in all.
+        with mock.patch.object(disc_verify, "MAX_DAT_SERIALS", 3):
+            self.assertEqual(len(disc_verify.parse_dat_text(GOOD)), 2)
+        with mock.patch.object(disc_verify, "MAX_DAT_SERIALS", 2), \
+                self.assertRaises(disc_verify.DiscVerifyError) as raised:
+            disc_verify.parse_dat_text(GOOD)
+        self.assertEqual(raised.exception.boundary_code, "DISC_DAT_TOO_LARGE")
+
+    def test_stamp_keeps_printable_ascii_and_is_cut_at_63(self) -> None:
+        dat = disc_verify.RedumpDat(date="a~ b\x1f\x7f\xe9z" + "y" * 100)
+        self.assertEqual(dat.stamp(), ("a~ bz" + "y" * 100)[:63])
+        self.assertEqual(len(dat.stamp()), 63)
+        self.assertEqual(disc_verify.RedumpDat(version="v 1").stamp(), "v 1")
+
+    def test_ascii_upper_maps_a_to_z_and_nothing_else(self) -> None:
+        for code in range(0x180):
+            want = chr(code - 32) if ord("a") <= code <= ord("z") else chr(code)
+            self.assertEqual(disc_verify._ascii_upper(chr(code)), want, hex(code))
+        rom_id = "teſt-7{001"
+        dat = disc_verify.RedumpDat(serials=frozenset({"TEST-7[001", "TEST-70001", "AZ0000000"}))
+        self.assertEqual(disc_verify.classify(rom_id, digest(RETAIL), dat), disc_verify.UNKNOWN)
+        self.assertEqual(disc_verify.classify("test-70001", digest(RETAIL), dat), disc_verify.MODIFIED)
+        self.assertEqual(disc_verify.classify("az0000000", digest(RETAIL), dat), disc_verify.MODIFIED)
+
+    def test_digest_and_rom_records(self) -> None:
+        one = disc_verify.DiscDigest(sha1="s", crc32="c", size_bytes=3)
+        self.assertEqual(one.to_dict(), {"sha1": "s", "crc32": "c", "size_bytes": 3})
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            one.sha1 = "t"  # type: ignore[misc]
+        rom = disc_verify.DatRom(name="n", size_bytes=1, crc32="c", sha1="s")
+        self.assertEqual((rom.serials, rom.listed), ((), 0))
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            rom.name = "m"  # type: ignore[misc]
+        self.assertFalse(hasattr(rom, "__dict__"))
+
+    def test_list_date_comparison_answers_with_a_bool(self) -> None:
+        older = disc_verify.list_date_is_older
+        self.assertIs(older("not a date", "2026-01-01"), False)
+        self.assertIs(older("2026-01-01", "not a date"), False)
+        self.assertIs(older("2026-01-01", "2026-01-01 10-00-00"), False)
+        self.assertIs(older("2026-01-01 09-00-00", "2026-01-01 10-00-00"), True)
+        self.assertIs(older("2026-01-01 10-00-00", "2026-01-01 09-00-00"), False)
+
+    def test_hash_progress_comes_one_chunk_at_a_time(self) -> None:
+        self.assertEqual(disc_verify.HASH_CHUNK_BYTES, 1024 * 1024)
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "disc.iso"
+            size = 2 * 1024 * 1024 + 512 * 1024
+            image.write_bytes(bytes(size))
+            seen: list[tuple[int, int]] = []
+            disc_verify.hash_image(image, on_progress=lambda done, total: seen.append((done, total)))
+            self.assertEqual(seen, [(1048576, size), (2097152, size), (size, size)])
+
+    def test_header_stamp_reads_across_chunks_and_stops_at_the_cap(self) -> None:
+        head = b"<datafile><header><name>n</name><date>2026-01-02 03-04-05</date>"
+        tail = b"</header>"
+
+        def stamp(total: int, junk: int = 500) -> str:
+            data = head + b" " * (total - len(head) - len(tail)) + tail + b"X" * junk
+            return disc_verify._read_header_stamp(io.BytesIO(data))
+
+        # The closing tag starts a few bytes before the 4096-byte read ends.
+        self.assertEqual(stamp(4096 + 6), "2026-01-02 03-04-05")
+        self.assertEqual(stamp(4096 * 3), "2026-01-02 03-04-05")
+        self.assertEqual(disc_verify._read_header_stamp(io.BytesIO(b"")), "")
+        self.assertEqual(disc_verify._read_header_stamp(io.BytesIO(head)), "")
+        self.assertEqual(disc_verify._read_header_stamp(io.BytesIO(head + b"\x01" + tail)), "")
+        with mock.patch.object(disc_verify, "MAX_DAT_BYTES", 300):
+            self.assertEqual(stamp(300), "2026-01-02 03-04-05")
+            self.assertEqual(stamp(400), "")
+
+    def test_bundled_stamp_reads_plain_files_and_exactly_one_dat_in_a_zip(self) -> None:
+        header = (b"<datafile><header><name>n</name><date>2026-01-02 03-04-05</date></header>"
+                  b"</datafile>")
+        wanted = "2026-01-02 03-04-05"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def zipped(name: str, *entries: tuple[str, bytes]) -> Path:
+                path = root / name
+                with zipfile.ZipFile(path, "w") as package:
+                    for member, body in entries:
+                        package.writestr(member, body)
+                return path
+
+            plain = root / "plain.dat"
+            plain.write_bytes(header)
+            self.assertEqual(disc_verify._bundled_header_stamp(plain), wanted)
+            self.assertEqual(disc_verify._bundled_header_stamp(
+                zipped("one.zip", ("list.dat", header))), wanted)
+            self.assertEqual(disc_verify._bundled_header_stamp(
+                zipped("mixed.zip", ("readme.txt", b"hi"), ("list.dat", header))), wanted)
+            self.assertEqual(disc_verify._bundled_header_stamp(
+                zipped("dir.zip", ("sub/", b""), ("list.dat", header))), wanted)
+            self.assertEqual(disc_verify._bundled_header_stamp(zipped("txt.zip", ("a.txt", header))), "")
+            self.assertEqual(disc_verify._bundled_header_stamp(
+                zipped("two.zip", ("a.dat", header), ("b.dat", header))), "")
+            self.assertEqual(disc_verify._bundled_header_stamp(root / "missing.zip"), "")
+
+    def test_import_refuses_each_kind_of_link_and_cleans_up_a_failed_save(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "chosen.dat"
+            source.write_text(GOOD, encoding="utf-8")
+            data = root / "data"
+            refusals = {
+                "symlink": mock.patch.object(Path, "is_symlink", lambda self: True),
+                "folder link": mock.patch.object(Path, "is_symlink",
+                                                 lambda self: self.name == "verification"),
+                "target link": mock.patch.object(Path, "is_symlink",
+                                                 lambda self: self.name == "redump.dat"),
+                "junction": mock.patch.object(Path, "is_junction", lambda self: True),
+                "outside": mock.patch.object(Path, "is_relative_to", lambda self, other: False),
+            }
+            for label, patch in refusals.items():
+                with self.subTest(label), patch, self.assertRaises(disc_verify.DiscVerifyError) as raised:
+                    disc_verify.import_dat(source, data)
+                self.assertEqual(raised.exception.boundary_code, "DISC_DAT_WRITE_FAILED")
+                self.assertFalse(disc_verify.imported_dat_path(data).exists())
+            with mock.patch.object(disc_verify.os, "replace", side_effect=OSError("boom")), \
+                    self.assertRaises(disc_verify.DiscVerifyError) as raised:
+                disc_verify.import_dat(source, data)
+            self.assertEqual(raised.exception.boundary_code, "DISC_DAT_WRITE_FAILED")
+            self.assertEqual(list((data / "verification").iterdir()), [])
 
 
 class ConformanceTests(unittest.TestCase):
