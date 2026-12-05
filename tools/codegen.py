@@ -512,10 +512,11 @@ class AddressSpace:
     modules that share link addresses coexist.
     """
 
-    def __init__(self, base_symbol=None, prefix=None, relocations=None, patched=None):
+    def __init__(self, base_symbol=None, prefix=None, relocations=None, patched=None, *, coded_arms_hooks=False):
         self.base_symbol = base_symbol
         self.prefix = prefix
         self.relocations = relocations
+        self.coded_arms_hooks = coded_arms_hooks
         # Variable-import reference sites, {address: kind}: words the runtime linker
         # patches with an exported variable's address (variable_import_sites).
         self.patched = dict(patched or {})
@@ -2495,7 +2496,26 @@ def _effect_load(addr, w, options, delay_branch_pc):
     op, base, target = w >> 26, rs(w), rt(w)
     address = f"{R(base)} + {simm(w)}"
     access = _LOAD_EFFECT_FORMS[op]
-    return wr(target, access.format(address=address)), None, 0
+    value = access.format(address=address)
+    if ADDRESS_SPACE.coded_arms_hooks and op == 0x20 and not isinstance(w, RelocatedWord):  # LB
+        offset = s16(w)
+        # These loads read Lock On for the local actor's aim and reticle routines.
+        # The menu and profile serialization reads keep the player's saved setting.
+        if offset == 0x53 and base == target and _CA_LOCK_ON_READS.get(addr) == base:
+            value = f"sr_coded_arms_lock_on({address}, {value})"
+        if (addr, base, target, offset) == (0x088a1a88, 21, 3, 0x58a):
+            value = f"sr_coded_arms_weapon_input({R(21)}, {value}, MEM_R32({R(29)} + 0x3cu))"
+        if (addr, base, target, offset) == (0x08894d10, 16, 2, 0x58a):
+            value = f"sr_coded_arms_weapon_commit({R(16)}, {value})"
+    return wr(target, value), None, 0
+
+
+_CA_LOCK_ON_READS = {
+    0x0889bb54: 3,
+    0x0889deb0: 2,
+    0x088a2398: 2,
+    0x088a37b4: 2,
+}
 
 
 _LOAD_EFFECT_FORMS = {
@@ -2538,6 +2558,11 @@ def _effect_ll_sc(addr, w, options, delay_branch_pc):
 
 
 def _effect_lwc1(addr, w, options, delay_branch_pc):
+    # Coded Arms USA 1.01 loads the per-shot increase in spread here. The
+    # runtime verifies the whole game image before it tunes this operand.
+    if (ADDRESS_SPACE.coded_arms_hooks and addr == 0x088a0edc and not isinstance(w, RelocatedWord) and
+            (rs(w), rt(w), s16(w)) == (17, 1, 0x48)):
+        return "s->fi[1] = sr_coded_arms_shot_spread(s->r[19], MEM_R32(s->r[17] + 0x48u));", None, 0
     return f"s->fi[{rt(w)}] = MEM_R32({R(rs(w))} + {simm(w)});", None, 0
 
 
@@ -6733,6 +6758,7 @@ def _command_line_parser():
     parser.add_argument("--omit-aot", action="append", default=[], metavar="ADDR[,ADDR...]",
                         help="leave these entries to the dispatcher instead of direct C calls")
     value("--enhancement-package", "enhancement package to apply")
+    value("--coded-arms-elf-sha256", "local fingerprint of the verified Coded Arms USA 1.01 ELF")
     value("--record-timing-identity", "observe native startup timing for a verified DISC_ID:DISC_VERSION")
     value("--code-hook-package", "a guest_memory_code_hook package applied beside --enhancement-package")
     value("--enhancement-data-root", "the title's extracted files, for package data_files")
@@ -6784,6 +6810,8 @@ def _validated_options(cli):
     if cli.code_hook_package is not None and cli.enhancement_package is None:
         raise _Refusal(2, "--code-hook-package is applied beside --enhancement-package; a code-hook "
                           "package on its own is the --enhancement-package\n")
+    if cli.coded_arms_elf_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", cli.coded_arms_elf_sha256):
+        raise _Refusal(2, "--coded-arms-elf-sha256 requires a lowercase SHA-256 digest\n")
     backend = "c"
     if cli.backend is not None:
         # #330: --backend=llvm lowers each function the LLVM backend supports to
@@ -7432,7 +7460,7 @@ def _timing_run_observation(elf, identity):
 def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resume_owners, dispatch_boundaries,
                         *, stack_census, module_translations, symbol_table, module_record, main_var_imports,
                         main_var_exports, main_func_exports, fixed_var_imports, exec_spans, stale_funcs,
-                        options=None, precomputed_stale_records=None):
+                        options=None, precomputed_stale_records=None, coded_arms_hooks=False):
     """The lines of the main generated file: the registration of every chunk, module and span."""
     options = _options_for_call(options)
     # Main recomp.c
@@ -7526,6 +7554,8 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
                         for nid, address in main_func_exports)
         main_out.append("};")
     main_out.append("\nvoid sr_register_all(void) {")
+    if coded_arms_hooks:
+        main_out.append("    sr_coded_arms_register();")
     if module_record is not None:
         main_out.append("    sr_main_module_register(&sr_main_module_record);")
     if main_var_exports:
@@ -7792,6 +7822,10 @@ def _translate(argv):
     extra_elfs, runtime_modules = _extra_images(use_env_extra, cli_extra_specs)
     _refuse_offset0_pointers([(elf_path, base)] + extra_elfs)
     elf = Elf(elf_path, base=base)
+    coded_arms_hooks = (cli.coded_arms_elf_sha256 is not None and
+                        hashlib.sha256(elf.data).hexdigest() == cli.coded_arms_elf_sha256)
+    if coded_arms_hooks and backend != "c":
+        raise _Refusal(2, "Coded Arms hooks require the C codegen backend\n")
     options.null_page_guard = (
         min(seg["vaddr"] for seg in elf.segments if seg["type"] == 1) < PSP_UNMAPPED_END)
     try:
@@ -7870,7 +7904,7 @@ def _translate(argv):
     except ImportTableError as e:
         sys.stderr.write(f"codegen: {format_boundary(e)}\n")
         return 1
-    ADDRESS_SPACE = AddressSpace(patched=main_var_sites)
+    ADDRESS_SPACE = AddressSpace(patched=main_var_sites, coded_arms_hooks=coded_arms_hooks)
     is_stub = import_stub_test(elf, impmap)
 
     emitted = []
@@ -8208,7 +8242,7 @@ def _translate(argv):
         module_record=module_record, main_var_imports=main_var_imports, main_var_exports=main_var_exports,
         main_func_exports=main_func_exports, fixed_var_imports=fixed_var_imports,
         exec_spans=exec_spans, stale_funcs=stale_funcs, options=options,
-        precomputed_stale_records=precomputed_stale_records)
+        precomputed_stale_records=precomputed_stale_records, coded_arms_hooks=coded_arms_hooks)
 
     if llvm_lowered:
         # The IR addresses CpuState fields by byte offset; this build's compiler checks them.

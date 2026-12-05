@@ -15,8 +15,7 @@ and `GAME_*` on a direct Make line, or `-TitleManifest` plus the manifest's
 declared input locations for the manager (see below) — and are never written
 back into a checked-in manifest file. The
 checked-in synthetic manifests prove the schema and validator without claiming
-that the current runtime is general-purpose. The HST title configuration is the
-one retail manifest here; see below.
+that the current runtime is general-purpose. The retail manifests are described below.
 
 The JSON Schema is a portable editor/review contract. `tools/title_manifest.py` is the normative validator and additionally enforces semantic invariants such as portable Windows names, non-overlapping executable spans, and case-insensitive uniqueness.
 
@@ -133,6 +132,13 @@ UCUS98701 as the built-in `hst` title. Its `executable`, `module_dir` and
 `tools/nk_manager.ps1 -TitleManifest assets/titles/hst-ucus98701.json -GameName hst`
 reads. Shipping it does not make the runtime generic or prove portability or
 correctness for another title.
+
+`coded-arms-ulus10019.json` describes Nakagawa Recomp's Coded Arms USA experimental
+build. It lists the disc ID, exact executable build, executable load policy,
+guest module names, and the `coded-arms-controls` feature that makes the package
+builder pin the selected executable automatically. Copy it into a local data
+folder to use it with the player, as described in
+[Coded Arms development build](../../docs/CODED_ARMS.md).
 
 ## Carrying runtime bindings to another revision
 

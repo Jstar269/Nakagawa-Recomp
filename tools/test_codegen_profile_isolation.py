@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import hashlib
 import re
 import shutil
 import struct
@@ -288,6 +289,44 @@ def _write_elf(path: Path, words: dict[int, int], entry: int, vaddr: int = 0) ->
 # ---------------------------------------------------------------------------
 # Emitted-text handling
 # ---------------------------------------------------------------------------
+
+
+class CodedArmsFingerprintTests(unittest.TestCase):
+    def test_hook_address_collision_requires_matching_primary_elf(self):
+        address = 0x088722A4
+        words = {0: _addiu_sp(-16), 4: _addiu_sp(16), 8: JR_RA, 12: NOP}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            elf = root / "collision.elf"
+            _write_elf(elf, words, address, vaddr=address)
+            digest = hashlib.sha256(elf.read_bytes()).hexdigest()
+            wrong_digest = ("0" if digest[0] != "0" else "1") + digest[1:]
+
+            def translate(name: str, primary: Path, *options: str) -> dict[str, bytes]:
+                folder = root / name
+                folder.mkdir()
+                out = folder / "title_recomp.c"
+                with unittest.mock.patch("sys.stdout", new_callable=StringIO), \
+                     unittest.mock.patch("sys.stderr", new_callable=StringIO) as stderr:
+                    self.assertEqual(codegen.main(["codegen.py", str(primary), str(out), *options]),
+                                     0, stderr.getvalue())
+                return {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+            stock = translate("stock", elf)
+            self.assertNotIn(b"sr_coded_arms_", b"".join(stock.values()))
+            self.assertEqual(translate("mismatch", elf, f"--coded-arms-elf-sha256={wrong_digest}"), stock)
+            matched = translate("match", elf, f"--coded-arms-elf-sha256={digest}")
+            self.assertIn(b"sr_coded_arms_register();", b"".join(matched.values()))
+            self.assertNotIn(b"sr_coded_arms_world_fov(", b"".join(matched.values()))
+
+            primary = root / "primary.elf"
+            base = 0x08804000
+            _write_elf(primary, {0: JR_RA, 4: NOP}, base, vaddr=base)
+            primary_digest = hashlib.sha256(primary.read_bytes()).hexdigest()
+            extra = translate("extra", primary, f"--coded-arms-elf-sha256={primary_digest}",
+                              f"--extra-elf={elf}@{address:x}")
+            self.assertIn(b"sr_coded_arms_register();", b"".join(extra.values()))
+            self.assertNotIn(b"sr_coded_arms_widen_projection(", b"".join(extra.values()))
 
 
 def _split_functions(text: str) -> dict[str, str]:

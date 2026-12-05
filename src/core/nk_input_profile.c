@@ -575,6 +575,8 @@ void nk_input_profile_init_default(NkInputProfile *profile) {
     /* Mouse aiming (schema 5) is off; the other values are what turning it on starts from. */
     profile->aim.mouse = false;
     profile->aim.sensitivity = NK_AIM_SENSITIVITY_DEFAULT;
+    profile->aim.coded_arms_fov = NK_CA_FOV_DEFAULT;
+    profile->aim.coded_arms_recoil_reduction = NK_CA_RECOIL_DEFAULT;
     profile->aim.invert_x = false;
     profile->aim.invert_y = false;
     profile->aim.smoothing = 0;
@@ -914,6 +916,12 @@ NkResult nk_input_profile_validate(
     if (profile->aim.smoothing > NK_AIM_SMOOTHING_MAX) {
         diag_set(diag_buf, diag_buf_sz, "aim smoothing %d out of range [0, %d]",
                  profile->aim.smoothing, NK_AIM_SMOOTHING_MAX);
+        return NK_ERROR_GENERIC;
+    }
+    if (profile->aim.coded_arms_fov < NK_CA_FOV_MIN ||
+        profile->aim.coded_arms_fov > NK_CA_FOV_MAX ||
+        profile->aim.coded_arms_recoil_reduction > 100) {
+        diag_set(diag_buf, diag_buf_sz, "Coded Arms FOV or recoil reduction out of range");
         return NK_ERROR_GENERIC;
     }
 
@@ -1477,16 +1485,35 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
         const char *key = aim->u.obj.members[i].key;
         if (strcmp(key, "mouse") != 0 && strcmp(key, "sensitivity") != 0 &&
             strcmp(key, "invert_x") != 0 && strcmp(key, "invert_y") != 0 &&
-            strcmp(key, "smoothing") != 0) {
+            strcmp(key, "smoothing") != 0 && strcmp(key, "coded_arms_fov") != 0 &&
+            strcmp(key, "coded_arms_recoil_reduction") != 0 && strcmp(key, "coded_arms_lock_on") != 0 &&
+            strcmp(key, "coded_arms_mouse") != 0 && strcmp(key, "coded_arms_widen_fov") != 0 &&
+            strcmp(key, "coded_arms_reduce_recoil") != 0 && strcmp(key, "coded_arms_weapon_keys") != 0 &&
+            strcmp(key, "coded_arms_disable_lock_on") != 0) {
             diag_set(diag_buf, diag_buf_sz, "unknown aim member '%s'", key);
             return false;
         }
     }
     int sensitivity = out->sensitivity;
     int smoothing = out->smoothing;
+    int fov = out->coded_arms_fov;
+    int recoil = out->coded_arms_recoil_reduction;
+    /* Accept older fork profiles without turning their implicit override back on. */
+    bool legacy_lock_on = false;
     if (!parse_aim_bool(aim, "mouse", &out->mouse, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_x", &out->invert_x, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_y", &out->invert_y, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "coded_arms_lock_on", &legacy_lock_on, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "coded_arms_mouse", &out->coded_arms_mouse, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "coded_arms_widen_fov", &out->coded_arms_widen_fov, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "coded_arms_reduce_recoil", &out->coded_arms_reduce_recoil, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "coded_arms_weapon_keys", &out->coded_arms_weapon_keys, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "coded_arms_disable_lock_on", &out->coded_arms_disable_lock_on,
+                        diag_buf, diag_buf_sz) ||
+        !parse_aim_whole(aim, "coded_arms_fov", NK_CA_FOV_MIN, NK_CA_FOV_MAX, &fov,
+                         diag_buf, diag_buf_sz) ||
+        !parse_aim_whole(aim, "coded_arms_recoil_reduction", 0, 100, &recoil,
+                         diag_buf, diag_buf_sz) ||
         !parse_aim_whole(aim, "sensitivity", NK_AIM_SENSITIVITY_MIN, NK_AIM_SENSITIVITY_MAX,
                          &sensitivity, diag_buf, diag_buf_sz) ||
         !parse_aim_whole(aim, "smoothing", 0, NK_AIM_SMOOTHING_MAX, &smoothing,
@@ -1495,6 +1522,8 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
     }
     out->sensitivity = (int16_t)sensitivity;
     out->smoothing = (uint8_t)smoothing;
+    out->coded_arms_fov = (uint8_t)fov;
+    out->coded_arms_recoil_reduction = (uint8_t)recoil;
     return true;
 }
 
@@ -2217,6 +2246,17 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
     fprintf(f, "%s\"sensitivity\": %d,\n", pad2, profile->aim.sensitivity);
     fprintf(f, "%s\"invert_x\": %s,\n", pad2, profile->aim.invert_x ? "true" : "false");
     fprintf(f, "%s\"invert_y\": %s,\n", pad2, profile->aim.invert_y ? "true" : "false");
+    if (profile->aim.coded_arms_fov != NK_CA_FOV_DEFAULT)
+        fprintf(f, "%s\"coded_arms_fov\": %u,\n", pad2, (unsigned)profile->aim.coded_arms_fov);
+    if (profile->aim.coded_arms_recoil_reduction != NK_CA_RECOIL_DEFAULT)
+        fprintf(f, "%s\"coded_arms_recoil_reduction\": %u,\n", pad2,
+                (unsigned)profile->aim.coded_arms_recoil_reduction);
+    if (profile->aim.coded_arms_mouse) fprintf(f, "%s\"coded_arms_mouse\": true,\n", pad2);
+    if (profile->aim.coded_arms_widen_fov) fprintf(f, "%s\"coded_arms_widen_fov\": true,\n", pad2);
+    if (profile->aim.coded_arms_reduce_recoil) fprintf(f, "%s\"coded_arms_reduce_recoil\": true,\n", pad2);
+    if (profile->aim.coded_arms_weapon_keys) fprintf(f, "%s\"coded_arms_weapon_keys\": true,\n", pad2);
+    if (profile->aim.coded_arms_disable_lock_on)
+        fprintf(f, "%s\"coded_arms_disable_lock_on\": true,\n", pad2);
     fprintf(f, "%s\"smoothing\": %d\n", pad2, profile->aim.smoothing);
     fprintf(f, "%s}\n", pad);
 }

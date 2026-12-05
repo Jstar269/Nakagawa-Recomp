@@ -121,6 +121,13 @@ COMPILE_PROGRESS_POLL_SECONDS = 0.5
 SHARED_LIBRARY_SOURCE_RE = re.compile(r"nk_lib_[0-9a-f]{16}(?:_[0-9]+)?\.c")
 ROOT = Path(__file__).resolve().parents[1]
 
+#: Automatic title codegen options are a build-plan input, not part of the
+#: reusable code-generation content key. They are merged into the Make
+#: environment after codegen has selected the exact ELF.
+AUTOMATIC_TITLE_CODEGEN_ARGS = {
+    "coded-arms-controls": "--coded-arms-elf-sha256",
+}
+
 #: Manifest fields that carry no operational meaning and are therefore excluded
 #: from the protected digest, so a prose edit never invalidates a build.
 NON_OPERATIVE_FIELDS = frozenset({"notes"})
@@ -905,6 +912,59 @@ def _span_environment(manifest: dict[str, Any]) -> dict[str, str]:
         "GAME_ENTRY": _hex(executable["entry"]),
         "TITLE_EXTRA_SPANS": rendered,
     }
+
+
+def _with_automatic_codegen_pins(
+    manifest: dict[str, Any], executable: Path, arguments: str
+) -> str:
+    """Add the exact-executable options a title's feature names select.
+
+    The planner has already staged the executable when this runs, so its digest
+    is the one codegen will inspect. A supplied pin for a different file fails
+    closed rather than selecting addresses for another program.
+    """
+    from nk_core import package_cache
+
+    features = set(manifest.get("feature_requirements") or [])
+    if not any(feature in features for feature in AUTOMATIC_TITLE_CODEGEN_ARGS):
+        return arguments.strip()
+    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    result = arguments.strip()
+    for feature, option in AUTOMATIC_TITLE_CODEGEN_ARGS.items():
+        if feature not in features:
+            continue
+        existing = package_cache._package_option_value(result, option)
+        if existing is not None:
+            if existing.lower() != digest:
+                raise PackageRouteError(
+                    "PACKAGE_INVALID_CODEGEN_OPTION",
+                    f"{option} names a different executable than this title's selected input",
+                )
+            continue
+        result = f"{result} {option}={digest}".strip()
+    return result
+
+
+def _without_automatic_pins(manifest: dict[str, Any], arguments: str) -> str:
+    """Remove automatic pins from an environment used only for cache identity."""
+    features = set(manifest.get("feature_requirements") or [])
+    for feature, option in AUTOMATIC_TITLE_CODEGEN_ARGS.items():
+        if feature not in features:
+            continue
+        prefix = f"{option}="
+        tokens = []
+        skip_value = False
+        for token in arguments.split():
+            if skip_value:
+                skip_value = False
+                continue
+            if token == option:
+                skip_value = True
+                continue
+            if not token.startswith(prefix):
+                tokens.append(token)
+        arguments = " ".join(tokens)
+    return arguments
 
 
 def build_plan(
@@ -1879,6 +1939,9 @@ def _cache_codegen_options(
 ) -> dict[str, Any]:
     from nk_core import package_cache
 
+    codegen_user_args = _without_automatic_pins(
+        plan, os.environ.get("CODEGEN_USER_ARGS", "")
+    )
     options = {
         "base": plan["environment"]["GAME_BASE"],
         "entry": plan["environment"]["GAME_ENTRY"],
@@ -1887,7 +1950,7 @@ def _cache_codegen_options(
         "funcs_per_chunk": funcs_per_chunk,
         "optional_modules": sorted(selected_optional),
         "codegen_tool": os.environ.get("CODEGEN_TOOL", "tools/codegen.py"),
-        "codegen_user_args": os.environ.get("CODEGEN_USER_ARGS", ""),
+        "codegen_user_args": codegen_user_args,
         "lle_cpu": os.environ.get("LLE_CPU", ""),
         "stale_code_policy": os.environ.get(
             "STALE_CODE_POLICY", os.environ.get("SR_STALE_POLICY", "")
@@ -2309,6 +2372,12 @@ def build_package(
         normalized = title_manifest.validate_manifest(manifest)
     except ValueError as exc:
         raise PackageRouteError("PACKAGE_INVALID_MANIFEST", str(exc)) from exc
+    try:
+        _with_automatic_codegen_pins(
+            normalized, game_elf, os.environ.get("CODEGEN_USER_ARGS", "")
+        )
+    except (OSError, ValueError) as exc:
+        raise PackageRouteError("PACKAGE_INVALID_CODEGEN_OPTION", str(exc)) from exc
 
     selected_optional = include_optional_modules or set()
     if native_only and reuse_aot_from is None:
@@ -2414,6 +2483,9 @@ def build_package(
                 staged_modules.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, staged_modules / module["name"])
             module_dir = staged_modules
+        user_codegen_args = _with_automatic_codegen_pins(
+            normalized, game_elf, user_codegen_args
+        )
         if enhancement_data_root is not None and enhancement_package_path is not None:
             # Interpolated into the codegen recipe, where a space would split it.
             enhancement_data_root = _make_safe_directory(

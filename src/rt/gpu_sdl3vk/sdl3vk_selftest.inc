@@ -574,6 +574,38 @@ int sdl3vk_input_profile_selftest(void) {
         sdl3vk_reset_input_profile();
     }
 
+    /* ---- 5(d2) the runtime resolves a disc's own mapping ---- */
+    {
+        const char *tmp_disc = "selftest_disc_profile.json";
+        NkInputProfileFile doc;
+        NkInputProfile disc;
+        nk_input_profile_file_init_default(&doc);
+        nk_input_profile_init_default(&disc);
+        disc.psp_buttons[NK_PSP_BTN_CROSS].primary.index = NK_HOST_BUTTON_NORTH;
+        disc.aim.coded_arms_mouse = true;
+        char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+        if (nk_input_profile_file_set_title(&doc, "ULUS10019", &disc, diag, sizeof(diag)) != NK_OK ||
+            nk_input_profile_file_save(&doc, tmp_disc, diag, sizeof(diag)) != NK_OK) {
+            fprintf(stderr, "input_profile_selftest: disc profile setup failed: %s\n", diag);
+            ok = 0;
+        } else {
+            profile_test_setenv("NK_INPUT_PROFILE", tmp_disc);
+            profile_test_setenv("SR_DISC_ID", "ulus10019");
+            sdl3vk_reset_input_profile();
+            sdl3vk_init_input_profile();
+            const NkInputProfile *prof = sdl3vk_get_input_profile();
+            if (prof->psp_buttons[NK_PSP_BTN_CROSS].primary.index != NK_HOST_BUTTON_NORTH ||
+                !prof->aim.coded_arms_mouse) {
+                fprintf(stderr, "input_profile_selftest: the disc's own mapping is not in force\n");
+                ok = 0;
+            }
+        }
+        profile_test_setenv("SR_DISC_ID", NULL);
+        profile_test_use_defaults();
+        sdl3vk_reset_input_profile();
+        remove(tmp_disc);
+    }
+
     /* ---- 5(e) Keyboard keys come from the profile (#1299) ---- */
     {
         /* The default profile reproduces the map hard-coded before schema 3, key name and

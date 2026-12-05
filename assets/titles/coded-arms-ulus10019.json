@@ -1,0 +1,86 @@
+{
+  "codegen_profile": "none",
+  "disc": {
+    "builds": [
+      {
+        "executable_sha256": "3b26c528d9c5171afa3bbf3a8508cc84bd97b4891cd944c8f72a21f02e80ec9e",
+        "label": "USA 1.01",
+        "status": "experimental"
+      }
+    ],
+    "id": "ULUS10019",
+    "region": "NA",
+    "revision_policy": "exact-disc-id"
+  },
+  "display_name": "CODED ARMS",
+  "executable": {
+    "base": 142622720,
+    "bss_metadata_source": "none",
+    "entry": 144590912,
+    "extra_executable_spans": [],
+    "load_address": 142622720,
+    "load_address_evidence": "documented-psp-default"
+  },
+  "feature_requirements": [
+    "coded-arms-controls"
+  ],
+  "filesystem": {
+    "data_root": "",
+    "device_prefixes": [
+      "disc0:",
+      "ms0:"
+    ],
+    "loose_content_roots": [],
+    "memory_stick_root": "savedata"
+  },
+  "game_name": "experimental-ulus10019",
+  "hle_profile": "generic",
+  "id": "experimental-ulus10019",
+  "kind": "retail",
+  "modules": [
+    {
+      "guest_path": "disc0:/PSP_GAME/USRDIR/module/mpeg.prx",
+      "name": "mpeg.prx",
+      "placement": "runtime",
+      "required": true,
+      "role": "guest-prx"
+    },
+    {
+      "guest_path": "disc0:/PSP_GAME/USRDIR/module/pspnet.prx",
+      "name": "pspnet.prx",
+      "placement": "runtime",
+      "required": true,
+      "role": "guest-prx"
+    },
+    {
+      "guest_path": "disc0:/PSP_GAME/USRDIR/module/pspnet_adhoc.prx",
+      "name": "pspnet_adhoc.prx",
+      "placement": "runtime",
+      "required": true,
+      "role": "guest-prx"
+    },
+    {
+      "guest_path": "disc0:/PSP_GAME/USRDIR/module/pspnet_adhocctl.prx",
+      "name": "pspnet_adhocctl.prx",
+      "placement": "runtime",
+      "required": true,
+      "role": "guest-prx"
+    },
+    {
+      "guest_path": "disc0:/PSP_GAME/USRDIR/module/pspnet_apctl.prx",
+      "name": "pspnet_apctl.prx",
+      "placement": "runtime",
+      "required": true,
+      "role": "guest-prx"
+    },
+    {
+      "guest_path": "disc0:/PSP_GAME/USRDIR/module/pspnet_inet.prx",
+      "name": "pspnet_inet.prx",
+      "placement": "runtime",
+      "required": true,
+      "role": "guest-prx"
+    }
+  ],
+  "schema_version": 1,
+  "verification_profile": "experimental-unverified"
+}
