@@ -50,6 +50,36 @@ def write_title_config_generator(repo: Path, body: str) -> Path:
     return script
 
 
+def synthetic_path_class(*, is_dir: bool = False) -> tuple[type, list[tuple[str, tuple[str, ...]]]]:
+    """Return a Path stand-in class plus the (method, parts) calls it records.
+
+    ``Path`` is patched with the class where a test must not read the host filesystem: the
+    stand-in spells its parts back as a POSIX path, reports no file as existing, answers
+    is_dir() from the given flag, and records what each answer was asked about.
+    """
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    class SyntheticPath:
+        def __init__(self, *parts: object) -> None:
+            self.parts = tuple(str(part) for part in parts)
+
+        def __truediv__(self, other: object) -> "SyntheticPath":
+            return SyntheticPath(*self.parts, other)
+
+        def __str__(self) -> str:
+            return "/".join(self.parts)
+
+        def exists(self) -> bool:
+            calls.append(("exists", self.parts))
+            return False
+
+        def is_dir(self) -> bool:
+            calls.append(("is_dir", self.parts))
+            return is_dir
+
+    return SyntheticPath, calls
+
+
 class TestFormatPortabilityCheck(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -345,12 +375,19 @@ class TestFormatPortabilityCheck(unittest.TestCase):
             self.assertEqual(resolve_compiler("clang"), "clang")
 
     def test_windows_fallback_without_msys_path_returns_the_name(self) -> None:
-        """With no MSYS_PATH and nothing on PATH the compiler name comes back, not a path error."""
-        environment = {name: value for name, value in os.environ.items() if name != "MSYS_PATH"}
-        with mock.patch.dict(os.environ, environment, clear=True), \
+        """With no MSYS_PATH and nothing on PATH the compiler name comes back, not a path error.
+
+        The default UCRT64 location is a host filesystem probe: a machine with MSYS2 installed
+        has gcc.exe there, so the probe is faked to answer absent, and the location it was
+        asked about is asserted instead of read from the host.
+        """
+        path_class, calls = synthetic_path_class()
+        with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch("tools.format_portability_check.sys", types.SimpleNamespace(platform="win32")), \
-                mock.patch("tools.format_portability_check.shutil", types.SimpleNamespace(which=lambda *_: None)):
+                mock.patch("tools.format_portability_check.shutil", types.SimpleNamespace(which=lambda *_: None)), \
+                mock.patch("tools.format_portability_check.Path", path_class):
             self.assertEqual(resolve_compiler("gcc"), "gcc")
+        self.assertEqual(calls, [("exists", (r"C:\msys64\ucrt64\bin", "gcc.exe"))])
 
     def test_a_compiler_that_fails_the_macro_probe_is_a_toolchain_failure(self) -> None:
         """A predefined-macro probe that exits non-zero is refused even if it printed the macro."""
@@ -362,50 +399,59 @@ class TestFormatPortabilityCheck(unittest.TestCase):
                 host_long_width("gcc")
 
     def test_no_multiarch_probe_without_narrow_flags(self) -> None:
-        """Without -m32 nothing is asked of the compiler: the fallback needs no multiarch directory."""
+        """Without -m32 nothing is asked of the compiler: the fallback needs no multiarch directory.
+
+        The platform is faked non-Windows so the empty-flags guard, not the Windows early
+        return, is what keeps the compiler untouched.
+        """
         calls: list[list[str]] = []
 
         def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
             calls.append(list(args))
             return subprocess.CompletedProcess(args, 0, "", "")
 
-        with mock.patch("tools.format_portability_check.run_compiler", scripted):
+        with mock.patch("tools.format_portability_check.sys", types.SimpleNamespace(platform="linux")), \
+                mock.patch("tools.format_portability_check.run_compiler", scripted):
             self.assertEqual(kernel_header_fallback("gcc", []), [])
         self.assertEqual(calls, [])
 
     def test_an_empty_multiarch_triplet_adds_no_directory(self) -> None:
-        """A compiler that reports no multiarch triplet gets no -idirafter, even if asm/ exists."""
-        class AlwaysPresent:
-            def __truediv__(self, other: object) -> "AlwaysPresent":
-                return self
+        """A compiler that reports no multiarch triplet gets no -idirafter, even if asm/ exists.
 
-            def is_dir(self) -> bool:
-                return True
+        The platform is faked non-Windows so the empty-triplet guard is reached on every host.
+        """
+        path_class, _ = synthetic_path_class(is_dir=True)
 
         def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
             return subprocess.CompletedProcess(args, 0, "", "")
 
-        with mock.patch("tools.format_portability_check.run_compiler", scripted), \
-                mock.patch("tools.format_portability_check.Path", lambda *_args: AlwaysPresent()):
+        with mock.patch("tools.format_portability_check.sys", types.SimpleNamespace(platform="linux")), \
+                mock.patch("tools.format_portability_check.run_compiler", scripted), \
+                mock.patch("tools.format_portability_check.Path", path_class):
             self.assertEqual(kernel_header_fallback("gcc", ["-m32"]), [])
 
     def test_multiarch_fallback_requires_the_asm_directory(self) -> None:
-        """Only a multiarch directory that really carries asm/ is added as an -idirafter."""
+        """Only a multiarch directory that really carries asm/ is added as an -idirafter.
+
+        The filesystem probe is faked, so both answers depend on asm/ alone rather than on what
+        the host running the tests happens to have installed at /usr/include.
+        """
         def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
-            return subprocess.CompletedProcess(args, 0, "no-such-multiarch-triplet-4a1f\n", "")
+            return subprocess.CompletedProcess(args, 0, "x86_64-linux-gnu\n", "")
 
-        with mock.patch("tools.format_portability_check.run_compiler", scripted):
-            self.assertEqual(kernel_header_fallback("gcc", ["-m32"]), [])
-        present = Path("/usr/include") / "x86_64-linux-gnu" / "asm"
-        if present.is_dir():
-            def real_triplet(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
-                return subprocess.CompletedProcess(args, 0, "x86_64-linux-gnu\n", "")
-
-            with mock.patch("tools.format_portability_check.run_compiler", real_triplet):
+        path_class, calls = synthetic_path_class()
+        with mock.patch("tools.format_portability_check.sys", types.SimpleNamespace(platform="linux")), \
+                mock.patch("tools.format_portability_check.run_compiler", scripted):
+            with mock.patch("tools.format_portability_check.Path", path_class):
+                self.assertEqual(kernel_header_fallback("gcc", ["-m32"]), [])
+            self.assertEqual(calls, [("is_dir", ("/usr/include", "x86_64-linux-gnu", "asm"))])
+            path_class, calls = synthetic_path_class(is_dir=True)
+            with mock.patch("tools.format_portability_check.Path", path_class):
                 self.assertEqual(
                     kernel_header_fallback("gcc", ["-m32"]),
                     ["-idirafter", "/usr/include/x86_64-linux-gnu"],
                 )
+            self.assertEqual(calls, [("is_dir", ("/usr/include", "x86_64-linux-gnu", "asm"))])
 
     def test_a_host_without_32_bit_library_headers_fails_closed(self) -> None:
         """The -m32 probe that cannot compile its includes stops the check as a toolchain failure."""
