@@ -8,6 +8,64 @@
 # Split out of the root Makefile (#1531), text unchanged: the native runtime self-tests and the native-core-tests aggregate.
 # The root Makefile includes it where the text used to be, so evaluation order is unchanged.
 
+# NK_HEADLESS_SDL3=1 -- run the selftests below on a POSIX host that has no SDL3 installed (a
+# container or a cloud agent, where their results were otherwise NOT_RUN). They open no window
+# and touch no GPU or audio device; they use only SDL3's mutexes, conditions, semaphores,
+# threads, atomics and clock. tests/native/sdl3_headless.{h,c} declare and implement that part
+# on pthreads; the switch puts the header behind the <SDL3/...> names those sources include and
+# links the shim in place of -lSDL3 (its functions are weak, so a selftest's own SDL_GetTicksNS
+# still wins, as it does over the shared library), and drops -lvulkan, which none of them uses.
+# tests/native/sdl3_headless_selftest.c checks the shim's SDL3 contracts before any of them runs.
+# It is opt-in and changes nothing unless set: no other target, and no build with a real SDL3,
+# ever sees the shim. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, and
+# off POSIX, and beside a clean goal, which skips build discovery (Makefile), so the check below
+# could not see an installed SDL3. Without the switch only the two stand-in targets exist, and
+# each stops with an error naming the switch, so neither reports success having built nothing
+# (the public target catalog lists both); no other target, variable or flag changes. A Python
+# test covers the refusals and runs the stand-in's own selftest.
+# A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
+# which links the presenter) is not in the list and still needs SDL3.
+ifeq ($(NK_HEADLESS_SDL3),1)
+NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
+                            vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
+                            dispatch-isolation-selftest-one
+ifneq ($(NK_TARGET_OS),posix)
+$(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
+endif
+ifeq ($(NK_REQUIRE_SDL3),1)
+$(error NK_HEADLESS_SDL3=1 and NK_REQUIRE_SDL3=1 contradict each other: the first stands in for SDL3, the second requires it)
+endif
+ifneq ($(and $(filter clean distclean clean-preview,$(MAKECMDGOALS)),$(filter-out clean distclean clean-preview,$(MAKECMDGOALS))),)
+$(error NK_HEADLESS_SDL3=1 is refused beside a clean goal, which skips the build discovery that checks for SDL3; run the clean goal on its own first)
+endif
+ifneq ($(and $(filter-out none,$(SDL3_PROVIDER)),$(if $(strip $(SDL3_ERROR)),,yes)),)
+$(error NK_HEADLESS_SDL3=1 is refused: build discovery found SDL3 ($(SDL3_PROVIDER) $(SDL3_VERSION)), and a build with SDL3 uses it; drop NK_HEADLESS_SDL3)
+endif
+NK_HEADLESS_SDL3_DIR := $(BUILD_ROOT)/sdl3-headless
+NK_HEADLESS_SDL3_HEADERS := SDL.h SDL_atomic.h SDL_error.h SDL_mutex.h SDL_stdinc.h SDL_thread.h SDL_timer.h SDL_video.h
+$(NK_HEADLESS_SDL3_TARGETS): override CFLAGS += -I$(NK_HEADLESS_SDL3_DIR)/include
+$(NK_HEADLESS_SDL3_TARGETS): LIBS = $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread $(POSIX_RUNTIME_LIBS)
+$(NK_HEADLESS_SDL3_TARGETS): sdl3-headless-selftest
+.PHONY: sdl3-headless-shim sdl3-headless-selftest
+# Each forwarding header names the shim by its absolute path, so it resolves from any BUILD_ROOT.
+sdl3-headless-shim: tests/native/sdl3_headless.h tests/native/sdl3_headless.c
+	$(NK_REQUIRE_POSIX_SHELL)
+	@$(call nk_mkdir,$(NK_HEADLESS_SDL3_DIR)/include/SDL3)
+	@for h in $(NK_HEADLESS_SDL3_HEADERS); do \
+		printf '#include "%s"\n' "$(abspath tests/native/sdl3_headless.h)" > "$(NK_HEADLESS_SDL3_DIR)/include/SDL3/$$h" || exit 1; \
+	done
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c tests/native/sdl3_headless.c -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+	$(AR) rcs $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+# The stand-in's own contract check; each headless selftest above runs it first.
+sdl3-headless-selftest: sdl3-headless-shim tests/native/sdl3_headless_selftest.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(NK_HEADLESS_SDL3_DIR)/include -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe \
+		tests/native/sdl3_headless_selftest.c $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread
+	$(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe
+else
+sdl3-headless-shim sdl3-headless-selftest:
+	$(error $@ needs NK_HEADLESS_SDL3=1, on a POSIX host without SDL3; a build with SDL3 needs no stand-in)
+endif
+
 # One configuration of the matrix. SCHED_SELFTEST_CONFIG names the flavour; the title
 # configuration is generated fresh into build/<game>/title-config/<flavour>/.
 SCHED_SELFTEST_CONFIG ?= generic
