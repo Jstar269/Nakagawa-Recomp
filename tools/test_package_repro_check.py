@@ -241,6 +241,33 @@ class ZipVerdictTests(unittest.TestCase):
                          [("compressed-bytes", "bin/a.exe")])
         self.assertEqual(_run_main([one, two])[0], 1)
 
+    def test_a_difference_past_the_first_read_chunk_is_found(self):
+        """Packages are read in chunks; a byte that differs after the first chunk still makes the builds DIFFERENT.
+
+        ``_CHUNK`` is made small so the synthetic archives span many chunks."""
+        one, two = self.root / "one.zip", self.root / "two.zip"
+        with mock.patch.object(package_repro_check, "_CHUNK", 64):
+            # Whole-file hash: only the last entry's content differs, far past the first 64 bytes.
+            _write_zip(one, self.entries + [("z.txt", b"one")])
+            _write_zip(two, self.entries + [("z.txt", b"two")])
+            self.assertGreater(one.stat().st_size, 64 * 4)
+            report = package_repro_check.compare(one, two)
+            self.assertFalse(report["identical"])
+            self.assertEqual(self._differences(one, two), [("content", "z.txt")])
+            self.assertEqual(_run_main([one, two])[0], 1)
+            # Stored stream: same content and size, one stored byte flipped at the end of a long Deflate stream.
+            _write_zip(one, self.entries)
+            data = bytearray(one.read_bytes())
+            with zipfile.ZipFile(one) as archive:
+                info = archive.getinfo("bin/a.exe")
+            self.assertGreater(info.compress_size, 64 * 4)
+            header = data[info.header_offset:info.header_offset + 30]
+            start = (info.header_offset + 30 + int.from_bytes(header[26:28], "little")
+                     + int.from_bytes(header[28:30], "little"))
+            data[start + info.compress_size - 1] ^= 0x01
+            two.write_bytes(bytes(data))
+            self.assertEqual(self._differences(one, two), [("compressed-bytes", "bin/a.exe")])
+
     def test_an_unchanged_entry_is_not_blamed_for_the_change_after_it(self):
         """Only the entry whose content changed is reported, not the unchanged entry stored before it."""
         one, two = self.root / "one.zip", self.root / "two.zip"
