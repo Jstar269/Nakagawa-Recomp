@@ -336,7 +336,9 @@ class PublicCiWiringTests(unittest.TestCase):
     def test_no_job_level_env_reads_the_runner_context(self) -> None:
         # GitHub allows the runner context only in step-level keys; a job-level env that reads it
         # makes the whole workflow file invalid, so no job in ci.yml runs at all.
-        for name, block in _ci_job_blocks().items():
+        jobs = _ci_job_blocks()
+        self.assertIn("ci_required", jobs, "the required CI job was not parsed from ci.yml")
+        for name, block in jobs.items():
             in_job_env = False
             for line in block[1:]:
                 if re.match(r"^ {4}steps:\s*$", line):
@@ -1646,6 +1648,7 @@ _NIGHTLY_REPEAT_STEP = "Repeat the scheduler and HLE thread selftests until one 
 _NIGHTLY_ONLY_SUFFIX = " && github.event_name == 'schedule'"
 _GPU_ACE_MIPS_STEP = "Run GPU Ace and mip chain selftests and their mutants on lavapipe"
 _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (nightly)"
+_DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
 _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
 #: native_tools steps that run only on the nightly schedule.
 _NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
@@ -1695,6 +1698,7 @@ _NATIVE_SERIAL_GATES = {
     "Run GPU texture scaling selftest on lavapipe": "make CC=gcc gpu-texscale-selftest gpu-texscale-mutant",
     _GPU_ACE_MIPS_STEP: "make CC=gcc gpu-ace-selftest gpu-mips-selftest gpu-mips-mutant tex-scale-gate-mutant "
                         "gpu-coherence-selftest-movie-mutant 2>&1",
+    _DIALOG_RENDER_STEP: "make CC=gcc -j4 hle-dialog-render-selftest",
     _GPU_TWIN_MUTANTS_STEP: "make CC=gcc gpu-coherence-twin-mutants",
     "Run the FSR 3 pass selftest on lavapipe": "NK_UI_VK_REQUIRE=1 make CC=gcc fsr3-pass-selftest",
     "Run the FSR 3 frame generation refusal on lavapipe":
@@ -1970,6 +1974,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
             "Run GPU coherence selftest on lavapipe",
             "Run GPU texture scaling selftest on lavapipe",
             _GPU_ACE_MIPS_STEP,
+            _DIALOG_RENDER_STEP,
             _GPU_TWIN_MUTANTS_STEP,
             "Run the FSR 3 pass selftest on lavapipe",
             "Run the FSR 3 frame generation refusal on lavapipe",
@@ -3304,6 +3309,8 @@ class CoverageWiringTests(unittest.TestCase):
             "a Python driver over the hle-title-selftest-one build that is measured",
         _NIGHTLY_REPEAT_STEP: "reruns binaries already measured",
         _GPU_TWIN_MUTANTS_STEP: "mutants",
+        _DIALOG_RENDER_STEP: "a presenter route: hle-thread-selftest rebuilt with the GUI dialog fixture "
+                             "(SR_GUI_DIALOG_RENDER_SELFTEST); the HLE step measures it without",
         _GL_PRESENT_STEP: "a Python presenter harness that compiles in a temporary directory",
         "Run Linux cosimulation mutation corpus": "mutants",
         "Reproduce the FSR 3 shaders with the pinned DXC": "shader bytes, no C",
@@ -6286,10 +6293,15 @@ class WorkflowJobLimitsTests(unittest.TestCase):
         # Failing-before (audit 2026-11-17 F-63908bf6): the OSV-Scanner and Scorecard jobs had none, so a hung
         # scan held a runner for GitHub's six-hour default. A job that calls a reusable workflow takes the
         # limits of that workflow's own jobs.
-        for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
-            for job, block in _workflow_job_blocks(path.name).items():
-                with self.subTest(workflow=path.name, job=job):
-                    self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
+        workflows = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+        self.assertTrue(workflows, "no workflow files were discovered")
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                jobs = _workflow_job_blocks(path.name)
+                self.assertTrue(jobs, "no jobs were parsed from the workflow")
+                for job, block in jobs.items():
+                    with self.subTest(job=job):
+                        self.assertTrue(any(re.match(r"^ {4}(timeout-minutes|uses):", line) for line in block))
 
     def test_a_newer_pull_request_push_cancels_its_older_osv_scan(self) -> None:
         # Failing-before: no concurrency group, so every push started another scan while the older ones ran on.

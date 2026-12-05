@@ -801,7 +801,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_SETTINGS_BUILD_CACHE) {
         settings.notice = "Shared library cache cleared. The next build compiles its libraries again.";
     }
-    settings.current_version = "0.1.0-dev";
+    settings.current_version = "0.0.4";
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */

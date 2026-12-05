@@ -50,7 +50,7 @@ typedef enum {
 /* The player's version: the one place it is written. The About page shows
    "v" NK_PLAYER_VERSION " (MM-DD-YYYY)"; nothing else (tags, releases, the
    tools' package version) reads it. */
-#define NK_PLAYER_VERSION "0.1.0-dev"
+#define NK_PLAYER_VERSION "0.0.4"
 
 typedef enum {
     PLAYER_UI_PRIMARY_NONE = 0,
@@ -390,7 +390,7 @@ typedef struct {
     float logical_width;
     const char *page_label;
     float logical_height;   /* 0 selects 800 */
-    /* "Version 0.0.4 is out" after the opt-in check at start, or NULL. Its button
+    /* "Version 0.1.0 is out" after the opt-in check at start, or NULL. Its button
        opens Settings > Updates (PLAYER_UI_ACTION_SETTINGS). */
     const char *update_notice;
     /* The grid of the user's games, in order: title indices, none a demo. NULL
@@ -923,8 +923,8 @@ typedef struct {
     bool cheat_db_download_available;
     bool cheat_db_busy;
     bool cheat_db_fetching_sources;
-    const char *current_version;    /* "0.0.3" */
-    const char *update_version;     /* "0.0.4", once checked */
+    const char *current_version;    /* "0.0.4" */
+    const char *update_version;     /* "0.1.0", once checked */
     bool update_prerelease;
     const char *update_published;   /* "2026-11-04", or "" */
     const char *update_notes;
@@ -1372,7 +1372,7 @@ enum {
     PLAYER_UI_ID_UPDATE_INSTALL = 0x4525u,
     PLAYER_UI_ID_UPDATE_FOLDER = 0x4526u,
     PLAYER_UI_ID_UPDATE_PAGE = 0x4527u,
-    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.0.4 is out" on the library */
+    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.0 is out" on the library */
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
@@ -1556,6 +1556,9 @@ size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model);
 size_t player_ui_library_grid_title(const PlayerUiLibraryModel *model, size_t position);
 size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t index);
+/* The right edge of the library page, its body and the empty library's card by the last
+   layout (nk_ui_element_rect), whichever reaches furthest; false before one was laid out. */
+bool player_ui_library_right_edge(const NkUi *ui, float *right);
 
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
@@ -1863,6 +1866,14 @@ const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* Test only: how many of the library's games the last library frame's grid held (the
    find box's matches while it is open), and in *total how many games it has. */
 size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total);
+/* Test only: the notice line the last library frame drew (its data folder, library file, drop
+   and command-line notices together), or "" when it drew none. */
+const char *player_ui_nk_test_library_notice(const PlayerUiNk *player);
+/* Test only: how far right the library page reaches by the last layout
+   (player_ui_library_right_edge), and the layout's width, in logical px; false before the
+   library was laid out. */
+bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right,
+                                          float *layout_width);
 /* Test only: the next UI's last frame was laid out (nk_ui_laid_out), so the
    next frame takes a move at once; false without a next UI. */
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player);
