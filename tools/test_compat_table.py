@@ -639,17 +639,26 @@ class UnguardedPrivacyTests(unittest.TestCase):
         cases += [{"titles": [], key: self.SECRET} for key in ("disc_root", "user_data_root")]
         cases += [{"titles": [{"verification": {key: self.SECRET}}]}
                   for key in ("sha1", "crc32", "redump_name")]
+        # A record that is not an object is skipped, but the records after it are still read.
+        cases.append({"titles": [None, "odd", {"outcome": "BUILT", "title": self.SECRET}]})
         for source in cases:
             with self.subTest(source=source), self.assertRaises(compat_table.PrivacyError):
                 compat_table.check_public(f"Counts only. {self.SECRET}\n", source)
 
     def test_each_part_of_a_file_name_is_refused_alone(self) -> None:
         """A file name or folder name from the input leaks even without the rest of its path
-        or its extension."""
-        source = {"titles": [{"source": "Folder Alpha/Unrelated Name (Japan).iso"}]}
-        for leak in ("Folder Alpha", "Unrelated Name (Japan)", "Unrelated Name (Japan).iso"):
-            with self.subTest(leak=leak), self.assertRaises(compat_table.PrivacyError):
-                compat_table.check_public(f"Counts only. {leak}\n", source)
+        or its extension, whichever separator the path uses."""
+        cases = (("Folder Alpha/Unrelated Name (Japan).iso",
+                  ("Folder Alpha", "Unrelated Name (Japan)", "Unrelated Name (Japan).iso")),
+                 ("Folder Beta\\Quartz Ember.iso", ("Folder Beta", "Quartz Ember", "Quartz Ember.iso")),
+                 # The stem alone is too short to count, so only the whole file name carries it.
+                 ("Dir Name/Abc.iso", ("Abc.iso",)))
+        for path, leaks in cases:
+            source = {"titles": [{"source": path}]}
+            for leak in leaks:
+                with self.subTest(source=path, leak=leak), \
+                        self.assertRaises(compat_table.PrivacyError):
+                    compat_table.check_public(f"Counts only. {leak}\n", source)
 
     def test_short_and_padded_identifiers_are_still_refused(self) -> None:
         """A four-letter title or one stored with spaces around it still names a disc."""
@@ -669,17 +678,18 @@ class UnguardedPrivacyTests(unittest.TestCase):
         """The error is read by the person running the tool and logged: it must not hold the
         private text, the title, the path or the hash it found."""
         source = {"titles": [{"title": self.SECRET}]}
-        for text in (self.SECRET, "a" * 40, "C:\\Users\\someone", "ULUS-10041"):
-            with self.subTest(text=text), self.assertRaises(compat_table.PrivacyError) as error:
-                compat_table.check_public(f"x {text} y", source)
-            self.assertNotIn(self.SECRET, str(error.exception))
-            self.assertNotIn(text, str(error.exception))
+        for text in (self.SECRET, "a" * 40, "C:\\Library\\someone", "ULUS-10041"):
+            with self.subTest(text=text):
+                with self.assertRaises(compat_table.PrivacyError) as error:
+                    compat_table.check_public(f"x {text} y", source)
+                self.assertNotIn(self.SECRET, str(error.exception))
+                self.assertNotIn(text, str(error.exception))
 
     def test_text_shaped_like_an_id_a_hash_or_a_path_is_refused_with_no_input(self) -> None:
         """Even with nothing known from the input, a disc ID, a SHA-1 in either case and a
         Windows or network path are refused; ordinary text and URLs are not."""
         empty: dict = {"titles": []}
-        for leak in ("ULUS-10041", "NPJH50001", "ab" * 20, "AB" * 20, "C:\\Users\\x",
+        for leak in ("ULUS-10041", "NPJH50001", "ab" * 20, "AB" * 20, "C:\\Library\\x",
                      "d:/games/x", "\\\\server\\share"):
             with self.subTest(leak=leak), self.assertRaises(compat_table.PrivacyError):
                 compat_table.check_public(f"Counts. {leak}\n", empty)
@@ -717,6 +727,25 @@ class UnguardedPrivacyTests(unittest.TestCase):
                                        str(root / "out.md"), "--json", str(root / "out.json")])
                 self.assertEqual(sorted(path.name for path in root.iterdir()),
                                  ["library-build.json"])
+
+    def test_a_leak_stops_the_run_before_the_document_is_rewritten(self) -> None:
+        """With --write-doc, a leak in either output leaves the document's bytes as they were."""
+        real_summarize, real_render = compat_table.summarize, compat_table.render_markdown
+        vocabulary = compat_table.template_words()
+        for name, leaky in (
+                ("summarize", lambda m, codes=None: dict(real_summarize(m, codes), note="Quiet Harbor")),
+                ("render_markdown", lambda s, d: real_render(s, d) + "Quiet Harbor\n")):
+            with self.subTest(leak_in=name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "library-build.json").write_text(json.dumps(SAMPLE), encoding="utf-8")
+                doc = root / "doc.md"
+                before = f"Before\n{compat_table.DOC_BEGIN}\nold\n{compat_table.DOC_END}\n".encode()
+                doc.write_bytes(before)
+                with mock.patch.object(compat_table, "template_words", lambda: vocabulary), \
+                        mock.patch.object(compat_table, name, leaky), \
+                        self.assertRaises(compat_table.PrivacyError):
+                    compat_table.main([str(root / "library-build.json"), "--write-doc", str(doc)])
+                self.assertEqual(doc.read_bytes(), before)
 
     def test_the_date_argument_cannot_carry_text_into_the_document(self) -> None:
         """--date is typed by hand and printed in the summary: only a plain date is accepted."""
