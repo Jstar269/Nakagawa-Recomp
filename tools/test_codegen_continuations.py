@@ -511,15 +511,33 @@ class ContinuationFlowTests(unittest.TestCase):
             0x03E00008,  # 0x103c: F: jr ra
             0x24420002,  # 0x1040: addiu v0, v0, 2 (slot)
         ])
+        variants = {}
+        for return_offset in range(4):
+            # JR masks RA's low two bits, so the three tagged links return to L too.
+            variant = list(words)
+            if return_offset:
+                variant[(0x1038 - 0x1000) // 4] = 0x27FF0000 | return_offset  # addiu ra,ra,tag
+            variants[f"ra_plus_{return_offset}"] = tuple(variant)
+
+        untracked_ra = list(words)
+        untracked_ra[(0x1020 - 0x1000) // 4] = 0x240A0000  # li t2, 0 (BAL slot)
+        # The offset tracker forgets RA, although adding this zero preserves the link.
+        untracked_ra[(0x1038 - 0x1000) // 4] = 0x03EAF821  # addu ra, ra, t2 (JR slot)
+        variants["untracked_ra"] = tuple(untracked_ra)
+
+        copied_link = list(words)
+        for slot in (0x1018, 0x1020):
+            copied_link[(slot - 0x1000) // 4] = 0x03E05021  # move t2, ra (each call slot)
+        copied_link[(0x1038 - 0x1000) // 4] = 0x0120F821  # move ra, t1 (JR slot)
+        # RA now holds the outer link, but F can still return to L through its saved copy.
+        copied_link.insert((0x103C - 0x1000) // 4, 0x0140F821)  # F: move ra, t2
+        variants["link_in_t2"] = tuple(copied_link)
+
         for args in ((), ("--stack-census",), ("--lle-cpu",)):
-            for return_offset in range(4):
-                # JR masks RA's low two bits, so the three tagged links return to L too.
-                variant = list(words)
-                if return_offset:
-                    variant[(0x1038 - 0x1000) // 4] = 0x27FF0000 | return_offset  # addiu ra,ra,tag
-                with self.subTest(args=args, return_offset=return_offset), \
+            for name, variant in variants.items():
+                with self.subTest(args=args, link=name), \
                         scratch_dir.TemporaryDirectory(prefix="bal_live_link_") as tmp:
-                    exe, output = _build_depth_probe(tuple(variant), Path(tmp), codegen_args=args)
+                    exe, output = _build_depth_probe(variant, Path(tmp), codegen_args=args)
                     self.assertIsNotNone(exe, output)
                     rc, output, fields = _run_depth_probe(exe, 0)
                     self.assertEqual(rc, 0, output)

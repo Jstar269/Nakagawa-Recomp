@@ -709,13 +709,18 @@ target is its own link (`bal .+8`, which reads the PC) or a frame-releasing cont
 that also writes `$ra`, not a call; the analyzer, the frame walk and codegen share that one rule.
 Such a jump to a continuation that is always taken (`bal`, which is `bgezal $zero`, or `bgezall
 $zero`) has no fall-through either (#3585): the words after its delay slot are the data its target
-reads through `$ra`, not code. A plain `bal` also takes this path when a short, straight-line
-integer veneer proves a computed continuation at a fixed offset from the link (#3625).
+reads through `$ra`, not code. A plain `bal` also takes this path when its link holds a fixed
+reserved word and a short, straight-line integer veneer proves a computed continuation at a
+fixed offset from the link (#3625). The link word must be readable in the executable ranges
+and rejected by `analyze.reserved_encoding`, the same narrow judgment used for non-code
+withdrawal. An ordinary return link can survive in another register or through untracked
+arithmetic, so a fixed computed destination alone does not justify this additional proof.
 `entry_frame_balance.linked_branch_continuation` follows the link through the branch's delay
 slot and the veneer, latching the `jr` target before its slot. It admits no stack write, memory
 operation or other control transfer. It scans at most sixteen veneer instructions, including
 the terminal `jr`, and checks the `jr` delay slot separately. Load-dependent
-relocations and variable-import patch sites cannot supply fixed instruction words for this proof.
+relocations and variable-import patch sites cannot supply fixed words for this proof, including
+the reserved word at the link.
 The raw `ProgramImage` view does not use this additional proof because its patch-site metadata is incomplete.
 The analyzer gives the proven continuation an entry; the veneer and its computed transfer still execute normally.
 The proof does not cover a continuation at the ordinary link. It also refuses a veneer whose

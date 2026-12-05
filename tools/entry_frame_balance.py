@@ -51,6 +51,7 @@ from analyze import (
     is_hard_terminator,
     jump_target,
     linked_branch_target,
+    reserved_encoding,
     span_index,
     span_key,
     trace_function,
@@ -412,9 +413,11 @@ def _link_variable_sites(elf):
 def linked_branch_continuation(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
     """Prove a ``bal`` veneer's non-link continuation, or return ``None`` (#3625).
 
-    Only an always-taken plain ``bal`` and a short straight-line integer veneer are
-    covered. The branch writes the link before its slot; the veneer latches a non-RA
-    ``jr`` target before its slot. Every word is readable executable code, no stack
+    Only an always-taken plain ``bal`` over a fixed reserved word at the link and a
+    short straight-line integer veneer are covered. An executable link may survive
+    in untracked state and become a callee's return target. The branch writes the
+    link before its slot; the veneer latches a non-RA ``jr`` target before its slot.
+    Every visited instruction is readable executable code, no stack
     write or other control transfer is admitted, and the continuation is inside the
     supplied ranges. A tracked RA that still returns to the ordinary link after
     the JR slot, including alignment of its low bits, keeps the call contract.
@@ -448,6 +451,11 @@ def linked_branch_continuation(elf, source, word, ranges, limit=DEFAULT_STEP_LIM
     if patched(source):
         return None
     link = (source + 8) & 0xFFFFFFFF
+    # A callee can recover the link from untracked state. Require inline data
+    # before dropping the ordinary call boundary, even when the destination is fixed.
+    link_word = fixed_word(link) if in_ranges(link, ranges) else None
+    if link_word is None or reserved_encoding(link_word) is None:
+        return None
     offsets = {RA: 0}
     if (not in_ranges(source + 4, ranges)
             or not _link_offset_step(fixed_word(source + 4), offsets)):

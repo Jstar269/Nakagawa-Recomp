@@ -2151,7 +2151,7 @@ class LinkedBranchCallTests(unittest.TestCase):
         source, target, continuation = 0x1004, 0x1018, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
-            source: word, source + 4: NOP,
+            source: word, source + 4: NOP, source + 8: 1,
             continuation: jr(RA), continuation + 4: NOP,
             target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
         }
@@ -2176,7 +2176,7 @@ class LinkedBranchCallTests(unittest.TestCase):
         source, target, continuation = 0x1004, 0x1018, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
-            source: word, source + 4: NOP,
+            source: word, source + 4: NOP, source + 8: 1,
             continuation: jr(RA), continuation + 4: NOP,
             target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
         }
@@ -2211,12 +2211,69 @@ class LinkedBranchCallTests(unittest.TestCase):
         self.assertIsNone(efb.linked_branch_continuation(
             WordImage(words), source, word, ranges, limit=1))
 
+    def test_bal_veneer_requires_reserved_inline_data_at_the_link(self):
+        source, target, continuation = 0x1004, 0x1020, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: NOP, source + 8: 1,
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
+        }
+        ranges = [(0x1000, 0x102C)]
+        # The fixed continuation alone does not show that an executable link is dead.
+        # Even an unsupported form is inconclusive unless the reserved-word table judges it.
+        for link_word in (NOP, addiu(V0, V0, 3), jr(RA), 0x0000000C,
+                          0x42000018, 0x13 << 26, 0x1D << 26):
+            with self.subTest(link_word=hex(link_word)):
+                elf = WordImage({**words, source + 8: link_word})
+                self.assertIsNone(efb.linked_branch_continuation(elf, source, word, ranges))
+                self.assertTrue(efb.linked_branch_is_call(elf, source, word, ranges))
+                self.assertFalse(efb.linked_branch_is_jump(elf, source, word, ranges))
+        # All reserved classes can identify inline data, not just the original literal 1.
+        for link_word in (1, 0x1A << 26, teqi(0, 0), (0x06 << 26) | (1 << 16)):
+            with self.subTest(reserved_link_word=hex(link_word)):
+                elf = WordImage({**words, source + 8: link_word})
+                self.assertEqual(efb.linked_branch_continuation(
+                    elf, source, word, ranges), continuation)
+        missing = {pc: value for pc, value in words.items() if pc != source + 8}
+        # A readable word outside the supplied executable spans supplies no data proof.
+        for name, elf, allowed in (
+                ("unreadable link", WordImage(missing), ranges),
+                ("link outside ranges", WordImage(words),
+                 [(0x1000, source + 8), (continuation, 0x102C)])):
+            with self.subTest(name):
+                self.assertIsNone(efb.linked_branch_continuation(elf, source, word, allowed))
+
+    def test_bal_veneer_keeps_an_executable_link_when_ra_tracking_loses_it(self):
+        source, target, callee = 0x1004, 0x1020, 0x1030
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word,
+            source + 8: addu(RA, 9, 0), source + 12: jr(RA),
+            source + 16: addiu(V0, V0, 3),
+            target: addiu(8, RA, callee - (source + 8)), target + 4: jr(8),
+        }
+        cases = (
+            ("zero-valued arithmetic hides the live RA",
+             addiu(10, 0, 0), addu(RA, RA, 10), (jr(RA), addiu(V0, V0, 2))),
+            ("the callee restores the link kept in another register",
+             addu(10, RA, 0), addu(RA, 9, 0),
+             (addu(RA, 10, 0), jr(RA), addiu(V0, V0, 2))),
+        )
+        for name, branch_slot, jump_slot, callee_words in cases:
+            with self.subTest(name):
+                elf, ranges = image({**words, source + 4: branch_slot, target + 8: jump_slot,
+                                     **emit(callee, *callee_words)})
+                self.assertIsNone(efb.linked_branch_continuation(elf, source, word, ranges))
+                self.assertTrue(efb.linked_branch_is_call(elf, source, word, ranges))
+                self.assertFalse(efb.linked_branch_is_jump(elf, source, word, ranges))
+
     def test_bal_veneer_keeps_a_return_to_the_link_after_its_jump_slot(self):
         source, target, continuation = 0x1004, 0x1020, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
             source: word, source + 4: addu(10, RA, 0),
-            source + 8: NOP, continuation: jr(RA), continuation + 4: NOP,
+            source + 8: 1, continuation: jr(RA), continuation + 4: NOP,
             target: addiu(8, RA, 4), target + 4: NOP,
             target + 8: jr(8), target + 12: NOP,
         }
@@ -2247,7 +2304,7 @@ class LinkedBranchCallTests(unittest.TestCase):
         source, target, continuation = 0x1004, 0x1020, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
-            source: word, source + 4: NOP,
+            source: word, source + 4: NOP, source + 8: 1,
             continuation: jr(RA), continuation + 4: NOP,
             target: addiu(RA, RA, 4), target + 4: jr(RA), target + 8: addu(RA, 9, 0),
         }
@@ -2262,7 +2319,7 @@ class LinkedBranchCallTests(unittest.TestCase):
         word = regimm_link(0x11, 0, source, target)
         words = {
             source: word, source + 4: NOP,
-            source + 8: jr(RA), source + 12: NOP,
+            source + 8: 1, source + 12: NOP,
             target: addiu(8, RA, 0), target + 4: jr(8), target + 8: addu(RA, 9, 0),
         }
         elf, ranges = image(words)
@@ -2275,7 +2332,7 @@ class LinkedBranchCallTests(unittest.TestCase):
         source, target, continuation = 0x1004, 0x1020, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
-            source: word, source + 4: NOP,
+            source: word, source + 4: NOP, source + 8: 1,
             continuation: jr(RA), continuation + 4: NOP,
             target: addiu(8, RA, 4), target + 8: jr(10), target + 12: addu(RA, 9, 0),
         }
@@ -2293,7 +2350,7 @@ class LinkedBranchCallTests(unittest.TestCase):
         word = regimm_link(0x11, 0, source, target)
         for positions in (16, 17):
             words = {
-                source: word, source + 4: NOP,
+                source: word, source + 4: NOP, source + 8: 1,
                 continuation: jr(RA), continuation + 4: NOP,
                 **emit(target, addiu(8, RA, 4), *([NOP] * (positions - 2)),
                        jr(8), addu(RA, 9, 0)),
@@ -2310,7 +2367,7 @@ class LinkedBranchCallTests(unittest.TestCase):
         source, target, continuation = 0x1004, 0x1020, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
-            source: word, source + 4: NOP,
+            source: word, source + 4: NOP, source + 8: 1,
             continuation: jr(RA), continuation + 4: NOP,
             target: addiu(8, RA, 8), target + 4: addu(10, 8, 0),
             target + 8: addiu(10, 10, -4), target + 12: jr(10),
@@ -2323,12 +2380,12 @@ class LinkedBranchCallTests(unittest.TestCase):
         source, target, continuation = 0x1004, 0x1018, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
-            source: word, source + 4: addiu(RA, RA, 0),
+            source: word, source + 4: addiu(RA, RA, 0), source + 8: 1,
             continuation: jr(RA), continuation + 4: NOP,
             target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
         }
         ranges = [(0x1000, 0x1024)]
-        consumed = (source, source + 4, target, target + 4, target + 8)
+        consumed = (source, source + 4, source + 8, target, target + 4, target + 8)
         for address in consumed:
             for displacement in range(-3, 4):
                 with self.subTest(address=address, displacement=displacement):
@@ -2358,11 +2415,11 @@ class LinkedBranchCallTests(unittest.TestCase):
         source, target, continuation = 0x1004, 0x1018, 0x1010
         word = regimm_link(0x11, 0, source, target)
         words = {
-            source: word, source + 4: addiu(RA, RA, 0),
+            source: word, source + 4: addiu(RA, RA, 0), source + 8: 1,
             continuation: jr(RA), continuation + 4: NOP,
             target: addiu(8, RA, 4), target + 4: jr(8), target + 8: addu(RA, 9, 0),
         }
-        consumed = (source, source + 4, target, target + 4, target + 8)
+        consumed = (source, source + 4, source + 8, target, target + 4, target + 8)
         for base in (0, 0x08800000):
             for address in consumed:
                 for kind in ("lo16", "hi16", "word32"):
@@ -2384,7 +2441,7 @@ class LinkedBranchCallTests(unittest.TestCase):
 
         source, target = 0x1004, 0x1018
         word = regimm_link(0x11, 0, source, target)
-        elf = WordImage({source: word, source + 4: NOP, 0x1010: jr(RA),
+        elf = WordImage({source: word, source + 4: NOP, source + 8: 1, 0x1010: jr(RA),
                          target: addiu(8, RA, 4), target + 4: jr(8), target + 8: NOP})
         error = ImportTableError("ANALYZER_IMPORT_TABLE_INVALID", "synthetic broken reference list")
         with unittest.mock.patch.object(elf, "sec", return_value={"addr": 0}), \
