@@ -1306,9 +1306,11 @@ class PublicFixtureTest(unittest.TestCase):
     # runs it (`_t = (s->r[N] & ~3u)`, codegen.emit_latched_target), and ctc1 drops FCR31 bits
     # 18..22 as well as 25..31 (`& ~0xfe7c0000u`, #3197); nothing else in any output differs.
     # The cosim guest also gains the jrlow cells.
+    # #3629 omits the three unreachable words at 0x08804ae0..0x08804ae8 after BEQ v0,v0;
+    # only the cosim guests' generated body and coverage change on otherwise identical input.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "fc6910b20de5e3ba20ccab88df1b524fc40eb03cede69b0397a96344f764d2d7",
-        ("cosim", "exec"): "9347defaf5236f50382294471057c486db410a04f1e603a10782c205457981fe",
+        ("cosim", "prx"): "d1a770b81755d8de3680109a9e68595984c63b13b29c51a0c56a159fdc7a1bb2",
+        ("cosim", "exec"): "d52169df90bcb465aa9637452b18e3f46dd68c9594710008bf8d6d5f74f60526",
         ("display_smoke", "prx"): "9d003fad6b10ceb2246b75b9fd15a1f9da009f9da2769e69b4c117c9dfa2dce2",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "d7708c6c84d4e8bf47988cce66ebee1223435360883b268e49d2feac7333197d",
