@@ -204,6 +204,14 @@ ge-texture-ref-selftest:
 
 native-core-tests: ge-texture-ref-selftest fbcap-selftest
 
+# coded-arms-projection-selftest - the title's FOV override changes only the
+# horizontal x row of the GE's copy of a perspective matrix.
+coded-arms-projection-selftest:
+	$(CC) $(CFLAGS) -Isrc/rt -o $(BUILD_DIR)/coded_arms_projection_selftest$(EXE_EXT) \
+		tests/native/coded_arms_projection_selftest.c $(LIBS) -lm
+	$(BUILD_DIR)/coded_arms_projection_selftest$(EXE_EXT)
+native-core-tests: coded-arms-projection-selftest
+
 # fbcap-selftest — the presenter-neutral frame capture service (src/rt/fbcap.c, issue #57)
 # driven through its public API with synthetic frames: exact P6 header, size, channel order
 # and pixels for host-served and read-back captures (one frame publishes identical bytes

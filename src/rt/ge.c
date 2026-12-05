@@ -790,6 +790,7 @@ static int s_bbox_visible = 1;
 /* Optional GPU rasterizer hooks (ge_shared.h). NULL = pure software (the GDI build
  * never registers any; the SDL3 build registers them only under SR_GPU_GE=1). */
 static const GeGpuHooks *s_gpu = NULL;
+static GeProjectionOverride s_projection_override = NULL;
 
 /* Render-state motion tap (#2081, ge_shared.h). NULL = no listener: every site below that
  * names it is this one pointer test. */
@@ -834,6 +835,7 @@ void ge_set_gpu_hooks(const GeGpuHooks *h) {
     s_gpu = h;
 }
 const GeGpuHooks *ge_get_gpu_hooks(void) { return s_gpu; }
+void ge_set_projection_override(GeProjectionOverride hook) { s_projection_override = hook; }
 
 /* Draw observer (ge_shared.h, #2141): ge_replay --first-bad-draw replays a prefix of a
  * captured frame's draws through each renderer. NULL, the default, costs one branch per list
@@ -9034,6 +9036,11 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
                 float proj_f = decode_float24(data);
                 ge.proj[ge.proj_num] = proj_f;
                 if (s_tr_enabled > 0) s_tr_proj_w[ge.proj_num] = proj_f;
+                /* Only perspective matrices: through-mode menus and the HUD
+                 * use ortho, whose W row is (0,0,0,1) instead of (0,0,-1,0). */
+                if (ge.proj_num == 15 && ge.proj[11] < -0.5f && fabsf(ge.proj[15]) < 1e-4f &&
+                    s_projection_override)
+                    s_projection_override(ge.proj);
             } else if (s_tr_enabled > 0) {
                 s_tr_proj_drop++;
             }
