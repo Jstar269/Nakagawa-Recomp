@@ -473,16 +473,29 @@ class TestFormatPortabilityCheck(unittest.TestCase):
                 check_format_portability(files=[str(source)], shim_dir=self.shim_dir)
 
     def test_a_missing_file_is_reported_as_a_failure_by_name(self) -> None:
-        """A source that is not there fails the check and the report names it."""
+        """A source that is not there fails the check and the report names it.
+
+        The compiler is scripted to accept everything, so the failure can only come from the
+        existence check before the file is compiled, and the report is the explicit ERROR line.
+        """
         missing = self.test_root / "absent_source.c"
-        failed, errors = check_format_portability(
-            files=[str(missing)],
-            shim_dir=self.shim_dir,
-            narrow_long=False,
-        )
+        calls: list[list[str]] = []
+
+        def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(list(args))
+            if "-dM" in args:
+                return subprocess.CompletedProcess(args, 0, "#define __SIZEOF_LONG__ 4\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch("tools.format_portability_check.run_compiler", scripted):
+            failed, errors = check_format_portability(
+                files=[str(missing)],
+                shim_dir=self.shim_dir,
+                narrow_long=False,
+            )
         self.assertEqual(failed, 1)
-        self.assertEqual(len(errors), 1)
-        self.assertIn(str(missing), errors[0])
+        self.assertEqual(errors, [f"ERROR: File not found: {missing}"])
+        self.assertEqual([call for call in calls if str(missing) in call], [], calls)
 
     def test_core_sources_are_the_documented_defaults_and_a_fresh_copy(self) -> None:
         """The default set is the 23 portable core files, handed out as a copy the caller may edit."""
