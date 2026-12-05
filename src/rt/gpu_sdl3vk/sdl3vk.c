@@ -1897,9 +1897,17 @@ static uint32_t gamepad_button(Uint8 button) {
 static uint64_t aim_clock_ns_default(void) { return SDL_GetTicksNS(); }
 /* Test seams: the clock, and the call that grabs or frees the pointer. */
 static uint64_t (*s_aim_clock_ns)(void) = aim_clock_ns_default;
+typedef struct AimRelativeCall { bool want, done; } AimRelativeCall;
+static void aim_relative_mode_on_this_stack(void *arg) {
+    AimRelativeCall *call = (AimRelativeCall *)arg;
+    call->done = SDL_SetWindowRelativeMouseMode(s_win, call->want);
+}
+/* Android grabs the pointer through Java: the thread stack, as in poll_input. */
 static bool aim_relative_mode_default(bool want) {
     if (!s_win || s_window_hidden) return false;   /* headless runs never grab the pointer */
-    return SDL_SetWindowRelativeMouseMode(s_win, want);
+    AimRelativeCall call = {want, false};
+    sr_coro_call_on_thread_stack(aim_relative_mode_on_this_stack, &call);
+    return call.done;
 }
 static bool (*s_aim_relative_mode)(bool) = aim_relative_mode_default;
 static uint64_t s_aim_last_ns;                    /* 0 = no previous aim poll */
@@ -2362,6 +2370,14 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
 
 int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
 
+/* Android shows and hides its system keyboard through Java, so the switch goes through the
+ * thread stack as event pumping does (poll_input). The keyboard and the system dialogs claim the
+ * text input from the guest's VBLANK, on a guest coroutine. */
+static void set_text_input_on_this_stack(void *arg) {
+    if (*(const int *)arg) SDL_StartTextInput(s_win);
+    else SDL_StopTextInput(s_win);
+}
+
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
 void sdl3vk_set_text_claim(int on) {
@@ -2374,10 +2390,8 @@ void sdl3vk_set_text_claim(int on) {
         /* A finger holding a button lets go: the game keeps none of it while the keyboard is
          * open, nor after, as with a key held then. */
         nk_touch_controls_init(&s_touch);
-        if (s_win) SDL_StartTextInput(s_win);
-    } else if (s_win) {
-        SDL_StopTextInput(s_win);
     }
+    if (s_win) sr_coro_call_on_thread_stack(set_text_input_on_this_stack, &on);
 }
 
 int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
@@ -3811,8 +3825,14 @@ int sdl3vk_set_fullscreen(int on) {
     return 1;
 }
 
-void sdl3vk_wait_events(uint32_t timeout_ms) {
+static void wait_events_on_this_stack(void *arg) {
+    uint32_t timeout_ms = *(const uint32_t *)arg;
     (void)SDL_WaitEventTimeout(NULL, timeout_ms > (uint32_t)INT32_MAX ? INT32_MAX : (Sint32)timeout_ms);
+}
+
+/* Waiting pumps the events, which reaches Java on Android (poll_input). */
+void sdl3vk_wait_events(uint32_t timeout_ms) {
+    sr_coro_call_on_thread_stack(wait_events_on_this_stack, &timeout_ms);
 }
 
 int sdl3vk_present_scaling(void) { return s_scaling; }
@@ -4110,12 +4130,22 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
  * use this file's state directly, so they are included here rather than compiled separately. */
 #include "sdl3vk_selftest.inc"
 
+static void shutdown_on_this_stack(void *unused);
+
 /* Releases everything sdl3vk_init and the presenter created, in reverse creation order (each
  * child before its parent), and clears every handle and the renderer state. It is also
  * sdl3vk_init's unwind, so it acts only on what exists; a second call does nothing (#1377). Its
  * SDL_Init is undone with SDL_QuitSubSystem, not SDL_Quit, so the audio backend's subsystem
- * (audio_sdl3.c) stays up until that backend's own cleanup. */
+ * (audio_sdl3.c) stays up until that backend's own cleanup. Closing the window, the gamepad and
+ * the video subsystem reaches Java on Android, and a guest coroutine can end the run (a route
+ * stop, the pause menu's quit), so the teardown runs on the thread stack, as event pumping does
+ * (poll_input). */
 void sdl3vk_shutdown(void) {
+    sr_coro_call_on_thread_stack(shutdown_on_this_stack, NULL);
+}
+
+static void shutdown_on_this_stack(void *unused) {
+    (void)unused;
     if (s_present_busy_image || s_present_busy_slot) {
         fprintf(stderr, "sdl3vk: %llu game frame(s) not shown rather than waited for: %llu with "
                         "every swapchain image still held by the presentation engine, %llu with "

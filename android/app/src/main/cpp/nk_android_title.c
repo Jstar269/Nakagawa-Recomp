@@ -52,6 +52,7 @@ void *SDL_GetAndroidJNIEnv(void);
 #include <unistd.h>
 
 int main(int argc, char **argv);   /* src/rt/driver.c */
+void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg);   /* src/rt/sr_coro.h */
 
 void __real__exit(int status) __attribute__((noreturn));
 void __real__Exit(int status) __attribute__((noreturn));
@@ -118,11 +119,20 @@ int __wrap_atexit(void (*handler)(void)) {
     return 0;
 }
 
+/* Each handler is taken off the table before it runs, so a handler that calls exit() goes on
+   from the next one and never runs one twice. */
+static void run_exit_handlers(void *unused) {
+    (void)unused;
+    while (s_exit_handler_count > 0) s_exit_handlers[--s_exit_handler_count]();
+}
+
 __attribute__((noreturn)) void __wrap_exit(int status) {
     lock_exit();   /* never released: the process ends below */
-    /* Each handler is taken off the table before it runs, so a handler that calls exit() goes on
-       from the next one and never runs one twice. */
-    while (s_exit_handler_count > 0) s_exit_handlers[--s_exit_handler_count]();
+    /* A guest thread ends the run from its coroutine (sceKernelExitGame, a named stop), and the
+       handlers close the window and the audio device, which reaches Java: the JVM takes a call
+       from a coroutine's stack for a stack overflow. So they run on the thread's own stack
+       (src/rt/sr_coro.h); a handler's own exit() is already there and runs in place. */
+    sr_coro_call_on_thread_stack(run_exit_handlers, NULL);
     finish_process(status);
     __real__exit(status);
 }
