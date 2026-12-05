@@ -713,12 +713,15 @@ reads through `$ra`, not code. A plain `bal` also takes this path when a short, 
 integer veneer proves a computed continuation at a fixed offset from the link (#3625).
 `entry_frame_balance.linked_branch_continuation` follows the link through the branch's delay
 slot and the veneer, latching the `jr` target before its slot. It admits no stack write, memory
-operation or other control transfer, and proves at most sixteen veneer words. Load-dependent
+operation or other control transfer. It scans at most sixteen veneer instructions, including
+the terminal `jr`, and checks the `jr` delay slot separately. Load-dependent
 relocations and variable-import patch sites cannot supply fixed instruction words for this proof.
 The raw `ProgramImage` view does not use this additional proof because its patch-site metadata is incomplete.
 The analyzer gives the proven continuation an entry; the veneer and its computed transfer still execute normally.
-The proof does not cover a continuation at the ordinary link. A target without either proof
-is called, so `PC+8` stays code and a word there that does not decode is still refused by name
+The proof does not cover a continuation at the ordinary link. It also refuses a veneer whose
+tracked `$ra` after the `jr` delay slot still names that link once bits 1:0 are cleared, because
+the veneer can call a function that returns there. A target without either proof is called,
+so `PC+8` stays code and a word there that does not decode is still refused by name
 (`entry_frame_balance.linked_branch_is_jump`).
 A pseudo-direct `jal .+8` also reads the PC (#2574). It writes `$ra = PC+8` before executing its
 delay slot, then continues at the link without starting a nested host call. The analyzer keeps
@@ -759,10 +762,12 @@ drains it:
 - `sr_call_body`, for runtime direct calls;
 - the stack-census and title profile wrappers, for the bodies they wrap.
 
-In the default CPU lane, a raw syscall in a non-`$ra` `jr` delay slot runs once before the
-TAIL record (#3790). The register target is latched and checked before the syscall, which may
-change that register. The C and LLVM backends retain the same transfer and live stack. The LLE
-lane keeps its existing delay-slot exception path.
+In the default CPU lane, the specified execution contract for a raw syscall in a non-`$ra`
+`jr` delay slot (#3790) latches and checks the register target, runs the syscall once, then
+records the TAIL. The latched target survives a syscall that changes its register.
+[Synthetic C and LLVM execution tests](../tools/test_codegen_control_effects.py) cover this
+ordering and preservation of the live stack; this is specified behavior, not PSP-measured
+evidence. The LLE lane keeps its existing delay-slot exception path.
 
 Each drained body may record the next transfer, so a loop of tail transfers runs in constant host
 stack. A transfer to a computed target is one dispatch (`dispatch_tail_step`). That dispatch runs

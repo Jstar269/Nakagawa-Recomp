@@ -485,6 +485,52 @@ class ContinuationFlowTests(unittest.TestCase):
                 self.assertEqual(fields.get("interp", 0) > 0,
                                  bool(args and args[0].startswith("--omit-aot=")), output)
 
+    def test_bal_thunk_with_a_live_link_returns_to_its_call_site(self):
+        from test_dispatch_call_boundary import (
+            CC, _PROBE_SP, _build_depth_probe, _probe_program, _run_depth_probe,
+        )
+        import scratch_dir
+
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is required for the generated-C proof")
+        # F first returns to the JAL's link. The BAL thunk then calls that same F through
+        # a link-relative address, keeping RA live so F returns to L at 0x1024. L restores
+        # the outer link and adds three: two visits to F (+2 each) and one to L give seven.
+        words = _probe_program([
+            0x03E04821,  # 0x1010: move t1, ra
+            0x0C00040F,  # 0x1014: jal F (0x103c)
+            0x24020000,  # 0x1018: li v0, 0 (slot)
+            0x04110004,  # 0x101c: bal V (0x1030)
+            0x00000000,  # 0x1020: nop (slot)
+            0x0120F821,  # 0x1024: L: move ra, t1
+            0x03E00008,  # 0x1028: jr ra
+            0x24420003,  # 0x102c: addiu v0, v0, 3 (slot)
+            0x27E80018,  # 0x1030: V: addiu t0, ra, 0x18
+            0x01000008,  # 0x1034: jr t0
+            0x00000000,  # 0x1038: nop (slot leaves RA holding the BAL link)
+            0x03E00008,  # 0x103c: F: jr ra
+            0x24420002,  # 0x1040: addiu v0, v0, 2 (slot)
+        ])
+        for args in ((), ("--stack-census",), ("--lle-cpu",)):
+            for return_offset in range(4):
+                # JR masks RA's low two bits, so the three tagged links return to L too.
+                variant = list(words)
+                if return_offset:
+                    variant[(0x1038 - 0x1000) // 4] = 0x27FF0000 | return_offset  # addiu ra,ra,tag
+                with self.subTest(args=args, return_offset=return_offset), \
+                        scratch_dir.TemporaryDirectory(prefix="bal_live_link_") as tmp:
+                    exe, output = _build_depth_probe(tuple(variant), Path(tmp), codegen_args=args)
+                    self.assertIsNotNone(exe, output)
+                    rc, output, fields = _run_depth_probe(exe, 0)
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), 7, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                    self.assertEqual(fields.get("sp"), _PROBE_SP, output)
+                    self.assertEqual(fields.get("fatal"), 0, output)
+                    self.assertEqual(fields.get("interp"), 0, output)
+                    if "--stack-census" in args:
+                        self.assertIn("mismatches=0", output)
+
     def test_bal_veneer_continuation_releases_the_callers_frame(self):
         from test_dispatch_call_boundary import (
             CC, _PROBE_SP, _build_depth_probe, _probe_program, _run_depth_probe,

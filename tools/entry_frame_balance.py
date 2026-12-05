@@ -416,9 +416,12 @@ def linked_branch_continuation(elf, source, word, ranges, limit=DEFAULT_STEP_LIM
     covered. The branch writes the link before its slot; the veneer latches a non-RA
     ``jr`` target before its slot. Every word is readable executable code, no stack
     write or other control transfer is admitted, and the continuation is inside the
-    supplied ranges. Loader-patched instruction words are not static evidence.
-    A missed proof leaves the existing classification unchanged. Sixteen words
-    bound this static proof; exceeding the bound is no evidence about guest behavior.
+    supplied ranges. A tracked RA that still returns to the ordinary link after
+    the JR slot, including alignment of its low bits, keeps the call contract.
+    Loader-patched instruction words are not static evidence. A missed proof leaves
+    the existing classification unchanged. The scan covers sixteen instruction
+    positions, with the JR slot checked separately; exceeding the bound is no
+    evidence about guest behavior.
     """
     if word >> 16 != 0x0411:  # bgezal $zero, displacement (bal)
         return None
@@ -461,6 +464,12 @@ def linked_branch_continuation(elf, source, word, ranges, limit=DEFAULT_STEP_LIM
             offset = offsets.get(reg)
             if (offset is None or not in_ranges(pc + 4, ranges)
                     or not _link_offset_step(fixed_word(pc + 4), offsets)):
+                return None
+            # A fixed destination may be a callee that returns to the BAL link.
+            # The JR slot can restore that link, including its aligned low-bit aliases.
+            return_offset = offsets.get(RA)
+            if (return_offset is not None
+                    and ((link + return_offset) & 0xFFFFFFFC) == link):
                 return None
             continuation = ((link + offset) & 0xFFFFFFFF) & ~3
             if (continuation == link or not in_ranges(continuation, ranges)

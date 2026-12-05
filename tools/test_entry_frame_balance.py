@@ -2161,8 +2161,10 @@ class LinkedBranchCallTests(unittest.TestCase):
         self.assertFalse(efb.linked_branch_is_call(WordImage(words), source, word, ranges))
         self.assertTrue(efb.linked_branch_is_jump(WordImage(words), source, word, ranges))
         # The target is read before the JR slot, including when that slot writes it.
-        changed = {**words, target + 8: addiu(8, 0, 0)}
-        self.assertEqual(proof(WordImage(changed), source, word, ranges), continuation)
+        # Restore the caller's RA before the jump when its slot writes the target instead.
+        changed = {**words, target + 4: addu(RA, 9, 0), target + 8: jr(8),
+                   target + 12: addiu(8, 0, 0)}
+        self.assertEqual(proof(WordImage(changed), source, word, [(0x1000, 0x1028)]), continuation)
         # The branch slot runs after its link write, so its RA adjustment affects the target.
         changed = {**words, source + 4: addiu(RA, RA, 4), target: addiu(8, RA, 0)}
         self.assertEqual(proof(WordImage(changed), source, word, ranges), continuation)
@@ -2208,6 +2210,101 @@ class LinkedBranchCallTests(unittest.TestCase):
                     elf, source, conditional, ranges))
         self.assertIsNone(efb.linked_branch_continuation(
             WordImage(words), source, word, ranges, limit=1))
+
+    def test_bal_veneer_keeps_a_return_to_the_link_after_its_jump_slot(self):
+        source, target, continuation = 0x1004, 0x1020, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: addu(10, RA, 0),
+            source + 8: NOP, continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 4), target + 4: NOP,
+            target + 8: jr(8), target + 12: NOP,
+        }
+        ranges = [(0x1000, 0x1030)]
+        # A fixed destination can still be a callee that returns to the BAL link.
+        # JR alignment makes the link's three tagged forms the same return address.
+        cases = [
+            (f"live link plus {offset}", {target + 12: addiu(RA, RA, offset)}, None)
+            for offset in range(4)
+        ]
+        cases.extend((
+            ("link restored in the slot",
+             {target + 4: addiu(RA, RA, 4), target + 12: addu(RA, 10, 0)}, None),
+            ("offset wraps back to the link",
+             {target + 4: addiu(RA, RA, -1), target + 12: addiu(RA, RA, 1)}, None),
+            ("link replaced in the slot", {target + 12: addu(RA, 9, 0)}, continuation),
+            ("link replaced before the jump", {target + 4: addu(RA, 9, 0)}, continuation),
+            ("return adjusted beyond the link", {target + 12: addiu(RA, RA, 4)}, continuation),
+        ))
+        for name, changes, expected in cases:
+            with self.subTest(name):
+                elf = WordImage({**words, **changes})
+                self.assertEqual(efb.linked_branch_continuation(elf, source, word, ranges), expected)
+                self.assertIs(efb.linked_branch_is_call(elf, source, word, ranges), expected is None)
+                self.assertIs(efb.linked_branch_is_jump(elf, source, word, ranges), expected is not None)
+
+    def test_bal_veneer_does_not_promote_a_return_through_ra(self):
+        source, target, continuation = 0x1004, 0x1020, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: NOP,
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(RA, RA, 4), target + 4: jr(RA), target + 8: addu(RA, 9, 0),
+        }
+        elf, ranges = image(words)
+        # A known, non-link JR destination still follows the existing RA-return contract.
+        self.assertIsNone(efb.linked_branch_continuation(elf, source, word, ranges))
+        self.assertTrue(efb.linked_branch_is_call(elf, source, word, ranges))
+        self.assertFalse(efb.linked_branch_is_jump(elf, source, word, ranges))
+
+    def test_bal_veneer_does_not_promote_a_readable_ordinary_link(self):
+        source, target = 0x1004, 0x1020
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: NOP,
+            source + 8: jr(RA), source + 12: NOP,
+            target: addiu(8, RA, 0), target + 4: jr(8), target + 8: addu(RA, 9, 0),
+        }
+        elf, ranges = image(words)
+        # Readability cannot turn the ordinary PC+8 continuation into a linked jump.
+        self.assertIsNone(efb.linked_branch_continuation(elf, source, word, ranges))
+        self.assertTrue(efb.linked_branch_is_call(elf, source, word, ranges))
+        self.assertFalse(efb.linked_branch_is_jump(elf, source, word, ranges))
+
+    def test_bal_veneer_subtracting_a_link_value_from_zero_is_not_a_move(self):
+        source, target, continuation = 0x1004, 0x1020, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        words = {
+            source: word, source + 4: NOP,
+            continuation: jr(RA), continuation + 4: NOP,
+            target: addiu(8, RA, 4), target + 8: jr(10), target + 12: addu(RA, 9, 0),
+        }
+        ranges = [(0x1000, 0x1030)]
+        subu_move = (8 << 21) | (10 << 11) | 0x23  # subu t2,t0,zero
+        subu_negate = (8 << 16) | (10 << 11) | 0x23  # subu t2,zero,t0
+        for instruction, expected in ((subu_move, continuation), (subu_negate, None)):
+            with self.subTest(instruction=hex(instruction)):
+                elf = WordImage({**words, target + 4: instruction})
+                self.assertEqual(efb.linked_branch_continuation(elf, source, word, ranges), expected)
+                self.assertIs(efb.linked_branch_is_call(elf, source, word, ranges), expected is None)
+
+    def test_bal_veneer_scans_at_most_sixteen_instructions_before_the_jump_slot(self):
+        source, target, continuation = 0x1004, 0x1040, 0x1010
+        word = regimm_link(0x11, 0, source, target)
+        for positions in (16, 17):
+            words = {
+                source: word, source + 4: NOP,
+                continuation: jr(RA), continuation + 4: NOP,
+                **emit(target, addiu(8, RA, 4), *([NOP] * (positions - 2)),
+                       jr(8), addu(RA, 9, 0)),
+            }
+            elf, ranges = image(words)
+            for limit in (15, 16, 17, efb.DEFAULT_STEP_LIMIT):
+                with self.subTest(positions=positions, limit=limit):
+                    expected = continuation if positions <= min(limit, 16) else None
+                    self.assertEqual(efb.linked_branch_continuation(
+                        elf, source, word, ranges, limit=limit), expected)
+            self.assertIs(efb.linked_branch_is_call(elf, source, word, ranges), positions > 16)
 
     def test_bal_veneer_tracks_register_moves_and_signed_offsets(self):
         source, target, continuation = 0x1004, 0x1020, 0x1010
