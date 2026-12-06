@@ -127,6 +127,34 @@ that runs the native gates ([`CI.md`](CI.md#android-launcher-build)). It builds 
 it does not run the APK. It keeps the APK for 14 days as the artifact
 `nakagawa-android-arm64-debug`, for [testing on a phone](#test-on-a-phone).
 
+### Dependency verification
+
+`android/gradle/verification-metadata.xml` holds the SHA-256 of every plugin and library the
+build resolves, with their POM and module files. Gradle finds it on its own and checks every
+dependency against it on every build, from its cache or from a repository, and stops on an
+artifact whose sum is missing or differs. Hosted CI builds with `--dependency-verification strict`
+and keeps Gradle's dependency store between runs only because of this check
+([`CI.md`](CI.md#android-launcher-build)).
+
+The Android Gradle plugin resolves its `aapt2` for the host it runs on. The file lists the Linux
+`aapt2` (hosted CI's) and the Windows one. On any other host, such as macOS, the build stops at
+`aapt2` until the command below, run there, adds that host's entry.
+
+A change to the Android dependencies (the Android Gradle plugin, a library, the Gradle version)
+regenerates the file in the same pull request. Move the old file away, so that entries the build
+no longer uses go with it, then on Linux and on Windows run the command below, each time from an
+empty Gradle user home (`GRADLE_USER_HOME` set to a new folder) in one uninterrupted run. A Gradle
+cache that already holds the build's parent POMs and BOMs leaves them out of the file, and a clean
+build then stops on them.
+
+```bash
+gradle -p android --write-verification-metadata sha256 assembleDebug -Pnk.abis=arm64-v8a
+```
+
+Generation adds to an existing file, so the second host adds only what it alone resolves. Review
+the diff: every changed entry should belong to a dependency the change moved. Never commit a
+`lenient` or `off` verification mode, or a `trusted-artifacts` rule.
+
 ### A title library from the package route
 
 The Makefile builds a title for Android when `NK_TARGET=android`. The compile goal then links
