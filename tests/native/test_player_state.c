@@ -23434,6 +23434,7 @@ int main(int argc, char **argv) {
                 if (f == 1u) {
                     player_app_hide_render_notice(rep);
                     assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                    assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
                     char after_hide[512];
                     assert(nk_render_path_event_format(&rep->render_path, after_hide,
                                                        sizeof(after_hide)) > 0);
@@ -23442,19 +23443,31 @@ int main(int argc, char **argv) {
                 player_app_stop_game(rep);
                 set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
             }
-            /* A new feature still shows when this session already hid the CPU warning. */
+            /* A new feature shows without reviving the hidden feature or CPU warning. */
             set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
             assert(player_app_launch_game(rep, 0));
             (void)player_app_monitor_game_session(rep, 98000);
             assert(append_runtime_event(rep->boot_event_file_path,
                 "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
-                "missing_features=maxSamplerAnisotropy t_ns=77\n"));
+                "missing_features=samplerAnisotropy,maxSamplerAnisotropy t_ns=77\n"));
             (void)player_app_monitor_game_session(rep, 98500);
             const char *heading = NULL;
             const char *text = NULL;
             assert(player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(strcmp(heading, "Graphics features unavailable") == 0);
             assert(strstr(text, "requested filtering level") != NULL);
+            assert(strstr(text, "Vulkan is running on the CPU") == NULL);
             assert(strstr(text, "anisotropic filtering") == NULL);
+            assert(player_app_render_card_notice(rep, rep->games[0].disc_id));
+            assert(!player_app_render_card_notice(rep, rep->games[1].disc_id));
+            char mixed_status[512];
+            assert(nk_render_path_event_format(&rep->render_path, mixed_status,
+                                               sizeof(mixed_status)) > 0);
+            assert(strstr(mixed_status, "missing_features=samplerAnisotropy,maxSamplerAnisotropy")
+                   != NULL);
+            player_app_hide_render_notice(rep);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
             player_app_stop_game(rep);
             set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
 

@@ -7814,8 +7814,9 @@ static void player_update_render_notice(PlayerApp *app) {
             default: short_base = NK_UI_STR(RENDER_CARD_EFFECTS); break;
         }
     }
-    if (player_render_features_visible(app)) {
-        if (!player_render_features_text(app->render_path.missing_features,
+    const uint32_t visible_features = player_render_features_visible(app);
+    if (visible_features) {
+        if (!player_render_features_text(visible_features,
                                          app->render_features_text, sizeof(app->render_features_text))) {
             snprintf(app->render_features_text, sizeof(app->render_features_text), "%s",
                      NK_UI_STR(RENDER_FEATURES_GENERIC));
