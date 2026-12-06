@@ -273,6 +273,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LIBRARY_FIND_NO_MATCH_FORMAT "No games match \"%s\"."
 #define NK_UI_EN_LIBRARY_UNTITLED_GAME "Untitled PSP game"
 #define NK_UI_EN_LIBRARY_SHOWCASE_BADGE "Showcase demo"
+#define NK_UI_EN_LIBRARY_GRAPHICS_NOTE "Graphics note"
 #define NK_UI_EN_LIBRARY_ADD_DISC_TITLE "Add a disc image you own"
 #define NK_UI_EN_LIBRARY_ADD_DISC_ACTION "Choose an .iso file"
 #define NK_UI_EN_TITLE_TIER_PERFECT "Perfect"

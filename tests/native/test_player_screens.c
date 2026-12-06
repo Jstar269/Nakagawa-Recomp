@@ -8350,9 +8350,45 @@ static bool draw_text_of(const NkUiDrawList *draw, NkUiId id, char *out, size_t 
     return found;
 }
 
-/* #2151: the library's actual cards draw the runtime facts without replacing package status.
-   The state tests cover event-to-text; these exercise that text's wrapping and scrolling on
-   both ordinary cards and the separate demo cards, including CPU plus missing features. */
+/* The union of the text runs drawn for `id`, in layout units; false when none is drawn. A text
+   run has no layout element of its own, so its rect comes from its drawn runs (device px). */
+static bool drawn_text_rect(NkUi *ui, const NkUiDrawList *draw, int pixel_w, NkUiId id,
+                            NkUiRect *out, bool *clipped) {
+    float px = (float)pixel_w / nk_ui_layout_width(ui);
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool any = false;
+    *clipped = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        if (!any || cmd->bounds[0] < x0) x0 = cmd->bounds[0];
+        if (!any || cmd->bounds[1] < y0) y0 = cmd->bounds[1];
+        if (!any || cmd->bounds[2] > x1) x1 = cmd->bounds[2];
+        if (!any || cmd->bounds[3] > y1) y1 = cmd->bounds[3];
+        if (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+            cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3]) {
+            *clipped = true;
+        }
+        any = true;
+    }
+    if (!any || !(px > 0.0f)) return false;
+    out->x = (float)x0 / px;
+    out->y = (float)y0 / px;
+    out->w = (float)(x1 - x0) / px;
+    out->h = (float)(y1 - y0) / px;
+    return true;
+}
+
+static bool same_rect(NkUiRect a, NkUiRect b) {
+    return fabsf(a.x - b.x) < 0.01f && fabsf(a.y - b.y) < 0.01f &&
+           fabsf(a.w - b.w) < 0.01f && fabsf(a.h - b.h) < 0.01f;
+}
+
+/* #2151 (owner decision): a render notice (Vulkan on the CPU, missing graphics features) puts
+   only a GRAPHICS NOTE indicator on its library card, a badge at the art's top right on a disc
+   card (beside Ace when it has one) or a word in a demo card's status line, and every card keeps
+   the size it has without a notice. The card keeps its package status and never draws the
+   notice's own sentences; the title page carries those (test_title_render_notice_full_text). */
 static void test_library_render_notices(void) {
     static char dump[CASE_DUMP_CAP];
     static const char *const notices[] = {
@@ -8363,8 +8399,10 @@ static void test_library_render_notices(void) {
     };
     static const int text_sizes[] = {100, 150};
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
-        for (int demo = 0; demo < 2; ++demo) {
+        /* kind 0: a disc card; 1: a disc card with the Ace badge; 2: a demo card. */
+        for (int kind = 0; kind < 3; ++kind) {
             for (size_t n = 0u; n < sizeof(notices) / sizeof(notices[0]); ++n) {
+                bool demo = kind == 2;
                 NkUiConfig config;
                 NkUiTextBackend text = screen_test_text_backend();
                 NkUiViewport viewport = {960, 800, 1.0f, 0, 100, 1280.0f, 720.0f};
@@ -8373,8 +8411,10 @@ static void test_library_render_notices(void) {
                 const NkUiDrawList *draw = NULL;
                 size_t index = demo ? 0u : 3u;  /* a lower grid row, or a demo before another */
                 NkUiId card = PLAYER_UI_ID_LIBRARY_ITEM(index);
-                NkUiId note_id = nk_ui_child_id(card, demo ? 6u : 14u);
-                NkUiRect card_rect = {0}, note_rect = {0}, body_rect = {0};
+                NkUiId mark = demo ? nk_ui_child_id(card, 6u)
+                                   : nk_ui_child_id(nk_ui_child_id(card, 14u), 1u);
+                NkUiRect plain[4], card_rect = {0}, mark_rect = {0};
+                bool clipped = false;
                 char shown[256], status[96];
                 memset(&config, 0, sizeof(config));
                 config.host = NK_UI_HOST_LAUNCHER;
@@ -8389,7 +8429,7 @@ static void test_library_render_notices(void) {
                     titles[i].library_status = "Ready";
                     titles[i].status_marker = NULL;
                 }
-                titles[index].render_notice = notices[n];
+                if (kind == 1) titles[index].play_badge = "Ace";
                 if (demo) titles[0].is_demo = titles[3].is_demo = true;
                 memset(&model, 0, sizeof(model));
                 model.titles = titles;
@@ -8399,6 +8439,7 @@ static void test_library_render_notices(void) {
                 (void)player_ui_library_page_size_at(960.0f, 800.0f,
                     (float)text_sizes[t] / 100.0f, false, demo ? 2u : 0u, &model.columns);
                 model.page_size = 4u;
+                /* Without a notice: each card's size, and no indicator. */
                 (void)library_frame_dump(ui, &model, NULL);
                 nk_ui_focus(ui, card);
                 for (int frame = 0; frame < 3; ++frame) {
@@ -8406,63 +8447,111 @@ static void test_library_render_notices(void) {
                     (void)player_ui_screen_library(ui, &model);
                     draw = end_frame(ui);
                 }
+                bool sized = draw != NULL && g_ended_ok;
+                for (size_t i = 0u; i < 4u; ++i) {
+                    sized = sized && nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &plain[i]);
+                }
+                CHECK(sized, "the library's cards have a size without a render notice");
+                CHECK(draw != NULL && !draw_text_of(draw, mark, shown, sizeof(shown)),
+                      "a card without a render notice draws no GRAPHICS NOTE indicator");
+                /* With a notice: the same sizes, the indicator, and no notice sentences. */
+                titles[index].render_notice = notices[n];
+                (void)library_frame_dump(ui, &model, NULL);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_library(ui, &model);
+                    draw = end_frame(ui);
+                }
                 bool dumped = draw != NULL && g_ended_ok &&
                     dump_frame(ui, dump, sizeof(dump)) < sizeof(dump);
-                CHECK(dumped &&
-                          draw_text_of(draw, note_id, shown, sizeof(shown)) &&
-                          dump_says(dump, notices[n]),
-                      "the library card draws all missing-feature and CPU words");
+                CHECK(dumped, "dump the library with a render notice");
+                for (size_t i = 0u; i < 4u; ++i) {
+                    NkUiRect now = {0};
+                    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &now) &&
+                              same_rect(now, plain[i]),
+                          "a render notice leaves every library card the size and place it has "
+                          "without one");
+                }
+                CHECK(draw_text_of(draw, mark, shown, sizeof(shown)) &&
+                          strcmp(shown, "GRAPHICS NOTE") == 0,
+                      "a card with a render notice draws the GRAPHICS NOTE indicator");
+                CHECK(nk_ui_element_rect(ui, card, &card_rect) &&
+                          drawn_text_rect(ui, draw, viewport.pixel_w, mark, &mark_rect, &clipped) &&
+                          rect_inside(mark_rect, card_rect) && !clipped,
+                      "the GRAPHICS NOTE indicator is drawn whole inside its card");
+                CHECK(dumped && !dump_says(dump, "Vulkan is running") &&
+                          !dump_says(dump, "unavailable"),
+                      "the library card does not draw the render notice's own sentences");
                 CHECK(draw_text_of(draw, nk_ui_child_id(card, demo ? 5u : 8u),
                                    status, sizeof(status)) && strstr(status, "READY") != NULL,
                       "a render notice keeps the card's package status");
-                /* A text run has no layout element of its own: its rect is the union of
-                   the note's drawn text runs, in device px, scaled back to layout units. */
-                {
-                    float px = (float)viewport.pixel_w / nk_ui_layout_width(ui);
-                    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-                    bool any = false;
-                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
-                        const NkUiDrawCmd *cmd = &draw->cmd[i];
-                        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != note_id) continue;
-                        if (!any || cmd->bounds[0] < x0) x0 = cmd->bounds[0];
-                        if (!any || cmd->bounds[1] < y0) y0 = cmd->bounds[1];
-                        if (!any || cmd->bounds[2] > x1) x1 = cmd->bounds[2];
-                        if (!any || cmd->bounds[3] > y1) y1 = cmd->bounds[3];
-                        any = true;
-                    }
-                    note_rect.x = (float)x0 / px;
-                    note_rect.y = (float)y0 / px;
-                    note_rect.w = (float)(x1 - x0) / px;
-                    note_rect.h = (float)(y1 - y0) / px;
-                    CHECK(any && px > 0.0f && nk_ui_element_rect(ui, card, &card_rect) &&
-                              nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
-                                                  &body_rect) &&
-                              rect_inside(note_rect, card_rect) && rect_inside(note_rect, body_rect),
-                          "focus brings the whole wrapped render note inside its card and scrolling body");
+                if (kind == 1) {
+                    NkUiRect ace = {0};
+                    CHECK(draw_text_of(draw, nk_ui_child_id(nk_ui_child_id(card, 13u), 1u),
+                                       shown, sizeof(shown)) && strcmp(shown, "ACE") == 0 &&
+                              drawn_text_rect(ui, draw, viewport.pixel_w,
+                                              nk_ui_child_id(nk_ui_child_id(card, 13u), 1u),
+                                              &ace, &clipped) &&
+                              rect_inside(ace, card_rect) && !clipped &&
+                              ace.x >= mark_rect.x + mark_rect.w,
+                          "the Ace badge stays whole at the top right, after the indicator");
                 }
-                for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
-                    const NkUiDrawCmd *cmd = &draw->cmd[i];
-                    if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != note_id) continue;
-                    CHECK(cmd->clip[0] <= cmd->bounds[0] && cmd->clip[1] <= cmd->bounds[1] &&
-                              cmd->clip[2] >= cmd->bounds[2] && cmd->clip[3] >= cmd->bounds[3],
-                          "the render note's text runs are not clipped");
-                }
-                if (demo && model.columns == 2u) {
-                    NkUiRect next;
-                    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(3u), &next) &&
-                              next.y >= card_rect.y + card_rect.h,
-                          "a taller demo notice does not overlap the next demo row");
-                }
+                /* Hide, or the next launch, clears the notice and its indicator. */
                 titles[index].render_notice = NULL;
                 (void)library_frame_dump(ui, &model, NULL);
                 nk_ui_begin(ui, 0.0);
                 (void)player_ui_screen_library(ui, &model);
                 draw = end_frame(ui);
-                CHECK(draw != NULL && !draw_text_of(draw, note_id, shown, sizeof(shown)),
-                      "hiding or clearing the render notice removes its card text");
+                CHECK(draw != NULL && !draw_text_of(draw, mark, shown, sizeof(shown)),
+                      "hiding or clearing the render notice removes the card's indicator");
                 nk_ui_destroy(ui);
             }
         }
+    }
+}
+
+/* #2151: the title page, which a library card's GRAPHICS NOTE leads to, carries the full render
+   notice: the CPU sentence and the missing features, as player_app_render_notice composes
+   them, at the design text size and at 150%. */
+static void test_title_render_notice_full_text(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char full[] =
+        "Vulkan is running on the CPU, so the game may run slower. Selecting a graphics card "
+        "or updating its driver may help. Graphics features unavailable: anisotropic "
+        "filtering, fragment storage.";
+    static const int text_sizes[] = {100, 150};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        NkUiConfig config;
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiViewport viewport = {1280, 800, 1.0f, 0, 100, 1280.0f, 720.0f};
+        PlayerUiTitle fixture = k_titles[6];
+        PlayerUiTitleModel title;
+        const NkUiDrawList *draw = NULL;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a title render-notice context");
+        if (!ui) continue;
+        viewport.text_size_pct = text_sizes[t];
+        nk_ui_set_viewport(ui, &viewport);
+        fixture.render_notice = "Vulkan is running on the CPU.";
+        memset(&title, 0, sizeof(title));
+        title.title = &fixture;
+        title.title_index = 6u;
+        title.logical_width = 1280.0f;
+        title.logical_height = 800.0f;
+        title.render_notice_heading = "Drawn in software";
+        title.render_notice_text = full;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &title);
+            draw = end_frame(ui);
+        }
+        CHECK(draw != NULL && g_ended_ok && dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
+                  dump_says(dump, full) && dump_says(dump, "DRAWN IN SOFTWARE"),
+              "the title page carries the full render notice the card's indicator points to");
+        nk_ui_destroy(ui);
     }
 }
 
@@ -13274,6 +13363,7 @@ int main(int argc, char **argv) {
     test_build_bar_shows_compiled_parts();
     test_library_demos();
     test_library_render_notices();
+    test_title_render_notice_full_text();
     test_library_centres_in_a_wide_window();
     test_library_sort_button();
     test_library_find_box();

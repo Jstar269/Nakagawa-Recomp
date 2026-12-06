@@ -269,7 +269,9 @@ typedef struct {
     const NkUiImage *icon;    /* the disc's ICON0.PNG, when read; NULL keeps the placeholder */
     float width;
     bool muted_title;         /* an unsupported entry */
-    const char *note;         /* optional wrapped runtime notice, below package status */
+    const char *note_badge;   /* a badge at the art's top right, before badge_right, naming a
+                                 note the title's page explains; NULL: none. The card keeps
+                                 its size either way. */
 } NkUiTileSpec;
 
 /* A focusable game card: art panel with badge, two-line title, status and disc

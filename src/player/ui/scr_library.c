@@ -470,10 +470,8 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
     const NkUiTheme *theme = nk_ui_theme(ui);
     const NkUiShapeArt *picture = nk_ui_art_picture((NkUiArtKind)title->art_kind);
     float row_height = library_demo_row_height(nk_ui_text_scale(ui));
-    bool has_note = title->render_notice != NULL && title->render_notice[0] != '\0';
     NkUiLayout layout = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(width),
-                                    has_note ? sizing_fit() : sizing_fixed(row_height), 0.0f);
-    if (has_note) layout.height.min = row_height;
+                                    sizing_fixed(row_height), 0.0f);
     NkUiStyle style;
     bool focused;
     bool activated;
@@ -516,13 +514,11 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
         }
     }
     {
-        NkUiLayout body = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
-                                      has_note ? sizing_fit() : sizing_grow(),
+        NkUiLayout body = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(),
                                       NK_UI_SPACE_1);
         float text_width = width - LIBRARY_DEMO_ART_WIDTH - 2.0f * NK_UI_SPACE_3;
         body.padding_left = NK_UI_SPACE_3;
         body.padding_right = NK_UI_SPACE_3;
-        if (has_note) body.padding_top = body.padding_bottom = NK_UI_SPACE_3;
         body.align_y = NK_UI_ALIGN_CENTER;
         if (nk_ui_begin_container(ui, nk_ui_child_id(id, 3u), &body, NULL)) {
             NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TILE_TITLE, theme->paper);
@@ -535,12 +531,24 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
             } else {
                 (void)snprintf(meta, sizeof(meta), NK_UI_STR(LIBRARY_STATUS_FORMAT), status_word);
             }
-            nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
-                            title->status_rgba != 0u ? title->status_rgba : theme->muted);
-            if (has_note) {
-                NkUiTextStyle note = nk_ui_type(NK_UI_TYPE_CAPTION, theme->accent_dark);
-                note.wrap = true;
-                nk_ui_text(ui, nk_ui_child_id(id, 6u), title->render_notice, &note);
+            if (title->render_notice != NULL && title->render_notice[0] != '\0') {
+                /* The latest launch left a render notice (#2151): its status line also names
+                   a GRAPHICS NOTE, a word in the render notice's brand blue, and the title
+                   page holds the full text. The line keeps its height, so the card keeps
+                   its size. */
+                NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                              NK_UI_SPACE_2);
+                if (nk_ui_begin_container(ui, nk_ui_child_id(id, 7u), &line, NULL)) {
+                    nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
+                                    title->status_rgba != 0u ? title->status_rgba : theme->muted);
+                    nk_ui_text_role(ui, nk_ui_child_id(id, 6u),
+                                    nk_ui_caps(ui, NK_UI_STR(LIBRARY_GRAPHICS_NOTE)),
+                                    NK_UI_TYPE_LABEL_S, theme->accent_dark);
+                    nk_ui_end_container(ui);
+                }
+            } else {
+                nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
+                                title->status_rgba != 0u ? title->status_rgba : theme->muted);
             }
             nk_ui_end_container(ui);
         }
@@ -566,9 +574,10 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
         return result;
     }
     for (size_t row = 0u; row < rows; ++row) {
-        NkUiLayout row_layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+        NkUiLayout row_layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(),
+                                            sizing_fixed(library_demo_row_height(
+                                                nk_ui_text_scale(ui))),
                                             NK_UI_TILE_GAP);
-        row_layout.height.min = library_demo_row_height(nk_ui_text_scale(ui));
         if (!nk_ui_begin_container(ui, (NkUiId)(LIBRARY_ID_DEMOS_ROW_BASE + row),
                                    &row_layout, NULL)) {
             continue;
@@ -712,9 +721,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
     layout.padding_right = gutter;
     /* A page holds as many cards as fit at the text size, at least one row. In a
        window too short for even that, the body scrolls instead of pushing the
-       prompt bar off the window. The latest launch's wrapped render note can also make
-       its card taller; the same scrolling body keeps it reachable at any text size
-       (the other pages do the same:
+       prompt bar off the window, at any text size (the other pages do the same:
        SCR_PAGE_BODY_SCROLLS in scr_shared.h). */
     layout.scroll = true;
     if (nk_ui_begin_container(ui, LIBRARY_ID_BODY, &layout, NULL)) {
@@ -947,11 +954,15 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                             tile.status_marker = title->status_marker;
                             tile.status_word = safe_text(title->library_status, "");
                             tile.status_rgba = title->status_rgba;
-                            tile.note = title->render_notice;
                             tile.badge = title->art_kind != NK_UI_ART_NONE && title->badge == NULL
                                 ? NK_UI_STR(LIBRARY_SHOWCASE_BADGE) : title->badge;
                             /* Enhanced or Ace is in effect for the title (#2055). */
                             tile.badge_right = title->play_badge;
+                            /* The latest launch left a render notice (#2151): a badge names
+                               it, and the title page holds the full text. */
+                            if (title->render_notice != NULL && title->render_notice[0] != '\0') {
+                                tile.note_badge = NK_UI_STR(LIBRARY_GRAPHICS_NOTE);
+                            }
                             tile.art = title->cover != NULL ? NK_UI_ART_NONE
                                                             : (NkUiArtKind)title->art_kind;
                             tile.icon = title->cover != NULL ? title->cover : title->icon;
