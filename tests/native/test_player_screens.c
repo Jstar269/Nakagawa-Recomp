@@ -8415,12 +8415,31 @@ static void test_library_render_notices(void) {
                 CHECK(draw_text_of(draw, nk_ui_child_id(card, demo ? 5u : 8u),
                                    status, sizeof(status)) && strstr(status, "READY") != NULL,
                       "a render notice keeps the card's package status");
-                CHECK(nk_ui_element_rect(ui, card, &card_rect) &&
-                          nk_ui_element_rect(ui, note_id, &note_rect) &&
-                          nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
-                                              &body_rect) &&
-                          rect_inside(note_rect, card_rect) && rect_inside(note_rect, body_rect),
-                      "focus brings the whole wrapped render note inside its card and scrolling body");
+                /* A text run has no layout element of its own: its rect is the union of
+                   the note's drawn text runs, in device px, scaled back to layout units. */
+                {
+                    float px = (float)viewport.pixel_w / nk_ui_layout_width(ui);
+                    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                    bool any = false;
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        const NkUiDrawCmd *cmd = &draw->cmd[i];
+                        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != note_id) continue;
+                        if (!any || cmd->bounds[0] < x0) x0 = cmd->bounds[0];
+                        if (!any || cmd->bounds[1] < y0) y0 = cmd->bounds[1];
+                        if (!any || cmd->bounds[2] > x1) x1 = cmd->bounds[2];
+                        if (!any || cmd->bounds[3] > y1) y1 = cmd->bounds[3];
+                        any = true;
+                    }
+                    note_rect.x = (float)x0 / px;
+                    note_rect.y = (float)y0 / px;
+                    note_rect.w = (float)(x1 - x0) / px;
+                    note_rect.h = (float)(y1 - y0) / px;
+                    CHECK(any && px > 0.0f && nk_ui_element_rect(ui, card, &card_rect) &&
+                              nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
+                                                  &body_rect) &&
+                              rect_inside(note_rect, card_rect) && rect_inside(note_rect, body_rect),
+                          "focus brings the whole wrapped render note inside its card and scrolling body");
+                }
                 for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
                     const NkUiDrawCmd *cmd = &draw->cmd[i];
                     if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != note_id) continue;
