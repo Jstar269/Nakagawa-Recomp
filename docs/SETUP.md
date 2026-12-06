@@ -1592,7 +1592,7 @@ its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
-PACKAGE for seconds; packaging verifies them. **Settings → About & Licenses** then lists the
+PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components and opens `prereqs/notices`, and **Remove Downloaded Build Tools** never
 touches `prereqs/`.
 
