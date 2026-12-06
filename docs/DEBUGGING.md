@@ -2909,7 +2909,7 @@ retail title is private: keep it out of the repository and every upload.
    `vulkan_cpu` means the selected Vulkan device runs on the CPU, regardless of the GE renderer in use. The
    `ge` field still records which GE renderer started. An explicitly selected GDI or software GE path alone
    gives `fallback=none`. When the Vulkan presenter started and the GPU GE was asked for, the line can end
-   with ` missing_features=<names>`, the requested device capabilities the device lacks, comma-separated
+   with a `missing_features=<names>` field, the requested device capabilities the device lacks, comma-separated
    (the names and when each is reported: [`src/rt/gpu_sdl3vk/README.md`](../src/rt/gpu_sdl3vk/README.md));
    a run that lacks none writes the line without the field. The native player names a fallback
    on the game's page, with Hide for the rest of its session. The game window names it too, over the picture, in
