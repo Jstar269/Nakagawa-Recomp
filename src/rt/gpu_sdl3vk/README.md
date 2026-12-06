@@ -355,14 +355,15 @@ Only queried capabilities are named: an absent extension does not invent values 
 feature bits, and an extension query failure is logged as unknown. Startup failure and shutdown
 clear the device's status. None of this changes which renderer or device feature is enabled.
 
-The player shows short, local notices on the library card and game page, including CPU devices
-with missing features. The library keeps package status alongside the notice and wraps the text;
-its existing scrolling body exposes a card that grows. Hide affects the notice, not the record.
+The library shows a Graphics Note indicator on fixed-size cards and keeps the package status visible.
+The game page explains the active fallback and lists visible missing features, including when a CPU
+Vulkan device lacks requested capabilities. Hide dismisses the listed features for that game during
+the player session. The boot event retains the full device status.
 `gpu-capture-selftest` checks the request/support policy with synthetic capabilities before
 opening a device. `gui-present-selftest` writes the real startup event for missing-feature and
 CPU cases. `shared-helpers-selftest` covers extended and legacy event records, and the native
-player state and screen tests cover missing features, CPU Vulkan, hiding, the next launch and card text.
-These synthetic tests do not measure fallback costs or recalibrate the thresholds below.
+player state and screen tests cover missing features, CPU Vulkan, hiding, relaunches and fixed card
+bounds. These synthetic tests do not measure fallback costs or recalibrate the thresholds below.
 
 ## Present and swapchain failures (#1377)
 
