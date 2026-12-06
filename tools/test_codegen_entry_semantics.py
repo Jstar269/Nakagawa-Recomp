@@ -1552,9 +1552,10 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                     body = "\n".join(codegen.emit_function(elf, owner, ranges, starts))
                     slot = body.index(f"sr_begin(s, 0x{owner + 12:08x}u, 0x{write:08x}u);")
                     after = [line.strip() for line in body[slot:].split("\n")[1:4]]
-                    # The write is checked when it runs (_sp_load_check), then the exit
-                    # returns with the verdict and no restore.
-                    self.assertEqual(after[0], "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) "
+                    # The write is checked when it runs (_sp_load_check), as a move by a
+                    # register: it leaves the frame only at or above the entry $sp. Then the
+                    # exit returns with the verdict and no restore.
+                    self.assertEqual(after[0], "if (s->r[29] >= _sp_entry) "
                                                "{ _sp_kept = SR_TAIL_RELEASES;", body)
                     self.assertEqual(after[2], "sr_tail_note_exit(_sp_kept, _sp_named); return; }",
                                      body)
@@ -1562,6 +1563,31 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                     self.assertEqual(codegen.GUEST_SP_ENTRIES, {owner})
             finally:
                 _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
+
+    def test_a_move_by_a_register_is_checked_on_its_own_terms(self):
+        """Third review of #3589: `addu sp, sp, reg` (either operand order, or `add`) moves $sp
+        by a register, so a move down is an alloca by a negative size and stays in the frame;
+        it leaves only at or above the entry $sp. A write of $sp from two other registers is a
+        switch to wherever they point and keeps a load's full verdict."""
+        cases = (
+            ("addu sp, sp, v1", 0x03A3E821, True),
+            ("addu sp, v1, sp", 0x007DE821, True),
+            ("add sp, sp, v1", 0x03A3E820, True),
+            ("addu sp, a0, a1", 0x0085E821, False),
+            ("subu sp, a0, a1", 0x0085E823, False),
+        )
+        for name, word, adjust in cases:
+            with self.subTest(name):
+                self.assertTrue(codegen._writes_sp_from_registers(word))
+                self.assertEqual(codegen._adjusts_sp_by_register(word), adjust)
+                text = codegen._sp_load_check("LINE", adjust=codegen._adjusts_sp_by_register(word))
+                if adjust:
+                    self.assertIn("if (s->r[29] >= _sp_entry) {", text)
+                    self.assertIn("sr_tail_release_bound(_sp_named, s->r[29], s->r[29])", text)
+                    self.assertNotIn("_sp_load", text)
+                else:
+                    self.assertIn("if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {", text)
+        self.assertFalse(codegen._adjusts_sp_by_register(0x03A2E823))   # subu sp, sp, v0
 
     def test_only_the_exits_the_write_reaches_are_the_guests(self):
         """The other path writes no $sp at all and makes a call before its exit: that exit

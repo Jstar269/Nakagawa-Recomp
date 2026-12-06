@@ -1004,9 +1004,14 @@ def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str) ->
     return words
 
 
-def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str) -> tuple[int, ...]:
+def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str,
+                                                    form: str = "subu") -> tuple[int, ...]:
     """F allocates by `subu sp, sp, t8`, as GCC does for alloca and VLAs, and hands its live
     frame to P, an entry entered at the lowered $sp (review of #3589, finding 1).
+
+    ``form`` "addu" makes the same alloca as `addu sp, sp, t8` with t8 = -0x10 (third review
+    of #3589): a write that moves $sp by a register, checked as it runs, which stays in F's
+    frame because it moves $sp down.
 
     ``reach`` "j" hands on by `j P` with the subu in its slot; "switch" by a computed `jr`, a
     jump-table switch, with the subu before it. P frees through the $fp F bound and returns
@@ -1016,16 +1021,18 @@ def _an_alloca_by_register_then_its_frame_handed_on(*, reach: str) -> tuple[int,
     $sp, 0x30 below; made a guest exit, it left F unwrapped under the census with nothing to
     restore it.
     """
+    alloca, size = {"subu": (_subu(_SP, _SP, _T8), 0x10),
+                    "addu": (_addu(_SP, _SP, _T8), -0x10)}[form]
     to_p = {
-        "j": lambda p: [_addiu(_V0, 0, 0x57), _j(p), _subu(_SP, _SP, _T8)],
-        "switch": lambda p: [_subu(_SP, _SP, _T8), _addiu(_V0, 0, 0x57),
+        "j": lambda p: [_addiu(_V0, 0, 0x57), _j(p), alloca],
+        "switch": lambda p: [alloca, _addiu(_V0, 0, 0x57),
                              _lui(_T9, 0), _ori(_T9, _T9, p), _jr(_T9), _NOP],
     }[reach]
     p = 0x1024 + 4 * len(to_p(0))
     words = _probe_program([
         _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # 0x1010 F
         _sw(_FP, 0x18, _SP), _addu(_FP, _SP, 0),
-        _addiu(_T8, 0, 0x10),                                # 0x1020 the alloca's size
+        _addiu(_T8, 0, size),                                # 0x1020 the alloca's size
         *to_p(p),
         _addu(_SP, _FP, 0), _lw(_RA, 0x1C, _SP),             # P: free through $fp
         _lw(_FP, 0x18, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
@@ -2319,8 +2326,18 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 f = 0x1010 if head == "none" else 0x1018
                 body = generated[generated.index(f"void f_{f:08x}(CpuState *s) {{"):]
                 body = body[:body.index("\n}")]
-                self.assertIn("_sp_named = sr_tail_release_bound(_sp_named, _sp_load, s->r[29]);",
-                              body, "F checks its write")
+                self.assertIn("_sp_named = sr_tail_release_bound(_sp_named, s->r[29], s->r[29]);",
+                              body, "F checks its write as a move by a register")
+
+        # Under the stack census F is unwrapped and, as a body that moves $sp by a register,
+        # keeps the run-time verdict (third review of #3589). Behind an owing head the census
+        # still ends at H's entry $sp, as on base: H's wrapper restores it after its drain.
+        generated, results = self._probe(
+            _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head="none"), (0,),
+            codegen_args=("--stack-census",))
+        rc, output, fields = results[0]
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(fields.get("v1"), _PROBE_SP + 0x40, output)
 
         def stays(r):
             return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP + 0x40
@@ -2334,10 +2351,10 @@ class GeneratedCallDepthTests(unittest.TestCase):
             ("W2-a-register-sp-write-keeps-the-contract", "none", {"codegen.py": (
                 "        if _writes_sp_from_registers(w):\n            regs.pop(_HELD_SP, None)",
                 "        if False:\n            regs.pop(_HELD_SP, None)")}),
-            # U1 again: the check drops its `>= _sp_entry` part, so a write upwards stays.
+            # W3: a move by a register never leaves the frame, so a write upwards stays.
             ("W3-a-checked-sp-write-above-the-entry-stays-in-the-frame", "owing", {"codegen.py": (
-                "if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{",
-                "if (s->r[29] < _sp_load) {{")}),
+                "if (s->r[29] >= _sp_entry) {{ _sp_kept",
+                "if (0) {{ _sp_kept")}),
             # W4: the guest exit's record owes the entry $sp whatever the check says.
             ("W4-a-guest-tail-owes-the-entry-sp", "owing", {"codegen.py": (
                 'return f"sr_tail_record(s, {target_expr}, {fn}, _sp_named, _sp_kept); return;{suffix}"',
@@ -2386,6 +2403,48 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 alloca_is_a_write, released,
                 codegen_args=("--stack-census",) if census else ())
 
+    def test_an_alloca_by_a_negative_register_keeps_the_restore_of_its_frame(self):
+        # Third review of #3589 (at b62a3f4): the same alloca written `addu sp, sp, t8` with
+        # t8 = -0x10. Static analysis cannot tell it from eh_return's `addu sp, sp, v1`, so it
+        # is checked as it runs, and a move down stays in F's frame. At b62a3f4 the check read
+        # it as a switch, and the census left F unwrapped with a TAIL that records no restore:
+        # both ended at P's write-back, _PROBE_SP - 0x30 (0x09efffd0).
+        for census in (False, True):
+            args = ("--stack-census",) if census else ()
+            for reach in ("j", "switch"):
+                with self.subTest(census=census, reach=reach):
+                    generated, results = self._probe(
+                        _an_alloca_by_register_then_its_frame_handed_on(reach=reach, form="addu"),
+                        (0,), codegen_args=args)
+                    rc, output, fields = results[0]
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), 0x57, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                    body = generated[generated.index("void f_00001010(CpuState *s) {"):]
+                    body = body[:body.index("\n}")]
+                    self.assertIn("if (s->r[29] >= _sp_entry) { _sp_kept", body,
+                                  "the move is checked on its own terms")
+                    self.assertIn("_sp_named, _sp_kept", body, "F's TAIL carries the verdict")
+
+        def released(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP
+
+        # A3: a move by a register gets a load's verdict, as at b62a3f4.
+        full_verdict = {"codegen.py": ("    if adjust:\n", "    if False:\n")}
+        # A4: the census keeps its static verdict for such a body, as at b62a3f4.
+        census_static = {"codegen.py": (
+            "sp_kept = bool(guest_exits) and (not stack_census or any(",
+            "sp_kept = bool(guest_exits) and (not stack_census or False and any(")}
+        for name, mutation, census, reach in (
+                ("A3-a-register-move-gets-a-loads-verdict", full_verdict, False, "j"),
+                ("A3-a-register-move-gets-a-loads-verdict", full_verdict, True, "switch"),
+                ("A4-the-census-keeps-the-static-verdict", census_static, True, "j"),
+                ("A4-the-census-keeps-the-static-verdict", census_static, True, "switch")):
+            self._assert_mutant_fails(
+                f"{name}-census-{census}-{reach}",
+                _an_alloca_by_register_then_its_frame_handed_on(reach=reach, form="addu"), (0,),
+                mutation, released, codegen_args=("--stack-census",) if census else ())
+
     def test_a_switch_after_an_owing_head_keeps_the_stack_it_loaded(self):
         # #1949's limit 2 (#1935): H owes its entry $sp and its record comes first in the
         # chain; F's $sp load then leaves F's frame downwards, a context switch. Before
@@ -2423,7 +2482,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
                     "(void)0;")}),
             # S2: generated code's check records "owes nothing", as before #1935's limit 2.
             ("S2-a-checked-sp-load-out-of-the-frame-owes-nothing", "tail", "j", (), {
-                "codegen.py": ("{{ _sp_kept = SR_TAIL_RELEASES;", "{{ _sp_kept = 0u;")}),
+                "codegen.py": ("|| s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;",
+                               "|| s->r[29] >= _sp_entry) {{ _sp_kept = 0u;")}),
             # S3: a guest exit that returns says nothing to the drain.
             ("S3-a-returning-guest-exit-keeps-the-earlier-restore", "return", "j", (), {
                 "codegen.py": ('return "sr_tail_note_exit(_sp_kept, _sp_named); return;"',

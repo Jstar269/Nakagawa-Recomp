@@ -1572,6 +1572,19 @@ def _writes_sp_from_registers(w):
             and not (rs(w) == 29 and w & 0x3F in (0x22, 0x23)))
 
 
+def _adjusts_sp_by_register(w):
+    """True when ``w`` is ``addu sp, sp, reg`` or ``add`` (either operand order): a register
+    write of $sp that moves it by a register's value rather than setting it.
+
+    It is checked as it runs, but on its own terms (_sp_load_check): a move down is an alloca
+    by a negative size, and a move up that stays below the entry $sp frees one, so both stay in
+    the frame and keep the restore (third review of #3589). Only a move to or above the entry
+    $sp, as eh_return's ``addu sp, sp, v1`` makes into an outer frame, leaves it (#3576).
+    """
+    return (_writes_sp_from_registers(w) and w & 0x3F in (0x20, 0x21)
+            and 29 in (rs(w), rt(w)))
+
+
 def _frame_step(w, regs, slots):
     """One non-control word's effect on the values known as offsets from the entry $sp."""
     regs, slots = dict(regs), dict(slots)
@@ -1819,7 +1832,7 @@ def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False)
     the drain that ran it learns whether one of them left the frame, and the release's bound
     (sr_tail_note_exit).
     """
-    if sp_kept and not stack_census:
+    if sp_kept:
         return "sr_tail_note_exit(_sp_kept, _sp_named); return;"
     if resumable:
         return "return;"
@@ -1850,19 +1863,22 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
     """
     fn = fn_symbol if fn_symbol else "NULL"
     suffix = f" /* {comment} */" if comment else ""
-    if sp_kept and not stack_census:
+    if sp_kept:
         return f"sr_tail_record(s, {target_expr}, {fn}, _sp_named, _sp_kept); return;{suffix}"
     if resumable or stack_census:
         return f"sr_tail_record(s, {target_expr}, {fn}, 0u, 0u); return;{suffix}"
     return f"sr_tail_record(s, {target_expr}, {fn}, _sp_entry, 1u); return;{suffix}"
 
 
-def _sp_load_check(line, indent="    "):
+def _sp_load_check(line, indent="    ", *, adjust=False):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
 
-    A write of $sp from registers (_writes_sp_from_registers, #3576), such as eh_return's
-    ``addu sp, sp, v1``, gets the same verdict, so the C names keep "load". An alloca's
-    ``subu sp, sp, reg`` is no such write and is not checked.
+    A write of $sp from registers (_writes_sp_from_registers, #3576) gets the same verdict, so
+    the C names keep "load". An alloca's ``subu sp, sp, reg`` is no such write and is not
+    checked. ``adjust`` is a write that moves $sp by a register (_adjusts_sp_by_register): it
+    leaves the frame only when it lands at or above the body's entry $sp, as eh_return's
+    ``addu sp, sp, v1`` does, and its release's bound is where it landed. A move down, an
+    alloca by a negative size, or up but below the entry $sp, an alloca free, stays.
 
     As the interpreter decides it (sp_load_leaves_frame): a load that leaves $sp between
     where it was and the body's entry $sp frees only the body's own space, an alloca free.
@@ -1873,6 +1889,10 @@ def _sp_load_check(line, indent="    "):
     whose restore is at or below it, so a piece's load into a frame that an earlier body of
     the chain handed on keeps that body's restore.
     """
+    if adjust:
+        return (f"{indent}{{ {line}\n"
+                f"{indent}  if (s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;\n"
+                f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, s->r[29], s->r[29]); }} }}")
     return (f"{indent}{{ uint32_t _sp_load = s->r[29];\n{line}\n"
             f"{indent}  if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;\n"
             f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, _sp_load, s->r[29]); }} }}")
@@ -1945,7 +1965,7 @@ def emit_host_stack_check(entry_expr):
 
 def emit_host_fallthrough(resumable, stack_census=False, sp_kept=False):
     """Natural C fallthrough follows the same entry contract without a fake guest return."""
-    if sp_kept and not stack_census:
+    if sp_kept:
         return "sr_tail_note_exit(_sp_kept, _sp_named); /* guest fall-through: guest owns SP */"
     if resumable:
         return "/* resume fall-through: guest owns SP */"
@@ -4576,7 +4596,8 @@ def delay_slot_lines(ds, dsw, branch_pc, lle_cpu=None,
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
-    return [_sp_load_check(line, indent) if ds in _BODY_SP_CHECKS else line]
+    return [_sp_load_check(line, indent, adjust=_adjusts_sp_by_register(dsw))
+            if ds in _BODY_SP_CHECKS else line]
 
 # ---------------------------------------------------------------------------
 # Offline static verification trace simulation (--static-verify).
@@ -4926,7 +4947,8 @@ def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
     line = normal_line(addr, w, options=ctx.options)
-    out.append(_sp_load_check(line) if addr in ctx.sp_checks else line)
+    out.append(_sp_load_check(line, adjust=_adjusts_sp_by_register(w))
+               if addr in ctx.sp_checks else line)
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
         # the resulting flow before any native continuation (spec 3.4).
@@ -5418,8 +5440,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
     # releases the restores recorded before it in the chain, up to the bound in _sp_named,
     # when one left the frame; a return says the same to the drain (sr_tail_note_exit). The
-    # census records no restore at a TAIL, so it keeps the static verdict.
-    sp_kept = not stack_census and bool(guest_exits)
+    # census records no restore at a TAIL, so it keeps the static verdict, except for a body
+    # that moves $sp by a register (_adjusts_sp_by_register): only the run-time verdict tells
+    # its alloca from eh_return's move, and the census leaves it unwrapped either way, so its
+    # TAIL records carry the restore it still owes (third review of #3589).
+    sp_kept = bool(guest_exits) and (not stack_census or any(
+        _adjusts_sp_by_register(read32(elf, a)) for a in foreign_loads))
     if guest_exits:
         if not ADDRESS_SPACE.runtime_module:
             GUEST_SP_ENTRIES.add(start)
