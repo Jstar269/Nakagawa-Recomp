@@ -326,6 +326,45 @@ presenter's work) and presents that; wings the frame did not draw are black. The
 by its own shape (`sdl3vk_present_plan`). The software renderer's picture is composed in
 `src/rt/gui.c` and presented with `sdl3vk_present_rgba_ex`.
 
+## Startup render status (#2151)
+
+`sdl3vk_missing_features` reports requested capabilities that the Vulkan device cannot provide.
+`gui.c` stores them in `NkRenderPath.missing_features` and appends `missing_features=<names>` to
+the existing `BOOT_EVENT phase=render_path` line. The presenter, GE and fallback values keep their
+meaning, including `vulkan_cpu`; missing features do not replace the CPU fallback. No features
+missing means the original event is emitted unchanged. Older players ignore the added field;
+new players treat an absent field as an empty list and ignore future feature names individually.
+
+The list uses stable Vulkan names, separated by commas:
+
+| Name | Reported when requested and unavailable |
+| --- | --- |
+| `samplerAnisotropy` | Enhanced texture filtering cannot be enabled. |
+| `maxSamplerAnisotropy` | Filtering is supported, but not at the requested level. |
+| `VK_KHR_shader_float_controls` | GPU T&L was requested, but the required extension is absent. |
+| `shaderDenormPreserveFloat32` | That extension is present, but it does not preserve fp32 subnormals. |
+| `VK_EXT_fragment_shader_interlock` | The default or forced interlock path lacks its extension. |
+| `fragmentShaderPixelInterlock` | That extension is present, but pixel interlock is unavailable. |
+| `fragmentStoresAndAtomics` | The queried interlock path lacks fragment storage operations. |
+| `rgba8StorageImage` | The queried interlock path lacks RGBA8 storage images. |
+
+No GPU GE request means no missing-feature report. Filtering follows the existing Ace/Enhanced
+request and records its limit before clamping; float controls follow `ge_tnl_enabled`, the same
+request the draw path uses. Explicit `SR_GPU_DST_READ=snapshot` requests no interlock features.
+Only queried capabilities are named: an absent extension does not invent values for its unqueried
+feature bits, and an extension query failure is logged as unknown. Startup failure and shutdown
+clear the device's status. None of this changes which renderer or device feature is enabled.
+
+The library shows a Graphics Note indicator on fixed-size cards and keeps the package status visible.
+The game page explains the active fallback and lists visible missing features, including when a CPU
+Vulkan device lacks requested capabilities. Hide dismisses the listed features for that game during
+the player session. The boot event retains the full device status.
+`gpu-capture-selftest` checks the request/support policy with synthetic capabilities before
+opening a device. `gui-present-selftest` writes the real startup event for missing-feature and
+CPU cases. `shared-helpers-selftest` covers extended and legacy event records, and the native
+player state and screen tests cover missing features, CPU Vulkan, hiding, relaunches and fixed card
+bounds. These synthetic tests do not measure fallback costs or recalibrate the thresholds below.
+
 ## Present and swapchain failures (#1377)
 
 Every state-changing Vulkan result on the present, pause-overlay and swapchain paths is checked.

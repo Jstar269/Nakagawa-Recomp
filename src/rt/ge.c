@@ -6953,7 +6953,7 @@ static void tnl_decline(int why) {
     s_tnl_window.why[why]++;
 }
 
-static int tnl_enabled(void) {
+int ge_tnl_enabled(void) {
     if (s_tnl_on < 0) {
         const char *on = getenv("SR_GPU_TNL");
         s_tnl_on = on && strcmp(on, "1") == 0;
@@ -7128,7 +7128,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
                            int idxfmt) {
     /* Fill's wings (wide_tri) need ge.c's own screen-space triangles, and a motion tap needs
      * its clip positions. */
-    if (!s_gpu || !s_gpu->tnl_prim || !tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
+    if (!s_gpu || !s_gpu->tnl_prim || !ge_tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
     int why = tnl_state_why(type, vf);
     if (why >= 0) { tnl_decline(why); return 0; }
     uint32_t ntri = (uint32_t)ge_time_prim_count(type, count);

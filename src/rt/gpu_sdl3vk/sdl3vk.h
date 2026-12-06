@@ -33,6 +33,23 @@ int  sdl3vk_init(const char *title);
 /* Whether the running Vulkan presenter selected a CPU device. */
 bool sdl3vk_uses_cpu(void);
 
+/* Missing capabilities for this run, one bit per NkRenderFeature (nk_shared_helpers.h).
+ * Only a live device and requested GPU GE path report them; GPU T&L capabilities are
+ * included only when requested. Anisotropy and destination reads follow their init choices. */
+uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked);
+
+/* Queried support and the pure request policy used by that getter. Like the present-mode
+ * picker, this stays Vulkan-free so synthetic device cases need no window or driver. */
+typedef struct Sdl3VkFeatureSupport {
+    bool extensions_known;
+    bool float_controls, denorm_preserve_f32;
+    bool interlock, pixel_interlock, fragment_stores_atomics, rgba8_storage;
+    bool sampler_anisotropy;
+    float max_sampler_anisotropy;
+} Sdl3VkFeatureSupport;
+uint32_t sdl3vk_missing_features_for(const Sdl3VkFeatureSupport *support, bool gpu_ge_asked,
+                                     bool gpu_tnl_asked, int requested_af, bool interlock_asked);
+
 /* Raise the initialized SDL window. On Windows, also request OS foreground activation. */
 bool sdl3vk_raise_window(void);
 

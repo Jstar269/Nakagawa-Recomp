@@ -392,6 +392,11 @@ typedef struct {
        the setting is off, the disc is unmatched, or no box art is cached yet. Last,
        so positional fixture lists stay explicit without shifting fields. */
     const struct NkUiImage *cover;
+    /* The latest launch's render facts, separate from package status; NULL when absent or
+       hidden. The library card shows only a GRAPHICS NOTE indicator for it and keeps its
+       size; the title page holds the full text. Last so positional fixtures retain their
+       existing fields. */
+    const char *render_notice;
 } PlayerUiTitle;
 
 typedef struct {

@@ -25,6 +25,7 @@
 #include "sdl3vk.h"
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
+#include "../../core/nk_shared_helpers.h"
 #include "../perf.h"
 #include "../fbcap_policy.h"
 #include "../fbcap.h"
@@ -91,6 +92,9 @@ static VkInstance       s_inst;
 static VkSurfaceKHR     s_surf;
 static VkPhysicalDevice s_pdev;
 static bool             s_cpu_device;
+static Sdl3VkFeatureSupport s_feature_support;
+static int              s_requested_af;
+static bool             s_interlock_asked;
 static VkDevice         s_dev;
 static uint32_t         s_qfam;
 static VkQueue          s_queue;
@@ -1243,6 +1247,9 @@ static void sdl3vk_set_app_identity(void) {
 int sdl3vk_init(const char *title) {
     s_init_steps = 0;
     s_init_found_device = 0;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     sdl3vk_set_app_identity();
     /* Android (#3220): Back is the game's pause, not the end of the run. Untrapped, a Back that
      * reaches SDL's onBackPressed lets the system finish TitleActivity, and the game ends
@@ -1399,16 +1406,27 @@ int sdl3vk_init(const char *title) {
     {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
-        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS && nx)
-            xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+        int extensions_known = 0;
+        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS) {
+            if (nx) xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+            else extensions_known = 1;
+        }
         int have = 0, have_interlock = 0;
-        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS)
+        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
+            extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
             }
+        }
         free(xs);
+        s_feature_support.extensions_known = extensions_known != 0;
+        s_feature_support.float_controls = have != 0;
+        s_feature_support.interlock = have_interlock != 0;
+        if (!extensions_known)
+            fprintf(stderr, "sdl3vk: optional device extensions could not be queried; "
+                            "missing extensions are unknown\n");
         /* The destination-read path (#2109, sdl3vk.h). A forced path the device lacks is refused
          * with its reason, and the snapshot runs. */
         s_dst_read = SDL3VK_DST_READ_SNAPSHOT;
@@ -1419,10 +1437,12 @@ int sdl3vk_init(const char *title) {
                             "default: the interlock where the device has it\n", dst_env);
             dst_want = -2;
         }
-        if (dst_want != SDL3VK_DST_READ_SNAPSHOT) {
+        s_interlock_asked = dst_want != SDL3VK_DST_READ_SNAPSHOT;
+        if (s_interlock_asked) {
             const char *why = NULL;
             if (!have_interlock) {
-                why = "no VK_EXT_fragment_shader_interlock";
+                why = extensions_known ? "no VK_EXT_fragment_shader_interlock"
+                                       : "device extensions could not be queried";
             } else {
                 VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT il = {
                     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT };
@@ -1431,6 +1451,11 @@ int sdl3vk_init(const char *title) {
                 VkFormatProperties fp;
                 vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
                 vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+                /* Keep every queried prerequisite, not just the first log reason. */
+                s_feature_support.pixel_interlock = il.fragmentShaderPixelInterlock != VK_FALSE;
+                s_feature_support.fragment_stores_atomics = f2.features.fragmentStoresAndAtomics != VK_FALSE;
+                s_feature_support.rgba8_storage =
+                    (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
                 if (!il.fragmentShaderPixelInterlock) why = "no fragmentShaderPixelInterlock";
                 else if (!f2.features.fragmentStoresAndAtomics) why = "no fragmentStoresAndAtomics";
                 else if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
@@ -1450,6 +1475,7 @@ int sdl3vk_init(const char *title) {
                                                .pNext = &fc };
             vkGetPhysicalDeviceProperties2(s_pdev, &p2);
             s_denorm_preserve_f32 = fc.shaderDenormPreserveFloat32 == VK_TRUE;
+            s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
     const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
@@ -1471,8 +1497,11 @@ int sdl3vk_init(const char *title) {
     if (g_ace_on && ace_effective()->af > 0) {
         VkPhysicalDeviceFeatures have;
         VkPhysicalDeviceProperties pp;
+        s_requested_af = ace_effective()->af;
         vkGetPhysicalDeviceFeatures(s_pdev, &have);
         vkGetPhysicalDeviceProperties(s_pdev, &pp);
+        s_feature_support.sampler_anisotropy = have.samplerAnisotropy != VK_FALSE;
+        s_feature_support.max_sampler_anisotropy = pp.limits.maxSamplerAnisotropy;
         if (have.samplerAnisotropy && pp.limits.maxSamplerAnisotropy >= 2.0f) {
             int device_max = pp.limits.maxSamplerAnisotropy >= 16.0f ? 16
                            : pp.limits.maxSamplerAnisotropy >= 8.0f ? 8
@@ -2298,6 +2327,39 @@ static void poll_input(int *quit) {
 }
 
 bool sdl3vk_uses_cpu(void) { return s_dev && s_cpu_device; }
+
+uint32_t sdl3vk_missing_features_for(const Sdl3VkFeatureSupport *support, bool gpu_ge_asked,
+                                     bool gpu_tnl_asked, int requested_af, bool interlock_asked) {
+    uint32_t missing = 0u;
+    if (!support || !gpu_ge_asked) return 0u;
+    if (requested_af > 0) {
+        if (!support->sampler_anisotropy)
+            missing |= 1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY;
+        else if (support->max_sampler_anisotropy < (float)requested_af)
+            missing |= 1u << NK_RENDER_FEATURE_ANISOTROPY_LEVEL;
+    }
+    /* A failed query is unknown, and an absent extension leaves its feature bits unqueried. */
+    if (support->extensions_known) {
+        if (gpu_tnl_asked) {
+            if (!support->float_controls) missing |= 1u << NK_RENDER_FEATURE_FLOAT_CONTROLS;
+            else if (!support->denorm_preserve_f32) missing |= 1u << NK_RENDER_FEATURE_DENORM_PRESERVE_F32;
+        }
+        if (interlock_asked) {
+            if (!support->interlock) missing |= 1u << NK_RENDER_FEATURE_INTERLOCK;
+            else {
+                if (!support->pixel_interlock) missing |= 1u << NK_RENDER_FEATURE_PIXEL_INTERLOCK;
+                if (!support->fragment_stores_atomics) missing |= 1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS;
+                if (!support->rgba8_storage) missing |= 1u << NK_RENDER_FEATURE_RGBA8_STORAGE;
+            }
+        }
+    }
+    return missing;
+}
+
+uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked) {
+    return s_dev ? sdl3vk_missing_features_for(&s_feature_support, gpu_ge_asked, gpu_tnl_asked,
+                                               s_requested_af, s_interlock_asked) : 0u;
+}
 
 int sdl3vk_get_vk(Sdl3VkInfo *out) {
     if (!s_dev || !out) return 0;
@@ -4226,6 +4288,9 @@ static void shutdown_on_this_stack(void *unused) {
     s_dev = VK_NULL_HANDLE;
     s_pdev = VK_NULL_HANDLE;
     s_cpu_device = false;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
     s_surf = VK_NULL_HANDLE;
     if (s_validation_msgr && s_validation_destroy) {
