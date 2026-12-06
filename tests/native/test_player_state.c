@@ -23471,6 +23471,31 @@ int main(int argc, char **argv) {
             player_app_stop_game(rep);
             set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
 
+            /* Dismissing the same feature on a second title must leave the first title's
+               dismissal intact. The second title still sees it until it uses Hide. */
+            static const char shared_feature[] =
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy t_ns=77\n";
+            const int titles[] = {second_index, first_index};
+            for (size_t i = 0u; i < sizeof(titles) / sizeof(titles[0]); ++i) {
+                const char *disc = i == 0u ? disc2 : disc_id;
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, titles[i]));
+                assert(append_runtime_event(rep->boot_event_file_path, shared_feature));
+                (void)player_app_monitor_game_session(rep, 98700 + (uint64_t)i * 100);
+                assert(rep->render_path_known);
+                const bool show_notice = i == 0u;
+                assert(player_app_render_notice(rep, disc, &heading, &text) == show_notice);
+                assert((player_app_render_card_notice(rep, disc) != NULL) == show_notice);
+                if (show_notice) {
+                    assert(strstr(text, "anisotropic filtering") != NULL);
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_card_notice(rep, disc));
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+
             /* A legacy healthy launch must not inherit the preceding device's feature list. */
             set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
             assert(player_app_launch_game(rep, 0));

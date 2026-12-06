@@ -7764,10 +7764,19 @@ static bool player_app_render_base_notice(const PlayerApp *app, const char *disc
     return true;
 }
 
+static int player_render_feature_dismissal_index(const PlayerApp *app) {
+    for (int i = 0; i < app->render_feature_dismissal_count; ++i) {
+        if (strcmp(app->render_feature_dismissals[i].disc_id, app->render_path_disc) == 0)
+            return i;
+    }
+    return -1;
+}
+
 static uint32_t player_render_features_visible(const PlayerApp *app) {
-    uint32_t hidden = strcmp(app->render_features_hidden_disc, app->render_path_disc) == 0
-        ? app->render_features_hidden : 0u;
-    return app->render_path_known ? app->render_path.missing_features & ~hidden : 0u;
+    if (!app->render_path_known || !app->render_path.missing_features) return 0u;
+    const int index = player_render_feature_dismissal_index(app);
+    const uint32_t hidden = index >= 0 ? app->render_feature_dismissals[index].features : 0u;
+    return app->render_path.missing_features & ~hidden;
 }
 
 static bool player_render_features_text(uint32_t features, char *out, size_t capacity) {
@@ -7837,7 +7846,7 @@ bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const c
                               const char **text) {
     bool base = player_app_render_base_notice(app, disc_id, heading, text);
     if (!app || !disc_id || !disc_id[0] || !app->render_path_known ||
-        strcmp(app->render_path_disc, disc_id) != 0 || !player_render_features_visible(app)) {
+        strcmp(app->render_path_disc, disc_id) != 0 || !app->render_features_text[0]) {
         return base;
     }
     if (!base && heading) *heading = NK_UI_STR(RENDER_FEATURES_HEADING);
@@ -7899,15 +7908,21 @@ void player_app_hide_render_notice(PlayerApp *app) {
         (unsigned)app->render_path.fallback >= NK_RENDER_FALLBACK_COUNT) {
         return;
     }
-    if (player_render_features_visible(app)) {
-        if (strcmp(app->render_features_hidden_disc, app->render_path_disc) != 0) {
-            snprintf(app->render_features_hidden_disc, sizeof(app->render_features_hidden_disc),
-                     "%s", app->render_path_disc);
-            app->render_features_hidden = 0u;
+    if (app->render_features_text[0] && app->render_path_disc[0]) {
+        int index = player_render_feature_dismissal_index(app);
+        if (index < 0 && app->render_feature_dismissal_count < MAX_LIBRARY_GAMES) {
+            index = app->render_feature_dismissal_count++;
+            memcpy(app->render_feature_dismissals[index].disc_id, app->render_path_disc,
+                   sizeof(app->render_feature_dismissals[index].disc_id));
         }
-        app->render_features_hidden |= app->render_path.missing_features;
-        player_dev_log_add(app, "runtime", "missing-feature notice hidden for this session on %s",
-                           app->render_path_disc);
+        if (index >= 0) {
+            app->render_feature_dismissals[index].features |= app->render_path.missing_features;
+            player_dev_log_add(app, "runtime", "missing-feature notice hidden for this session on %s",
+                               app->render_path_disc);
+        } else {
+            player_dev_log_add(app, "runtime", "missing-feature notice still shown: %d games already hide it",
+                               MAX_LIBRARY_GAMES);
+        }
     }
     if (app->render_path.fallback == NK_RENDER_FALLBACK_NONE) {
         if (app->render_effects == 0u || !app->render_path_disc[0]) {

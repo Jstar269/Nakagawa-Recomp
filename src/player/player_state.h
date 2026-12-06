@@ -1377,13 +1377,16 @@ struct PlayerApp {
     NkRenderPath render_path;
     char render_path_disc[MAX_DISC_ID_LEN];
     bool render_notice_hidden[NK_RENDER_FALLBACK_COUNT];
-    /* Missing device features share the notice on the page and library card. Hide remembers
-       only this disc and these features, so a newly missing feature still gets a notice. */
+    /* Missing device features appear on the page and trigger the library indicator.
+       Hide remembers each disc's dismissed features for this player session. */
     char render_features_text[512];
     char render_notice_with_features[1024];
     char render_card_text[640];
-    uint32_t render_features_hidden;
-    char render_features_hidden_disc[MAX_DISC_ID_LEN];
+    struct {
+        char disc_id[MAX_DISC_ID_LEN];
+        uint32_t features;
+    } render_feature_dismissals[MAX_LIBRARY_GAMES];
+    int render_feature_dismissal_count;
     /* What the GPU renderer of the latest launch hands to the software renderer for long
        enough to slow the game, from its render_fallback boot events (#2151): one bit per
        NkRenderEffect, and the sentence that names them. Cleared by each launch. Hide on the
