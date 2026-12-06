@@ -8919,11 +8919,33 @@ class TestAcePartsLoad(_AcePartsFixture):
             tmp = Path(tmp_dir)
             rc, output, files = self._codegen(tmp, "ace", self.package(), self.symbols())
             self.assertEqual(rc, 0, output)
-            lines = "\n".join(files.values()).split("\n")
-            at = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{self.loader + 8:08x}u" in line)
-            gate = lines.index(f'    if (!nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT", 0x{self.loader + 8:08x}u)) {{')
-            self.assertEqual(lines[gate + 2], "    }")
-            statement = "\n".join(lines[at:gate + 3])
+            source = files["out_0.c"]
+
+            def marker(address: int, text: str) -> re.Match[str]:
+                pattern = re.compile(
+                    rf"\bsr_begin\s*\(\s*s\s*,\s*(?:\(\s*)*"
+                    rf"(?P<pc>0x{address:08x}u)(?:\s*\))*\s*,",
+                    re.IGNORECASE,
+                )
+                matches = list(pattern.finditer(text))
+                self.assertEqual(len(matches), 1, f"expected one sr_begin marker for 0x{address:08x}")
+                return matches[0]
+
+            def fragment(text: str) -> str:
+                at = marker(self.loader + 8, text).start()
+                after = marker(self.loader + 16, text).start()
+                self.assertLess(at, after)
+                return text[text.rfind("\n", 0, at) + 1:text.rfind("\n", 0, after) + 1]
+
+            statement = fragment(source)
+            # Parentheses and newlines do not change the generated C. Exercise both
+            # boundary searches and run the equivalent statement as well as the original.
+            formatted = source
+            for address in (self.loader + 8, self.loader + 16):
+                match = marker(address, formatted)
+                start, end = match.span("pc")
+                formatted = formatted[:start] + f"(\n  {match.group('pc')}\n )" + formatted[end:]
+            formatted_statement = fragment(formatted)
             stub = f"f_{self.stub_wait:08x}"
             harness = tmp / "gate.c"
             harness.write_text(
@@ -8940,12 +8962,16 @@ class TestAcePartsLoad(_AcePartsFixture):
                 "}\n"
                 f"static void {stub}(CpuState *s) {{ waited++; s->r[2] = 0x5au; }}\n"
                 f"static void site(CpuState *s) {{\n{statement}\n}}\n"
+                f"static void formatted_site(CpuState *s) {{\n{formatted_statement}\n}}\n"
                 "int main(void) {\n"
+                "  for (int variant = 0; variant < 2; variant++) {\n"
                 "    for (skip = 0; skip < 2; skip++) {\n"
                 "        CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
-                "        s->r[2] = 0xdeadu; asked = waited = 0; site(s);\n"
+                "        s->r[2] = 0xdeadu; asked = waited = 0;\n"
+                "        if (variant) formatted_site(s); else site(s);\n"
                 "        printf(\"%d %u %u %u 0x%x 0x%08x\\n\", skip, asked, waited, s->r[4], s->r[2], s->r[31]);\n"
                 "    }\n"
+                "  }\n"
                 "    return 0;\n"
                 "}\n",
                 encoding="utf-8",
@@ -8961,7 +8987,7 @@ class TestAcePartsLoad(_AcePartsFixture):
         ra = f"0x{self.loader + 16:08x}"
         # Off: the stock call runs once and its $v0 stands. On: it never runs and $v0 is 0. Either
         # way the runtime is asked once, the delay slot ran once (a0 += 7) and $ra = site + 8.
-        self.assertEqual(run.stdout.split("\n")[:2], [f"0 1 1 7 0x5a {ra}", f"1 1 0 7 0x0 {ra}"])
+        self.assertEqual(run.stdout.splitlines(), [f"0 1 1 7 0x5a {ra}", f"1 1 0 7 0x0 {ra}"] * 2)
 
     def test_codegen_refuses_a_jal_to_anything_but_the_wait(self) -> None:
         cases = (
