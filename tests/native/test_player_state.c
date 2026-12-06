@@ -4372,30 +4372,53 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
     assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit") != NULL);
     {
-        /* The log's path as Copy details shows it: an absolute build root (CMake's binary tree, or
-           a BUILD_ROOT under the profile) goes through the same "~" and "<user>" rewrite. */
+        /* The real run log is the one place this fixture can show a drive path. */
+        const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+        char profile[MAX_PATH_LEN];
+        char user[256];
         char shown_home[NATIVE_TEST_PATH_MAX + 128];
         char shown[NATIVE_TEST_PATH_MAX + 128];
         char expected[NATIVE_TEST_PATH_MAX + 160];
-        (void)player_display_text_with_home(report_run_log, nk_platform_env_home_dir(), shown_home,
+        if (nk_platform_env_utf8(windows ? "USERPROFILE" : "HOME", profile, sizeof(profile)) != 1)
+            profile[0] = '\0';
+        if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
+            user[0] = '\0';
+        (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
-        assert(player_dev_log_redact(shown_home, NULL, nk_platform_env_user_name(), shown,
-                                     sizeof(shown)));
+        assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
         snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
-        assert(strstr(report, expected) != NULL);
-        assert(strstr(report, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        char *log_line = strstr(report, "\nLog file: ");
+        assert(log_line != NULL);
+        assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
+        /* Start at the checked line's trailing newline to include the next line. */
+        const char *log_end = log_line + strlen(expected);
+        assert(strstr(log_end, "\nLog file: ") == NULL);
+        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
+
+        /* Keep rejecting unrelated Windows paths before and after the checked line. */
+        *log_line = '\0';
+        assert(strchr(report, '\\') == NULL && strchr(log_end, '\\') == NULL);
+        assert(strstr(report, ":/") == NULL && strstr(log_end, ":/") == NULL);
+        *log_line = '\n';
     }
     assert(strstr(report, "Last boot events:\n"
                           "  BOOT_EVENT phase=boot reason=entry entry=0x08804000\n"
                           "  BOOT_EVENT phase=stop") != NULL);
     assert(strstr(report, "0x08a9c92c") == NULL);
     assert(strstr(report, "synthetic runtime output") == NULL);
-    /* Only the user's own log location: no other path, no profile folder. */
-    assert(strchr(report, '\\') == NULL);
-    assert(strstr(report, ":/") == NULL);
-    const char *profile = getenv("USERPROFILE");
-    if (!profile || !profile[0]) profile = getenv("HOME");
-    if (profile && strlen(profile) > 3) assert(strstr(report, profile) == NULL);
+    {
+        /* Check both replacements without relying on the build root or the host identity. */
+        static const char profile[] = "C:" "/nk-fixture-profile";
+        static const char user[] = "nk-fixture-user";
+        snprintf(app->last_error.details, sizeof(app->last_error.details),
+                 "Opened %s/cache for %s", profile, user);
+        assert(player_app_format_error_report_for(app, "v0.0.1", profile, user,
+                                                  report, sizeof(report)) > 0);
+        assert(strstr(report, "Details: Opened ~/cache for <user>\n") != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, user) == NULL);
+    }
     remove(report_run_log);
 
     /* Restart game asks the main loop to relaunch the same game off the UI
