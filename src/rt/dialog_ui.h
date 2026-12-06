@@ -143,6 +143,9 @@ const SaveListOverlay *sr_savelist_overlay_view(void);
 /* 1 while the message dialog or the save list waits for the person. */
 int sr_dialog_ui_active(void);
 
+/* A Yes/No message is awaiting its first complete presentation. It takes no answer yet. */
+int sr_dialog_ui_msg_awaiting_draw(void);
+
 /* Pad and keyboard input for whichever dialog is open. The pad is fed every vblank, open or
  * not, so both sessions keep their held state current. */
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses);
@@ -153,7 +156,7 @@ void sr_dialog_ui_key(MsgDialogKey key);
  * dialog and save list at once so the pad returns to the title and the pause is no longer refused,
  * marks dialog drawing unavailable for the rest of the run so later dialogs answer at once, and
  * logs the failure once by name. On a successful presentation (drawn != 0), marks the current
- * save-list confirmation prompt as presented so Yes may be accepted. */
+ * Yes/No message or save-list confirmation prompt as presented so Yes may be accepted. */
 void sr_dialog_ui_drawn(int drawn);
 /* Abandon an open dialog and log why the host can no longer show it. */
 void sr_dialog_ui_abandon(const char *why);
