@@ -31,6 +31,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 import zipfile
 
 try:
@@ -248,7 +249,7 @@ def _tail(data: bytes, limit: int, newline: bytes = b"\n") -> tuple[bytes, int]:
         return data[end + width:], end + width
     if width == 2:
         # A complete UTF-16 character can span two code units at the cutoff.
-        byteorder = "little" if newline == b"\n\x00" else "big"
+        byteorder: Literal["little", "big"] = "little" if newline == b"\n\x00" else "big"
         before = int.from_bytes(data[cut - 2:cut], byteorder)
         after = int.from_bytes(data[cut:cut + 2], byteorder)
         if 0xD800 <= before <= 0xDBFF and 0xDC00 <= after <= 0xDFFF:
