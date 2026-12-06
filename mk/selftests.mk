@@ -204,6 +204,14 @@ ge-texture-ref-selftest:
 
 native-core-tests: ge-texture-ref-selftest fbcap-selftest
 
+# ge-projection-override-selftest - the host projection hook changes only the
+# horizontal x row of a perspective matrix.
+ge-projection-override-selftest:
+	$(CC) $(CFLAGS) -Isrc/rt -o $(BUILD_DIR)/ge_projection_override_selftest$(EXE_EXT) \
+		tests/native/ge_projection_override_selftest.c $(LIBS) -lm
+	$(BUILD_DIR)/ge_projection_override_selftest$(EXE_EXT)
+native-core-tests: ge-projection-override-selftest
+
 # fbcap-selftest — the presenter-neutral frame capture service (src/rt/fbcap.c, issue #57)
 # driven through its public API with synthetic frames: exact P6 header, size, channel order
 # and pixels for host-served and read-back captures (one frame publishes identical bytes

@@ -778,6 +778,26 @@ declares.
   the first story level, through create mode, or to an emitter, a jetpack or a burning object; disc version
   1.00, which the package refuses.
 
+#### 9.10.3. *Coded Arms* (ULUS10019): `coded-arms.input.ace`
+
+- **Status.** Experimental: not released. The package version shipped is package 0.1.0. It is opt-in, off
+  by default, and applies only to the exact USA 1.01 executable in section 5.2. Authentic launches
+  never load its declaration.
+- **What it covers.** The keyboard and mouse profile supplies PSP input; the Experimental package
+  carries the title's camera, zoom, gameplay-state and input addresses as symbolic guest data. The
+  controller override changes only the projection copy the GE draws with, so the title's own lens,
+  culling and animation placement stay stock. It also selects the title's camera for native mouse
+  look, weapon requests and menu shortcuts, and declares every guest read and frame-input write.
+- **Measured.** The projection helper's focused check passes. The package validator accepts the
+  declaration and its exact executable pin, and the generic reader refuses another image. The title
+  branch, mouse look, weapon selection and menu shortcuts are not measured on a clean host yet.
+- **Limits.** The input addresses and camera-object layout are specific to USA 1.01. The package
+  cannot apply to another revision or to a modified executable. Native aiming writes declared guest
+  camera state from host input; guest physics and collision are not written. Wider field of view
+  scales only the GE's projection copy.
+- **Not run.** A clean-host input and camera route; a private before-and-after evidence run; PSP
+  hardware; and the full library sweep.
+
 ### 9.11. Format Version 2: Any Stock Rate (Format Only)
 
 Sections 9.1 to 9.10 describe format version 1: one stock rate, an update every two VBLANKs. A title that updates

@@ -90,6 +90,7 @@ SITE_TRANSFORMS = frozenset({
     "velocity_source_x_kappa",
     "launch_from_rest_60hz",
     "value_reference",
+    "host_value",
 })
 
 # Transforms of a guest_memory_code_hook package (contract section 10.8, "Next layer"): they act
@@ -97,6 +98,7 @@ SITE_TRANSFORMS = frozenset({
 # not use them and a code-hook package may use nothing else.
 CODE_HOOK_TRANSFORMS = frozenset({
     "clip_x_widen",
+    "host_value",
 })
 
 # Ace parts (contract section 9.8): per-title items of the Ace tier that a timing package carries
@@ -161,6 +163,21 @@ ARGUMENT_REGISTERS = {
 # The callee-saved registers a gate_30hz_phase site may read its state pointer from.
 PHASE_REGISTERS = {f"s{n}": 16 + n for n in range(8)}
 
+# A host_value site wraps a verified load with a runtime handler named by the package. The
+# handler sees the loaded value and may return a replacement; context_register and aux_register
+# name the guest values that identify the object and the request. Nothing here knows a title.
+HOST_VALUE_HANDLERS = frozenset({
+    "aim_lock",
+    "shot_spread",
+    "weapon_request",
+    "weapon_commit",
+})
+HOST_VALUE_REGISTERS = {
+    **{f"s{n}": 16 + n for n in range(8)},
+    **{f"t{n}": 8 + n for n in range(8)},
+    **{f"a{n}": 4 + n for n in range(4)},
+}
+
 # The stock values a transform's rule is built from (contract section 9.2). Each key holds the id
 # of another site of the package, whose instruction pins one float of the stock executable: the
 # resolver reads the value there, so a package never carries it.
@@ -205,6 +222,9 @@ ROOT_KEYS = frozenset({
     "experimental_reason",
     "guest_addresses",
     "frame_input_writes",
+    "guest_symbols",
+    "guest_fields",
+    "guest_values",
     "version",
     "category",
     "target_title_id",
@@ -348,6 +368,10 @@ SITE_KEYS = frozenset({
     "odd_phase_condition",
     "velocity_offset",
     "gravity_axis",
+    "handler",
+    "context_register",
+    "aux_register",
+    "aux_stack_offset",
     *REFERENCE_KEYS,
 })
 
@@ -474,12 +498,14 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
 def load_and_validate_package(path: Path | str) -> dict[str, Any]:
     """Load and validate a package for the existing package builder."""
     validated = validate_package(load_package(path))
-    _require_runtime_support(validated)
     return validated
 
 
 def _require_runtime_support(data: Mapping[str, Any]) -> None:
-    if data.get("status") == "experimental":
+    # An Experimental guest-access package declares the addresses and host-driven
+    # writes it needs. The remaining Experimental categories have no runtime path.
+    if (data.get("status") == "experimental"
+            and data.get("category") not in EXPERIMENTAL_MEMORY_CATEGORIES):
         fail("status", f"Experimental package {data['id']!r} has no runtime support")
 
 
@@ -503,6 +529,7 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
              "guest_memory_code_hook or camera_projection_override")
 
     declared: set[tuple[str, str]] = set()
+    declared_addresses: set[int] = set()
     for field, access_modes in (("guest_addresses", ("read", "write")), ("frame_input_writes", ("write",))):
         if field not in data:
             continue
@@ -534,6 +561,74 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
             if (address, access) in declared:
                 fail(f"{path}.address", f"duplicate {access} declaration for {address}")
             declared.add((address, access))
+            declared_addresses.add(start)
+
+    symbols = data.get("guest_symbols")
+    if symbols is not None:
+        if not isinstance(symbols, dict) or not symbols:
+            fail("guest_symbols", "expected a non-empty object of symbolic guest address names")
+        if data["category"] != "guest_memory_code_hook":
+            fail("guest_symbols", "guest_symbols are available only to guest_memory_code_hook")
+        for name, address in symbols.items():
+            check_not_address_literal(name, f"guest_symbols.{name}", "guest symbol")
+            if not SYMBOL_RE.fullmatch(name):
+                fail(f"guest_symbols.{name}", "guest symbol name does not match the required pattern")
+            if not isinstance(address, str) or not GUEST_ADDRESS_RE.fullmatch(address):
+                fail(f"guest_symbols.{name}",
+                     "expected a 32-bit guest address as 0x and eight lowercase hex digits")
+            if int(address, 16) not in declared_addresses:
+                fail(f"guest_symbols.{name}",
+                     "the address is not declared in guest_addresses or frame_input_writes")
+
+    fields = data.get("guest_fields")
+    if fields is not None:
+        if not isinstance(fields, dict) or not fields:
+            fail("guest_fields", "expected a non-empty object of symbolic guest fields")
+        if data["category"] != "guest_memory_code_hook":
+            fail("guest_fields", "guest_fields are available only to guest_memory_code_hook")
+        known = set(symbols) if isinstance(symbols, dict) else set()
+        for name, field in fields.items():
+            path = f"guest_fields.{name}"
+            check_not_address_literal(name, path, "guest field")
+            if not SYMBOL_RE.fullmatch(name):
+                fail(path, "guest field name does not match the required pattern")
+            if not isinstance(field, dict):
+                fail(path, "expected base, offset, width, access, purpose and indirect")
+            _check_keys(field, path,
+                        frozenset({"base", "offset", "width", "access", "purpose", "indirect"}),
+                        ("access", "base", "indirect", "offset", "purpose", "width"), "guest field")
+            base = field["base"]
+            if not isinstance(base, str) or not SYMBOL_RE.fullmatch(base) or base not in known:
+                fail(f"{path}.base", "expected a guest_symbols name")
+            if not isinstance(field["indirect"], bool):
+                fail(f"{path}.indirect", "expected true or false")
+            offset = field["offset"]
+            width = field["width"]
+            if not _is_int(offset) or offset < 0 or offset > 0xFFFFFFFF:
+                fail(f"{path}.offset", "expected an unsigned 32-bit byte offset")
+            if not _is_int(width) or width not in (1, 2, 4):
+                fail(f"{path}.width", "expected a width of 1, 2 or 4 bytes")
+            if offset % width:
+                fail(f"{path}.offset", f"{offset} is not naturally aligned for width {width}")
+            if field["access"] not in ("read", "write"):
+                fail(f"{path}.access", "expected read or write")
+            purpose = field["purpose"]
+            if (not isinstance(purpose, str) or not purpose.strip() or "\n" in purpose
+                    or EXPERIMENTAL_TEXT_CONTROL_RE.search(purpose)):
+                fail(f"{path}.purpose", "expected a non-empty one-line purpose")
+
+    values = data.get("guest_values")
+    if values is not None:
+        if not isinstance(values, dict) or not values:
+            fail("guest_values", "expected a non-empty object of symbolic integer values")
+        if data["category"] != "guest_memory_code_hook":
+            fail("guest_values", "guest_values are available only to guest_memory_code_hook")
+        for name, value in values.items():
+            check_not_address_literal(name, f"guest_values.{name}", "guest value")
+            if not SYMBOL_RE.fullmatch(name):
+                fail(f"guest_values.{name}", "guest value name does not match the required pattern")
+            if not _is_int(value) or value < 0 or value > 0xFFFFFFFF:
+                fail(f"guest_values.{name}", "expected an unsigned 32-bit integer")
 
 
 def _check_instruction_location(obj: Mapping[str, Any], path: str, role: str) -> None:
@@ -730,11 +825,18 @@ def validate_package(data: Any) -> dict[str, Any]:
 
     # The executable pin alone does not imply a symbolic AOT package in the Experimental lane.
     present_timing_keys = set(data) & (TIMING_PACKAGE_KEYS | OPTIONAL_TIMING_PACKAGE_KEYS)
+    code_hook = category == "guest_memory_code_hook"
+    if experimental and data["category"] in EXPERIMENTAL_MEMORY_CATEGORIES:
+        require_sites = (code_hook
+                         and bool({"sites", "data_sites", "ace_parts"} & data.keys()))
+        if not require_sites:
+            if not data.get("hooks"):
+                fail("hooks", "Experimental guest-access packages need at least one activation hook")
+            return data
     if experimental and present_timing_keys == {"executable_sha256"}:
         return data
 
     # Validate timing / frame-rate rescale fields (fail-closed consistency)
-    code_hook = category == "guest_memory_code_hook"
     if present_timing_keys:
         if category != "timing_frame_presentation" and not code_hook:
             fail(
@@ -1193,6 +1295,29 @@ def _validate_site_extras(site: Mapping[str, Any], path: str) -> None:
         fail(f"{path}.alternates", "alternates belongs only to gate_30hz_alt")
     if transform == "gate_30hz_store" and site["word_count"] != 1:
         fail(f"{path}.word_count", "gate_30hz_store names one store (word_count 1)")
+    if transform == "host_value":
+        handler = site.get("handler")
+        if not isinstance(handler, str) or handler not in HOST_VALUE_HANDLERS:
+            fail(f"{path}.handler", f"host_value needs handler, one of {sorted(HOST_VALUE_HANDLERS)}")
+        if site["word_count"] != 1:
+            fail(f"{path}.word_count", "host_value names one load (word_count 1)")
+        for key in ("context_register", "aux_register"):
+            value = site.get(key)
+            if value is not None and (not isinstance(value, str) or value not in HOST_VALUE_REGISTERS):
+                fail(f"{path}.{key}",
+                     f"{key} must be one of {sorted(HOST_VALUE_REGISTERS)}, got {quoted(str(value))}")
+        if "aux_register" in site and "aux_stack_offset" not in site:
+            fail(f"{path}.aux_stack_offset", "aux_register needs aux_stack_offset")
+        if "aux_stack_offset" in site:
+            offset = site["aux_stack_offset"]
+            if (not isinstance(offset, int) or isinstance(offset, bool) or
+                    not 0 <= offset <= 65532 or offset % 4):
+                fail(f"{path}.aux_stack_offset",
+                     "aux_stack_offset must be a 4-byte-aligned integer in [0, 65532]")
+    else:
+        for key in ("handler", "context_register", "aux_register", "aux_stack_offset"):
+            if key in site:
+                fail(f"{path}.{key}", f"{key} belongs only to host_value")
 
 
 def _is_int(value: Any) -> bool:
@@ -1538,7 +1663,10 @@ _V2_SITE_ONLY_KEYS = frozenset({
     "intervals", "stock_intervals", "gate_phase", "split", "bound", "field_type", "order", "role", "unit",
     "rounding", "note",
 })
-V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition"})
+V2_SITE_KEYS = ((SITE_KEYS - {
+    "clip_register", "clip_offsets", "odd_phase_condition",
+    "handler", "context_register", "aux_register", "aux_stack_offset",
+})
                 | _V2_SITE_ONLY_KEYS | {"off_phase_condition"})
 _V2_DATA_SITE_ONLY_KEYS = frozenset({"intervals", "bound", "role", "unit", "rounding", "note"})
 V2_DATA_SITE_KEYS = DATA_SITE_KEYS | _V2_DATA_SITE_ONLY_KEYS
@@ -4241,6 +4369,10 @@ def verify_and_resolve_sites(
             f"{expected_exe_sha}, executable has {actual_exe_sha}",
         )
     _require_runtime_support(validated)
+    # A symbolic-name-only declaration is a guest-access profile: its names live in
+    # the guest-address records and it has no instruction site to verify.
+    if "sites" not in validated:
+        return {}
 
     known_set = set(int(a) for a in known_functions)
     resolved_by_addr: dict[int, dict[str, Any]] = {}
@@ -5168,6 +5300,28 @@ def _plan_word_rewrite(site: Mapping[str, Any], w: int,
             _refuse(site, w, "clip_x_widen takes a jal: it acts after the call returns")
         return {"kind": "clip_x_widen", "reg": RESULT_REGISTERS[site["clip_register"]],
                 "offsets": [int(o) for o in site["clip_offsets"]]}
+
+    if tf == "host_value":
+        integer_load = op in (0x20, 0x21, 0x23, 0x24, 0x25)
+        float_load = op == 0x31
+        if not integer_load and not float_load:
+            _refuse(site, w, "host_value takes an integer load or lwc1")
+        if integer_load and rt == 0:
+            _refuse(site, w, "host_value cannot write $zero")
+        rw = {
+            "kind": "host_value",
+            "handler": site["handler"],
+            "rt": rt,
+            "float": float_load,
+            "base": rs,
+            "offset": simm16,
+        }
+        if "context_register" in site:
+            rw["context"] = HOST_VALUE_REGISTERS[site["context_register"]]
+        if "aux_register" in site:
+            rw["aux"] = HOST_VALUE_REGISTERS[site["aux_register"]]
+            rw["aux_stack_offset"] = int(site["aux_stack_offset"])
+        return rw
 
     if tf == "gate_30hz_store":
         # The store of a value the code advances by one update from what it loaded: run on

@@ -286,6 +286,11 @@ typedef struct {
     bool invert_x;
     bool invert_y;         /* mouse up pushes the nub up unless inverted */
     uint8_t smoothing;     /* 0 = raw, up to NK_AIM_SMOOTHING_MAX: share of the last poll kept */
+    bool menu;             /* Experimental package: Q/E send the menu's own buttons */
+    bool weapon_select;    /* Experimental package: wheel and 1..5 choose a weapon */
+    bool reduce_recoil;    /* Experimental package: scale the title's shot spread */
+    uint8_t recoil_reduction;
+    bool disable_lock_on;  /* Experimental package: clear the local lock-on reads */
 } NkAimConfig;
 
 /* The smoothing carried from one poll to the next, in 1/256 mouse counts. */

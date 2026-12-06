@@ -479,6 +479,18 @@ void sdl3vk_init_input_profile(void);
 void sdl3vk_reset_input_profile(void);
 const NkInputProfile *sdl3vk_get_input_profile(void);
 int  sdl3vk_input_profile_selftest(void);
+/* A title-specific mouse-look consumer. Target returns zero when the guest cannot accept
+ * camera input; Apply writes only through guest accessors the package authorized. */
+typedef uint32_t (*Sdl3VkMouseLookTarget)(void);
+typedef bool (*Sdl3VkMouseLookApply)(uint32_t target, float x, float y, int sensitivity,
+                                     bool invert_x, bool invert_y, unsigned fov);
+void sdl3vk_set_mouse_look_handler(Sdl3VkMouseLookTarget target, Sdl3VkMouseLookApply apply);
+typedef bool (*Sdl3VkMenuKeysEnabled)(void);
+void sdl3vk_set_menu_keys(int back_scancode, int confirm_scancode,
+                          Sdl3VkMenuKeysEnabled enabled);
+enum { SDL3VK_WEAPON_PREVIOUS = -1, SDL3VK_WEAPON_NEXT = -2 };
+int sdl3vk_weapon_request_at(unsigned index);
+void sdl3vk_clear_weapon_requests(void);
 /* The pause keys, the overlay's input claim and the release mask, driven through the real
  * event path with a virtual gamepad (gpu-capture-selftest). Returns 1 on success. */
 int  sdl3vk_pause_input_selftest(void);

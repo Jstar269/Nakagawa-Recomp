@@ -2884,6 +2884,16 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
                     "ENHANCEMENT_PACKAGE_OUTSIDE_DIR", path,
                     f"an enhancement package is public only as a published package under {PUBLISHED_PACKAGE_DIR}"))
             continue
+        if isinstance(document, dict) and document.get("status") == "experimental":
+            # The Experimental lane is not the published site-data form (section 5.2).
+            # Its executable pin and declared memory ranges are the public boundary,
+            # so a shipped declaration stays reviewable without pretending it is
+            # a published AOT package.
+            if document.get("published_package") is not None:
+                findings.append(Finding(
+                    "ENHANCEMENT_PACKAGE_GAME_BYTES", path,
+                    "Experimental status is unavailable in the published format"))
+            continue
         for problem in enhancement_package.published_package_findings(document):
             findings.append(Finding("ENHANCEMENT_PACKAGE_GAME_BYTES", path, problem))
         if (isinstance(document, dict) and isinstance(document.get("disc_id"), str)

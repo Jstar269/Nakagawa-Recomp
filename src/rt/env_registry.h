@@ -91,6 +91,9 @@
     X("SR_EXPECT_DATA_FILE_COUNT", "number", "unset", "hle_thread_selftest.c", "Expected data-file count the title-config self-test compares with sr_title_config_expected_data_file_count().") \
     X("SR_EXPECT_HLE_DIAGNOSTICS", "string", "unset", "hle_thread_selftest.c", "Expected HLE diagnostics state that the title-config self-test compares against.") \
     X("SR_EXPERIMENTAL_60HZ", "string", "unset (the stock 30 Hz game logic)", "ace.c", "Exactly 1 runs an enhancement-package build's 60 FPS game logic (read by the code tools/codegen.py generates for that build); a Lite build fixes it to 0.") \
+    X("SR_EXPERIMENTAL_FOV", "number", "unset (leave projection stock)", "driver.c", "The horizontal field of view in degrees for an Experimental package's projection-only override, 85..120.") \
+    X("SR_EXPERIMENTAL_PACKAGE", "path", "unset (no Experimental guest-access declaration)", "experimental_package.c", "The validated Experimental package declaration a package build carries; the launcher sets it only for an Ace launch.") \
+    X("SR_EXPERIMENTAL_PIN", "string", "unset (no exact executable pin)", "driver.c", "The executable SHA-256 the launcher validated for an Experimental package; the runtime compares it with the declaration first.") \
     X("SR_FBDIAG", "flag-presence", "off", "hle_display.c", "Prints a FRAMEBUF MISMATCH warning when the presented buffer differs from the GE draw target.") \
     X("SR_FBDUMP", "number", "off", "ge.c,hle_display.c", "Frame count (vcount) from which a framebuffer dump is captured; also enables the GE list snapshot.") \
     X("SR_FBSNAP", "number", "0 (off)", "debug.h,ge.c,hle_display.c", "Takes periodic framebuffer snapshots; a value below 2 selects 40 snapshots, otherwise the value is the snapshot count.") \

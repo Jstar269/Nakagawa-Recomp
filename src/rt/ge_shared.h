@@ -356,6 +356,12 @@ typedef struct GeGpuHooks {
     int  (*vram_read_quiet)(uint32_t addr, uint32_t bytes);
 } GeGpuHooks;
 
+/* Host-only camera projection override. The hook runs after the guest uploads a complete
+ * perspective projection matrix and may change the copy GE uses for drawing. It never
+ * changes guest memory, so title-side culling and model placement stay on the stock lens. */
+typedef void (*GeProjectionOverride)(float proj[16]);
+void ge_set_projection_override(GeProjectionOverride hook);
+
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
  *
  * Opt-in with SR_GPU_TNL=1. ge.c stays the arbiter: it hands a transform-mode triangle PRIM to

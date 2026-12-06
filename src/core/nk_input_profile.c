@@ -575,6 +575,7 @@ void nk_input_profile_init_default(NkInputProfile *profile) {
     /* Mouse aiming (schema 5) is off; the other values are what turning it on starts from. */
     profile->aim.mouse = false;
     profile->aim.sensitivity = NK_AIM_SENSITIVITY_DEFAULT;
+    profile->aim.recoil_reduction = 100;
     profile->aim.invert_x = false;
     profile->aim.invert_y = false;
     profile->aim.smoothing = 0;
@@ -1477,16 +1478,25 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
         const char *key = aim->u.obj.members[i].key;
         if (strcmp(key, "mouse") != 0 && strcmp(key, "sensitivity") != 0 &&
             strcmp(key, "invert_x") != 0 && strcmp(key, "invert_y") != 0 &&
-            strcmp(key, "smoothing") != 0) {
+            strcmp(key, "smoothing") != 0 && strcmp(key, "menu") != 0 &&
+            strcmp(key, "weapon_select") != 0 && strcmp(key, "reduce_recoil") != 0 &&
+            strcmp(key, "recoil_reduction") != 0 && strcmp(key, "disable_lock_on") != 0) {
             diag_set(diag_buf, diag_buf_sz, "unknown aim member '%s'", key);
             return false;
         }
     }
     int sensitivity = out->sensitivity;
     int smoothing = out->smoothing;
+    int recoil_reduction = out->recoil_reduction;
     if (!parse_aim_bool(aim, "mouse", &out->mouse, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_x", &out->invert_x, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_y", &out->invert_y, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "menu", &out->menu, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "weapon_select", &out->weapon_select, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "reduce_recoil", &out->reduce_recoil, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "disable_lock_on", &out->disable_lock_on, diag_buf, diag_buf_sz) ||
+        !parse_aim_whole(aim, "recoil_reduction", 0, 100, &recoil_reduction,
+                         diag_buf, diag_buf_sz) ||
         !parse_aim_whole(aim, "sensitivity", NK_AIM_SENSITIVITY_MIN, NK_AIM_SENSITIVITY_MAX,
                          &sensitivity, diag_buf, diag_buf_sz) ||
         !parse_aim_whole(aim, "smoothing", 0, NK_AIM_SMOOTHING_MAX, &smoothing,
@@ -1495,6 +1505,7 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
     }
     out->sensitivity = (int16_t)sensitivity;
     out->smoothing = (uint8_t)smoothing;
+    out->recoil_reduction = (uint8_t)recoil_reduction;
     return true;
 }
 
@@ -2217,6 +2228,12 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
     fprintf(f, "%s\"sensitivity\": %d,\n", pad2, profile->aim.sensitivity);
     fprintf(f, "%s\"invert_x\": %s,\n", pad2, profile->aim.invert_x ? "true" : "false");
     fprintf(f, "%s\"invert_y\": %s,\n", pad2, profile->aim.invert_y ? "true" : "false");
+    fprintf(f, "%s\"menu\": %s,\n", pad2, profile->aim.menu ? "true" : "false");
+    fprintf(f, "%s\"weapon_select\": %s,\n", pad2, profile->aim.weapon_select ? "true" : "false");
+    fprintf(f, "%s\"reduce_recoil\": %s,\n", pad2, profile->aim.reduce_recoil ? "true" : "false");
+    fprintf(f, "%s\"recoil_reduction\": %u,\n", pad2, (unsigned)profile->aim.recoil_reduction);
+    fprintf(f, "%s\"disable_lock_on\": %s,\n", pad2,
+            profile->aim.disable_lock_on ? "true" : "false");
     fprintf(f, "%s\"smoothing\": %d\n", pad2, profile->aim.smoothing);
     fprintf(f, "%s}\n", pad);
 }

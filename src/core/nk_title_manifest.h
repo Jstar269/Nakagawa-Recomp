@@ -65,6 +65,10 @@ typedef struct {
     char package_root[NK_MAX_PATH];
     char executable_path[NK_MAX_PATH];
     char image_path[NK_MAX_PATH];
+    /* The Experimental package declaration this build carries, when it has one.
+       Empty for an authentic package or a package that carries no declaration. */
+    char experimental_package_path[NK_MAX_PATH];
+    char experimental_package_pin[65];
     bool validation_cache_hit;
     /* SHA-256 of the validated completion manifest bytes. */
     char completion_digest[65];

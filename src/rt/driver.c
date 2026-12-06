@@ -34,6 +34,13 @@
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#include "experimental_package.h"
+#include "driver_host_values.h"
+
+#ifdef SR_SDL3VK
+#include "gpu_sdl3vk/sdl3vk.h"
+#include "vfpu_tables.h"
+#endif
 
 #include <errno.h>
 #include <stdarg.h>
@@ -63,6 +70,217 @@ static void driver_peak_stats_to_ace(void) {
         ace_feature_unavailable(ACE_FEATURE_PEAK, "did not run: no host audio output opened");
     ace_set_peak_stats(pushes, frames, limited, min_gain);
 }
+
+#ifdef SR_SDL3VK
+static NkExperimentalPackage s_experimental_package;
+static bool s_experimental_ready;
+static bool s_projection_override = true;
+static unsigned s_projection_fov = 100;
+static uint8_t *read_file(const char *path, size_t *out_len);
+
+static bool experimental_package_capability(const char *name) {
+    return s_experimental_ready &&
+           nk_experimental_package_capability(&s_experimental_package, name);
+}
+
+static bool experimental_package_field(const char *name, uint32_t base, uint32_t width,
+                                       bool write, uint32_t *out) {
+    if (!s_experimental_ready || !out) return false;
+    const char *field_base = NULL;
+    bool indirect = false;
+    uint32_t address = 0, declared_width = 0;
+    if (!nk_experimental_package_field_base(&s_experimental_package, name, &field_base, &indirect))
+        return false;
+    uint32_t object = base;
+    if (indirect) {
+        uint32_t pointer = 0;
+        if (!nk_experimental_package_symbol(&s_experimental_package, field_base, &pointer) ||
+            pointer > UINT32_MAX - sizeof(object) || !sr_guest_span_readable(pointer, 4u))
+            return false;
+        object = MEM_R32(pointer);
+    }
+    if (!nk_experimental_package_field(&s_experimental_package, name, object,
+                                       &address, &declared_width, write) ||
+        declared_width != width ||
+        !nk_experimental_package_field_access_ok(&s_experimental_package, name, object, width, write))
+        return false;
+    if (!indirect &&
+        !nk_experimental_package_access_ok(&s_experimental_package, address, width, write))
+        return false;
+    *out = address;
+    return true;
+}
+
+static uint32_t experimental_camera(void) {
+    if (!s_experimental_ready) return 0;
+    uint32_t pointer_symbol = 0, state_symbol = 0, mode_symbol = 0;
+    uint32_t pointer_address = 0, state_address = 0, mode_address = 0;
+    uint32_t active = 0, menu = 0, marker_value = 0, tag_value = 0;
+    if (!nk_experimental_package_symbol(&s_experimental_package, "camera_pointer", &pointer_symbol) ||
+        !nk_experimental_package_value(&s_experimental_package, "gameplay_active", &active) ||
+        !nk_experimental_package_value(&s_experimental_package, "gameplay_menu", &menu) ||
+        !nk_experimental_package_value(&s_experimental_package, "camera_marker_value", &marker_value) ||
+        !nk_experimental_package_value(&s_experimental_package, "camera_tag_value", &tag_value) ||
+        !experimental_package_field("camera_pointer_value", 0, 4, false, &pointer_address) ||
+        !experimental_package_field("gameplay_state_value", 0, 2, false, &state_address) ||
+        !experimental_package_field("camera_state_value", 0, 4, false, &mode_address))
+        return 0;
+    const uint16_t state = MEM_R16(state_address);
+    const uint32_t mode = MEM_R32(mode_address);
+    if ((state != (uint16_t)active && state != (uint16_t)menu) || mode == 0x10u) return 0;
+    const uint32_t camera = MEM_R32(pointer_address);
+    uint32_t marker_address = 0, tag_address = 0;
+    if (!camera || (camera & 3u) ||
+        !experimental_package_field("camera_marker", camera, 4, false, &marker_address) ||
+        !experimental_package_field("camera_tag", camera, 4, false, &tag_address) ||
+        MEM_R32(marker_address) != marker_value || MEM_R32(tag_address) != tag_value)
+        return 0;
+    return camera;
+}
+
+static bool experimental_mouse_apply(uint32_t camera, float x, float y, int sensitivity,
+                                     bool invert_x, bool invert_y, unsigned fov) {
+    (void)fov;
+    uint32_t zoom_address = 0;
+    uint32_t yaw_address = 0, pitch_address = 0;
+    uint32_t yaw_write = 0, pitch_write = 0;
+    if (!experimental_package_capability("native_aiming") ||
+        camera != experimental_camera() ||
+        !experimental_package_field("zoom_value", 0, 4, false, &zoom_address) ||
+        !experimental_package_field("camera_yaw", camera, 4, false, &yaw_address) ||
+        !experimental_package_field("camera_pitch", camera, 4, false, &pitch_address) ||
+        !experimental_package_field("camera_yaw_write", camera, 4, true, &yaw_write) ||
+        !experimental_package_field("camera_pitch_write", camera, 4, true, &pitch_write) ||
+        !sr_guest_span_readable(yaw_address, 4u) || !sr_guest_span_readable(pitch_address, 4u) ||
+        !sr_guest_span_writable(yaw_write, 4u) || !sr_guest_span_writable(pitch_write, 4u) ||
+        !isfinite(x) || !isfinite(y) || (x == 0.0f && y == 0.0f))
+        return false;
+    uint32_t yaw_bits = MEM_R32(yaw_address), pitch_bits = MEM_R32(pitch_address);
+    uint32_t zoom_bits = MEM_R32(zoom_address);
+    float yaw, pitch, zoom;
+    memcpy(&yaw, &yaw_bits, sizeof yaw);
+    memcpy(&pitch, &pitch_bits, sizeof pitch);
+    memcpy(&zoom, &zoom_bits, sizeof zoom);
+    if (!isfinite(yaw) || !isfinite(pitch)) return false;
+    const float stock_horizontal = tanf(0.95993109f * 0.5f) * (480.0f / 272.0f);
+    const float base = 1.0f / stock_horizontal;
+    const float zoom_scale = zoom >= base && zoom <= 128.0f ? base / zoom : 1.0f;
+    const float gain = (float)sensitivity * zoom_scale / 60000.0f;
+    const float next_yaw = remainderf(yaw + (invert_x ? x : -x) * gain, 6.28318531f);
+    const float next_pitch = fmaxf(-1.30899694f, fminf(1.30899694f,
+                                                       pitch + (invert_y ? -y : y) * gain));
+    if (!isfinite(next_yaw)) return false;
+    uint32_t next_yaw_bits, next_pitch_bits;
+    memcpy(&next_yaw_bits, &next_yaw, sizeof next_yaw_bits);
+    memcpy(&next_pitch_bits, &next_pitch, sizeof next_pitch_bits);
+    MEM_W32(yaw_write, next_yaw_bits);
+    MEM_W32(pitch_write, next_pitch_bits);
+    return next_yaw != yaw || next_pitch != pitch;
+}
+
+static bool experimental_menu_keys(void) {
+    return experimental_package_capability("menu_shortcuts") &&
+           sdl3vk_get_input_profile()->aim.menu;
+}
+
+static bool experimental_menu_key_values(int *back, int *confirm) {
+    if (!experimental_package_capability("menu_shortcuts"))
+        return false;
+    uint32_t back_name = 0, confirm_name = 0;
+    if (!nk_experimental_package_value(&s_experimental_package, "menu_back_key", &back_name) ||
+        !nk_experimental_package_value(&s_experimental_package, "menu_confirm_key", &confirm_name))
+        return false;
+    if (back_name < 'a' || back_name > 'z' || confirm_name < 'a' || confirm_name > 'z')
+        return false;
+    *back = (int)back_name;
+    *confirm = (int)confirm_name;
+    return *back != NK_HOST_KEY_NONE && *confirm != NK_HOST_KEY_NONE;
+}
+
+uint32_t sr_driver_host_value(const char *handler, uint32_t address,
+                              uint32_t value, uint32_t object, uint32_t aux) {
+    (void)address;
+    if (!s_experimental_ready || !handler) return value;
+    const NkAimConfig *cfg = &sdl3vk_get_input_profile()->aim;
+    if (!g_ace_on || ace_effective()->tier != ACE_TIER_ACE) return value;
+    if (strcmp(handler, "shot_spread") == 0) {
+        if (!cfg->reduce_recoil || !object || object != experimental_camera()) return value;
+        float spread;
+        memcpy(&spread, &value, sizeof spread);
+        if (!isfinite(spread) || spread <= 0.0f) return value;
+        spread *= (100.0f - (float)cfg->recoil_reduction) / 100.0f;
+        memcpy(&value, &spread, sizeof value);
+        return value;
+    }
+    if (strcmp(handler, "aim_lock") == 0)
+        return cfg->disable_lock_on ? 0u : value;
+    if (strcmp(handler, "weapon_request") == 0 ||
+        strcmp(handler, "weapon_commit") == 0) {
+        if (!cfg->weapon_select || !experimental_package_capability("native_weapon_select"))
+            return value;
+    }
+    return value;
+}
+
+static void experimental_projection(float proj[16]) {
+    if (!s_projection_override || !experimental_package_capability("projection_fov") ||
+        !experimental_camera()) return;
+    const float stock = tanf(0.95993109f * 0.5f) * (480.0f / 272.0f);
+    const float target = tanf((float)s_projection_fov * 0.00872664626f);
+    const float ratio = stock / target;
+    if (!(ratio < 1.0f) || !isfinite(ratio)) return;
+    proj[0] *= ratio;
+    proj[4] *= ratio;
+    proj[8] *= ratio;
+    proj[12] *= ratio;
+}
+
+static void driver_load_experimental_package(uint32_t base) {
+    const char *path = getenv("SR_EXPERIMENTAL_PACKAGE");
+    const char *pin_digest = getenv("SR_EXPERIMENTAL_PIN");
+    /* The package is an Ace-tier feature: an inherited environment never opts
+     * an Authentic or Enhanced run in. */
+    if (!g_ace_on || ace_effective()->tier != ACE_TIER_ACE) {
+        s_experimental_package.why = "the Experimental package requires an Ace launch";
+        s_experimental_ready = false;
+        return;
+    }
+    const char *fov = getenv("SR_EXPERIMENTAL_FOV");
+    char *fov_end = NULL;
+    const long parsed = fov && fov[0] ? strtol(fov, &fov_end, 10) : 0;
+    s_projection_override = fov_end && *fov_end == '\0' && parsed >= 85 && parsed <= 120;
+    if (s_projection_override) s_projection_fov = (unsigned)parsed;
+    if (!pin_digest || !pin_digest[0]) {
+        s_experimental_package.why = "the package build has no decrypted executable pin";
+        s_experimental_ready = false;
+    } else {
+        s_experimental_ready = nk_experimental_package_load_pin_digest(
+            path, base, pin_digest, &s_experimental_package);
+    }
+    if (!s_experimental_ready) {
+        if (getenv("SR_INLOG") && path && path[0])
+            fprintf(stderr, "Experimental package: %s\n", s_experimental_package.why);
+        return;
+    }
+    ge_set_projection_override(experimental_projection);
+    sdl3vk_set_mouse_look_handler(experimental_camera, experimental_mouse_apply);
+    int back = NK_HOST_KEY_NONE, confirm = NK_HOST_KEY_NONE;
+    if (experimental_menu_key_values(&back, &confirm) &&
+        nk_host_key_name(back) && nk_host_key_name(confirm))
+        sdl3vk_set_menu_keys(back, confirm, experimental_menu_keys);
+}
+#endif
+
+#ifndef SR_SDL3VK
+uint32_t sr_driver_host_value(const char *handler, uint32_t address,
+                              uint32_t value, uint32_t object, uint32_t aux) {
+    (void)handler;
+    (void)address;
+    (void)object;
+    (void)aux;
+    return value;
+}
+#endif
 
 /* The window's overlay callbacks join once gui_init has a presenter that can draw it. */
 static SrPauseHost s_driver_pause_host = {
@@ -664,6 +882,9 @@ int driver_main(int argc, char **argv) {
 int main(int argc, char **argv) {
 #endif
     uint32_t entry;
+#ifdef SR_SDL3VK
+    uint32_t image_base = 0;
+#endif
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
@@ -804,11 +1025,15 @@ int main(int argc, char **argv) {
         base = SR_PHYS(base);
         uint8_t *img = read_program_file(argv[2], &len, &base);
 #endif
+#ifdef SR_SDL3VK
+        image_base = base;
+#endif
         ref_trace = argv[5];
         out = argv[6];
 #ifndef SR_LITE_COMPACT_MEMORY
         if (len > 0xFFFFFFFFu || !sr_guest_span_writable(base, (uint32_t)len)) {
-            fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%zx\n", base, (size_t)len);
+            fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%llx\n",
+                    base, (unsigned long long)len);
             free(img);
             exit(2);
         }
@@ -855,6 +1080,9 @@ have_image:;
 
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
+#ifdef SR_SDL3VK
+    driver_load_experimental_package(image_base);
+#endif
     fprintf(stderr, "sr_register_all() returned\n");
     sr_driver_boot_event("BOOT_EVENT phase=runtime_registered entry=0x%08x", entry);
     /* "none" as the out path disables tracing -- much faster for HLE bring-up, where the goal

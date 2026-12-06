@@ -316,6 +316,9 @@ static int write_launch_environment_probe(void) {
     const char *disc_id = getenv("SR_DISC_ID");
     const char *ui_root = getenv("SR_UI_ROOT");
     const char *experimental_60hz = getenv("SR_EXPERIMENTAL_60HZ");
+    const char *experimental_package = getenv("SR_EXPERIMENTAL_PACKAGE");
+    const char *experimental_pin = getenv("SR_EXPERIMENTAL_PIN");
+    const char *experimental_fov = getenv("SR_EXPERIMENTAL_FOV");
     const char *developer_mode = getenv("SR_DEVELOPER_MODE");
     const char *reduce_motion = getenv("SR_REDUCE_MOTION");
     const char *ace = getenv("SR_ACE");
@@ -360,6 +363,9 @@ static int write_launch_environment_probe(void) {
                      "SR_DISC_ID=%s\n"
                      "SR_UI_ROOT=%s\n"
                      "SR_EXPERIMENTAL_60HZ=%s\n"
+                     "SR_EXPERIMENTAL_PACKAGE=%s\n"
+                     "SR_EXPERIMENTAL_PIN=%s\n"
+                     "SR_EXPERIMENTAL_FOV=%s\n"
                      "SR_DEVELOPER_MODE=%s\n"
                      "SR_REDUCE_MOTION=%s\n"
                      "SR_ACE=%s\n"
@@ -401,6 +407,9 @@ static int write_launch_environment_probe(void) {
                      disc_id ? disc_id : "<unset>",
                      ui_root ? ui_root : "<unset>",
                      experimental_60hz ? experimental_60hz : "<unset>",
+                     experimental_package ? experimental_package : "<unset>",
+                     experimental_pin ? experimental_pin : "<unset>",
+                     experimental_fov ? experimental_fov : "<unset>",
                      developer_mode ? developer_mode : "<unset>",
                      reduce_motion ? reduce_motion : "<unset>",
                      ace ? ace : "<unset>",
@@ -600,6 +609,16 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_60hz;
     char *old_60hz = capture_environment_value("SR_EXPERIMENTAL_60HZ", &had_60hz);
     set_environment_value("SR_EXPERIMENTAL_60HZ", "1");
+    bool had_experimental_package, had_experimental_pin, had_experimental_fov;
+    char *old_experimental_package = capture_environment_value(
+        "SR_EXPERIMENTAL_PACKAGE", &had_experimental_package);
+    char *old_experimental_pin = capture_environment_value(
+        "SR_EXPERIMENTAL_PIN", &had_experimental_pin);
+    char *old_experimental_fov = capture_environment_value(
+        "SR_EXPERIMENTAL_FOV", &had_experimental_fov);
+    set_environment_value("SR_EXPERIMENTAL_PACKAGE", "poisoned-package.json");
+    set_environment_value("SR_EXPERIMENTAL_PIN", "poisoned-pin");
+    set_environment_value("SR_EXPERIMENTAL_FOV", "120");
     /* Nor an inherited developer mode (#314): the launcher's setting decides. */
     bool had_developer;
     char *old_developer = capture_environment_value("SR_DEVELOPER_MODE", &had_developer);
@@ -883,6 +902,11 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* A normal launch clears SR_NOVBPACE from the child environment even if set in parent */
     assert(strstr(observed, "SR_NOVBPACE=<unset>\n") != NULL);
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=0\n") != NULL);
+    assert(strstr(observed, "SR_EXPERIMENTAL_PACKAGE=\n") != NULL);
+    assert(strstr(observed, "SR_EXPERIMENTAL_PIN=\n") != NULL);
+    assert(strstr(observed, "SR_EXPERIMENTAL_FOV=\n") != NULL);
+    assert(strstr(observed, "poisoned-package.json") == NULL);
+    assert(strstr(observed, "poisoned-pin") == NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=0\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=system\n") != NULL);
     assert(strcmp(session.config.nickname, NK_NICKNAME_DEFAULT) == 0);
@@ -1724,6 +1748,12 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_ACE_REPORT", old_ace_report, had_ace_report);
     free(old_ace_report);
     restore_environment_value("SR_EXPERIMENTAL_60HZ", old_60hz, had_60hz);
+    restore_environment_value("SR_EXPERIMENTAL_PACKAGE", old_experimental_package,
+                              had_experimental_package);
+    restore_environment_value("SR_EXPERIMENTAL_PIN", old_experimental_pin,
+                              had_experimental_pin);
+    restore_environment_value("SR_EXPERIMENTAL_FOV", old_experimental_fov,
+                              had_experimental_fov);
     restore_environment_value("SR_REDUCE_MOTION", old_reduce_motion, had_reduce_motion);
     free(old_reduce_motion);
     free(old_60hz);
