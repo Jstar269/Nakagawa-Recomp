@@ -123,9 +123,12 @@ flow exits are reported as excluded and keep the result `PARTIAL`, while an
 ordinary unexplained stack delta reports `FAILED`. An unobserved workload reports
 `NOT_OBSERVED`; a balanced workload that misses generated callable entries reports
 `PARTIAL` with `unobserved=N`, so `COMPLETE` requires observing every expected entry.
-A callable body that loads `$sp` owns its exit `$sp`, so the census leaves it unwrapped:
-it is not an expected entry, and the report counts it as `unwrapped=N`, which also keeps
-the result `PARTIAL`.
+A callable body that loads `$sp`, or writes it from two registers (#3576, as in
+`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write), owns its exit `$sp`,
+so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
+`unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
+(`addu sp, sp, reg`) keeps the run-time verdict described under tail transfers, so its tail
+transfers still carry the restore of an alloca by a negative size.
 These diagnostics are source-owned runtime evidence and make no physical PSP
 correctness claim. The cosimulation harness classifies its source-owned
 `spleak` cell as a positive control and passes only when that cell is the sole observed
@@ -788,7 +791,13 @@ restore (#1935). A body whose `$sp` load left its frame, a context switch or a l
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
 bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
 above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. Once a restore is
+alloca free in a piece keeps the restore of the body that handed it the frame. A write of `$sp`
+from two other registers gets the same verdict as a load. A write that moves `$sp` by a
+register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
+body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
+bound is where it landed; a move down is an alloca by a negative size and keeps the restore.
+An alloca's `subu sp, sp, v0` is not checked: it is an ordinary frame adjustment and keeps the
+restore. Once a restore is
 void, the first restore recorded after the release is the chain's. A body that leaves that way by
 returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
 for the enclosing drain and for an interpreted caller's continuation.
