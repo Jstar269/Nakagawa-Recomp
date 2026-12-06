@@ -2829,18 +2829,30 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # 6. Nothing this route did reached a repository-tracked file.
         self.assertEqual(tracked_status(), before)
 
-        # The same finite source-owned fixture exits after FRAMES presents.
-        # Asking for one more must fail as an early guest exit, never become a
-        # success merely because the child happened to return code zero.
+        # The first flip activates scanout. Each later frame writes PIXELS words
+        # and flips once. Even a static-scanout present after every pixel store
+        # cannot reach one more than all those stores and all FRAMES flips.
+        requested_frames = (FRAMES - 1) * display_smoke_generator.PIXELS + FRAMES + 1
         short = self.run_launch(
             self.sandbox / "short-acceptance-perf.csv",
-            accept_presented_frames=FRAMES + 1,
+            accept_presented_frames=requested_frames,
         )
         short_output = short.stdout + short.stderr
         self.assertEqual(short.returncode, 8,
                          short_output[-4000:])
-        self.assertIn("HEADLESS_ACCEPTANCE status=FAIL", short_output)
-        self.assertIn("reason=checkpoint_not_reached", short_output)
+        # The line names the count the caller asked for as requested, never as
+        # frames the child presented (#3357). Exit 44 is the runtime's
+        # NK_LAUNCH_EXIT_ACCEPTANCE_NOT_REACHED (src/core/nk_launch.h).
+        self.assertIn(
+            "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
+            f"child_exit=44 requested_presented_frames={requested_frames}\n",
+            short.stderr)
+        events = "\n".join(path.read_text(encoding="utf-8") for path in self.player_boot_event_files())
+        actual = re.search(r"^BOOT_EVENT phase=headless_acceptance status=FAIL "
+                           r"reason=checkpoint_not_reached presented_frames=(\d+)\b", events, re.MULTILINE)
+        self.assertIsNotNone(actual, "expected the short run's actual present count")
+        assert actual is not None
+        self.assertLess(int(actual[1]), requested_frames)
         self.assertNotIn("HEADLESS_ACCEPTANCE status=PASS", short_output)
         self.assertEqual(tracked_status(), before)
 
