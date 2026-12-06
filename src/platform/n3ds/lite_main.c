@@ -20,7 +20,11 @@
 uint32_t __stacksize__ = SR_LITE_MAIN_STACK_BYTES;
 
 static NkLiteFrameLog frame_log;
-static uint64_t boot_tick, total_present_ticks;
+static NkLiteFrameTotals frame_totals;
+static NkLiteQueuedFrame queued_frame;
+static atomic_uint top_vblanks;
+static uint32_t display_suspend;
+static uint64_t boot_tick, total_present_ticks, frames_queued;
 static NkLiteExit outcome;
 static int result = EXIT_FAILURE;
 static int mounted, log_open;
@@ -30,9 +34,33 @@ void nk_lite_exit_reason(const char *reason, int failure) {
     nk_lite_remember_exit(&outcome, reason, failure);
 }
 
-void nk_lite_frame_presented(uint64_t start, uint64_t end) {
-    total_present_ticks += end - start;
-    nk_lite_log_present(&frame_log, stderr, SYSCLOCK_ARM11, start, end);
+/* libctru calls this after receiving a top-screen VBlank event. */
+void nk_lite_vblank(void *arg);
+void nk_lite_vblank(void *arg) {
+    (void)arg;
+    atomic_fetch_add_explicit(&top_vblanks, 1, memory_order_relaxed);
+}
+
+void nk_lite_suspend(void);
+void nk_lite_suspend(void) { ++display_suspend; }
+
+void nk_lite_display_waited(uint64_t ticks) { frame_totals.present_wait_ticks += ticks; }
+
+void nk_lite_frame_queued(uint64_t start, uint64_t end) {
+    ++frames_queued;
+    queued_frame = (NkLiteQueuedFrame){
+        .present_ticks = end - start,
+        .ge_calls = frame_log.ge_calls_returned,
+        .ge_ticks = frame_log.ge_total_ticks,
+        .time = frame_totals,
+    };
+}
+
+void nk_lite_frame_retired(void) {
+    total_present_ticks += queued_frame.present_ticks;
+    nk_lite_log_present(&frame_log, stderr, SYSCLOCK_ARM11, svcGetSystemTick(),
+                        atomic_load_explicit(&top_vblanks, memory_order_relaxed),
+                        display_suspend, &queued_frame);
 }
 
 /* The HLE gives the GE the list until END, a stall or preemption. Time each
@@ -58,6 +86,10 @@ static void finish_log(void) {
         log_open = 0;
         const uint64_t elapsed = svcGetSystemTick() - boot_tick;
         nk_lite_log_tail(&frame_log, stderr, SYSCLOCK_ARM11);
+        fprintf(stderr, "LITE_PRESENT_COUNTS accepted=%" PRIu64 " completed=%" PRIu64
+                " unconfirmed=%" PRIu64 "\n",
+                frames_queued, frame_log.frames, frames_queued - frame_log.frames);
+        nk_lite_hid_report();
         fprintf(stderr, "LITE_HLE_AT_EXIT current_uid=0x%08" PRIx32
                 " last_dispatched_nid=0x%08" PRIx32 " import_active=%d active_nid=0x%08" PRIx32 "\n",
                 sched_current_uid(), sr_last_nid, sr_import_active, sr_import_active ? sr_import_nid : 0u);

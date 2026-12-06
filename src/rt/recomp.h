@@ -2976,6 +2976,12 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+/* Exact software scanout observation within the current VBLANK service batch. */
+int      sched_scanout_batch_clean(void);
+void     sched_scanout_mark_clean(void);
+void     sched_scanout_invalidate(void);
+#endif
 /* The buttons of the newest pad sample (hle_input.c): the state latched at the last VBLANK,
  * which every sample the guest reads until the next one carries, unless late pad sampling
  * (ace.h, pad=late) has refreshed that sample since (ctrl_refresh_newest). The cheats read it at

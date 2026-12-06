@@ -158,11 +158,20 @@ The PC scaler, button mapping and frame-log tests run with `python3 -m unittest 
 The target checks the application memory budget before creating `gu-cube.3dsx`. Copy that
 file and `gu-cube.smdh` from `build/lite-3ds/cube/` to `sdmc:/3ds/gu-cube/` and
 start the application in Homebrew Launcher on a New 3DS. START+SELECT requests exit.
+The display journal separates swaps the presenter queues from swaps it observes GSP complete.
+`LITE_SCANOUT accepted=1` samples the queued picture. Frame intervals and `LITE_EXIT frames`
+count swaps once the pending flag clears. `LITE_PRESENT_COUNTS` also names accepted swaps whose
+completion was unconfirmed at exit. The interval uses the time the application observed
+completion. It does not measure when a pixel became visible on the physical display.
+
 The physical B/A/Y/X buttons map to PSP Cross/Circle/Square/Triangle. The circle pad
 drives the PSP analog stick. Audio uses the existing null output.
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
-available memory and records interval and presentation times every 60 presented frames.
+available memory and writes frame windows and first-seen HID inputs on exit. Each window
+covers up to 60 observed completions, separating presentation work from any deferred
+display VBlank wait (`wait_avg_ms`). The `vb*` counts use top-screen GSP events between
+completion observations and flag intervals spanning APT suspend separately.
 The exit record includes the frame total, reason and observed stack use. Return the log
 to qualify the device run.
 
