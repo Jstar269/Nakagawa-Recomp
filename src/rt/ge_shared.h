@@ -617,6 +617,7 @@ int       ge_twin_set_mode(int mode);
  * environment). The counts are PRIMs the backend drew and PRIMs ge.c found ineligible or the
  * backend declined, since the last reset. */
 void      ge_tnl_set_enabled(int on);
+int       ge_tnl_enabled(void);  /* the same resolved request used by the draw path */
 void      ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset);
 /* Why each of those `cpu` PRIMs kept ge.c's T&L: one count per reason. A PRIM is counted once,
  * under the first reason ge.c finds: the draw's state in enum order up to LIGHT_RANGE, then

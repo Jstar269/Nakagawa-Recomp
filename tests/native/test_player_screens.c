@@ -245,14 +245,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      "RETRY PACKAGE CHECK", "◆", 0xC29AF4FFu,
@@ -260,35 +260,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      "BUILD PACKAGE", "?", 0xC29AF4FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      "Player launch stops at the package boundary.", "", NULL, "",
      "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL}
+     NULL, NULL}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -300,28 +300,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL}
+     NULL, NULL}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -332,14 +332,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL},
+     NULL, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL}
+     NULL, NULL}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -8350,6 +8350,103 @@ static bool draw_text_of(const NkUiDrawList *draw, NkUiId id, char *out, size_t 
     return found;
 }
 
+/* #2151: the library's actual cards draw the runtime facts without replacing package status.
+   The state tests cover event-to-text; these exercise that text's wrapping and scrolling on
+   both ordinary cards and the separate demo cards, including CPU plus missing features. */
+static void test_library_render_notices(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char *const notices[] = {
+        "Graphics features unavailable: anisotropic filtering, fragment storage.",
+        "Vulkan is running on the CPU.",
+        "Vulkan is running on the CPU. Graphics features unavailable: "
+        "anisotropic filtering, fragment storage."
+    };
+    static const int text_sizes[] = {100, 150};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        for (int demo = 0; demo < 2; ++demo) {
+            for (size_t n = 0u; n < sizeof(notices) / sizeof(notices[0]); ++n) {
+                NkUiConfig config;
+                NkUiTextBackend text = screen_test_text_backend();
+                NkUiViewport viewport = {960, 800, 1.0f, 0, 100, 1280.0f, 720.0f};
+                PlayerUiTitle titles[4];
+                PlayerUiLibraryModel model;
+                const NkUiDrawList *draw = NULL;
+                size_t index = demo ? 0u : 3u;  /* a lower grid row, or a demo before another */
+                NkUiId card = PLAYER_UI_ID_LIBRARY_ITEM(index);
+                NkUiId note_id = nk_ui_child_id(card, demo ? 6u : 14u);
+                NkUiRect card_rect = {0}, note_rect = {0}, body_rect = {0};
+                char shown[256], status[96];
+                memset(&config, 0, sizeof(config));
+                config.host = NK_UI_HOST_LAUNCHER;
+                config.text = &text;
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "create a library render-notice context");
+                if (!ui) continue;
+                viewport.text_size_pct = text_sizes[t];
+                nk_ui_set_viewport(ui, &viewport);
+                for (size_t i = 0u; i < 4u; ++i) {
+                    titles[i] = k_titles[i];
+                    titles[i].library_status = "Ready";
+                    titles[i].status_marker = NULL;
+                }
+                titles[index].render_notice = notices[n];
+                if (demo) titles[0].is_demo = titles[3].is_demo = true;
+                memset(&model, 0, sizeof(model));
+                model.titles = titles;
+                model.title_count = 4u;
+                model.logical_width = 960.0f;
+                model.logical_height = 800.0f;
+                (void)player_ui_library_page_size_at(960.0f, 800.0f,
+                    (float)text_sizes[t] / 100.0f, false, demo ? 2u : 0u, &model.columns);
+                model.page_size = 4u;
+                (void)library_frame_dump(ui, &model, NULL);
+                nk_ui_focus(ui, card);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_library(ui, &model);
+                    draw = end_frame(ui);
+                }
+                bool dumped = draw != NULL && g_ended_ok &&
+                    dump_frame(ui, dump, sizeof(dump)) < sizeof(dump);
+                CHECK(dumped &&
+                          draw_text_of(draw, note_id, shown, sizeof(shown)) &&
+                          dump_says(dump, notices[n]),
+                      "the library card draws all missing-feature and CPU words");
+                CHECK(draw_text_of(draw, nk_ui_child_id(card, demo ? 5u : 8u),
+                                   status, sizeof(status)) && strstr(status, "READY") != NULL,
+                      "a render notice keeps the card's package status");
+                CHECK(nk_ui_element_rect(ui, card, &card_rect) &&
+                          nk_ui_element_rect(ui, note_id, &note_rect) &&
+                          nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
+                                              &body_rect) &&
+                          rect_inside(note_rect, card_rect) && rect_inside(note_rect, body_rect),
+                      "focus brings the whole wrapped render note inside its card and scrolling body");
+                for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                    const NkUiDrawCmd *cmd = &draw->cmd[i];
+                    if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != note_id) continue;
+                    CHECK(cmd->clip[0] <= cmd->bounds[0] && cmd->clip[1] <= cmd->bounds[1] &&
+                              cmd->clip[2] >= cmd->bounds[2] && cmd->clip[3] >= cmd->bounds[3],
+                          "the render note's text runs are not clipped");
+                }
+                if (demo && model.columns == 2u) {
+                    NkUiRect next;
+                    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(3u), &next) &&
+                              next.y >= card_rect.y + card_rect.h,
+                          "a taller demo notice does not overlap the next demo row");
+                }
+                titles[index].render_notice = NULL;
+                (void)library_frame_dump(ui, &model, NULL);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_library(ui, &model);
+                draw = end_frame(ui);
+                CHECK(draw != NULL && !draw_text_of(draw, note_id, shown, sizeof(shown)),
+                      "hiding or clearing the render notice removes its card text");
+                nk_ui_destroy(ui);
+            }
+        }
+    }
+}
+
 /* The text run drawn whose text starts with `prefix`; NULL where none is. */
 static const NkUiDrawCmd *draw_run_starting(const NkUiDrawList *draw, const char *prefix) {
     const size_t length = strlen(prefix);
@@ -13157,6 +13254,7 @@ int main(int argc, char **argv) {
     test_library_touch_prompts();
     test_build_bar_shows_compiled_parts();
     test_library_demos();
+    test_library_render_notices();
     test_library_centres_in_a_wide_window();
     test_library_sort_button();
     test_library_find_box();

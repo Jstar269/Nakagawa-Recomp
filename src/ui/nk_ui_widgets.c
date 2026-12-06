@@ -694,6 +694,11 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
             }
             nk_ui_end_container(ui);
         }
+        if (spec->note != NULL && spec->note[0] != '\0') {
+            NkUiTextStyle note = nk_ui_type(NK_UI_TYPE_CAPTION, theme->accent_dark);
+            note.wrap = true;
+            nk_ui_text(ui, nk_ui_child_id(id, 14u), spec->note, &note);
+        }
         nk_ui_end_container(ui);
     }
     nk_ui_end_container(ui);
