@@ -626,6 +626,8 @@ class AndroidAppContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
             work = Path(tmp)
             program = self._build_title_shim(work)
+            # The thread-stack stub adds a pair of markers around the empty exit-handler list.
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
             cases = {
                 "unset": ({}, None, "ge=1 "),
                 "process-zero": ({"SR_GPU_GE": "0"}, None, "ge=0 "),
@@ -646,7 +648,8 @@ class AndroidAppContractTests(unittest.TestCase):
                     ran = subprocess.run([str(program), "gpu-ge"], env=env, check=False, timeout=60)
                     self.assertEqual(ran.returncode, 8)
                     traced = (work / f"trace-{name}").read_text(encoding="utf-8")
-                    self.assertEqual(traced.replace("import ", "").replace("shutdown(no-exit-file) ", ""), trace)
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
     def test_the_title_applies_the_launchers_variables_first(self) -> None:
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
