@@ -17187,6 +17187,13 @@ static void test_font_remove_during_import(void *ctx) {
     probe->removed = nk_font_remove_imports(probe->root, remove, probe->message, sizeof(probe->message));
 }
 
+static void test_font_block_manifest_stage(const char *path, void *ctx) {
+    char *blocked = ctx;
+    int length = snprintf(blocked, NK_MAX_PATH * 2, "%s", path);
+    assert(length > 0 && (size_t)length < NK_MAX_PATH * 2u);
+    assert(nk_platform_mkdir_p(blocked));
+}
+
 static void test_content_uri_font_transaction(void) {
     char folder[NK_MAX_PATH], file[NK_MAX_PATH], error[256];
     const char *root = native_test_get_root();
@@ -19761,29 +19768,30 @@ int main(int argc, char **argv) {
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_MISSING);
         }
 
-        /* 14i: the manifest's staging name is blocked, so the rewrite fails after the Latin file
-           is gone. The call reports that the manifest could not be rewritten, and the manifest
-           still lists Latin until a later call drops the entry. */
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        /* 14i: obstruct the new transaction's staging path. The rewrite fails after the Latin
+           file is gone, and the manifest still lists Latin until a later call drops the entry. */
         {
             const bool remove_latin[NK_FONT_SLOT_COUNT] = { false, true, false };
-            int rc;
+            char blocked[NK_MAX_PATH * 2] = "";
             memset(&result, 0, sizeof(result));
             assert(nk_font_import_folder(font_root, source_dir, no_choice, &result, err, sizeof(err)));
             assert(result.imported_count == 3);
-            snprintf(path, sizeof(path), "%s%cfonts%cv2%cmanifest.json.tmp", font_root, sep, sep, sep);
-            assert(nk_platform_mkdir_p(path));
-            rc = nk_font_remove_imports(font_root, remove_latin, err, sizeof(err));
+            nk_font_test_on_manifest_stage(test_font_block_manifest_stage, blocked);
+            int rc = nk_font_remove_imports(font_root, remove_latin, err, sizeof(err));
+            nk_font_test_on_manifest_stage(NULL, NULL);
             assert(rc == -1);
+            assert(nk_platform_dir_exists(blocked));
             assert(strstr(err, "the font manifest could not be rewritten") != NULL);
             snprintf(path, sizeof(path), "%s%cfonts%cv2%cnkltn.pgf", font_root, sep, sep, sep);
             assert(!nk_platform_file_exists(path));
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_INVALID);
             assert(strstr(msg, "Latin") != NULL);
-            snprintf(path, sizeof(path), "%s%cfonts%cv2%cmanifest.json.tmp", font_root, sep, sep, sep);
-            assert(test_remove_tree(path));
+            assert(test_remove_tree(blocked));
             assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == 2);
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_MISSING);
         }
+#endif
 
         /* 14j: the Latin file's target is blocked, so the commit stops after the Japanese file is
            renamed into place. The manifest still names the Japanese file it now holds (the cache

@@ -254,6 +254,8 @@ bool nk_font_import_named_file(const char *user_data_root, const char *folder, c
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Observe the import with its manifest snapshot and transaction lock held. */
 void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx);
+/* Observe the selected staging path before it is opened for exclusive creation. */
+void nk_font_test_on_manifest_stage(void (*hook)(const char *, void *), void *ctx);
 #endif
 int nk_font_remove_imports(const char *user_data_root,
                            const bool remove[NK_FONT_SLOT_COUNT],

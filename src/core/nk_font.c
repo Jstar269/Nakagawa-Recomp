@@ -1069,6 +1069,16 @@ static bool font_write_bytes(const char *path, const uint8_t *bytes, size_t leng
     return ok;
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static void (*s_font_manifest_stage)(const char *, void *);
+static void *s_font_manifest_stage_ctx;
+
+void nk_font_test_on_manifest_stage(void (*hook)(const char *, void *), void *ctx) {
+    s_font_manifest_stage = hook;
+    s_font_manifest_stage_ctx = ctx;
+}
+#endif
+
 /* Write the manifest for the slots marked present. An empty manifest is not written. */
 static bool font_write_manifest(const char *cache_dir, const FontManifest *manifest) {
     char path[NK_MAX_PATH * 2];
@@ -1118,6 +1128,9 @@ static bool font_write_manifest(const char *cache_dir, const FontManifest *manif
     if (!nk_platform_random_bytes(&nonce, sizeof(nonce))) return false;
     int n = snprintf(tmp, sizeof(tmp), "%s.%016llx.tmp", path, (unsigned long long)nonce);
     if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    if (s_font_manifest_stage) s_font_manifest_stage(tmp, s_font_manifest_stage_ctx);
+#endif
     FILE *f = nk_fopen_utf8(tmp, "wbx");
     if (!f) return false;
     bool written = fwrite(text, 1u, used, f) == used && nk_platform_sync_file(f);
