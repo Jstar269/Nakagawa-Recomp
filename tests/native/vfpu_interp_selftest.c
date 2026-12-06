@@ -115,8 +115,18 @@ int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
 int g_sr_last_writer_enabled = 0;
+static struct { uint32_t address, width, value, pc; } memory_writes[16];
+static unsigned memory_write_count;
+
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
-    (void)addr; (void)width; (void)val; (void)pc;
+    if (g_sr_last_writer_enabled &&
+        memory_write_count < sizeof memory_writes / sizeof memory_writes[0]) {
+        memory_writes[memory_write_count].address = addr;
+        memory_writes[memory_write_count].width = width;
+        memory_writes[memory_write_count].value = val;
+        memory_writes[memory_write_count].pc = pc;
+        memory_write_count++;
+    }
 }
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
@@ -288,6 +298,110 @@ static int check_quad_wb_measured(void) {
               MEM_R32(base + 32u) == 0xc0de0200u && MEM_R32(base + 60u) == 0xc0de0303u,
               "a run of sv.q wb stores each quad at its own offset");
     }
+    return bad;
+}
+
+static int check_generated_vfpu_memory(void) {
+    const uint32_t base = 0x08001000u;
+    /* The scalar trace field cannot describe partial quads. The write observer
+     * records each committed word, including the left store below its EA. */
+    static const struct { unsigned instruction, offset; uint32_t value; } expected[] = {
+        {2, 4, 0xc0c00016u},
+        {4, 32, 0xdead0010u}, {4, 36, 0xdead0014u}, {4, 40, 0xdead0018u}, {4, 44, 0xdead001cu},
+        {5, 52, 0xc0c00033u}, {5, 48, 0xc0c00032u},
+        {6, 68, 0xc0c00030u}, {6, 72, 0xc0c00031u}, {6, 76, 0xc0c00032u},
+    };
+    int bad = 0;
+    for (unsigned lane = 0; lane < 3; lane++) {
+        CpuState s;
+        setup_state(&s);
+        s.r[4] = base;
+        s.r[5] = base + 16u;
+        for (unsigned i = 0; i < 128; i++) s.vi[i] = 0xc0c00000u | i;
+        for (unsigned i = 0; i <= 84; i += 4) MEM_W32(base + i, 0xdead0000u | i);
+
+        sr_cpu_lle_set_enabled(lane != 0);
+        memory_write_count = 0;
+        g_sr_last_writer_enabled = 1;
+        if (lane == 0) {
+            generated_vfpu_memory_default(&s);
+        } else if (lane == 1) {
+            generated_vfpu_memory_lle(&s);
+        } else {
+            for (unsigned i = 0;
+                 i < sizeof generated_vfpu_memory_words / sizeof generated_vfpu_memory_words[0]; i++) {
+                const uint32_t word = generated_vfpu_memory_words[i];
+                const unsigned kind = (word >> 26) >= 0x3au ? SR_VFPU_STATE : SR_VFPU_COMPUTE;
+                s.pc = GENERATED_VFPU_MEMORY_PC + 4u * i;
+                CHECKB(bad, (unsigned)sr_vfpu_interp(&s, word) == kind, "VFPU memory operation executes");
+            }
+        }
+        g_sr_last_writer_enabled = 0;
+        sr_cpu_lle_set_enabled(0);
+
+        const unsigned count = sizeof expected / sizeof expected[0];
+        CHECKB(bad, memory_write_count == count, "VFPU includes only the actual store words");
+        for (unsigned i = 0; i < count && i < memory_write_count; i++) {
+            CHECKB(bad, memory_writes[i].pc == GENERATED_VFPU_MEMORY_PC + 4u * expected[i].instruction &&
+                   memory_writes[i].address == base + expected[i].offset &&
+                   memory_writes[i].width == 4u && memory_writes[i].value == expected[i].value,
+                   "VFPU ordered write event");
+        }
+        for (unsigned offset = 0; offset <= 84; offset += 4) {
+            uint32_t want = 0xdead0000u | offset;
+            for (unsigned i = 0; i < count; i++)
+                if (expected[i].offset == offset) want = expected[i].value;
+            CHECKB(bad, MEM_R32(base + offset) == want, "VFPU memory word or untouched neighbor");
+        }
+        CHECKB(bad, s.vi[9] == 0xdead000cu, "lv.s split register and positive offset");
+        CHECKB(bad, s.vi[13] == 0xdead000cu, "lv.s split register and negative offset");
+        for (unsigned i = 0; i < 4; i++) {
+            CHECKB(bad, s.vi[17u + 4u * i] == 0xdead0010u + 4u * i, "lv.q transposed displaced lane");
+            CHECKB(bad, s.vi[32u + i] == (i < 3 ? 0xc0c00030u + i : 0xc0c00023u),
+                   "lvr.q changes only the three active lanes");
+        }
+    }
+    return bad;
+}
+
+static int check_generated_svq_alignment(void) {
+    /* PSP-A3-13: even a word-aligned sv.q at +8 traps with AdES and no writes.
+     * Both the alignment helper and the interpreter fallback are linked here. */
+    const uint32_t base = 0x08001000u;
+    const uint32_t vector = 0x80000180u;
+    int bad = 0;
+    sr_exec_span_reset();
+    CHECKB(bad, sr_exec_span_register(vector, vector + 4u), "SV.Q exception vector is owned");
+    sr_cpu_lle_set_enabled(1);
+    for (unsigned skew = 0; skew <= 8u; skew += 8u) {
+        CpuState s;
+        setup_state(&s);
+        s.r[5] = base + skew;
+        for (unsigned i = 0; i < 6; i++) MEM_W32(base + 4u * i, 0xdead0000u + i);
+        for (unsigned i = 0; i < 4; i++) s.vi[20u + i] = 0xface0000u + i;
+        memory_write_count = 0;
+        g_sr_last_writer_enabled = 1;
+        generated_vfpu_svq_guard(&s);
+        g_sr_last_writer_enabled = 0;
+        if (skew) {
+            CHECKB(bad, s.flow_kind == SR_FLOW_EXCEPTION && s.flow_target == vector &&
+                   ((s.cop0[SR_CP0_CAUSE] >> 2) & 31u) == SR_EXC_ADES &&
+                   s.cop0[SR_CP0_EPC] == GENERATED_VFPU_GUARD_PC &&
+                   s.cop0[SR_CP0_BADVADDR] == base + skew && s.r[7] == 0u,
+                   "generated misaligned sv.q traps before its successor");
+            CHECKB(bad, memory_write_count == 0, "misaligned sv.q commits no writes");
+        } else {
+            CHECKB(bad, s.flow_kind == SR_FLOW_NONE && s.r[7] == 1u,
+                   "generated aligned sv.q completes");
+            CHECKB(bad, memory_write_count == 4, "aligned sv.q commits four words");
+        }
+        for (unsigned i = 0; i < 6; i++) {
+            const uint32_t expected = (skew == 0u && i < 4 ? 0xface0000u : 0xdead0000u) + i;
+            CHECKB(bad, MEM_R32(base + 4u * i) == expected, "sv.q span and neighbors");
+        }
+    }
+    sr_cpu_lle_set_enabled(0);
+    sr_exec_span_reset();
     return bad;
 }
 
@@ -616,6 +730,23 @@ static int check_overlap_diff(void) {
         }
         sr_vfpu_thread_ctrl_init(&s0); /* identity prefixes, thread-entry RCX0-7 */
         s0.vfpuCtrl[3] = 0u;
+        if (strcmp(name, "vcmovt-p-cc5-set") == 0) {
+            s0.vfpuCtrl[3] = 0x20u;
+        } else if (strcmp(name, "vcmovt-p-cc5-clear") == 0) {
+            s0.vfpuCtrl[3] = 0x02u;  /* bit 1 deliberately disagrees with bit 5 */
+        } else if (strcmp(name, "vrot-p-transposed-sine-alias") == 0) {
+            /* The second active lane is the aliased sine source. At 0.25,
+             * sin(angle) and cos(angle) differ, so index 0 cannot stand in. */
+            s0.v[20] = 0.25f;
+        } else if (strcmp(name, "vmscl-p-last-row-prefix") == 0 ||
+                   strcmp(name, "vmmov-p-last-row-prefix") == 0 ||
+                   strcmp(name, "vzero-q-masked") == 0 || strcmp(name, "vone-q-masked") == 0) {
+            s0.vfpuCtrl[2] = 0x200u;  /* mask lane 1, with all other lanes writable */
+        } else if (strstr(name, "-s-scale7-positive") != NULL) {
+            s0.v[32] = 0.02734375f;  /* 128 * 0.02734375 = 3.5 */
+        } else if (strstr(name, "-s-scale7-negative") != NULL) {
+            s0.v[32] = -0.02734375f;
+        }
 
         s1 = s0;
         s2 = s0;
@@ -648,6 +779,45 @@ static int check_overlap_diff(void) {
             }
         }
         if (case_bad) bad = 1;
+    }
+    return bad;
+}
+
+static int find_overlap_diff_case(const char *name);
+
+static int check_integer_pack_generated(void) {
+    static const struct {
+        const char *name;
+        unsigned first;
+        unsigned count;
+        uint32_t result[2];
+    } cases[] = {
+        {"vi2c-q-byte-order", 12, 1, {0xfaab7812u}},
+        {"vi2us-q-clamp", 16, 2, {0xf1352468u, 0}},
+        {"vi2s-q-two-words", 16, 2, {0x789a1234u, 0xfabcabcdu}},
+    };
+    static const uint32_t words[] = {0x12345678u, 0x789abc31u, 0xabcdef42u, 0xfabc8152u};
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const int c = find_overlap_diff_case(cases[i].name);
+        CHECKB(bad, c >= 0, "integer pack case exists");
+        if (c < 0) continue;
+        CpuState aot, interp;
+        setup_identity_compute(&aot);
+        for (unsigned j = 0; j < 128; j++) aot.vi[j] = 0xa5a5a500u + j;
+        memcpy(&aot.vi[32], words, sizeof words);
+        interp = aot;
+        overlap_diff_run_codegen(&aot, c);
+        CHECKB(bad, sr_vfpu_interp(&interp, overlap_diff_cases[c].w) == SR_VFPU_COMPUTE,
+               "integer pack interpreter executes");
+        CHECKB(bad, memcmp(aot.vi, interp.vi, sizeof aot.vi) == 0,
+               cases[i].name);
+        const unsigned first = cases[i].first;
+        for (unsigned j = 0; j < 4; j++) {
+            const uint32_t expected = j < cases[i].count ? cases[i].result[j] :
+                                      0xa5a5a500u + first + j;
+            CHECKB(bad, aot.vi[first + j] == expected, cases[i].name);
+        }
     }
     return bad;
 }
@@ -790,8 +960,6 @@ static uint32_t vf2i(unsigned mode, unsigned scale) {
     return (0x34u << 26) | ((16u + (mode & 3u)) << 21) |
            ((scale & 31u) << 16) | 1u;
 }
-
-static int find_overlap_diff_case(const char *name);
 
 /* PSP-VFPU-CONVERT-001 (PSP-3000, 2026-11-08, issue #326, probe case vfpu-convert, vf2in/vf2iz/
  * vf2iu/vf2id.s at scale 0, both lanes): a denormal input of either sign converts as zero in all four modes,
@@ -4579,6 +4747,8 @@ int main(void) {
     bad |= check_vcmp_denormal_operands();
     bad |= check_vcmp_special_operands();
     bad |= check_quad_memops();
+    bad |= check_generated_vfpu_memory();
+    bad |= check_generated_svq_alignment();
     bad |= check_quad_wb_measured();
     bad |= check_vcrs_widths();
     bad |= check_vasin_measured_domain_words();
@@ -4591,6 +4761,7 @@ int main(void) {
     bad |= check_vrot_overlap();
     bad |= check_vhdp_vmscl_overlap();
     bad |= check_overlap_diff();
+    bad |= check_integer_pack_generated();
     bad |= check_vfpu3_compare_parity();
     bad |= check_vhdp_signed_zero_corpus();
     bad |= check_vf2i_conversions();

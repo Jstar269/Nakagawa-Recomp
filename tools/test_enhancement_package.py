@@ -9541,8 +9541,14 @@ class TestReplayAtOddUpdateCount(_SynthTimingElfFixture):
                 "    }\n"
                 "    if (visits) putchar('|');\n"
                 "}\n"
-                "int main(void) {\n"
+                "int main(int argc, char **argv) {\n"
+                "    (void)argv;\n"
                 "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
+                "    if (argc > 1) {\n"
+                "        site(s); site(s);  /* the first update is still zero */\n"
+                "        ++nk_enhancement_updates; site(s);\n"
+                "        return 0;\n"
+                "    }\n"
                 f"    segment(s, {self.REPLAY}u, 1);   /* the recording, from count 0 */\n"
                 "    segment(s, 7u, 0);   /* replay 1 starts after 19 updates */\n"
                 f"    segment(s, {self.REPLAY + 1}u, 1);   /* odd length: it ends on a stock call */\n"
@@ -9571,6 +9577,9 @@ class TestReplayAtOddUpdateCount(_SynthTimingElfFixture):
             even = "SAB" * (self.REPLAY // 2)
             odd = even + "S"
             self.assertEqual(out, "|".join([even, odd, odd, even]) + "|")
+
+            at_zero = _run([str(exe), "zero"], check=True, capture_output=True, text=True).stdout
+            self.assertEqual(at_zero, "SSAB")
 
 
 class TestExecutableReaderBounds(_SynthTimingElfFixture):
