@@ -39,6 +39,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -100,6 +101,12 @@ static void write_file(const char *path, const char *data) {
 /* Link-escape legs (review of #2426, N2/m1) this host could not run because it cannot make
    a folder link. Any such leg makes the run end in SKIP (exit 77), never a pass. */
 static int s_link_legs_not_run;
+
+/* Bring In legs this host could not run because a path they publish passes its file-path
+   limit (#3854): MAX_PATH on Windows without long paths, NK_MAX_PATH elsewhere. Each leg
+   first checks that Bring In names the limit (BRING_IN_PATH_TOO_LONG) and writes nothing;
+   any such leg makes the run end in SKIP (exit 77), never a pass. */
+static int s_path_limit_legs_not_run;
 
 /* A folder link at link_path leading to target: a symlink on POSIX, a junction (which needs
    no rights) on Windows. False where the host cannot make one. */
@@ -4131,6 +4138,71 @@ static bool memstick_bring_test_receipt(const char *name, bool is_dir, void *opa
     return true;
 }
 
+/* Whether a Bring In of the save `name` from `slot` fits this host's path limit, computed
+   here from the documented layout rather than asked of the code under test. The binding
+   paths are the deepest published file, <name>/<file>, at its destination (KEEP: Kept
+   copies/<slot>/Bring In/<64-hex generation>/PSP/SAVEDATA; otherwise the stick's
+   PSP/SAVEDATA) and the completion receipt <journal>/bring-in/<slot>/<64-hex>.json. Every
+   other path Bring In makes for these fixtures is shorter, and a folder it makes in place
+   sits at least 12 characters above the deepest file. *deepest is the longer of the two. */
+static bool memstick_bring_in_fits(const NkMemstickPaths *paths, const char *slot,
+                                   const char *name, const char *file, bool keep,
+                                   size_t *deepest) {
+    static const char generation[] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    const char sep = nk_platform_path_separator();
+    char folded[64], published[NK_MAX_PATH * 2], receipt[NK_MAX_PATH * 2];
+    size_t length = strlen(slot);
+    assert(length < sizeof(folded));
+    for (size_t i = 0; i <= length; ++i)
+        folded[i] = (char)tolower((unsigned char)slot[i]);
+    int a = keep
+        ? snprintf(published, sizeof(published), "%s%c%s%cBring In%c%s%cPSP%cSAVEDATA%c%s%c%s",
+                   paths->kept_copies, sep, slot, sep, sep, generation, sep, sep, sep, name,
+                   sep, file)
+        : snprintf(published, sizeof(published), "%s%cPSP%cSAVEDATA%c%s%c%s", paths->stick,
+                   sep, sep, sep, name, sep, file);
+    int b = snprintf(receipt, sizeof(receipt), "%s%cbring-in%c%s%c%s.json", paths->migration,
+                     sep, sep, folded, sep, generation);
+    assert(a > 0 && (size_t)a < sizeof(published) && b > 0 && (size_t)b < sizeof(receipt));
+    *deepest = strlen(published) > strlen(receipt) ? strlen(published) : strlen(receipt);
+    return strlen(published) < NK_MAX_PATH && strlen(receipt) < NK_MAX_PATH &&
+           !nk_platform_path_exceeds_limit(published, false) &&
+           !nk_platform_path_exceeds_limit(receipt, false);
+}
+
+/* The leg cannot run here: Bring In must name the limit, write nothing, and the run ends in
+   SKIP. `offer` is the offer the leg was about to bring in. */
+static void memstick_bring_in_skip_leg(const char *leg, const char *root, const char *slot,
+                                       const NkMemstickPaths *paths,
+                                       const NkMemstickPlanUnit *offer, size_t deepest) {
+    char journal[NK_MAX_PATH], folded[64], kept[NK_MAX_PATH], relative[NK_MAX_PATH];
+    size_t length = strlen(slot);
+    assert(length < sizeof(folded));
+    for (size_t i = 0; i <= length; ++i)
+        folded[i] = (char)tolower((unsigned char)slot[i]);
+    int written = snprintf(relative, sizeof(relative), "bring-in%c%s",
+                           nk_platform_path_separator(), folded);
+    assert(written > 0 && (size_t)written < sizeof(relative));
+    memstick_fixture_path(journal, paths->migration, relative);
+    written = snprintf(relative, sizeof(relative), "%s%cBring In", slot,
+                       nk_platform_path_separator());
+    assert(written > 0 && (size_t)written < sizeof(relative));
+    memstick_fixture_path(kept, paths->kept_copies, relative);
+    bool journal_before = nk_platform_path_missing(journal);
+    bool kept_before = nk_platform_path_missing(kept);
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in(root, slot, offer);
+    assert(got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+    assert(!strcmp(nk_memstick_bring_in_result_code(got), "BRING_IN_PATH_TOO_LONG"));
+    assert(nk_platform_path_missing(journal) == journal_before);
+    assert(nk_platform_path_missing(kept) == kept_before);
+    ++s_path_limit_legs_not_run;
+    printf("[LAUNCH_TEST] SKIP %s: its Bring In publishes a %lu-character path, past this "
+           "host's file-path limit; Bring In returned BRING_IN_PATH_TOO_LONG and wrote nothing "
+           "(#3854). Rerun with a shorter TEMP or TMPDIR to run it\n", leg,
+           (unsigned long)deepest);
+}
+
 static void test_memstick_bring_in(const char *base) {
     puts("[LAUNCH_TEST] READY Memory Stick Bring In preserves active progress and resumes");
     char root[NK_MAX_PATH], path[NK_MAX_PATH], journal[NK_MAX_PATH], receipt[NK_MAX_PATH];
@@ -4194,6 +4266,12 @@ static void test_memstick_bring_in(const char *base) {
     assert(nk_memstick_savedata_bring_in(root, slot, &stale) == NK_MEMSTICK_COLLISION_SOURCE_CHANGING);
     assert(nk_platform_path_missing(journal));
     memstick_bring_test_write(root, slot, "A-BOTH", "AOLD", "AM01");
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, slot, "A-BOTH", "PARAM.SFO", true, &deepest)) {
+        memstick_bring_in_skip_leg("memstick-bring-in", root, slot, &paths, &stale, deepest);
+        free(ready);
+        return;
+    }
     assert(nk_memstick_savedata_bring_in(root, slot, &stale) == NK_MEMSTICK_COLLISION_COPIED);
 
     BringInReceipts found = {0};
@@ -4266,6 +4344,115 @@ static void test_memstick_bring_in(const char *base) {
     free(ready);
 }
 
+/* #3854: a Bring In whose retained copy would pass this host's file-path limit is refused by
+   name, BRING_IN_PATH_TOO_LONG, before anything is written. It used to stop part-way with
+   BRING_IN_DESTINATION_CONFLICT when a folder of Kept copies/<slot>/Bring In/<generation>
+   could not be made, or to publish a copy whose files no later read could open. One
+   character shorter, the same Bring In completes. The saves folder is padded to a chosen
+   length; the limit is MAX_PATH on Windows without long paths and NK_MAX_PATH elsewhere. */
+static void memstick_bring_in_at_length(const char *base, const char *name, size_t length,
+                                        bool fits) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    memstick_fixture_path(root, base, name);
+    size_t used = strlen(root);
+    if (used + 2u > length) {
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP %s: the test folder is already %lu characters, so a %lu-character "
+               "saves folder cannot be built here (#3854). Rerun with a shorter TEMP or TMPDIR\n",
+               name, (unsigned long)used, (unsigned long)length);
+        return;
+    }
+    /* Pad with folders of at most 50 characters until the saves folder is `length` long. */
+    while (length - used > 61u) {
+        root[used++] = sep;
+        memset(root + used, 'p', 50u);
+        used += 50u;
+        root[used] = '\0';
+    }
+    root[used++] = sep;
+    memset(root + used, 'q', length - used);
+    used = length;
+    root[used] = '\0';
+    assert(strlen(root) == length);
+    assert(nk_platform_mkdir_p(root));
+
+    const char *slot = "TEST00003";
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_layout_paths(root, &paths));
+    memstick_bring_test_write(root, slot, "A-BOTH", "AOLD", "AM01");
+    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, "A-BOTH", "ANEW", "AM02");
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "A-BOTH") && offer.decision == NK_MEMSTICK_PLAN_KEEP);
+
+    NkMemstickCollisionResult got = nk_memstick_savedata_bring_in(root, slot, &offer);
+    int written;
+    if (!fits) {
+        if (got != NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
+            fprintf(stderr, "Bring In with a %lu-character saves folder: %s, expected "
+                    "BRING_IN_PATH_TOO_LONG\n", (unsigned long)length,
+                    nk_memstick_bring_in_result_code(got));
+        assert(got == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(got), "BRING_IN_PATH_TOO_LONG"));
+        assert(nk_platform_path_missing(paths.kept_copies));
+        memstick_fixture_path(path, paths.migration, "bring-in");
+        assert(nk_platform_path_missing(path));
+    } else {
+        if (got != NK_MEMSTICK_COLLISION_COPIED)
+            fprintf(stderr, "Bring In with a %lu-character saves folder: %s, expected %s\n",
+                    (unsigned long)length, nk_memstick_bring_in_result_code(got),
+                    nk_memstick_bring_in_result_code(NK_MEMSTICK_COLLISION_COPIED));
+        assert(got == NK_MEMSTICK_COLLISION_COPIED);
+        /* The deepest retained file reads back: the limit is the host's, not one of ours. */
+        char journal[NK_MAX_PATH], relative[NK_MAX_PATH];
+        BringInReceipts found = {0};
+        memstick_fixture_path(journal, paths.migration, "bring-in/test00003");
+        assert(nk_platform_list_dir(journal, memstick_bring_test_receipt, &found));
+        assert(found.count == 1u);
+        written = snprintf(relative, sizeof(relative),
+                           "TEST00003/Bring In/%.64s/PSP/SAVEDATA/A-BOTH/PARAM.SFO", found.first);
+        assert(written > 0 && (size_t)written < sizeof(relative));
+        memstick_fixture_path(path, paths.kept_copies, relative);
+        assert(strlen(path) == length + 126u);
+        assert_file_text(path, "AM01");
+        assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!offer.name[0]);
+    }
+    memstick_fixture_path(path, root, "TEST00003/PSP/SAVEDATA/A-BOTH/DATA.BIN");
+    assert_file_text(path, "AOLD");
+    written = snprintf(path, sizeof(path), "%s%cPSP%cSAVEDATA%cA-BOTH%cDATA.BIN", paths.stick,
+                       sep, sep, sep, sep);
+    assert(written > 0 && (size_t)written < sizeof(path));
+    assert_file_text(path, "ANEW");
+}
+
+static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
+    puts("[LAUNCH_TEST] Bring In names a retained copy past the path limit before writing (#3854)");
+    char probe[301];
+    memset(probe, 'a', 300u);
+    probe[300] = '\0';
+    /* The retained file <saves>/Kept copies/TEST00003/Bring In/<64>/PSP/SAVEDATA/A-BOTH/
+       PARAM.SFO is the saves folder plus 126 characters. */
+    if (nk_platform_path_exceeds_limit(probe, false)) {
+        /* Windows without long paths: a file path of at most 259 characters. */
+        memstick_bring_in_at_length(base, "ms-limit-fit", 133u, true);
+        memstick_bring_in_at_length(base, "ms-limit-over", 134u, false);
+        /* Past the folder creation limit too: this is the BRING_IN_DESTINATION_CONFLICT of
+           #3854. */
+        memstick_bring_in_at_length(base, "ms-limit-far", 145u, false);
+    } else {
+        /* Every path here is held to NK_MAX_PATH, 511 characters. */
+        memstick_bring_in_at_length(base, "ms-limit-fit", NK_MAX_PATH - 127u, true);
+        memstick_bring_in_at_length(base, "ms-limit-over", NK_MAX_PATH - 126u, false);
+    }
+}
+
 static void test_memstick_bring_in_supersedes_unpublished(const char *base) {
     puts("[LAUNCH_TEST] Bring In supersedes an unpublished version after the legacy source changes");
     char root[NK_MAX_PATH], journal[NK_MAX_PATH], receipt[NK_MAX_PATH], path[NK_MAX_PATH];
@@ -4288,6 +4475,11 @@ static void test_memstick_bring_in_supersedes_unpublished(const char *base) {
 
     assert(nk_memstick_savedata_bring_in_offer(root, slot, &obsolete) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(obsolete.name, "A-OLDER") && obsolete.decision == NK_MEMSTICK_PLAN_KEEP);
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, slot, "A-OLDER", "PARAM.SFO", true, &deepest)) {
+        memstick_bring_in_skip_leg("ms-retry", root, slot, &paths, &obsolete, deepest);
+        return;
+    }
     assert(nk_memstick_savedata_bring_in(root, slot, &obsolete) ==
            NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT);
     memstick_fixture_path(journal, paths.migration, "bring-in/test00002");
@@ -4387,6 +4579,12 @@ static void test_memstick_bring_in_after_full_move(const char *base) {
            NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "BETA00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE &&
            offer.kind == NK_MEMSTICK_UNIT_TREE && !strcmp(offer.parent, "PSP/SAVEDATA"));
+    size_t deepest;
+    if (!memstick_bring_in_fits(&paths, "TEST02001", "BETA00001", "DATA.BIN", false, &deepest)) {
+        memstick_bring_in_skip_leg("memstick-bring-in-full", saves, "TEST02001", &paths, &offer,
+                                   deepest);
+        return;
+    }
     assert(nk_memstick_savedata_bring_in(saves, "TEST02001", &offer) ==
            NK_MEMSTICK_COLLISION_COPIED);
     memstick_fixture_path(file, paths.stick, "PSP/SAVEDATA/BETA00001/DATA.BIN");
@@ -5832,6 +6030,7 @@ int main(int argc, char **argv) {
     test_memstick_journal_restart(base);
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
+    test_memstick_bring_in_names_a_too_long_path(base);
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
@@ -6818,11 +7017,17 @@ int main(int argc, char **argv) {
            "which Android does through TitleActivity; every other subtest passed\n");
     return 77;
 #else
-    if (s_link_legs_not_run > 0) {
+    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0) {
         native_test_assert_real_config_untouched();
-        printf("SKIP launch_resolution_test (exit 77): %d link-escape leg(s) of the review of "
-               "#2426 (N2/m1) were NOT_RUN because this host cannot make a folder link; every "
-               "other subtest passed\n", s_link_legs_not_run);
+        if (s_link_legs_not_run > 0)
+            printf("SKIP launch_resolution_test (exit 77): %d link-escape leg(s) of the review "
+                   "of #2426 (N2/m1) were NOT_RUN because this host cannot make a folder link\n",
+                   s_link_legs_not_run);
+        if (s_path_limit_legs_not_run > 0)
+            printf("SKIP launch_resolution_test (exit 77): %d Memory Stick Bring In leg(s) were "
+                   "NOT_RUN because their paths pass this host's file-path limit; each is named "
+                   "above (#3854)\n", s_path_limit_legs_not_run);
+        printf("SKIP launch_resolution_test (exit 77): every other subtest passed\n");
         return 77;
     }
     printf("[LAUNCH_TEST] ALL LAUNCH RESOLUTION TESTS PASSED!\n");

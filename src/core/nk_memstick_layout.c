@@ -2766,6 +2766,94 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
     return result;
 }
 
+/* The longest folder and file paths inside a whole unit, relative to the unit and
+ * joined with the platform separator. Empty when the unit has no folder or no file. */
+static bool bring_deepest(const char *path, const char *relative, char deepest_dir[NK_MAX_PATH],
+                          char deepest_file[NK_MAX_PATH]) {
+    UnitEntries entries = {0};
+    bool ok = unit_read_entries(path, &entries);
+    for (size_t i = 0; ok && i < entries.count; ++i) {
+        const UnitEntry *entry = &entries.items[i];
+        char child[NK_MAX_PATH], below[NK_MAX_PATH];
+        ok = layout_join(path, entry->name, child) &&
+             (relative[0] ? layout_join(relative, entry->name, below)
+                          : nk_shared_text_copy(below, NK_MAX_PATH, entry->name,
+                                                NK_SHARED_TEXT_COPY_REQUIRE_FIT));
+        if (!ok) break;
+        char *deepest = entry->is_dir ? deepest_dir : deepest_file;
+        if (strlen(below) > strlen(deepest)) memcpy(deepest, below, strlen(below) + 1u);
+        if (entry->is_dir) ok = bring_deepest(child, below, deepest_dir, deepest_file);
+    }
+    unit_free_entries(&entries);
+    return ok;
+}
+
+/* Whether `relative` (when present) below `root` names a folder or file this system's
+ * file APIs accept. A name past NK_MAX_PATH does not fit either. */
+static bool bring_fits(const char *root, const char *relative, bool is_directory) {
+    char path[NK_MAX_PATH];
+    if (relative && relative[0]) {
+        if (!layout_join(root, relative, path)) return false;
+        root = path;
+    }
+    return !nk_platform_path_exceeds_limit(root, is_directory);
+}
+
+/* Whether the folder `relative` (when present) below `root` can be listed: its
+ * listing names `<folder><separator>*`, which must itself fit as a file path. */
+static bool bring_listable(const char *root, const char *relative) {
+    char folder[NK_MAX_PATH];
+    if (relative && relative[0]) {
+        if (!layout_join(root, relative, folder)) return false;
+        root = folder;
+    }
+    return bring_fits(root, "*", false);
+}
+
+/* Every folder and file this Bring In would create or publish, at its final path and in
+ * the scratch copy, fits the platform limit (#3854). The paths are named, not created:
+ * a later step would otherwise stop part-way with a misleading DESTINATION_CONFLICT, or
+ * publish files that no later verification could open. A folder made in place is held
+ * to the creation limit; a published folder arrives by rename and must stay listable. */
+static NkMemstickCollisionResult bring_check_lengths(const NkMemstickPaths *paths,
+                                                     const char *directory,
+                                                     const NkMemstickPlanUnit *unit) {
+    char source[NK_MAX_PATH], deepest_dir[NK_MAX_PATH] = "", deepest_file[NK_MAX_PATH] = "";
+    if (!plan_unit_source(paths, unit, source) ||
+        !bring_deepest(source, "", deepest_dir, deepest_file))
+        return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+    char key[65], intent[NK_MAX_PATH], receipt[NK_MAX_PATH], scratch[NK_MAX_PATH];
+    char record[NK_MAX_PATH];
+    char unit_scratch[NK_MAX_PATH], parent[NK_MAX_PATH], target[NK_MAX_PATH];
+    char slot[NK_MAX_PATH], kept[NK_MAX_PATH], generation[NK_MAX_PATH], psp[NK_MAX_PATH];
+    /* The scratch folders are named unit-<16 hex digits>; this name has their length. */
+    static const char scratch_name[] = "unit-0000000000000000";
+    bring_generation(unit, key);
+    const char *store = paths->stick;
+    bool named = layout_join(directory, BRING_IN_INTENT, intent) &&
+                 bring_receipt_path(directory, unit, receipt) &&
+                 layout_join(directory, scratch_name, scratch) &&
+                 layout_join(scratch, "record", record) &&
+                 layout_join(paths->migration, scratch_name, unit_scratch);
+    if (named && unit->decision == NK_MEMSTICK_PLAN_KEEP) {
+        named = layout_join(paths->kept_copies, unit->slot, slot) &&
+                layout_join(slot, BRING_IN_KEPT, kept) && layout_join(kept, key, generation);
+        store = generation;
+    }
+    named = named && layout_join(store, "PSP", psp) && layout_join(psp, "SAVEDATA", parent) &&
+            layout_join(parent, unit->name, target);
+    if (!named || !bring_fits(directory, NULL, true) || !bring_fits(intent, NULL, false) ||
+        !bring_fits(receipt, NULL, false) ||
+        !bring_fits(scratch, NULL, true) || !bring_fits(record, NULL, false) ||
+        !bring_fits(parent, NULL, true))
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    if (!bring_fits(unit_scratch, NULL, true) || !bring_fits(unit_scratch, deepest_dir, true) ||
+        !bring_fits(unit_scratch, deepest_file, false) || !bring_listable(target, NULL) ||
+        !bring_listable(target, deepest_dir) || !bring_fits(target, deepest_file, false))
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
 static NkMemstickCollisionResult bring_publish(const NkMemstickPaths *paths,
                                                const NkMemstickPlanUnit *unit) {
     char parent[NK_MAX_PATH], target[NK_MAX_PATH], from[NK_MAX_PATH];
@@ -2799,6 +2887,8 @@ static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
     if (!bring_unit_same(&current, offer) || current.decision != offer->decision)
         return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    result = bring_check_lengths(paths, directory, &current);
+    if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
     if (!bring_directory(paths, slot, true, directory) ||
         !layout_join(directory, BRING_IN_INTENT, intent) ||
         !bring_receipt_path(directory, &current, receipt))
@@ -2851,6 +2941,7 @@ const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result) {
     case NK_MEMSTICK_COLLISION_JOURNAL_MISSING: return "BRING_IN_JOURNAL_MISSING";
     case NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED: return "BRING_IN_JOURNAL_DAMAGED";
     case NK_MEMSTICK_COLLISION_STICK_IN_USE: return "STICK_IN_USE";
+    case NK_MEMSTICK_COLLISION_PATH_TOO_LONG: return "BRING_IN_PATH_TOO_LONG";
     case NK_MEMSTICK_COLLISION_IO: return "BRING_IN_IO";
     }
     return "BRING_IN_IO";
