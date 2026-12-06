@@ -1258,9 +1258,12 @@ class PublicFixtureTest(unittest.TestCase):
     # at a negative offset with sign and zero extension) and the `imm` cell 6 (`sltiu` against a
     # negative immediate), which move every later cosim address. On that input main's codegen and
     # this one write identical files.
+    # The cosim comparison, move, multiply, branch and FPU fixture extensions add
+    # 39 instruction words and remove three alignment words. For each expanded image,
+    # main and this branch generate the same files byte for byte.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "3e1782a95370b520883b7052db9ac1950f8bcd24df173db9ef5c8403dfc26eff",
-        ("cosim", "exec"): "83ae274cf11b0b5660faa60e4cc3b4090384715bcae1dc0b6014f373fcab3de7",
+        ("cosim", "prx"): "2fb72d94bed8bc059477c9d4ab0ada7ccab7a38029e3cc713a0b578020c0b63c",
+        ("cosim", "exec"): "abd068afcc06487228cb8e9e7df39659c7ea92f9432b3d9344c672c092caa6e6",
         ("display_smoke", "prx"): "9d003fad6b10ceb2246b75b9fd15a1f9da009f9da2769e69b4c117c9dfa2dce2",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "d7708c6c84d4e8bf47988cce66ebee1223435360883b268e49d2feac7333197d",
