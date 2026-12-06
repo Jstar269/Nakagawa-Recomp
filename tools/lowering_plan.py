@@ -297,7 +297,8 @@ def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumabl
     if not resumable and cg.guest_owns_entry_sp(elf, start, insns, labels, ranges):
         # Its exits leave $sp to the guest and the stack census leaves it unwrapped
         # (codegen.GUEST_SP_ENTRIES); the C backend owns that contract.
-        raise Unsupported("loads $sp, so its exits leave $sp to the guest (kept in C)")
+        raise Unsupported("loads $sp or writes it from registers, so its exits leave $sp to the "
+                          "guest (kept in C)")
     if cg.ENHANCEMENT_SITES and not insns.isdisjoint(cg.ENHANCEMENT_SITES):
         raise Unsupported("enhancement-package rewrite site")
     if cg.ENHANCEMENT_ACE_SITES and not insns.isdisjoint(cg.ENHANCEMENT_ACE_SITES):
