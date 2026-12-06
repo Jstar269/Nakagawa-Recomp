@@ -8,6 +8,10 @@
  * identity; a tight caller could therefore consume unbounded host memory.
  */
 
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 /* sigaltstack and SA_ONSTACK in strict C99 */
+#endif
+
 #include "sr_coro.h"
 
 #include <stdio.h>
@@ -111,6 +115,12 @@ static void nested_outer_probe(void *arg) {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RING_NOINLINE __attribute__((noinline))
+#else
+#define RING_NOINLINE
+#endif
+
+/* Clang advertises both builtins on AArch64 but rejects calls to them. */
+#if (defined(__GNUC__) || defined(__clang__)) && !(defined(__clang__) && defined(__aarch64__))
 /* A thread-stack call that leaves without returning (a longjmp out of fn, which the contract
  * forbids) must not make the next call from a coroutine run on the coroutine's own stack. The
  * GCC builtins jump back without glibc's longjmp checks, which refuse a jump between stacks. */
@@ -120,8 +130,6 @@ static void escaping_probe(void *arg) {
     (void)arg;
     __builtin_longjmp(s_escape, 1);
 }
-#else
-#define RING_NOINLINE
 #endif
 
 /* Per-body inputs, read through volatile loads so the compiler cannot recompute them after the
@@ -367,6 +375,9 @@ static void coro_selftest_arm_limit(void) {
 int main(void) {
 #if !defined(_WIN32)
     coro_selftest_arm_limit();
+#endif
+#if !defined(RING_ESCAPE_TEST)
+    puts("coro selftest: SKIP cross-stack escape probe (compiler has no supported setjmp builtins)");
 #endif
     SrCoro *main_coro = sr_coro_main();
     if (!main_coro) {
