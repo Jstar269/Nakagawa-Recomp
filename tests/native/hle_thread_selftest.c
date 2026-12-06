@@ -19355,12 +19355,17 @@ static void dialog_render_drain_keys(void) {
 
 /* Fixed metrics keep the test independent of font files. Supply a real coverage
  * bitmap so the Vulkan backend has glyph quads to record. */
+static int s_msg_render_enqueue_return;
 static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
                                  NkUiGlyphBitmap *out) {
     static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
     (void)user;
     (void)font;
     (void)px;
+    if (s_msg_render_enqueue_return) {
+        s_msg_render_enqueue_return = 0;
+        dialog_render_key(SDLK_RETURN);
+    }
     if (glyph == ' ') return false;
     *out = (NkUiGlyphBitmap){
         .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
@@ -19408,15 +19413,18 @@ static int test_message_dialog_renderer(const char *which) {
            "renderer message: a default-Yes question opens");
     gui_dialog_render_test_keys();
     dialog_render_key(SDLK_RETURN);
+    s_msg_render_enqueue_return = complete;
     expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
-    gui_dialog_render_test_keys();
     if (complete) {
+        expect(!s_msg_render_enqueue_return, "renderer message: a second Return was queued during rasterization");
+        dialog_render_drain_keys();
         expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
                    msg_ui_pressed() == 0x5a5a5a5au,
-               "renderer message: a key queued before the first complete present is discarded");
+               "renderer message: keys queued before and during the first complete present are discarded");
         dialog_render_key(SDLK_RETURN);
         dialog_render_drain_keys();
     } else {
+        gui_dialog_render_test_keys();
         expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
                "renderer message: an unreadable question is abandoned");
         expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");

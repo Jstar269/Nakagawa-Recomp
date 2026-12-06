@@ -1570,8 +1570,9 @@ static void gui_ace_ui_done(int presented, int terminal) {
         sr_dialog_ui_abandon("the renderer is terminal");
     } else if (asked && presented) {
         if (sr_dialog_ui_msg_awaiting_draw()) {
-            /* present_common polls before drawing. Discard those pre-presentation
-             * events before opening input to the visible Yes/No prompt. */
+            /* present_common polls before drawing. Collect events that arrived while drawing
+             * too, then forget the queued dialogue input. SDL quit remains latched for gui_pump. */
+            (void)sdl3vk_poll();
             Sdl3VkKeyEvent queued[32];
             while (sdl3vk_take_key_events(queued, 32) == 32) { }
             (void)sdl3vk_take_pad_pulses();
@@ -5449,6 +5450,7 @@ static int s_stub_ace_ui_last_had_list;
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
+int sdl3vk_poll(void) { return 1; }
 uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
 const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
 int sr_savelist_overlay_active(void) { return s_stub_list_active; }
