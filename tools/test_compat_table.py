@@ -771,11 +771,28 @@ class UnguardedPrivacyTests(unittest.TestCase):
             summary = compat_table.summarize(sample)
             texts.append(compat_table.render_markdown(summary, "2026-10-31") + json.dumps(summary))
         for text in texts:
-            for note in compat_table.CAUSE_NOTES.values():
-                text = text.replace(note, "")
             words = {w for w in re.findall(r"[0-9a-z]+", text.casefold())
                      if not any(character.isdigit() for character in w)}
             self.assertEqual(words - vocabulary, set())
+
+    def test_cause_note_words_allow_export_but_private_names_still_fail(self) -> None:
+        """A fixed cause note is public prose even when a disc or folder shares a word.
+        A name with another word still identifies the input and must be refused."""
+        for cause, note in compat_table.CAUSE_NOTES.items():
+            for word in sorted(set(re.findall(r"[a-z]{4,}", note.casefold()))):
+                with self.subTest(cause=cause, word=word):
+                    sample = manifest([record("TEST73003", word, "BUILT", frames=1,
+                                              failure=cause)])
+                    sample["titles"][0]["source"] = f"{word}/Synthetic Fixture.iso"
+                    summary = compat_table.summarize(sample)
+                    block = compat_table.render_markdown(summary, "2026-10-31")
+                    self.assertIn(f"`{cause}` ({note})", block)
+                    compat_table.check_public(block, sample)
+                    compat_table.check_public(json.dumps(summary), sample)
+                    private_name = f"{word} Zephyr"
+                    sample["titles"][0]["title"] = private_name
+                    with self.assertRaises(compat_table.PrivacyError):
+                        compat_table.check_public(block + private_name + "\n", sample)
 
 
 class UnguardedTierRuleTests(unittest.TestCase):

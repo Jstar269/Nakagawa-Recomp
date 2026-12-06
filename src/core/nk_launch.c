@@ -1907,7 +1907,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     } else {
         snprintf(env_fps, sizeof(env_fps), "SR_FPS_CAP=%d", session->config.fps_cap);
     }
-    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=1");
+    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);
     snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d", session->config.resolution_scale);
     snprintf(env_present_scaling, sizeof(env_present_scaling), "SR_PRESENT_SCALING=%s",
              session->config.present_scaling == NK_PRESENT_SCALING_INTEGER ? "integer" :

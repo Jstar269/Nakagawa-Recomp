@@ -621,16 +621,14 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     dialog_unlock();
     return 0;
 }
-/* The answer a message dialog confirmed at once gives: its default button. With nobody to
- * answer (a hidden, headless or automated run, or a presenter that cannot draw the dialog:
- * dialog_ui_host), the runtime presses the button the cursor starts on, which is what a person
- * pressing X straight away gets. PSPSDK psputility_msgdialog.h: options bit 0x10 asks for
+/* With nobody at a visible window (a hidden, headless or automated run), the runtime presses
+ * the button the cursor starts on, as if the person pressed Cross. PSPSDK
+ * psputility_msgdialog.h: options bit 0x10 asks for
  * YES/NO buttons and bit 0x100 puts the cursor on NO; buttonPressed reads 1 for YES (and OK) and
  * 2 for NO. A "delete this save? (default No)" prompt is therefore answered No, never Yes. */
 #define MSG_DIALOG_OPTION_YESNO      0x10u
 #define MSG_DIALOG_OPTION_DEFAULT_NO 0x100u
-static uint32_t msg_dialog_default_answer(uint32_t param) {
-    const uint32_t options = MEM_R32(param + 0x23c);
+static uint32_t msg_dialog_default_answer(uint32_t options) {
     const int no = (options & MSG_DIALOG_OPTION_YESNO) && (options & MSG_DIALOG_OPTION_DEFAULT_NO);
     fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; answered %s, the default "
             "button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
@@ -690,12 +688,26 @@ static void msg_dialog_read_message(uint32_t param, uint16_t *out, int max) {
  * Core/Dialog/PSPMsgDialog.cpp PSPMsgDialog::Init (SCE_UTILITY_MSGDIALOG_OPTION_NOCANCEL, read
  * only for SCE_UTILITY_MSGDIALOG_SIZE_V3). Its first use is logged once per run. */
 #define MSG_DIALOG_OPTION_NOCANCEL 0x80u
+static int msg_dialog_no_cancel(uint32_t param_size, uint32_t options) {
+    return param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
+}
+
+static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
+    const uint32_t options = MEM_R32(param + 0x23c);
+    if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO) &&
+        !msg_dialog_no_cancel(param_size, options)) {
+        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
+        return 2u;
+    }
+    return msg_dialog_default_answer(options);
+}
+
 static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
     uint16_t text[MSGDIALOG_TEXT_MAX];
     if (!dialog_ui_host()) return 0;
     const uint32_t options = param_size >= 0x244u ? MEM_R32(param + 0x23c) : 0u;
     const int error_mode = MEM_R32(param + 0x34) == 0u;
-    const int no_cancel = param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
+    const int no_cancel = msg_dialog_no_cancel(param_size, options);
     if (no_cancel) {
         static int s_no_cancel_logged;
         if (!s_no_cancel_logged) {
@@ -943,15 +955,15 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     dialog_unlock();
 
     if (param && msg_poll) {
-        /* The person's answer, or the default button when the request went away without one.
-         * It goes to buttonPressed (+0x240), which a V1 block does not have (below). */
+        /* The person's answer, the presenter's No when cancel is allowed, or the fallback
+         * when the request went away without an answer. A V1 block has no buttonPressed. */
         int answer = sr_msgdialog_overlay_poll();
         if (!answer && sr_msgdialog_overlay_active()) return 0;     /* still choosing */
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
         if (!notice && param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_default_answer(param));
+            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param, param_size));
         dialog_lock();
         if (generation == d->generation) {
             d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
@@ -984,8 +996,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         else if (kind == UTILITY_NETCONF) {
             if (netconf_begin(param, &result, &adhoc_action, &adhoc_group)) adhoc = 1;
         }
-        /* The message dialog answers with its default button (msg_dialog_default_answer). The
-         * answer goes to buttonPressed at +0x240, which exists from the 580-byte (V2) parameter
+        /* The message dialog's answer goes to buttonPressed at +0x240, which exists from the 580-byte (V2) parameter
          * block on; +0x23c is the caller's options word (YES/NO, default NO, ...) and is
          * input, never written (PPSSPP Core/Dialog/PSPMsgDialog.h pspMessageDialog: V1 ends
          * at 572 bytes, V2 adds options and buttonPressed, V3 is 708 bytes). Writing the
@@ -993,9 +1004,9 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * version is the size InitStart proved, never a re-read of the guest's size word. */
         else if (kind == UTILITY_MSG) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
-             * lands on a later Update (above). Otherwise the default button answers now. */
+             * lands on a later Update (above). Otherwise the fallback answers now. */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_default_answer(param));
+            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param, param_size));
         }
     }
     if (param || adhoc) {

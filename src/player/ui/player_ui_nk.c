@@ -3973,6 +3973,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                                sizeof(player->status_text[index]));
     out->title = game->title_name;
     out->disc_id = game->disc_id;
+    out->render_notice = player_app_render_card_notice(app, game->disc_id);
     out->library_status = player_ui_library_status_word(game, package_ready, unrecorded);
     out->library_status_detail = package_ready || checking
         ? "" : player->status_text[index];
