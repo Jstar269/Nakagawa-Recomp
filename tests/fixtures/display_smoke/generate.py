@@ -2069,9 +2069,65 @@ def _recorded_present_images(video: Path, vcounts: list[int], capture_dir: Path,
     return seen
 
 
-# The fake encoder sleeps this long after each frame it reads, so the recorder's pipe writes
-# block: a stall at least as long as a 4K-frame FFV1 encode on a slow host.
+# The fake encoder stalls this long inside each frame it takes, once the frame's first byte has
+# arrived, so every stall meets the recorder's write of that frame (videorec_selftest.c, #3481):
+# a stall at least as long as a 4K-frame FFV1 encode on a slow host.
 VIDEOREC_STALL_MS = 40
+
+
+def _new_pipe_bytes() -> int:
+    """How many bytes a new pipe holds on this host (Linux), or 0 where that cannot be read."""
+    try:
+        import fcntl
+    except ImportError:
+        return 0
+    query = getattr(fcntl, "F_GETPIPE_SZ", None)
+    if query is None:
+        return 0
+    read_end, write_end = os.pipe()
+    try:
+        return int(fcntl.fcntl(write_end, query))
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+
+
+def _videorec_stalls(report: Path, frames: int, frame_bytes: int, write_ms: int) -> tuple[int, int, int]:
+    """The fake encoder's stall report, checked: one stall inside every frame, each as long as asked.
+
+    The encoder counts and times its own stalls, so the check no longer depends on how fast the
+    host made the frames (#3481): with a stall between frames, a recorder that produced each
+    frame slower than the stall never waited, and the write time could fall under any bound. A
+    stall held the recorder when the rest of its frame was more than the recorder's pipe holds
+    (a Linux pipe is smaller than a frame), and then the recorder's write took at least as long
+    as the stall, so encoder_write_ms covers the stalls' time. A pipe that holds the frame (the
+    Windows recorder sizes its pipe to about two frames) leaves held at 0. Returns (stalls,
+    held, stalled_ms).
+    """
+    try:
+        text = report.read_text(encoding="ascii")
+    except OSError as error:
+        raise RuntimeError(f"the fake encoder wrote no stall report ({error}): the stall did not happen") from None
+    match = re.fullmatch(r"stalls=(\d+) held=(\d+) stalled_us=(\d+)\n", text)
+    if match is None:
+        raise RuntimeError(f"the fake encoder's stall report is not 'stalls=N held=N stalled_us=N': {text!r}")
+    stalls, held, stalled_us = (int(group) for group in match.groups())
+    stalled_ms = stalled_us // 1000
+    if stalls != frames or stalled_us < frames * VIDEOREC_STALL_MS * 1000:
+        raise RuntimeError(
+            f"the fake encoder stalled {stalls} times for {stalled_ms} ms over {frames} frames, not once "
+            f"inside each for {VIDEOREC_STALL_MS} ms: the stall did not happen")
+    pipe_bytes = _new_pipe_bytes()
+    want_held = frames if pipe_bytes and frame_bytes - 1 > pipe_bytes else 0
+    if held != want_held:
+        raise RuntimeError(
+            f"{held} of the fake encoder's {stalls} stalls held the recorder in its write; a "
+            f"{frame_bytes}-byte frame through a {pipe_bytes or 'unknown'}-byte pipe makes it {want_held}")
+    if held and write_ms < stalled_ms:
+        raise RuntimeError(
+            f"encoder writes took {write_ms} ms, though the encoder held them for {stalled_ms} ms: the "
+            "recorder's encoder_write_ms is not the time it waited")
+    return stalls, held, stalled_ms
 # Deterministic clock, not paced: recording refuses to start on the paced clock (#2080 review).
 _DETERMINISTIC = {"SR_DETERMINISTIC_CLOCK": "1", "SR_NOVBPACE": None}
 
@@ -2121,12 +2177,14 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
         rec_dir.mkdir()
         plain_path = plain_dir / "flight.json"
         rec_path = rec_dir / "flight.json"
+        stall_report = temp / "encoder-stalls.txt"
         run(build_dir, gui=True, offscreen=not mapped, sched=mapped, flight_output=plain_path,
             extra_env={**extra_env, **capture_env} if mapped else extra_env)
         run(build_dir, gui=True, offscreen=not mapped, sched=mapped, flight_output=rec_path,
             extra_env={**extra_env, **capture_env, "SR_VIDEOREC_DIR": str(out_dir),
                        "SR_VIDEOREC_CODEC": "ffv1", "SR_VIDEOREC_FFMPEG": str(fake_ffmpeg),
-                       "NK_VIDEOREC_FAKE_FFMPEG": f"enc=slow:{VIDEOREC_STALL_MS};mux=ok"})
+                       "NK_VIDEOREC_FAKE_FFMPEG": f"enc=slow:{VIDEOREC_STALL_MS};mux=ok",
+                       "NK_VIDEOREC_FAKE_STALLS": str(stall_report)})
         log_mode = "gui" if mapped else "gui-offscreen"
         log = (build_dir / f"{ARTIFACT_STEM}.{log_mode}.stderr.log").read_text(
             encoding="utf-8", errors="replace")
@@ -2188,12 +2246,9 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
         if (record["width"], record["height"]) != (DISPLAY_WIDTH, DISPLAY_HEIGHT):
             raise RuntimeError("the offscreen recording is not at the presenter's 480x272")
         count = int(record["frames"])
-        stall_ms = int(record["encoder_write_ms"])
-        # The encoder pipe holds about two frames on Windows (videorec.c sizes it) and the
-        # 64 KiB default on POSIX, so once it fills each write waits out most of a stall.
-        if stall_ms < count * VIDEOREC_STALL_MS // 2:
-            raise RuntimeError(
-                f"encoder writes took {stall_ms} ms for {count} frames: the stall did not happen")
+        write_ms = int(record["encoder_write_ms"])
+        stalls, held, stalled_ms = _videorec_stalls(stall_report, count, DISPLAY_WIDTH * DISPLAY_HEIGHT * 4,
+                                                    write_ms)
         rows = (out_dir / "frames.csv").read_text(encoding="utf-8").splitlines()[1:]
         if count < 2 or len(rows) != count:
             raise RuntimeError(f"record.json counts {count} frames, frames.csv {len(rows)}")
@@ -2222,7 +2277,8 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
     print(
         f"DISPLAY_SMOKE_VIDEOREC status=PASS mode={mode} frames={count} new={new} guest_flips={flips} "
         f"pictures={shown[0]}..{shown[-1]} audio_samples={samples} "
-        f"encoder_write_ms={stall_ms} stall_ms_per_frame={VIDEOREC_STALL_MS} "
+        f"encoder_stalls={stalls} held={held} stalled_ms={stalled_ms} encoder_write_ms={write_ms} "
+        f"stall_ms_per_frame={VIDEOREC_STALL_MS} "
         "clock=deterministic guest=MATCH vblank_counts=MATCH pixels=EXACT"
     )
     return 0

@@ -966,6 +966,30 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                 memcpy(last_grid, grid, strlen(grid) + 1u);
                 printf("[PLAYER_UI_TEST] library_grid frame=%d %s\n", frame_number, grid);
             }
+            /* The notice line the library drew, word for word, each time it changes. */
+            static char last_notice[4u * NK_MAX_PATH + 2048u];
+            const char *notice = player_ui_nk_test_library_notice(g_ui_test_next_ui);
+            if (strncmp(notice, last_notice, sizeof(last_notice) - 1u) != 0) {
+                snprintf(last_notice, sizeof(last_notice), "%s", notice);
+                printf("[PLAYER_UI_TEST] library_notice frame=%d text=%s\n", frame_number,
+                       last_notice[0] ? last_notice : "none");
+            }
+            /* How far right the page reaches against the layout's width, once laid out: a
+               word in the notice that cannot wrap must break, not widen the page past the
+               window. */
+            static float last_right = -1.0f;
+            static float last_width = -1.0f;
+            float notice_right = 0.0f;
+            float layout_width = 0.0f;
+            if (last_notice[0] &&
+                player_ui_nk_test_library_notice_fit(g_ui_test_next_ui, &notice_right,
+                                                     &layout_width) &&
+                (notice_right != last_right || layout_width != last_width)) {
+                last_right = notice_right;
+                last_width = layout_width;
+                printf("[PLAYER_UI_TEST] library_notice_fit frame=%d right=%.1f width=%.1f\n",
+                       frame_number, (double)notice_right, (double)layout_width);
+            }
         }
     }
 

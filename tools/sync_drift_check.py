@@ -162,8 +162,11 @@ def load_excluded_paths(export_root: Path, source_root: Path = ROOT) -> tuple[fr
             data = json.loads(manifest.read_text(encoding="utf-8"))
         except ValueError as exc:
             raise ValueError(f"{EXPORT_MANIFEST} is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{EXPORT_MANIFEST} is not a JSON object")
         paths = data.get("excluded_paths")
-        if isinstance(paths, list) and paths:
+        # An empty exact list beside recorded globs is still the manifest's answer.
+        if isinstance(paths, list) and (paths or _strings(data.get("excluded_globs"))):
             if "excluded_globs" in data:
                 # public_export.py records the policy's globs but not its prefixes, so the
                 # source profile's prefixes still apply when that profile is present.

@@ -117,6 +117,17 @@ static bool text_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
 
 static const NkUiTextBackend k_blocks = {NULL, text_measure, text_shape, text_raster};
 
+/* The block glyphs with one character the text engine cannot rasterise (#3507). */
+static char s_refused;
+static bool text_raster_refusing(void *user, int font, int px, uint32_t glyph, NkUiGlyphBitmap *out) {
+    if (glyph == (uint32_t)(unsigned char)s_refused) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    return text_raster(user, font, px, glyph, out);
+}
+static const NkUiTextBackend k_blocks_refusing = {NULL, text_measure, text_shape, text_raster_refusing};
+
 /* The same glyphs measured as a shaping font measures: a run shaped whole comes out wider than
  * its words measured one by one (here a twelfth of the type size for every eight bytes of a run).
  * A line the layout engine wrapped is sized from its words, so the backend's clip to the run's
@@ -1160,6 +1171,9 @@ static void barrier(VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkA
     CmdPipelineBarrier(g.cb, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+/* Whether the last present drew its open dialog whole (ace_ui_record's dialog_drawn, #3507). */
+static int s_dialog_drawn;
+
 /* One present: clear to the "game frame" colour, the pass, read back. Returns the pass's result. */
 static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) {
     VkCommandBufferBeginInfo bbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
@@ -1183,7 +1197,7 @@ static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) 
     t.image_count = 1;
     t.image_index = 0;
     t.swapchain_gen = 1;
-    int drew = ace_ui_record(ui, &t, f);
+    int drew = ace_ui_record(ui, &t, f, &s_dialog_drawn);
     barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1949,6 +1963,9 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                     modal.save_list = &s_save_list;
                 }
                 CHECK(present(ui, &modal, w, h, 0) == 1, "the %s dialog did not draw", names[k]);
+                /* With every glyph rasterised, the panel, and for the delete question the save,
+                 * every line and both labels, count as shown (#3507): the question is unlocked. */
+                CHECK(s_dialog_drawn == 1, "the %s dialog drew but did not count as shown", names[k]);
                 CHECK(pixel(w, 8, 8) != frame_colour && pixel(w, w - 8, h - 8) != frame_colour,
                       "the %s dialog: the frame around it is not dimmed", names[k]);
                 CHECK(pixel(w, w / 2 - 250, h / 2) != pixel(w, 8, 8),
@@ -1960,6 +1977,36 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
             }
             msgdialog_overlay_reset(&s_dialog);
             savelist_overlay_reset(&s_save_list);
+        }
+        /* The delete question with one character the text engine cannot draw (#3507): the
+         * question (D), the save it is about (S), Yes (Y) or No (N) missing a glyph leaves the
+         * question unread, so the present draws but does not count as showing it; a glyph missing
+         * from the controls hint (C) does not. Each case has its own UI, so no glyph a case
+         * cached answers for the next. */
+        {
+            static const struct { char refused; int shown; } cases[] = {
+                { 'D', 0 }, { 'S', 0 }, { 'Y', 0 }, { 'N', 0 }, { 'C', 1 },
+            };
+            AceUiInit refusing = init;
+            refusing.text = &k_blocks_refusing;
+            for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+                char error_refusing[256];
+                s_refused = cases[c].refused;
+                AceUi *probe = ace_ui_create(&refusing, error_refusing, sizeof(error_refusing));
+                CHECK(probe != NULL, "ace_ui_create without '%c': %s", cases[c].refused, error_refusing);
+                if (!probe) continue;
+                AceUiFrame modal = frame_modal(w, h, 1.0f);
+                save_list_open_rows(SAVELIST_MODE_DELETE, 12, 4);
+                (void)savelist_overlay_press(&s_save_list, MSGDIALOG_KEY_SELECT);
+                modal.save_list = &s_save_list;
+                CHECK(present(probe, &modal, w, h, 0) == 1, "the delete question without '%c' drew nothing",
+                      cases[c].refused);
+                CHECK(s_dialog_drawn == cases[c].shown, "the delete question without '%c' %s",
+                      cases[c].refused, cases[c].shown ? "did not count as shown" : "counted as shown");
+                ace_ui_destroy(probe);
+                savelist_overlay_reset(&s_save_list);
+            }
+            s_refused = 0;
         }
 #if !defined(ACE_UI_SELFTEST_S1)
         /* The launch notice with every part on: its chip grows down from the top right, and the

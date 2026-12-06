@@ -1359,6 +1359,31 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             expect_lane_word(test, lane, "return address with bits 1:0 set", lane->state.r[10],
                              (test->address + 0x1cu) | 3u, &failed);
         }
+    } else if (strcmp(test->name, "ldst") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned i = 0; i < 2; i++) {
+            const CosimLane *lane = lanes[i];
+            expect_lane_word(test, lane, "lb at -4", lane->state.r[16], 0xfffffffeu, &failed);
+            expect_lane_word(test, lane, "lbu at -4", lane->state.r[17], 0xfeu, &failed);
+            expect_lane_word(test, lane, "lh at -4", lane->state.r[18], 0xfffffffeu, &failed);
+            expect_lane_word(test, lane, "lhu at -4", lane->state.r[19], 0xfffeu, &failed);
+            expect_lane_word(test, lane, "SH left neighbors",
+                             lane_window_word(lane, COSIM_SCRATCH + 16u), 0x44332211u, &failed);
+            expect_lane_word(test, lane, "SH data and right neighbors",
+                             lane_window_word(lane, COSIM_SCRATCH + 20u), 0x4433fffeu, &failed);
+            expect_lane_word(test, lane, "store count", lane->writes.count, 6u, &failed);
+            const CosimWrite *sh = &lane->writes.records[5];
+            expect_lane_word(test, lane, "SH write address", sh->address, COSIM_SCRATCH + 20u, &failed);
+            expect_lane_word(test, lane, "SH write width", sh->width, 2u, &failed);
+        }
+    } else if (strcmp(test->name, "imm") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned i = 0; i < 2; i++) {
+            const CosimLane *lane = lanes[i];
+            expect_lane_word(test, lane, "sltiu 0x10000, -3", lane->state.r[16], 1u, &failed);
+            expect_lane_word(test, lane, "sltiu 0xfffffffd, -3", lane->state.r[17], 0u, &failed);
+            expect_lane_word(test, lane, "sltiu 0xffffffff, -3", lane->state.r[18], 0u, &failed);
+        }
     } else if (strcmp(test->name, "xcall") == 0) {
         expect_lane_word(test, &aot, "float result from f12 in f0", aot.state.r[16],
                          aot.state.fi[12], &failed);
