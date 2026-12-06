@@ -47262,6 +47262,118 @@ static void test_display_static_scanout(void) {
     s_test_gui_on = 0;
 }
 
+/* An interrupt handler can change a single-buffered image and restore it at
+ * the next owed VBLANK. Both guest handler executions and both host pictures
+ * must survive even when the scheduler services the edges back to back. */
+static unsigned s_test_scanout_handler_calls;
+
+static void test_scanout_changing_handler(CpuState *cpu) {
+    const uint32_t pixel = ++s_test_scanout_handler_calls == 1 ? 0xffabcdefu : 0xff123456u;
+    MEM_W32(cpu->r[5], pixel);
+    cpu->r[2] = 0u;
+}
+
+extern unsigned sr_test_scanout_comparisons;
+
+static void test_display_static_scanout_clean_batch(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_interrupts_enabled = 1;
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: accept the original frame");
+    sr_test_scanout_comparisons = 0u;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 4u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_vbl_count == delivered + 4u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: deliver four edges and do not repeat a picture");
+    expect(sr_test_scanout_comparisons == 1u,
+           "stable batch scanout: clean observation reused after the first exact compare");
+    MEM_W32(vram, 0xff765432u);
+    s_pending_vblanks = 1u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_gui_present_calls == 2u,
+           "stable batch scanout: a guest write after one batch refreshes the next");
+    s_test_gui_on = 0;
+}
+
+static unsigned s_test_scanout_host_calls;
+
+static void test_scanout_host_writer(void) {
+    if (s_test_scanout_host_calls++ == 0u)
+        MEM_W32(0x04000000u, 0xff0c0b0au);
+}
+
+static void test_display_static_scanout_host_hook(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    s_interrupts_enabled = 1;
+    s_test_scanout_host_calls = 0;
+    MEM_W32(vram, 0xff010203u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff010203u,
+           "host hook scanout: accept the original picture");
+    sched_set_vblank_host(test_scanout_host_writer);
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    sched_set_vblank_host(NULL);
+    expect(s_test_scanout_host_calls == 2u && s_test_gui_present_calls == 2u &&
+               s_test_gui_first_pixel == 0xff0c0b0au,
+           "host hook scanout: write between two episodes refreshes the second picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+}
+
+static void test_display_static_scanout_transient_interrupt(void) {
+    const uint32_t vram = 0x04000000u;
+    const uint32_t entry = 0x08804140u;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(entry, test_scanout_changing_handler);
+    s_vbl_next_us = UINT64_MAX;
+    s_interrupts_enabled = 1;
+    s_test_scanout_handler_calls = 0;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    MEM_W32(vram, 0xff123456u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: the original picture was accepted");
+
+    CpuState cpu = {0};
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    cpu.r[6] = entry;
+    cpu.r[7] = vram;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_REGISTER_SUBINTR) == 0u,
+           "transient scanout: register VBLANK handler");
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_ENABLE_SUBINTR) == 0u,
+           "transient scanout: enable VBLANK handler");
+    const unsigned long presents = s_test_gui_present_calls;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_scanout_handler_calls == 2u && s_vbl_count == delivered + 2u,
+           "transient scanout: both owed VBLANK episodes and handlers run");
+    expect(s_test_gui_present_calls == presents + 2u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: show the changed picture and then the restored picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+    sr_test_guest_fn_reset();
+}
+
 static void test_display_gpu_scanout_cpu_writes(void) {
     const uint32_t active = 0x04000000u;
     const uint32_t alias = 0x44000000u;
@@ -77663,6 +77775,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
+        test_display_static_scanout_clean_batch();
+        test_display_static_scanout_host_hook();
+        test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
@@ -78166,6 +78281,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_fifo_whatever_the_inherited_clock_phase();
     test_display_framebuf_latch();
     test_display_static_scanout();
+    test_display_static_scanout_clean_batch();
+    test_display_static_scanout_host_hook();
+    test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
     test_display_narrow_stride_span();
     test_display_get_mode_span();

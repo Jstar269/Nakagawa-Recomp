@@ -162,7 +162,10 @@ The physical B/A/Y/X buttons map to PSP Cross/Circle/Square/Triangle. The circle
 drives the PSP analog stick. Audio uses the existing null output.
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
-available memory and records interval and presentation times every 60 presented frames.
+available memory and writes frame windows and first-seen HID inputs on exit. Each window
+covers up to 60 successful submissions, separating presentation work from any deferred
+display VBlank wait (`wait_avg_ms`). The `vb*` counts use top-screen GSP events between
+submissions and flag intervals spanning APT suspend separately.
 The exit record includes the frame total, reason and observed stack use. Return the log
 to qualify the device run.
 

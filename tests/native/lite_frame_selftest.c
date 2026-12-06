@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static uint8_t guest[272 * 513 * 4];
+_Alignas(4) static uint8_t guest[272 * 513 * 4];
 static uint8_t screen[NK_LITE_SCREEN_BYTES + 2];
 static unsigned submissions, records;
 static int accept;
@@ -75,6 +75,59 @@ static void test_frame(unsigned format, unsigned stride) {
     CHECK(submissions == attempts && records == baseline + 1);
 }
 
+/* The nearest-texel scaler written out per pixel, as it stood before the row offsets were
+ * hoisted: every output byte of the production conversion must equal it. */
+static void reference_frame(const uint8_t *src, unsigned format, uint32_t stride, uint8_t *dst) {
+    unsigned bpp = format == 3 ? 4 : 2;
+    for (unsigned x = 0; x < NK_LITE_WIDTH; ++x) {
+        unsigned sx = ((2 * x + 1) * 480) / (2 * NK_LITE_WIDTH);
+        uint8_t *column = dst + x * NK_LITE_HEIGHT * 3;
+        memset(column, 0, NK_LITE_BAR * 3);
+        memset(column + (NK_LITE_HEIGHT - NK_LITE_BAR) * 3, 0, NK_LITE_BAR * 3);
+        for (unsigned y = 0; y < NK_LITE_PICTURE_HEIGHT; ++y) {
+            unsigned sy = ((2 * y + 1) * 272) / (2 * NK_LITE_PICTURE_HEIGHT);
+            uint8_t *out = column + (NK_LITE_HEIGHT - 1 - NK_LITE_BAR - y) * 3;
+            nk_lite_bgr(out, src + (sy * stride + sx) * bpp, format);
+        }
+    }
+}
+
+static int accept_any(uint8_t *buffer, uint64_t *ticks) {
+    (void)buffer;
+    *ticks = 0;
+    return 1;
+}
+static void ignore_record(uint64_t start, uint64_t end) { (void)start; (void)end; }
+
+static void test_full_frame_matches_reference(unsigned format, unsigned stride) {
+    static uint8_t expected[NK_LITE_SCREEN_BYTES];
+    _Alignas(4) static uint8_t aligned[NK_LITE_SCREEN_BYTES + 8];
+    uint32_t state = 0x9e3779b9u ^ (format * 977u) ^ stride;
+    for (size_t i = 0; i < sizeof guest; ++i) {
+        state = state * 1664525u + 1013904223u;
+        guest[i] = (uint8_t)(state >> 24);
+    }
+    memset(screen, 0xfa, sizeof screen);
+    memset(expected, 0x5c, sizeof expected);
+    reference_frame(guest, format, stride, expected);
+    uint32_t n = nk_lite_frame_bytes(format, stride);
+    CHECK(nk_lite_present_pixels(guest, n, format, stride, screen + 1, NK_LITE_SCREEN_BYTES,
+                                 0, accept_any, ignore_record));
+    CHECK(memcmp(screen + 1, expected, NK_LITE_SCREEN_BYTES) == 0);
+    memset(aligned, 0xfa, sizeof aligned);
+    CHECK(nk_lite_present_pixels(guest, n, format, stride, aligned + 4, NK_LITE_SCREEN_BYTES,
+                                 0, accept_any, ignore_record));
+    CHECK(memcmp(aligned + 4, expected, NK_LITE_SCREEN_BYTES) == 0);
+    CHECK(aligned[3] == 0xfa && aligned[sizeof aligned - 4] == 0xfa);
+    CHECK(screen[0] == 0xfa && screen[sizeof screen - 1] == 0xfa);
+    if (format == 1) {
+        reference_frame(guest + 1, format, stride, expected);
+        CHECK(nk_lite_present_pixels(guest + 1, n, format, stride, aligned + 4, NK_LITE_SCREEN_BYTES,
+                                     0, accept_any, ignore_record));
+        CHECK(memcmp(aligned + 4, expected, NK_LITE_SCREEN_BYTES) == 0);
+    }
+}
+
 static void test_scanout_sample(void) {
     uint8_t *top = screen + 1;
     memset(top, 0, NK_LITE_SCREEN_BYTES);
@@ -119,11 +172,15 @@ int main(void) {
         test_frame(format, 480);
         test_frame(format, 512);
         test_frame(format, 513);
+        test_full_frame_matches_reference(format, 479);
+        test_full_frame_matches_reference(format, 512);
+        test_full_frame_matches_reference(format, 513);
     }
     test_pad();
     test_scanout_sample();
     printf("PASS: 4 formats x 4 strides, 6 anchors and 5600 bar pixels each, "
-           "%u accepted/%u submitted; 16x9 scanout probe, keys, pulses, stick and quit chord\n",
+           "%u accepted/%u submitted; 12 full frames equal to the per-pixel scaler; "
+           "16x9 scanout probe, keys, pulses, stick and quit chord\n",
            records, submissions);
     return 0;
 }
