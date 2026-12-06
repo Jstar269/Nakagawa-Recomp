@@ -1592,6 +1592,42 @@ static void test_no_iso_child_environment(const char *test_executable,
             }
         }
 
+        /* The reason a seed stopped reaches the player whole, however long the stick's path.
+           Failing before: nk_launch_start cut the seed's problem to its first 400 characters,
+           which with a long folder were the path alone, so the reason ("could not be made on
+           the Memory Stick") was lost; the link-escape legs above failed that way with a
+           268-character TMPDIR. The stick here is under a file, so it cannot be made on any
+           system, and its path is padded past 400 characters whatever TMPDIR is. */
+        {
+            char blocker[NK_MAX_PATH * 2 + 32];
+            char long_stick[NK_MAX_PATH * 2 + 64];
+            const size_t want = 446u; /* the stick's PSP/GAME/MYHB is then 460 characters */
+            snprintf(blocker, sizeof(blocker), "%s%chomebrew-stick-under-a-file", root, sep);
+            write_file(blocker, "a file where a folder of the stick would go");
+            snprintf(long_stick, sizeof(long_stick), "%s", blocker);
+            while (strlen(long_stick) + 2u <= want) {
+                size_t len = strlen(long_stick);
+                size_t pad = want - len - 1u;
+                if (pad > 200u) pad = 200u;
+                long_stick[len] = sep;
+                memset(long_stick + len + 1u, 'p', pad);
+                long_stick[len + 1u + pad] = '\0';
+            }
+            assert(strlen(long_stick) >= want - 1u);
+            copy_field(session.memstick_root, sizeof(session.memstick_root), long_stick);
+            assert(nk_launch_start(&session) != NK_OK);
+            if (strstr(session.last_error, "could not be made on the Memory Stick") == NULL) {
+                printf("[LAUNCH_TEST] long-stick seed error lost its reason: %s\n",
+                       session.last_error);
+                fflush(stdout);
+                assert(!"the seed's reason must reach last_error past a long stick path");
+            }
+            assert(strstr(session.last_error, "could not be put on its Memory Stick") != NULL);
+            assert(nk_platform_get_file_size(blocker) > 0);
+            copy_field(session.memstick_root, sizeof(session.memstick_root), hb_stick);
+            remove(blocker);
+        }
+
         /* A view.manifest naming a path outside the program's folder is damage: the launch
            stops and nothing is written there (review of #2426). So is one naming a file in a
            folder it never listed, since the seed checks for links only the folders it lists
