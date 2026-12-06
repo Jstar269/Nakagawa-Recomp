@@ -222,11 +222,13 @@ ENHANCEMENT_STORE_KEY: bytes | None = None
 # None, without the part, which keeps the output byte-identical.
 ENHANCEMENT_SOFT_SHADOWS: list[tuple[str, int, str]] = []
 ENHANCEMENT_SOFT_SHADOW_KEY: bytes | None = None
-# Callable entries whose body loads $sp (guest_owns_entry_sp): no exit restores their entry
-# $sp, so the stack census leaves them unwrapped, as it leaves resume bodies.
+# Callable entries whose body loads $sp or writes it from registers (guest_owns_entry_sp): no
+# exit restores their entry $sp, so the stack census leaves them unwrapped, as it leaves resume
+# bodies.
 GUEST_SP_ENTRIES: set[int] = set()
-# The $sp loads of the body emit_function is emitting that carry their run-time verdict
-# (_sp_load_check, #1935); delay_slot_lines reads it, so its many call sites stay as they are.
+# The $sp loads and register writes of $sp of the body emit_function is emitting that carry
+# their run-time verdict (_sp_load_check, #1935, #3576); delay_slot_lines reads it, so its many
+# call sites stay as they are.
 _BODY_SP_CHECKS: set[int] = set()
 
 
@@ -1551,13 +1553,44 @@ _STORE_OPCODES = frozenset({0x28, 0x29, 0x2A, 0x2B, 0x2E, 0x39, 0x3A, 0x3D, 0x3E
 #: A pseudo-register the walk keeps while no path to a word has loaded $sp from anything but
 #: the frame's own slot. The meet keeps it only where every path does.
 _OWN_SP = -1
+#: A pseudo-register the walk keeps while, on every path to a word, $sp holds no sum or
+#: difference of registers the walk does not know (`addu sp, sp, v1`, #3576). A later write
+#: of a known value or `move sp, reg` gives it back, as an alloca's epilogue does.
+_HELD_SP = -2
+
+
+def _writes_sp_from_registers(w):
+    """True when ``w`` is add, addu, sub or subu into $sp from two registers, neither $zero,
+    other than an alloca's ``subu sp, sp, reg`` (or ``sub``).
+
+    An alloca or a VLA only lowers $sp inside the body's frame, and its epilogue frees it
+    (`move sp, fp`, or a reload of the saved $sp), so it is an ordinary frame adjustment: it
+    keeps the restore, and a census build still wraps the body (review of #3589 at 6cbb327).
+    """
+    return (w is not None and w >> 26 == 0 and w & 0x3F in (0x20, 0x21, 0x22, 0x23)
+            and rd(w) == 29 and 0 not in (rs(w), rt(w))
+            and not (rs(w) == 29 and w & 0x3F in (0x22, 0x23)))
+
+
+def _adjusts_sp_by_register(w):
+    """True when ``w`` is ``addu sp, sp, reg`` or ``add`` (either operand order): a register
+    write of $sp that moves it by a register's value rather than setting it.
+
+    It is checked as it runs, but on its own terms (_sp_load_check): a move down is an alloca
+    by a negative size, and a move up that stays below the entry $sp frees one, so both stay in
+    the frame and keep the restore (third review of #3589). Only a move to or above the entry
+    $sp, as eh_return's ``addu sp, sp, v1`` makes into an outer frame, leaves it (#3576).
+    """
+    return (_writes_sp_from_registers(w) and w & 0x3F in (0x20, 0x21)
+            and 29 in (rs(w), rt(w)))
 
 
 def _frame_step(w, regs, slots):
     """One non-control word's effect on the values known as offsets from the entry $sp."""
     regs, slots = dict(regs), dict(slots)
     op, fn = w >> 26, w & 0x3F
-    offset = (regs[rs(w)] + s16(w)) & 0xFFFFFFFF if rs(w) in regs else None
+    displacement = s16(w & 0xFFFC) if op in (0x3A, 0x3D, 0x3E) else s16(w)
+    offset = (regs[rs(w)] + displacement) & 0xFFFFFFFF if rs(w) in regs else None
     target, value = None, None
     if op in (0x08, 0x09):
         target, value = rt(w), offset
@@ -1570,7 +1603,11 @@ def _frame_step(w, regs, slots):
         target, value = rd(w), regs.get(rs(w) or rt(w))
     if op in _STORE_OPCODES and offset is not None:
         width = 16 if op in (0x3D, 0x3E) else 4
-        for slot in [slot for slot in slots if offset - 4 < slot < offset + width]:
+        # The entry $sp's alignment is unknown: svl.q may write twelve bytes below its
+        # address, while svr.q and sv.q write forward. Offsets and slots wrap at 32 bits.
+        first = (offset - 12) & 0xFFFFFFFF if op == 0x3D and not (w & 2) else offset
+        for slot in [slot for slot in slots
+                     if (slot - first) & 0xFFFFFFFF < width or (first - slot) & 0xFFFFFFFF < 4]:
             del slots[slot]
         if op == 0x2B and rt(w) in regs:
             slots[offset] = regs[rt(w)]
@@ -1587,12 +1624,17 @@ def _frame_step(w, regs, slots):
         regs.pop(reg, None)
     if target and value is not None:
         regs[target] = value
+    if 29 in written:
+        if _writes_sp_from_registers(w):
+            regs.pop(_HELD_SP, None)
+        elif 29 in regs or (op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w))):
+            regs[_HELD_SP] = 0
     return regs, slots
 
 
-def guest_sp_exits(elf, start, insns, labels):
+def guest_sp_exits(elf, start, insns, labels, ranges):
     """The exits of a body that leave $sp as the guest set it (#1892, #1935)."""
-    return _sp_exit_walk(elf, start, insns, labels)[0]
+    return _sp_exit_walk(elf, start, insns, labels, ranges=ranges)[0]
 
 
 def _loads_foreign_sp(w, regs, slots):
@@ -1601,9 +1643,9 @@ def _loads_foreign_sp(w, regs, slots):
             and _OWN_SP not in _frame_step(w, {**regs, _OWN_SP: 0}, slots)[0])
 
 
-def _sp_exit_walk(elf, start, insns, labels, work=None):
+def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     """(the exits of a body that leave $sp as the guest set it, all of its exits, the
-    addresses of the $sp loads that made them the guest's).
+    addresses of the $sp loads and register writes of $sp that made them the guest's).
 
     A callable body owes its caller the entry $sp, and its exits restore it (F3E). A load of
     $sp from memory is a longjmp or a context switch: it moves into the frame whose $sp it
@@ -1611,6 +1653,17 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     such a load reaches leaves $sp to the guest, as a resume body's exits do. The body's
     other exits keep the contract. A frame adjustment (`addiu sp, sp, imm`) or `move sp, fp`
     keeps it too.
+
+    A sum or difference of two registers written to $sp (_writes_sp_from_registers) leaves $sp
+    to the guest at the exits it reaches, as such a load does: the `addu sp, sp, v1` in the
+    delay slot of GCC's eh_return epilogue moves $sp by the unwinder's adjustment (#3576). A
+    later write of a value known here, or `move sp, reg`, gives the contract back, as the
+    `move sp, fp` after an alloca's `subu sp, sp, v0` does. Like a load, such a write is
+    checked when it runs (_sp_load_check), and its address is in the third set too: one that
+    leaves the frame upwards, as eh_return's does into an outer frame, makes the body's tail
+    transfers owe no restore and release the restores recorded before them, and its returns
+    say so to the drain. One that stays between where $sp was and the entry $sp frees the
+    body's own space and keeps the restore.
 
     So does freeing an alloca: the body binds $fp from $sp, saves $sp in its frame and
     reloads it through $fp. It must record the entry $sp at its tail transfers, because the
@@ -1622,9 +1675,12 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     The walk follows every path from the entry and keeps what is known as an offset from the
     entry $sp: registers, including copies of $sp, and memory in the frame. A call keeps the
     call-saved registers and the frame; a store through a register not known here is taken
-    to miss the frame. An exit is the address of a transfer that leaves the body, or the
-    address outside the body it falls into. Whether such a load really left the frame is
-    known only when it runs: emit_function checks each one there (_sp_load_check).
+    to miss the frame. A linking branch that is no call (is_linked_call, over ``ranges``, the
+    spans function_flow walked) is a branch that writes $ra before its slot: it keeps every
+    other register, and one that is a jump (ends_straight_line, #3585) has no not-taken
+    path. An exit is the address of a transfer that leaves the body, or the address outside
+    the body it falls into. Whether such a load or write really left the frame is known only
+    when it runs: emit_function checks each one there (_sp_load_check).
 
     A computed jump may land on any label, so its state goes to every label. A fan-out that
     cannot change a label is skipped (`hub`, below), which keeps the walk linear in the body
@@ -1633,6 +1689,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     "skipped".
     """
     if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
+               or _writes_sp_from_registers(read32(elf, addr))
                for addr in insns):
         return frozenset(), frozenset(), frozenset()
     states, pending, guest, exits, foreign = {}, [], set(), set(), set()
@@ -1640,7 +1697,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
 
     def leave(addr, regs):
         exits.add(addr)
-        if _OWN_SP not in regs:
+        if _OWN_SP not in regs or _HELD_SP not in regs:
             guest.add(addr)
 
     def reach(addr, regs, slots, exit_at=None):
@@ -1661,10 +1718,10 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
     # label holds a state at or below A, and states only shrink, so every label is at or
     # below hub. A state at or above hub would leave each of them as it is: reach() would
     # return without a push, and for a label outside the body the exit is recorded already,
-    # guest-owned too when _OWN_SP (always 0 while present) is missing, since then it was
-    # missing from a state fanned out before.
+    # guest-owned too when _OWN_SP or _HELD_SP (each always 0 while present) is missing, since
+    # then it was missing from a state fanned out before.
     hub = None
-    reach(start, {29: 0, _OWN_SP: 0}, {})
+    reach(start, {29: 0, _OWN_SP: 0, _HELD_SP: 0}, {})
     while pending:
         addr = pending.pop()
         regs, slots = states[addr]
@@ -1672,16 +1729,17 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
         if w is None or is_eret(w):
             continue
         if not is_control(w):
-            if _loads_foreign_sp(w, regs, slots):
+            if _loads_foreign_sp(w, regs, slots) or _writes_sp_from_registers(w):
                 foreign.add(addr)
             reach(addr + 4, *_frame_step(w, regs, slots))
             continue
         pc_read = is_jal_pc_read(addr, w) and not ADDRESS_SPACE.unrelocated_jump(addr)
-        if pc_read and 31 in regs:
+        linked_branch = is_link(w) and not is_linked_call(elf, addr, w, ranges)
+        if (pc_read or linked_branch) and 31 in regs:
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg != 31}
         slot = read32(elf, addr + 4)
-        if _loads_foreign_sp(slot, regs, slots):
+        if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot):
             foreign.add(addr + 4)
         after = _frame_step(slot, regs, slots) if slot is not None else (regs, slots)
         op, fn = w >> 26, w & 0x3F
@@ -1703,12 +1761,15 @@ def _sp_exit_walk(elf, start, insns, labels, work=None):
                         {k: v for k, v in hub[1].items() if after[1].get(k) == v})
         elif pc_read:
             reach(addr + 8, *after)
-        elif op == 3 or (op == 0 and fn == 0x09) or is_link(w):
-            kept = {k: v for k, v in after[0].items() if k in _CALL_SAVED_GPRS or k == _OWN_SP}
+        elif op == 3 or (op == 0 and fn == 0x09) or (is_link(w) and not linked_branch):
+            kept = {k: v for k, v in after[0].items()
+                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP)}
             reach(addr + 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
-            reach(addr + 8, *((regs, slots) if is_likely(w) else after))
+            # The `b` idiom still reaches the word after its slot here, as before #3585.
+            if not (linked_branch and ends_straight_line(elf, addr, w, ranges)):
+                reach(addr + 8, *((regs, slots) if is_likely(w) else after))
     if work is not None:
         work.update(counts)
     return frozenset(guest), frozenset(exits), frozenset(foreign)
@@ -1758,19 +1819,20 @@ def _frame_walk_discarded(elf, insns, options):
     return refused
 
 
-def guest_owns_entry_sp(elf, start, insns, labels):
+def guest_owns_entry_sp(elf, start, insns, labels, ranges):
     """True when some exit of a body leaves $sp as the guest set it (guest_sp_exits)."""
-    return bool(guest_sp_exits(elf, start, insns, labels))
+    return bool(guest_sp_exits(elf, start, insns, labels, ranges))
 
 
 def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False):
     """The single host-exit policy for callable and live-frame resume entries.
 
-    ``sp_kept`` is a guest-owned exit of a body that checks its $sp loads (_sp_load_check):
+    ``sp_kept`` is a guest-owned exit of a body that checks its $sp loads and register writes
+    of $sp (_sp_load_check):
     the drain that ran it learns whether one of them left the frame, and the release's bound
     (sr_tail_note_exit).
     """
-    if sp_kept and not stack_census:
+    if sp_kept:
         return "sr_tail_note_exit(_sp_kept, _sp_named); return;"
     if resumable:
         return "return;"
@@ -1792,7 +1854,8 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
     the transfer and the drain applies it once the chain completes, exactly where the
     nested native return used to apply it. A resume body owes none, and under the stack
     census the wrapper restores after its own drain. ``sp_kept`` is an exit of a body that
-    loads $sp: it owes the restore only while every $sp load it ran stayed in its frame
+    loads $sp or writes it from registers: it owes the restore only while every such load or
+    write it ran stayed in its frame
     (``_sp_kept``, _sp_load_check), and ``_sp_named`` is its entry $sp or else the release's
     bound. ``fn_symbol`` keeps a known target's
     direct call (no dispatcher entry); ``None`` keeps a computed or unknown target's
@@ -1800,15 +1863,22 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
     """
     fn = fn_symbol if fn_symbol else "NULL"
     suffix = f" /* {comment} */" if comment else ""
-    if sp_kept and not stack_census:
+    if sp_kept:
         return f"sr_tail_record(s, {target_expr}, {fn}, _sp_named, _sp_kept); return;{suffix}"
     if resumable or stack_census:
         return f"sr_tail_record(s, {target_expr}, {fn}, 0u, 0u); return;{suffix}"
     return f"sr_tail_record(s, {target_expr}, {fn}, _sp_entry, 1u); return;{suffix}"
 
 
-def _sp_load_check(line, indent="    "):
+def _sp_load_check(line, indent="    ", *, adjust=False):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
+
+    A write of $sp from registers (_writes_sp_from_registers, #3576) gets the same verdict, so
+    the C names keep "load". An alloca's ``subu sp, sp, reg`` is no such write and is not
+    checked. ``adjust`` is a write that moves $sp by a register (_adjusts_sp_by_register): it
+    leaves the frame only when it lands at or above the body's entry $sp, as eh_return's
+    ``addu sp, sp, v1`` does, and its release's bound is where it landed. A move down, an
+    alloca by a negative size, or up but below the entry $sp, an alloca free, stays.
 
     As the interpreter decides it (sp_load_leaves_frame): a load that leaves $sp between
     where it was and the body's entry $sp frees only the body's own space, an alloca free.
@@ -1819,6 +1889,10 @@ def _sp_load_check(line, indent="    "):
     whose restore is at or below it, so a piece's load into a frame that an earlier body of
     the chain handed on keeps that body's restore.
     """
+    if adjust:
+        return (f"{indent}{{ {line}\n"
+                f"{indent}  if (s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;\n"
+                f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, s->r[29], s->r[29]); }} }}")
     return (f"{indent}{{ uint32_t _sp_load = s->r[29];\n{line}\n"
             f"{indent}  if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;\n"
             f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, _sp_load, s->r[29]); }} }}")
@@ -1891,7 +1965,7 @@ def emit_host_stack_check(entry_expr):
 
 def emit_host_fallthrough(resumable, stack_census=False, sp_kept=False):
     """Natural C fallthrough follows the same entry contract without a fake guest return."""
-    if sp_kept and not stack_census:
+    if sp_kept:
         return "sr_tail_note_exit(_sp_kept, _sp_named); /* guest fall-through: guest owns SP */"
     if resumable:
         return "/* resume fall-through: guest owns SP */"
@@ -2016,6 +2090,11 @@ def wr(i, expr):
         _PROMO_LINE.writes.add(i)
         return f"_gpr{i} = {expr}; SR_PROMO_SYNC(s, {i}u, _gpr{i});"
     return f"s->r[{i}] = {expr};"
+
+
+def wr_load(i, expr):
+    # A discarded destination still performs the read, including its memory hooks.
+    return f"(void)({expr});" if i == 0 else wr(i, expr)
 
 
 def _nanf(pc, op, fd, out, ins, options=None):
@@ -2212,11 +2291,11 @@ def _lle_access_stmt(addr, w, op, delay_branch_pc):
     in_delay = 1 if delay_branch_pc is not None else 0
     branch = G(delay_branch_pc) if delay_branch_pc is not None else "0u"
     bodies = {
-        0x20: wr(rt(w), "((uint32_t)(int32_t)(int8_t)MEM_R8(_ea))"),
-        0x21: wr(rt(w), "((uint32_t)(int32_t)(int16_t)MEM_R16(_ea))"),
-        0x23: wr(rt(w), "MEM_R32(_ea)"),
-        0x24: wr(rt(w), "MEM_R8(_ea)"),
-        0x25: wr(rt(w), "MEM_R16(_ea)"),
+        0x20: wr_load(rt(w), "((uint32_t)(int32_t)(int8_t)MEM_R8(_ea))"),
+        0x21: wr_load(rt(w), "((uint32_t)(int32_t)(int16_t)MEM_R16(_ea))"),
+        0x23: wr_load(rt(w), "MEM_R32(_ea)"),
+        0x24: wr_load(rt(w), "MEM_R8(_ea)"),
+        0x25: wr_load(rt(w), "MEM_R16(_ea)"),
         0x31: f"s->fi[{rt(w)}] = MEM_R32(_ea);",
         0x28: f"MEM_W8_PC(_ea, {R(rt(w))}, {G(addr)});",
         0x29: f"MEM_W16_PC(_ea, {R(rt(w))}, {G(addr)});",
@@ -2489,7 +2568,7 @@ def _effect_load(addr, w, options, delay_branch_pc):
     op, base, target = w >> 26, rs(w), rt(w)
     address = f"{R(base)} + {simm(w)}"
     access = _LOAD_EFFECT_FORMS[op]
-    return wr(target, access.format(address=address)), None, 0
+    return wr_load(target, access.format(address=address)), None, 0
 
 
 _LOAD_EFFECT_FORMS = {
@@ -4022,17 +4101,21 @@ def is_control(w):
         return True
     return op in (2, 3) or (op == 0 and fn in (0x08, 0x09)) or is_cond_branch(w)
 
-def ends_straight_line(pc, w):
+def ends_straight_line(elf, pc, w, ranges):
     """Whether control never continues past the delay slot of the transfer at ``pc``.
 
-    True for `j`, `jr`, `jalr $zero` and the `b` idiom (beq $zero, $zero; the analyzer's
-    BRANCH_UNCOND), unless a guest patch or an enhancement rewrite replaces that `b`: the
-    replacement may fall through, so its not-taken path stays in the body.
+    True for `j`, `jr`, `jalr $zero`, a statically taken non-linking branch (the analyzer's
+    BRANCH_UNCOND) and a `bal` that is a jump, not a call (#3585;
+    entry_frame_balance.linked_branch_is_jump), unless a guest patch or an enhancement
+    rewrite replaces that branch: the replacement may fall through, so its not-taken path
+    stays in the body.
     """
     op, fn = w >> 26, w & 0x3F
     if op == 2 or (op == 0 and (fn == 0x08 or (fn == 0x09 and rd(w) == 0))):
         return True
-    if not is_cond_branch(w) or branch_kind(w) != BRANCH_UNCOND:
+    if not is_cond_branch(w) or (
+            branch_kind(w) != BRANCH_UNCOND
+            and not entry_frame_balance.linked_branch_is_jump(elf, pc, w, ranges)):
         return False
     return pc not in GUEST_PATCHES and (pc not in ENHANCEMENT_SITES
                                         or ADDRESS_SPACE.runtime_module)
@@ -4097,6 +4180,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
     # successor, as the analyzer's CFG says (analyze.branch_kind). The words after its
     # delay slot join the body only when another edge reaches them; walking on into them
     # copied the next function's code, never run from this entry, into every body (#1730).
+    # A `bal` that is a jump, not a call, is always taken too: the words after its slot are
+    # the data its target reads through $ra, translated as code before #3585.
     continuations = {}
     # Delay slots of transfers that never fall through (j, jr, jalr $zero, `b`). A
     # branch may also land on such a slot: on that path the slot is an ordinary
@@ -4202,7 +4287,9 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 # bal/bgezal/bltzal to a callable is a CALL shaped exactly like `jal`
                 # (#968): its target is an entry, never a label of this body, and both
                 # paths continue at the link. `bal .+8` and a frame-releasing
-                # continuation target are jumps with a link and stay two-way branches.
+                # continuation target are jumps with a link and stay branches; an
+                # always-taken one of the latter (`bal` over inline data) has no
+                # not-taken successor, like the `b` idiom (ends_straight_line, #3585).
                 insns.add(pc + 4)
                 seen.add(pc + 4)
                 next_pc = pc + 8
@@ -4224,7 +4311,7 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                     stack.append(t)
                 insns.add(pc + 4)
                 seen.add(pc + 4)
-                if ends_straight_line(pc, w):
+                if ends_straight_line(elf, pc, w, ranges):
                     terminator_slots.add(pc + 4)
                     break
                 # Both successors of any other conditional branch belong to one native
@@ -4509,7 +4596,8 @@ def delay_slot_lines(ds, dsw, branch_pc, lle_cpu=None,
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
-    return [_sp_load_check(line, indent) if ds in _BODY_SP_CHECKS else line]
+    return [_sp_load_check(line, indent, adjust=_adjusts_sp_by_register(dsw))
+            if ds in _BODY_SP_CHECKS else line]
 
 # ---------------------------------------------------------------------------
 # Offline static verification trace simulation (--static-verify).
@@ -4778,7 +4866,7 @@ class _BodyContext:
     and ``guest_exits`` are the exits of a body that claimed only some (#1935).
     ``sp_kept`` is a body whose guest-owned exits tell the drain whether a $sp load it ran
     left its frame (a TAIL by its record, a return by sr_tail_note_exit), and ``sp_checks``
-    are those loads (_sp_load_check).
+    are those loads and its register writes of $sp (_sp_load_check).
     """
     elf: object
     ranges: object
@@ -4808,7 +4896,7 @@ def _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges):
         # whatever block the address order puts next.
         owner_word = read32(elf, label - 4) if label - 4 in insns else None
         slot_word = read32(elf, label)
-        if (owner_word is not None and ends_straight_line(label - 4, owner_word)
+        if (owner_word is not None and ends_straight_line(elf, label - 4, owner_word, ranges)
                 and slot_word is not None and continues_to_next_word(slot_word)
                 and label + 4 not in insns and label not in continuations
                 and in_ranges(label + 4, ranges)):
@@ -4859,7 +4947,8 @@ def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
     line = normal_line(addr, w, options=ctx.options)
-    out.append(_sp_load_check(line) if addr in ctx.sp_checks else line)
+    out.append(_sp_load_check(line, adjust=_adjusts_sp_by_register(w))
+               if addr in ctx.sp_checks else line)
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
         # the resulting flow before any native continuation (spec 3.4).
@@ -5083,10 +5172,12 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
                                         indent="      ", options=ctx.options))
         out.append(f"      {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
     elif ds_is_syscall and dsw is not None and not lle_cpu:
-        out.append(f"    sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
-        # JR with syscall in delay slot. This is not reachable for current eboot stubs (handled by is_stub),
-        # but if reached in general code, route it via the correct raw-syscall mechanism with PC.
-        out.append(f"    sr_raw_syscall(s, 0x{(dsw >> 6) & 0xFFFFF:x}u, {G(ds)}); {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)}")
+        # The syscall runs before the tail is recorded, and may change the target register.
+        out.append(f"    {{ uint32_t _t = {emit_latched_target(a)};")
+        out.append(f"      {emit_code_pointer_check('_t', addr)}")
+        out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
+        out.append(f"      sr_raw_syscall(s, 0x{(dsw >> 6) & 0xFFFFF:x}u, {G(ds)});")
+        out.append(f"      {emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
     elif ds_is_syscall and dsw is not None:
         # LLE: the delay-slot syscall raises with BD set (spec 3.4).
         out.append(f"    sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
@@ -5337,19 +5428,24 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             elf, start, ranges, known, resume_owners=resume_owners,
             dispatch_boundaries=dispatch_boundaries, options=options)
     insns, labels, continuations = flow
-    # An exit that a load of $sp reaches leaves $sp to the guest, as a resume body's do. A body
-    # whose emission is certain to be refused gives the same refusal without the walk.
+    # An exit that a load of $sp, or a write of it from registers, reaches leaves $sp to the
+    # guest, as a resume body's do. A body whose emission is certain to be refused gives the
+    # same refusal without the walk.
     guest_exits, exits, foreign_loads = (
         (frozenset(), frozenset(), frozenset())
         if resumable or _frame_walk_discarded(elf, insns, options)
-        else _sp_exit_walk(elf, start, insns, labels))
-    # Whether a $sp load left the frame is known only when it runs (#1935): a body with
-    # guest-owned exits keeps its entry $sp and checks each such load. A TAIL record owes the
-    # restore exactly when every load it ran was an alloca free, and releases the restores
-    # recorded before it in the chain, up to the bound in _sp_named, when one left the
-    # frame; a return says the same to the drain (sr_tail_note_exit). The census records no
-    # restore at a TAIL, so it keeps the static verdict.
-    sp_kept = not stack_census and bool(guest_exits)
+        else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
+    # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
+    # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
+    # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
+    # releases the restores recorded before it in the chain, up to the bound in _sp_named,
+    # when one left the frame; a return says the same to the drain (sr_tail_note_exit). The
+    # census records no restore at a TAIL, so it keeps the static verdict, except for a body
+    # that moves $sp by a register (_adjusts_sp_by_register): only the run-time verdict tells
+    # its alloca from eh_return's move, and the census leaves it unwrapped either way, so its
+    # TAIL records carry the restore it still owes (third review of #3589).
+    sp_kept = bool(guest_exits) and (not stack_census or any(
+        _adjusts_sp_by_register(read32(elf, a)) for a in foreign_loads))
     if guest_exits:
         if not ADDRESS_SPACE.runtime_module:
             GUEST_SP_ENTRIES.add(start)
@@ -5984,7 +6080,11 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
             layout = code_overlay_layout(data)
             module.overlay_check_len = layout.check_bytes
             module.overlay_check_fnv1a64 = fnv1a64(data[:layout.check_bytes])
-        data = code_overlay_elf(data)
+        try:
+            data = code_overlay_elf(data)
+        except ValueError as exc:
+            module.unsupported_reason = f"code overlay cannot be translated: {exc}"
+            return module
     try:
         relocations = prx_reloc_model.model_relocations(data, name)
     except prx_reloc_model.RelocationModelError as exc:
@@ -6503,6 +6603,37 @@ def shared_library_source_text(module, texts, options=None):
     return "\n".join(lines) + "\n" + "\n\n".join(texts) + "\n"
 
 
+def _replace_if_changed(staged, path):
+    """Move ``staged`` over ``path`` unless ``path`` already holds the same bytes.
+
+    A regeneration rewrites every chunk, and Make rebuilds each chunk object from its source
+    and the shared header, so keeping a file whose bytes are unchanged keeps its time and
+    recompiles only the units that did change (#3399). Returns whether ``path`` was replaced.
+    """
+    try:
+        with open(path, "rb") as current, open(staged, "rb") as fresh:
+            same = current.read() == fresh.read()
+    except FileNotFoundError:
+        same = False
+    if same:
+        os.remove(staged)
+        return False
+    os.replace(staged, path)
+    return True
+
+
+def _write_generated(path, text):
+    """Write generated ASCII ``text`` to ``path`` through a staged copy, keeping an identical file."""
+    staged = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(staged, "w", encoding="ascii", newline="\n") as f:
+            f.write(text)
+        return _replace_if_changed(staged, path)
+    finally:
+        if os.path.exists(staged):
+            os.remove(staged)
+
+
 def write_shared_library_sources(out_dir, module_translations, options=None):
     """Write each shared module's translation units and remove ones a previous run left.
 
@@ -6518,8 +6649,8 @@ def write_shared_library_sources(out_dir, module_translations, options=None):
             row = fallback_unit_row(name[:-2], texts)
             if row is not None:
                 fallbacks.append(row)
-            with open(os.path.join(out_dir, name), "w", encoding="ascii", newline="\n") as f:
-                f.write(shared_library_source_text(module, texts, options=options))
+            _write_generated(os.path.join(out_dir, name),
+                             shared_library_source_text(module, texts, options=options))
     for entry in os.listdir(out_dir):
         stem, suffix = os.path.splitext(entry)
         source = stem + ".c"
@@ -7581,14 +7712,12 @@ def _write_chunks(base_name, boundaries, renames, backend, llvm_lowered, llvm_fa
                     parts.append(f"    sr_resume_register_body(0x{a_val:08x}u, "
                                  f"{prefix}_{a_val:08x});\n")
         parts.append("}\n")
-        with open(f"{base_name}_{i}.c", "w", encoding="ascii", newline="\n") as f:
-            f.write(rename_generated_entries("".join(parts), renames))
+        _write_generated(f"{base_name}_{i}.c", rename_generated_entries("".join(parts), renames))
         llvm_bodies = [ft for ft in chunk if isinstance(ft, codegen_llvm.LLVMBody)]
         llvm_path = f"{base_name}_{i}.ll"
         if llvm_bodies:
             module = codegen_llvm.chunk_module(os.path.basename(llvm_path), llvm_bodies, renames)
-            with open(llvm_path, "w", encoding="ascii", newline="\n") as f:
-                f.write(module.render())
+            _write_generated(llvm_path, module.render())
         else:
             for stale in (llvm_path, f"{base_name}_{i}_ll.o", f"{base_name}_{i}_ll.bc"):
                 if os.path.exists(stale):
@@ -8189,7 +8318,9 @@ def _translate(argv):
     # The main Make targets publish only after every chunk, report and stale-file cleanup has
     # succeeded. Stage each file beside its destination so a failed write never truncates a
     # previously complete translation; .DELETE_ON_ERROR handles a failure between the two
-    # final replacements in mk/pipeline.mk.
+    # final replacements in mk/pipeline.mk. The shared header keeps its time when its bytes
+    # are unchanged, so the chunks that include it do not all recompile (#3399); <game>_recomp.c
+    # is always replaced, because it is the target that tells Make this run happened.
     funcs_h_tmp = f"{funcs_h_path}.tmp.{os.getpid()}"
     out_c_tmp = f"{out_c}.tmp.{os.getpid()}"
     try:
@@ -8197,7 +8328,7 @@ def _translate(argv):
                            enhancement=ENHANCEMENT_PKG_META is not None, options=options)
         with open(out_c_tmp, "w", encoding="ascii", newline="\n") as f:
             f.write(rename_generated_entries("\n".join(main_out), renames))
-        os.replace(funcs_h_tmp, funcs_h_path)
+        _replace_if_changed(funcs_h_tmp, funcs_h_path)
         os.replace(out_c_tmp, out_c)
     finally:
         for temporary in (funcs_h_tmp, out_c_tmp):

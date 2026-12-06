@@ -54,7 +54,7 @@ CLI_TABLE_RE = re.compile(r"^static const PlayerCliOption k_player_cli_options\[
 C_STRING = r'"(?:[^"\\\n]|\\.)*"'
 CLI_TOKEN_RE = re.compile(
     rf'\{{\s*"(?P<option>--[a-z0-9-]+)"\s*,\s*(?:NULL|{C_STRING})\s*,'
-    rf'\s*(?P<help>NULL|(?:{C_STRING}\s*)+)\s*,\s*(?:true|false)\s*\}},?'
+    rf'\s*(?P<help>NULL|(?:{C_STRING}\s*)+)(?:\s*,\s*(?:true|false))+\s*\}},?'
     r'|(?P<directive>\#[^\n]+)|/\*[\s\S]*?\*/|//[^\n]*|\s+'
 )
 ENV_SYMBOL_RE = re.compile(r"\b[A-Z][A-Z0-9_]+\b")

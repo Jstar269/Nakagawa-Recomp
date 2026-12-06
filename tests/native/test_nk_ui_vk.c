@@ -632,6 +632,11 @@ static NkUiVk *backend_create(const NkUiTextBackend *text) {
     return nk_ui_vk_create(&init);
 }
 
+/* When set, frame() prepares and renders through the tracked entry points with
+   this track and leaves their verdict in g_track_result (test_draw_evidence). */
+static const NkUiVkTrack *g_track = NULL;
+static NkUiVkDrawResult g_track_result;
+
 /* One frame, as a host records it: prepare outside the render pass, render
    inside it, then the target is copied out and read back. `drawn` is what
    prepare is given and `rendered` what render is given (normally the same).
@@ -656,7 +661,9 @@ static bool frame(Target *t, NkUiVk *vk, const NkUiDrawList *drawn, const NkUiDr
     if (g_gpu.BeginCommandBuffer(cb, &begin) != VK_SUCCESS) {
         return false;
     }
-    *prepare_ok = nk_ui_vk_prepare(vk, drawn, cb, g_frame % FRAMES);
+    *prepare_ok = g_track != NULL
+                      ? nk_ui_vk_prepare_tracked(vk, drawn, cb, g_frame % FRAMES, g_track)
+                      : nk_ui_vk_prepare(vk, drawn, cb, g_frame % FRAMES);
     memset(&clear, 0, sizeof(clear));
     clear.color.float32[0] = (float)channel(clear_rgba, 24) / 255.0f;
     clear.color.float32[1] = (float)channel(clear_rgba, 16) / 255.0f;
@@ -673,7 +680,10 @@ static bool frame(Target *t, NkUiVk *vk, const NkUiDrawList *drawn, const NkUiDr
     g_gpu.CmdBeginRenderPass(cb, &pass, VK_SUBPASS_CONTENTS_INLINE);
     /* Render runs after a refused prepare too, so a check that the target holds
        only the clear colour tests that render itself drew nothing. */
-    *render_ok = nk_ui_vk_render(vk, rendered, cb, (uint32_t)t->w, (uint32_t)t->h);
+    *render_ok = g_track != NULL
+                     ? nk_ui_vk_render_tracked(vk, rendered, cb, (uint32_t)t->w, (uint32_t)t->h,
+                                               &g_track_result)
+                     : nk_ui_vk_render(vk, rendered, cb, (uint32_t)t->w, (uint32_t)t->h);
     g_gpu.CmdEndRenderPass(cb);
     memset(&copy, 0, sizeof(copy));
     copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -744,6 +754,9 @@ static bool draw(Target *t, NkUiVk *vk, const NkUiDrawList *list, uint32_t clear
 
 static uint8_t g_bitmap[BIG_SIDE * BIG_SIDE];
 static int g_raster_calls = 0;
+/* test_draw_evidence: when not empty, font 0 rasterises only these bytes, as a
+   text engine whose other glyphs fail. */
+static const char *g_raster_only = "";
 
 static uint8_t coverage(uint32_t glyph, int row, int col) {
     return (uint8_t)((glyph * 53u + (uint32_t)row * 29u + (uint32_t)col * 17u) & 0xFFu);
@@ -806,6 +819,9 @@ static bool text_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
         return true;
     }
     if (glyph == ' ') {
+        return false;
+    }
+    if (g_raster_only[0] != '\0' && (glyph > 0xFFu || strchr(g_raster_only, (int)glyph) == NULL)) {
         return false;
     }
     {
@@ -1513,6 +1529,146 @@ static int test_tall_waves_fit_the_texture_limit(void) {
 /* Fail closed: NULL arguments, a slot out of range, a malformed list or one
    nested too deep are refused and draw nothing; render draws only the list
    prepare took; the backend recovers on the next good frame. */
+/* Draw evidence (#3507): a tracked element counts as shown only when every command it has drew
+   whole. Each case is a fresh backend, so no glyph cached by an earlier case answers for it. */
+static int evidence_case(const char *only, const NkUiVkTrack *track, NkUiDrawBuffer *buffer,
+                         bool *tracked, bool *any) {
+    Target target;
+    NkUiVk *vk;
+    bool ok;
+    g_raster_only = only;
+    CHECK(target_open(&target, 96, 48), "open a 96 x 48 target");
+    vk = backend_create(&g_text);
+    CHECK(vk != NULL, "create the backend with the synthetic text engine");
+    g_track = track;
+    memset(&g_track_result, 0xA5, sizeof(g_track_result));
+    ok = draw(&target, vk, &buffer->list, 0x000000FFu);
+    g_track = NULL;
+    g_raster_only = "";
+    *tracked = g_track_result.tracked;
+    *any = g_track_result.any;
+    nk_ui_vk_destroy(vk);
+    target_close(&target);
+    nk_ui_draw_buffer_destroy(buffer);
+    memset(buffer, 0, sizeof(*buffer));
+    CHECK(ok, "the frame prepares and renders");
+    return 1;
+}
+
+static int test_draw_evidence(void) {
+    static const char question[] = "Delete? Y";
+    NkUiVkTrack track;
+    NkUiDrawBuffer buffer;
+    bool tracked = true;
+    bool any = false;
+    const NkUiPixelRect line = {4, 4, 92, 20};
+    memset(&buffer, 0, sizeof(buffer));
+    memset(&track, 0, sizeof(track));
+    track.required[track.required_count++] = 7u;
+    track.required[track.required_count++] = 8u;
+    track.optional[track.optional_count++] = 9u;
+
+    /* Every glyph rasterised: the question and its label count, the space between them too. */
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u),
+          "a question and a label");
+    CHECK(evidence_case("", &track, &buffer, &tracked, &any) && tracked && any,
+          "every character drawn: the elements count as shown");
+
+    /* The review's case: only the question mark can be rasterised. Something drew, the
+       question did not: no evidence. */
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u),
+          "a question and a label");
+    CHECK(evidence_case("?No", &track, &buffer, &tracked, &any) && !tracked && any,
+          "a question drawn as its question mark alone is not shown");
+
+    /* One glyph missing from a label is enough to withhold the evidence. */
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u),
+          "a question and a label");
+    CHECK(evidence_case("Delt?YN", &track, &buffer, &tracked, &any) && !tracked && any,
+          "a label missing a glyph is not shown");
+
+    /* A required element with no command at all. */
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u),
+          "the question alone");
+    CHECK(evidence_case("", &track, &buffer, &tracked, &any) && !tracked && any,
+          "a required element that was not laid out is not shown");
+
+    /* An optional element may be absent, but when present it must draw whole; an untracked
+       element's missing glyphs do not matter. */
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){44, 24, 92, 40}, "Q", 1, 0, 16, 0xFFFFFFFFu, 3u),
+          "a question, a label and an untracked run");
+    CHECK(evidence_case("Delt?YNo", &track, &buffer, &tracked, &any) && tracked && any,
+          "an untracked run's missing glyph leaves the evidence alone");
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){44, 24, 92, 40}, "Q", 1, 0, 16, 0xFFFFFFFFu, 9u),
+          "a question, a label and a second line");
+    CHECK(evidence_case("Delt?YNo", &track, &buffer, &tracked, &any) && !tracked && any,
+          "an optional line that is laid out must draw whole");
+
+    /* A tracked command its scissor clips away, and one whose draw falls outside the
+       framebuffer, are not seen. */
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u) &&
+              nk_ui_draw_add_scissor(&buffer, true, (NkUiPixelRect){10, 10, 10, 20}, 1u) &&
+              nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_scissor(&buffer, false, (NkUiPixelRect){10, 10, 10, 20}, 1u),
+          "the question under an empty scissor");
+    CHECK(evidence_case("", &track, &buffer, &tracked, &any) && !tracked && any,
+          "a question clipped away is not shown");
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u) &&
+              nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_scissor(&buffer, true, (NkUiPixelRect){10, 10, 10, 20}, 1u) &&
+              nk_ui_draw_add_text(&buffer, line, "Y", 1, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_scissor(&buffer, false, (NkUiPixelRect){10, 10, 10, 20}, 1u),
+          "the question drawn, and a second command of it under an empty scissor");
+    CHECK(evidence_case("", &track, &buffer, &tracked, &any) && !tracked && any,
+          "an element with one command clipped away is not shown whole");
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16, 0xFFFFFFFFu, 8u) &&
+              nk_ui_draw_add_scissor(&buffer, true, (NkUiPixelRect){200, 0, 300, 48}, 1u) &&
+              nk_ui_draw_add_text(&buffer, (NkUiPixelRect){200, 4, 300, 20}, question,
+                                  sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u) &&
+              nk_ui_draw_add_scissor(&buffer, false, (NkUiPixelRect){200, 0, 300, 48}, 1u),
+          "the question past the framebuffer's right edge");
+    CHECK(evidence_case("", &track, &buffer, &tracked, &any) && !tracked && any,
+          "a question outside the framebuffer is not shown");
+
+    /* A run longer than the backend shapes in one go: the characters past the last shaped
+       glyph are not drawn, so the run is not whole. */
+    {
+        static char long_run[8200];
+        memset(long_run, 'A', sizeof(long_run));
+        CHECK(nk_ui_draw_add_text(&buffer, line, long_run, sizeof(long_run), 0, 16, 0xFFFFFFFFu, 7u) &&
+                  nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 24, 40, 40}, "No", 2, 0, 16,
+                                      0xFFFFFFFFu, 8u),
+              "a run past the shaping limit and a label");
+        CHECK(evidence_case("", &track, &buffer, &tracked, &any) && !tracked && any,
+              "a run the shaper cut short is not shown");
+    }
+
+    /* Only ID 0 required: nothing is asked for, so an optional element that draws is no
+       evidence on its own. */
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u),
+          "the question alone");
+    memset(&track, 0, sizeof(track));
+    track.required[track.required_count++] = 0u;
+    track.optional[track.optional_count++] = 7u;
+    CHECK(evidence_case("", &track, &buffer, &tracked, &any) && !tracked && any,
+          "a track whose required elements are all ID 0 is never evidence");
+
+    /* No track asks for nothing and gets no evidence. */
+    CHECK(nk_ui_draw_add_text(&buffer, line, question, sizeof(question) - 1u, 0, 16, 0xFFFFFFFFu, 7u),
+          "the question alone");
+    memset(&track, 0, sizeof(track));
+    CHECK(evidence_case("", &track, &buffer, &tracked, &any) && !tracked && any,
+          "an empty track is never evidence");
+    return 1;
+}
+
 static int test_fail_closed(void) {
     static const NkUiVertex vertices[4] = {
         {0.0f, 0.0f, 0.0f, 0.0f, 0xFFFFFFFFu}, {8.0f, 0.0f, 0.0f, 0.0f, 0xFFFFFFFFu},
@@ -1635,6 +1791,7 @@ int main(void) {
     RUN(test_waves);
     RUN(test_image_shrinks_per_axis);
     RUN(test_tall_waves_fit_the_texture_limit);
+    RUN(test_draw_evidence);
     RUN(test_fail_closed);
 #undef RUN
     gpu_close();

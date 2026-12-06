@@ -863,6 +863,17 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_OPEN_SAVES, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Cheats (#2639): the game's cheats, each on or off. The words count the
+                       ones a launch applies. */
+                    if (model->cheats_shown) {
+                        const char *cheats = safe_text(model->cheats_label, NK_UI_STR(TITLE_CHEATS));
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, cheats, NK_UI_BUTTON_LARGE));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_CHEATS, cheats,
+                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                            result = action(PLAYER_UI_ACTION_OPEN_CHEATS, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
                     nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_BACK), NK_UI_BUTTON_LARGE));
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_BACK, NK_UI_STR(TITLE_BACK), NK_UI_BUTTON_LARGE)) {
                         result = action(PLAYER_UI_ACTION_BACK, model->title_index,

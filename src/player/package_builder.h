@@ -286,6 +286,11 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                                                    const char *data_root);
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root);
+/* True when <data_root>/prerequisites/installed.json exists (a per-user build-tools
+ * install is present) and at least one pinned artifact is not counted as installed
+ * (for example, a pre-#3457 MSYS2 record without a "package" object, #3480). */
+bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
+                                                       const char *data_root);
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
  * prereqs/ beside bin/ and source/: the python/, msys64/ and notices/ layout of

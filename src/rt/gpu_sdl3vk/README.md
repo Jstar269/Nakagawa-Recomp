@@ -105,7 +105,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   destination, so its primitives share the batch, drawn last to first, and match `ge.c` with
   one copy. Points that read the destination share a batch until one lands on a guest pixel
   an earlier point of the batch drew; that point opens the next batch, with a new copy
-  (`point_batch_place`), so points match `ge.c` on this path too. On the interlock path (`VK_EXT_fragment_shader_interlock`
+  (`point_batch_place`), so points match `ge.c` on this path too. A copy takes the whole target,
+  or, when the snapshot already holds the target, only the rows drawn into since, each row whole
+  (#3552): the validation layer's synchronization validation tracks a narrower region as one range
+  per row and carries those ranges into every later render pass of the command buffer.
+  On the interlock path (`VK_EXT_fragment_shader_interlock`
   with `fragmentShaderPixelInterlock` and `fragmentStoresAndAtomics`) such batches run
   `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK`. Each fragment loads the
   target as a storage image, blends, and stores it inside a pixel-ordered interlock, so
@@ -369,6 +373,24 @@ go on decides the transition:
   reports it again, rebuilds the swapchain. When that rebuild finds the window minimized (a 0x0
   surface) or the surface query fails, the old swapchain stays and the next acquire rebuilds it;
   the frame was presented and the renderer goes on.
+- The swapchain is made with the identity pre-transform whenever the surface offers it
+  (`sdl3vk_pick_swap_transform`), at the window's own orientation: a surface that reports a 90 or
+  270 degree transform (Android with the phone turned to landscape) may give its extent in the
+  display's native orientation (a phone's driver) or the window's (the emulator's), so the extent
+  is swapped when its orientation differs from SDL's window size, and the compositor rotates the
+  finished image. On Android a new window pixel size or display orientation from SDL also rebuilds
+  the swapchain at the next present or pause-overlay query, for drivers that report neither
+  suboptimal nor out of date. The picture is letterboxed upright in that image and is never
+  pre-rotated, so creating the swapchain with the surface's own transform, as before, showed it on
+  its side and stretched. Android reports a swapchain whose transform differs from the display's as
+  suboptimal on every frame; when the compositor rotates by design, such a result rebuilds only if
+  the extent the swapchain would be made with (`sdl3vk_swap_extent`, clamped to the surface's image
+  extent limits as the swapchain's own is) differs from the one it has. The decisions are the pure
+  functions `sdl3vk_swap_extent`, `sdl3vk_suboptimal_needs_rebuild` and
+  `sdl3vk_resize_rebuild_due`, which `tests/native/gpu_capture_selftest.c` drives, and the
+  lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
+  line on stderr (surface extent, transform, the transform it was created with) is printed on
+  Android; elsewhere only for a surface whose transform is not the identity.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why
@@ -658,8 +680,11 @@ a title whose GPU path falls back.
 
 To measure again: run a title on the GPU GE with `SR_GPU_STATS=1`. Each accepted present that handed
 anything to the software renderer prints `GEGPU_FALLBACK present gpu=<n>` followed by
-`<reason>=<software primitives>/<readbacks>` for each reason it had; a present that did not prints
-nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
+`<reason>=<software primitives>/<readbacks>` for each reason it had, then, when `color_test` was one,
+its causes in a token of their own, `color_test_cause=<cause>:<software primitives>/<readbacks>,...`
+(`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
+`filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
+did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
 presents and compare with the rule.
 
 ## Environment variables
@@ -691,8 +716,10 @@ presents and compare with the rule.
   saved and how long pipeline creation took.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
-  if the layer is requested but missing). See `docs/DEBUGGING.md` for FBSNAP/FBDUMP capture
-  controls.
+  if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
+  reported an error, and runs selected legs under it with synchronization validation by itself
+  (`--validation`). See `docs/DEBUGGING.md` (Quick recipes) for that run and for FBSNAP/FBDUMP
+  capture controls.
 
 ## PSP/GE semantics that MUST carry over (hard-won, see ge.c comments)
 

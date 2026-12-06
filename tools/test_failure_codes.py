@@ -192,9 +192,10 @@ PLAYER_NOT_CODES = {
     "READY", "ERROR", "GET", "POST",
     # environment variables without a project prefix
     "APPDATA", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
-    # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE as
-    # two adjacent literals, the marker it looks for in a package's executable
-    "FILE",
+    # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
+    # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
+    # executable
+    "FILE", "CHOICES",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",
@@ -454,6 +455,12 @@ class StopBoundaryTests(unittest.TestCase):
         recorded = dict(re.findall(
             r'dispatch_record_semantic_stop_issue\(\s*"([a-z0-9-]+)",\s*(\d+)u\)', recomp))
         self.assertGreater(len(recorded), 1)
+        # The scheduler names a deadlock end the same way, with its issue (#3382).
+        sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
+        deadlock = re.findall(r'#define SCHED_GUEST_DEADLOCK_BOUNDARY\s+"([a-z0-9-]+)"', sched)
+        deadlock_issue = re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)
+        self.assertEqual((len(deadlock), len(deadlock_issue)), (1, 1))
+        recorded[deadlock[0]] = deadlock_issue[0]
         names |= set(recorded)
         hle = hle_sources.text()
         names |= set(re.findall(r'#define HLE_LIBFONT_STARTUP_BOUNDARY\s+"([a-z0-9-]+)"', hle))

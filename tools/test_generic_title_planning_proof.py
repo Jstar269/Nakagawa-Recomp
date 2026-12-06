@@ -413,8 +413,12 @@ class HstProfileIsolation(unittest.TestCase):
 class InvalidManifestsFailClosed(unittest.TestCase):
     def test_malformed_manifests_are_rejected_by_validator(self) -> None:
         base = _load(SYNTHETIC2)
+        with self.subTest(case="duplicate_key"), self.assertRaisesRegex(
+            title_manifest.TitleManifestError, "duplicate"
+        ):
+            title_manifest.loads_manifest('{"schema_version":1,"schema_version":1}')
+
         cases = [
-            ("duplicate_key", lambda m: None, "duplicate"),  # handled via loads
             ("unknown_field", lambda m: m.update({"unexpected": True}), "unknown field"),
             ("bad_kind", lambda m: m.update({"kind": "arcade"}), "unsupported title kind"),
             ("retail_without_disc", lambda m: (m.update({"kind": "retail"}), m.pop("disc", None)), "require disc"),
@@ -428,16 +432,7 @@ class InvalidManifestsFailClosed(unittest.TestCase):
         for label, mutate, fragment in cases:
             with self.subTest(case=label):
                 mutated = copy.deepcopy(base)
-                try:
-                    mutate(mutated)
-                except Exception:
-                    pass
-                # Special case duplicate key needs raw JSON
-                if label == "duplicate_key":
-                    raw = '{"schema_version":1,"schema_version":1}'
-                    with self.assertRaises(title_manifest.TitleManifestError):
-                        title_manifest.loads_manifest(raw)
-                    continue
+                mutate(mutated)
                 with self.assertRaises(title_manifest.TitleManifestError) as cm:
                     title_manifest.validate_manifest(mutated)
                 self.assertIn(fragment.lower(), str(cm.exception).lower())
@@ -874,11 +869,15 @@ class DirectMakeRetirementTests(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertRegex(makefile, r"(?m)^CODEGEN_PROFILE_ARG \?=")
         pipeline = (ROOT / "mk" / "pipeline.mk").read_text(encoding="utf-8")
-        self.assertRegex(pipeline, r"(?m)^\t.*\$\(CODEGEN_TOOL\) .*\$\(CODEGEN_PROFILE_ARG\)")
+        self.assertRegex(pipeline, r"(?m)^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: [^\n]*\n\t\$\(CODEGEN_RUN\)$")
+        self.assertRegex(pipeline, r"(?m)^CODEGEN_RUN = .*\$\(CODEGEN_TOOL\) .*\$\(CODEGEN_PROFILE_ARG\)")
         stamps = (ROOT / "mk" / "smoke_gates.mk").read_text(encoding="utf-8")
         self.assertIn("CODEGEN_PROFILE_ARG=$(CODEGEN_PROFILE_ARG)", stamps)
         self.assertEqual(self._get("CODEGEN_PROFILE_ARG", "hst", "CODEGEN_PROFILE_ARG=--profile=probe"),
                          "--profile=probe")
+        # The command codegen runs, expanded by Make, carries the value the probe was given.
+        self.assertIn("--profile=probe",
+                      self._get("CODEGEN_RUN", "hst", "CODEGEN_PROFILE_ARG=--profile=probe").split())
 
     def test_hst_name_has_no_direct_make_title_defaults(self) -> None:
         self.assertEqual(self._get("CODEGEN_PROFILE_ARG", "hst"), "")

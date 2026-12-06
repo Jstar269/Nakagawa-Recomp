@@ -254,8 +254,12 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 - A merge of `main` preserves newer-main behavior, regenerates only the controls it requires, reruns the affected gates
   and freezes the exact head.
 - Every merge of `main` and every control refresh forces new hosted CI. Only a substantive correction needs a new
-  review. A CI-change approval carries across a merge that leaves the CI-protected files unchanged; a merge that
-  changes one withdraws it ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)).
+  review. A CI-change approval carries across a merge of `main` when every CI-protected file the PR itself changes
+  keeps the bytes it had at the approved head; the integrator then records it for the new head without asking again.
+  A merge that changes the bytes of one of those files withdraws it
+  ([After a merge of `main`](docs/CI.md#after-a-merge-of-main)).
+- The maintainer may approve the CI changes of several PRs in one sentence that names each of them ("approve the CI
+  changes in #A and #B"). Each named PR still needs its own independent review at the head that is approved.
 - **Integration** is the maintainer's: only the maintainer integrates and lands pull requests, directly or through the
   integrator in a landing they authorized. The integrator may merge `main` into a handed-off PR, resolve its
   generated-content conflicts and refresh its controls. Only a head whose full required hosted CI is green lands; green

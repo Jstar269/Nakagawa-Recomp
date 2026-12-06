@@ -2406,9 +2406,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeUnsetCallback of the ID that sceGeSetCallback returned gave 0)",
+            "uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): an ID below 0 or at 16 or above is refused with 0x80000100 before the table is touched",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
+            "tests/native/hle_thread_selftest.c:test_ge_unset_callback_refuses_out_of_range_ids",
         ],
-        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); this runtime also returns 0 for an unregistered or out-of-range ID, which no PSP cell records (#341)",
+        "limitation": "unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); an ID outside the 16-entry table is refused with 0x80000100 and an unregistered ID inside it returns 0, both following uOFW and recorded by no PSP cell (#341)",
     },
     "h_LockLwMutex": {
         "status": "partial",
@@ -3261,6 +3263,22 @@ for _kind, _oracle_cell, _selftest_cell, *_kind_handlers in _UTILITY_NONE_KINDS:
                 f"separate handlers, reviewed on the same cell for their own calls only (#2807)"
             ),
         }
+
+# The gamedata install's first Update while RUNNING declines the install (#3387): nothing is copied
+# from PSP_GAME/INSDIR and nothing is created on the Memory Stick, and the dialog finishes with the
+# common result 1 (CANCEL) instead of the result 0 it once gave after copying nothing.
+HANDLER_METADATA["h_GamedataDialogUpdate"]["limitation"] += (
+    "; after an InitStart, the first Update while RUNNING declines the install (#3387): nothing is "
+    "copied from PSP_GAME/INSDIR and no folder or PARAM.SFO is created, the decline is named on "
+    "stderr (GAMEDATA_INSTALL_UNMEASURED), a person at the window is told in a notice, and the "
+    "dialog finishes with the common result 1 (CANCEL); result 1 for a gamedata install that "
+    "stopped without installing is PPSSPP-derived, not PSP-measured (derived-translated from "
+    "hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, "
+    "Core/Dialog/PSPGamedataInstallDialog.cpp PSPGamedataInstallDialog::Abort), and the status "
+    "sequence to it (RUNNING, then FINISHED at the next Update) is the runtime's shared dialog "
+    "model, UNMEASURED for this dialog (selftest: "
+    "test_gamedata_install_declines_and_run_goes_on, test_gamedata_install_notice_in_window)"
+)
 
 # Opt-in online ad hoc handlers (#1139): PPSSPP-derived, not PSP-measured; fail closed with
 # 0x80010086 unless SR_ADHOC_ENABLED=1.

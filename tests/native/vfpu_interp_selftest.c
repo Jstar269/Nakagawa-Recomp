@@ -4266,6 +4266,40 @@ static void wd_place(CpuState *s, int f, uint32_t w, const uint32_t *src) {
     }
 }
 
+static int check_vmmul_pair_asymmetric(void) {
+    const int c = find_overlap_diff_case("vmmul-p-asymmetric");
+    CHECK(c >= 0, "vmmul.p is in the overlap-diff header");
+    if (c < 0) return 1;
+
+    CpuState aot, interp;
+    setup_identity_compute(&aot);
+    /* S columns (1,2), (3,4); T columns (5,7), (11,13). Slot 1 uses
+     * S's second column, giving 3*5 + 4*7. */
+    aot.v[16] = 1.0f; aot.v[17] = 2.0f;
+    aot.v[20] = 3.0f; aot.v[21] = 4.0f;
+    aot.v[32] = 5.0f; aot.v[33] = 7.0f;
+    aot.v[36] = 11.0f; aot.v[37] = 13.0f;
+    interp = aot;
+    overlap_diff_run_codegen(&aot, c);
+    const int kind = sr_vfpu_interp(&interp, overlap_diff_cases[c].w);
+    CHECK(kind == SR_VFPU_COMPUTE, "vmmul.p interpreter executes");
+    int bad = kind != SR_VFPU_COMPUTE;
+
+    static const unsigned slots[] = {0, 1, 4, 5};
+    static const uint32_t expected[] = {0x41980000u, 0x422c0000u, 0x42140000u, 0x42aa0000u};
+    for (unsigned i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+        const unsigned slot = slots[i];
+        const int ok = aot.vi[slot] == expected[i] && interp.vi[slot] == expected[i];
+        CHECK(ok, "vmmul.p output word");
+        if (!ok) {
+            fprintf(stderr, "vmmul.p v[%u]: want 0x%08x aot=0x%08x interp=0x%08x\n",
+                    slot, expected[i], aot.vi[slot], interp.vi[slot]);
+            bad = 1;
+        }
+    }
+    return bad;
+}
+
 static int check_vfpu_wide_dot_measured(void) {
     int bad = 0, reported = 0;
     const uint32_t *p = wd_stream, *end = wd_stream + sizeof(wd_stream) / sizeof(wd_stream[0]);
@@ -4563,6 +4597,7 @@ int main(void) {
     bad |= check_vf2i_measured_cells();
     bad |= check_vi2f_scales();
     bad |= check_vfpu_wide_dot_measured();
+    bad |= check_vmmul_pair_asymmetric();
     bad |= check_vfpu_wide_dot_quoted_cells();
     bad |= check_log2_top_knot();
     bad |= check_alias_edge_sweep();

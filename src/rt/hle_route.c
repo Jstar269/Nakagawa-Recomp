@@ -11,6 +11,9 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+#include "../platform/n3ds/lite_log.h"
+#endif
 #include "../core/nk_shared_helpers.h"
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
@@ -244,6 +247,9 @@ void hle_exit_close_audio_dump(void) {
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+    nk_lite_exit_reason(label, status != 0);
+#endif
     sr_trace_close();
     hle_exit_audio_stats();
     hle_exit_close_audio_dump();
@@ -1100,7 +1106,19 @@ int sr_route_load(const char *path) {
     }
     if (trace_route) sr_perf_window_route_loaded(NULL, 0u);
     if (s_route_nlegacy > 0) {
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* The parser accepts at most ROUTE_MAX_LEGACY rows. Keep this
+         * temporary conversion off the native coroutine stack. */
+        size_t n = (size_t)s_route_nlegacy;
+        uint32_t *rf = malloc(4u * n * sizeof *rf);
+        if (!rf) {
+            route_fail("LITE_ROUTE_ALLOCATION_FAILED: %d rows in '%s'", s_route_nlegacy, path);
+            return 0;
+        }
+        uint32_t *rm = rf + n, *rw = rm + n, *rs = rw + n;
+#else
         uint32_t rf[ROUTE_MAX_LEGACY], rm[ROUTE_MAX_LEGACY], rw[ROUTE_MAX_LEGACY], rs[ROUTE_MAX_LEGACY];
+#endif
         int stick_rows = 0;
         for (int i = 0; i < s_route_nlegacy; i++) {
             rf[i] = s_route_legacy[i].f;
@@ -1112,6 +1130,9 @@ int sr_route_load(const char *path) {
         s_route_legacy_nseg = sr_input_from_rows(
             rf, rm, rw, rs, s_route_nlegacy, s_input_budget, s_route_legacy_seg,
             (int)(sizeof s_route_legacy_seg / sizeof s_route_legacy_seg[0]));
+#ifdef SR_LITE_COMPACT_MEMORY
+        free(rf);
+#endif
         if (s_route_legacy_nseg < 0) {
             s_route_legacy_nseg = 0;
             route_fail("pad script '%s' does not fit the segment table", path);
