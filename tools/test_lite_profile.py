@@ -31,6 +31,7 @@ RT = ROOT / "src" / "rt"
 ACE_C = RT / "ace.c"
 DRIVER_C = RT / "driver.c"
 LAUNCH_C = ROOT / "src" / "core" / "nk_launch.c"
+PLATFORM_H = LAUNCH_C.with_name("nk_platform.h")
 CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
 MAKE = shutil.which("mingw32-make") or shutil.which("make")
 
@@ -57,10 +58,9 @@ FIXED = {
     "SR_DEVELOPER_MODE": "0",
 }
 
-# What the launcher writes, word for word, for an Authentic launch with these settings off
+# What the launcher writes for an Authentic launch with these settings off
 # (src/core/nk_launch.c). A change there must be considered here.
 LAUNCHER_AUTHENTIC_EXPORTS = (
-    "SR_GPU_GE=1",
     "SR_PRESENT_UPSCALE=off",
     "SR_MOVIE_UPSCALE=off",
     "SR_ACE_LOAD_AUTO=0",
@@ -226,6 +226,20 @@ class LiteProfileSourceTests(unittest.TestCase):
                 self.assertIn(f'"{export}"', launcher)
                 name, value = export.split("=", 1)
                 self.assertEqual(FIXED[name], value)
+
+    def test_the_launcher_exports_the_lite_gpu_ge_default(self) -> None:
+        launcher = LAUNCH_C.read_text(encoding="utf-8")
+        self.assertEqual(FIXED["SR_GPU_GE"], "1")
+        self.assertIn("envp[env_count++] = env_ge;", launcher)
+        shared_default = 'snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);'
+        if shared_default in launcher:
+            platform = PLATFORM_H.read_text(encoding="utf-8")
+            definitions = re.findall(
+                r'^#define[ \t]+NK_PLAY_GPU_GE[ \t]+"([^"\n]*)"[ \t]*$', platform, re.MULTILINE
+            )
+            self.assertEqual(definitions, ["1"])
+        else:
+            self.assertIn('snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=1");', launcher)
 
     def test_every_launcher_variable_is_fixed_or_left_alone(self) -> None:
         launcher = LAUNCH_C.read_text(encoding="utf-8")
