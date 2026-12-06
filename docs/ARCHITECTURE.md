@@ -124,7 +124,8 @@ ordinary unexplained stack delta reports `FAILED`. An unobserved workload report
 `NOT_OBSERVED`; a balanced workload that misses generated callable entries reports
 `PARTIAL` with `unobserved=N`, so `COMPLETE` requires observing every expected entry.
 A callable body that loads `$sp`, or writes it from two registers (#3576, as in
-`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write), owns its exit `$sp`,
+`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write unless `v0` is known to be
+negative, #3858), owns its exit `$sp`,
 so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
 `unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
 (`addu sp, sp, reg`) keeps the run-time verdict described under tail transfers, so its tail
@@ -797,7 +798,11 @@ register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
 bound is where it landed; a move down is an alloca by a negative size and keeps the restore.
 An alloca's `subu sp, sp, v0` is not checked: it is an ordinary frame adjustment and keeps the
-restore. Once a restore is
+restore. A `subu sp, sp, reg` whose register the frame walk knows to be negative on every path,
+set by `addiu`, `lui` and `ori` or a move, moves `$sp` up as that `addu` does, so it is a write of
+`$sp` from two registers and checked as one (#3858). The walk forgets a value at a call and does
+not follow one through memory, so a subu of a value it cannot see stays an alloca. Once a
+restore is
 void, the first restore recorded after the release is the chain's. A body that leaves that way by
 returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
 for the enclosing drain and for an interpreted caller's continuation.
