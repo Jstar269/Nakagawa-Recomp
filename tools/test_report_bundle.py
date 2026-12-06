@@ -457,6 +457,21 @@ class BundleTests(unittest.TestCase):
                     else:
                         self.assertEqual(body, text[-96:])
 
+    def test_utf16_tail_keeps_whole_surrogate_pairs(self) -> None:
+        label = "logs/player-output.txt"
+        text = "x" * 16 + "\U0001f642AB"
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            raw = bom + text.encode(encoding)
+            (self.fx.logs / "player-output.txt").write_bytes(raw)
+            for limit, expected in ((6, "AB"), (8, "\U0001f642AB")):
+                with self.subTest(encoding=encoding, limit=limit), \
+                        mock.patch.object(rb, "MAX_LOG_BYTES", limit), \
+                        mock.patch.object(rb, "_LOG_TAIL_MARGIN", 8):
+                    plan = build(self.fx.inputs())
+                    cut = len(raw) - len(expected.encode(encoding))
+                    with self.written(plan) as archive:
+                        self.assertEqual(archive.read(label).decode(), f"[{cut} earlier bytes left out]\n{expected}")
+
     def test_utf16_marker_does_not_admit_binary_controls(self) -> None:
         for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
             cases = (bom + "log\x00payload".encode(encoding),

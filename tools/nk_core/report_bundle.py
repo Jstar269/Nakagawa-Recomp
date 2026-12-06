@@ -244,9 +244,16 @@ def _tail(data: bytes, limit: int, newline: bytes = b"\n") -> tuple[bytes, int]:
     end = data.find(newline, cut)
     while end != -1 and end % width:
         end = data.find(newline, end + 1)
-    if end == -1:
-        return data[cut:], cut
-    return data[end + width:], end + width
+    if end != -1:
+        return data[end + width:], end + width
+    if width == 2:
+        # A complete UTF-16 character can span two code units at the cutoff.
+        byteorder = "little" if newline == b"\n\x00" else "big"
+        before = int.from_bytes(data[cut - 2:cut], byteorder)
+        after = int.from_bytes(data[cut:cut + 2], byteorder)
+        if 0xD800 <= before <= 0xDBFF and 0xDC00 <= after <= 0xDFFF:
+            cut += 2
+    return data[cut:], cut
 
 
 # --------------------------------------------------------------------------------------------
