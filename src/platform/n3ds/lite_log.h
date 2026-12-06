@@ -9,7 +9,8 @@
 #include <stdio.h>
 
 void nk_lite_exit_reason(const char *reason, int failure);
-void nk_lite_frame_presented(uint64_t start, uint64_t end);
+void nk_lite_frame_queued(uint64_t start, uint64_t end);
+void nk_lite_frame_retired(void);
 void nk_lite_display_waited(uint64_t ticks);
 void nk_lite_hid_report(void);
 
@@ -33,6 +34,11 @@ enum { NK_LITE_WINDOW_FRAMES = 60, NK_LITE_LOG_WINDOWS = 1024 };
 typedef struct {
     uint64_t present_wait_ticks;
 } NkLiteFrameTotals;
+
+typedef struct {
+    uint64_t present_ticks, ge_calls, ge_ticks;
+    NkLiteFrameTotals time;
+} NkLiteQueuedFrame;
 
 typedef struct {
     uint64_t end_frame, intervals, interval_ticks, worst_ticks, ge_ticks, present_ticks;
@@ -75,11 +81,11 @@ static inline void nk_lite_ge_return(NkLiteFrameLog *log, FILE *out, uint32_t hz
     }
 }
 
-/* The first successful submission starts the clock. Windows accumulate
- * only counters here. Formatting and SD writes for windows happen on exit. */
+/* The first observed retirement starts the clock. Use submission-time work
+ * counters so later guest work cannot be attributed to this frame. */
 static inline void nk_lite_log_present(NkLiteFrameLog *log, FILE *out, uint32_t hz,
-                                       uint64_t start, uint64_t end, uint32_t blank,
-                                       uint32_t suspend, const NkLiteFrameTotals *total) {
+                                       uint64_t end, uint32_t blank, uint32_t suspend,
+                                       const NkLiteQueuedFrame *frame) {
     NkLiteFrameWindow *w = &log->current;
     if (log->frames) {
         const uint64_t interval = end - log->last_present;
@@ -94,12 +100,12 @@ static inline void nk_lite_log_present(NkLiteFrameLog *log, FILE *out, uint32_t 
     log->last_present = end;
     log->last_blank = blank;
     log->last_suspend = suspend;
-    w->present_ticks += end - start;
-    log->ge_calls_at_present = log->ge_calls_returned;
-    log->ge_ticks_at_present = log->ge_total_ticks;
+    w->present_ticks += frame->present_ticks;
+    log->ge_calls_at_present = frame->ge_calls;
+    log->ge_ticks_at_present = frame->ge_ticks;
     w->ge_ticks = log->ge_ticks_at_present - log->ge_ticks_at_report;
     w->time = (NkLiteFrameTotals){
-        .present_wait_ticks = total->present_wait_ticks - log->last.present_wait_ticks,
+        .present_wait_ticks = frame->time.present_wait_ticks - log->last.present_wait_ticks,
     };
     if (log->frames == 1u) {
         fprintf(out, "LITE_FIRST_PRESENT frames=1 ge_calls=%" PRIu64
@@ -109,7 +115,7 @@ static inline void nk_lite_log_present(NkLiteFrameLog *log, FILE *out, uint32_t 
     if (log->frames % NK_LITE_WINDOW_FRAMES == 0) {
         if (log->saved < NK_LITE_LOG_WINDOWS) log->windows[log->saved++] = *w;
         *w = (NkLiteFrameWindow){0};
-        log->last = *total;
+        log->last = frame->time;
         log->ge_calls_at_report = log->ge_calls_at_present;
         log->ge_ticks_at_report = log->ge_ticks_at_present;
     }

@@ -19,6 +19,7 @@ static int s_gfx, s_hid, s_ready, s_quit, s_immediate;
 static uint64_t s_poll_ns;
 static NkLitePad s_pad = { .lx = 128, .ly = 128 };
 static unsigned s_probe_frame;
+static bool s_present_queued;
 static aptHookCookie s_display_hook;
 static int s_display_hooked;
 
@@ -83,6 +84,17 @@ static int lite_top_buffer(uint8_t **buffer) {
            gfxGetScreenFormat(GFX_TOP) == GSP_BGR8_OES;
 }
 
+static void lite_complete_present(void) {
+    if (!s_present_queued) return;
+    s_present_queued = false;
+    nk_lite_frame_retired();
+}
+
+static void lite_poll_present(void) {
+    if (s_present_queued && !gspIsPresentPending(GSP_SCREEN_TOP))
+        lite_complete_present();
+}
+
 void gui_init(const char *title) {
     (void)title;
     if (s_ready || s_quit) return;
@@ -109,6 +121,10 @@ void gui_init(const char *title) {
 }
 
 void gui_shutdown(void) {
+    /* Check the final queued swap before releasing GSP. A quit must not wait
+     * for a swap just to include it in the journal. */
+    if (s_gfx && !s_immediate) lite_poll_present();
+    s_present_queued = false;
     s_ready = 0;
     if (s_display_hooked) {
         aptUnhook(&s_display_hook);
@@ -128,6 +144,7 @@ void gui_pump(void) {
         lite_quit("LITE_APT_EXIT", LITE_OS_QUIT);
         return;
     }
+    lite_poll_present();
     hidScanInput();
     circlePosition circle;
     hidCircleRead(&circle);
@@ -174,7 +191,10 @@ void gui_analog(uint8_t *lx, uint8_t *ly) {
  * writes that buffer, only while the public API reports the swap pending. A
  * frame that took longer than one 3DS refresh never waits here. */
 static int lite_wait_for_display(void) {
-    if (!gspIsPresentPending(GSP_SCREEN_TOP)) return 1;
+    if (!gspIsPresentPending(GSP_SCREEN_TOP)) {
+        lite_complete_present();
+        return 1;
+    }
     const uint64_t started = svcGetSystemTick();
     do {
         if (!aptMainLoop()) {
@@ -185,6 +205,7 @@ static int lite_wait_for_display(void) {
         gspWaitForVBlank();
     } while (gspIsPresentPending(GSP_SCREEN_TOP));
     nk_lite_display_waited(svcGetSystemTick() - started);
+    lite_complete_present();
     return 1;
 }
 
@@ -193,10 +214,10 @@ static int lite_submit(uint8_t *buffer, uint64_t *completed) {
         lite_quit("LITE_FRAME_CACHE_FLUSH_FAILED", LITE_FAILURE);
         return 0;
     }
-    /* Queue the swap and return: the guest runs on while GSP shows the frame at
-     * the next VBlank. The frame is recorded as submitted now; the next present
-     * waits for the swap before it writes the other buffer (above). */
+    /* Accept the queued swap now. Record its retirement only after observing
+     * GSP clear the pending flag. */
     gfxScreenSwapBuffers(GFX_TOP, false);
+    s_present_queued = true;
     *completed = svcGetSystemTick();
     return 1;
 }
@@ -211,7 +232,7 @@ static int lite_display_readable(uint32_t address, uint32_t bytes) {
     return bytes <= limit - phys && sr_guest_span_readable_current(address, bytes);
 }
 
-static void lite_probe_completed(const uint8_t *screen, uint32_t address, int format, uint32_t stride) {
+static void lite_probe_accepted(const uint8_t *screen, uint32_t address, int format, uint32_t stride) {
     unsigned frame = ++s_probe_frame;
     if (frame != 60 && (frame > 8 || s_early_varied)) return;
     NkLitePixelSample sample = nk_lite_sample_top(screen);
@@ -242,8 +263,8 @@ int gui_present(uint32_t address, int format, uint32_t stride) {
         return 0;
     }
     int accepted = nk_lite_present_pixels(SR_HOST(address), bytes, (unsigned)format, stride,
-            buffer, NK_LITE_SCREEN_BYTES, started, lite_submit, nk_lite_frame_presented);
-    if (accepted && s_probe_frame < 60) lite_probe_completed(buffer, address, format, stride);
+            buffer, NK_LITE_SCREEN_BYTES, started, lite_submit, nk_lite_frame_queued);
+    if (accepted && s_probe_frame < 60) lite_probe_accepted(buffer, address, format, stride);
     return accepted;
 }
 
