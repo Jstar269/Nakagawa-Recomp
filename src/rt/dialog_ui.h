@@ -158,7 +158,7 @@ void sr_dialog_ui_key(MsgDialogKey key);
  * logs the failure once by name. On a successful presentation (drawn != 0), marks the current
  * Yes/No message or save-list confirmation prompt as presented so Yes may be accepted. */
 void sr_dialog_ui_drawn(int drawn);
-/* Abandon an open dialog and log why the host can no longer show it. */
+/* Latch the reason the host cannot show dialogs and abandon any open dialog. */
 void sr_dialog_ui_abandon(const char *why);
 
 /* 1 once a present failed to draw an open dialog in this run. */

@@ -3528,8 +3528,8 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
 
 /* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
  * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
- * anything is made, so their dialogs keep the answer given at once. A window that cannot make
- * the in-game UI says so once, and its dialogs keep that answer too. */
+ * anything is made, so their dialogs keep the answer given at once. Failure to make a wanted
+ * window UI reports a presenter failure for the dialog's fallback. */
 int gui_dialog_host(void) {
     if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
     if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
@@ -3538,9 +3538,9 @@ int gui_dialog_host(void) {
     char error[256] = "";
     if (!gui_dialog_ui_make(error, sizeof(error))) {
         s_dialog_ui_unavailable = 1;
-        fprintf(stderr, "DIALOG_UI: the message dialog and the save list are not shown in the "
-                        "window: the in-game UI is unavailable (%s); each dialog is answered at "
-                        "once, as in a headless run\n", error[0] ? error : "unknown");
+        char reason[320];
+        snprintf(reason, sizeof(reason), "the in-game UI is unavailable (%s)", error[0] ? error : "unknown");
+        sr_dialog_ui_abandon(reason);
         return 0;
     }
     return 1;
@@ -5535,13 +5535,17 @@ static void selftest_dialog_host_wiring(void) {
     selftest_dialog_env("SR_PADSCRIPT", NULL);
     selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
 
-    /* A window that cannot make the in-game UI answers at once from then on, and asks once. */
+    /* A window that cannot make the in-game UI reports a presenter failure once. Hidden and
+     * automated runs that deliberately skipped construction do not report this failure. */
     {
         const unsigned makes = s_stub_dialog_ui_makes;
+        assert(s_stub_dialog_draw_fails == 0u);
         s_stub_dialog_ui_ok = 0;
-        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u &&
+               s_stub_dialog_draw_fails == 1u);
         s_stub_dialog_ui_ok = 1;
-        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u &&
+               s_stub_dialog_draw_fails == 1u);
     }
     s_dialog_ui_unavailable = 0;
 

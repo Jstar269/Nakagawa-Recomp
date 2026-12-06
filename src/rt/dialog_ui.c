@@ -278,11 +278,13 @@ void sr_dialog_ui_abandon(const char *why) {
     if (had_list) sr_savelist_overlay_abandon();
     if (!s_draw_failed) {
         s_draw_failed = 1;
-        fprintf(stderr, "DIALOG_UI: %s; abandoning the open %s and answering later dialogs at once\n",
-                why, had_msg && had_list ? "message dialog and save list"
-                : had_list              ? "save list"
-                : had_msg               ? "message dialog"
-                                        : "system dialog");
+        if (had_msg || had_list) {
+            fprintf(stderr, "DIALOG_UI: %s; abandoning the open %s and answering later dialogs at once\n",
+                    why, had_msg && had_list ? "message dialog and save list"
+                    : had_list              ? "save list" : "message dialog");
+        } else {
+            fprintf(stderr, "DIALOG_UI: %s; answering dialogs at once\n", why);
+        }
     }
 }
 
