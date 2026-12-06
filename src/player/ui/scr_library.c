@@ -531,8 +531,25 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
             } else {
                 (void)snprintf(meta, sizeof(meta), NK_UI_STR(LIBRARY_STATUS_FORMAT), status_word);
             }
-            nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
-                            title->status_rgba != 0u ? title->status_rgba : theme->muted);
+            if (title->render_notice != NULL && title->render_notice[0] != '\0') {
+                /* The latest launch left a render notice (#2151): its status line also names
+                   a GRAPHICS NOTE, a word in the render notice's brand blue, and the title
+                   page holds the full text. The line keeps its height, so the card keeps
+                   its size. */
+                NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                              NK_UI_SPACE_2);
+                if (nk_ui_begin_container(ui, nk_ui_child_id(id, 7u), &line, NULL)) {
+                    nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
+                                    title->status_rgba != 0u ? title->status_rgba : theme->muted);
+                    nk_ui_text_role(ui, nk_ui_child_id(id, 6u),
+                                    nk_ui_caps(ui, NK_UI_STR(LIBRARY_GRAPHICS_NOTE)),
+                                    NK_UI_TYPE_LABEL_S, theme->accent_dark);
+                    nk_ui_end_container(ui);
+                }
+            } else {
+                nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
+                                title->status_rgba != 0u ? title->status_rgba : theme->muted);
+            }
             nk_ui_end_container(ui);
         }
     }
@@ -941,6 +958,11 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                 ? NK_UI_STR(LIBRARY_SHOWCASE_BADGE) : title->badge;
                             /* Enhanced or Ace is in effect for the title (#2055). */
                             tile.badge_right = title->play_badge;
+                            /* The latest launch left a render notice (#2151): a badge names
+                               it, and the title page holds the full text. */
+                            if (title->render_notice != NULL && title->render_notice[0] != '\0') {
+                                tile.note_badge = NK_UI_STR(LIBRARY_GRAPHICS_NOTE);
+                            }
                             tile.art = title->cover != NULL ? NK_UI_ART_NONE
                                                             : (NkUiArtKind)title->art_kind;
                             tile.icon = title->cover != NULL ? title->cover : title->icon;

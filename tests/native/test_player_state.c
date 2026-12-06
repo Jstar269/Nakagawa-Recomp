@@ -23392,6 +23392,88 @@ int main(int argc, char **argv) {
                                          "fallback=gdi_presenter"));
         }
 
+        /* #2151: extended records travel through the real session event reader. These use
+           the existing APIs and literal wire records: the missing-feature case must gain a
+           notice, and a CPU device must keep both its CPU fact and its missing features. */
+        {
+            static const char *const records[] = {
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy,fragmentStoresAndAtomics t_ns=77\n",
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,shaderDenormPreserveFloat32,"
+                "fragmentStoresAndAtomics t_ns=77\n"
+            };
+            for (size_t f = 0u; f < sizeof(records) / sizeof(records[0]); ++f) {
+                const char *heading = NULL;
+                const char *text = NULL;
+                char status[512];
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, 0) && rep->is_game_running);
+                (void)player_app_monitor_game_session(rep, 96000 + (uint64_t)f * 1000);
+                assert(!rep->render_path_known);
+                assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                assert(append_runtime_event(rep->boot_event_file_path, records[f]));
+                (void)player_app_monitor_game_session(rep, 96500 + (uint64_t)f * 1000);
+                bool shown = player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text);
+                assert(shown && heading != NULL && text != NULL);
+                assert(strstr(text, "anisotropic filtering") != NULL);
+                assert(strstr(text, "fragment storage") != NULL);
+                if (f == 1u) {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
+                    assert(strstr(text, "Vulkan is running on the CPU") != NULL);
+                    assert(strstr(text, "precise shader maths") != NULL);
+                } else {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
+                    assert(strcmp(heading, "Graphics features unavailable") == 0);
+                }
+                assert(nk_render_path_event_format(&rep->render_path, status, sizeof(status)) > 0);
+                assert(strstr(status, "missing_features=samplerAnisotropy") != NULL);
+                assert(strstr(status, "fragmentStoresAndAtomics") != NULL);
+                assert(rep->game_count > 1);
+                assert(!player_app_render_notice(rep, rep->games[1].disc_id, &heading, &text));
+                if (f == 1u) {
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                    char after_hide[512];
+                    assert(nk_render_path_event_format(&rep->render_path, after_hide,
+                                                       sizeof(after_hide)) > 0);
+                    assert(strcmp(status, after_hide) == 0);  /* Hide keeps the reported facts. */
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+            /* A new feature still shows when this session already hid the CPU warning. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 98000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=maxSamplerAnisotropy t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 98500);
+            const char *heading = NULL;
+            const char *text = NULL;
+            assert(player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(strstr(text, "requested filtering level") != NULL);
+            assert(strstr(text, "anisotropic filtering") == NULL);
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+
+            /* A legacy healthy launch must not inherit the preceding device's feature list. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 99000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 99500);
+            assert(rep->render_path_known);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            char legacy[512];
+            assert(nk_render_path_event_format(&rep->render_path, legacy, sizeof(legacy)) > 0);
+            assert(strstr(legacy, "missing_features=") == NULL);
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+        }
+
         /* #2151: while the GPU renderer draws, the runtime reports each effect it hands to the
            software renderer for long enough (BOOT_EVENT phase=render_fallback, written by
            gui.c through nk_render_fallback_event_format). The game's page names them in one

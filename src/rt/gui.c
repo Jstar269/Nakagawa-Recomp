@@ -177,6 +177,20 @@ static void sr_gui_boot_event(const char *format, ...) {
     nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
     va_end(args);
 }
+
+#if defined(SR_SDL3VK) || defined(_WIN32)
+/* Shared by startup and gui-present-selftest: assemble the status and write the real event
+ * before any overlay is created. The in-window notice uses the same returned fallback. */
+static NkRenderPath gui_emit_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
+                                          bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
+    NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
+                                                 gpu_ge_started, vulkan_cpu);
+    path.missing_features = path.vulkan ? missing_features : 0u;
+    char line[512];
+    if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) sr_gui_boot_event("%s", line);
+    return path;
+}
+#endif
 #endif /* SR_GUI_INPUT_PATH */
 
 #ifndef SR_GUI_PRESENT_SELFTEST
@@ -2012,13 +2026,9 @@ void gui_shutdown(void) {
  * path than the one asked for. */
 #if defined(SR_SDL3VK) || defined(_WIN32)
 static void gui_report_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
-                                   bool gpu_ge_started, bool vulkan_cpu) {
-    NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
-                                                 gpu_ge_started, vulkan_cpu);
-    char line[128];
-    if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) {
-        sr_gui_boot_event("%s", line);
-    }
+                                   bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
+    NkRenderPath path = gui_emit_render_path(vulkan_asked, vulkan_started, gpu_ge_asked,
+                                              gpu_ge_started, vulkan_cpu, missing_features);
     /* The same fact goes over the picture (#2151). On the Vulkan presenter the UI pass draws it:
      * the UI is made here, at start, unless an Ace run made it already, so no present pays for
      * it. A run that cannot make it says so; the boot event above still carries the fact. */
@@ -2167,7 +2177,9 @@ void gui_init(const char *title) {
                      * CPU, which the movie upscaler takes without them. */
                     if (!gpu_ge_started) sr_movie_set_tracking(0);
                     gui_report_render_path(true, true, gpu_ge_asked, gpu_ge_started,
-                                           sdl3vk_uses_cpu());
+                                           sdl3vk_uses_cpu(),
+                                           sdl3vk_missing_features(gpu_ge_asked,
+                                                                   ge_tnl_enabled() != 0));
                     /* Soft shadows (shadow=soft) are made only by the Vulkan GE renderer. */
                     if (!gpu_ge_started && g_ace_on && ace_effective()->shadow)
                         ace_feature_unavailable(ACE_FEATURE_SHADOW, ACE_SOFT_SHADOW_SOFTWARE);
@@ -2275,7 +2287,7 @@ void gui_init(const char *title) {
         IsWindowVisible(s_hwnd), s_hwnd,
         sr_gui_raise_gdi_window, "gdi");
     /* Here when SR_VIDEO=gdi asked for this window, or when Vulkan did not start. */
-    gui_report_render_path(vulkan_asked, false, gpu_ge_asked, false, false);
+    gui_report_render_path(vulkan_asked, false, gpu_ge_asked, false, false, 0u);
     /* This window has no in-game UI pass, so it cannot show the cheats marker (cheats.h). */
     sr_cheats_marker_unavailable("the GDI window has no in-game UI");
 #ifdef SR_SDL3VK
@@ -4904,6 +4916,38 @@ void gegpu_color_test_counts(GeGpuColorTestCounts *out) { *out = s_stub_ctest; }
 
 static char s_fallback_events_path[1024];
 
+/* After selftest_render_fallback_rule has set the event file, exercise startup's actual
+ * record assembly and writer. Keeping the CPU fallback must not drop the feature list. */
+static void selftest_render_path_features(void) {
+    const uint32_t missing = (1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY) |
+                             (1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS);
+    for (int cpu = 0; cpu < 2; ++cpu) {
+        FILE *f = fopen(s_fallback_events_path, "wb");
+        assert(f && fclose(f) == 0);
+        NkRenderPath sent = gui_emit_render_path(true, true, true, true, cpu != 0, missing);
+        NkRenderPath read = {0};
+        char line[512];
+        f = fopen(s_fallback_events_path, "rb");
+        assert(f && fgets(line, sizeof(line), f));
+        assert(fgetc(f) == EOF && fclose(f) == 0);
+        assert(sent.missing_features == missing);
+        assert(strstr(line, "missing_features=samplerAnisotropy,fragmentStoresAndAtomics"));
+        assert(nk_render_path_event_parse(line, &read) && read.missing_features == missing);
+        assert(read.fallback == (cpu ? NK_RENDER_FALLBACK_VULKAN_CPU : NK_RENDER_FALLBACK_NONE));
+    }
+    /* A failed Vulkan start must not publish the failed device's feature list on GDI. */
+    FILE *f = fopen(s_fallback_events_path, "wb");
+    assert(f && fclose(f) == 0);
+    NkRenderPath sent = gui_emit_render_path(true, false, true, false, true, missing);
+    char line[512];
+    f = fopen(s_fallback_events_path, "rb");
+    assert(f && fgets(line, sizeof(line), f));
+    assert(fgetc(f) == EOF && fclose(f) == 0);
+    assert(sent.fallback == NK_RENDER_FALLBACK_GDI_PRESENTER && sent.missing_features == 0u);
+    assert(strstr(line, "missing_features=") == NULL);
+    assert(remove(s_fallback_events_path) == 0);
+}
+
 static void fallback_reset(void) {
     FILE *f = fopen(s_fallback_events_path, "wb");
     assert(f);
@@ -5656,6 +5700,7 @@ int main(int argc, char **argv) {
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
+    selftest_render_path_features();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
 #endif
