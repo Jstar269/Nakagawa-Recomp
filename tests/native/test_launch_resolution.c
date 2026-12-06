@@ -4349,9 +4349,15 @@ static void test_memstick_bring_in(const char *base) {
    BRING_IN_DESTINATION_CONFLICT when a folder of Kept copies/<slot>/Bring In/<generation>
    could not be made, or to publish a copy whose files no later read could open. One
    character shorter, the same Bring In completes. The saves folder is padded to a chosen
-   length; the limit is MAX_PATH on Windows without long paths and NK_MAX_PATH elsewhere. */
+   length; the limit is MAX_PATH on Windows without long paths and NK_MAX_PATH elsewhere.
+   A KEEP leg (the slot's save collides with the stick's copy) is bound by its retained file,
+   saves + 126 characters; a STAGE leg (no stick copy of that save; another save on the stick)
+   publishes to the stick and is bound by its completion receipt, saves + 109. A wide STAGE
+   leg adds two files to the save: 60 two-byte characters (120 UTF-8 bytes, 60 UTF-16 units)
+   and 70 ASCII characters. Windows counts UTF-16 units, so the ASCII file binds: in the unit's
+   scratch copy it is saves + 113. */
 static void memstick_bring_in_at_length(const char *base, const char *name, size_t length,
-                                        bool fits) {
+                                        bool keep, bool wide, bool fits) {
     const char sep = nk_platform_path_separator();
     char root[NK_MAX_PATH], path[NK_MAX_PATH];
     memstick_fixture_path(root, base, name);
@@ -4381,17 +4387,40 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
     NkMemstickPaths paths;
     NkMemstickLayout layout;
     NkMemstickPlanUnit offer;
+    int written;
     assert(nk_memstick_layout_paths(root, &paths));
-    memstick_bring_test_write(root, slot, "A-BOTH", "AOLD", "AM01");
-    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, "A-BOTH", "ANEW", "AM02");
+    /* The save brought in, and the stick's own save beside it. */
+    const char *unit = keep ? "A-BOTH" : "B-STAGE";
+    const char *other = keep ? "A-BOTH" : "A-OTHER";
+    memstick_bring_test_write(root, slot, unit, "AOLD", "AM01");
+    memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, other, "ANEW", "AM02");
+    char ascii[71], accented[121];
+    memset(ascii, 'F', 70u);
+    ascii[70] = '\0';
+    for (size_t i = 0; i < 60u; ++i) memcpy(accented + 2u * i, "\xc3\xa9", 2u);
+    accented[120] = '\0';
+    if (wide) {
+        char folder[NK_MAX_PATH], file[NK_MAX_PATH];
+        written = snprintf(file, sizeof(file), "%s/PSP/SAVEDATA/%s", slot, unit);
+        assert(written > 0 && (size_t)written < sizeof(file));
+        memstick_fixture_path(folder, root, file);
+        memstick_fixture_path(file, folder, ascii);
+        write_file_utf8(file, "FFFF");
+        memstick_fixture_path(file, folder, accented);
+        write_file_utf8(file, "EEEE");
+    }
     assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
     assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
     nk_memstick_layout_free(&layout);
     assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
-    assert(!strcmp(offer.name, "A-BOTH") && offer.decision == NK_MEMSTICK_PLAN_KEEP);
+    assert(!strcmp(offer.name, unit) &&
+           offer.decision == (keep ? NK_MEMSTICK_PLAN_KEEP : NK_MEMSTICK_PLAN_STAGE));
+    char published[NK_MAX_PATH];
+    written = snprintf(published, sizeof(published), "%s%cPSP%cSAVEDATA%c%s", paths.stick, sep,
+                       sep, sep, unit);
+    assert(written > 0 && (size_t)written < sizeof(published));
 
     NkMemstickCollisionResult got = nk_memstick_savedata_bring_in(root, slot, &offer);
-    int written;
     if (!fits) {
         if (got != NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
             fprintf(stderr, "Bring In with a %lu-character saves folder: %s, expected "
@@ -4402,6 +4431,7 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
         assert(nk_platform_path_missing(paths.kept_copies));
         memstick_fixture_path(path, paths.migration, "bring-in");
         assert(nk_platform_path_missing(path));
+        if (!keep) assert(nk_platform_path_missing(published));
     } else {
         if (got != NK_MEMSTICK_COLLISION_COPIED)
             fprintf(stderr, "Bring In with a %lu-character saves folder: %s, expected %s\n",
@@ -4414,20 +4444,39 @@ static void memstick_bring_in_at_length(const char *base, const char *name, size
         memstick_fixture_path(journal, paths.migration, "bring-in/test00003");
         assert(nk_platform_list_dir(journal, memstick_bring_test_receipt, &found));
         assert(found.count == 1u);
-        written = snprintf(relative, sizeof(relative),
-                           "TEST00003/Bring In/%.64s/PSP/SAVEDATA/A-BOTH/PARAM.SFO", found.first);
-        assert(written > 0 && (size_t)written < sizeof(relative));
-        memstick_fixture_path(path, paths.kept_copies, relative);
-        assert(strlen(path) == length + 126u);
+        if (keep) {
+            written = snprintf(relative, sizeof(relative),
+                               "TEST00003/Bring In/%.64s/PSP/SAVEDATA/A-BOTH/PARAM.SFO",
+                               found.first);
+            assert(written > 0 && (size_t)written < sizeof(relative));
+            memstick_fixture_path(path, paths.kept_copies, relative);
+            assert(strlen(path) == length + 126u);
+        } else {
+            /* The receipt is the deepest path; the copy is published to the stick. */
+            memstick_fixture_path(path, journal, found.first);
+            assert(strlen(path) == length + 109u);
+            assert(nk_platform_path_missing(paths.kept_copies));
+            if (wide) {
+                memstick_fixture_path(path, published, ascii);
+                assert_file_text(path, "FFFF");
+                /* read_text_file opens narrow names only; Bring In verified its bytes. */
+                memstick_fixture_path(path, published, accented);
+                assert(!nk_platform_path_missing(path));
+            }
+            memstick_fixture_path(path, published, "PARAM.SFO");
+        }
         assert_file_text(path, "AM01");
         assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) ==
                NK_MEMSTICK_COLLISION_COPIED);
         assert(!offer.name[0]);
     }
-    memstick_fixture_path(path, root, "TEST00003/PSP/SAVEDATA/A-BOTH/DATA.BIN");
+    char source[NK_MAX_PATH];
+    written = snprintf(source, sizeof(source), "TEST00003/PSP/SAVEDATA/%s/DATA.BIN", unit);
+    assert(written > 0 && (size_t)written < sizeof(source));
+    memstick_fixture_path(path, root, source);
     assert_file_text(path, "AOLD");
-    written = snprintf(path, sizeof(path), "%s%cPSP%cSAVEDATA%cA-BOTH%cDATA.BIN", paths.stick,
-                       sep, sep, sep, sep);
+    written = snprintf(path, sizeof(path), "%s%cPSP%cSAVEDATA%c%s%cDATA.BIN", paths.stick,
+                       sep, sep, sep, other, sep);
     assert(written > 0 && (size_t)written < sizeof(path));
     assert_file_text(path, "ANEW");
 }
@@ -4441,15 +4490,26 @@ static void test_memstick_bring_in_names_a_too_long_path(const char *base) {
        PARAM.SFO is the saves folder plus 126 characters. */
     if (nk_platform_path_exceeds_limit(probe, false)) {
         /* Windows without long paths: a file path of at most 259 characters. */
-        memstick_bring_in_at_length(base, "ms-limit-fit", 133u, true);
-        memstick_bring_in_at_length(base, "ms-limit-over", 134u, false);
+        memstick_bring_in_at_length(base, "ms-limit-fit", 133u, true, false, true);
+        memstick_bring_in_at_length(base, "ms-limit-over", 134u, true, false, false);
         /* Past the folder creation limit too: this is the BRING_IN_DESTINATION_CONFLICT of
            #3854. */
-        memstick_bring_in_at_length(base, "ms-limit-far", 145u, false);
+        memstick_bring_in_at_length(base, "ms-limit-far", 145u, true, false, false);
+        /* A STAGE unit: the receipt, saves + 109, binds at 259 characters. */
+        memstick_bring_in_at_length(base, "ms-stage-fit", 150u, false, false, true);
+        memstick_bring_in_at_length(base, "ms-stage-over", 151u, false, false, false);
+        /* The deepest file is the longest in UTF-16 units, not in UTF-8 bytes. */
+        memstick_bring_in_at_length(base, "ms-wide-fit", 146u, false, true, true);
+        memstick_bring_in_at_length(base, "ms-wide-over", 147u, false, true, false);
     } else {
         /* Every path here is held to NK_MAX_PATH, 511 characters. */
-        memstick_bring_in_at_length(base, "ms-limit-fit", NK_MAX_PATH - 127u, true);
-        memstick_bring_in_at_length(base, "ms-limit-over", NK_MAX_PATH - 126u, false);
+        memstick_bring_in_at_length(base, "ms-limit-fit", NK_MAX_PATH - 127u, true, false, true);
+        memstick_bring_in_at_length(base, "ms-limit-over", NK_MAX_PATH - 126u, true, false,
+                                    false);
+        /* A STAGE unit's receipt, saves + 109, is the longest path that still fits. One
+           character longer, the receipt cannot be named at all, so the offer, which reads
+           receipts, is refused before any Bring In; there is no over leg to run here. */
+        memstick_bring_in_at_length(base, "ms-stage-fit", NK_MAX_PATH - 110u, false, false, true);
     }
 }
 

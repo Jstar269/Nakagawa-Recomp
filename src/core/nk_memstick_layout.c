@@ -2766,8 +2766,25 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
     return result;
 }
 
+/* The length `path` counts toward this system's path limit: UTF-16 units on Windows,
+ * whose file APIs take wide paths, and bytes elsewhere. A UTF-8 sequence of four bytes
+ * is one surrogate pair; every other sequence is one unit. */
+static size_t bring_path_units(const char *path) {
+#ifdef _WIN32
+    size_t units = 0;
+    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
+        if ((*p & 0xC0u) == 0x80u) continue;
+        units += *p >= 0xF0u ? 2u : 1u;
+    }
+    return units;
+#else
+    return strlen(path);
+#endif
+}
+
 /* The longest folder and file paths inside a whole unit, relative to the unit and
- * joined with the platform separator. Empty when the unit has no folder or no file. */
+ * joined with the platform separator, by the length the platform limit counts. Empty
+ * when the unit has no folder or no file. */
 static bool bring_deepest(const char *path, const char *relative, char deepest_dir[NK_MAX_PATH],
                           char deepest_file[NK_MAX_PATH]) {
     UnitEntries entries = {0};
@@ -2781,7 +2798,8 @@ static bool bring_deepest(const char *path, const char *relative, char deepest_d
                                                 NK_SHARED_TEXT_COPY_REQUIRE_FIT));
         if (!ok) break;
         char *deepest = entry->is_dir ? deepest_dir : deepest_file;
-        if (strlen(below) > strlen(deepest)) memcpy(deepest, below, strlen(below) + 1u);
+        if (bring_path_units(below) > bring_path_units(deepest))
+            memcpy(deepest, below, strlen(below) + 1u);
         if (entry->is_dir) ok = bring_deepest(child, below, deepest_dir, deepest_file);
     }
     unit_free_entries(&entries);
