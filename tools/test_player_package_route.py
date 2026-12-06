@@ -2381,10 +2381,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # 6. Nothing this route did reached a repository-tracked file.
         self.assertEqual(tracked_status(), before)
 
-        # The host can present the active framebuffer again between guest flips.
-        # The player's maximum valid checkpoint takes hours at native pacing,
-        # well beyond the finite fixture's run even with those extra presents.
-        requested_frames = 1_000_000
+        # The first flip activates scanout. Each later frame writes PIXELS words
+        # and flips once. Even a static-scanout present after every pixel store
+        # cannot reach one more than all those stores and all FRAMES flips.
+        requested_frames = (FRAMES - 1) * display_smoke_generator.PIXELS + FRAMES + 1
         short = self.run_launch(
             self.sandbox / "short-acceptance-perf.csv",
             accept_presented_frames=requested_frames,
@@ -2399,6 +2399,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
             "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
             f"child_exit=44 requested_presented_frames={requested_frames}\n",
             short.stderr)
+        events = "\n".join(path.read_text(encoding="utf-8") for path in self.player_boot_event_files())
+        actual = re.search(r"^BOOT_EVENT phase=headless_acceptance status=FAIL "
+                           r"reason=checkpoint_not_reached presented_frames=(\d+)\b", events, re.MULTILINE)
+        self.assertIsNotNone(actual, "expected the short run's actual present count")
+        assert actual is not None
+        self.assertLess(int(actual[1]), requested_frames)
         self.assertNotIn("HEADLESS_ACCEPTANCE status=PASS", short_output)
         self.assertEqual(tracked_status(), before)
 
