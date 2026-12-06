@@ -218,6 +218,13 @@
         "player"
       ]
     },
+    "DISC_PATH_IS_DEVICE": {
+      "stage": "inspect",
+      "in": [
+        "disc",
+        "player"
+      ]
+    },
     "EXECUTABLE_UNSUPPORTED": {
       "stage": "inspect",
       "in": [
@@ -539,6 +546,12 @@
         "staging"
       ]
     },
+    "PREPARATION_BUSY": {
+      "stage": "import",
+      "in": [
+        "staging"
+      ]
+    },
     "PREPARATION_CANCELLED": {
       "stage": "import",
       "in": [
@@ -833,6 +846,12 @@
         "route"
       ]
     },
+    "PACKAGE_OVERLAY_REFUSED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_PRIVATE_IDENTITY_PATH": {
       "stage": "package",
       "in": [
@@ -924,6 +943,24 @@
       ]
     },
     "GUEST_ACTIVITY_UNVERIFIED": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "GUEST_EXIT_REQUESTED": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "GUEST_THREADS_ASLEEP": {
+      "stage": "run",
+      "in": [
+        "report"
+      ]
+    },
+    "GUEST_THREADS_ENDED": {
       "stage": "run",
       "in": [
         "report"
@@ -1743,6 +1780,9 @@
     "names": {
       "aot-return-target-mismatch": {
         "issue": 1034
+      },
+      "guest-deadlock": {
+        "issue": 3382
       },
       "host-fiber-stack-bounds-unavailable": {
         "issue": 118

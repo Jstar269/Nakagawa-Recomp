@@ -43,6 +43,17 @@ class BootGateTests(unittest.TestCase):
     def ordered_prefix(self) -> list[str]:
         return [event(phase) for phase in ORDERED]
 
+    def test_each_required_phase_must_precede_the_first_frame(self) -> None:
+        frame = event("first_frame", source="cpu", nonzero_pixels=1)
+        for missing in ORDERED:
+            with self.subTest(missing=missing):
+                result = self.parse([event(phase) for phase in ORDERED if phase != missing] + [frame])
+                self.assertFalse(result["ok"])
+                self.assertIn("milestones-incomplete-or-out-of-order", result["disqualifyingReasons"])
+        result = self.parse(self.ordered_prefix()[:-1] + [frame, event("display_flip")])
+        self.assertFalse(result["ok"])
+        self.assertIn("milestones-incomplete-or-out-of-order", result["disqualifyingReasons"])
+
     def test_cpu_nonblank_ordered_fault_free_run_passes(self) -> None:
         result = self.parse(self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels="0x20")])
         self.assertTrue(result["ok"])
@@ -55,6 +66,46 @@ class BootGateTests(unittest.TestCase):
         result = self.parse(self.ordered_prefix() + [event("first_frame", source="gpu", nonzero_pixels=5)])
         self.assertTrue(result["ok"])
         self.assertEqual(result["frameEvidence"], "content-validated")
+
+    def test_invalid_pixel_count_cannot_pass_with_other_frame_evidence(self) -> None:
+        for count in (-1, "invalid"):
+            with self.subTest(nonzero_pixels=count):
+                result = self.parse(
+                    self.ordered_prefix()
+                    + [event("first_frame", source="gpu", nonzero_pixels=count),
+                       event("first_content", vblank=300, brightest=32)],
+                    allow_present_only=True,
+                )
+                self.assertFalse(result["ok"])
+                self.assertIn("disqualifying-fault", result["disqualifyingReasons"])
+                self.assertEqual(len(result["faults"]), 1)
+
+    def test_present_only_does_not_accept_a_blank_cpu_frame(self) -> None:
+        result = self.parse(
+            self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=0)],
+            allow_present_only=True,
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("frame-content-unvalidated", result["disqualifyingReasons"])
+
+    def test_fault_markers_override_an_ordered_nonblank_frame(self) -> None:
+        for line in ("MEM OOR: synthetic access\n", "Unhandled synthetic event\n"):
+            with self.subTest(line=line):
+                result = self.parse(
+                    self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=1), line]
+                )
+                self.assertFalse(result["ok"])
+                self.assertIn("disqualifying-fault", result["disqualifyingReasons"])
+
+    def test_corrupt_host_open_overrides_an_ordered_nonblank_frame(self) -> None:
+        for char in ("\x03", "\ufffd"):
+            with self.subTest(character=char):
+                result = self.parse(
+                    self.ordered_prefix()
+                    + [event("first_frame", source="cpu", nonzero_pixels=1), f"Open(host0:{char})\n"]
+                )
+                self.assertFalse(result["ok"])
+                self.assertIn("malformed-host-path", result["disqualifyingReasons"])
 
     def test_offscreen_presenter_uses_window_ready_as_generic_presenter_milestone(self) -> None:
         lines = [
@@ -178,6 +229,19 @@ class BootGateTests(unittest.TestCase):
             + [
                 event("stalled", observation="no_new_flip", no_frame_vblanks="600", seconds="10"),
                 event("stalled"),
+                event("first_frame", source="cpu", nonzero_pixels=1),
+            ]
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("stalled", result["disqualifyingReasons"])
+        self.assertIn("no-frame-observation", result["observations"])
+
+    def test_a_bare_stall_survives_a_later_neutral_observation(self) -> None:
+        result = self.parse(
+            self.ordered_prefix()
+            + [
+                event("stalled"),
+                event("stalled", observation="no_new_flip", no_frame_vblanks="600", seconds="10"),
                 event("first_frame", source="cpu", nonzero_pixels=1),
             ]
         )

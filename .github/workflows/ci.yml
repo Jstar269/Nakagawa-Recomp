@@ -192,6 +192,7 @@ jobs:
       run_native: ${{ steps.paths.outputs.run_native }}
       run_windows: ${{ steps.paths.outputs.run_windows }}
       run_installer: ${{ steps.paths.outputs.run_installer }}
+      run_release_prereqs: ${{ steps.paths.outputs.run_release_prereqs }}
       run_main_smoke: ${{ steps.paths.outputs.run_main_smoke }}
       save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}
       allow_substantive: ${{ steps.paths.outputs.allow_substantive }}
@@ -745,26 +746,29 @@ jobs:
     # downloads), not hygiene or the public-export audit: they run beside it and ci_required
     # still requires their results (docs/CI.md, "Hygiene beside the substantive gates").
     needs: [classify, guest_fixtures]
-    # The suite is ~58 minutes serially on a hosted runner under coverage (the
-    # median of five landing-batch runs, 2026-11-10). Four runners split the test files with
-    # tools/ci_test_shards.py: a deterministic longest-first bin packing over the
-    # measured per-module durations in tools/ci_test_weights.json (#693). Every
-    # file runs exactly once across the shards, shards never share a working
+    # The suite is 4331 s (72.2 minutes) serially on a hosted runner under coverage (the
+    # sum of per-unit medians over seven pull-request runs of 2026-11-30). Six
+    # runners split it with tools/ci_test_shards.py: a deterministic longest-first bin
+    # packing over the measured durations in tools/ci_test_weights.json (#693), whose
+    # units are test modules and, for a module listed under split there, its test
+    # classes (MODULE.CLASS). Every test file (every class of a split module) runs
+    # exactly once across the shards, shards never share a working
     # tree, and modules that mutate tracked state never share a shard.
     # needs.python_tools.result is the aggregate of all shards, so ci_required is
-    # unchanged. The shard list comes from the classifier: four shards over every
+    # unchanged. The shard list comes from the classifier: six shards over every
     # module, or -- when a recipe-only Makefile edit is the only reason to run
-    # Python (#702) -- four shards over the modules that can observe that edit.
-    # test_production_smoke alone takes about 16 minutes and has a shard to itself;
-    # the other three plan to about 14 minutes each, and a fifth shard would not
-    # shorten the job. Four keep a full run inside the free plan's 20 concurrent
-    # jobs (docs/CI.md, "Jobs per run").
+    # Python (#702) -- five shards over the modules that can observe that edit.
+    # test_production_smoke.TestSanitizedBringup (824.16 s, its median over those runs)
+    # has a shard to itself; the other five plan to 701.34 s each, five shards would
+    # plan to 866.17-866.18 s each, and a seventh would not shorten the job. These are
+    # expected times; no hosted run has measured six shards yet. Six add two jobs to a
+    # full run (docs/CI.md, "Jobs per run").
     strategy:
       fail-fast: false
       matrix:
         # The fallback only keeps the expression parseable when classify produced no
         # outputs; the job's own condition skips it in that case.
-        shard: ${{ fromJSON(needs.classify.outputs.python_shards || '[0, 1, 2, 3]') }}
+        shard: ${{ fromJSON(needs.classify.outputs.python_shards || '[0, 1, 2, 3, 4, 5]') }}
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.guest_fixtures.result == 'success' &&
@@ -928,8 +932,8 @@ jobs:
     #   translation: HLE, scheduler, dispatch, cosimulation and its mutation
     #                corpus, interpreter and codec
     #                selftests, codegen gates
-    #   gpu:         GPU selftests on lavapipe, the pinned DXC and glslc shader
-    #                reproductions
+    #   gpu:         GPU selftests on lavapipe, OpenGL presentation on llvmpipe,
+    #                the pinned DXC and glslc shader reproductions
     #   player:      present pacing, player UI, CMake player, showcase and the
     #                player smokes that use its ISO
     #   routes:      the pinned gu-cube player smoke and the profile-zero route,
@@ -981,8 +985,9 @@ jobs:
           # spend the step's budget, and moves to the next mirror that answered after a failed
           # attempt. The install that unpacks and configures has no per-attempt bound: the step's
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
-          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential cmake curl gcc-mipsel-linux-gnu \
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
+            libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri libgles-dev libgles2 \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
             mesa-vulkan-drivers ninja-build pkg-config vulkan-tools \
@@ -1031,7 +1036,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
             -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
-            -DSDL_VULKAN=ON -DSDL_X11=ON
+            -DSDL_VULKAN=ON -DSDL_X11=ON \
+            -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
           rm -rf "$RUNNER_TEMP/sdl3-stage"
           DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
@@ -1239,6 +1245,16 @@ jobs:
         timeout-minutes: 20
         run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers
 
+      # #3523: clang's -fsanitize=undefined includes pointer-overflow (catching NULL + 0,
+      # which gcc's UBSan does not trap; shown by #3506 on src/rt/psmf_producer.c). Trap mode
+      # (-fsanitize-trap=all) needs no sanitizer runtime and covers every parser selftest
+      # that fuzz-parsers runs (test_fuzz_parsers, psmf-producer-selftest,
+      # psmf-media-selftest, test_disc_expand_ubsan).
+      - name: Run the parser selftests under clang UBSan (trap mode)
+        if: matrix.part == 'core'
+        timeout-minutes: 20
+        run: make CC=clang -j4 BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-clang-ubsan-build" FUZZ_ITERS=5000 FUZZ_SAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" DISC_EXPAND_UBSAN_FLAGS="-fsanitize=undefined -fsanitize-trap=all" fuzz-parsers
+
       # tools/test_hle_title_config_behavior.py builds the production-HLE selftest for
       # synthetic title manifests (libfont startup, module-load collisions, runtime-placed
       # modules, the diagnostics opt-in, the data-file census binding) with make. The
@@ -1364,6 +1380,30 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-capture-selftest
 
+      - name: Run the OpenGL presenter test on Mesa llvmpipe
+        if: matrix.part == 'gpu'
+        env:
+          SR_WINDOW_HIDDEN: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+          NK_GL_PRESENT_LOG: "1"
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          log="$RUNNER_TEMP/gl-present.log"
+          python3 -m unittest discover -s tools -p 'test_gl_*.py' -v 2>&1 | tee "$log"
+          # Bare OK rules out skipped tests. A host with only one usable API can still report OK.
+          if ! tail -n 1 "$log" | grep -qx 'OK'; then
+            echo "OpenGL presenter tests must all run without skips" >&2
+            exit 1
+          fi
+          for api in desktop-gl-3.3-core gles-3.0; do
+            if ! grep -Eq "^API ${api//./\\.} version=\\[[^]]+\\] renderer=\\[llvmpipe([[:space:]]|\\])" "$log"; then
+              echo "OpenGL presenter test did not report llvmpipe for $api" >&2
+              exit 1
+            fi
+          done
+
       # The Vulkan backend's coherence selftest (src/rt/gpu_sdl3vk/ge_gpu.c): render-target
       # coherence, the texture cache, the per-draw state template, filtering and blend parity
       # against the software GE. It ran on no hosted job, so a regression from #1481 went
@@ -1416,6 +1456,17 @@ jobs:
             echo "a GPU Ace, mip chain or mutant gate skipped on lavapipe" >&2
             exit 1
           fi
+
+      # The utility dialogs through the real SDL3/Vulkan presenter (#3507): keys queued on the SDL
+      # event queue, the Ace UI pass and its draw evidence, present failures and the savedata
+      # Update on a synthetic save, one case per run. The recipe stops at the first case that does
+      # not pass, an exit 77 skip (no window or device) included, so a skip fails the step.
+      - name: Run the utility dialog renderer selftest on lavapipe
+        if: matrix.part == 'gpu'
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
+          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11             make CC=gcc -j4 hle-dialog-render-selftest
 
       # The host twin's fourteen mutants (gpu-coherence-twin-mutants) each build their own
       # coherence selftest, so they run nightly; an exit 77 skip fails the step.
@@ -1945,8 +1996,9 @@ jobs:
           # spend the step's budget, and moves to the next mirror that answered after a failed
           # attempt. The install that unpacks and configures has no per-attempt bound: the step's
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
-          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential cmake curl gcc-mipsel-linux-gnu \
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
+            libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri libgles-dev libgles2 \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
             mesa-vulkan-drivers ninja-build pkg-config vulkan-tools \
@@ -1995,7 +2047,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
             -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
-            -DSDL_VULKAN=ON -DSDL_X11=ON
+            -DSDL_VULKAN=ON -DSDL_X11=ON \
+            -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
           rm -rf "$RUNNER_TEMP/sdl3-stage"
           DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
@@ -2681,9 +2734,10 @@ jobs:
     # needs.windows_runtime.result aggregates all groups, and a failing step fails
     # its group's job.
     # A group's timeout is 25 minutes for each of its parts, plus the own limit of any
-    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), so 40,
-    # as the smoke group had while they ran there (in smoke, measured at 8.1 minutes,
-    # rather than routes, at 13.9, so that no group became the run's longest job);
+    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), as the
+    # smoke group had while they ran there (in smoke, measured at 8.1 minutes, rather
+    # than routes, at 13.9, so that no group became the run's longest job), and the
+    # release prerequisites route's 35 (#3458), so 75;
     # selftests has the Windows-only Python tests' 20 minutes, so 45; smoke-ladder-fuzz
     # has three parts, so 75.
     strategy:
@@ -2698,7 +2752,7 @@ jobs:
             timeout: 25
           - group: homebrew
             parts: [homebrew]
-            timeout: 40
+            timeout: 75
           - group: routes
             parts: [routes]
             timeout: 25
@@ -3117,6 +3171,44 @@ jobs:
             2>&1 | tee "$log"
           tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
 
+      # #3458: every other Windows route builds with setup-msys2's full MSYS2 and its pacman
+      # database, never with the build tools the release ZIP carries in prereqs/, which is how
+      # #3450 reached a release candidate green. On the nightly schedule and a manual run only
+      # (the archives are about 290 MB on a cache miss), these two steps stage prereqs/ with
+      # the release's own command and build a title with nothing but its tools on PATH
+      # (tools/test_player_package_route.py). The cache holds only the downloaded archives,
+      # keyed by the manifest; staging checks each one's pinned size and SHA-256 before use.
+      - name: Restore the pinned prerequisite archives
+        if: contains(matrix.parts, 'homebrew') && needs.classify.outputs.run_release_prereqs == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\prereq-archives
+          key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}
+
+      - name: Build a title with only the release ZIP's prerequisites
+        if: contains(matrix.parts, 'homebrew') && needs.classify.outputs.run_release_prereqs == 'true'
+        shell: msys2 {0}
+        timeout-minutes: 35
+        env:
+          MSYS2_PATH_TYPE: inherit
+          VULKAN_SDK: /ucrt64
+          MAKEFLAGS: -j4
+          NK_RELEASE_PREREQS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          command -v git >/dev/null || export PATH="$PATH:/c/Program Files/Git/cmd"
+          command -v pwsh
+          command -v git
+          py="$(cygpath -u "$PYTHON")"
+          temp="$(cygpath -m "$RUNNER_TEMP")"
+          "$py" -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json \
+            --bundle-dest "$temp/release-prereqs/prereqs" --download-cache "$temp/prereq-archives"
+          log="$(cygpath -u "$RUNNER_TEMP")/release-prereqs-route.log"
+          NK_RELEASE_PREREQS_DIR="$temp/release-prereqs/prereqs" PYTHONPATH=tools "$py" -m unittest -v \
+            test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs \
+            2>&1 | tee "$log"
+          tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
+
       # AOT <-> interpreter differential over the same source-owned guest bytes.
       # One pipeline run produces both execution lanes; the comparator diffs the
       # canonical instruction trace, the ordered guest writes, the memory window
@@ -3233,12 +3325,15 @@ jobs:
       # they skip. tools/ci_test_shards.py --windows-only names them from their skip conditions,
       # so a new one joins without an edit; tools/test_installer.py's run in windows_installer.
       # Only unittest's bare OK passes, so a test that skips here too fails the step.
-      # Two of them need 8.3 short names, which the volume of the tests' temporary folders
-      # did not create here (both skipped): fsutil turns their creation on for the volume
-      # of a fresh folder under RUNNER_TEMP (the Windows default per-volume mode, then that
-      # volume; the hosted runner is elevated and the volume is its own), the tests' temporary
-      # folders are made in that folder (TMPDIR), and a probe stops the step by name when a
-      # new spaced folder there still has no 8.3 alias.
+      # Two of them need 8.3 short names, so the tests' temporary folders (TMPDIR) are made on
+      # the Windows system volume (SYSTEMDRIVE), which makes them on hosted runners: the
+      # installer job's short-name test runs, not skips, in the default temporary folder
+      # there. RUNNER_TEMP's volume (D:) is not used: on part of the hosted pool it refuses
+      # the per-volume setting ("Error -2147024846: The request is not supported.",
+      # ERROR_NOT_SUPPORTED), which stopped the step before any test (#3542). fsutil turns
+      # their creation on for the system volume (the Windows default per-volume mode, then
+      # that volume; the hosted runner is elevated and the volume is its own), and a probe
+      # stops the step by name when a new spaced folder there still has no 8.3 alias.
       - name: Run the Windows-only Python tests
         if: contains(matrix.parts, 'selftests')
         shell: msys2 {0}
@@ -3253,8 +3348,8 @@ jobs:
           py="$(cygpath -u "$PYTHON")"
           tests="$("$py" tools/ci_test_shards.py --windows-only | tr -d '\r')"
           test -n "$tests"
-          tmp="$(cygpath -m "$RUNNER_TEMP")/windows-only-tmp"
-          volume="${tmp%%/*}"
+          volume="$SYSTEMDRIVE"
+          tmp="$volume/nk-windows-only-tmp"
           fsutil.exe 8dot3name set 2
           fsutil.exe 8dot3name set "$volume" 0
           fsutil.exe 8dot3name query "$volume"
@@ -3535,10 +3630,12 @@ jobs:
       ANDROID_RESULT: ${{ needs.android_build.result }}
       WINDOWS_RESULT: ${{ needs.windows_runtime.result }}
       INSTALLER_RESULT: ${{ needs.windows_installer.result }}
-      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT; their
-      # run flags are still checked to be explicit booleans (tools/ci_required.py).
+      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT, and the
+      # release prerequisites route (#3458) through WINDOWS_RESULT; their run flags are
+      # still checked to be explicit booleans (tools/ci_required.py).
       RUN_MARKDOWN: ${{ needs.classify.outputs.run_markdown }}
       RUN_MAIN_SMOKE: ${{ needs.classify.outputs.run_main_smoke }}
+      RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}
       RUN_PYTHON: ${{ needs.classify.outputs.run_python }}
       RUN_NATIVE: ${{ needs.classify.outputs.run_native }}
       RUN_WINDOWS: ${{ needs.classify.outputs.run_windows }}

@@ -34,6 +34,13 @@
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
 #include "nk_zip.h"
+/* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
+ * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
+ * once this file has already pulled the headers in. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "native_test_isolation.h"
 #include "nk_psp_builtin_keys.h"
 #include "nk_psp_keystore.h"
@@ -369,6 +376,24 @@ static size_t test_iso_add_node(TestIsoNode *nodes, size_t *node_count,
  * small user libraries do. */
 static bool s_module_scan_empty_data_segment = false;
 
+/* When set, synthetic module members are 2-byte "~S" files (#3424). */
+static bool s_module_scan_short_sce_member = false;
+
+/* Seed the stack below this frame with repeated "~SCE" bytes so an uninitialised
+ * header[0x64] in player_scan_module_entry sees "CE" in bytes 2..3 (#3424). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void poison_stack_with_sce_magic(void) {
+    volatile unsigned char buf[131072];
+    for (size_t i = 0; i < sizeof(buf); i += 4) {
+        buf[i + 0] = '~';
+        buf[i + 1] = 'S';
+        buf[i + 2] = 'C';
+        buf[i + 3] = 'E';
+    }
+}
+
 static void write_module_scan_iso(const char *path, size_t candidate_count,
                                   bool duplicate_name, size_t child_directories,
                                   bool malformed_usrdir) {
@@ -419,7 +444,7 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
     for (size_t i = 0; i < node_count; i++) {
         if (nodes[i].is_directory) continue;
         nodes[i].lba = next_lba++;
-        nodes[i].size = TEST_ISO_MODULE_BYTES;
+        nodes[i].size = s_module_scan_short_sce_member ? 2u : TEST_ISO_MODULE_BYTES;
     }
     size_t image_size = (size_t)next_lba * TEST_ISO_SECTOR_BYTES;
     uint8_t *image = (uint8_t *)calloc(1, image_size);
@@ -470,9 +495,14 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
             }
         } else {
             uint8_t *module = image + (size_t)nodes[i].lba * TEST_ISO_SECTOR_BYTES;
-            memcpy(module, "~PSP", 4);
-            module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
-            module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            if (s_module_scan_short_sce_member) {
+                module[0] = '~';
+                module[1] = 'S';
+            } else {
+                memcpy(module, "~PSP", 4);
+                module[0x27] = s_module_scan_empty_data_segment ? 2 : 1;
+                module[0x54] = 0x40;  /* a second segment's size (0x58) stays 0 */
+            }
         }
     }
 
@@ -4343,30 +4373,53 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
     assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit") != NULL);
     {
-        /* The log's path as Copy details shows it: an absolute build root (CMake's binary tree, or
-           a BUILD_ROOT under the profile) goes through the same "~" and "<user>" rewrite. */
+        /* The real run log is the one place this fixture can show a drive path. */
+        const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+        char profile[MAX_PATH_LEN];
+        char user[256];
         char shown_home[NATIVE_TEST_PATH_MAX + 128];
         char shown[NATIVE_TEST_PATH_MAX + 128];
         char expected[NATIVE_TEST_PATH_MAX + 160];
-        (void)player_display_text_with_home(report_run_log, nk_platform_env_home_dir(), shown_home,
+        if (nk_platform_env_utf8(windows ? "USERPROFILE" : "HOME", profile, sizeof(profile)) != 1)
+            profile[0] = '\0';
+        if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
+            user[0] = '\0';
+        (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
-        assert(player_dev_log_redact(shown_home, NULL, nk_platform_env_user_name(), shown,
-                                     sizeof(shown)));
+        assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
         snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
-        assert(strstr(report, expected) != NULL);
-        assert(strstr(report, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        char *log_line = strstr(report, "\nLog file: ");
+        assert(log_line != NULL);
+        assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
+        /* Start at the checked line's trailing newline to include the next line. */
+        const char *log_end = log_line + strlen(expected);
+        assert(strstr(log_end, "\nLog file: ") == NULL);
+        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
+
+        /* Keep rejecting unrelated Windows paths before and after the checked line. */
+        *log_line = '\0';
+        assert(strchr(report, '\\') == NULL && strchr(log_end, '\\') == NULL);
+        assert(strstr(report, ":/") == NULL && strstr(log_end, ":/") == NULL);
+        *log_line = '\n';
     }
     assert(strstr(report, "Last boot events:\n"
                           "  BOOT_EVENT phase=boot reason=entry entry=0x08804000\n"
                           "  BOOT_EVENT phase=stop") != NULL);
     assert(strstr(report, "0x08a9c92c") == NULL);
     assert(strstr(report, "synthetic runtime output") == NULL);
-    /* Only the user's own log location: no other path, no profile folder. */
-    assert(strchr(report, '\\') == NULL);
-    assert(strstr(report, ":/") == NULL);
-    const char *profile = getenv("USERPROFILE");
-    if (!profile || !profile[0]) profile = getenv("HOME");
-    if (profile && strlen(profile) > 3) assert(strstr(report, profile) == NULL);
+    {
+        /* Check both replacements without relying on the build root or the host identity. */
+        static const char profile[] = "C:" "/nk-fixture-profile";
+        static const char user[] = "nk-fixture-user";
+        snprintf(app->last_error.details, sizeof(app->last_error.details),
+                 "Opened %s/cache for %s", profile, user);
+        assert(player_app_format_error_report_for(app, "v0.0.1", profile, user,
+                                                  report, sizeof(report)) > 0);
+        assert(strstr(report, "Details: Opened ~/cache for <user>\n") != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, user) == NULL);
+    }
     remove(report_run_log);
 
     /* Restart game asks the main loop to relaunch the same game off the UI
@@ -14999,6 +15052,47 @@ static void test_enhanced_package_variants(void) {
         assert(nk_launch_runtime_package_cache_identity(root, &stock, stock_identity));
         assert(nk_launch_runtime_package_cache_identity(root, &enhanced, enhanced_identity));
         assert(strcmp(stock_identity, enhanced_identity) != 0);
+
+        /* With the package complete, an iso_path with no terminator in its field, or one
+           that names a Windows device, still has no cache identity: the path is not read
+           (#3337), and the package-status worker's validation refuses it by name. */
+        NkGameEntry refused = stock;
+        char identity[65];
+        memset(refused.iso_path, 'a', sizeof(refused.iso_path));
+        memset(identity, 'x', sizeof(identity) - 1u);
+        identity[sizeof(identity) - 1u] = '\0';
+        assert(!nk_launch_runtime_package_cache_identity(root, &refused, identity));
+        assert(identity[0] == '\0');
+#if defined(_WIN32) || defined(_WIN64)
+        static const char *const device_isos[] = {
+            "\\\\.\\C:\\games\\disc.iso", "\\??\\C:\\games\\disc.iso", "C:\\games\\NUL",
+            "\\\\?\\GLOBALROOT\\Device\\Null"
+        };
+        for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
+            refused = stock;
+            int written = snprintf(refused.iso_path, sizeof(refused.iso_path), "%s",
+                                   device_isos[i]);
+            assert(written > 0 && (size_t)written < sizeof(refused.iso_path));
+            memset(identity, 'x', sizeof(identity) - 1u);
+            assert(!nk_launch_runtime_package_cache_identity(root, &refused, identity));
+            assert(identity[0] == '\0');
+            reason[0] = '\0';
+            assert(nk_launch_validate_runtime_package(root, &refused, NULL, reason,
+                                                      sizeof(reason)) ==
+                   NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+            assert(strstr(reason, "names a Windows device") != NULL);
+        }
+        /* The same names are ordinary files elsewhere: a drive path keeps its identity. */
+        static const char ordinary_iso[] = "C:\\games\\disc.iso";
+#else
+        /* POSIX has no device names: a file named NUL keeps its identity. */
+        static const char ordinary_iso[] = "/games/NUL";
+#endif
+        _Static_assert(sizeof(ordinary_iso) <= sizeof(refused.iso_path),
+                       "the ordinary path fits the entry's field");
+        refused = stock;
+        memcpy(refused.iso_path, ordinary_iso, sizeof(ordinary_iso));
+        assert(nk_launch_runtime_package_cache_identity(root, &refused, identity));
     }
 
     /* The authentic package gone: the enhanced one still validates on its own,
@@ -15307,10 +15401,31 @@ static void test_live_ace_declarations(void) {
     assert(strstr(reason, "selected Ace declaration changed"));
     assert(nk_launch_start(&prepared) == NK_ERROR_INVALID_EXECUTABLE);
     assert(strstr(prepared.last_error, "selected Ace declaration changed") && !prepared.is_running);
+    /* An Experimental declaration is valid data, but neither legacy control can enable it. */
+    char experimental[1024];
+    int experimental_length = snprintf(experimental, sizeof(experimental),
+        "{\"schema_version\":1,\"id\":\"fixture-experimental\",\"display_name\":\"Synthetic aim\","
+        "\"version\":\"1.0.0\",\"target_title_id\":\"synthetic-allegrex-v1\","
+        "\"category\":\"guest_memory_code_hook\",\"capabilities\":[\"camera_aim\"],"
+        "\"status\":\"experimental\",\"experimental_reason\":\"Camera site is still raw.\","
+        "\"executable_sha256\":\"%s\",\"frame_input_writes\":["
+        "{\"address\":\"0x08801000\",\"width\":4,\"access\":\"write\",\"purpose\":\"Set camera yaw\"}]}",
+        FIXTURE_SHA256);
+    assert(experimental_length > 0 && (size_t)experimental_length < sizeof(experimental));
+    char cull_declaration[NK_MAX_PATH];
+    assert(nk_title_manifest_enhancement_declaration_path(
+        root, NULL, disc, true, cull_declaration, sizeof(cull_declaration), NULL));
+    write_text_file(user_declaration, experimental);
+    write_text_file(cull_declaration, experimental);
+    assert(!player_read_title_enhancement(root, sources.shipped_root, &game, &selection));
+    assert(!selection.available && !selection.package_id[0]);
+    assert(!selection.cull_available && !selection.cull_package_id[0]);
+    assert(strstr(selection.problem, "Experimental lane"));
+    assert(strstr(selection.cull_problem, "Experimental lane"));
     assert(nk_platform_remove_tree(root, NULL));
     printf("[PLAYER_STATE_TEST] live Ace declarations: warm reuse, long numeric spelling, "
            "legacy rebuild, timing/hook and symbol changes blocked before spawn, "
-           "Authentic and rebuild accepted PASS\n");
+           "Experimental discovery refused, Authentic and rebuild accepted PASS\n");
 }
 
 static void test_acceptance_launch_uses_stock_package(const char *self_executable) {
@@ -16390,6 +16505,94 @@ static void test_add_to_steam_writes_grid_artwork(void) {
 
     free(app);
 }
+
+#if defined(_WIN32) || defined(_WIN64)
+/* Writes `prefix` then `path` into out and asserts that the result fits. */
+static void device_spelling(char *out, size_t out_size, const char *prefix, const char *path) {
+    int written = snprintf(out, out_size, "%s%s", prefix, path);
+    assert(written > 0 && (size_t)written < out_size);
+}
+
+/* The library's disc readers refuse a disc image path that names a Windows device before
+ * they open it (#3337): the picture and clip readers by status, the inspector by name, and
+ * the package check by not looking. The device-namespace spellings name this test's own
+ * image, which Windows opens as that file, so a missing refusal reads the disc; the image's
+ * own path reads as before. */
+static void test_library_disc_readers_refuse_device_paths(void) {
+    char iso[NK_MAX_PATH], absolute_iso[NK_MAX_PATH];
+    uint8_t icon0[2048], pic1[2048];
+    size_t icon0_len = steam_art_test_make_png(16u, 9u, 0x10u, 0x60u, 0xb0u, 0xffu, icon0,
+                                               sizeof(icon0));
+    size_t pic1_len = steam_art_test_make_png(20u, 11u, 0xc0u, 0x40u, 0x20u, 0xffu, pic1,
+                                              sizeof(pic1));
+    device_spelling(iso, sizeof(iso), native_test_get_root(), "\\device_reader_disc.iso");
+    steam_art_test_write_iso(iso, icon0, icon0_len, pic1, pic1_len);
+    assert(nk_platform_absolute_path(iso, absolute_iso, sizeof(absolute_iso)));
+
+    char device_isos[3][NK_MAX_PATH + 32];
+    device_spelling(device_isos[0], sizeof(device_isos[0]), "\\\\.\\", absolute_iso);
+    device_spelling(device_isos[1], sizeof(device_isos[1]), "\\??\\", absolute_iso);
+    device_spelling(device_isos[2], sizeof(device_isos[2]), native_test_get_root(), "\\NUL");
+    for (size_t i = 0; i < 3u; i++) {
+        const char *device = device_isos[i];
+        uint8_t *data = NULL;
+        size_t size = 0u;
+        uint32_t w = 0u, h = 0u;
+        assert(nk_iso_read_image_entry(device, "PSP_GAME/ICON0.PNG", &data, &size, &w, &h) ==
+               NK_ICON_ERR_DEVICE_PATH);
+        assert(data == NULL && size == 0u);
+        assert(nk_iso_read_bounded_entry(device, "PSP_GAME/PIC1.PNG", 4096u, &data, &size,
+                                         NULL, NULL) == NK_ICON_ERR_DEVICE_PATH);
+        assert(data == NULL && size == 0u);
+        NkIsoImageData icon, picture;
+        nk_iso_read_game_art(device, NK_ISO_ART_ICON | NK_ISO_ART_PICTURE, &icon, &picture);
+        assert(icon.status == NK_ICON_ERR_DEVICE_PATH && icon.data == NULL);
+        assert(picture.status == NK_ICON_ERR_DEVICE_PATH && picture.data == NULL);
+
+        IsoInspectResult inspected;
+        assert(!iso_inspect_file(device, &inspected));
+        assert(strcmp(inspected.boundary_code, "DISC_PATH_IS_DEVICE") == 0);
+        assert(strstr(inspected.error_message, "names a Windows device") != NULL);
+        assert(strcmp(player_disc_refusal_title(inspected.boundary_code),
+                      "Not a disc image") == 0);
+    }
+
+    /* The image's own path: every reader reads it. */
+    uint8_t *data = NULL;
+    size_t size = 0u;
+    uint32_t w = 0u, h = 0u;
+    assert(nk_iso_read_image_entry(absolute_iso, "PSP_GAME/ICON0.PNG", &data, &size, &w,
+                                   &h) == NK_ICON_OK);
+    assert(size == icon0_len && w == 16u && h == 9u);
+    free(data);
+    data = NULL;
+    assert(nk_iso_read_bounded_entry(absolute_iso, "PSP_GAME/PIC1.PNG", 4096u, &data, &size,
+                                     NULL, NULL) == NK_ICON_OK);
+    assert(size == pic1_len);
+    free(data);
+    NkIsoImageData icon, picture;
+    nk_iso_read_game_art(absolute_iso, NK_ISO_ART_ICON | NK_ISO_ART_PICTURE, &icon, &picture);
+    assert(icon.status == NK_ICON_OK && picture.status == NK_ICON_OK);
+    free(icon.data);
+    free(picture.data);
+    IsoInspectResult inspected;
+    assert(iso_inspect_file(absolute_iso, &inspected));
+    assert(strcmp(inspected.disc_id, "ULUS10001") == 0);
+
+    /* A package file is recognised by its own path and not opened through a device one. */
+    char pbp[NK_MAX_PATH], absolute_pbp[NK_MAX_PATH], device_pbp[NK_MAX_PATH + 32];
+    static const unsigned char pbp_bytes[16] = { 0x00, 'P', 'B', 'P' };
+    device_spelling(pbp, sizeof(pbp), native_test_get_root(), "\\device_reader_EBOOT.PBP");
+    write_binary_file(pbp, pbp_bytes, sizeof(pbp_bytes));
+    assert(nk_platform_absolute_path(pbp, absolute_pbp, sizeof(absolute_pbp)));
+    device_spelling(device_pbp, sizeof(device_pbp), "\\\\.\\", absolute_pbp);
+    assert(player_path_is_pbp_package(absolute_pbp));
+    assert(!player_path_is_pbp_package(device_pbp));
+    assert(remove(pbp) == 0);
+    assert(remove(iso) == 0);
+    printf("[PLAYER_STATE_TEST] Library disc readers refuse Windows device paths PASSED\n");
+}
+#endif
 
 /* Every game's shortcut runs the same player and differs only in its launch options: each
  * game added in turn gets its own pictures under its own app ID, and an unusable picture never
@@ -17478,6 +17681,9 @@ int main(int argc, char **argv) {
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();
     test_add_to_steam_artwork_per_title();
+#if defined(_WIN32) || defined(_WIN64)
+    test_library_disc_readers_refuse_device_paths();
+#endif
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_change_nothing_without_a_whole_backup();
@@ -18374,6 +18580,52 @@ int main(int argc, char **argv) {
         check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
         assert(check != NULL && strstr(check->message, "0 of 1 ready") != NULL);
         assert(strstr(check->message, "module-000.prx") != NULL);
+#if defined(_WIN32) || defined(_WIN64)
+        /* The same disc through a Windows device spelling of its own path, which Windows
+           opens as the file, is never read (#3337): the disc step names the refusal, the
+           module scan does not run, and the encrypted EBOOT.BIN is not decrypted from it. */
+        {
+            char absolute_module_iso[NK_MAX_PATH];
+            assert(nk_platform_absolute_path(module_iso_path, absolute_module_iso,
+                                             sizeof(absolute_module_iso)));
+            static const char *const device_prefixes[] = { "\\\\.\\", "\\??\\" };
+            NkIsoExecutableReport encrypted_report;
+            memset(&encrypted_report, 0, sizeof(encrypted_report));
+            encrypted_report.eboot.kind = NK_ISO_EXEC_PSP_ENCRYPTED;
+            for (size_t i = 0; i < 2u; i++) {
+                int written = snprintf(wiz->inspecting_game.iso_path,
+                                       sizeof(wiz->inspecting_game.iso_path), "%s%s",
+                                       device_prefixes[i], absolute_module_iso);
+                assert(written > 0 &&
+                       (size_t)written < sizeof(wiz->inspecting_game.iso_path));
+                player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+                check = find_preflight_check(&wiz->wizard.preflight, "DISC_SFO");
+                assert(check != NULL && check->status == PREFLIGHT_UNSUPPORTED);
+                assert(strstr(check->message, "DISC_PATH_IS_DEVICE") != NULL);
+                assert(find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES") == NULL);
+
+                player_app_build_compatibility_preflight(wiz, true, true, &encrypted_report);
+                check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
+                assert(check != NULL && check->status == PREFLIGHT_UNSUPPORTED);
+                assert(strstr(check->message, "DISC_PATH_IS_DEVICE") != NULL);
+            }
+        }
+#endif
+        assert(remove(module_iso_path) == 0);
+
+        /* #3424: a 1-3 byte .PRX member ("~S") must not match "~SCE" via
+         * uninitialised stack bytes in player_scan_module_entry. */
+        snprintf(module_iso_path, sizeof(module_iso_path), "%s%cmodules-short-sce.iso",
+                 preflight_root, nk_platform_path_separator());
+        s_module_scan_short_sce_member = true;
+        write_module_scan_iso(module_iso_path, 1, false, 0, false);
+        s_module_scan_short_sce_member = false;
+        assert(strlen(module_iso_path) < sizeof(wiz->inspecting_game.iso_path));
+        memcpy(wiz->inspecting_game.iso_path, module_iso_path, strlen(module_iso_path) + 1);
+        poison_stack_with_sce_magic();
+        player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+        check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
+        assert(check == NULL);
         assert(remove(module_iso_path) == 0);
         wiz->inspecting_game.iso_path[0] = '\0';
 
@@ -23698,6 +23950,126 @@ int main(int argc, char **argv) {
                    !rep->render_notice_hidden[NK_RENDER_FALLBACK_SOFTWARE_GE]);
             assert(dev_log_contains(rep, "render path: presenter=gdi ge=software "
                                          "fallback=gdi_presenter"));
+        }
+
+        /* #2151: extended records travel through the real session event reader. These use
+           the existing APIs and literal wire records: the missing-feature case must gain a
+           notice, and a CPU device must keep both its CPU fact and its missing features. */
+        {
+            static const char *const records[] = {
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy,fragmentStoresAndAtomics t_ns=77\n",
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,shaderDenormPreserveFloat32,"
+                "fragmentStoresAndAtomics t_ns=77\n"
+            };
+            for (size_t f = 0u; f < sizeof(records) / sizeof(records[0]); ++f) {
+                const char *heading = NULL;
+                const char *text = NULL;
+                char status[512];
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, 0) && rep->is_game_running);
+                (void)player_app_monitor_game_session(rep, 96000 + (uint64_t)f * 1000);
+                assert(!rep->render_path_known);
+                assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                assert(append_runtime_event(rep->boot_event_file_path, records[f]));
+                (void)player_app_monitor_game_session(rep, 96500 + (uint64_t)f * 1000);
+                bool shown = player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text);
+                assert(shown && heading != NULL && text != NULL);
+                assert(strstr(text, "anisotropic filtering") != NULL);
+                assert(strstr(text, "fragment storage") != NULL);
+                if (f == 1u) {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
+                    assert(strstr(text, "Vulkan is running on the CPU") != NULL);
+                    assert(strstr(text, "precise shader maths") != NULL);
+                } else {
+                    assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
+                    assert(strcmp(heading, "Graphics features unavailable") == 0);
+                }
+                assert(nk_render_path_event_format(&rep->render_path, status, sizeof(status)) > 0);
+                assert(strstr(status, "missing_features=samplerAnisotropy") != NULL);
+                assert(strstr(status, "fragmentStoresAndAtomics") != NULL);
+                assert(rep->game_count > 1);
+                assert(!player_app_render_notice(rep, rep->games[1].disc_id, &heading, &text));
+                if (f == 1u) {
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+                    assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+                    char after_hide[512];
+                    assert(nk_render_path_event_format(&rep->render_path, after_hide,
+                                                       sizeof(after_hide)) > 0);
+                    assert(strcmp(status, after_hide) == 0);  /* Hide keeps the reported facts. */
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+            /* A new feature shows without reviving the hidden feature or CPU warning. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 98000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=vulkan_cpu "
+                "missing_features=samplerAnisotropy,maxSamplerAnisotropy t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 98500);
+            const char *heading = NULL;
+            const char *text = NULL;
+            assert(player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(strcmp(heading, "Graphics features unavailable") == 0);
+            assert(strstr(text, "requested filtering level") != NULL);
+            assert(strstr(text, "Vulkan is running on the CPU") == NULL);
+            assert(strstr(text, "anisotropic filtering") == NULL);
+            assert(player_app_render_card_notice(rep, rep->games[0].disc_id));
+            assert(!player_app_render_card_notice(rep, rep->games[1].disc_id));
+            char mixed_status[512];
+            assert(nk_render_path_event_format(&rep->render_path, mixed_status,
+                                               sizeof(mixed_status)) > 0);
+            assert(strstr(mixed_status, "missing_features=samplerAnisotropy,maxSamplerAnisotropy")
+                   != NULL);
+            player_app_hide_render_notice(rep);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            assert(!player_app_render_card_notice(rep, rep->games[0].disc_id));
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+
+            /* Dismissing the same feature on a second title must leave the first title's
+               dismissal intact. The second title still sees it until it uses Hide. */
+            static const char shared_feature[] =
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none "
+                "missing_features=samplerAnisotropy t_ns=77\n";
+            const int titles[] = {second_index, first_index};
+            for (size_t i = 0u; i < sizeof(titles) / sizeof(titles[0]); ++i) {
+                const char *disc = i == 0u ? disc2 : disc_id;
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+                assert(player_app_launch_game(rep, titles[i]));
+                assert(append_runtime_event(rep->boot_event_file_path, shared_feature));
+                (void)player_app_monitor_game_session(rep, 98700 + (uint64_t)i * 100);
+                assert(rep->render_path_known);
+                const bool show_notice = i == 0u;
+                assert(player_app_render_notice(rep, disc, &heading, &text) == show_notice);
+                assert((player_app_render_card_notice(rep, disc) != NULL) == show_notice);
+                if (show_notice) {
+                    assert(strstr(text, "anisotropic filtering") != NULL);
+                    player_app_hide_render_notice(rep);
+                    assert(!player_app_render_card_notice(rep, disc));
+                }
+                player_app_stop_game(rep);
+                set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+            }
+
+            /* A legacy healthy launch must not inherit the preceding device's feature list. */
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+            assert(player_app_launch_game(rep, 0));
+            (void)player_app_monitor_game_session(rep, 99000);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=77\n"));
+            (void)player_app_monitor_game_session(rep, 99500);
+            assert(rep->render_path_known);
+            assert(!player_app_render_notice(rep, rep->games[0].disc_id, &heading, &text));
+            char legacy[512];
+            assert(nk_render_path_event_format(&rep->render_path, legacy, sizeof(legacy)) > 0);
+            assert(strstr(legacy, "missing_features=") == NULL);
+            player_app_stop_game(rep);
+            set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
         }
 
         /* #2151: while the GPU renderer draws, the runtime reports each effect it hands to the

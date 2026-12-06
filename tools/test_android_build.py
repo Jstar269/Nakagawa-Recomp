@@ -19,6 +19,7 @@ it shares with the desktop build are checked here, without an SDK:
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 import os
 from pathlib import Path
 import re
@@ -199,6 +200,101 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
+    # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
+    # manager, the text input shows the system keyboard, and window
+    # and subsystem teardown and the pointer grab call the activity. SDL_SetWindowFullscreen
+    # would too, but the presenter refuses a fullscreen change on Android before SDL
+    # (sdl3vk_fullscreen), and the window is made full screen by the activity.
+    JAVA_REACHING_SDL_CALLS = (
+        "SDL_PollEvent", "SDL_PumpEvents", "SDL_WaitEvent", "SDL_WaitEventTimeout",
+        "SDL_StartTextInput", "SDL_StopTextInput", "SDL_SetWindowRelativeMouseMode",
+        "SDL_DestroyWindow", "SDL_QuitSubSystem", "SDL_Quit", "SDL_Init", "SDL_InitSubSystem",
+        "SDL_CreateWindow", "SDL_CreateWindowWithProperties", "SDL_RumbleGamepad",
+        "SDL_OpenGamepad", "SDL_CloseGamepad",
+        "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
+        "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
+        "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
+    )
+
+    def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
+        """The JVM takes a JNI call made from a guest coroutine's stack, which lies outside the
+        stack it registered for the thread, for a stack overflow. SDL leaves that
+        StackOverflowError pending, and the thread's next JNI call aborts the process under
+        CheckJNI: a phone died at every system keyboard and save notice, and at the end of a run.
+        So each such call in the presenter sits in a function that only
+        sr_coro_call_on_thread_stack runs, or in sdl3vk_init's window setup, which runs before the
+        scheduler starts a guest thread."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
+        source = re.sub(r"//[^\n]*", "", source)
+        lines = source.splitlines()
+        on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
+        before_the_guest = {"sdl3vk_init", "sdl3vk_create_window"}
+        definition = re.compile(r"^[A-Za-z_][\w \*]*?\b(\w+)\([^;{}]*\)\s*\{\s*$")
+        calls = re.compile(r"\b(" + "|".join(self.JAVA_REACHING_SDL_CALLS) + r")\s*\(")
+        found = 0
+        for number, line in enumerate(lines):
+            for call in calls.findall(line):
+                found += 1
+                owner = next((m.group(1) for m in (definition.match(text) for text in
+                              reversed(lines[:number])) if m), None)
+                with self.subTest(call=call, line=number + 1, function=owner):
+                    self.assertIn(owner, on_thread_stack | before_the_guest)
+        self.assertGreaterEqual(found, 6)
+        self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
+                         "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+
+    def test_runtime_vfpu_tables_are_staged_at_the_app_working_directory(self) -> None:
+        """The default APK (no -Pnk.demos) must carry assets/vfpu: the launcher sets
+        PSP_VFPU_TABLES=assets/vfpu and TitleActivity runs from the files folder. A Gradle Sync
+        skips a missing source, so the folder, the live staging line and the require guard
+        are each pinned, and a commented or nested line does not count."""
+        gradle = (ANDROID / "app/build.gradle.kts").read_text(encoding="utf-8")
+
+        def code_lines(text: str) -> list[str]:
+            text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+            return [re.sub(r"//.*", "", line).strip() for line in text.splitlines()]
+
+        def top_level(lines: list[str], depth_at_top: int) -> list[str]:
+            """The lines that start at brace depth depth_at_top of the given lines."""
+            found, depth = [], 0
+            for line in lines:
+                if depth == depth_at_top:
+                    found.append(line)
+                depth += line.count("{") - line.count("}")
+            return found
+
+        script = code_lines(gradle)
+        self.assertIn('val vfpuTables = File(repoRoot, "assets/vfpu")', top_level(script, 0))
+        self.assertTrue(
+            any(line.startswith('require(File(vfpuTables, "PROVENANCE.json").isFile)')
+                for line in top_level(script, 0)),
+            "build.gradle.kts must fail the configuration when assets/vfpu is missing",
+        )
+        opener = 'val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {'
+        self.assertIn(opener, script)
+        body: list[str] = []
+        depth = 1
+        for line in script[script.index(opener) + 1:]:
+            if depth <= 0:
+                break
+            body.append(line)
+            depth += line.count("{") - line.count("}")
+        self.assertIn('from(vfpuTables) { into("app/assets/vfpu") }', top_level(body, 0),
+                      "the VFPU tables must be staged at the task's top level, for every build")
+
+        vfpu = ROOT / "assets" / "vfpu"
+        self.assertTrue(vfpu.is_dir(), "assets/vfpu is missing from the repository")
+        provenance = json.loads((vfpu / "PROVENANCE.json").read_text(encoding="utf-8"))
+        listed = sorted(entry["path"] for entry in provenance["files"])
+        self.assertTrue(listed, "assets/vfpu/PROVENANCE.json lists no table")
+        for name in listed:
+            self.assertTrue((vfpu / name).is_file(), f"assets/vfpu lacks {name}")
+
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('"PSP_VFPU_TABLES=assets%cvfpu"', launch)
+
     def test_sdl_pins_match_hosted_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
@@ -210,6 +306,104 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertIsNotNone(android_pin, cmake_name)
             assert ci_pin is not None and android_pin is not None
             self.assertEqual(android_pin.group(1), ci_pin.group(1), cmake_name)
+
+    def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
+        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL) and HarfBuzz (MIT); the APK
+        carries their licence texts from the same pinned checkout it builds them from, beside the
+        project UI fonts and their own OFL texts."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', gradle, re.S)
+        self.assertIsNotNone(stage)
+        assert stage is not None
+        body = stage.group(1)
+        # The checkout must exist before Gradle reads the licence files out of it.
+        self.assertIn("dependsOn(fetchNativeDeps)", body)
+        self.assertIn('from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
+        for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
+                             ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
+                             ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
+                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING")):
+            self.assertIn(f'from(File(depsDir, "{source}"))', body)
+            self.assertIn(f'rename {{ "{name}" }}', body)
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 4)
+
+    @staticmethod
+    def _sdl_orientation_request(hint: str, resizable: bool) -> str:
+        """What SDL 3.4.20's SDLActivity.setOrientationBis asks the activity for, for the part that
+        decides landscape against portrait (the hint's orientations; with none named, a resizable
+        window may turn every way and a fixed one follows its own shape)."""
+        landscape = "LandscapeLeft" in hint or "LandscapeRight" in hint
+        portrait = "Portrait " in hint or hint.endswith("Portrait") or "PortraitUpsideDown" in hint
+        if landscape and portrait:
+            return "landscape-and-portrait"
+        if landscape:
+            return "landscape"
+        if portrait:
+            return "portrait"
+        return "full-user" if resizable else "by-window-shape"
+
+    def test_the_title_keeps_landscape_when_sdl_requests_a_rotation(self) -> None:
+        """The runtime's game window is resizable, and SDL then asks the activity for a rotation
+        of its own, which replaces the manifest's: with no list of orientations it asks for every
+        one, so a phone turned upright rotated the title to portrait. TitleActivity names the
+        orientations in that request."""
+        source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                  / "TitleActivity.java").read_text(encoding="utf-8")
+        override = re.search(r"@Override\s+public void setOrientationBis\(int w, int h, boolean resizable, "
+                             r"String hint\)\s*\{(.*?)\n    \}", source, re.S)
+        self.assertIsNotNone(override, "the title does not decide the orientations SDL may turn it to")
+        assert override is not None
+        self.assertEqual(re.sub(r"\s+", " ", override.group(1)).strip(),
+                         "super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);")
+        orientations = re.search(r'static final String LANDSCAPE_ORIENTATIONS = "([^"]*)";', source)
+        self.assertIsNotNone(orientations)
+        assert orientations is not None
+        # What SDL does with that value, against what it does with none (the failure).
+        self.assertEqual(self._sdl_orientation_request(orientations.group(1), True), "landscape")
+        self.assertIn("LandscapeLeft", orientations.group(1))
+        self.assertIn("LandscapeRight", orientations.group(1))
+        self.assertEqual(self._sdl_orientation_request("", True), "full-user")
+
+    def test_the_manifest_asks_the_title_for_sensor_landscape_and_handles_its_own_rotation(self) -> None:
+        manifest = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        title = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', manifest, re.S)
+        self.assertIsNotNone(title)
+        assert title is not None
+        self.assertIn('android:screenOrientation="sensorLandscape"', title.group(1))
+        # SDL, not an activity restart, sees the rotation, so the surface is the same one.
+        self.assertRegex(title.group(1), r'android:configChanges="[^"]*orientation[^"]*screenSize')
+
+    def test_the_presenter_follows_a_rotated_surface(self) -> None:
+        """Rotating a title showed its picture on its side and stretched: the swapchain was made
+        with the surface's own rotated transform, which the presenter never pre-rotates for, and
+        was not rebuilt when SDL reported the window's new size."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;", source)
+        self.assertNotIn("sci.preTransform     = caps.currentTransform;", source)
+        self.assertIn("sdl3vk_swap_extent((int)caps.supportedTransforms", source)
+        events = re.search(r"#if defined\(__ANDROID__\)\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:"
+                           r".*?case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
+        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events on Android")
+        # The call each present makes, in present_common itself (the overlay query has its own,
+        # which must not stand in for it). The decisions are the pure functions the host selftest
+        # drives (tests/native/gpu_capture_selftest.c and the lifecycle legs in sdl3vk_selftest.inc).
+        match = re.search(r"^static int present_common\(.*?\) \{\n(.*?)^\}$", source, re.S | re.M)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertIn("apply_pending_resize()", match.group(1))
+        self.assertIn("sdl3vk_resize_rebuild_due(", source.split("static int apply_pending_resize", 1)[1]
+                      .split("\n}\n", 1)[0])
+        self.assertIn("sdl3vk_suboptimal_needs_rebuild(", source.split("static int swap_suboptimal_needs_rebuild", 1)[1]
+                      .split("\n}\n", 1)[0])
+
+    def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
+        """Every desktop swapchain replacement printed a new line: it is now Android's, and a
+        desktop surface's only when its transform is not the identity."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        line = re.search(r"#if defined\(__ANDROID__\)\n(?:[^\n]*\n){0,3}?\s*fprintf\(stderr, \"sdl3vk: swapchain %ux%u"
+                         r".*?#else\n\s*if \(cur_xform != 1 \|\| pre_xform != cur_xform\)\n\s*fprintf\(stderr, "
+                         r"\"sdl3vk: swapchain %ux%u.*?#endif", source, re.S)
+        self.assertIsNotNone(line, "the swapchain line is printed on every desktop replacement")
 
     def test_manifest_requests_no_permissions(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
@@ -432,16 +626,19 @@ class AndroidAppContractTests(unittest.TestCase):
         only the runtime's handlers run (one registered with the C library itself does not), last
         registered first and once, a handler's own exit() goes on with the rest,
         a second thread's exit() waits for the first, and the exit file is written after the log
-        is drained, with the status the process ends with."""
+        is drained, with the status the process ends with. The handlers run inside one
+        thread-stack call ("[" to "]"): a guest coroutine's exit() closes the window and the
+        audio device, which reach Java, and the JVM refuses a call from a coroutine's stack. A
+        handler's own exit() is already on the thread stack and opens no second call."""
         with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
             work = Path(tmp)
             program = self._build_title_shim(work)
             cases = {
-                "order": (3, "b a shutdown(no-exit-file) "),
-                "nested": (5, "b nested a shutdown(no-exit-file) "),
+                "order": (3, "[b a ] shutdown(no-exit-file) "),
+                "nested": (5, "[b nested a shutdown(no-exit-file) "),
                 "_exit": (4, "shutdown(no-exit-file) "),
-                "race": (2, "slow racer slow-done a shutdown(no-exit-file) "),
-                "foreign": (6, "a shutdown(no-exit-file) "),
+                "race": (2, "[slow racer slow-done a ] shutdown(no-exit-file) "),
+                "foreign": (6, "[a ] shutdown(no-exit-file) "),
             }
             for mode, (status, trace) in cases.items():
                 with self.subTest(mode=mode):
@@ -490,9 +687,44 @@ class AndroidAppContractTests(unittest.TestCase):
             process = subprocess.Popen([str(program), "import"], env=env)
             self.assertEqual(process.wait(timeout=60), 7)
             self.assertEqual((work / "trace").read_text(encoding="utf-8"),
-                             f"import startup-app={app} shutdown(no-exit-file) ")
+                             f"import startup-app={app} [] shutdown(no-exit-file) ")
             self.assertEqual(pid_file.read_text(encoding="utf-8"), f"{process.pid}\n")
             self.assertEqual(exit_file.read_text(encoding="utf-8"), "7\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_gets_the_gpu_ge_unless_it_names_one(self) -> None:
+        """In-app Play sets SR_GPU_GE to NK_PLAY_GPU_GE, 1 (nk_launch_start); a title started
+        straight through TitleActivity had none, so the runtime took its software default. The
+        title's process start now supplies 1 when the launch named no GE, and keeps a value it
+        named, whether the process had it or the import brought it: 0 and the empty value, which
+        the runtime reads as the software GE (src/rt/gui.c), included."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            # The thread-stack stub adds a pair of markers around the empty exit-handler list.
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            cases = {
+                "unset": ({}, None, "ge=1 "),
+                "process-zero": ({"SR_GPU_GE": "0"}, None, "ge=0 "),
+                "imported-zero": ({}, "SR_GPU_GE=0\n", "ge=0 "),
+                "imported-one": ({}, "SR_GPU_GE=1\n", "ge=1 "),
+                "process-empty": ({"SR_GPU_GE": ""}, None, "ge= "),
+                "imported-empty": ({}, "SR_GPU_GE=\n", "ge= "),
+            }
+            for name, (extra, imported, trace) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_GPU_GE", "NK_TEST_IMPORTED_ENV", "NK_ANDROID_PID_FILE",
+                                          "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "gpu-ge"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 8)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
     def test_the_title_applies_the_launchers_variables_first(self) -> None:
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
@@ -501,6 +733,16 @@ class AndroidAppContractTests(unittest.TestCase):
         statements = [line.strip() for line in body.splitlines()[1:] if line.strip()]
         self.assertEqual(statements[0], "(void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());")
         self.assertEqual(statements[1], 'write_number_file("NK_ANDROID_PID_FILE", (long)getpid());')
+        # A direct launch (start-title.py, adb am start) gets the GE in-app Play asks for: one
+        # constant for both paths, filled in only when the process and the import set none.
+        self.assertEqual(statements[2], 'set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);')
+        self.assertIn("(void)setenv(name, value, 0);", shim)
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);', launch)
+        self.assertNotRegex(launch, r'"SR_GPU_GE=[0-9]')
+        self.assertIn('#define NK_PLAY_GPU_GE "1"',
+                      (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
+        self.assertEqual(statements[3], '(void)nk_platform_host_startup("nakagawa-title");')
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -643,6 +885,7 @@ class AndroidMakeTargetTests(unittest.TestCase):
     make: str | None
     root: Path
     sdl: Path
+    ttf_include: Path
     build_dir: Path
     android_out: str
 
@@ -661,6 +904,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
             "#define SDL_MICRO_VERSION   18\n", encoding="ascii")
         (cls.sdl / "lib").mkdir()
         (cls.sdl / "lib" / "libSDL3.so").write_bytes(b"")
+        # The pinned checkouts sit side by side (<deps>/SDL/include, <deps>/SDL_ttf/include).
+        cls.ttf_include = cls.root / "SDL_ttf" / "include"
+        (cls.ttf_include / "SDL3_ttf").mkdir(parents=True)
+        for header in ("SDL_ttf.h", "SDL_textengine.h"):
+            (cls.ttf_include / "SDL3_ttf" / header).write_bytes(b"")
         cls.build_dir = cls.root / "build" / "demo"
         cls.build_dir.mkdir(parents=True)
         for name in ("demo_recomp.c", "demo_recomp_0.c", "demo_recomp_funcs.h"):
@@ -708,6 +956,65 @@ class AndroidMakeTargetTests(unittest.TestCase):
         self.assertIn(f'-L"{(self.sdl / "lib").as_posix()}"', link_words)
         # The entry point TitleActivity calls is compiled and linked.
         self.assertRegex(out, r"-c android/app/src/main/cpp/nk_android_title\.c -o \S+/nk_android_title\.o")
+
+    def test_the_in_game_ui_text_is_built_in_with_the_pinned_sdl3_ttf_headers(self) -> None:
+        """A title built without the SDL3_ttf headers logged "this runtime was built without the
+        SDL3_ttf headers" and its pause menu and message dialogs had no text. The Android build
+        finds the headers of the pinned SDL_ttf checkout beside SDL's (the APK carries
+        libSDL3_ttf.so, which the title loads by name), or where ANDROID_SDL3_TTF_INCLUDE says."""
+        commands = self._android_dry_run().replace("\\\n", " ").splitlines()
+        overlay = next((c for c in commands if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(overlay, "the overlay host is not compiled")
+        assert overlay is not None
+        self.assertIn("-DNK_UI_WITH_SDL_TTF", overlay.split())
+        self.assertIn(f'-I"{self.ttf_include.as_posix()}"', overlay)
+        self.assertTrue(any(" -c src/ui/nk_ui_ttf.c " in c and "-DNK_UI_WITH_SDL_TTF" in c
+                            for c in commands), "the text engine is built without SDL3_ttf")
+        # Without the headers the text engine stays out, and the run says why at run time.
+        proc = self._dry_run("compile", *self._android_overrides(),
+                             f"ANDROID_SDL3_TTF_INCLUDE={(self.root / 'missing').as_posix()}")
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        bare = next((c for c in proc.stdout.replace("\\\n", " ").splitlines()
+                     if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(bare)
+        assert bare is not None
+        self.assertNotIn("-DNK_UI_WITH_SDL_TTF", bare.split())
+
+    def test_the_text_engine_needs_both_sdl3_ttf_headers(self) -> None:
+        """The runtime includes SDL_ttf.h and SDL_textengine.h: a checkout with only one of them
+        is no checkout the text engine can be built against."""
+        for present in ("SDL_ttf.h", "SDL_textengine.h"):
+            include = self.root / ("one-header-" + present.replace(".", "-")) / "include"
+            (include / "SDL3_ttf").mkdir(parents=True)
+            (include / "SDL3_ttf" / present).write_bytes(b"")
+            proc = self._dry_run("compile", *self._android_overrides(),
+                                 f"ANDROID_SDL3_TTF_INCLUDE={include.as_posix()}")
+            self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+            overlay = next((c for c in proc.stdout.replace("\\\n", " ").splitlines()
+                            if " -c src/rt/overlay/overlay_host.c " in c), None)
+            self.assertIsNotNone(overlay, f"the overlay host is not compiled with only {present}")
+            assert overlay is not None
+            self.assertNotIn("-DNK_UI_WITH_SDL_TTF", overlay.split(), f"built with only {present}")
+
+    def test_the_title_loads_the_apks_unversioned_sdl3_ttf(self) -> None:
+        host = (ROOT / "src" / "rt" / "overlay" / "overlay_host.c").read_text(encoding="utf-8")
+        self.assertRegex(host, r'#elif defined\(__ANDROID__\)\n(?:/\*[^\n]*\*/\n)?'
+                               r'#define OVERLAY_TTF_LIBRARY "libSDL3_ttf\.so"\n')
+
+    def test_the_title_and_the_text_engine_search_the_same_folders_for_sdl3_ttf(self) -> None:
+        """nk_ui_ttf.c skips Android's relative base path ("./") in its default search, and the
+        overlay host's own candidate list must too: a relative ./libSDL3_ttf.so named a library
+        that is never there."""
+        host = (ROOT / "src" / "rt" / "overlay" / "overlay_host.c").read_text(encoding="utf-8")
+        usable = re.search(r"static bool library_root_usable\(const char \*root\) \{\n"
+                           r"#if defined\(__ANDROID__\)\n\s*return root != NULL && root\[0\] == '/';\n"
+                           r"#else\n\s*return root != NULL;\n#endif\n\}", host)
+        self.assertIsNotNone(usable, "an Android relative folder may hold SDL3_ttf")
+        opening = host.split("static NkUiTtf *open_fonts", 1)[1]
+        self.assertRegex(opening, r"if \(library_root_usable\(roots\[r\]\) &&\s+join\(roots\[r\], "
+                                  r"OVERLAY_TTF_LIBRARY")
+        engine = (ROOT / "src" / "ui" / "nk_ui_ttf.c").read_text(encoding="utf-8")
+        self.assertRegex(engine, r"if \(base != NULL && base\[0\] == '/'\) \{")
 
     def test_every_object_is_position_independent_and_posix(self) -> None:
         out = self._android_dry_run()
@@ -1272,6 +1579,18 @@ void nk_platform_host_shutdown(void) {
     say(access(getenv("NK_ANDROID_EXIT_FILE"), F_OK) == 0 ? "shutdown(exit-file) " : "shutdown(no-exit-file) ");
 }
 
+/* The coroutine primitive (src/rt/sr_coro.c), as on Android: "[" and "]" mark a call moved to
+   the thread stack; a call made from inside one is already there and runs in place. */
+static int s_on_thread_stack;
+void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
+    if (s_on_thread_stack) { fn(arg); return; }
+    s_on_thread_stack = 1;
+    say("[");
+    fn(arg);
+    say("] ");
+    s_on_thread_stack = 0;
+}
+
 static void handler_a(void) { say("a "); }
 static void handler_b(void) { say("b "); }
 static void handler_foreign(void) { say("foreign "); }   /* registered with the C library itself */
@@ -1301,6 +1620,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
     if (strcmp(mode, "_exit") == 0) { atexit(handler_a); _exit(4); }
     if (strcmp(mode, "race") == 0) { atexit(handler_a); atexit(handler_slow); exit(2); }
     if (strcmp(mode, "foreign") == 0) { __real_atexit(handler_foreign); atexit(handler_a); exit(6); }
+    if (strcmp(mode, "gpu-ge") == 0) {
+        const char *ge = getenv("SR_GPU_GE");
+        say("ge=");
+        say(ge ? ge : "(unset)");
+        say(" ");
+        return 8;
+    }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");
         if (s_startup_app_dir) say(s_startup_app_dir);

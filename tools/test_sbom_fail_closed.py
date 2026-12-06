@@ -48,9 +48,9 @@ class TestPythonLockfileHostileInputs(unittest.TestCase):
         packages = generate_sbom.parse_python_lockfile(path)
         self.assertEqual(
             [(p["name"], p["version"], len(p["declared_sha256"])) for p in packages],
-            [("compiledb", "0.10.7", 2), ("ruff", "0.17.5", 18),
-             ("click", "8.5.0", 2), ("bashlex", "0.18", 2),
-             ("coverage", "7.17.2", 119)],
+            [("compiledb", "0.10.7", 2), ("ruff", "0.17.6", 18),
+             ("click", "8.5.1", 2), ("bashlex", "0.18", 2),
+             ("coverage", "7.17.5", 119)],
         )
 
     def test_valid_intentionally_empty_lockfile_parses_to_empty_inventory(self):

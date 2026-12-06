@@ -337,6 +337,7 @@ static int write_launch_environment_probe(void) {
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
     const char *cheats_file = getenv("SR_CHEATS_FILE");
+    const char *cheats_choices = getenv("SR_CHEATS_CHOICES");
     int ok = fprintf(f,
                      "PSP_ISO=%s\n"
                      "NK_LAUNCH_TEST_UNRELATED=%s\n"
@@ -420,6 +421,7 @@ static int write_launch_environment_probe(void) {
                      adhoc_off_file ? adhoc_off_file : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
+    if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
     /* Subtest 21 sets NK_LAUNCH_TEST_DIE so the probe ends without an exit status the wait can
      * tell from a timeout's: killed by a signal on POSIX, exit code 0xFFFFFFFF on Windows. */
@@ -616,6 +618,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_cheats, had_cheats_file;
     char *old_cheats = capture_environment_value("SR_CHEATS", &had_cheats);
     char *old_cheats_file = capture_environment_value("SR_CHEATS_FILE", &had_cheats_file);
+    bool had_cheats_choices;
+    char *old_cheats_choices = capture_environment_value("SR_CHEATS_CHOICES", &had_cheats_choices);
+    set_environment_value("SR_CHEATS_CHOICES", "poisoned-parent-choices");
     set_environment_value("SR_CHEATS", "1");
     set_environment_value("SR_CHEATS_FILE", "poisoned-parent-cheats");
     /* Nor an inherited Ace Mode line (src/rt/ace.h): a session the player did not resolve on
@@ -895,6 +900,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_CHEATS=0\n") != NULL);
     assert(strstr(observed, "SR_CHEATS_FILE=\n") != NULL);
     assert(strstr(observed, "poisoned-parent-cheats") == NULL);
+    /* Nor an inherited choices file: with cheats off the variable is exported empty. */
+    assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+    assert(strstr(observed, "poisoned-parent-choices") == NULL);
     assert(strcmp(session.config.ace_spec, "off") == 0);   /* prepare_session's default */
     assert(strstr(observed, "SR_ACE=off\n") != NULL);
     assert(strstr(observed, "SR_ACE_REPORT=\n") != NULL);   /* the parent's path is masked */
@@ -1011,6 +1019,53 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_CHEATS=1\n") != NULL);
         assert(strstr(observed, expected) != NULL);
         assert(strstr(observed, "poisoned-parent-cheats") == NULL);
+        /* The title has no saved choices yet: the variable is exported empty, so the cheat
+           file's own _C lines decide and an inherited value names nothing. */
+        assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        assert(strstr(observed, "poisoned-parent-choices") == NULL);
+    }
+    {
+        /* The Cheats panel's saved choices (src/core/nk_cheats.h): once the title has the
+           file, a launch with cheats on names it; a package built before the panel existed
+           refuses to start rather than ignore it; and a session that names its own cheat file
+           (--cheats-file) is read as written, without the choices. */
+        char cheats_dir[NK_MAX_PATH + 16];
+        char choices[NK_MAX_PATH];
+        char expected[NK_MAX_PATH * 2 + 64];
+        char kept[NK_MAX_PATH + 8];
+        assert(snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", per_user_root, sep) < (int)sizeof(cheats_dir));
+        assert(nk_platform_mkdir_p(cheats_dir));
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.choices", cheats_dir, sep) < (int)sizeof(expected));
+        assert(strcmp(choices, expected) == 0);
+        assert(!nk_launch_cheat_choices_path("", session.disc_id, choices, sizeof(choices)) && choices[0] == '\0');
+        assert(!nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, 8u) && choices[0] == '\0');
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        write_file(choices, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", choices) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        assert(nk_launch_runtime_reads_cheat_choices(session.executable_path));
+        assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
+        assert(rename(session.executable_path, kept) == 0);
+        write_file(session.executable_path,
+                   "a runtime from before the panel: it names SR_CHEATS_FILE and SR_CHEATS_CHOICE, never the choices");
+        assert(nk_launch_runtime_reads_cheats(session.executable_path));
+        assert(!nk_launch_runtime_reads_cheat_choices(session.executable_path));
+        assert(nk_launch_start(&session) != NK_OK);
+        assert(strstr(session.last_error, "choices from the Cheats panel") != NULL &&
+               strstr(session.last_error, "Rebuild the package, or turn cheats off") != NULL);
+        assert(remove(session.executable_path) == 0 && rename(kept, session.executable_path) == 0);
+        snprintf(session.config.cheats_file, sizeof(session.config.cheats_file), "named-cheats.ini");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_CHEATS_FILE=named-cheats.ini\n") != NULL);
+        assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        session.config.cheats_file[0] = '\0';
+        session.config.cheats = false;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_CHEATS=0\n") != NULL && strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
+        session.config.cheats = true;
+        assert(remove(choices) == 0);
     }
     {
         /* A cheat database (cheats/cheat.db, src/player/cheat_db.h) is read when the title has
@@ -1685,6 +1740,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);
+    restore_environment_value("SR_CHEATS_CHOICES", old_cheats_choices, had_cheats_choices);
+    free(old_cheats_choices);
     free(old_cheats);
     free(old_cheats_file);
     free(old_developer);
@@ -5206,6 +5263,539 @@ static void test_developer_executable_path_fit(const char *base, const char *iso
     assert(nk_platform_remove_tree(container, NULL));
 }
 
+/* UTF-8 spellings of the superscript digits 1, 2, 3 and of an acute accent, kept out of
+ * the path literals so each literal reads as a path. */
+#define UTF8_SUP1 "\xC2\xB9"
+#define UTF8_SUP2 "\xC2\xB2"
+#define UTF8_SUP3 "\xC2\xB3"
+#define UTF8_ACUTE "\xC2\xB4"
+
+typedef struct {
+    const char *path;
+    bool expected;
+    const char *label;
+} PathPredicateCase;
+
+static void test_platform_path_is_absolute_table(void) {
+    printf("[LAUNCH_TEST] Path predicate table: nk_platform_path_is_absolute\n");
+    fflush(stdout);
+#if defined(_WIN32) || defined(_WIN64)
+    /* Pins the syntactic Win32 contract of nk_platform_path_is_absolute (drive letter +
+     * ':' + separator, or two leading separators, including UNC, \\.\ and \\?\ prefixes).
+     * Device refusal is handled separately by nk_platform_path_is_device so callers such
+     * as sr_texdump_folder_problem can distinguish relative paths from device paths. */
+    static const PathPredicateCase cases[] = {
+        /* 1-2: null and empty */
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        /* 3-7: drive-absolute */
+        { "C:\\", true, "drive root backslash" },
+        { "C:\\x", true, "drive-absolute backslash" },
+        { "c:\\dir\\file", true, "lowercase drive-absolute" },
+        { "C:/x", true, "drive-absolute forward slash" },
+        { "Z:/dir/sub", true, "Z drive-absolute forward slash" },
+        /* 8-13: non-letter drive and drive-relative */
+        { "1:\\x", false, "digit drive" },
+        { ":\\x", false, "missing drive letter" },
+        { "C:", false, "bare drive-relative" },
+        { "C:x", false, "drive-relative" },
+        { "c:dir\\file", false, "lowercase drive-relative" },
+        { "C:dir/file", false, "forward-slash drive-relative" },
+        /* 14-20: rooted (current-drive-relative) and relative */
+        { "\\", false, "single backslash" },
+        { "\\x", false, "rooted backslash" },
+        { "/", false, "single forward slash" },
+        { "/x", false, "rooted forward slash" },
+        { "x", false, "bare relative" },
+        { ".\\x", false, "dot relative" },
+        { "..\\x", false, "parent relative" },
+        /* 21-24: valid UNC */
+        { "\\\\server\\share\\x", true, "UNC file" },
+        { "\\\\server\\share", true, "UNC share root" },
+        { "\\\\server\\share\\", true, "UNC share root trailing slash" },
+        { "//server/share/x", true, "forward-slash UNC" },
+        /* 25-30: two leading separators (syntactically accepted by current contract) */
+        { "\\\\", true, "bare double backslash" },
+        { "//", true, "bare double forward slash" },
+        { "\\\\\\share", true, "triple backslash" },
+        { "\\\\server", true, "UNC server only" },
+        { "\\\\server\\", true, "UNC server trailing backslash" },
+        { "\\\\server\\\\share", true, "UNC double slash before share" },
+        /* 31-37: Win32 device namespace (absolute by current contract; device via is_device) */
+        { "\\\\.\\COM1", true, "device namespace COM1" },
+        { "\\\\.\\PhysicalDrive0", true, "device namespace PhysicalDrive0" },
+        { "\\\\.\\C:\\data", true, "device namespace drive" },
+        { "\\\\.\\NUL", true, "device namespace NUL" },
+        { "\\\\.\\pipe\\foo", true, "device namespace pipe" },
+        { "//./COM1", true, "forward-slash device namespace" },
+        { "\\/.\\COM1", true, "mixed-slash device namespace" },
+        /* 38-44: extended-length prefix (absolute by current contract; device via is_device) */
+        { "\\\\?\\C:\\x", true, "extended-length drive" },
+        { "\\\\?\\UNC\\server\\share\\x", true, "extended-length UNC" },
+        { "\\\\?\\COM1", true, "extended-length COM1" },
+        { "\\\\?\\PhysicalDrive0", true, "extended-length PhysicalDrive0" },
+        { "\\\\?\\Volume{0}\\x", true, "extended-length volume GUID" },
+        { "\\\\?\\GLOBALROOT\\Device\\Harddisk0", true, "extended-length GLOBALROOT" },
+        { "//?/C:/data", true, "forward-slash extended prefix" },
+        /* 45-46: bare reserved DOS device names (relative) */
+        { "NUL", false, "bare NUL" },
+        { "CON", false, "bare CON" },
+        { "PRN", false, "bare PRN" },
+        { "AUX", false, "bare AUX" },
+        { "COM1", false, "bare COM1" },
+        { "LPT1", false, "bare LPT1" },
+        { "NUL:", false, "bare NUL colon" },
+        { "CON:", false, "bare CON colon" },
+        { "COM1:", false, "bare COM1 colon" },
+        { "LPT1:", false, "bare LPT1 colon" },
+        /* 47-67: drive/UNC paths containing reserved DOS device names */
+        { "C:\\NUL", true, "drive root NUL" },
+        { "C:\\dir\\CON", true, "drive dir CON" },
+        { "C:\\dir\\PRN", true, "drive dir PRN" },
+        { "C:\\dir\\AUX", true, "drive dir AUX" },
+        { "C:\\dir\\COM1", true, "drive dir COM1" },
+        { "C:\\dir\\com9", true, "drive dir com9" },
+        { "C:\\dir\\LPT1", true, "drive dir LPT1" },
+        { "C:\\dir\\lpt9", true, "drive dir lpt9" },
+        { "C:\\dir\\NUL.txt", true, "drive dir NUL.txt" },
+        { "C:\\dir\\COM1.tar.gz", true, "drive dir COM1.tar.gz" },
+        { "C:\\dir\\LPT1.", true, "drive dir LPT1." },
+        { "C:\\dir\\CON .txt", true, "drive dir CON .txt" },
+        { "C:\\dir\\NUL   ", true, "drive dir NUL spaces" },
+        { "C:\\dir\\CON:", true, "drive dir CON:" },
+        { "C:\\dir\\COM1:", true, "drive dir COM1:" },
+        { "C:\\dir\\LPT1:", true, "drive dir LPT1:" },
+        { "C:\\dir\\NUL:stream", true, "drive dir NUL:stream" },
+        { "C:\\CON\\sub", true, "drive intermediate CON" },
+        { "C:/dir/nul.txt", true, "forward-slash nul.txt" },
+        { "\\\\server\\share\\NUL", true, "UNC NUL" },
+        { "\\\\server\\share\\dir\\COM1.bin", true, "UNC COM1.bin" },
+        /* 68-75: ordinary names sharing a reserved prefix */
+        { "C:\\CONSOLE\\x", true, "ordinary CONSOLE" },
+        { "C:\\NULL\\x", true, "ordinary NULL" },
+        { "C:\\COM0\\x", true, "ordinary COM0" },
+        { "C:\\COM10\\x", true, "ordinary COM10" },
+        { "C:\\LPT0\\x", true, "ordinary LPT0" },
+        { "C:\\LPT10\\x", true, "ordinary LPT10" },
+        { "C:\\AUXILIARY\\x", true, "ordinary AUXILIARY" },
+        { "C:\\PRN1\\x", true, "ordinary PRN1" }
+    };
+#else
+    static const PathPredicateCase cases[] = {
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        { "/", true, "POSIX root" },
+        { "/x", true, "POSIX absolute" },
+        { "//server/share", true, "POSIX leading double slash" },
+        { "//./COM1", true, "POSIX leading slash device text" },
+        { "//?/C:/data", true, "POSIX leading slash extended text" },
+        { "C:\\x", false, "Win32 drive on POSIX" },
+        { "\\x", false, "backslash on POSIX" },
+        { "x", false, "relative" },
+        { "./x", false, "dot relative" }
+    };
+#endif
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool actual = nk_platform_path_is_absolute(cases[i].path);
+        if (actual != cases[i].expected) {
+            fprintf(stderr,
+                    "[LAUNCH_TEST] nk_platform_path_is_absolute mismatch at row %zu (%s): "
+                    "expected=%d actual=%d\n",
+                    i, cases[i].label, cases[i].expected ? 1 : 0, actual ? 1 : 0);
+            assert(actual == cases[i].expected);
+        }
+    }
+}
+
+static void test_platform_path_is_device_table(void) {
+    printf("[LAUNCH_TEST] Path predicate table: nk_platform_path_is_device\n");
+    fflush(stdout);
+#if defined(_WIN32) || defined(_WIN64)
+    static const PathPredicateCase cases[] = {
+        /* Null, empty, ordinary absolute, relative, and UNC paths */
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        { "C:\\", false, "drive root" },
+        { "C:\\x", false, "drive-absolute" },
+        { "c:\\dir\\file", false, "lowercase drive-absolute" },
+        { "C:/x", false, "forward-slash drive-absolute" },
+        { "Z:/dir/sub", false, "Z drive-absolute" },
+        { "1:\\x", false, "digit drive" },
+        { ":\\x", false, "missing drive letter" },
+        { "C:", false, "bare drive-relative" },
+        { "C:x", false, "drive-relative" },
+        { "\\", false, "single backslash" },
+        { "\\x", false, "rooted backslash" },
+        { "/", false, "single forward slash" },
+        { "/x", false, "rooted forward slash" },
+        { "x", false, "relative" },
+        { ".\\x", false, "dot relative" },
+        { "..\\x", false, "parent relative" },
+        { "\\\\server\\share\\x", false, "UNC file" },
+        { "\\\\server\\share", false, "UNC share root" },
+        { "\\\\server\\share\\", false, "UNC share root trailing slash" },
+        { "//server/share/x", false, "forward-slash UNC" },
+        { "\\\\", false, "bare double backslash" },
+        { "//", false, "bare double forward slash" },
+        { "\\\\..", false, "double dot prefix is not device namespace" },
+        /* Win32 device namespace in all 8 slash mixes + common targets */
+        { "\\\\.\\COM1", true, "device \\\\.\\COM1" },
+        { "//./COM1", true, "device //./COM1" },
+        { "\\/.\\COM1", true, "device \\/.\\COM1" },
+        { "/\\.\\COM1", true, "device /\\.\\COM1" },
+        { "\\\\./COM1", true, "device \\\\./COM1" },
+        { "//.\\COM1", true, "device //.\\COM1" },
+        { "\\/./COM1", true, "device \\/./COM1" },
+        { "/\\./COM1", true, "device /\\./COM1" },
+        { "\\\\.\\PhysicalDrive0", true, "device PhysicalDrive0" },
+        { "\\\\.\\C:\\data", true, "device drive" },
+        { "\\\\.\\NUL", true, "device NUL" },
+        { "\\\\.\\pipe\\foo", true, "device pipe" },
+        { "\\\\.", true, "bare device namespace root" },
+        { "//.", true, "bare forward-slash device root" },
+        /* Extended-length drive and share paths are files, in all 8 slash mixes */
+        { "\\\\?\\C:\\x", false, "extended \\\\?\\C:\\x" },
+        { "//?/C:/data", false, "extended //?/C:/data" },
+        { "\\/?\\C:\\x", false, "extended \\/?\\C:\\x" },
+        { "/\\?\\C:\\x", false, "extended /\\?\\C:\\x" },
+        { "\\\\?/C:/x", false, "extended \\\\?/C:/x" },
+        { "//?\\C:\\x", false, "extended //?\\C:\\x" },
+        { "\\/?/C:/x", false, "extended \\/?/C:/x" },
+        { "/\\?/C:/x", false, "extended /\\?/C:/x" },
+        { "\\\\?\\c:\\games\\game.iso", false, "extended lowercase drive file" },
+        { "\\\\?\\C:\\", false, "extended drive root" },
+        { "\\\\?\\UNC\\server\\share\\x", false, "extended UNC" },
+        { "\\\\?\\unc\\server\\share", false, "extended lowercase unc share root" },
+        /* ... but their last component is still checked, and other targets are devices */
+        { "\\\\?\\C:\\dir\\NUL", true, "extended drive final NUL" },
+        { "\\\\?\\UNC\\server\\share\\COM1.bin", true, "extended UNC final COM1.bin" },
+        { "\\\\?\\C:", true, "extended volume C: without separator" },
+        { "\\\\?\\C", true, "extended bare letter" },
+        { "\\\\?\\UNC", true, "extended UNC without server" },
+        { "\\\\?\\UNC\\", true, "extended UNC trailing separator only" },
+        { "\\\\?\\UNC\\\\share", true, "extended UNC empty server" },
+        { "\\\\?\\UNCX\\server", true, "extended UNCX is not the share form" },
+        { "\\\\?\\COM1", true, "extended COM1" },
+        { "\\\\?\\PhysicalDrive0", true, "extended PhysicalDrive0" },
+        { "\\\\?\\Volume{0}\\x", true, "extended volume GUID" },
+        { "\\\\?\\GLOBALROOT\\Device\\Harddisk0", true, "extended GLOBALROOT" },
+        { "\\\\?", true, "bare extended prefix" },
+        { "//?", true, "bare forward-slash extended prefix" },
+        /* The object-manager prefix Win32 passes through unchanged */
+        { "\\??\\C:\\game.iso", true, "object-manager drive" },
+        { "\\??\\PhysicalDrive0", true, "object-manager PhysicalDrive0" },
+        { "\\??\\", true, "bare object-manager prefix" },
+        { "\\??x", false, "rooted name starting with ?? is not the prefix" },
+        /* Reserved DOS device names as final component (all names, cases, suffixes) */
+        { "CONIN$", true, "bare CONIN$" },
+        { "C:\\dir\\conout$", true, "lowercase conout$" },
+        { "C:\\dir\\CONIN$.txt", true, "CONIN$ with extension" },
+        { "C:\\dir\\COM" UTF8_SUP1, true, "COM superscript one" },
+        { "C:\\dir\\lpt" UTF8_SUP2 ".iso", true, "lpt superscript two with extension" },
+        { "C:\\dir\\COM" UTF8_SUP3 ":", true, "COM superscript three with colon" },
+        { "CON", true, "bare CON" },
+        { "PRN", true, "bare PRN" },
+        { "AUX", true, "bare AUX" },
+        { "NUL", true, "bare NUL" },
+        { "COM1", true, "bare COM1" },
+        { "COM2", true, "bare COM2" },
+        { "COM3", true, "bare COM3" },
+        { "COM4", true, "bare COM4" },
+        { "COM5", true, "bare COM5" },
+        { "COM6", true, "bare COM6" },
+        { "COM7", true, "bare COM7" },
+        { "COM8", true, "bare COM8" },
+        { "COM9", true, "bare COM9" },
+        { "LPT1", true, "bare LPT1" },
+        { "LPT2", true, "bare LPT2" },
+        { "LPT3", true, "bare LPT3" },
+        { "LPT4", true, "bare LPT4" },
+        { "LPT5", true, "bare LPT5" },
+        { "LPT6", true, "bare LPT6" },
+        { "LPT7", true, "bare LPT7" },
+        { "LPT8", true, "bare LPT8" },
+        { "LPT9", true, "bare LPT9" },
+        { "NUL:", true, "bare NUL:" },
+        { "CON:", true, "bare CON:" },
+        { "COM1:", true, "bare COM1:" },
+        { "LPT1:", true, "bare LPT1:" },
+        { "C:\\NUL", true, "drive root NUL" },
+        { "C:\\dir\\CON", true, "drive dir CON" },
+        { "C:\\dir\\PRN", true, "drive dir PRN" },
+        { "C:\\dir\\AUX", true, "drive dir AUX" },
+        { "C:\\dir\\COM1", true, "drive dir COM1" },
+        { "C:\\dir\\com9", true, "lowercase com9" },
+        { "C:\\dir\\LPT1", true, "drive dir LPT1" },
+        { "C:\\dir\\lpt9", true, "lowercase lpt9" },
+        { "C:\\dir\\CoN", true, "mixed-case CoN" },
+        { "C:\\dir\\PrN.log", true, "mixed-case PrN.log" },
+        { "C:\\dir\\aUx:", true, "mixed-case aUx:" },
+        { "C:\\dir\\NUL.txt", true, "NUL with extension" },
+        { "C:\\dir\\COM1.tar.gz", true, "COM1 with compound extension" },
+        { "C:\\dir\\LPT1.", true, "LPT1 with trailing dot" },
+        { "C:\\dir\\LPT1.. . ", true, "LPT1 with trailing dots and spaces" },
+        { "C:\\dir\\CON .txt", true, "CON with trailing space before dot" },
+        { "C:\\dir\\NUL   ", true, "NUL with trailing spaces" },
+        { "C:\\dir\\CON:", true, "CON with trailing colon" },
+        { "C:\\dir\\COM1:", true, "COM1 with trailing colon" },
+        { "C:\\dir\\LPT1:", true, "LPT1 with trailing colon" },
+        { "C:\\dir\\NUL:stream", true, "NUL with ADS stream" },
+        { "C:\\dir\\CON :stream", true, "CON space before colon" },
+        { "C:\\dir\\NUL.txt:stream", true, "NUL extension and ADS" },
+        { "C:NUL", true, "drive-relative NUL" },
+        { "c:com1.txt", true, "drive-relative lowercase com1.txt" },
+        { "C:dir\\LPT9", true, "drive-relative subpath LPT9" },
+        { "C:\\dir\\NUL\\", true, "trailing backslash after NUL" },
+        { "C:/dir/CON/", true, "trailing forward slash after CON" },
+        { "C:/dir/nul.txt", true, "forward-slash nul.txt" },
+        { "\\\\server\\share\\NUL", true, "UNC final NUL" },
+        { "\\\\server\\share\\dir\\COM1.bin", true, "UNC final COM1.bin" },
+        /* Intermediate reserved name is NOT a final component */
+        { "C:\\CON\\sub", false, "intermediate CON is not final component" },
+        /* Ordinary names sharing prefix, leading dot/space, or space-separated */
+        { "C:\\CONSOLE\\x", false, "ordinary CONSOLE dir" },
+        { "C:\\NULL\\x", false, "ordinary NULL dir" },
+        { "C:\\COM0\\x", false, "ordinary COM0 dir" },
+        { "C:\\COM10\\x", false, "ordinary COM10 dir" },
+        { "C:\\LPT0\\x", false, "ordinary LPT0 dir" },
+        { "C:\\LPT10\\x", false, "ordinary LPT10 dir" },
+        { "C:\\AUXILIARY\\x", false, "ordinary AUXILIARY dir" },
+        { "C:\\PRN1\\x", false, "ordinary PRN1 dir" },
+        { "C:\\dir\\CONSOLE", false, "ordinary final CONSOLE" },
+        { "C:\\dir\\NULL", false, "ordinary final NULL" },
+        { "C:\\dir\\COM0", false, "ordinary final COM0" },
+        { "C:\\dir\\COM10", false, "ordinary final COM10" },
+        { "C:\\dir\\LPT0", false, "ordinary final LPT0" },
+        { "C:\\dir\\LPT10", false, "ordinary final LPT10" },
+        { "C:\\dir\\AUXILIARY", false, "ordinary final AUXILIARY" },
+        { "C:\\dir\\PRN1", false, "ordinary final PRN1" },
+        { "C:\\dir\\COM", false, "ordinary final COM" },
+        { "C:\\dir\\LPT", false, "ordinary final LPT" },
+        { "C:\\dir\\.NUL", false, "leading dot .NUL" },
+        { "C:\\dir\\ CON", false, "leading space CON" },
+        { "C:\\dir\\CON foo", false, "space-separated CON foo" },
+        { "C:\\dir\\CON foo.txt", false, "space-separated CON foo.txt" },
+        { "C:\\dir\\CONIN", false, "ordinary final CONIN" },
+        { "C:\\dir\\CONOUT", false, "ordinary final CONOUT" },
+        { "C:\\dir\\COM" UTF8_ACUTE, false, "COM with an acute accent is ordinary" },
+        { "C:\\dir\\COM" UTF8_SUP1 "1", false, "COM superscript one then a digit is ordinary" },
+        /* Paths a user may legitimately give: drive roots, folders, files, shares */
+        { "D:\\", false, "drive root D" },
+        { "D:/", false, "forward-slash drive root D" },
+        { "C:\\Games\\PSP\\game.iso", false, "drive file" },
+        { "C:/Games/PSP/Saves", false, "forward-slash folder" },
+        { "\\\\nas\\psp\\game.iso", false, "UNC share file" },
+        { "\\\\nas\\psp\\", false, "UNC share root" },
+        { "//nas/psp/saves", false, "forward-slash UNC share folder" },
+        { "games\\game.iso", false, "relative file" }
+    };
+#else
+    static const PathPredicateCase cases[] = {
+        { NULL, false, "NULL" },
+        { "", false, "empty" },
+        { "\\\\.\\COM1", false, "POSIX returns false for Win32 device namespace" },
+        { "//./COM1", false, "POSIX returns false for forward-slash device namespace" },
+        { "\\\\?\\C:\\x", false, "POSIX returns false for extended prefix" },
+        { "//?/C:/data", false, "POSIX returns false for forward-slash extended prefix" },
+        { "CON", false, "POSIX returns false for CON" },
+        { "NUL", false, "POSIX returns false for NUL" },
+        { "/dev/null", false, "POSIX returns false for /dev/null" },
+        { "/dir/NUL", false, "POSIX returns false for /dir/NUL" }
+    };
+#endif
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool actual = nk_platform_path_is_device(cases[i].path);
+        if (actual != cases[i].expected) {
+            fprintf(stderr,
+                    "[LAUNCH_TEST] nk_platform_path_is_device mismatch at row %zu (%s): "
+                    "expected=%d actual=%d\n",
+                    i, cases[i].label, cases[i].expected ? 1 : 0, actual ? 1 : 0);
+            assert(actual == cases[i].expected);
+        }
+    }
+}
+
+/* Launches with an SR_MEMSTICK value, restoring the inherited one afterwards. */
+static NkResult prepare_with_memstick(NkLaunchSession *session, const NkGameEntry *game,
+                                      const char *root, const char *memstick) {
+    const char *prev = getenv("SR_MEMSTICK");
+    char prev_copy[1024] = "";
+    bool had = prev != NULL;
+    if (had) snprintf(prev_copy, sizeof(prev_copy), "%s", prev);
+    set_environment_value("SR_MEMSTICK", memstick);
+    memset(session, 0, sizeof(*session));
+    NkResult result = nk_launch_prepare_session(session, game, root);
+    restore_environment_value("SR_MEMSTICK", prev_copy, had);
+    return result;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* Writes `prefix` then `path` into out and asserts that the result fits. */
+static void prefix_path(char *out, size_t out_size, const char *prefix, const char *path) {
+    int written = snprintf(out, out_size, "%s%s", prefix, path);
+    assert(written > 0 && (size_t)written < out_size);
+}
+
+static void test_launch_refuses_device_paths(const char *root1, const char *good_iso) {
+    printf("[LAUNCH_TEST] Launch path refuses Windows device paths\n");
+    fflush(stdout);
+    static const char *const device_isos[] = {
+        "C:\\NUL",
+        "\\\\.\\NUL",
+        "\\\\.\\COM1",
+        "//./COM1",
+        "\\\\.\\C:\\game.iso",
+        "\\\\.\\PhysicalDrive0",
+        "\\\\?\\COM1",
+        "\\\\?\\GLOBALROOT\\Device\\Null",
+        "\\\\?\\C:",
+        "\\??\\C:\\game.iso",
+        "\\\\?\\C:\\dir\\NUL.iso",
+        "C:\\dir\\CON.txt",
+        "C:\\dir\\CONOUT$",
+        "C:\\dir\\COM" UTF8_SUP1 ".iso",
+        "\\\\nas\\psp\\LPT1.iso"
+    };
+    NkGameEntry game;
+    static NkLaunchSession session;
+    char reason[512];
+
+    for (size_t i = 0; i < sizeof(device_isos) / sizeof(device_isos[0]); i++) {
+        make_game(&game, device_isos[i]);
+        reason[0] = '\0';
+        assert(nk_launch_validate_runtime_package(root1, &game, NULL, reason, sizeof(reason)) ==
+               NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+        assert(strstr(reason, "names a Windows device") != NULL);
+
+        memset(&session, 0, sizeof(session));
+        assert(nk_launch_prepare_session(&session, &game, root1) == NK_ERROR_INVALID_ISO);
+        assert(strstr(session.last_error, "names a Windows device") != NULL);
+        assert(session.iso_path[0] == '\0');
+    }
+
+    /* Paths a user may give stay launchable: the fixture's own drive path, its
+     * forward-slash spelling, its extended-length spelling, and a file whose name only
+     * starts like a device name. (A UNC share is covered by the predicate table: a test
+     * never reaches the network.) */
+    char absolute_iso[NK_MAX_PATH];
+    assert(nk_platform_absolute_path(good_iso, absolute_iso, sizeof(absolute_iso)));
+    char forward_iso[NK_MAX_PATH];
+    copy_field(forward_iso, sizeof(forward_iso), absolute_iso);
+    for (char *p = forward_iso; *p; p++) if (*p == '\\') *p = '/';
+    char extended_iso[NK_MAX_PATH];
+    prefix_path(extended_iso, sizeof(extended_iso), "\\\\?\\", absolute_iso);
+    char console_iso[NK_MAX_PATH];
+    char iso_dir[NK_MAX_PATH];
+    copy_field(iso_dir, sizeof(iso_dir), absolute_iso);
+    char *last_separator = strrchr(iso_dir, '\\');
+    assert(last_separator != NULL);
+    *last_separator = '\0';
+    launch_join_path(console_iso, sizeof(console_iso), iso_dir, '\\', "CONSOLE.iso");
+    write_file(console_iso, "NOT-A-REAL-ISO");
+    const char *const allowed_isos[] = { absolute_iso, forward_iso, extended_iso, console_iso };
+    for (size_t i = 0; i < sizeof(allowed_isos) / sizeof(allowed_isos[0]); i++) {
+        make_game(&game, allowed_isos[i]);
+        reason[0] = '\0';
+        (void)nk_launch_validate_runtime_package(root1, &game, NULL, reason, sizeof(reason));
+        assert(strstr(reason, "Windows device") == NULL);
+        memset(&session, 0, sizeof(session));
+        assert(nk_launch_prepare_session(&session, &game, root1) == NK_OK);
+        assert(strcmp(session.iso_path, allowed_isos[i]) == 0);
+    }
+
+    /* A field with no terminator is refused by name before the path is read. */
+    make_game(&game, good_iso);
+    memset(game.iso_path, 'a', sizeof(game.iso_path));
+    reason[0] = '\0';
+    assert(nk_launch_validate_runtime_package(root1, &game, NULL, reason, sizeof(reason)) ==
+           NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+    assert(strstr(reason, "NUL-terminated") != NULL);
+    memset(&session, 0, sizeof(session));
+    assert(nk_launch_prepare_session(&session, &game, root1) == NK_ERROR_INVALID_ISO);
+    assert(strstr(session.last_error, "NUL-terminated") != NULL);
+
+    /* A hand-assembled session whose iso_path names a device is also refused by
+     * nk_launch_start before any homebrew/ISO open or child spawn. */
+    make_game(&game, good_iso);
+    assert(nk_launch_prepare_session(&session, &game, root1) == NK_OK);
+    copy_field(session.iso_path, sizeof(session.iso_path), "C:\\NUL");
+    session.last_error[0] = '\0';
+    assert(nk_launch_start(&session) == NK_ERROR_INVALID_ISO);
+    assert(strstr(session.last_error, "names a Windows device") != NULL);
+    memset(session.iso_path, 'a', sizeof(session.iso_path));
+    assert(nk_launch_start(&session) == NK_ERROR_INVALID_ISO);
+    assert(strstr(session.last_error, "NUL-terminated") != NULL);
+
+    /* An inherited SR_MEMSTICK naming a device is refused by name before any probe file
+     * is written through it. The folder forms sit under the fixture root, so nothing is
+     * created elsewhere even when the refusal is missing. */
+    char absolute_root[NK_MAX_PATH];
+    assert(nk_platform_absolute_path(root1, absolute_root, sizeof(absolute_root)));
+    char device_sticks[4][NK_MAX_PATH + 32];
+    copy_field(device_sticks[0], sizeof(device_sticks[0]), "\\\\.\\NUL");
+    launch_join_path(device_sticks[1], sizeof(device_sticks[1]), absolute_root, '\\', "NUL");
+    launch_join_path(device_sticks[2], sizeof(device_sticks[2]), absolute_root, '\\',
+                     "COM1.saves");
+    copy_field(device_sticks[3], sizeof(device_sticks[3]), "\\\\?\\GLOBALROOT\\Device\\Null");
+    for (size_t i = 0; i < 4u; i++) {
+        assert(prepare_with_memstick(&session, &game, root1, device_sticks[i]) == NK_ERROR_IO);
+        assert(strstr(session.last_error, "SR_MEMSTICK names a Windows device") != NULL);
+        assert(session.memstick_root[0] == '\0');
+    }
+
+    /* Ordinary, forward-slash and extended-length folders stay usable as SR_MEMSTICK. */
+    char allowed_sticks[3][NK_MAX_PATH + 32];
+    char extended_root[NK_MAX_PATH + 8];
+    launch_join_path(allowed_sticks[0], sizeof(allowed_sticks[0]), absolute_root, '\\',
+                     "CONSOLE_saves");
+    launch_join_path(allowed_sticks[1], sizeof(allowed_sticks[1]), absolute_root, '/',
+                     "forward_saves");
+    for (char *p = allowed_sticks[1]; *p; p++) if (*p == '\\') *p = '/';
+    prefix_path(extended_root, sizeof(extended_root), "\\\\?\\", absolute_root);
+    launch_join_path(allowed_sticks[2], sizeof(allowed_sticks[2]), extended_root, '\\',
+                     "extended_saves");
+    for (size_t i = 0; i < 3u; i++) {
+        assert(prepare_with_memstick(&session, &game, root1, allowed_sticks[i]) == NK_OK);
+        assert(session.memstick_root[0] != '\0');
+        assert(nk_platform_dir_exists(session.memstick_root));
+    }
+}
+#else
+/* POSIX has no device namespace or reserved names: files and folders named like Windows
+ * devices launch as ordinary paths. */
+static void test_launch_allows_windows_device_names_on_posix(const char *root1,
+                                                            const char *good_iso) {
+    printf("[LAUNCH_TEST] Launch path allows Windows device names on POSIX\n");
+    fflush(stdout);
+    char iso_dir[NK_MAX_PATH];
+    copy_field(iso_dir, sizeof(iso_dir), good_iso);
+    char *last_separator = strrchr(iso_dir, '/');
+    assert(last_separator != NULL);
+    *last_separator = '\0';
+    /* NK_MAX_PATH: each one must fit the library entry's iso_path field. */
+    char nul_iso[NK_MAX_PATH];
+    char con_iso[NK_MAX_PATH];
+    launch_join_path(nul_iso, sizeof(nul_iso), iso_dir, '/', "NUL");
+    launch_join_path(con_iso, sizeof(con_iso), iso_dir, '/', "CON.iso");
+    write_file(nul_iso, "NOT-A-REAL-ISO");
+    write_file(con_iso, "NOT-A-REAL-ISO");
+    NkGameEntry game;
+    static NkLaunchSession session;
+    const char *const isos[] = { nul_iso, con_iso };
+    for (size_t i = 0; i < 2u; i++) {
+        make_game(&game, isos[i]);
+        memset(&session, 0, sizeof(session));
+        assert(nk_launch_prepare_session(&session, &game, root1) == NK_OK);
+        assert(strcmp(session.iso_path, isos[i]) == 0);
+    }
+    char stick[NK_MAX_PATH + 16];
+    launch_join_path(stick, sizeof(stick), root1, '/', "NUL");
+    make_game(&game, good_iso);
+    assert(prepare_with_memstick(&session, &game, root1, stick) == NK_OK);
+    assert(nk_platform_dir_exists(session.memstick_root));
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--memstick-journal-probe") == 0) {
         return memstick_journal_probe(argv[2], argv[3]);
@@ -5294,6 +5884,14 @@ int main(int argc, char **argv) {
     assert(nk_launch_prepare_session(&session, &game, root1) == NK_OK);
     assert(ends_with(session.executable_path, "synthetic"));
     assert(ends_with(session.image_path, "synthetic_image.bin"));
+
+    test_platform_path_is_absolute_table();
+    test_platform_path_is_device_table();
+#if defined(_WIN32) || defined(_WIN64)
+    test_launch_refuses_device_paths(root1, iso_path);
+#else
+    test_launch_allows_windows_device_names_on_posix(root1, iso_path);
+#endif
 
     /* 2. A writable, title-specific memory stick root must be resolved.
      *

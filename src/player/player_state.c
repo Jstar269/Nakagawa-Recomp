@@ -3526,6 +3526,9 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
         snprintf(problem, problem_cap, "Its %s has no valid id.", noun);
     } else if (!target || strcmp(target, game->title_id) != 0) {
         snprintf(problem, problem_cap, "Its %s is for another game.", noun);
+    } else if (nk_json_obj_get(package, "status")) {
+        snprintf(problem, problem_cap, "Its %s declares a status. The Experimental lane cannot be enabled here.",
+                 noun);
     } else if (category && (!own_category || strcmp(own_category, category) != 0)) {
         snprintf(problem, problem_cap, "Its %s is not a %s package.", noun, category);
     } else {
@@ -6875,6 +6878,10 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     player_clear_stalled_game_notice(app, false);
     app->stalled_game_restore_game_front_requested = false;
     app->render_path_known = false;
+    app->render_path.missing_features = 0u;
+    app->render_features_text[0] = '\0';
+    app->render_notice_with_features[0] = '\0';
+    app->render_card_text[0] = '\0';
     app->fsr1_session_preset = PLAYER_PRESET_CUSTOM;
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
     app->render_path_disc[0] = '\0';
@@ -7774,8 +7781,8 @@ bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity
     return true;
 }
 
-bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const char **heading,
-                              const char **text) {
+static bool player_app_render_base_notice(const PlayerApp *app, const char *disc_id,
+                                          const char **heading, const char **text) {
     if (heading) *heading = NULL;
     if (text) *text = NULL;
     if (!app || !disc_id || !disc_id[0] || !app->render_path_known ||
@@ -7797,6 +7804,101 @@ bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const c
     if (heading) *heading = "Partly drawn in software";
     if (text) *text = app->render_effects_text;
     return true;
+}
+
+static int player_render_feature_dismissal_index(const PlayerApp *app) {
+    for (int i = 0; i < app->render_feature_dismissal_count; ++i) {
+        if (strcmp(app->render_feature_dismissals[i].disc_id, app->render_path_disc) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static uint32_t player_render_features_visible(const PlayerApp *app) {
+    if (!app->render_path_known || !app->render_path.missing_features) return 0u;
+    const int index = player_render_feature_dismissal_index(app);
+    const uint32_t hidden = index >= 0 ? app->render_feature_dismissals[index].features : 0u;
+    return app->render_path.missing_features & ~hidden;
+}
+
+static bool player_render_features_text(uint32_t features, char *out, size_t capacity) {
+    static const char *const words[NK_RENDER_FEATURE_COUNT] = {
+        NK_UI_STR(RENDER_FEATURE_ANISOTROPY), NK_UI_STR(RENDER_FEATURE_ANISOTROPY_LEVEL),
+        NK_UI_STR(RENDER_FEATURE_FLOAT_CONTROLS), NK_UI_STR(RENDER_FEATURE_DENORM),
+        NK_UI_STR(RENDER_FEATURE_INTERLOCK), NK_UI_STR(RENDER_FEATURE_PIXEL_INTERLOCK),
+        NK_UI_STR(RENDER_FEATURE_FRAGMENT_STORES), NK_UI_STR(RENDER_FEATURE_RGBA8_STORAGE)
+    };
+    char list[512];
+    size_t used = 0u;
+    if (!out || capacity == 0u) return false;
+    out[0] = '\0';
+    list[0] = '\0';
+    for (int i = 0; i < NK_RENDER_FEATURE_COUNT; ++i) {
+        if (!(features & (1u << i))) continue;
+        int n = snprintf(list + used, sizeof(list) - used, "%s%s", used ? ", " : "", words[i]);
+        if (n < 0 || (size_t)n >= sizeof(list) - used) return false;
+        used += (size_t)n;
+    }
+    if (!used) return false;
+    int n = snprintf(out, capacity, NK_UI_STR(RENDER_FEATURES_FORMAT), list);
+    if (n < 0 || (size_t)n >= capacity) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* Refresh only when a boot event or Hide changes the facts, never while drawing a card. */
+static void player_update_render_notice(PlayerApp *app) {
+    const char *heading = NULL;
+    const char *base = NULL;
+    const char *short_base = "";
+    bool has_base = player_app_render_base_notice(app, app->render_path_disc, &heading, &base);
+    app->render_features_text[0] = '\0';
+    app->render_notice_with_features[0] = '\0';
+    app->render_card_text[0] = '\0';
+    if (has_base) {
+        switch (app->render_path.fallback) {
+            case NK_RENDER_FALLBACK_VULKAN_CPU: short_base = NK_UI_STR(RENDER_CARD_VULKAN_CPU); break;
+            case NK_RENDER_FALLBACK_GDI_PRESENTER: short_base = NK_UI_STR(RENDER_CARD_GDI); break;
+            case NK_RENDER_FALLBACK_SOFTWARE_GE: short_base = NK_UI_STR(RENDER_CARD_SOFTWARE_GE); break;
+            default: short_base = NK_UI_STR(RENDER_CARD_EFFECTS); break;
+        }
+    }
+    const uint32_t visible_features = player_render_features_visible(app);
+    if (visible_features) {
+        if (!player_render_features_text(visible_features,
+                                         app->render_features_text, sizeof(app->render_features_text))) {
+            snprintf(app->render_features_text, sizeof(app->render_features_text), "%s",
+                     NK_UI_STR(RENDER_FEATURES_GENERIC));
+            player_dev_log_add(app, "runtime", "missing-feature notice did not fit; status is retained");
+        }
+        int n = snprintf(app->render_notice_with_features, sizeof(app->render_notice_with_features),
+                         "%s%s%s", has_base ? base : "", has_base ? " " : "", app->render_features_text);
+        if (n < 0 || (size_t)n >= sizeof(app->render_notice_with_features))
+            player_dev_log_add(app, "runtime", "combined render notice did not fit; status is retained");
+    }
+    int n = snprintf(app->render_card_text, sizeof(app->render_card_text), "%s%s%s", short_base,
+                     short_base[0] && app->render_features_text[0] ? " " : "", app->render_features_text);
+    if (n < 0 || (size_t)n >= sizeof(app->render_card_text))
+        player_dev_log_add(app, "runtime", "library render notice did not fit; status is retained");
+}
+
+bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const char **heading,
+                              const char **text) {
+    bool base = player_app_render_base_notice(app, disc_id, heading, text);
+    if (!app || !disc_id || !disc_id[0] || !app->render_path_known ||
+        strcmp(app->render_path_disc, disc_id) != 0 || !app->render_features_text[0]) {
+        return base;
+    }
+    if (!base && heading) *heading = NK_UI_STR(RENDER_FEATURES_HEADING);
+    if (text) *text = app->render_notice_with_features;
+    return true;
+}
+
+const char *player_app_render_card_notice(const PlayerApp *app, const char *disc_id) {
+    return player_app_render_notice(app, disc_id, NULL, NULL) && app->render_card_text[0]
+        ? app->render_card_text : NULL;
 }
 
 const char *player_app_font_note(const PlayerApp *app, int game_index) {
@@ -7848,8 +7950,27 @@ void player_app_hide_render_notice(PlayerApp *app) {
         (unsigned)app->render_path.fallback >= NK_RENDER_FALLBACK_COUNT) {
         return;
     }
+    if (app->render_features_text[0] && app->render_path_disc[0]) {
+        int index = player_render_feature_dismissal_index(app);
+        if (index < 0 && app->render_feature_dismissal_count < MAX_LIBRARY_GAMES) {
+            index = app->render_feature_dismissal_count++;
+            memcpy(app->render_feature_dismissals[index].disc_id, app->render_path_disc,
+                   sizeof(app->render_feature_dismissals[index].disc_id));
+        }
+        if (index >= 0) {
+            app->render_feature_dismissals[index].features |= app->render_path.missing_features;
+            player_dev_log_add(app, "runtime", "missing-feature notice hidden for this session on %s",
+                               app->render_path_disc);
+        } else {
+            player_dev_log_add(app, "runtime", "missing-feature notice still shown: %d games already hide it",
+                               MAX_LIBRARY_GAMES);
+        }
+    }
     if (app->render_path.fallback == NK_RENDER_FALLBACK_NONE) {
-        if (app->render_effects == 0u || !app->render_path_disc[0]) return;
+        if (app->render_effects == 0u || !app->render_path_disc[0]) {
+            player_update_render_notice(app);
+            return;
+        }
         if (strcmp(app->render_effects_hidden_disc, app->render_path_disc) != 0) {
             snprintf(app->render_effects_hidden_disc, sizeof(app->render_effects_hidden_disc),
                      "%s", app->render_path_disc);
@@ -7859,11 +7980,13 @@ void player_app_hide_render_notice(PlayerApp *app) {
         player_dev_log_add(app, "runtime",
                            "render notice hidden for this session: effects drawn in software "
                            "on %s", app->render_path_disc);
+        player_update_render_notice(app);
         return;
     }
     app->render_notice_hidden[app->render_path.fallback] = true;
     player_dev_log_add(app, "runtime", "render notice hidden for this session: %s",
                        nk_render_fallback_name(app->render_path.fallback));
+    player_update_render_notice(app);
 }
 
 void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
@@ -7884,6 +8007,7 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
         app->render_effects |= bit;
         (void)player_render_effects_text(app->render_effects, app->render_effects_text,
                                          sizeof(app->render_effects_text));
+        player_update_render_notice(app);
         player_dev_log_add(app, "runtime",
                            "render fallback: reason=%s frames=%lu sw_prims=%llu gpu_prims=%llu "
                            "readbacks=%llu share_pm=%lu",
@@ -7898,9 +8022,12 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
     if (app->render_path_known || !nk_render_path_event_parse(line, &path)) return;
     app->render_path = path;
     app->render_path_known = true;
-    player_dev_log_add(app, "runtime", "render path: presenter=%s ge=%s fallback=%s",
+    player_update_render_notice(app);
+    char features[384];
+    (void)nk_render_features_format(path.missing_features, features, sizeof(features));
+    player_dev_log_add(app, "runtime", "render path: presenter=%s ge=%s fallback=%s missing_features=%s",
                        path.vulkan ? "vulkan" : "gdi", path.gpu_ge ? "gpu" : "software",
-                       nk_render_fallback_name(path.fallback));
+                       nk_render_fallback_name(path.fallback), features);
 }
 
 static void player_consume_stall_event_line(PlayerApp *app, const char *line) {
@@ -8264,6 +8391,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       make_path, sizeof(make_path));
     }
     bool missing_toolchain = !have_gcc || !have_make;
+    if (!missing_toolchain && bundle_status != PACKAGE_BUNDLE_VALID &&
+        package_builder_toolchain_download_available() &&
+        package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
+        missing_toolchain = true;
+    }
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
            gcc and make, so the card names the first one missing and the
@@ -10688,6 +10820,9 @@ bool player_path_is_pbp_package(const char *path) {
     FILE *file;
     bool pbp;
     if (path == NULL || path[0] == '\0') return false;
+    /* A path that names a Windows device is not opened to look (#3337): it is no package,
+       and the disc inspector refuses it by name (DISC_PATH_IS_DEVICE). */
+    if (nk_platform_path_is_device(path)) return false;
     file = nk_fopen_utf8(path, "rb");
     if (file == NULL) return false;
     pbp = fread(magic, 1, sizeof(magic), file) == sizeof(magic) &&
@@ -11846,7 +11981,7 @@ static bool player_scan_module_entry(const char *member_path,
                                      const NkIsoDirEntry *entry,
                                      void *userdata) {
     PlayerModuleScanContext *context = (PlayerModuleScanContext *)userdata;
-    unsigned char header[0x64];
+    unsigned char header[0x64] = {0};
     uint32_t header_size;
     bool encrypted = false;
     if (entry->multi_extent || !player_module_name_is_safe(entry->name)) return true;
@@ -11855,7 +11990,7 @@ static bool player_scan_module_entry(const char *member_path,
     if (player_module_name_is_executable(entry->name, context->selected_name)) {
         return true;
     }
-    if (entry->size == 0 || entry->size > 64u * 1024u * 1024u) return true;
+    if (entry->size < 4u || entry->size > 64u * 1024u * 1024u) return true;
     header_size = entry->size < (uint32_t)sizeof(header)
                       ? entry->size : (uint32_t)sizeof(header);
     if (nk_iso_reader_read(context->reader, entry->lba, 0, header, header_size) !=
@@ -12686,6 +12821,11 @@ static void player_build_compatibility_preflight_for_game(
     /* What the disc's program input is (#308): counted below, as the EXECUTABLE
        and GUEST_MODULES checks look at each program file. */
     PlayerInputReport *input = &preflight->input;
+    /* A disc image path that names a Windows device is never read (#3337): nothing below
+       opens it (the build identity, the decryption of the disc's EBOOT.BIN, the module
+       scan), and the disc step names why. */
+    const bool device_path = nk_platform_path_is_device(game->iso_path);
+    if (device_path) disc_readable = false;
     bool input_unsupported = !disc_readable;
 
     if (game->is_experimental) {
@@ -12695,7 +12835,15 @@ static void player_build_compatibility_preflight_for_game(
                              issues, 1);
     }
 
-    if (!disc_readable) {
+    if (device_path) {
+        player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
+                             "DISC_PATH_IS_DEVICE: the disc image path names a Windows device, "
+                             "not a file, so the disc was not read.",
+                             NULL, 0);
+        player_preflight_set_plain(preflight,
+            "This game's disc image path names a Windows device, not a file. Add the "
+            "disc again from its .iso file.");
+    } else if (!disc_readable) {
         player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
                              "Disc metadata could not be read safely; PARAM.SFO and executables were not trusted.",
                              NULL, 0);
@@ -12727,8 +12875,15 @@ static void player_build_compatibility_preflight_for_game(
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));
         const char *decrypt_status = "";
         char decrypt_detail[320] = "";
-        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && disc_readable &&
-            game->iso_path[0]) {
+        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
+            /* Never opened (#3337): the result of a disc that cannot be read, with why. */
+            decrypt_status = "IO_FAILURE";
+            (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
+                                      "DISC_PATH_IS_DEVICE: the disc image path names a "
+                                      "Windows device, not a file",
+                                      NK_SHARED_TEXT_COPY_TRUNCATE);
+        } else if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && disc_readable &&
+                   game->iso_path[0]) {
             /* No EBOOT.elf yet: decrypt the disc's own with the built-in
              * tables (#295). A copy the user put there is never replaced. */
             decrypt_status = player_decrypt_disc_eboot(game->iso_path, decrypted_dir,
