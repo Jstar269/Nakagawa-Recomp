@@ -8,7 +8,10 @@ the two showcase demos without a screen. To play a game you own, start with
 
 ## Prerequisites
 
-Everything a new Windows machine needs, in one list. The versions are floors; the
+**Using the release ZIP?** It carries the build tools, so you need only item 1 and item 7 of this list. Go to
+[Install, update and uninstall](#install-update-and-uninstall-windows).
+
+Everything a new Windows machine needs to build from source, in one list. The versions are floors; the
 [supported baseline](#supported-development-baseline) says what is tested.
 
 1. **Windows 11 x64** with a Vulkan-capable GPU and its current graphics driver. The player loads the
@@ -1620,7 +1623,7 @@ its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
-PACKAGE for seconds; packaging verifies them. **Settings → About & Licenses** then lists the
+PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components and opens `prereqs/notices`, and **Remove Downloaded Build Tools** never
 touches `prereqs/`.
 
