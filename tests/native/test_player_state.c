@@ -7714,6 +7714,33 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 3u &&
            summary.unit_count == 3u && summary.shared_count == 1u &&
            summary.unclaimed_count == 2u);
+
+    /* Another window added a game to the library file since this window read it: its saves
+       on the stick were not counted, so Remove with saves refuses and deletes nothing. */
+    {
+        NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
+        NkGameEntry entry;
+        char *before = nk_platform_path_missing(app->library.library_path)
+            ? NULL : read_text_file(app->library.library_path);
+        assert(disk);
+        nk_library_init(disk);
+        seed_entry(&entry, "ULUS99999", "Added Elsewhere");
+        assert(nk_library_add_or_update(disk, &entry) == NK_OK);
+        assert(nk_library_save(disk, app->library.library_path) == NK_OK);
+        free(disk);
+        assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                sizeof(error)));
+        assert(strstr(error, "Another Nakagawa window added a game") != NULL);
+        assert(app->game_count == 2);
+        snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+        assert(stick_test_has_text(s.paths.stick, relative, "added own"));
+        if (before) {
+            write_text_file(app->library.library_path, before);
+            free(before);
+        } else {
+            assert(remove(app->library.library_path) == 0);
+        }
+    }
     assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                            sizeof(error)));
     assert(app->game_count == 1);

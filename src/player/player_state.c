@@ -5440,14 +5440,27 @@ static bool player_library_file_path(const PlayerApp *app, char *out, size_t out
 typedef enum {
     PLAYER_LIBRARY_FILE_NO_OTHER_IMAGE = 0,
     PLAYER_LIBRARY_FILE_OTHER_IMAGE,     /* the folders are its too */
-    PLAYER_LIBRARY_FILE_UNREADABLE       /* can't tell: nothing may be deleted */
+    PLAYER_LIBRARY_FILE_UNREADABLE,      /* can't tell: nothing may be deleted */
+    PLAYER_LIBRARY_FILE_NEW_GAME         /* a game this window does not list (#2744) */
 } PlayerLibraryFileImages;
+
+static bool player_app_lists_disc_id(const PlayerApp *app, const char *disc_id) {
+    if (!app) return true; /* the caller asks about the card's disc ID only */
+    for (int i = 0; i < app->game_count; i++) {
+        if (strcmp(app->games[i].disc_id, disc_id) == 0) return true;
+    }
+    return false;
+}
 
 /* Whether the library file holds an image of the card's disc ID other than the
    card's own: another player or a bring-up may have added one since this
    library was read, or hashed the card's file in place to other bytes. A file
-   that can't be read (damaged, or a newer player's) can't say. */
-static PlayerLibraryFileImages player_library_file_other_image(const GameRecord *game,
+   that can't be read (damaged, or a newer player's) can't say. Failing that,
+   whether it holds a game of another disc ID that this window does not list:
+   the shared stick's owners were worked out without it (NEW_GAME; app NULL skips
+   this). */
+static PlayerLibraryFileImages player_library_file_other_image(const PlayerApp *app,
+                                                               const GameRecord *game,
                                                                const char *path) {
     NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
     if (!disk) return PLAYER_LIBRARY_FILE_UNREADABLE;
@@ -5457,7 +5470,11 @@ static PlayerLibraryFileImages player_library_file_other_image(const GameRecord 
     } else {
         for (int i = 0; i < disk->count; i++) {
             const NkGameEntry *record = &disk->entries[i];
-            if (strcmp(record->disc_id, game->disc_id) != 0) continue;
+            if (strcmp(record->disc_id, game->disc_id) != 0) {
+                if (!player_app_lists_disc_id(app, record->disc_id))
+                    found = PLAYER_LIBRARY_FILE_NEW_GAME;
+                continue;
+            }
             /* The card's own record names its file and the same bytes: both
                unhashed or both one hash. A record hashed while the card isn't
                (or the other way) may be other bytes, so its folders stay. */
@@ -5553,7 +5570,7 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         }
         locked = true;
         PlayerLibraryFileImages images =
-            player_library_file_other_image(&app->games[game_index], library_path);
+            player_library_file_other_image(app, &app->games[game_index], library_path);
         if (images == PLAYER_LIBRARY_FILE_UNREADABLE) {
             nk_platform_file_lock_release(&lock);
             if (error && error_size) {
@@ -5566,6 +5583,17 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             plan.path_count = 0;
             plan.files_shared = true;
             on_stick = false;
+        }
+        /* A game added in another window may own units on the shared stick that this window
+           would count as the title's own: nothing is removed until the library is read again. */
+        if (images == PLAYER_LIBRARY_FILE_NEW_GAME && on_stick) {
+            nk_platform_file_lock_release(&lock);
+            if (error && error_size) {
+                snprintf(error, error_size, "Another Nakagawa window added a game to the "
+                         "library, and its saves on the shared Memory Stick could be this "
+                         "game's too. Nothing was removed. Restart Nakagawa and try again.");
+            }
+            return false;
         }
     }
     char stamp[24];
@@ -12472,7 +12500,7 @@ bool player_app_delete_kept_homebrew(PlayerApp *app, const char *key, char *erro
             snprintf(probe->disc_id, sizeof(probe->disc_id), "%s", key);
             images = nk_platform_path_missing(library_path)
                 ? PLAYER_LIBRARY_FILE_NO_OTHER_IMAGE
-                : player_library_file_other_image(probe, library_path);
+                : player_library_file_other_image(NULL, probe, library_path);
             free(probe);
         }
         if (images != PLAYER_LIBRARY_FILE_NO_OTHER_IMAGE) {
