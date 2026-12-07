@@ -4960,6 +4960,10 @@ class TestSanitizedBringup(unittest.TestCase):
             (" " * 5000 + "\n", "long blank line"),
             ("\t" * 9000, "long blank line, unended"),
             (" " * 5000 + "\n" + "\t" * 9000 + "\n", "two long blank lines"),
+            # A marker in the first read, then only blank reads: not a blank line (third review:
+            # deciding "blank" from the last read alone made this EMPTY).
+            ("Unsupported instruction at 0x08804000" + " " * 9000 + "\n",
+             "long line marker then a blank remainder"),
         ]
         rounds = []
         for index in range(4000):
