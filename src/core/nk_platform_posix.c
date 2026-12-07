@@ -1572,6 +1572,11 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                              NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
 }
 
+/* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
+bool nk_platform_title_holds_launch_lock(void) {
+    return true;
+}
+
 bool nk_platform_spawn_process_at_priority(const char *executable_path, const char * const *argv,
                                            const char * const *envp,
                                            const char *working_directory,
@@ -1864,6 +1869,14 @@ bool nk_platform_spawn_process(
     return nk_platform_spawn_process_at_priority(executable_path, argv, envp,
                                                  working_directory, output_log_path,
                                                  NK_PROCESS_PRIORITY_NORMAL, out_process);
+}
+
+/* The title is an app process of its own: no descriptor reaches it, so the lock stays in the
+   launcher's process, which Android may end while the title plays. Until the lock is handed
+   to the title process, a package launch here keeps the game's own save folder (nk_platform.h,
+   SHARED_STICK_DEFERRED). */
+bool nk_platform_title_holds_launch_lock(void) {
+    return false;
 }
 
 /* The title runs in its own app process, not a child: the launcher's descriptor holds the

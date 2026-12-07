@@ -728,6 +728,14 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const char *working_directory, const char *output_log_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process);
 
+/* Whether a game started by nk_platform_spawn_locked_process keeps the shared Memory Stick
+ * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX
+ * desktop (the child inherits the locked descriptor) and Win32 (the child dies with the
+ * launcher's job). False on Android, where the game is an app process of its own and the lock
+ * stays in the launcher's, which Android may end while the game plays: there a package launch
+ * keeps the game's own save folder (SHARED_STICK_DEFERRED). */
+bool nk_platform_title_holds_launch_lock(void);
+
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a
  * low-priority package build keeps every compiler it starts low too. */
 typedef enum {

@@ -1339,6 +1339,23 @@ bool nk_launch_runtime_package_cache_identity_for_launch(
     return true;
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+static int s_test_title_holds_lock = -1;
+
+void nk_launch_test_set_title_holds_lock(int holds) {
+    s_test_title_holds_lock = holds;
+}
+#endif
+
+/* nk_platform_title_holds_launch_lock (#2744); a saves test build can stand in for a platform
+   whose game runs in a process of its own (nk_launch_test_set_title_holds_lock). */
+static bool launch_title_holds_stick_lock(void) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_test_title_holds_lock >= 0) return s_test_title_holds_lock != 0;
+#endif
+    return nk_platform_title_holds_launch_lock();
+}
+
 NkResult nk_launch_prepare_session(
     NkLaunchSession *session,
     const NkGameEntry *game,
@@ -1708,7 +1725,16 @@ NkResult nk_launch_prepare_session_with_declarations(
                                             sizeof(session->memstick_root));
         }
     }
-    if (session->memstick_root[0] == 0 && session->package_launch) {
+    if (session->memstick_root[0] == 0 && session->package_launch &&
+        !launch_title_holds_stick_lock()) {
+        /* One named note, with no path: the game keeps its own folder (nk_launch.h). */
+        session->shared_stick_deferred = true;
+        fprintf(stderr, "[nakagawa] SHARED_STICK_DEFERRED: on this platform the game runs in a "
+                "process of its own that cannot hold the shared Memory Stick yet, so it keeps "
+                "its own save folder\n");
+    }
+    if (session->memstick_root[0] == 0 && session->package_launch &&
+        !session->shared_stick_deferred) {
         char saves[NK_MAX_PATH];
         NkMemstickPaths paths;
         if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&

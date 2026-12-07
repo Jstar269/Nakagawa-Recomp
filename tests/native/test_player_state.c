@@ -17868,6 +17868,23 @@ static void test_memstick_stock_entry(const char *self) {
            strcmp(first.shared_stick_saves, paths.saves) == 0);
     assert(nk_platform_path_missing(paths.stick) && nk_platform_path_missing(paths.record) &&
            nk_platform_path_missing(paths.lock));
+    assert(!first.shared_stick_deferred);
+
+    /* Where the game runs in a process of its own that cannot hold the stick's lock (Android),
+       a package launch keeps the game's own folder, says so by name, and takes neither the
+       stick nor its lock. */
+#if defined(NK_SAVES_TEST_SEAMS)
+    nk_launch_test_set_title_holds_lock(0);
+    memstick_stock_prepare(&second, &game, root);
+    nk_launch_test_set_title_holds_lock(-1);
+    assert(second.shared_stick_deferred && second.shared_stick_saves[0] == '\0');
+    assert(strcmp(second.memstick_root, own) == 0);
+    assert(nk_platform_path_missing(paths.stick) && nk_platform_path_missing(paths.record) &&
+           nk_platform_path_missing(paths.lock));
+#else
+    printf("SKIP shared stick deferred where the game cannot hold the lock: this build has no "
+           "NK_SAVES_TEST_SEAMS\n");
+#endif
 
     /* A newer layout record is refused by name before anything is made. */
     write_text_file(paths.record, "{\"schema_version\":2}\n");

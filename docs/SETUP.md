@@ -354,6 +354,13 @@ Nakagawa starts with is used as it is: no
 move, no lock and no shared stick, and a folder that cannot be written is refused rather than
 replaced by the shared stick.
 
+**Android keeps each game's own folder for now.** On Android the game runs in an app process of
+its own. The shared stick's lock stays in the launcher's process, which Android may end while
+the game is still playing. So that a Saves action or a second launcher never writes the stick
+under a running game, an Android launch keeps the game's own folder, `saves/<DISC_ID>`, as
+before. The log names this once with `SHARED_STICK_DEFERRED`. The shared stick comes to Android
+when the lock can be handed to the game's process.
+
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also

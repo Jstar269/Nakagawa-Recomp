@@ -1635,6 +1635,11 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                      output_log_path, out_process);
 }
 
+/* The game dies with the launcher's job, and the lock with the launcher (nk_platform.h). */
+bool nk_platform_title_holds_launch_lock(void) {
+    return true;
+}
+
 bool nk_platform_spawn_process_at_priority(
     const char *executable_path,
     const char * const *argv,

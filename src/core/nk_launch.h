@@ -193,6 +193,11 @@ typedef struct {
        shared stick, "" otherwise: only then does nk_launch_start take the stick lock, run the
        first move and set SR_SAVES_CLAIMS. */
     char shared_stick_saves[NK_MAX_PATH];
+    /* A package launch on a platform where the game cannot keep the stick's lock once its
+       launcher ends (nk_platform_title_holds_launch_lock false: Android): the game keeps its
+       own save folder, as before the shared stick, with the named note SHARED_STICK_DEFERRED,
+       so no game ever runs on the shared stick unheld. */
+    bool shared_stick_deferred;
     /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
        nk_launch_wait_status or nk_launch_stop sees the child end, and dropped on every start
        failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
@@ -481,6 +486,12 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
    boot event file with ".online-off" added, exported as SR_ADHOC_OFF_FILE. False, with out
    empty, when there is no boot event file or the result does not fit. */
 bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out_size);
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
+   (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
+void nk_launch_test_set_title_holds_lock(int holds);
+#endif
 
 #ifdef __cplusplus
 }
