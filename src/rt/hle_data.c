@@ -2936,8 +2936,19 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         if (!out || outlen < 4) return 0x80010016;
         MEM_W32(out, f->off);
         return 0;
-    case 0x04100001: { /* PGD decrypt setup: attach real amctrl decryption (src/rt/pgd.c) */
-        if (!f->host || !in || inlen < 16) return 0x80510204;
+    case 0x04100001: { /* PGD protected-file setup */
+        if (!in || inlen < 16u) return 0x80510204u;
+        if (!sr_pgd_keys_available()) {
+            static atomic_flag announced = ATOMIC_FLAG_INIT;
+            if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed)) {
+                fprintf(stderr,
+                        "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: %s command "
+                        "0x04100001 requires a PGD backend and valid key context (0x80510204)\n",
+                        asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl");
+            }
+            return 0x80510204u; /* SCE_ERROR_PGD_INVALID_HEADER */
+        }
+        if (!f->host) return 0x80510204u;
         uint8_t vkey[16];
         for (int i = 0; i < 16; i++) vkey[i] = (uint8_t)MEM_R8(in + (uint32_t)i);
         uint8_t header[0x90];
