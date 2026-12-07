@@ -285,6 +285,16 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package(
     size_t reason_size
 );
 
+/* Import a stock PC-built arm64 Android package for an existing library disc.
+ * The inbox mirrors packages/ and title-input-identities/. Validate a private
+ * staging copy against the live disc before publishing it, without replacing a
+ * package or a different identity already in the library. */
+bool nk_title_manifest_import_android_package(
+    const char *inbox, const char *user_data_root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    char *reason, size_t reason_size);
+
 /* How a validation checks the source disc image against the digests its title input identity
  * records (its "source_media": the executable and the modules).
  *
