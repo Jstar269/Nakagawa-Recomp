@@ -281,8 +281,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "alter-link-value",
         "alter handback PC (link-register form)",
         [(
-            "                write_gpr(s, (uint32_t)transfer.link_register, pc + 8u);",
-            "                write_gpr(s, (uint32_t)transfer.link_register, pc + 4u);",
+            "                write_gpr(s, link_reg, pc + 8u);",
+            "                write_gpr(s, link_reg, pc + 4u);",
             1,
         )],
     ),
