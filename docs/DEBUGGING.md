@@ -1009,7 +1009,10 @@ for the drawing), and a person answers them:
   Circle (Esc, Z) answers No. The cursor starts on the game's default button. A dialog with OK
   alone is confirmed with Cross and cannot be cancelled. An error dialog shows `Game error 0x...`
   with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
-  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP).
+  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP). A Yes/No
+  question only takes input after a frame records its message and both labels and presents
+  successfully. The text check rejects missing glyphs and truncated messages. A partially
+  clipped draw can still count as recorded. Input from before presentation is discarded.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
@@ -1034,6 +1037,9 @@ save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
 in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
+If creating or drawing the UI fails, the current and later cancellable Yes/No questions answer
+No, like Circle. That host fallback is unmeasured on PSP. OK-only and no-cancel dialogs keep
+their default answer.
 
 ### Scripted keyboard answers
 
@@ -1956,7 +1962,7 @@ capture.
 | `SR_FONTDIR=ABSOLUTE_PATH` | Override the project font directory (relative values are rejected; unset uses the executable's sibling `font`). The `flash0:` font device and the HLE `sceFont` shim both serve the slot files named in `src/core/nk_font_slots.h`, from the user-imported cache first and then from this directory. A cache file is served only when its manifest vouches for it (listed, size and SHA-256 match, accepted by the reader as that slot); otherwise the slot falls through to this directory with a named `flash0:` refusal. This directory never serves files from an imported cache (a directory holding `manifest.json`, or the cache itself); `SR_FONTLOG=1` names each slot's source |
 | `SR_DATAROOT=ABSOLUTE_PATH` | Override the extracted-XB data root (relative values are rejected; unset uses the executable-anchored HST tree). The executable-anchored root and walked descendants reject reparse points; an explicitly configured root is operator-trusted and may be a junction for a staged long-path fixture. Access-time replacement races inside that trusted root are not a containment boundary. |
 | `SR_FSDIR=PATH` | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root; relative paths, including `.`/`..`, are resolved against the current directory. Write/create never creates under this root |
-| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). On Windows the launcher refuses by name a value that names a device (a path under the `\\.\` device namespace, or a folder named `NUL` or `COM1`) instead of falling back to the default stick |
+| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. On Windows the launcher refuses by name a value that names a device (a path under the `\\.\` device namespace, or a folder named `NUL` or `COM1`) instead of falling back to the default stick |
 | `SR_HOST_TIME_ZONE=MINUTES,0\|1` | Set by the launcher from the host's local time zone: the standard offset from UTC in minutes and whether daylight saving is on now. The runtime adopts it as the console's time zone and daylight saving only when the registry overlay does not exist yet or is invalid (that save moves the invalid file to `system.json.corrupt`), and saves it there; an overlay that exists but cannot be read gets nothing seeded and is left in place; an empty or malformed value keeps the measured seed (-300, on) |
 | `SR_SYSTEM_REGISTRY=PATH` | Overlay file of the virtual PSP system registry: every `sceReg` change a game saves with `sceRegFlushCategory`/`sceRegFlushRegistry`, as schema-versioned JSON replaced atomically (default `registry/system.json` in the per-user data directory). A corrupt file is reported, ignored, and moved to `<file>.corrupt` on the next save (at start-up, when `SR_HOST_TIME_ZONE` seeds the time zone); a file that cannot be read is reported and left in place, and no save writes over it in that run |
 
@@ -2912,7 +2918,10 @@ retail title is private: keep it out of the repository and every upload.
    software-drawn picture. `software_ge` means `SR_GPU_GE` asked for the GPU renderer and `gegpu_init` failed.
    `vulkan_cpu` means the selected Vulkan device runs on the CPU, regardless of the GE renderer in use. The
    `ge` field still records which GE renderer started. An explicitly selected GDI or software GE path alone
-   gives `fallback=none`. The native player names a fallback
+   gives `fallback=none`. When the Vulkan presenter started and the GPU GE was asked for, the line can end
+   with a `missing_features=<names>` field, the requested device capabilities the device lacks, comma-separated
+   (the names and when each is reported: [`src/rt/gpu_sdl3vk/README.md`](../src/rt/gpu_sdl3vk/README.md));
+   a run that lacks none writes the line without the field. The native player names a fallback
    on the game's page, with Hide for the rest of its session. The game window names it too, over the picture, in
    every play mode (the [render notice](ENHANCEMENT_CONTRACT.md#1024-the-render-notice)): a chip at the bottom left
    that any pause hides for the rest of the run, or, in the GDI window, a band of text that F1 hides. Such a run

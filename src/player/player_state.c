@@ -6835,6 +6835,10 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     player_clear_stalled_game_notice(app, false);
     app->stalled_game_restore_game_front_requested = false;
     app->render_path_known = false;
+    app->render_path.missing_features = 0u;
+    app->render_features_text[0] = '\0';
+    app->render_notice_with_features[0] = '\0';
+    app->render_card_text[0] = '\0';
     app->fsr1_session_preset = PLAYER_PRESET_CUSTOM;
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
     app->render_path_disc[0] = '\0';
@@ -7734,8 +7738,8 @@ bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity
     return true;
 }
 
-bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const char **heading,
-                              const char **text) {
+static bool player_app_render_base_notice(const PlayerApp *app, const char *disc_id,
+                                          const char **heading, const char **text) {
     if (heading) *heading = NULL;
     if (text) *text = NULL;
     if (!app || !disc_id || !disc_id[0] || !app->render_path_known ||
@@ -7757,6 +7761,101 @@ bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const c
     if (heading) *heading = "Partly drawn in software";
     if (text) *text = app->render_effects_text;
     return true;
+}
+
+static int player_render_feature_dismissal_index(const PlayerApp *app) {
+    for (int i = 0; i < app->render_feature_dismissal_count; ++i) {
+        if (strcmp(app->render_feature_dismissals[i].disc_id, app->render_path_disc) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static uint32_t player_render_features_visible(const PlayerApp *app) {
+    if (!app->render_path_known || !app->render_path.missing_features) return 0u;
+    const int index = player_render_feature_dismissal_index(app);
+    const uint32_t hidden = index >= 0 ? app->render_feature_dismissals[index].features : 0u;
+    return app->render_path.missing_features & ~hidden;
+}
+
+static bool player_render_features_text(uint32_t features, char *out, size_t capacity) {
+    static const char *const words[NK_RENDER_FEATURE_COUNT] = {
+        NK_UI_STR(RENDER_FEATURE_ANISOTROPY), NK_UI_STR(RENDER_FEATURE_ANISOTROPY_LEVEL),
+        NK_UI_STR(RENDER_FEATURE_FLOAT_CONTROLS), NK_UI_STR(RENDER_FEATURE_DENORM),
+        NK_UI_STR(RENDER_FEATURE_INTERLOCK), NK_UI_STR(RENDER_FEATURE_PIXEL_INTERLOCK),
+        NK_UI_STR(RENDER_FEATURE_FRAGMENT_STORES), NK_UI_STR(RENDER_FEATURE_RGBA8_STORAGE)
+    };
+    char list[512];
+    size_t used = 0u;
+    if (!out || capacity == 0u) return false;
+    out[0] = '\0';
+    list[0] = '\0';
+    for (int i = 0; i < NK_RENDER_FEATURE_COUNT; ++i) {
+        if (!(features & (1u << i))) continue;
+        int n = snprintf(list + used, sizeof(list) - used, "%s%s", used ? ", " : "", words[i]);
+        if (n < 0 || (size_t)n >= sizeof(list) - used) return false;
+        used += (size_t)n;
+    }
+    if (!used) return false;
+    int n = snprintf(out, capacity, NK_UI_STR(RENDER_FEATURES_FORMAT), list);
+    if (n < 0 || (size_t)n >= capacity) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* Refresh only when a boot event or Hide changes the facts, never while drawing a card. */
+static void player_update_render_notice(PlayerApp *app) {
+    const char *heading = NULL;
+    const char *base = NULL;
+    const char *short_base = "";
+    bool has_base = player_app_render_base_notice(app, app->render_path_disc, &heading, &base);
+    app->render_features_text[0] = '\0';
+    app->render_notice_with_features[0] = '\0';
+    app->render_card_text[0] = '\0';
+    if (has_base) {
+        switch (app->render_path.fallback) {
+            case NK_RENDER_FALLBACK_VULKAN_CPU: short_base = NK_UI_STR(RENDER_CARD_VULKAN_CPU); break;
+            case NK_RENDER_FALLBACK_GDI_PRESENTER: short_base = NK_UI_STR(RENDER_CARD_GDI); break;
+            case NK_RENDER_FALLBACK_SOFTWARE_GE: short_base = NK_UI_STR(RENDER_CARD_SOFTWARE_GE); break;
+            default: short_base = NK_UI_STR(RENDER_CARD_EFFECTS); break;
+        }
+    }
+    const uint32_t visible_features = player_render_features_visible(app);
+    if (visible_features) {
+        if (!player_render_features_text(visible_features,
+                                         app->render_features_text, sizeof(app->render_features_text))) {
+            snprintf(app->render_features_text, sizeof(app->render_features_text), "%s",
+                     NK_UI_STR(RENDER_FEATURES_GENERIC));
+            player_dev_log_add(app, "runtime", "missing-feature notice did not fit; status is retained");
+        }
+        int n = snprintf(app->render_notice_with_features, sizeof(app->render_notice_with_features),
+                         "%s%s%s", has_base ? base : "", has_base ? " " : "", app->render_features_text);
+        if (n < 0 || (size_t)n >= sizeof(app->render_notice_with_features))
+            player_dev_log_add(app, "runtime", "combined render notice did not fit; status is retained");
+    }
+    int n = snprintf(app->render_card_text, sizeof(app->render_card_text), "%s%s%s", short_base,
+                     short_base[0] && app->render_features_text[0] ? " " : "", app->render_features_text);
+    if (n < 0 || (size_t)n >= sizeof(app->render_card_text))
+        player_dev_log_add(app, "runtime", "library render notice did not fit; status is retained");
+}
+
+bool player_app_render_notice(const PlayerApp *app, const char *disc_id, const char **heading,
+                              const char **text) {
+    bool base = player_app_render_base_notice(app, disc_id, heading, text);
+    if (!app || !disc_id || !disc_id[0] || !app->render_path_known ||
+        strcmp(app->render_path_disc, disc_id) != 0 || !app->render_features_text[0]) {
+        return base;
+    }
+    if (!base && heading) *heading = NK_UI_STR(RENDER_FEATURES_HEADING);
+    if (text) *text = app->render_notice_with_features;
+    return true;
+}
+
+const char *player_app_render_card_notice(const PlayerApp *app, const char *disc_id) {
+    return player_app_render_notice(app, disc_id, NULL, NULL) && app->render_card_text[0]
+        ? app->render_card_text : NULL;
 }
 
 const char *player_app_font_note(const PlayerApp *app, int game_index) {
@@ -7808,8 +7907,27 @@ void player_app_hide_render_notice(PlayerApp *app) {
         (unsigned)app->render_path.fallback >= NK_RENDER_FALLBACK_COUNT) {
         return;
     }
+    if (app->render_features_text[0] && app->render_path_disc[0]) {
+        int index = player_render_feature_dismissal_index(app);
+        if (index < 0 && app->render_feature_dismissal_count < MAX_LIBRARY_GAMES) {
+            index = app->render_feature_dismissal_count++;
+            memcpy(app->render_feature_dismissals[index].disc_id, app->render_path_disc,
+                   sizeof(app->render_feature_dismissals[index].disc_id));
+        }
+        if (index >= 0) {
+            app->render_feature_dismissals[index].features |= app->render_path.missing_features;
+            player_dev_log_add(app, "runtime", "missing-feature notice hidden for this session on %s",
+                               app->render_path_disc);
+        } else {
+            player_dev_log_add(app, "runtime", "missing-feature notice still shown: %d games already hide it",
+                               MAX_LIBRARY_GAMES);
+        }
+    }
     if (app->render_path.fallback == NK_RENDER_FALLBACK_NONE) {
-        if (app->render_effects == 0u || !app->render_path_disc[0]) return;
+        if (app->render_effects == 0u || !app->render_path_disc[0]) {
+            player_update_render_notice(app);
+            return;
+        }
         if (strcmp(app->render_effects_hidden_disc, app->render_path_disc) != 0) {
             snprintf(app->render_effects_hidden_disc, sizeof(app->render_effects_hidden_disc),
                      "%s", app->render_path_disc);
@@ -7819,11 +7937,13 @@ void player_app_hide_render_notice(PlayerApp *app) {
         player_dev_log_add(app, "runtime",
                            "render notice hidden for this session: effects drawn in software "
                            "on %s", app->render_path_disc);
+        player_update_render_notice(app);
         return;
     }
     app->render_notice_hidden[app->render_path.fallback] = true;
     player_dev_log_add(app, "runtime", "render notice hidden for this session: %s",
                        nk_render_fallback_name(app->render_path.fallback));
+    player_update_render_notice(app);
 }
 
 void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
@@ -7844,6 +7964,7 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
         app->render_effects |= bit;
         (void)player_render_effects_text(app->render_effects, app->render_effects_text,
                                          sizeof(app->render_effects_text));
+        player_update_render_notice(app);
         player_dev_log_add(app, "runtime",
                            "render fallback: reason=%s frames=%lu sw_prims=%llu gpu_prims=%llu "
                            "readbacks=%llu share_pm=%lu",
@@ -7858,9 +7979,12 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
     if (app->render_path_known || !nk_render_path_event_parse(line, &path)) return;
     app->render_path = path;
     app->render_path_known = true;
-    player_dev_log_add(app, "runtime", "render path: presenter=%s ge=%s fallback=%s",
+    player_update_render_notice(app);
+    char features[384];
+    (void)nk_render_features_format(path.missing_features, features, sizeof(features));
+    player_dev_log_add(app, "runtime", "render path: presenter=%s ge=%s fallback=%s missing_features=%s",
                        path.vulkan ? "vulkan" : "gdi", path.gpu_ge ? "gpu" : "software",
-                       nk_render_fallback_name(path.fallback));
+                       nk_render_fallback_name(path.fallback), features);
 }
 
 static void player_consume_stall_event_line(PlayerApp *app, const char *line) {

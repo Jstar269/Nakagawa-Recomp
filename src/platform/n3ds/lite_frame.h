@@ -86,7 +86,10 @@ static inline uint32_t nk_lite_frame_bytes(unsigned format, uint32_t stride) {
 }
 
 /* Preserve the project's CPU display conversion for the three packed formats.
- * The byte order of a 32-bit PSP pixel in guest memory is R,G,B,A. */
+ * The byte order of a 32-bit PSP pixel in guest memory is R,G,B,A. Always
+ * inlined, so a constant format leaves one branch (the size-optimised build
+ * would otherwise call it per pixel). */
+__attribute__((always_inline))
 static inline void nk_lite_bgr(uint8_t *out, const uint8_t *in, unsigned format) {
     if (format == 3) {
         out[0] = in[2]; out[1] = in[1]; out[2] = in[0];
@@ -105,23 +108,136 @@ static inline void nk_lite_bgr(uint8_t *out, const uint8_t *in, unsigned format)
     }
 }
 
+/* One output column, top picture row first, in a single format so the
+ * conversion above folds to its constant branch. */
+#define NK_LITE_CONVERT_COLUMN(fmt)                                              \
+    for (unsigned y = 0; y < NK_LITE_PICTURE_HEIGHT; ++y, out -= 3)              \
+        nk_lite_bgr(out, source + rows[y], (fmt))
+
+/* Visit four adjacent source texels before advancing to the next source row.
+ * Each destination stream stays in libctru's native column order. */
+static inline void nk_lite_convert_8888(const uint8_t *src, const uint32_t *rows, uint8_t *dst) {
+    for (unsigned x = 0; x < NK_LITE_WIDTH; x += 4) {
+        uint8_t *column = dst + x * NK_LITE_HEIGHT * 3;
+        uint8_t *out[4];
+        unsigned offset[4];
+        for (unsigned col = 0; col < 4; ++col) {
+            const unsigned sx = ((2 * (x + col) + 1) * 480) / (2 * NK_LITE_WIDTH);
+            offset[col] = sx * 4;
+            memset(column, 0, NK_LITE_BAR * 3);
+            memset(column + (NK_LITE_HEIGHT - NK_LITE_BAR) * 3, 0, NK_LITE_BAR * 3);
+            out[col] = column + (NK_LITE_HEIGHT - 1 - NK_LITE_BAR) * 3;
+            column += NK_LITE_HEIGHT * 3;
+        }
+        for (unsigned y = 0; y < NK_LITE_PICTURE_HEIGHT; ++y) {
+            const uint8_t *row = src + rows[y];
+            nk_lite_bgr(out[0], row + offset[0], 3);
+            nk_lite_bgr(out[1], row + offset[1], 3);
+            nk_lite_bgr(out[2], row + offset[2], 3);
+            nk_lite_bgr(out[3], row + offset[3], 3);
+            out[0] -= 3;
+            out[1] -= 3;
+            out[2] -= 3;
+            out[3] -= 3;
+        }
+    }
+}
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+__attribute__((always_inline))
+static inline uint32_t nk_lite_bgr_word(const uint8_t *source, unsigned format) {
+    if (format == 1) {
+        uint16_t pixel;
+        memcpy(&pixel, __builtin_assume_aligned(source, 2), sizeof pixel);
+        return ((uint32_t)(pixel & 0x001fu) << 19) |
+               ((uint32_t)(pixel & 0x03e0u) << 6) | ((uint32_t)(pixel & 0x7c00u) >> 7);
+    }
+    uint32_t pixel;
+    memcpy(&pixel, __builtin_assume_aligned(source, 4), 4);
+    return __builtin_bswap32(pixel) >> 8;
+}
+
+/* Four consecutive pixels in each of four neighbouring columns. Visit
+ * destination rows in physical order so four BGR triplets fit three words.
+ * The two scalar endpoints leave the middle 224 pixels word-aligned. */
+__attribute__((always_inline))
+static inline void nk_lite_convert_words(const uint8_t *src, const uint32_t *rows, uint8_t *dst,
+                                         unsigned format) {
+    const unsigned bpp = format == 3 ? 4 : 2;
+    for (unsigned x = 0; x < NK_LITE_WIDTH; x += 4) {
+        const uint8_t *input[4];
+        uint8_t *output[4];
+        for (unsigned c = 0; c < 4; ++c) {
+            const unsigned sx = ((2 * (x + c) + 1) * 480) / (2 * NK_LITE_WIDTH);
+            uint8_t *column = dst + (x + c) * NK_LITE_HEIGHT * 3;
+            input[c] = src + sx * bpp;
+            memset(column, 0, NK_LITE_BAR * 3);
+            memset(column + (NK_LITE_HEIGHT - NK_LITE_BAR) * 3, 0, NK_LITE_BAR * 3);
+            nk_lite_bgr(column + NK_LITE_BAR * 3,
+                        input[c] + rows[NK_LITE_PICTURE_HEIGHT - 1], format);
+            nk_lite_bgr(column + (NK_LITE_HEIGHT - 1 - NK_LITE_BAR) * 3,
+                        input[c] + rows[0], format);
+            output[c] = __builtin_assume_aligned(column + (NK_LITE_BAR + 1) * 3, 4);
+        }
+        for (unsigned y = NK_LITE_PICTURE_HEIGHT - 2; y > 0; y -= 4) {
+            const uint32_t r0 = rows[y], r1 = rows[y - 1], r2 = rows[y - 2], r3 = rows[y - 3];
+            for (unsigned c = 0; c < 4; ++c) {
+                const uint32_t bgr0 = nk_lite_bgr_word(input[c] + r0, format);
+                const uint32_t bgr1 = nk_lite_bgr_word(input[c] + r1, format);
+                const uint32_t bgr2 = nk_lite_bgr_word(input[c] + r2, format);
+                const uint32_t bgr3 = nk_lite_bgr_word(input[c] + r3, format);
+                uint8_t *out = __builtin_assume_aligned(output[c], 4);
+                const uint32_t words[] = {
+                    bgr0 | (bgr1 << 24),
+                    (bgr1 >> 8) | (bgr2 << 16),
+                    (bgr2 >> 16) | (bgr3 << 8),
+                };
+                memcpy(out, words, sizeof words);
+                output[c] += sizeof words;
+            }
+        }
+    }
+}
+#endif
+
 /* Only a completed display submission records a frame. Each output centre
- * selects the nearest guest texel; libctru stores columns bottom to top. */
+ * selects the nearest guest texel; libctru stores columns bottom to top.
+ * The 226 source row offsets are found once per frame, not once per pixel. */
 static inline int nk_lite_present_pixels(const uint8_t *src, uint32_t available, unsigned format,
         uint32_t stride, uint8_t *dst, size_t capacity, uint64_t started,
         int (*submit)(uint8_t *, uint64_t *), void (*presented)(uint64_t, uint64_t)) {
     uint32_t bytes = nk_lite_frame_bytes(format, stride);
     if (!src || !bytes || bytes > available || !dst || capacity < NK_LITE_SCREEN_BYTES) return 0;
     unsigned bpp = format == 3 ? 4 : 2;
-    for (unsigned x = 0; x < NK_LITE_WIDTH; ++x) {
-        unsigned sx = ((2 * x + 1) * 480) / (2 * NK_LITE_WIDTH);
-        uint8_t *column = dst + x * NK_LITE_HEIGHT * 3;
-        memset(column, 0, NK_LITE_BAR * 3);
-        memset(column + (NK_LITE_HEIGHT - NK_LITE_BAR) * 3, 0, NK_LITE_BAR * 3);
-        for (unsigned y = 0; y < NK_LITE_PICTURE_HEIGHT; ++y) {
-            unsigned sy = ((2 * y + 1) * 272) / (2 * NK_LITE_PICTURE_HEIGHT);
-            uint8_t *out = column + (NK_LITE_HEIGHT - 1 - NK_LITE_BAR - y) * 3;
-            nk_lite_bgr(out, src + (sy * stride + sx) * bpp, format);
+    /* Every offset is below `bytes`, which nk_lite_frame_bytes keeps in 32 bits. */
+    uint32_t rows[NK_LITE_PICTURE_HEIGHT];
+    for (unsigned y = 0; y < NK_LITE_PICTURE_HEIGHT; ++y)
+        rows[y] = ((2 * y + 1) * 272) / (2 * NK_LITE_PICTURE_HEIGHT) * stride * bpp;
+    if (format == 3) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if ((((uintptr_t)src | (uintptr_t)dst) & 3u) == 0)
+            nk_lite_convert_words(src, rows, dst, 3);
+        else
+#endif
+            nk_lite_convert_8888(src, rows, dst);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    } else if (format == 1 && ((uintptr_t)src & 1u) == 0 &&
+               ((uintptr_t)dst & 3u) == 0) {
+        nk_lite_convert_words(src, rows, dst, 1);
+#endif
+    } else {
+        for (unsigned x = 0; x < NK_LITE_WIDTH; ++x) {
+            unsigned sx = ((2 * x + 1) * 480) / (2 * NK_LITE_WIDTH);
+            const uint8_t *source = src + sx * bpp;
+            uint8_t *column = dst + x * NK_LITE_HEIGHT * 3;
+            memset(column, 0, NK_LITE_BAR * 3);
+            memset(column + (NK_LITE_HEIGHT - NK_LITE_BAR) * 3, 0, NK_LITE_BAR * 3);
+            uint8_t *out = column + (NK_LITE_HEIGHT - 1 - NK_LITE_BAR) * 3;
+            switch (format) {
+            case 0: NK_LITE_CONVERT_COLUMN(0); break;
+            case 1: NK_LITE_CONVERT_COLUMN(1); break;
+            default: NK_LITE_CONVERT_COLUMN(2); break;
+            }
         }
     }
     uint64_t completed;
@@ -129,4 +245,5 @@ static inline int nk_lite_present_pixels(const uint8_t *src, uint32_t available,
     presented(started, completed);
     return 1;
 }
+#undef NK_LITE_CONVERT_COLUMN
 #endif

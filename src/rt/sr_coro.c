@@ -578,6 +578,12 @@ struct SrCoro {
 
 static _Thread_local SrCoro *s_current;
 static _Thread_local SrCoro *s_main;    /* the adopted scheduler coroutine (park target) */
+#if defined(SR_CORO_ASM)
+/* 1 while sr_coro_call_on_thread_stack runs a call on the thread stack. A call made from inside
+ * it is already there and runs in place: a second switch would start at the same address and
+ * overwrite the frames of the call still running. */
+static _Thread_local int s_on_main_call;
+#endif
 
 SrCoro *sr_coro_current(void) { return s_current; }
 
@@ -589,7 +595,6 @@ static _Thread_local SrCoro *s_children;
 static _Thread_local size_t s_retired_peak;
 static _Thread_local size_t s_guest_min_free = SIZE_MAX;
 static _Thread_local unsigned long s_guest_observations, s_main_observations;
-static _Thread_local int s_on_main_call;
 static _Thread_local struct {
     unsigned long created, entered, scheduler_switches, scheduler_resumes;
     unsigned long teardown_started, released;
@@ -1090,19 +1095,31 @@ void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
          * s_main->sp, and nothing runs below it until it resumes, which cannot happen during
          * fn (fn does not switch). */
         uintptr_t top = ((uintptr_t)s_main->sp - SR_CORO_THREAD_CALL_GAP) & ~(uintptr_t)15u;
+        /* A call made from inside one is already on the thread stack and runs in place. The
+         * flag alone does not decide it: a call that left without returning (a longjmp out of
+         * fn, which the contract forbids) would leave it set, and every later call from a
+         * coroutine would then run on the coroutine's stack, the abort this function prevents.
+         * So the call must also be running off the coroutine's own stack; a flag still set
+         * there is stale, is reported by name, and the call switches as usual. */
+        const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+        const int on_own_stack = s_current->stack &&
+            here - (uintptr_t)s_current->stack < s_current->stack_size;
+        if (s_on_main_call && !on_own_stack) { fn(arg); return; }
+        if (s_on_main_call) {
+            fprintf(stderr, "sr_coro: THREAD_STACK_CALL_FLAG_STALE: an earlier thread-stack call "
+                            "left without returning; this call is moved to the thread stack\n");
+            s_on_main_call = 0;
+        }
 #if defined(__3DS__)
-        if (s_on_main_call) { fn(arg); return; }
         if ((uintptr_t)s_main->sp < (uintptr_t)s_main->stack + SR_CORO_THREAD_CALL_GAP ||
             top - (uintptr_t)s_main->stack < SR_CTR_MAIN_CALL_HEADROOM) {
             fprintf(stderr, "LITE_MAIN_STACK_EXHAUSTED\n");
             exit(EXIT_FAILURE);
         }
+#endif
         s_on_main_call = 1;
-#endif
         sr_coro_call_with_stack(fn, arg, top);
-#if defined(__3DS__)
         s_on_main_call = 0;
-#endif
         return;
     }
 #endif

@@ -538,7 +538,8 @@ gate runs in exactly one part with the command it had in the serial job:
   merge groups and manual runs skip it, so their time is unchanged.
 - `gpu`: the GPU selftests on lavapipe: the snapshot sync selftest, the lavapipe check and the
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
-  and mip chain selftests and their mutants, the FSR 3 pass selftest and frame generation's
+  and mip chain selftests and their mutants, the utility dialog renderer selftest
+  (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
   refusal. The OpenGL presenter test (#3612) uses the pinned SDL3 offscreen driver and Mesa llvmpipe.
   It runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
   Changes to those test modules route the native matrix on a full pull request run. The step
@@ -686,9 +687,36 @@ download or resolution error from a repository (`Could not find` or `Could not r
 plugin not found), it runs the build again, three attempts in all, 30 and then 60 seconds apart,
 each retry with an empty Gradle user home. Any other failure ends the step at once, and every
 retry leaves a warning in the run summary (`GradleRetryHelperTests` in
-`tools/test_public_ci_wiring.py`). The plugins and libraries are trusted as the repositories
-serve them over HTTPS: the repository commits no Gradle dependency verification metadata, so the
-job caches no Gradle dependencies. No title is
+`tools/test_public_ci_wiring.py`).
+
+The plugins and libraries are trusted only as far as the SHA-256 sums committed in
+`android/gradle/verification-metadata.xml` (#3545). Gradle wrote that file with
+`--write-verification-metadata sha256` from the pinned build; it lists every artifact the build
+resolves, its POM and module files included (`verify-metadata` is on), with no
+`trusted-artifacts` rule. The job builds with `--dependency-verification strict`, and the step
+first checks that the file is there, since without it Gradle checks nothing. An artifact whose
+sum is missing or differs fails the build, whether it was downloaded or restored, and the helper
+does not retry that failure, which names no repository error. CI never writes the file. Because of that check, the job keeps Gradle's dependency store between runs (the
+downloaded plugins and libraries, `caches/modules-2`, never a build output):
+
+- Every run restores the store into the first attempt's Gradle user home. The key names the
+  runner's OS and architecture and the hashes of the verification metadata, the wrapper
+  properties, `android/gradle.properties` and every Gradle build script. A run that cannot
+  save may fall back to the newest entry of the same OS and architecture, and then downloads
+  only what that entry lacks.
+- Only a run of `main` on `main` saves it (`save_compiler_cache`, the decision the
+  [Windows compiler cache](#cost-and-caching-rules) uses), when its exact key was not the one
+  restored and the build succeeded on its first attempt: a retry runs in an empty Gradle user
+  home, and the restored one then holds the failed attempt's state. A saving run restores only
+  its exact key, so the store it saves holds what its own build used and nothing older. Gradle's
+  lock files and `gc.properties` are left out, as Gradle asks of a copied dependency cache.
+- Pull requests and merge groups restore it and never write it.
+
+A change to the Android dependencies (the Android Gradle plugin, a library, the Gradle version)
+regenerates the file in the same pull request
+([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#dependency-verification)), and the new key
+starts a new entry. `AndroidGradleDependencyStoreTests` in `tools/test_public_ci_wiring.py` pins the
+strict mode, the key, the save rule and the file's form. No title is
 bundled and nothing runs: running needs a device or an emulator
 ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). The APK is kept for 14 days as the
 artifact `nakagawa-android-arm64-debug`, for installing on a phone
@@ -1666,10 +1694,11 @@ workflow therefore starts the Windows runner only after the cheaper Linux classi
 and guest fixture jobs (the second builds the fixtures it downloads), cancels superseded PR runs (runs on
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
-ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, and the
-release prerequisites route's pinned archives, keyed by `assets/prereq_manifest.json` and each
-checked against its pinned size and SHA-256 before use), the only cache is the Windows compiler
-cache below. Build trees and generated
+ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, the
+[Android job's Gradle dependency store](#android-launcher-build), which is saved under the same
+main-only rule, and the release prerequisites route's pinned archives, keyed by
+`assets/prereq_manifest.json` and each checked against its pinned size and SHA-256 before use),
+the only cache is the Windows compiler cache below. Build trees and generated
 shader/code output are not cached across jobs or runs, so the repository's
 content-addressed invalidation and freshness checks remain the source of truth.
 No volatile dollar figure is part of the repository contract.

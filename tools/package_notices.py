@@ -782,16 +782,16 @@ The Makefile (`ATRAC3P_SRCS`) builds these objects in `$(BUILD_DIR)`:
 ## 3. How to Relink
 
 1. **Modify the source** inside `src/rt/atrac3p/`.
-2. **Rebuild the runtime objects** (this includes the ATRAC3+ objects):
+2. **Rebuild the runtime objects** (this includes the ATRAC3+ objects).
+   On Windows, open an MSYS2 UCRT64 shell with mingw32-make on PATH:
 
-   ```powershell
-   $env:Path = "C:\\msys64\\ucrt64\\bin;$env:Path"
+   ```sh
    mingw32-make runtime-objects GAME_NAME=<game>
    ```
 
 3. **Relink the application**:
 
-   ```powershell
+   ```sh
    mingw32-make compile GAME_NAME=<game>
    ```
 

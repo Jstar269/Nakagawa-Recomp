@@ -588,6 +588,30 @@ class BuildToolTests(unittest.TestCase):
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_PACKAGE_MISSING"):
             build_installer.check_package(self.root / "nothing")
 
+    def test_the_release_recipe_copies_every_root_document_the_installer_requires(self):
+        # #3719: the recipe's Copy-Item lines and REQUIRED_PACKAGE_FILES drifted (CREDITS.md was only
+        # required). Read the recipe itself, so a new required root document must be named there too.
+        recipe = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        copied: list[str] = []
+        for line in recipe.splitlines():
+            match = re.match(r"\s*Copy-Item\s+([^()]+?)\s+\(Join-Path \$Layout '\.'\)\s*$", line)
+            if match and not match.group(1).startswith("-"):
+                copied += [name.strip() for name in match.group(1).split(",")]
+        root_documents = [name for name in build_installer.REQUIRED_PACKAGE_FILES
+                          if "/" not in name and name != build_installer.SUMS_NAME and (ROOT / name).is_file()]
+        self.assertIn("CREDITS.md", root_documents)
+        for name in root_documents:
+            with self.subTest(required=name):
+                self.assertIn(name, copied)
+        # A package holding the recipe's root copies, the binaries and the checksum list is accepted.
+        package = self.root / "recipe-package"
+        for name in [*copied, "bin/nakagawa_player.exe", "bin/runtime-manifest.json"]:
+            path = package / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode("utf-8"))
+        stage_install.write_sha256sums(package)
+        build_installer.check_package(package, verify_runtime=lambda _bin: None)
+
     def test_an_unreadable_checksum_list_is_a_named_refusal_not_a_traceback(self):
         sums = self.package / build_installer.SUMS_NAME
         sums.write_bytes(sums.read_bytes() + b"\xff\n")
