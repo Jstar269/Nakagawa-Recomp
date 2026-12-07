@@ -4420,11 +4420,15 @@ static char *claims_fixture_list(size_t count, const char *format) {
     assert(list);
     list[0] = '\0';
     for (size_t i = 0; i < count; ++i) {
+        /* Each piece must fit whole: a cut list is not the fixture the test names. */
         int n = snprintf(list + used, capacity - used, i ? ",\"" : "\"");
+        if (n < 0 || (size_t)n >= capacity - used) abort();
         used += (size_t)n;
         n = snprintf(list + used, capacity - used, format, (unsigned)i);
+        if (n < 0 || (size_t)n >= capacity - used) abort();
         used += (size_t)n;
         n = snprintf(list + used, capacity - used, "\"");
+        if (n < 0 || (size_t)n >= capacity - used) abort();
         used += (size_t)n;
     }
     return list;
