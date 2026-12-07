@@ -17907,14 +17907,32 @@ static void test_memstick_stock_entry(const char *self) {
                NK_MEMSTICK_COLLISION_COPIED && done == 1u && total == 4u);
     }
 
-    /* The next start resumes from the log, verifies the unfinished group, finishes, promotes the
-       stick and starts the game on it with the game's claims record named. */
+    /* The next start resumes from the log, verifies the unfinished group and copies the rest,
+       but Cancel arrives while the last group copies: nothing is promoted and no game starts,
+       and the copy stays logged as done. */
+    memstick_stock_prepare(&first, &game, root);
+    memstick_stock_steps(4u);
+    assert(nk_launch_start(&first) != NK_OK);
+    assert(strcmp(first.last_error, "SAVES_MOVE_CANCELLED") == 0);
+    assert(!first.is_running && !first.shared_stick_lock.held && nk_platform_path_missing(report));
+    assert(s_stick_move_first_done == 1u && s_stick_move_last_done == 4u &&
+           s_stick_move_last_total == 4u);
+    assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+           NK_MEMSTICK_COLLISION_COPIED && done == 4u && total == 4u);
+    assert(nk_platform_path_missing(paths.stick));
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_MOVING);
+    nk_memstick_layout_free(&layout);
+    memstick_old_files_unchanged(old, 4u);
+
+    /* The start after that promotes the finished copy and starts the game on the stick with
+       the game's claims record named. */
     memstick_stock_prepare(&first, &game, root);
     memstick_stock_steps(0u);
     NkResult started = nk_launch_start(&first);
     if (started != NK_OK) fprintf(stderr, "stock start refused: %s\n", first.last_error);
     assert(started == NK_OK && first.shared_stick_lock.held);
-    assert(s_stick_move_first_done == 1u && s_stick_move_last_total == 4u);
+    assert(s_stick_move_first_done == 4u && s_stick_move_last_total == 4u);
     assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
     assert(layout.state == NK_MEMSTICK_STATE_READY);
     source = nk_memstick_layout_find_source(&layout, "TEST09999");

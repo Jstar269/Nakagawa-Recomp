@@ -2071,8 +2071,8 @@ static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session
     return NK_MEMSTICK_SHARED_REFUSED;
 }
 
-/* The frozen plan's copy, one group at a time, with the step callback between groups, then the
-   promotion. When `restart` is given and the first check of this copy finds the old folders no
+/* The frozen plan's copy, one group at a time, with the step callback before each group and once
+   after the last, then the promotion. When `restart` is given and the first check of this copy finds the old folders no
    longer as the plan froze them, it asks for one restart instead of refusing. */
 static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
                                                 const NkMemstickPaths *paths, bool *restart) {
@@ -2100,7 +2100,18 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
                      launch_stick_copy_code(result));
             return NK_MEMSTICK_SHARED_REFUSED;
         }
-        if (complete) break;
+        if (complete) {
+            /* A Cancel pressed while the last group copied is honoured here, before the
+               promotion: the copy stays logged as done and the next start promotes it. */
+            (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+            if (session->stick_move_step &&
+                !session->stick_move_step(session->stick_move_context, done, total)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "SAVES_MOVE_CANCELLED");
+                return NK_MEMSTICK_SHARED_REFUSED;
+            }
+            break;
+        }
     }
     NkMemstickSharedResult promoted = nk_memstick_prepare_shared(
         paths->saves, NULL, launch_stick_written_by(session), session->last_error,
