@@ -18144,7 +18144,8 @@ static uint32_t io_devctl_call(CpuState *cpu, uint32_t device, uint32_t command,
     return sr_syscall(cpu, 0x54f5fb11u);
 }
 
-/* #2161, #3745: the guest sees a fixed card (2 GiB, 32 KiB clusters) minus what the Memory Stick
+/* #2161, #3745: the guest sees a fixed card (65535 clusters of 32 KiB, one short of 2 GiB, #3363)
+ * minus what the Memory Stick
  * folder holds. Under the deterministic clock that is all, whatever the host volume reports;
  * without the clock a host volume with less room reports its own smaller free space.
  *
@@ -18171,15 +18172,15 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     const uint32_t host_roomy[5] = { 400000u, 300000u, 25600000u, 512u, 64u };
     s_det_clock = 0;
     sr_hle_test_set_host_capacity(host_a);
-    expect(io_memstick_capacity(got_a) && got_a[0] == 65536u && got_a[1] == 400u &&
-               got_a[2] == 65536u * 64u && got_a[3] == 512u && got_a[4] == 64u,
+    expect(io_memstick_capacity(got_a) && got_a[0] == 65535u && got_a[1] == 400u &&
+               got_a[2] == 65535u * 64u && got_a[3] == 512u && got_a[4] == 64u,
            "without the deterministic clock the guest sees the same card, its free space no "
            "more than the host volume's 400 clusters");
     sr_hle_test_set_host_capacity(host_b);
-    expect(io_memstick_capacity(got_b) && got_b[0] == 65536u && got_b[1] == 3u,
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 3u,
            "and a fuller host volume gives less: 3 clusters");
     sr_hle_test_set_host_capacity(host_roomy);
-    expect(io_memstick_capacity(got_b) && got_b[0] == 65536u && got_b[1] == 65536u,
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 65535u,
            "a host volume with more room than the card reports the card's own free space");
 
     s_det_clock = 1;
@@ -18189,9 +18190,12 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     expect(io_memstick_capacity(got_b), "a deterministic run reports the virtual card (host B)");
     expect(memcmp(got_a, got_b, sizeof(got_a)) == 0,
            "two different host free-space values give the guest the same capacity under the clock");
-    expect(got_a[0] == 65536u && got_a[1] == 65536u && got_a[2] == 65536u * 64u &&
+    expect(got_a[0] == 65535u && got_a[1] == 65535u && got_a[2] == 65535u * 64u &&
                got_a[3] == 512u && got_a[4] == 64u,
-           "the empty virtual card is 65536 clusters of 64 sectors of 512 bytes, all free");
+           "the empty virtual card is 65535 clusters of 64 sectors of 512 bytes, all free");
+    expect((int32_t)(got_a[0] * got_a[3] * got_a[4]) > 0 &&
+               (int32_t)(got_a[1] * got_a[3] * got_a[4]) > 0,
+           "and its size and free bytes, multiplied as a signed 32-bit count, stay positive (#3363)");
 
     FILE *f = fopen(file_a, "wb");
     expect(f != NULL, "the capacity test writes a file into the Memory Stick folder");
@@ -18199,7 +18203,7 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     f = fopen(file_b, "wb");
     expect(f != NULL, "and one in a subfolder");
     if (f) { fputc(1, f); fclose(f); }
-    expect(io_memstick_capacity(got_b) && got_b[0] == 65536u && got_b[1] == 65536u - 4u - 1u,
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 65535u - 4u - 1u,
            "what the run wrote uses space: 100000 bytes is 4 clusters, 1 byte is 1 more");
     sr_hle_test_set_host_capacity(host_a);
     expect(io_memstick_capacity(got_a) && memcmp(got_a, got_b, sizeof(got_a)) == 0,
@@ -18318,6 +18322,115 @@ static void test_memstick_card_limits_writes(void) {
     reset_fixture();
 }
 
+/* #3745, two edges of the card's write admission.
+ *
+ * 1. A zero-count sceIoWrite on a descriptor that PSP_O_TRUNC cut stores no payload, but it still
+ *    brings the cut bytes back up to the position (io_restore_truncated_gap). On a two-cluster card
+ *    that another file has filled, it must be refused like any write that grows the file; on a
+ *    card with room it restores the gap and returns 0, as before.
+ * 2. Without the deterministic clock, the free space the devctl reports is the smaller of the
+ *    card's and the host volume's, and a write is admitted against the same figure. A host volume
+ *    with 4 KiB free reports no free card cluster, so a first byte, which needs one, is refused.
+ *
+ * MUTANT: h_IoWrite admits only count != 0 -- the zero-count write on the full card returns 0
+ *   and the cut file grows back to 32768 bytes.
+ * MUTANT: io_memstick_card_admits reads io_memstick_card_free instead of the shared figure --
+ *   the first byte on the 4 KiB host lands. */
+static void test_memstick_card_admission_edges(void) {
+    enum { PATH_ADDR = 0x09010000u, PAYLOAD_ADDR = 0x09020000u, CLUSTER = 32768u,
+           NO_FREE_SPACE = 0x8001001cu };
+    static const char dir[] = HLE_BUILD_ROOT "/hle_card_edges_memstick";
+    static const char cut_guest[] = "ms0:/CUT.BIN";
+    static const char fill_guest[] = "ms0:/FILL.BIN";
+    /* 8 free host sectors of 512 bytes, one sector per cluster: 4 KiB, no whole 32 KiB cluster. */
+    static const uint32_t host_4k[5] = { 100000u, 8u, 100000u, 512u, 1u };
+    char cut_host[512], fill_host[512];
+    uint32_t info[5];
+    CpuState cpu;
+    reset_fixture();
+    nk_platform_remove_tree(dir, NULL);
+    nk_platform_mkdir_p(dir);
+    expect(hle_test_setenv("SR_MEMSTICK", dir), "the card-edge test selects its own Memory Stick folder");
+    sr_hle_init();
+    sr_hle_test_set_memstick_card_clusters(2u);
+    s_det_clock = 1;
+    fd_host_path(cut_host, sizeof cut_host, cut_guest);
+    fd_host_path(fill_host, sizeof fill_host, fill_guest);
+    for (uint32_t i = 0; i < 2u * CLUSTER; i++) MEM_W8(PAYLOAD_ADDR + i, (uint8_t)(i * 3u));
+
+    fd_set_path(&cpu, PATH_ADDR, cut_guest);
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "the card-edge test creates a file");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == CLUSTER, "which takes one cluster");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "and closes");
+    }
+    fd_set_path(&cpu, PATH_ADDR, cut_guest);   /* PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC */
+    const uint32_t cut = sr_hle_test_io_open(&cpu);
+    expect(cut < 64u && hle_test_host_file_size(cut_host) == 0L,
+           "PSP_O_TRUNC reopens it empty, so both clusters are free");
+    fd_set_path(&cpu, PATH_ADDR, fill_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "a second file opens");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 2u * CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == 2u * CLUSTER && io_memstick_capacity(info) &&
+                   info[1] == 0u,
+               "and fills the card with two clusters");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the filling file closes");
+    }
+    if (cut < 64u) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = cut;
+        cpu.r[5] = CLUSTER;
+        cpu.r[6] = 0u;   /* SEEK_SET */
+        expect(sr_hle_test_io_lseek32(&cpu) == CLUSTER, "the cut descriptor seeks to its old end");
+        fd_set_write(&cpu, cut, PAYLOAD_ADDR, 0u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE,
+               "a zero-count write there would bring the cut cluster back: refused on the full card");
+        expect(hle_test_host_file_size(cut_host) == 0L && io_memstick_capacity(info) &&
+                   info[1] == 0u,
+               "and the cut file stays empty: the card is not overfilled");
+        expect(remove(fill_host) == 0, "the test removes the filling file");
+        fd_set_write(&cpu, cut, PAYLOAD_ADDR, 0u);
+        expect(sr_hle_test_io_write(&cpu) == 0u && hle_test_host_file_size(cut_host) == (long)CLUSTER,
+               "with room again the same zero-count write returns 0 and restores the cut bytes");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = cut;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the cut file closes");
+    }
+
+    remove(cut_host);
+    sr_hle_test_set_memstick_card_clusters(8u);
+    s_det_clock = 0;
+    sr_hle_test_set_host_capacity(host_4k);
+    expect(io_memstick_capacity(info) && info[0] == 8u && info[1] == 0u,
+           "without the clock, a host volume with 4 KiB free reports no free card cluster");
+    fd_set_path(&cpu, PATH_ADDR, fill_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "a file opens on the nearly full host volume");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE && hle_test_host_file_size(fill_host) == 0L,
+               "its first byte needs the cluster the guest was told is not there: refused");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "that file closes");
+    }
+
+    sr_hle_test_set_host_capacity(NULL);
+    sr_hle_test_set_memstick_card_clusters(0u);
+    s_det_clock = 0;
+    nk_platform_remove_tree(dir, NULL);
+    hle_test_setenv("SR_MEMSTICK", NULL);
+    reset_fixture();
+}
+
 /* Issue #281: exercise the real sceIoDevctl dispatch for the documented
  * memory-stick capacity, status, and callback commands, plus pointer and
  * unknown-command boundaries. Unknown pairs must be refused and logged once. */
@@ -18364,8 +18477,10 @@ static void test_io_devctl_memory_stick(void) {
     expect(max_clusters > 0u && free_clusters <= max_clusters &&
                max_sectors == (uint64_t)max_clusters * sector_count &&
                sector_size > 0u && sector_count > 0u &&
-               (uint64_t)max_clusters * sector_size * sector_count <= UINT32_MAX,
-           "sceIoDevctl capacity output contains the bounded card geometry and free clusters");
+               (uint64_t)max_clusters * sector_size * sector_count <= INT32_MAX &&
+               (uint64_t)free_clusters * sector_size * sector_count <= INT32_MAX,
+           "sceIoDevctl capacity output contains the bounded card geometry and free clusters, "
+           "whose byte counts a signed 32-bit reader sees as positive (#3363)");
     expect(io_devctl_call(&cpu, second_device_addr, 0x02425818u,
                           indata_addr, 4u, 0u, 0u) == 0u,
            "sceIoDevctl SCE_PR_GETDEV accepts the fatms0: alias");
@@ -77903,6 +78018,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_io_devctl_memory_stick();
     test_memstick_capacity_is_fixed_under_the_deterministic_clock();
     test_memstick_card_limits_writes();
+    test_memstick_card_admission_edges();
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
