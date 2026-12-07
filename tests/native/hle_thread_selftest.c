@@ -46034,7 +46034,9 @@ static void test_inline_dcache_op_notifies_renderer(void) {
         { 0x88abc0ffu, 0x88abc0c0u, "a kernel-segment RAM alias reports the line through that alias" },
         { SR_GUEST_RAM_END - 1u, SR_GUEST_RAM_END - SR_DCACHE_LINE_BYTES,
           "the last byte of RAM reports the last line" },
+#ifndef SR_LITE_COMPACT_MEMORY
         { 0x00400010u, 0x00400000u, "a zero-based image's RAM below the VRAM window reports its line" },
+#endif
     };
     static const struct { uint32_t addr; const char *what; } quiet[] = {
         { 0x04100010u, "a VRAM line, whose stores already reported themselves" },
@@ -46042,6 +46044,11 @@ static void test_inline_dcache_op_notifies_renderer(void) {
         { 0x0000003fu, "the null line" },
         { SR_GUEST_RAM_END, "the first line past the arena" },
         { 0xfffffff0u, "a line whose span would wrap the address space" },
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* The compact arena maps only main RAM, VRAM and the scratchpad, so the low line the
+         * flat arena reports above is no guest RAM here, as for the whole-cache notice. */
+        { 0x00400010u, "a line below the VRAM window, which the compact arena does not map" },
+#endif
     };
     char msg[192];
     reset_fixture();
