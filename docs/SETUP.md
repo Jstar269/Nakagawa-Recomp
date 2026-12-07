@@ -1610,7 +1610,15 @@ it needs all of the following:
   `build/` finds it automatically.
 - `python`, `gcc`, and `mingw32-make` from either the current environment or the
   player's per-user downloaded build tools. The player changes `PATH` only for
-  the build child; it never edits system `PATH` or the registry.
+  the build child; it never edits system `PATH` or the registry. A relative `PATH`
+  entry is skipped, because it names a folder under the one the player started from.
+- On a Windows release install (the player in `bin/` with `source/` beside it, from the
+  ZIP or the installer), BUILD PACKAGE and **Report a problem** run only the release's
+  own Python in `prereqs/` or the one the player downloaded into its data folder. They
+  never start a Python named by `PYTHON`, found in `C:\msys64` or found on `PATH`, not
+  even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
+  Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
+  says that Python isn't available. A source checkout keeps the full search.
 - PowerShell. The unpacking of the downloaded Python archive (`Expand-Archive`)
   uses PowerShell 7 (`pwsh`) when it is installed and otherwise the built-in
   Windows PowerShell 5.1, so nothing needs installing; `NK_POWERSHELL` names a
